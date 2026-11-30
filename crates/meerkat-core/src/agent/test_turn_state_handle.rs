@@ -780,6 +780,16 @@ impl TurnStateHandle for TestTurnStateHandle {
                     ),
                 ],
             ),
+            TurnExecutionInput::ResumeDeclaredNoAction { run_id, reason } => input(
+                "ResumeDeclaredNoAction",
+                [
+                    ("run_id", run_id_value(&run_id)),
+                    (
+                        "reason",
+                        enum_value("NoActionReason", no_action_reason_variant(reason)),
+                    ),
+                ],
+            ),
             TurnExecutionInput::LlmReturnedTerminal { run_id } => {
                 input("LlmReturnedTerminal", [("run_id", run_id_value(&run_id))])
             }
@@ -1404,21 +1414,21 @@ impl TurnStateHandle for TestTurnStateHandle {
 }
 
 /// The generated variant name of a declared no-action reason.
-const fn no_action_reason_variant(reason: crate::no_action::NoActionReason) -> &'static str {
+const fn no_action_reason_variant(reason: crate::no_action::KnownNoActionReason) -> &'static str {
     match reason {
-        crate::no_action::NoActionReason::NothingToDo => "NothingToDo",
-        crate::no_action::NoActionReason::AlreadyDone => "AlreadyDone",
-        crate::no_action::NoActionReason::NotAddressedToMe => "NotAddressedToMe",
-        crate::no_action::NoActionReason::WaitingOnAnother => "WaitingOnAnother",
-        crate::no_action::NoActionReason::Superseded => "Superseded",
+        crate::no_action::KnownNoActionReason::NothingToDo => "NothingToDo",
+        crate::no_action::KnownNoActionReason::AlreadyDone => "AlreadyDone",
+        crate::no_action::KnownNoActionReason::NotAddressedToMe => "NotAddressedToMe",
+        crate::no_action::KnownNoActionReason::WaitingOnAnother => "WaitingOnAnother",
+        crate::no_action::KnownNoActionReason::Superseded => "Superseded",
     }
 }
 
 fn map_no_action_reason_name(
     name: &str,
     context: &'static str,
-) -> Result<crate::no_action::NoActionReason, DslTransitionError> {
-    crate::no_action::NoActionReason::ALL
+) -> Result<crate::no_action::KnownNoActionReason, DslTransitionError> {
+    crate::no_action::KnownNoActionReason::ALL
         .into_iter()
         .find(|reason| no_action_reason_variant(*reason) == name)
         .ok_or_else(|| {

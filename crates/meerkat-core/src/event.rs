@@ -3450,6 +3450,36 @@ pub struct BoundaryAppendsDiscarded {
 }
 
 impl AgentEvent {
+    /// The bytes the payload digest of an interaction terminal is computed
+    /// over: the encoded event, without the no-action declaration of an
+    /// [`AgentEvent::InteractionComplete`].
+    ///
+    /// The declaration is kept in the stored and published event and is not
+    /// part of its identity: a release whose event has no member for it
+    /// drops it when it decodes the event and digests what it decoded, and
+    /// must arrive at the same digest. Every digest of an interaction
+    /// terminal (the publication receipt of the session's event journal, the
+    /// runtime's stored outbox rows) is computed over these bytes, so the
+    /// owners of those digests cannot disagree about a declared terminal.
+    /// For every other event, and for a completion that declared nothing,
+    /// these are the bytes of the event as encoded.
+    pub fn interaction_terminal_digest_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        match self {
+            Self::InteractionComplete {
+                interaction_id,
+                result,
+                structured_output,
+                no_action: Some(_),
+            } => serde_json::to_vec(&Self::InteractionComplete {
+                interaction_id: *interaction_id,
+                result: result.clone(),
+                structured_output: structured_output.clone(),
+                no_action: None,
+            }),
+            event => serde_json::to_vec(event),
+        }
+    }
+
     /// The observation of an applied operator-instruction entry
     /// ([`AgentEvent::OperatorInstructionsApplied`]), projected from the
     /// entry row's typed identity.

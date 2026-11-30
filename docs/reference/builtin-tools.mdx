@@ -1765,7 +1765,7 @@ typed data.
 |-----------|------|----------|-------------|
 | `reason` | string | Yes | One of `nothing_to_do`, `already_done`, `not_addressed_to_me`, `waiting_on_another`, `superseded` |
 
-The reason set is closed. Any other word, a missing `reason`, or an
+The tool accepts these five words. Any other word, a missing `reason`, or an
 additional parameter is refused as invalid arguments: nothing is declared,
 and the turn goes on.
 
@@ -1780,13 +1780,19 @@ and the turn goes on.
 What a caller reads afterwards:
 
 - The run completes: its terminal outcome is a completion, not a failure and
-  not a new kind of terminal.
-- The run result, the `run_completed` event and, for a turn a peer's request
-  started, the `interaction_complete` event carry one optional member,
-  `no_action`, with the declared `reason`. A run that did not end this way
-  has no such member.
-- The run's text is what the declaring reply said beside the call, and is
-  empty when it said nothing.
+  not a new kind of terminal. A flow step, a watcher and a journal row read a
+  completed turn.
+- The run result, the `run_completed` event and, for a turn a tracked
+  request or step started, the `interaction_complete` event carry one
+  optional member, `no_action`, with the declared `reason`. A run that did
+  not end this way has no such member.
+- The run's text is what the declaring reply itself said beside the call,
+  and is empty when it said nothing.
+
+The reason is a vocabulary that may grow in a later release. Write a reader
+so that it keeps a word it does not know: the run completed, whatever the
+word. The Rust type carries such a word as `NoActionReason::Unrecognized`
+and writes it back unchanged.
 
 The reason is what the agent declared, not a finding that nothing happened.
 A turn may read, or even write, before it declares; the declaration still
@@ -1795,9 +1801,36 @@ from the agent's prose: a reply that only says "nothing to do" is an ordinary
 completion with no `no_action` member, and a reply with no text and no call
 still fails the turn.
 
-A declaration made in the same reply as a call that suspends the turn for an
-external callback is not recorded: that turn is suspended, not ended, and
-the agent can declare when it resumes.
+**Where a declaration is refused.** Where the call cannot end the turn, the
+declaration is not recorded and the call is answered with an error result
+that says so, never with "the turn ends":
+
+```json
+{
+  "declared": "no_action",
+  "recorded": false,
+  "refusal": "turn_suspended",
+  "message": "not recorded: another call of this reply suspended the turn for an external result, so the turn is suspended, not ended; declare again when it resumes, if it still holds"
+}
+```
+
+| `refusal` | When | What happens next |
+|-----------|------|-------------------|
+| `turn_suspended` | Another call of the same reply suspends the turn for an external callback | The turn is suspended, not ended. The agent can declare again when it resumes |
+| `output_form_required` | The run must answer with structured output | The turn goes on, and the run ends with its answer in that form |
+| `no_turn_round` | The call was made outside a round of a turn: a call the host dispatches itself, an application's call, a call that runs later on a human's approval | Nothing ends; the caller gets the refusal as the call's result |
+
+A flow step whose output is kept as text may end with a declaration, and the
+step completes. A step that expects JSON treats a declared turn as it treats
+any answer that is not in its form.
+
+**Restart.** In a durable session the run cursor carries the declaration
+with the commit after the declaring round's tools. A run resumed after that
+commit ends as declared, at its boundary, without asking the model again and
+without running a tool. A run resumed between the round's two commits runs
+the round's calls again, as any resumed round does, so the declaration is
+made again, once. A release without the member reads such a cursor, ignores
+the member and asks the model again.
 
 **Source:** `crates/meerkat-tools/src/builtin/utility/no_action.rs`
 </Accordion>

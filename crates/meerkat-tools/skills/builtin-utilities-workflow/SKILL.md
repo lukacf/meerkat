@@ -20,7 +20,11 @@ turn. They are not a durable planning system by themselves.
   your turn at once and you are not asked again, so put anything you want on
   record in the same reply. Do not answer in prose instead: a caller can read
   the declared reason as typed data, and cannot read it out of prose. Do not
-  call it when you did act or still owe an answer.
+  call it when you did act or still owe an answer. If the call's answer says
+  `"recorded": false`, the turn has not ended: its `refusal` says why (the
+  turn is suspended for an external result, the run owes an answer in a
+  required form, or the call was not made in a round of a turn), so go on
+  accordingly.
 - Use `apply_patch` for intentional source edits and keep patches scoped.
 - `apply_patch` and `blob_save_file` never write the engine's own directory
   (`.rkat/` at the project root or in any directory under it) or the other

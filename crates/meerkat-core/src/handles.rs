@@ -1375,7 +1375,7 @@ pub struct TurnStateSnapshot {
     /// the DSL recorded it. Set by `DeclareNoAction`, cleared on run start
     /// and by every terminal other than a completed one. While it is set the
     /// machine refuses to continue the turn past its next boundary.
-    pub no_action_reason: Option<crate::no_action::NoActionReason>,
+    pub no_action_reason: Option<crate::no_action::KnownNoActionReason>,
 }
 
 /// The scalar facts of a [`TurnStateSnapshot`], read without its
@@ -1390,7 +1390,7 @@ pub struct TurnStateScalars {
     pub terminal_outcome: Option<TurnTerminalOutcome>,
     pub terminal_cause_kind: Option<TurnTerminalCauseKind>,
     pub extraction_attempts: u64,
-    pub no_action_reason: Option<crate::no_action::NoActionReason>,
+    pub no_action_reason: Option<crate::no_action::KnownNoActionReason>,
 }
 
 impl TurnStateScalars {

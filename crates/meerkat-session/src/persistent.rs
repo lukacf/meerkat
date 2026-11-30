@@ -56823,7 +56823,7 @@ mod tests {
                 .expect("actor B stream closed");
         assert!(matches!(
             published.payload,
-            AgentEvent::InteractionComplete { interaction_id, ref result, structured_output: None }
+            AgentEvent::InteractionComplete { interaction_id, ref result, structured_output: None, no_action: None }
                 if interaction_id == successor_interaction_id && result == "published by actor B"
         ));
     }

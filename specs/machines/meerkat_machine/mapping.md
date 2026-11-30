@@ -8708,6 +8708,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `DeclareNoActionRecorded`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ResumeDeclaredNoActionToBoundary`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Effects
 - `RuntimeBound`
@@ -9751,6 +9754,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `tool_grant_ungated_servers_are_not_gated`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `no_action_reason_stands_only_at_a_round_end`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

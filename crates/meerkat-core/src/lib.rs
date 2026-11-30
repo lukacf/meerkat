@@ -483,7 +483,9 @@ pub use model_registry::{
     ModelCapability, ModelProfileWitness, ModelRegistry, ModelRegistryEntry, SelfHostedServerRef,
     UnsupportedModelCapabilityEvidence, UnsupportedModelCapabilityReason,
 };
-pub use no_action::{NO_ACTION_TOOL_NAME, NoActionDeclaration, NoActionReason};
+pub use no_action::{
+    KnownNoActionReason, NO_ACTION_TOOL_NAME, NoActionDeclaration, NoActionReason, NoActionRefusal,
+};
 pub use oauth_identity::OAuthProviderIdentity;
 pub use operation_account::{
     InvalidQualifiedAccount, MAX_QUALIFIED_ACCOUNT_PART_BYTES, OperationAccount, QualifiedAccount,

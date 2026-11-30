@@ -541,6 +541,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `Recycle`
 - `RequestDeferredTools`(authorities: Map<ToolName, ToolVisibilityWitness>)
 - `DeclareNoAction`(run_id: RunId, reason: NoActionReason)
+- `ResumeDeclaredNoAction`(run_id: RunId, reason: NoActionReason)
 
 ## Surface-only Inputs
 - `ContainsSession`
@@ -1580,6 +1581,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `tool_grant_open_names_are_gated`
 - `tool_grant_not_mounted_are_not_gated`
 - `tool_grant_ungated_servers_are_not_gated`
+- `no_action_reason_stands_only_at_a_round_end`
 
 ## Transitions
 ### `Initialize`
@@ -11910,6 +11912,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_current`
   - `turn_waiting_for_ops`
   - `barrier_not_satisfied`
+  - `no_action_not_declared`
 - Emits: `TurnCheckCompaction`
 - To: `Running`
 
@@ -30700,6 +30703,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `run_matches_current`
   - `turn_waiting_for_ops`
+- To: `Running`
+
+### `ResumeDeclaredNoActionToBoundary`
+- From: `Running`
+- On: `ResumeDeclaredNoAction`(run_id, reason)
+- Guards:
+  - `run_matches_current`
+  - `turn_calling_llm`
 - To: `Running`
 
 ## Coverage

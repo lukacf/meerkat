@@ -5806,6 +5806,11 @@ where
     /// The staged round a resumed run takes over at its first model
     /// boundary, set by [`Agent::resume_run`] and consumed there.
     pub(crate) pending_resumed_round: Option<state::ResumedToolRound>,
+    /// The declaration of no action a resumed run's cursor carried from the
+    /// commit after its last round's tools, set when the run's cursor is
+    /// restored and consumed before the run's first model boundary: the run
+    /// ends as declared there. Run-local.
+    pub(crate) pending_resumed_no_action: Option<crate::no_action::KnownNoActionReason>,
     pub(crate) tool_application_observations:
         crate::tool_application::ToolApplicationInvocationOwner,
     /// Rows `[0, floor)` are committed in the durable store exactly as they

@@ -45,7 +45,7 @@ const WAKE: &str = "A nightly check woke you. Nothing has changed since the last
 const FALLBACK: &str = "fallback";
 const PROSE: &str = "Nothing has changed, so there is nothing for me to do.";
 const CREDENTIAL_PUBLICATION_WAIT: Duration = Duration::from_secs(30);
-const TURN_DEADLINE: Duration = Duration::from_secs(60);
+const TURN_DEADLINE: Duration = Duration::from_mins(1);
 
 fn identity() -> SessionLlmIdentity {
     SessionLlmIdentity {
@@ -372,6 +372,80 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// Admit one tracked flow step, as the host that runs a member's loop
+    /// admits a directed step, wait for its turn to end and collect the
+    /// interaction terminals the session publishes for it, as its sender
+    /// reads them. Returns the completion, serialized, and every
+    /// `interaction_complete` and `interaction_failed` event of the step.
+    async fn tracked_step_turn(&self) -> (Value, Vec<Value>) {
+        let mut events = self
+            .service
+            .subscribe_session_events(&self.session)
+            .await
+            .expect("the session's event stream");
+        let interaction = uuid::Uuid::new_v4().to_string();
+        let input = meerkat_runtime::mob_adapter::create_tracked_flow_step_input(
+            "nightly-check",
+            meerkat_core::types::ContentInput::Text(WAKE.to_string()),
+            "nightly",
+            None,
+            &interaction,
+        )
+        .expect("a tracked step input");
+        let input_id = input.id().clone();
+        let (accepted, completion) = self
+            .machine
+            .accept_input_with_completion(&self.session, input)
+            .await
+            .expect("the step is admitted");
+        assert!(accepted.is_accepted(), "the step is accepted");
+        let waited = tokio::time::timeout(
+            Duration::from_secs(20),
+            completion.expect("a completion handle").wait(),
+        )
+        .await;
+        let outcome: CompletionOutcome = match waited {
+            Ok(outcome) => outcome.expect("the turn ends"),
+            Err(_) => {
+                let stored = self
+                    .machine
+                    .input_state(&self.session, &input_id)
+                    .await
+                    .expect("the runtime reads the input's state")
+                    .expect("the session holds the input");
+                let status = serde_json::to_value(
+                    meerkat::surface::wire_input_state(stored)
+                        .expect("the public form of the state"),
+                )
+                .expect("the status serializes");
+                panic!(
+                    "the step's turn did not end; the model was asked {} time(s); the input's \
+                     status: {status}",
+                    self.model.asked(),
+                );
+            }
+        };
+        let completion = serde_json::to_value(&outcome).expect("the completion serializes");
+
+        // The step's terminal is published after the run's own terminal.
+        // Read until it arrives, then whatever else is already there: a
+        // second publication would follow at once.
+        let mut terminals = Vec::new();
+        let mut wait = Duration::from_secs(10);
+        while let Ok(Some(envelope)) = tokio::time::timeout(wait, events.next()).await {
+            let event = serde_json::to_value(&envelope.payload).expect("the event serializes");
+            if (event["type"] == "interaction_complete" || event["type"] == "interaction_failed")
+                && event["interaction_id"] == json!(interaction)
+            {
+                terminals.push(event);
+                wait = Duration::from_secs(1);
+            }
+        }
+        (completion, terminals)
+    }
+}
+
 fn declares(reason: &'static str) -> Answer {
     Answer::Tool {
         name: NO_ACTION_TOOL,
@@ -605,6 +679,106 @@ async fn a_turn_that_says_nothing_still_fails() {
         );
         assert!(reading.completion.get("no_action").is_none());
         assert!(reading.run_completed_event.is_none());
+        fixture.close().await;
+    })
+    .await
+    .expect("the turn ends in time");
+}
+
+/// A turn that a tracked step started declares no action: the step's
+/// interaction terminal is published once, it is a completion, and the party
+/// that sent the step reads the declared reason on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tracked_step_that_declares_publishes_one_completion_its_sender_reads() {
+    tokio::time::timeout(TURN_DEADLINE, async {
+        let fixture = Fixture::new(vec![
+            declares("not_addressed_to_me"),
+            Answer::Text(FALLBACK),
+        ])
+        .await;
+        let (completion, terminals) = fixture.tracked_step_turn().await;
+
+        assert_eq!(completion["completion_type"], json!("completed"));
+        assert_eq!(
+            completion["no_action"]["reason"],
+            json!("not_addressed_to_me")
+        );
+        assert_eq!(
+            terminals.len(),
+            1,
+            "the step's terminal is published once: {terminals:?}"
+        );
+        let terminal = &terminals[0];
+        assert_eq!(
+            terminal["type"],
+            json!("interaction_complete"),
+            "a declared step completes: {terminal}"
+        );
+        assert_eq!(
+            terminal["no_action"]["reason"],
+            json!("not_addressed_to_me"),
+            "the sender reads the declared reason: {terminal}"
+        );
+        assert_eq!(fixture.model.asked(), 1, "the model is not asked again");
+        fixture.close().await;
+    })
+    .await
+    .expect("the turn ends in time");
+}
+
+/// The same with a declaring reply that also says something: the terminal's
+/// result is that text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tracked_step_that_declares_with_text_publishes_the_text_and_the_reason() {
+    tokio::time::timeout(TURN_DEADLINE, async {
+        let fixture = Fixture::new(vec![
+            Answer::TextAndTool {
+                text: PROSE,
+                name: NO_ACTION_TOOL,
+                args: json!({ "reason": "already_done" }),
+            },
+            Answer::Text(FALLBACK),
+        ])
+        .await;
+        let (completion, terminals) = fixture.tracked_step_turn().await;
+
+        assert_eq!(completion["completion_type"], json!("completed"));
+        assert_eq!(
+            terminals.len(),
+            1,
+            "the step's terminal is published once: {terminals:?}"
+        );
+        let terminal = &terminals[0];
+        assert_eq!(terminal["type"], json!("interaction_complete"));
+        assert_eq!(terminal["result"], json!(PROSE));
+        assert_eq!(terminal["no_action"]["reason"], json!("already_done"));
+        fixture.close().await;
+    })
+    .await
+    .expect("the turn ends in time");
+}
+
+/// Control: a tracked step whose turn answers in prose publishes one
+/// completion without the member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tracked_step_that_answers_in_prose_publishes_one_completion_without_the_member() {
+    tokio::time::timeout(TURN_DEADLINE, async {
+        let fixture = Fixture::new(vec![Answer::Text(PROSE)]).await;
+        let (completion, terminals) = fixture.tracked_step_turn().await;
+
+        assert_eq!(completion["completion_type"], json!("completed"));
+        assert_eq!(
+            terminals.len(),
+            1,
+            "the step's terminal is published once: {terminals:?}"
+        );
+        let terminal = &terminals[0];
+        assert_eq!(terminal["type"], json!("interaction_complete"));
+        assert_eq!(terminal["result"], json!(PROSE));
+        assert!(
+            terminal.get("no_action").is_none(),
+            "a turn that declared nothing has no member: {terminal}"
+        );
         fixture.close().await;
     })
     .await

@@ -738,6 +738,9 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     // appended-input section, emitted here after every variant 0.9.19
     // published.
     "DeclareNoActionRecorded",
+    // The arm of `ResumeDeclaredNoAction`: a resumed run that had declared
+    // goes to its boundary without a model request.
+    "ResumeDeclaredNoActionToBoundary",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

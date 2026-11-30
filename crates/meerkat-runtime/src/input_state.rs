@@ -1107,25 +1107,14 @@ impl InteractionTerminalDigestPayload for Vec<InputId> {
 
 impl InteractionTerminalDigestPayload for AgentEvent {
     fn digest_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
-        match self {
-            // The stored-form rule of the run result holds for the terminal
-            // event built from it: an earlier release drops the no-action
-            // declaration when it decodes the stored event and recomputes
-            // the digest from what it decoded. The declaration stays in the
-            // stored event; this digest does not bind it.
-            AgentEvent::InteractionComplete {
-                interaction_id,
-                result,
-                structured_output,
-                no_action: Some(_),
-            } => serde_json::to_vec(&AgentEvent::InteractionComplete {
-                interaction_id: *interaction_id,
-                result: result.clone(),
-                structured_output: structured_output.clone(),
-                no_action: None,
-            }),
-            event => serde_json::to_vec(event),
-        }
+        // The stored-form rule of the run result holds for the terminal
+        // event built from it: an earlier release drops the no-action
+        // declaration when it decodes the stored event and recomputes the
+        // digest from what it decoded. The declaration stays in the stored
+        // event; this digest does not bind it. The event's own type owns
+        // that form, so the session journal's publication receipt and this
+        // digest are computed over the same bytes.
+        self.interaction_terminal_digest_bytes()
     }
 }
 
@@ -1190,7 +1179,7 @@ pub(crate) fn interaction_terminal_event_for_id(
             interaction_id,
             result: result.clone(),
             structured_output: structured_output.clone(),
-            no_action: *no_action,
+            no_action: no_action.clone(),
         }),
         AgentEvent::InteractionCallbackPending {
             tool_name,
@@ -3572,19 +3561,40 @@ mod tests {
         };
         let declaration = declared.no_action;
         assert_eq!(
-            interaction_terminal_payload_digest(&event("answer", declaration)).unwrap(),
+            interaction_terminal_payload_digest(&event("answer", declaration.clone())).unwrap(),
             interaction_terminal_payload_digest(&event("answer", None)).unwrap(),
             "the terminal event's digest"
         );
         assert_eq!(
-            interaction_terminal_payload_digest(&event("answer", declaration)).unwrap(),
+            interaction_terminal_payload_digest(&event("answer", declaration.clone())).unwrap(),
             interaction_terminal_payload_digest(&event("answer", other_reason.no_action)).unwrap(),
             "the terminal event's digest, another reason"
         );
         assert_ne!(
-            interaction_terminal_payload_digest(&event("answer", declaration)).unwrap(),
-            interaction_terminal_payload_digest(&event("another answer", declaration)).unwrap(),
+            interaction_terminal_payload_digest(&event("answer", declaration.clone())).unwrap(),
+            interaction_terminal_payload_digest(&event("another answer", declaration.clone()))
+                .unwrap(),
             "the terminal event's digest covers its result"
+        );
+        // The session journal's publication receipt, which the runtime
+        // checks against its own digest of the terminal, is computed over
+        // the same bytes: the two cannot disagree about a declared terminal.
+        let receipt = |no_action| {
+            meerkat_core::lifecycle::core_executor::CoreInteractionTerminalPublicationReceipt::try_new(
+                &event("answer", no_action),
+                1,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            receipt(declaration.clone()).payload_digest(),
+            interaction_terminal_payload_digest(&event("answer", declaration.clone())).unwrap(),
+            "the publication receipt's digest is the runtime's digest of a declared terminal"
+        );
+        assert_eq!(
+            receipt(declaration.clone()).payload_digest(),
+            receipt(None).payload_digest(),
+            "the publication receipt's digest leaves the declaration out"
         );
         assert_eq!(
             serde_json::to_value(event("answer", declaration)).unwrap()["no_action"],

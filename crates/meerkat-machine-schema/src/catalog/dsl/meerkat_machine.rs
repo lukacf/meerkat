@@ -7663,6 +7663,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 run_id: RunId,
                 reason: Enum<NoActionReason>,
             },
+            // Run `run_id` is resumed after a restart, and the round it
+            // committed last carried the agent's declaration of no action
+            // with `reason`: the machine records it again and takes the
+            // turn to its boundary without a model request.
+            ResumeDeclaredNoAction {
+                run_id: RunId,
+                reason: Enum<NoActionReason>,
+            },
         }
 
         surface_only [
@@ -11086,6 +11094,18 @@ macro_rules! meerkat_catalog_machine_dsl {
         invariant tool_grant_ungated_servers_are_not_gated {
             for_all(server in self.tool_grant_ungated_servers,
                 !self.tool_grant_gated_servers.contains(server))
+        }
+
+        // A declared reason of no action stands only where the turn can
+        // still end with it or has ended with it: while the declaring
+        // round's tools are collected, at the round's boundary, and beside
+        // the completed terminal. Every move to another phase clears it,
+        // so no model request is ever made with a reason recorded.
+        invariant no_action_reason_stands_only_at_a_round_end {
+            self.turn_no_action_reason == None
+            || self.turn_phase == TurnPhase::WaitingForOps
+            || self.turn_phase == TurnPhase::DrainingBoundary
+            || self.turn_phase == TurnPhase::Completed
         }
 
 
@@ -23882,6 +23902,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
             guard "turn_waiting_for_ops" { self.turn_phase == TurnPhase::WaitingForOps }
             guard "barrier_not_satisfied" { self.barrier_satisfied == false }
+            guard "no_action_not_declared" { self.turn_no_action_reason == None }
             update {
                 self.turn_phase = TurnPhase::CallingLlm;
             }
@@ -24125,6 +24146,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "retries_remaining" { retry_attempt <= max_retries }
             update {
                 self.turn_phase = TurnPhase::ErrorRecovery;
+                self.turn_no_action_reason = None;
                 self.llm_retry_attempt = retry_attempt;
                 self.llm_retry_max_retries = max_retries;
                 self.llm_retry_selected_delay_ms = selected_delay_ms;
@@ -24181,6 +24203,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             update {
                 self.turn_phase = TurnPhase::Cancelling;
+                self.turn_no_action_reason = None;
             }
             to Running
         }
@@ -26603,6 +26626,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.pre_run_phase = None;
                 self.resumable_run_id = Some(run_id);
                 self.turn_phase = TurnPhase::Ready;
+                self.turn_no_action_reason = None;
                 if self.cancel_after_boundary == true || self.boundary_cancel_dispatch_pending == true {
                     self.run_stop_requested = Some(run_id);
                 }
@@ -26637,6 +26661,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.pre_run_phase = None;
                 self.resumable_run_id = Some(run_id);
                 self.turn_phase = TurnPhase::Ready;
+                self.turn_no_action_reason = None;
                 if self.cancel_after_boundary == true || self.boundary_cancel_dispatch_pending == true {
                     self.run_stop_requested = Some(run_id);
                 }
@@ -42601,6 +42626,26 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "run_matches_current" { self.current_run_id == Some(run_id) }
             guard "turn_waiting_for_ops" { self.turn_phase == TurnPhase::WaitingForOps }
             update {
+                self.turn_no_action_reason = Some(reason);
+            }
+            to Running
+        }
+
+        // A run resumed after a restart whose last committed round carried
+        // the agent's declaration ends as it declared. The declaring round
+        // is in the transcript with its results; the run cursor carried the
+        // reason with that round's commit. The resumed run would make its
+        // next model request from `CallingLlm`: instead the machine records
+        // the reason again and takes the turn to its boundary, from where
+        // only the completed boundary leads on. Nothing is read from the
+        // transcript and the model is not asked again.
+        transition ResumeDeclaredNoActionToBoundary {
+            on input ResumeDeclaredNoAction { run_id, reason }
+            guard { self.lifecycle_phase == Phase::Running }
+            guard "run_matches_current" { self.current_run_id == Some(run_id) }
+            guard "turn_calling_llm" { self.turn_phase == TurnPhase::CallingLlm }
+            update {
+                self.turn_phase = TurnPhase::DrainingBoundary;
                 self.turn_no_action_reason = Some(reason);
             }
             to Running

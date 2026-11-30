@@ -106,7 +106,7 @@ pub enum SessionEffect {
     /// records it and ends the turn at the batch's boundary without another
     /// model request.
     DeclareNoAction {
-        reason: crate::no_action::NoActionReason,
+        reason: crate::no_action::KnownNoActionReason,
     },
 }
 

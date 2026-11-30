@@ -1,26 +1,39 @@
 //! An agent's declaration that it takes no action.
 //!
 //! A woken agent that looked at what woke it and rightly did nothing ends its
-//! turn by declaring so, with a reason from a closed set. The declaration is
-//! typed data from end to end: the agent gives it as the arguments of the
-//! `no_action` tool, the turn's owning machine records it on the open turn,
-//! and the run's result and terminal events carry it beside an ordinary
-//! completion. Nothing here is read from the model's prose.
+//! turn by declaring so, with a reason. The declaration is typed data from
+//! end to end: the agent gives it as the arguments of the `no_action` tool,
+//! the turn's owning machine records it on the open turn, and the run's
+//! result and terminal events carry it beside an ordinary completion.
+//! Nothing here is read from the model's prose.
+//!
+//! Two types name a reason, on purpose:
+//!
+//! - [`KnownNoActionReason`] is the closed set this build's agent can declare
+//!   and its turn machine records. It is plumbing between the tool, the loop
+//!   and the machine, and is never stored and never sent.
+//! - [`NoActionReason`] is what a run result and a terminal event carry. It
+//!   is a vocabulary that may grow: a word this build does not know, written
+//!   by another build, is kept as it was written and written back the same,
+//!   never refused. A reader that ignores the member reads a completion.
 
 use serde::{Deserialize, Serialize};
 
 /// Name of the builtin tool an agent calls to end its turn without acting.
 pub const NO_ACTION_TOOL_NAME: &str = "no_action";
 
-/// Why an agent declared that it takes no action. A closed set.
+/// A reason this build's agent can declare and its turn machine records. A
+/// closed set: the tool refuses any other word.
 ///
 /// The reason is what the agent declared, not a finding of the runtime: a
 /// turn that called other tools before it declared still carries the reason,
 /// and the run's tool-call count says what else ran.
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+///
+/// It has a serialized form only because the session effect that carries it
+/// has one; no stored holder and no wire carries a declaring effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NoActionReason {
+pub enum KnownNoActionReason {
     /// What woke the agent needs nothing done.
     NothingToDo,
     /// What it asks for has been done already.
@@ -33,8 +46,8 @@ pub enum NoActionReason {
     Superseded,
 }
 
-impl NoActionReason {
-    /// Every reason, in declaration order.
+impl KnownNoActionReason {
+    /// Every reason this build knows, in declaration order.
     pub const ALL: [Self; 5] = [
         Self::NothingToDo,
         Self::AlreadyDone,
@@ -43,7 +56,7 @@ impl NoActionReason {
         Self::Superseded,
     ];
 
-    /// The stable snake_case word, equal to the serialized form.
+    /// The stable snake_case word of the reason.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -55,10 +68,101 @@ impl NoActionReason {
         }
     }
 
-    /// The reason a stable word names, if it names one.
+    /// The reason a word names, if this build knows the word.
     #[must_use]
     pub fn from_word(word: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|reason| reason.as_str() == word)
+    }
+}
+
+impl std::fmt::Display for KnownNoActionReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The reason a completed run carries for its agent's declaration: the words
+/// this build knows, and a carrier for any other word.
+///
+/// The vocabulary may grow. A word this build does not know decodes as
+/// [`NoActionReason::Unrecognized`] with the word as it was written and is
+/// written back the same, so a build that reads a result or an event another
+/// build wrote keeps the answer instead of failing it. Whatever the word, the
+/// run completed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+#[non_exhaustive]
+pub enum NoActionReason {
+    /// What woke the agent needs nothing done.
+    NothingToDo,
+    /// What it asks for has been done already.
+    AlreadyDone,
+    /// It is not addressed to this agent.
+    NotAddressedToMe,
+    /// It waits on someone or something else before this agent can act.
+    WaitingOnAnother,
+    /// Something newer has replaced it.
+    Superseded,
+    /// A word this build does not know, as it was written.
+    Unrecognized(String),
+}
+
+impl NoActionReason {
+    /// The word as it is written.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Unrecognized(word) => word,
+            known => match known.known() {
+                Some(reason) => reason.as_str(),
+                // Unreachable: every variant but `Unrecognized` is known.
+                None => "",
+            },
+        }
+    }
+
+    /// The reason as one of the words this build knows, or `None` for a word
+    /// it does not know.
+    #[must_use]
+    pub const fn known(&self) -> Option<KnownNoActionReason> {
+        match self {
+            Self::NothingToDo => Some(KnownNoActionReason::NothingToDo),
+            Self::AlreadyDone => Some(KnownNoActionReason::AlreadyDone),
+            Self::NotAddressedToMe => Some(KnownNoActionReason::NotAddressedToMe),
+            Self::WaitingOnAnother => Some(KnownNoActionReason::WaitingOnAnother),
+            Self::Superseded => Some(KnownNoActionReason::Superseded),
+            Self::Unrecognized(_) => None,
+        }
+    }
+}
+
+impl From<KnownNoActionReason> for NoActionReason {
+    fn from(reason: KnownNoActionReason) -> Self {
+        match reason {
+            KnownNoActionReason::NothingToDo => Self::NothingToDo,
+            KnownNoActionReason::AlreadyDone => Self::AlreadyDone,
+            KnownNoActionReason::NotAddressedToMe => Self::NotAddressedToMe,
+            KnownNoActionReason::WaitingOnAnother => Self::WaitingOnAnother,
+            KnownNoActionReason::Superseded => Self::Superseded,
+        }
+    }
+}
+
+impl From<String> for NoActionReason {
+    fn from(word: String) -> Self {
+        match KnownNoActionReason::from_word(&word) {
+            Some(reason) => reason.into(),
+            None => Self::Unrecognized(word),
+        }
+    }
+}
+
+impl From<NoActionReason> for String {
+    fn from(reason: NoActionReason) -> Self {
+        match reason {
+            NoActionReason::Unrecognized(word) => word,
+            known => known.as_str().to_owned(),
+        }
     }
 }
 
@@ -68,23 +172,138 @@ impl std::fmt::Display for NoActionReason {
     }
 }
 
+// The schema of the vocabulary: the words this build knows, and any other
+// string, which a reader keeps as a word it does not know.
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for NoActionReason {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "NoActionReason".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let known: Vec<&'static str> = KnownNoActionReason::ALL
+            .into_iter()
+            .map(KnownNoActionReason::as_str)
+            .collect();
+        schemars::json_schema!({
+            "description": "Why the agent declared that it takes no action. The vocabulary may grow: a reader keeps a word it does not know.",
+            "anyOf": [
+                { "type": "string", "enum": known },
+                {
+                    "type": "string",
+                    "description": "A word this version does not know, as it was written."
+                }
+            ]
+        })
+    }
+}
+
 /// The declaration a completed run carries when its agent ended the turn by
 /// declaring no action.
 ///
 /// It sits beside a completed terminal and never replaces it: a reader that
 /// does not know the member still reads a completion.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct NoActionDeclaration {
     /// The reason the agent declared.
     pub reason: NoActionReason,
 }
 
 impl NoActionDeclaration {
+    /// The declaration of `reason`.
     #[must_use]
-    pub const fn new(reason: NoActionReason) -> Self {
-        Self { reason }
+    pub fn new(reason: impl Into<NoActionReason>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
     }
+}
+
+/// Why a declaration was not recorded. The declaring call is answered with
+/// one of these, typed, and the turn does not end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NoActionRefusal {
+    /// A call of the same batch suspended the turn for an external callback:
+    /// the turn is suspended, not ended.
+    TurnSuspended,
+    /// The run must answer in a required output form (structured output), so
+    /// it cannot end without that answer.
+    OutputFormRequired,
+    /// The call was dispatched outside a round of an agent's turn: there is
+    /// no turn round whose end could end the turn.
+    NoTurnRound,
+}
+
+impl NoActionRefusal {
+    /// The stable word of the refusal.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TurnSuspended => "turn_suspended",
+            Self::OutputFormRequired => "output_form_required",
+            Self::NoTurnRound => "no_turn_round",
+        }
+    }
+
+    /// What the agent is told.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::TurnSuspended => {
+                "not recorded: another call of this reply suspended the turn for an external \
+                 result, so the turn is suspended, not ended; declare again when it resumes, if \
+                 it still holds"
+            }
+            Self::OutputFormRequired => {
+                "not recorded: this run must answer in its required output form, so it cannot \
+                 end by declaring no action; give the answer in that form"
+            }
+            Self::NoTurnRound => {
+                "not recorded: this call was not made in a round of a turn, so there is no turn \
+                 to end"
+            }
+        }
+    }
+
+    /// The body of the declaring call's answer.
+    #[must_use]
+    pub fn answer(self) -> serde_json::Value {
+        serde_json::json!({
+            "declared": NO_ACTION_TOOL_NAME,
+            "recorded": false,
+            "refusal": self.as_str(),
+            "message": self.message(),
+        })
+    }
+}
+
+/// Refuse a declaration that the path it arrived on cannot record: take the
+/// declaration out of the call's effects and answer the call with the typed
+/// refusal, as an error result. Returns whether the call had declared.
+///
+/// Every consumer of a tool call's effects either hands a declaration to the
+/// turn's machine or refuses it here; none drops it and none lets the tool's
+/// own answer ("the turn ends") stand for a turn that does not end.
+pub(crate) fn refuse_no_action_declaration(
+    result: &mut crate::types::ToolResult,
+    effects: &mut Vec<crate::ops::SessionEffect>,
+    refusal: NoActionRefusal,
+) -> bool {
+    let before = effects.len();
+    effects.retain(|effect| !matches!(effect, crate::ops::SessionEffect::DeclareNoAction { .. }));
+    if effects.len() == before {
+        return false;
+    }
+    let mut refused = crate::types::ToolResult::new(
+        result.tool_use_id.clone(),
+        refusal.answer().to_string(),
+        true,
+    );
+    refused.settlement_failures = std::mem::take(&mut result.settlement_failures);
+    *result = refused;
+    true
 }
 
 #[cfg(test)]
@@ -93,29 +312,100 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_reason_serializes_as_its_stable_word() {
-        for reason in NoActionReason::ALL {
+    fn every_known_reason_is_carried_as_its_stable_word() {
+        for known in KnownNoActionReason::ALL {
+            let carried = NoActionReason::from(known);
+            assert_eq!(carried.as_str(), known.as_str());
+            assert_eq!(carried.known(), Some(known));
             assert_eq!(
-                serde_json::to_value(reason).unwrap(),
-                serde_json::Value::String(reason.as_str().to_string())
+                serde_json::to_value(&carried).unwrap(),
+                serde_json::Value::String(known.as_str().to_string())
             );
-            assert_eq!(NoActionReason::from_word(reason.as_str()), Some(reason));
+            assert_eq!(
+                serde_json::from_value::<NoActionReason>(serde_json::json!(known.as_str()))
+                    .unwrap(),
+                carried
+            );
+            assert_eq!(KnownNoActionReason::from_word(known.as_str()), Some(known));
         }
-        assert_eq!(NoActionReason::from_word("did_nothing"), None);
+        assert_eq!(KnownNoActionReason::from_word("did_nothing"), None);
     }
 
+    /// A word another build wrote is kept as it was written and written back
+    /// the same: never a decode failure, never one of the known words.
     #[test]
-    fn an_unknown_reason_word_is_refused() {
-        let refused = serde_json::from_value::<NoActionReason>(serde_json::json!("did_nothing"));
-        assert!(refused.is_err(), "the reason set is closed");
-    }
-
-    #[test]
-    fn a_declaration_is_one_object_with_its_reason() {
-        let declaration = NoActionDeclaration::new(NoActionReason::Superseded);
+    fn a_word_this_build_does_not_know_is_kept_and_written_back() {
+        let carried: NoActionReason =
+            serde_json::from_value(serde_json::json!("deferred_to_owner")).unwrap();
         assert_eq!(
-            serde_json::to_value(declaration).unwrap(),
-            serde_json::json!({"reason": "superseded"})
+            carried,
+            NoActionReason::Unrecognized("deferred_to_owner".to_string())
         );
+        assert_eq!(carried.known(), None);
+        assert_eq!(carried.as_str(), "deferred_to_owner");
+        assert_eq!(
+            serde_json::to_value(&carried).unwrap(),
+            serde_json::json!("deferred_to_owner")
+        );
+
+        let declaration: NoActionDeclaration =
+            serde_json::from_value(serde_json::json!({"reason": "deferred_to_owner"})).unwrap();
+        assert_eq!(
+            serde_json::to_value(&declaration).unwrap(),
+            serde_json::json!({"reason": "deferred_to_owner"})
+        );
+    }
+
+    /// A declaration written with a member this build does not know is read:
+    /// the reason is kept and the member is ignored.
+    #[test]
+    fn a_declaration_with_a_member_this_build_does_not_know_is_read() {
+        let declaration: NoActionDeclaration = serde_json::from_value(serde_json::json!({
+            "reason": "superseded",
+            "superseded_by": "another input"
+        }))
+        .unwrap();
+        assert_eq!(
+            declaration,
+            NoActionDeclaration::new(KnownNoActionReason::Superseded)
+        );
+    }
+
+    #[test]
+    fn a_refused_declaration_is_taken_out_and_answered_typed() {
+        let mut result = crate::types::ToolResult::new(
+            "call-1".to_string(),
+            r#"{"declared":"no_action","turn":"ends"}"#.to_string(),
+            false,
+        );
+        let mut effects = vec![crate::ops::SessionEffect::DeclareNoAction {
+            reason: KnownNoActionReason::NothingToDo,
+        }];
+        assert!(refuse_no_action_declaration(
+            &mut result,
+            &mut effects,
+            NoActionRefusal::TurnSuspended
+        ));
+        assert!(effects.is_empty());
+        assert!(result.is_error);
+        assert_eq!(result.tool_use_id, "call-1");
+        let body: serde_json::Value = serde_json::from_str(&result.text_content()).unwrap();
+        assert_eq!(body["recorded"], false);
+        assert_eq!(body["refusal"], "turn_suspended");
+        assert!(
+            body.get("turn").is_none(),
+            "a refused declaration ends nothing"
+        );
+
+        // A call that declared nothing is left as it is.
+        let mut untouched =
+            crate::types::ToolResult::new("call-2".to_string(), "ok".to_string(), false);
+        let mut none = Vec::new();
+        assert!(!refuse_no_action_declaration(
+            &mut untouched,
+            &mut none,
+            NoActionRefusal::NoTurnRound
+        ));
+        assert!(!untouched.is_error);
     }
 }

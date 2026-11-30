@@ -2359,7 +2359,7 @@ mod tests {
     #[test]
     fn the_interaction_terminal_of_a_declared_turn_carries_the_reason() {
         let interaction_id = meerkat_core::interaction::InteractionId(uuid::Uuid::new_v4());
-        for reason in meerkat_core::NoActionReason::ALL {
+        for reason in meerkat_core::KnownNoActionReason::ALL {
             let mut result = make_run_result();
             result.no_action = Some(meerkat_core::NoActionDeclaration::new(reason));
             let event = interaction_terminal_event(
@@ -2386,6 +2386,20 @@ mod tests {
             assert_eq!(wire["type"], "interaction_complete");
             assert_eq!(wire["no_action"]["reason"], reason.as_str());
         }
+
+        // A word this build does not know, in a result another build wrote,
+        // is carried to the sender as it was written.
+        let mut foreign = make_run_result();
+        foreign.no_action = Some(
+            serde_json::from_value(serde_json::json!({"reason": "deferred_to_owner"})).unwrap(),
+        );
+        let event = interaction_terminal_event(
+            interaction_id,
+            CompletionOutcome::Completed(Box::new(foreign)),
+        );
+        let wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(wire["type"], "interaction_complete");
+        assert_eq!(wire["no_action"]["reason"], "deferred_to_owner");
 
         let undeclared = interaction_terminal_event(
             interaction_id,

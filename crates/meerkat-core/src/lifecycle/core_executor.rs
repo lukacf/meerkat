@@ -1327,7 +1327,10 @@ impl CoreInteractionTerminalPublicationReceipt {
                 ));
             }
         };
-        let encoded = serde_json::to_vec(event).map_err(|error| {
+        // The digest leaves a completion's no-action declaration out, as
+        // every digest of an interaction terminal does: the runtime checks
+        // this receipt against the digest of its own outbox row.
+        let encoded = event.interaction_terminal_digest_bytes().map_err(|error| {
             CoreExecutorError::Internal(format!(
                 "failed to encode interaction terminal publication receipt: {error}"
             ))
@@ -2442,6 +2445,46 @@ mod tests {
 
     // Verify CoreExecutor is object-safe
     fn _assert_object_safe(_: &dyn CoreExecutor) {}
+
+    /// The publication receipt of an interaction terminal digests the
+    /// terminal without a completion's no-action declaration: the receipt of
+    /// a declared completion is the receipt of the same completion without
+    /// the member, so the owner that checks a publication against its own
+    /// digest of the terminal accepts it, and a reader that drops the member
+    /// arrives at the same digest. The result still moves the digest.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_publication_receipt_of_a_declared_terminal_leaves_the_declaration_out() {
+        let interaction_id = InteractionId(uuid::Uuid::from_u128(11));
+        let terminal = |result: &str, no_action| AgentEvent::InteractionComplete {
+            interaction_id,
+            result: result.to_string(),
+            structured_output: None,
+            no_action,
+        };
+        let declared = || {
+            Some(crate::NoActionDeclaration::new(
+                crate::KnownNoActionReason::NotAddressedToMe,
+            ))
+        };
+        let receipt = |event: &AgentEvent| {
+            CoreInteractionTerminalPublicationReceipt::try_new(event, 1).unwrap()
+        };
+        assert_eq!(
+            receipt(&terminal("", declared())),
+            receipt(&terminal("", None))
+        );
+        assert_ne!(
+            receipt(&terminal("", declared())).payload_digest(),
+            receipt(&terminal("another result", declared())).payload_digest()
+        );
+        // A terminal without the member digests as it is encoded, as before.
+        let plain = terminal("done", None);
+        assert_eq!(
+            plain.interaction_terminal_digest_bytes().unwrap(),
+            serde_json::to_vec(&plain).unwrap()
+        );
+    }
 
     #[test]
     fn a_settled_runs_terminal_is_a_cancelled_run_failed_under_the_runs_identity() {

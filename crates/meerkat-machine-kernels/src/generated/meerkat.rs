@@ -19517,6 +19517,11 @@ pub mod inputs {
         pub run_id: RunId,
         pub reason: NoActionReason,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResumeDeclaredNoAction {
+        pub run_id: RunId,
+        pub reason: NoActionReason,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -19962,6 +19967,7 @@ pub enum Input {
     ConsumeCompactionRequest(inputs::ConsumeCompactionRequest),
     AbandonQueuedInput(inputs::AbandonQueuedInput),
     DeclareNoAction(inputs::DeclareNoAction),
+    ResumeDeclaredNoAction(inputs::ResumeDeclaredNoAction),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20573,6 +20579,7 @@ impl Input {
             Self::ConsumeCompactionRequest(_) => InputKind::ConsumeCompactionRequest,
             Self::AbandonQueuedInput(_) => InputKind::AbandonQueuedInput,
             Self::DeclareNoAction(_) => InputKind::DeclareNoAction,
+            Self::ResumeDeclaredNoAction(_) => InputKind::ResumeDeclaredNoAction,
         }
     }
 }
@@ -21007,6 +21014,7 @@ pub enum InputKind {
     ConsumeCompactionRequest,
     AbandonQueuedInput,
     DeclareNoAction,
+    ResumeDeclaredNoAction,
 }
 
 pub mod signals {
@@ -26734,6 +26742,7 @@ pub enum TransitionId {
     DeferInputBehindBacklogEndedByStagedRollbackRetired,
     DeferInputBehindBacklogEndedByStagedRollbackStopped,
     DeclareNoActionRecorded,
+    ResumeDeclaredNoActionToBoundary,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -10,15 +10,27 @@
 use crate::builtin::{BuiltinTool, BuiltinToolError, ToolOutput};
 use async_trait::async_trait;
 use meerkat_core::types::{ToolProvenance, ToolSourceKind};
-use meerkat_core::{NO_ACTION_TOOL_NAME, NoActionReason, SessionEffect, ToolDef};
+use meerkat_core::{KnownNoActionReason, NO_ACTION_TOOL_NAME, SessionEffect, ToolDef};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// The arguments of the `no_action` tool: one reason, and nothing else.
+/// The arguments of the `no_action` tool: one reason, and nothing else. The
+/// word is checked against the reasons this build knows after it is decoded,
+/// so a word it does not know is refused with the list, not with a decoder's
+/// error.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NoActionArgs {
-    reason: NoActionReason,
+    reason: String,
+}
+
+/// The reasons this build's tool accepts, as the agent is told them.
+fn known_words() -> String {
+    KnownNoActionReason::ALL
+        .into_iter()
+        .map(KnownNoActionReason::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Ends the agent's turn with a typed declaration that it takes no action.
@@ -39,9 +51,9 @@ impl BuiltinTool for NoActionTool {
     }
 
     fn def(&self) -> ToolDef {
-        let reasons: Vec<&'static str> = NoActionReason::ALL
+        let reasons: Vec<&'static str> = KnownNoActionReason::ALL
             .into_iter()
-            .map(NoActionReason::as_str)
+            .map(KnownNoActionReason::as_str)
             .collect();
         ToolDef {
             audience: Default::default(),
@@ -89,17 +101,23 @@ impl BuiltinTool for NoActionTool {
         let NoActionArgs { reason } = serde_json::from_value(args).map_err(|error| {
             BuiltinToolError::invalid_args(format!(
                 "`reason` must be one of {}: {error}",
-                NoActionReason::ALL
-                    .into_iter()
-                    .map(NoActionReason::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                known_words()
             ))
         })?;
+        let Some(reason) = KnownNoActionReason::from_word(&reason) else {
+            return Err(BuiltinToolError::invalid_args(format!(
+                "`{reason}` is not a reason this tool knows; `reason` must be one of {}",
+                known_words()
+            )));
+        };
+        // The answer stands only if the turn owner records the declaration:
+        // where it cannot (the turn is suspended, the run owes an answer in
+        // a required form, the call is in no round of a turn), the owner
+        // replaces this answer with a typed refusal.
         Ok(ToolOutput::JsonWithEffects {
             value: json!({
                 "declared": "no_action",
-                "reason": reason,
+                "reason": reason.as_str(),
                 "turn": "ends"
             }),
             session_effects: vec![SessionEffect::DeclareNoAction { reason }],
@@ -114,7 +132,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_reason_is_declared_as_one_typed_effect() {
-        for reason in NoActionReason::ALL {
+        for reason in KnownNoActionReason::ALL {
             let output = NoActionTool::new()
                 .call(json!({ "reason": reason.as_str() }))
                 .await
@@ -160,7 +178,7 @@ mod tests {
             .iter()
             .map(|word| word.as_str().unwrap().to_string())
             .collect();
-        let expected: Vec<String> = NoActionReason::ALL
+        let expected: Vec<String> = KnownNoActionReason::ALL
             .into_iter()
             .map(|reason| reason.as_str().to_string())
             .collect();

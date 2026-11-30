@@ -3984,6 +3984,16 @@ pub struct RunLoopCarryOver {
     /// (`HookModelOperation`): a resumed run continues the numbering.
     #[serde(default)]
     pub model_operation_sequence: u64,
+    /// The declaration of no action the committed round's tools recorded on
+    /// the turn, written by the round's commit after its tools. A resumed
+    /// run that reads a word it knows ends as declared, at its boundary,
+    /// without asking the model again. The reason is the carried vocabulary:
+    /// a word this build does not know is kept, and the resumed run then
+    /// continues as a run without the member does, with its next model
+    /// request. A build that does not know the member ignores it and does
+    /// the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_action: Option<crate::no_action::NoActionDeclaration>,
 }
 
 /// The usage account of an open run: the session total it started from and
@@ -7720,17 +7730,24 @@ impl Session {
         })
     }
 
-    /// The text of the latest assistant message, empty when it carries none,
-    /// paired with that message's occurrence id. Unlike
-    /// [`Self::last_assistant_text_occurrence`] it never reaches back past
-    /// the latest assistant message to an earlier one that has text: a turn
-    /// that ended by declaring no action reports what its own declaring
-    /// message said, not an earlier answer.
-    pub(crate) fn latest_assistant_message_text(
+    /// The text of the latest assistant message that carries tool calls,
+    /// empty when it carries no text, paired with that message's occurrence
+    /// id: the message of the latest tool round.
+    ///
+    /// A turn that ended by declaring no action reports what its own
+    /// declaring message said. Unlike
+    /// [`Self::last_assistant_text_occurrence`] it never reaches back to an
+    /// earlier answer that has text, and it passes over the assistant
+    /// messages a tool of the round appended after the round's results
+    /// (they carry no tool call), so a sibling tool's output is not reported
+    /// as what the agent said.
+    pub(crate) fn latest_tool_round_assistant_text(
         &self,
     ) -> Option<(String, Option<crate::types::AssistantMessageId>)> {
         self.messages.iter().rev().find_map(|m| match m {
-            Message::BlockAssistant(a) => Some((assistant_message_text(a), a.assistant_message_id)),
+            Message::BlockAssistant(a) if a.has_tool_calls() => {
+                Some((assistant_message_text(a), a.assistant_message_id))
+            }
             _ => None,
         })
     }

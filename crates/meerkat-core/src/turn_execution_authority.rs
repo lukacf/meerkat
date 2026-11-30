@@ -527,7 +527,16 @@ pub enum TurnExecutionInput {
     /// reason beside the completed terminal.
     DeclareNoAction {
         run_id: RunId,
-        reason: crate::no_action::NoActionReason,
+        reason: crate::no_action::KnownNoActionReason,
+    },
+    /// The run is resumed after a restart, and the round it committed last
+    /// carried the agent's declaration of no action. The machine records the
+    /// reason again and takes the turn from its model boundary to its turn
+    /// boundary, without a model request; only the completed boundary leads
+    /// on from there.
+    ResumeDeclaredNoAction {
+        run_id: RunId,
+        reason: crate::no_action::KnownNoActionReason,
     },
 }
 

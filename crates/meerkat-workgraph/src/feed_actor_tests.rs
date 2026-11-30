@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
@@ -363,51 +364,219 @@ async fn the_feed_without_the_callers_own_events_is_paged_whole() {
     }
 }
 
-/// `labels` keeps the events of items that carried every named label when
-/// the event was written: an item relabelled later keeps its earlier events
-/// in the old label's feed and its later ones in the new one's, and an event
-/// with no item is in no label's feed.
+/// `labels` keeps the events of items that carried every named label before
+/// the event or after it: the event that takes a label off an item is in the
+/// old label's feed, so its follower sees the item leave, and in the new
+/// label's; the item's later events are in the new label's feed only. An
+/// event with no item is in no label's feed. Several labels are asked
+/// together, and the feed composes with `exclude_own`.
 #[tokio::test]
 async fn the_label_feed_reads_the_labels_an_item_carried_at_the_event() {
     for sqlite in [false, true] {
         let scene = scene(sqlite).await;
-        let feed = |label: &'static str| {
+        // After the scene: `a` retitles its item, which now carries y only,
+        // and `b` creates an item that carries x and z.
+        let a_now = call(
+            &scene.surface,
+            Some(SESSION_A),
+            "workgraph_get",
+            json!({ "id": scene.a_item }),
+        )
+        .await;
+        call(
+            &scene.surface,
+            Some(SESSION_A),
+            "workgraph_update",
+            json!({
+                "id": scene.a_item,
+                "expected_revision": revision(&a_now),
+                "title": "a's item, under y",
+            }),
+        )
+        .await;
+        let both = item_id(
+            &call(
+                &scene.surface,
+                Some(SESSION_B),
+                "workgraph_create",
+                json!({ "title": "b's item under x and z", "labels": ["x", "z"] }),
+            )
+            .await,
+        );
+
+        let feed = |session: &'static str, args: Value| {
             let surface = &scene.surface;
             async move {
-                events_of(
-                    &call(
-                        surface,
-                        Some(SESSION_B),
-                        "workgraph_events",
-                        json!({ "labels": [label] }),
-                    )
-                    .await,
-                )
-                .iter()
-                .map(|event| {
-                    let (item, kind, _) = told(event);
-                    (item, kind)
-                })
-                .collect::<Vec<_>>()
+                events_of(&call(surface, Some(session), "workgraph_events", args).await)
+                    .iter()
+                    .map(|event| {
+                        let (item, kind, _) = told(event);
+                        (item, kind)
+                    })
+                    .collect::<Vec<_>>()
             }
         };
         let item_event = |item: &String, kind: &str| (item.clone(), kind.to_string());
         assert_eq!(
-            feed("x").await,
+            feed(SESSION_B, json!({ "labels": ["x"] })).await,
             vec![
                 item_event(&scene.a_item, "created"),
                 item_event(&scene.a_item, "updated"),
                 item_event(&scene.host_item, "created"),
+                item_event(&scene.a_item, "updated"),
+                item_event(&both, "created"),
             ],
-            "sqlite={sqlite}: the x feed holds the events written while their item carried x"
+            "sqlite={sqlite}: the x feed holds the events of items that carried x before or \
+             after them: a's item up to and including the update that took x off, and not its \
+             later retitling"
         );
         assert_eq!(
-            feed("y").await,
+            feed(SESSION_B, json!({ "labels": ["y"] })).await,
             vec![
                 item_event(&scene.b_item, "created"),
                 item_event(&scene.a_item, "updated"),
+                item_event(&scene.a_item, "updated"),
             ],
             "sqlite={sqlite}: the y feed holds b's item and a's item from its relabelling on"
+        );
+        assert_eq!(
+            feed(SESSION_B, json!({ "labels": ["x", "z"] })).await,
+            vec![item_event(&both, "created")],
+            "sqlite={sqlite}: two labels keep the events of items that carried both"
+        );
+        assert_eq!(
+            feed(SESSION_B, json!({ "labels": ["x", "y"] })).await,
+            Vec::new(),
+            "sqlite={sqlite}: an item that carried x before an event and y after it carried \
+             both at neither side"
+        );
+        assert_eq!(
+            feed(SESSION_A, json!({ "labels": ["x"], "exclude_own": true })).await,
+            vec![
+                item_event(&scene.host_item, "created"),
+                item_event(&both, "created"),
+            ],
+            "sqlite={sqlite}: a's x feed without its own events"
+        );
+    }
+}
+
+/// `exclude_own` asks for the caller's own events to be left out, so a call
+/// with no caller is refused: it is never answered with every event.
+#[tokio::test]
+async fn the_feed_without_own_events_is_refused_to_a_call_with_no_caller() {
+    for sqlite in [false, true] {
+        let scene = scene(sqlite).await;
+        let refused = try_call(
+            &scene.surface,
+            None,
+            "workgraph_events",
+            json!({ "exclude_own": true }),
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "sqlite={sqlite}: exclude_own with no caller is refused: {refused:?}"
+        );
+        let plain = events_of(&call(&scene.surface, None, "workgraph_events", json!({})).await);
+        assert!(
+            plain.len() >= 7,
+            "sqlite={sqlite}: the same call without exclude_own is answered"
+        );
+    }
+}
+
+/// A host whose answer for a session fails, and how often it was asked.
+struct FailingMembers(AtomicUsize);
+
+#[async_trait]
+impl AttentionTargetRealmResolver for FailingMembers {
+    async fn member_owner_key_for_session(
+        &self,
+        _session_id: &SessionId,
+    ) -> Result<Option<WorkOwnerKey>, WorkGraphError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(WorkGraphError::Store(
+            "the host cannot say whose session this is".to_string(),
+        ))
+    }
+}
+
+/// A host that cannot say who the caller is refuses only what depends on the
+/// caller: a write (its events name it) and a feed without the caller's own
+/// events. A read that depends on no caller is answered, and the host is not
+/// asked for it.
+#[tokio::test]
+async fn an_unresolved_caller_refuses_only_what_depends_on_the_caller() {
+    for sqlite in [false, true] {
+        let (store, _dir): (Arc<dyn WorkGraphStore>, Option<tempfile::TempDir>) = if sqlite {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let store = SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3"))
+                .expect("open store");
+            (Arc::new(store), Some(dir))
+        } else {
+            (Arc::new(MemoryWorkGraphStore::new()), None)
+        };
+        let members = Arc::new(FailingMembers(AtomicUsize::new(0)));
+        let service = WorkGraphService::new(store).with_attention_realm_resolver(members.clone());
+        let surface = WorkGraphToolSurface::new(service.clone());
+        let item = service
+            .create(CreateWorkItemRequest {
+                title: "the host's item".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("the host's own create");
+
+        for (name, args) in [
+            ("workgraph_get", json!({ "id": item.id.as_str() })),
+            ("workgraph_list", json!({})),
+            ("workgraph_ready", json!({})),
+            ("workgraph_snapshot", json!({})),
+            ("workgraph_events", json!({})),
+            ("workgraph_events", json!({ "exclude_own": false })),
+        ] {
+            let answered = try_call(&surface, Some(SESSION_A), name, args.clone()).await;
+            assert!(
+                answered.is_ok(),
+                "sqlite={sqlite}: {name} {args} depends on no caller and is answered: \
+                 {answered:?}"
+            );
+        }
+        assert_eq!(
+            members.0.load(Ordering::SeqCst),
+            0,
+            "sqlite={sqlite}: the host is not asked whose session it is for those reads"
+        );
+
+        for (name, args) in [
+            ("workgraph_create", json!({ "title": "a's item" })),
+            (
+                "workgraph_update",
+                json!({
+                    "id": item.id.as_str(),
+                    "expected_revision": item.revision,
+                    "title": "retitled",
+                }),
+            ),
+            ("workgraph_events", json!({ "exclude_own": true })),
+        ] {
+            let refused = try_call(&surface, Some(SESSION_A), name, args.clone()).await;
+            assert!(
+                refused.is_err(),
+                "sqlite={sqlite}: {name} {args} depends on the caller and is refused: \
+                 {refused:?}"
+            );
+        }
+        let events = events_of(&call(&surface, None, "workgraph_events", json!({})).await);
+        assert_eq!(
+            events.iter().map(told).collect::<Vec<_>>(),
+            vec![(
+                item.id.as_str().to_string(),
+                "created".to_string(),
+                "-".to_string()
+            )],
+            "sqlite={sqlite}: a refused write wrote nothing"
         );
     }
 }

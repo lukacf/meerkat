@@ -446,6 +446,24 @@ summary's text:
   write) is not carried.
 - Rust hosts read it typed with `CompactionHandover::of_summary_row`.
 
+### The notice that a compaction is near
+
+A compaction runs at a boundary before a model request, so the agent gets no
+turn in which to be asked for its handover. It is told beforehand instead. At
+a compaction check that does not compact, when a measure the trigger reads
+(the last answered request's input tokens, the history estimate, the
+projected input, or the request's bytes) has reached three quarters of its
+line, the model gets one system notice that names `memory_handover`. No second
+notice follows until a compaction has run; after it, the next turn that is
+close again is told again. An agent without the tool is told nothing, and a
+compaction a host asks for directly comes without the notice.
+
+The notice is a `Generic` system notice holding a runtime-notice block of
+category `compaction_near`. Its payload, which is stored and not sent to the
+model, records the tool and the boundary the notice was given at
+(`CompactionNearNotice`). A custom `Compactor` decides when a compaction is
+near with `compaction_is_near`; the default implementation never says so.
+
 The handover is the agent's note to itself within one session. Work other
 agents or people depend on belongs in WorkGraph or a schedule; the handover
 holds its id.

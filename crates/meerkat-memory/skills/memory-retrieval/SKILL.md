@@ -51,8 +51,11 @@ summary's prose. So:
 
 - Keep it current. Write it when you take on or settle an obligation, when a
   decision is made, when you are given an id you will need again, and when
-  your next action changes. A compaction is not announced: what you have not
-  written when it comes is only in the summary.
+  your next action changes.
+- You are told once when a compaction is near (a notice that names
+  `memory_handover`): bring your handover up to date then at the latest. A
+  host can also ask for a compaction at any time, without that notice: what
+  you have not written when it comes is only in the summary.
 - Where the summary and your handover disagree, the handover is what you
   wrote.
 - The handover is a note to yourself in this session. It is not shared work

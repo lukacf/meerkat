@@ -610,6 +610,16 @@ pub trait Compactor: Send + Sync {
     /// Check whether compaction should run given the current context.
     fn should_compact(&self, ctx: &CompactionContext) -> bool;
 
+    /// Whether a compaction is near: the context has grown close to where
+    /// [`Self::should_compact`] answers yes. The agent asks only at a check
+    /// that does not compact, and tells the model once per compaction cycle
+    /// (a notice of category [`COMPACTION_NEAR_NOTICE_CATEGORY`]) so that it
+    /// can write its handover while the turns it would write it from are
+    /// still in its context. The default never says so.
+    fn compaction_is_near(&self, _ctx: &CompactionContext) -> bool {
+        false
+    }
+
     /// Effective hard request-body cap for post-compaction fit checks.
     ///
     /// Custom compactors inherit the provider witness. Implementations with a
@@ -901,6 +911,44 @@ pub struct CompactionHandoverEdit {
     pub ids: Option<Vec<HandoverId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_actions: Option<Vec<String>>,
+}
+
+/// Category of the runtime notice that tells an agent a compaction is near
+/// (a `Generic` system notice holding a
+/// [`crate::types::SystemNoticeBlock::RuntimeNotice`] of this category, whose
+/// payload is a [`CompactionNearNotice`]).
+pub const COMPACTION_NEAR_NOTICE_CATEGORY: &str = "compaction_near";
+
+/// What the notice of a near compaction records beside its sentence: the
+/// tool the agent writes its handover with, and the session boundary the
+/// notice was given at. One notice is given per compaction cycle: a notice
+/// counts for the current cycle when its boundary is past the boundary of
+/// the session's last compaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionNearNotice {
+    /// Name of the handover tool.
+    pub handover_tool: String,
+    /// Session-scoped pre-LLM boundary index the notice was given at.
+    pub session_boundary_index: u64,
+}
+
+impl CompactionNearNotice {
+    /// The notice `message` is, when it is one.
+    pub fn of_notice(message: &Message) -> Option<Self> {
+        let Message::SystemNotice(notice) = message else {
+            return None;
+        };
+        notice.blocks.iter().find_map(|block| match block {
+            crate::types::SystemNoticeBlock::RuntimeNotice {
+                category,
+                payload: Some(payload),
+                ..
+            } if category == COMPACTION_NEAR_NOTICE_CATEGORY => {
+                serde_json::from_value(payload.clone()).ok()
+            }
+            _ => None,
+        })
+    }
 }
 
 /// What the handover tool answers an accepted call with, as structured data:

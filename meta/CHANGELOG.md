@@ -142,6 +142,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
 
+### Security
+
+- The dependency audit of Meta's feature sets passes again. `meta/deny.toml`
+  now ignores three informational notices that a crate has no maintainer,
+  each with a dated reason: RUSTSEC-2026-0543 (`chrono`), RUSTSEC-2026-0555
+  (`chrono-tz`) and RUSTSEC-2026-0542 (`humantime`). None reports a defect
+  and none has a patched version; Meta uses `chrono` for timestamps directly
+  and takes the other two through Meerkat's schedule, tools and core crates
+  and `object_store`. The root `deny.toml` records who uses each crate and
+  what would replace it. A vulnerability reported against any of the three
+  has its own advisory id and still fails the audit. `meta/deny.toml` also
+  ignores RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3, an arithmetic bug in
+  its AVX-512 backend) as not affecting Meta's builds: in that version the
+  backend is compiled only by a nightly compiler, and Meta builds on the
+  pinned stable toolchain. The ignore does not check the compiler: a build
+  with a nightly compiler compiles that backend, the reason does not cover
+  it, and such a build needs `--cfg curve25519_dalek_backend="serial"` (the
+  advisory's workaround for these versions). The entry states when it is to
+  be removed.
+
 ### Upgrade notes
 
 - A host that speaks JSON-RPC to the stdio gateway itself, never calls `meta/decisions/list`, and treats a notification it does not expect as an error now receives a `meta/decisions/notice` for each durable decision the runtime opens and for each one already open when it connects: ignore the notification, or read it. The sentence "a host that never lists decisions receives no notices" no longer holds. Hosts on the SDKs see no change unless they registered a notice handler.

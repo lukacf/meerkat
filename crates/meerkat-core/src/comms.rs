@@ -2646,6 +2646,12 @@ pub enum SessionCommsIdentityRoot {
     Unresolved(String),
 }
 
+mod brief;
+pub use brief::{
+    PEER_BRIEF_TOPIC_MAX_BYTES, PeerBrief, PeerBriefCause, PeerBriefDelivery, PeerBriefTopic,
+    PeerBriefTopicError,
+};
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {

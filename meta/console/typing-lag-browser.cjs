@@ -717,12 +717,16 @@ const FACT_QUIET_MS = 300;
 ///
 /// Resolves with the last reading and `held`: true once the turn was shown in
 /// view on every frame of a quiet window, false when FACT_BOUND_MS passed
-/// first. `trail` is what the readings said over time (each change of state
-/// with its time), so a failure says what happened and when.
+/// first, when frames stopped, or when a reading threw (`error`). `trail` is
+/// what the readings said over time (each change of state with its time; the
+/// first sixteen, `trailMore` counts the rest), so a failure says what
+/// happened and when. `everUnparked` is whether any frame read the turn as
+/// neither hidden nor parked.
 function turnShownInView(page, index) {
   return page.evaluate(({ index, boundMs, quietFrames, quietMs }) => new Promise((resolve) => {
     const read = () => {
       const body = document.querySelector(".conv__body");
+      if (!body) throw new Error("the transcript (.conv__body) is not in the page");
       const turn = document.querySelector(`.conv__body > [data-chat-turn-index="${index}"]`);
       const view = body.getBoundingClientRect();
       const box = turn ? turn.getBoundingClientRect() : null;
@@ -747,27 +751,38 @@ function turnShownInView(page, index) {
     };
     const started = performance.now();
     const trail = [];
+    let trailMore = 0;
     let frames = 0;
     let framesShown = 0;
+    let everUnparked = false;
     let quiet = 0;
     let quietSince = started;
     let lastRest = null;
     let last = null;
     let done = false;
-    const finish = (held, stopped) => {
+    // Never throws and always resolves: a reading that cannot be made is
+    // reported as that, with the last reading that was made, if any.
+    const finish = (held, { stopped = false, error = null } = {}) => {
       if (done) return;
       done = true;
-      resolve({ ...(last ?? read()), held, frames, framesShown, ms: Math.round(performance.now() - started), trail, framesStopped: Boolean(stopped) });
+      let reading = last;
+      if (!reading && !error) {
+        try { reading = read(); } catch (thrown) { error = String(thrown?.message ?? thrown); }
+      }
+      resolve({ ...(reading ?? { state: "unread" }), held, frames, framesShown, everUnparked, ms: Math.round(performance.now() - started), trail, trailMore, framesStopped: stopped, error });
     };
     const step = () => {
       if (done) return;
       const now = performance.now();
-      const reading = read();
+      let reading;
+      try { reading = read(); } catch (thrown) { return finish(false, { error: String(thrown?.message ?? thrown) }); }
       frames += 1;
       const ok = reading.state === "shown in view";
       if (ok) framesShown += 1;
+      if (reading.present && reading.hidden === null && reading.parkedSize === "") everUnparked = true;
       if (!last || last.state !== reading.state) {
         if (trail.length < 16) trail.push(`${Math.round(now - started)} ms: ${reading.state}`);
+        else trailMore += 1;
       }
       const rest = [reading.scrollTop, reading.scrollHeight, reading.turnsInDom, reading.turnsShown, reading.top, reading.bottom].join(" ");
       if (ok && rest === lastRest) quiet += 1;
@@ -780,19 +795,26 @@ function turnShownInView(page, index) {
     };
     requestAnimationFrame(step);
     // Frames can stop (a page that is not drawn): the wait still ends.
-    setTimeout(() => finish(false, true), boundMs + 2000);
+    setTimeout(() => finish(false, { stopped: true }), boundMs + 2000);
   }), { index, boundMs: FACT_BOUND_MS, quietFrames: FACT_QUIET_FRAMES, quietMs: FACT_QUIET_MS });
 }
 
-/// What a reading of turnShownInView that did not hold says: which of the
-/// things it can be, with the values measured.
+/// What a reading of turnShownInView that did not hold says. Each sentence is
+/// about the LAST reading (the trail tells what came before it), except
+/// "never mounted", which is said only when no frame read the turn unparked.
 function notShownInView(reading) {
-  const what = reading.state === "gone" ? "the turn is gone from the transcript"
-    : reading.state === "hidden" ? `the turn is hidden again (hidden="${reading.hidden}")`
-      : reading.state === "parked" ? `the window never mounted the turn (it is still parked at ${reading.parkedSize}; only this check's own removal of the attribute shows it)`
-        : reading.state === "out of view" ? `the turn is out of view (its box runs from ${reading.top} to ${reading.bottom} px, measured down from the transcript's top edge; the transcript is ${reading.viewHeight} px high)`
-          : "the turn is shown in view but the transcript never came to rest";
-  return `${what}; scrollTop ${reading.scrollTop}, scrollHeight ${reading.scrollHeight}, turns in the DOM ${reading.turnsInDom} (${reading.turnsShown} shown); shown in view on ${reading.framesShown} of ${reading.frames} frames read in ${reading.ms} ms${reading.framesStopped ? " (animation frames stopped)" : ""}; over time: ${reading.trail.join(", ")}`;
+  const last = reading.state === "unread" ? "no reading was made"
+    : reading.state === "gone" ? "at the last reading the turn is gone from the transcript"
+      : reading.state === "hidden" ? `at the last reading the turn is hidden again (hidden="${reading.hidden}")`
+        : reading.state === "parked" ? (reading.everUnparked
+          ? `at the last reading the turn is parked again (parked size ${reading.parkedSize}); only this check's own removal of the attribute shows it`
+          : `the window never mounted the turn: every frame read it parked (parked size ${reading.parkedSize}); only this check's own removal of the attribute shows it`)
+          : reading.state === "out of view" ? `at the last reading the turn is out of view (its box runs from ${reading.top} to ${reading.bottom} px, measured down from the transcript's top edge; the transcript is ${reading.viewHeight} px high)`
+            : `at the last reading the turn is shown in view, but it was not on every frame of a quiet window (${FACT_QUIET_FRAMES} frames in a row over at least ${FACT_QUIET_MS} ms, the transcript at rest) before the wait ended`;
+  const what = reading.error ? `reading the page failed (${reading.error}); ${last}` : last;
+  const measured = reading.state === "unread" ? "" : `; scrollTop ${reading.scrollTop}, scrollHeight ${reading.scrollHeight}, turns in the DOM ${reading.turnsInDom} (${reading.turnsShown} shown)`;
+  const more = reading.trailMore > 0 ? `, and ${reading.trailMore} later changes not listed` : "";
+  return `${what}${measured}; shown in view on ${reading.framesShown} of ${reading.frames} frames read in ${reading.ms} ms${reading.framesStopped ? " (animation frames stopped before the bound)" : ""}; over time: ${reading.trail.length ? reading.trail.join(", ") : "nothing read"}${more}`;
 }
 
 function transcriptState(page) {
@@ -936,17 +958,23 @@ async function findBand(windowed, oracle, turns) {
       const body = document.querySelector(".conv__body");
       const turn = document.querySelector(`.conv__body > [data-chat-turn-index="${index}"]`);
       const scrollHeight = body.scrollHeight;
+      // The mark the wait below tells a mounted turn from a parked one by,
+      // read while the turn is still parked.
+      const parkedSize = turn.style.getPropertyValue("contain-intrinsic-block-size");
       // What the browser does on a find match in a hidden="until-found" turn.
       turn.dispatchEvent(new Event("beforematch", { bubbles: true }));
       turn.removeAttribute("hidden");
       turn.scrollIntoView({ block: "center" });
-      return { scrollHeight };
+      return { scrollHeight, parkedSize };
     }, target);
+    // Without that mark on the parked turn the wait would take this check's
+    // own removal of the attribute for the window's mount.
+    if (before.parkedSize === "") return [...failures, `turns=${turns}: parked turn ${Number(target) + 1} carries no parked size (contain-intrinsic-block-size) before the find match, so this check cannot tell a turn the window mounted from one it only unhid itself`];
     // The fact, not a pause: how long the window takes to mount the turn and
     // the transcript to come to rest depends on the runner.
     const after = await turnShownInView(windowed, target);
-    if (process.env.EQUIVALENCE_DEBUG) process.stdout.write(`  find match in parked turn ${Number(target) + 1}: ${after.held ? "held" : "not held"} after ${after.frames} frames in ${after.ms} ms; over time: ${after.trail.join(", ")}\n`);
-    if (!after.held) failures.push(`turns=${turns}: a find match in parked turn ${Number(target) + 1} did not leave it shown in view within ${FACT_BOUND_MS} ms: ${notShownInView(after)}`);
+    if (process.env.EQUIVALENCE_DEBUG) process.stdout.write(`  find match in parked turn ${Number(target) + 1} (parked size ${before.parkedSize}): ${after.held ? "held" : "not held"} after ${after.frames} frames in ${after.ms} ms; over time: ${after.trail.join(", ")}${after.trailMore > 0 ? `, and ${after.trailMore} later changes not listed` : ""}\n`);
+    if (!after.held) failures.push(`turns=${turns}: a find match in parked turn ${Number(target) + 1} did not leave it shown in view (the wait ended after ${after.ms} ms; its bound is ${FACT_BOUND_MS} ms): ${notShownInView(after)}`);
     else if (Math.abs(after.scrollHeight - before.scrollHeight) > 0.5) failures.push(`turns=${turns}: revealing a parked turn changed the scroll height (${before.scrollHeight} to ${after.scrollHeight})`);
   }
   return failures;

@@ -263,6 +263,10 @@ pub enum InboundIdClaim {
 ///   discarded with no stop, retire or unregister, and the registration
 ///   loaded from the store in its place holds none of the records;
 /// - a process that restarts or dies;
+/// - the archive of a session that has no registration in the process: the
+///   retire runs on a registration loaded from the store for the archive,
+///   which holds none of the records, and that registration is removed
+///   again before the pass, which then sends nothing;
 /// - an input that a graceful unregister kept queued for the next start,
 ///   when that start ends it.
 ///

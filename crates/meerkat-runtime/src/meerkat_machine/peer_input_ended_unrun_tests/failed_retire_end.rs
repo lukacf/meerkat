@@ -6,6 +6,14 @@
 //! publication of the inputs it ended) can fail, and the first such failure
 //! is the retire's answer. The retirement stands all the same, so what it
 //! made owed is sent before that answer is returned.
+//!
+//! The row retires a registration that stands in the process, under an
+//! archive lease. A retire that archives a session with no registration in
+//! the process runs on one the archive loaded from the store, and removes
+//! it again before the pass when no step failed: the pass then finds no
+//! registration and sends nothing, and that registration holds no peer
+//! record. That is stated from the source alone, and the `unanswered_ends`
+//! module lists it.
 
 use super::session_ends::{interrupted_after_a_committed_round, record_left};
 use super::*;

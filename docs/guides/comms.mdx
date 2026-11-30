@@ -762,6 +762,10 @@ learned nothing about its input.
 - A sweep of a retired runtime whose durable step fails, or whose publication
   cannot be prepared, runs no pass: what is owed then is sent at the
   registration's next end, if one comes.
+- An archive of a session that has no registration in the process retires a
+  registration loaded from the store for the archive. It holds no record of
+  the peers the session's inputs came from, and it is removed again before
+  the pass, which then sends nothing.
 - Degraded reload. A registration that needs a durability reload is discarded
   with no stop, retire or unregister, and the senders of the inputs it had
   accepted read nothing: nothing is sent at the discard, and the registration

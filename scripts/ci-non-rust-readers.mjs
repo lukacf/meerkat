@@ -46,7 +46,7 @@ function normalize(path) {
 }
 
 // Validate the parsed JSON document and return the inventory model:
-//   { entries: [{ path, package, target, scope, tests, features, sources }],
+//   { entries: [{ path, package, target, scope, tests, features, sources, parts }],
 //     notReaders: [{ source, literal, why }] }
 // One entry per (path, reader). Throws on any malformed row, so a planner
 // that imports the inventory fails closed instead of selecting nothing.

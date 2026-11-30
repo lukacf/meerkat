@@ -63,7 +63,9 @@
 // UNIT_SPLIT_PACKAGES), those features with the split and part features of
 // each part the row states ("parts") or, without them, the planner places
 // the row in. Such a row is judged by its own tests: where one of its
-// sources defines a named test, only those definitions count. Every part
+// sources defines a named test, only those definitions count; where none
+// does, the one file of the target that defines it counts, and a name
+// several other files define is refused. Every part
 // row must compile at least one of the named tests: a row that selects no
 // test fails its job. Stated parts on any other row, or a part the split
 // does not have, fail too.
@@ -1394,18 +1396,27 @@ export function checkInventory(refs, inventory, model) {
     // of the same name in another module (an ungated one compiles in every
     // part) cannot stand in for a row placed in a part that compiles its own
     // test out. A named test none of the sources defines is read from every
-    // file of the target, as for a row that is not in parts.
+    // file of the target, as for a row that is not in parts; when several
+    // files define it, nothing says which one reads the row's file, and a
+    // part row would take whichever its part compiles: the row is refused.
     const ownFiles = new Set(placed?.parts ? row.sources.map((source) => resolve(root, source)) : []);
     let defined = true;
     for (const test of row.tests ?? []) {
       const files = targetFiles.get(`${row.package}\0${row.target}`) ?? [];
-      const sitesIn = (list) =>
-        list.flatMap((file) => {
+      const byFile = files
+        .map((file) => {
           const chains = model.files.get(file).get(row.package).gates.get(row.target) ?? [[]];
-          return fnCfgs(model.parse(file).tokens, test).flatMap((site) => chains.map((chain) => [...chain, ...site]));
-        });
-      const own = sitesIn(files.filter((file) => ownFiles.has(file)));
-      const sites = own.length > 0 ? own : sitesIn(files);
+          return [file, fnCfgs(model.parse(file).tokens, test).flatMap((site) => chains.map((chain) => [...chain, ...site]))];
+        })
+        .filter(([, found]) => found.length > 0);
+      const own = byFile.filter(([file]) => ownFiles.has(file)).flatMap(([, found]) => found);
+      if (placed?.parts && own.length === 0 && byFile.length > 1) {
+        const definers = byFile.map(([file]) => normalizePath(relative(root, file))).sort();
+        problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) names test ${test}, which none of its sources (${row.sources.join(", ")}) defines and ${definers.length} files of the target do (${definers.join(", ")}): a part row would run whichever of them its part compiles; name a test that one file defines`);
+        defined = false;
+        continue;
+      }
+      const sites = own.length > 0 ? own : byFile.flatMap(([, found]) => found);
       if (sites.length === 0) {
         problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) names test ${test}, which no file of that target defines`);
         defined = false;
@@ -1440,7 +1451,8 @@ export function checkInventory(refs, inventory, model) {
     if (placed?.parts && defined) {
       for (const build of builds) {
         if (build.selects > 0) continue;
-        problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) gets a row of part ${build.part} (${describe(build)}) for its sources (${row.sources.join(", ")}), and that part compiles none of its named tests (${row.tests.join(", ")}): the row would select no test of its own`);
+        const from = row.parts ? `as the row states` : `for its sources (${row.sources.join(", ")})`;
+        problems.push(`inventory row "${row.path}" (${row.package} ${row.target}) gets a row of part ${build.part} (${describe(build)}) ${from}, and that part compiles none of its named tests (${row.tests.join(", ")}): the row would select no test of its own`);
       }
     }
   }

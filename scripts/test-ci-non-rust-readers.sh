@@ -13,7 +13,9 @@
 #        part row that would select no test; a row may state its parts, and
 #        fails when a stated part compiles its own test out (another module's
 #        test of the same name does not stand in), when the split has no such
-#        part, and on a library whose tests do not compile in parts. In
+#        part, and on a library whose tests do not compile in parts; a part
+#        row fails when its sources define no test of its name and several
+#        other files do. In
 #        a scratch copy of the checkout, each from the clean tree: a new,
 #        unlisted reader target fails, naming its file and line; so does a
 #        reader in a support file a test target reaches only through
@@ -172,6 +174,14 @@ const hygienist = (doc) => {
 write("stated-wrong-part", (doc) => { hygienist(doc).parts = [1]; });
 write("stated-right-part", (doc) => { hygienist(doc).parts = [3]; });
 write("stated-part-beyond", (doc) => { hygienist(doc).parts = [4]; });
+// A row whose sources define no test of the name it gives, while several
+// other files of the library do: nothing says which of them reads the file.
+write("name-of-several-files", (doc) => {
+  const row = (doc.paths["meta/console/"] ?? []).find((candidate) => candidate.package === "meerkat-meta" && candidate.target === "lib");
+  if (!row) throw new Error("fixture: no meerkat-meta lib row for meta/console/");
+  if (row.sources.join() !== "meta/crates/meerkat-meta/src/mcp_apps_sandbox.rs") throw new Error("fixture: the Console row has other sources");
+  row.tests = ["embedded_prompt_matches_calibration_bundle"];
+});
 write("stated-on-unsplit", (doc) => {
   const rows = doc.paths["scripts/buildbuddy-bazel-poc"] ?? [];
   const row = rows.find((candidate) => candidate.package === "meerkat-integration-tests" && candidate.target === "lib" && candidate.tests?.length);
@@ -191,6 +201,12 @@ expect_red "stated part the split does not have" "${TEST_ROOT}/stated-part-beyon
 expect_red "stated parts on a library whose tests do not compile in parts" "${TEST_ROOT}/stated-on-unsplit.log" \
   '(meerkat-integration-tests lib) states parts, and the library tests of meerkat-integration-tests do not compile in parts' \
   node "$GUARD" --inventory "${TEST_ROOT}/stated-on-unsplit.json"
+# RED: a part row whose sources define no test of its name, which several
+# other files of the library define (one of them in a module every part
+# compiles): the row would run whichever its part compiles.
+expect_red "named test its sources do not define and several other files do" "${TEST_ROOT}/name-of-several-files.log" \
+  'names test embedded_prompt_matches_calibration_bundle, which none of its sources (meta/crates/meerkat-meta/src/mcp_apps_sandbox.rs) defines and 3 files of the target do' \
+  node "$GUARD" --inventory "${TEST_ROOT}/name-of-several-files.json"
 
 # RED: a new reader in a scratch copy. Clone the committed tree, overlay this
 # checkout's guard files (so an uncommitted guard is what runs), and add a

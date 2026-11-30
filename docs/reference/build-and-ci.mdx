@@ -468,9 +468,11 @@ names it (`reader_whole_library`: in the plan, its summary line and its
 GitHub output, and printed by the `CI gate` as a warning; none today). An
 inventory row may state its parts (`"parts": [2]`) where its sources' paths
 do not show them, such as a file that is the parent of gated modules of
-several parts. The guard judges a part row by the row's own tests (the
-definitions in its sources, where they hold one; another module's test of
-the same name does not stand in): it fails a named test that none of its
+several parts. The guard judges a part row by the row's own tests: where
+one of its sources defines a named test, only those definitions count, so
+another module's test of the same name does not stand in; where none does,
+the one file of the library that defines it counts, and a name several
+other files define is refused. It fails a named test that none of its
 part rows compiles and a part row that would select no test of its own.
 `scripts/affected-tests.mjs` prints the same part rows for a local run. The
 `integration` job

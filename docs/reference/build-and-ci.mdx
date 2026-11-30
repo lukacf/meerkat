@@ -458,7 +458,7 @@ path, such as a docs-only push) gets reader rows for the lib, bin and
 example targets. Such a row can build meerkat-meta's whole library test
 binary for the tests that read a file (`reader meta:lib`, for a push that
 changes only the Console's Vite configuration); the `integration` job
-gives a row that builds meerkat-meta the unit jobs' steps for it: 12 GiB of
+gives a row whose packages name meerkat-meta the unit jobs' steps for it: 12 GiB of
 swap before the build, one build job, and the memory readings after it. A
 reader whose features need live-provider credentials
 (`integration-real-tests`, `openai-live-e2e`) runs in no CI lane: the plan

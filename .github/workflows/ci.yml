@@ -2157,13 +2157,18 @@ jobs:
         env:
           HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
-      # The runner's size and 12 GiB of swap for a row that builds
+      # The runner's size and 12 GiB of swap for a row whose packages name
       # meerkat-meta (see main-unit, whose steps the unit job and this job
-      # copy). A reader row can build Meta's whole library test: a push that
-      # changes only a file Meta's library tests read plans no main-unit row
-      # for it, and this job's "reader meta:lib" row then compiles that
-      # binary for the tests that read the file. Main push 46356936382 lost
-      # that row's runner 82 minutes into the test step, without a log.
+      # copy; the copies keep that job's words, so a reader row's warnings
+      # speak of a unit row). A reader row can build Meta's whole library
+      # test: a push that changes only a file Meta's library tests read plans
+      # no main-unit row for it, and this job's "reader meta:lib" row then
+      # compiles that binary for the tests that read the file. Main push
+      # 46356936382 lost that row's runner 82 minutes into the test step,
+      # without a log. Not selected: a row that builds Meta's library only as
+      # a dependency of another package. Not carried: the unit jobs' choice
+      # of a runner for such a row (MEERKAT_CI_META_UNIT_RUNNER); this job
+      # keeps its runner.
       - name: Show the runner's size and add swap (meerkat-meta rows)
         if: ${{ contains(matrix.packages, '-p meerkat-meta') }}
         continue-on-error: true
@@ -2209,7 +2214,7 @@ jobs:
           PACKAGES: ${{ matrix.packages }}
           # A suite may name its test targets; otherwise every tests/*.rs one.
           TESTS: ${{ matrix.tests }}
-          # One build job for a row that builds meerkat-meta (see main-unit).
+          # One build job for a row whose packages name meerkat-meta (see main-unit).
           META_ROW: ${{ contains(matrix.packages, '-p meerkat-meta') }}
         run: |
           set -euo pipefail

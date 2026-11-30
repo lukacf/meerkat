@@ -62587,7 +62587,6 @@ async fn test_a_wired_peer_retiring_during_a_retirement_stage_does_not_fail_stop
 #[tokio::test]
 async fn test_retiring_member_is_not_routable_before_disposal_completes() {
     let (handle, service) = create_test_mob(sample_definition()).await;
-    service.set_archive_delay_ms(250);
 
     let mut spec = SpawnMemberSpec::new("worker", "w-1");
     spec.runtime_mode = Some(crate::MobRuntimeMode::TurnDriven);
@@ -62596,13 +62595,35 @@ async fn test_retiring_member_is_not_routable_before_disposal_completes() {
         .resolve_bridge_session_id(&AgentIdentity::from("w-1"))
         .await
         .expect("session-backed");
+    // The disposal is held at its session archive until this row has read
+    // the retiring member, so "before disposal completes" does not rest on
+    // how fast the host runs the reads below.
+    let archive_gate = Arc::new(TestRuntimeControlBarrier::new());
+    service
+        .retirement_archive_gates
+        .write()
+        .await
+        .insert(session_id.clone(), Arc::clone(&archive_gate));
 
     let retire_handle = {
         let handle = handle.clone();
         tokio::spawn(async move { handle.retire(AgentIdentity::from("w-1")).await })
     };
 
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    // The actor takes the retire command in its own time: wait for the
+    // machine-owned Retiring status the row asserts below.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !handle
+            .list_members_including_retiring()
+            .await
+            .iter()
+            .any(|entry| entry.status == crate::runtime::handle::MobMemberStatus::Retiring)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the retire command marks w-1 Retiring");
 
     let all_members = handle.list_all_members().await;
     assert_eq!(
@@ -62654,6 +62675,7 @@ async fn test_retiring_member_is_not_routable_before_disposal_completes() {
         "blocked turns must not reach the backing session"
     );
 
+    archive_gate.release_all();
     retire_handle
         .await
         .expect("retire join")

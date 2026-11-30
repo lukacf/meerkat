@@ -100,10 +100,12 @@ detached job's completion, does not restart it. In a governed realm one
 job-end wake starts one governed turn: its first request holds the durable
 record of the first of the agent's jobs that ended, and the ordinary notice
 of any other job that ended by then. If no turn comes of the first (its
-starter is no longer permitted), the next job that ended is handed over. If
-a wake is cut off between reserving such a turn and settling it, that place
-stays counted: the agent then has one job-end turn fewer until a later
-content input, and the limit is never exceeded.
+starter is no longer permitted), the next job that ended is handed over; the
+refused hand-over still takes one of the eight places. If a wake is cut off
+between reserving such a turn and settling it, or its runtime retires or
+stops there, that place stays counted until a content input that follows a
+later settled wake: until then the agent has one job-end turn fewer, and the
+limit is never exceeded.
 
 One ended job starts at most one job-end turn. In a governed realm that is
 kept by the host's delivery inbox: the job's end is one continuation, under

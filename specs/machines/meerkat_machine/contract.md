@@ -1600,6 +1600,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `tool_grant_open_names_are_gated`
 - `tool_grant_not_mounted_are_not_gated`
 - `tool_grant_ungated_servers_are_not_gated`
+- `starter_continuation_chain_is_within_its_bound`
+- `open_starter_turn_reservation_holds_a_place`
 
 ## Transitions
 ### `Initialize`

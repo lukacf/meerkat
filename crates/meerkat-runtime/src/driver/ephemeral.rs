@@ -6614,7 +6614,8 @@ impl EphemeralRuntimeDriver {
     /// Reserve a job-end turn that the retained-work carrier delivers
     /// (`ReserveStarterJobEndedTurn`): the machine applies the job-end
     /// continuation arm's bound and refuses while a run is in flight; the
-    /// caller, the feed wake, asks only for a quiescent driver. `Some`: the
+    /// caller, the feed wake, asks only after it found the driver quiescent
+    /// (in an earlier hold of the driver's lock). `Some`: the
     /// turn's place is reserved and the end may be handed over; the value
     /// is the reservation's serial, which its settle names (a reservation
     /// left open by a wake that never settled stays counted and can no

@@ -11188,6 +11188,19 @@ macro_rules! meerkat_catalog_machine_dsl {
                 !self.tool_grant_gated_servers.contains(server))
         }
 
+        // The job-end turn bound as facts of every state: the chain is
+        // never above its eight places, and an open reservation always
+        // holds a counted place (its not-committed settle always has one
+        // to give back).
+        invariant starter_continuation_chain_is_within_its_bound {
+            self.starter_continuation_chain <= 8
+        }
+
+        invariant open_starter_turn_reservation_holds_a_place {
+            self.starter_turn_reservation_open == false
+            || self.starter_continuation_chain > 0
+        }
+
 
         // =====================================================================
         // Direct transitions
@@ -29726,18 +29739,22 @@ macro_rules! meerkat_catalog_machine_dsl {
         transition ClassifyOperationStarterResumeRefused {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input ClassifyOperationStarterResume { operation_id }
+            // The negation of the admissible arm's three guards, written as
+            // the plain disjunction of their single negations: the
+            // same-trigger exclusivity contract refutes the pair case by
+            // case and has no rule for a negated conjunction.
             guard "no_retained_starter_or_end_taken" {
                 !self.op_starter_jobs.contains_key(operation_id)
-                || !(self.op_starter_work.get_copied(operation_id) == Some(StarterWorkKind::Retained))
-                || !((self.completion_feed_terminal_outcomes.get_copied(operation_id)
-                            == Some(OperationTerminalOutcomeKind::Completed)
-                        || self.completion_feed_terminal_outcomes.get_copied(operation_id)
-                            == Some(OperationTerminalOutcomeKind::Failed)
-                        || self.completion_feed_terminal_outcomes.get_copied(operation_id)
-                            == Some(OperationTerminalOutcomeKind::Cancelled))
-                    && self.completion_feed_sequences.contains_key(operation_id)
-                    && self.completion_feed_sequences.get_copied(operation_id).get("value")
-                        > self.completion_agent_applied_cursor)
+                || self.op_starter_work.get_copied(operation_id) != Some(StarterWorkKind::Retained)
+                || !(self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                || !self.completion_feed_sequences.contains_key(operation_id)
+                || !(self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor)
             }
             update {}
             to Idle
@@ -29897,8 +29914,9 @@ macro_rules! meerkat_catalog_machine_dsl {
         // and on `runtime_running`, the same raw fact its resolution is
         // given. They do not read whether an active turn boundary is
         // available, which the continuation arm also requires: the only
-        // caller is the feed wake, which asks under the driver's lock and
-        // only for a driver it found quiescent (no active turn boundary).
+        // caller is the feed wake, which found the driver quiescent (no
+        // active turn boundary) in an earlier hold of the driver's lock and
+        // reserves in a later one, both under the wake's authority guard.
         // The reserved place stays OPEN until the wake settles it, so the
         // chain never gives back the place of a turn that ran: a settle
         // takes back only the open place, and with nothing open no arm
@@ -29946,7 +29964,10 @@ macro_rules! meerkat_catalog_machine_dsl {
         // place is given back, so the attempt after a failed hand-over takes
         // the same place and not a second one. Two arms, so the answer is
         // which arm is enabled; with nothing open, or for another serial,
-        // none is.
+        // none is. Neither arm answers a retired or stopped runtime: one
+        // that retires or stops between a wake's reserve and its settle
+        // refuses the settle, so the place stays counted and the
+        // reservation open, as for a wake that was cut off.
         transition SettleStarterJobEndedTurnReservationKept {
             per_phase [Idle, Attached, Running]
             on input SettleStarterJobEndedTurnReservation { reservation, committed }

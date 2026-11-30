@@ -9987,6 +9987,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `tool_grant_ungated_servers_are_not_gated`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `starter_continuation_chain_is_within_its_bound`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `open_starter_turn_reservation_holds_a_place`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 
 <!-- GENERATED_COVERAGE_END -->

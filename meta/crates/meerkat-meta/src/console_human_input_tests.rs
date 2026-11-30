@@ -2950,11 +2950,20 @@ async fn a_peer_gateways_inject_checks_images_as_a_direct_send_to_the_member_doe
 /// A runtime with one turn-driven member, `desk`, whose model requests
 /// `client` records.
 async fn report_desk(state: &std::path::Path, client: RecordingClient) -> UnifiedRuntime {
-    let unified = Box::pin(
-        UnifiedRuntimeBuilder::default()
-            .definition(
-                MobDefinition::from_toml(&format!(
-                    r#"
+    report_desk_with(state, client, None).await
+}
+
+/// [`report_desk`], with a control listener on a loopback port that admits
+/// the callers of `grants` when given.
+async fn report_desk_with(
+    state: &std::path::Path,
+    client: RecordingClient,
+    grants: Option<crate::runtime::cross_mob_control::ControlGrantTable>,
+) -> UnifiedRuntime {
+    let mut builder = UnifiedRuntimeBuilder::default()
+        .definition(
+            MobDefinition::from_toml(&format!(
+                r#"
 [mob]
 id = "report-desk-{}"
 [profiles.desk]
@@ -2964,17 +2973,19 @@ runtime_mode = "turn_driven"
 [profiles.desk.tools]
 comms = true
 "#,
-                    uuid::Uuid::new_v4()
-                ))
-                .unwrap(),
-            )
-            .persistent_state(state)
-            .comms(true)
-            .default_llm_client(Arc::new(client))
-            .build(),
-    )
-    .await
-    .unwrap();
+                uuid::Uuid::new_v4()
+            ))
+            .unwrap(),
+        )
+        .persistent_state(state)
+        .comms(true)
+        .default_llm_client(Arc::new(client));
+    if let Some(grants) = grants {
+        builder = builder
+            .control_listen("tcp://127.0.0.1:0")
+            .control_grants(grants);
+    }
+    let unified = Box::pin(builder.build()).await.unwrap();
     unified
         .mob_handle()
         .spawn_spec(meerkat_mob::SpawnMemberSpec::from_wire(
@@ -3147,4 +3158,127 @@ async fn a_report_from_another_mob_names_its_source_kind_and_no_mob() {
         unified.mob_runtime().stop_runtime_delivery();
         stopped.unwrap();
     }
+}
+
+/// The source of a peer gateway's delivery is established from the
+/// receiving host's own contact directory and the key the caller's request
+/// verified under: a mob when exactly one contact pins that key, whichever
+/// mob the contact names, and unknown with its cause when no contact pins
+/// it or more than one does. The member's model reads the host row for it,
+/// the event carries the kind and the cause, and the caller's answer is the
+/// same bytes whether or not a contact pins its key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_through_a_peer_gateway_names_its_source_kind_by_the_hosts_contacts() {
+    const REPORT: &str = "status: green";
+    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let client = RecordingClient::new();
+    let (caller, grants) = granted_caller(&["desk"]);
+    let key = caller.pubkey_b64();
+    let other_key = crate::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let mut desk = report_desk_with(state.path(), client.clone(), Some(grants)).await;
+    let channel = control_channel_to(&mut desk, caller);
+    let contact = |mob: &str, key: &str| {
+        format!("\"{mob}\" = {{ transport = \"tcp://127.0.0.1:1\", pubkey = \"{key}\" }}\n")
+    };
+    let scenes = [
+        (
+            "one contact pins the caller's key",
+            contact("first-mob", &key),
+            "Report from another mob",
+            json!({ "kind": "mob" }),
+        ),
+        (
+            "one contact of another name pins the caller's key",
+            contact("second-mob", &key),
+            "Report from another mob",
+            json!({ "kind": "mob" }),
+        ),
+        (
+            "no contact pins the caller's key",
+            contact("first-mob", &other_key),
+            "Report from an unverified source",
+            json!({ "kind": "unknown", "cause": "key_not_pinned" }),
+        ),
+        (
+            "two contacts pin the caller's key",
+            format!(
+                "{}{}",
+                contact("first-mob", &key),
+                contact("second-mob", &key)
+            ),
+            "Report from an unverified source",
+            json!({ "kind": "unknown", "cause": "key_pinned_by_many_contacts" }),
+        ),
+    ];
+
+    let mut answers = Vec::new();
+    for (scene, contacts, row, _) in &scenes {
+        desk.set_contact_directory(
+            crate::contact_directory::ContactDirectory::from_toml(&format!("[mobs]\n{contacts}"))
+                .unwrap(),
+        );
+        let before = client.requests.lock().unwrap().len();
+        let answer = channel
+            .inject_message(
+                "desk",
+                serde_json::to_value(ContentInput::Text(REPORT.to_string())).unwrap(),
+            )
+            .await;
+        assert!(
+            answer.is_ok(),
+            "{scene}: the report is delivered: {answer:?}"
+        );
+        answers.push(format!("{answer:?}"));
+        let request = request_after(&client, before).await;
+        assert_eq!(
+            last_two_user_rows(&request),
+            [(true, (*row).to_string()), (false, REPORT.to_string())],
+            "{scene}: the member's model reads the host row right before the report"
+        );
+    }
+    assert!(
+        answers.iter().all(|answer| answer == &answers[0]),
+        "the caller's answer is the same bytes whether or not a contact pins its key: \
+         {answers:#?}"
+    );
+
+    desk.drain_mob_agent_events().await.unwrap();
+    let events: Vec<serde_json::Value> = desk
+        .module_events()
+        .await
+        .into_iter()
+        .filter(|envelope| {
+            matches!(
+                &envelope.event,
+                crate::types::UnifiedEvent::Agent { event_type, .. }
+                    if event_type == "cross_mob_report_received"
+            )
+        })
+        .map(|envelope| serde_json::to_value(&envelope.event).unwrap())
+        .collect();
+    assert_eq!(
+        events.len(),
+        scenes.len(),
+        "one event for each report: {events:#?}"
+    );
+    for (event, (scene, _, _, source)) in events.iter().zip(&scenes) {
+        assert_eq!(
+            event["payload"],
+            json!({ "type": "cross_mob_report_received", "source": source }),
+            "{scene}: {event:#}"
+        );
+        let event = event.to_string();
+        assert!(
+            !event.contains("first-mob") && !event.contains("second-mob"),
+            "{scene}: the event names no mob: {event}"
+        );
+    }
+    assert_eq!(
+        events[0].to_string(),
+        events[1].to_string(),
+        "the event is the same bytes whichever mob the pinning contact names"
+    );
+    let stopped = desk.mob_handle().stop().await;
+    desk.mob_runtime().stop_runtime_delivery();
+    stopped.unwrap();
 }

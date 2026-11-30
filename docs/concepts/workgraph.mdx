@@ -237,15 +237,23 @@ itself pursues the item, through a binding that is active or paused: it
 marks no record of the item, neither its own nor another pursuer's, so
 two pursuers of one item do not keep each other turning.
 
-The answer of such a write keeps three things apart. The write was made:
+The answer of such a write keeps four things apart. The write was made:
 every record of the item took the mark, or was left on purpose by the
 ledger's rules, as when the goal's own pursuer wrote. The write was valid
 and was not made, because its mark could not be: a record of the item, or
 the ledger's head, does not read, and a write that owes a mark is never
-committed without it. Or the store failed. When it is the commit call that
-fails, the answer is the store's error and whether the write and its mark
-were committed is not known: they went the same way, and the item read
-again tells which.
+committed without it. The write was refused or the store failed before
+the commit, and nothing was committed. Or the commit call itself failed:
+that answer is a type of its own and says that whether the write and its
+mark were committed is not known. They went the same way, and the item
+read again tells which; a caller neither reports the write as not made
+nor makes it again on that answer.
+
+One consequence: while the ledger's head does not read, every write that
+carries a writer through a store that holds a witness is refused as a
+mark that could not be made, until the head reads again. A write made
+through the methods that carry no writer is still made, and marks
+nothing.
 
 One limit follows from how the first two cases are told apart: the ledger
 reads the count of stage attempts and nothing else. A turn the runtime

@@ -168,11 +168,18 @@ them.
   ledger makes the ledger's mark for the write's named writer in the
   write's own transaction: a write that was answered is marked even when
   the process is killed right after the answer, at exactly the revision the
-  write made. The error has two variants: `Write(WorkGraphError)`, the
-  write's own refusal or a storage failure as the method without the suffix
-  answers it, and `MarkNotMade { binding_id, detail }`, a valid write that
-  was not committed because its mark could not be made (a weighing record
-  of the item, its binding or the ledger's head does not read). A mark the
+  write made. The error has three variants: `Write(WorkGraphError)`, the
+  write's own refusal or a storage failure before its commit call, as the
+  method without the suffix answers it; `MarkNotMade { binding_id,
+  detail }`, a valid write that was not committed because its mark could
+  not be made (a weighing record of the item, its binding or the ledger's
+  head does not read); and `CommitNotKnown { detail }`, the commit call of
+  the write's transaction failing, after which whether the write and its
+  mark were committed is not known: the item read again tells which, and a
+  caller neither reports the write as not made nor makes it again. While
+  the ledger's head does not read, every write that carries a mark through
+  a handle that holds a witness answers `MarkNotMade`; the methods without
+  the suffix still write. A mark the
   ledger's rules leave on purpose is no error: the write is made. A write
   whose named writer itself pursues the item, as the target of a binding
   of it that is active or paused, marks no record of the item. Each

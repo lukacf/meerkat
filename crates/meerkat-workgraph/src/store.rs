@@ -313,18 +313,26 @@ pub trait WorkGraphStore: Send + Sync {
     /// `update_item_cas` itself is this act with no
     /// mark: nothing is marked for it, and no ledger ever fails it.
     ///
-    /// The answer keeps three things apart. `Ok` is the write, made: every
-    /// weighing record of the item took the mark, or was left by the
-    /// ledger's machine on purpose. `AttentionMarkedWriteError::Write` is
-    /// the write's own refusal or a storage failure, as the method without
-    /// the suffix answers it. `AttentionMarkedWriteError::MarkNotMade` is a
-    /// valid write whose mark could not be made: it was not committed,
-    /// because a write that owes a mark is never committed without it.
+    /// The answer keeps four things apart. `Ok` is the write, made: every
+    /// weighing record of the item took the mark, or was left on purpose
+    /// (the writer itself pursues the item, or the ledger's machine has no
+    /// arm for the mark). `AttentionMarkedWriteError::Write` is the write's
+    /// own refusal or a storage failure before its commit call, as the
+    /// method without the suffix answers it: nothing was committed.
+    /// `AttentionMarkedWriteError::MarkNotMade` is a valid write whose mark
+    /// could not be made: it was not committed, because a write that owes
+    /// a mark is never committed without it. A ledger head that does not
+    /// read answers so for every write that carries a mark through a
+    /// handle that holds a witness, until it reads again; the methods
+    /// without the suffix still write.
     ///
-    /// When the transaction's commit call fails, the answer is
-    /// `Write(WorkGraphError::Store(..))` with the storage engine's text,
-    /// and whether the write and its mark were committed is not known:
-    /// they went the same way, and the item read again tells which.
+    /// `AttentionMarkedWriteError::CommitNotKnown` is the transaction's
+    /// commit call failing: whether the write and its mark were committed
+    /// is not known. They went the same way, and the item read again tells
+    /// which; a caller neither reports the write as not made nor makes it
+    /// again on that answer. The default below cannot tell that case
+    /// apart: a store with no ledger answers it as `Write`, as
+    /// `update_item_cas` answers it.
     ///
     /// The remaining item-moving method, `reconcile_child_join_atomically`,
     /// has no such sibling: its transaction stops every attention binding
@@ -3608,7 +3616,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         written_by: AttentionItemWriteMark,
     ) -> Result<WorkItem, AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
-        let mut mark_not_made = None;
+        let mut typed_answer = None;
         let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3658,14 +3666,20 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 // The transaction is let go with the write in it: a write
                 // that owes a mark is never committed without it.
                 let refused = WorkGraphError::Store(error.to_string());
-                mark_not_made = Some(error);
+                typed_answer = Some(error);
                 return Err(refused);
             }
-            tx.commit()
-                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            if let Err(error) = tx.commit() {
+                // Whether the write and its mark were committed is not known.
+                let detail = error.to_string();
+                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
+                    detail: detail.clone(),
+                });
+                return Err(WorkGraphError::Store(detail));
+            }
             Ok(item)
         });
-        attention_weighing::marked_write(written, mark_not_made)
+        attention_weighing::marked_write(written, typed_answer)
     }
 
     async fn claim_item_atomically(
@@ -3694,7 +3708,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         observed_at: DateTime<Utc>,
         written_by: AttentionItemWriteMark,
     ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
-        let mut mark_not_made = None;
+        let mut typed_answer = None;
         let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3789,14 +3803,20 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 // The transaction is let go with the write in it: a write
                 // that owes a mark is never committed without it.
                 let refused = WorkGraphError::Store(error.to_string());
-                mark_not_made = Some(error);
+                typed_answer = Some(error);
                 return Err(refused);
             }
-            tx.commit()
-                .map_err(|error| WorkGraphError::Store(error.to_string()))?;
+            if let Err(error) = tx.commit() {
+                // Whether the write and its mark were committed is not known.
+                let detail = error.to_string();
+                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
+                    detail: detail.clone(),
+                });
+                return Err(WorkGraphError::Store(detail));
+            }
             Ok(Some(item))
         });
-        attention_weighing::marked_write(written, mark_not_made)
+        attention_weighing::marked_write(written, typed_answer)
     }
 
     async fn observe_readiness_atomically(
@@ -3822,7 +3842,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         mut request: ObserveReadinessRequest,
         written_by: AttentionItemWriteMark,
     ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
-        let mut mark_not_made = None;
+        let mut typed_answer = None;
         let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3915,14 +3935,20 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 // The transaction is let go with the write in it: a write
                 // that owes a mark is never committed without it.
                 let refused = WorkGraphError::Store(error.to_string());
-                mark_not_made = Some(error);
+                typed_answer = Some(error);
                 return Err(refused);
             }
-            tx.commit()
-                .map_err(|error| WorkGraphError::Store(error.to_string()))?;
+            if let Err(error) = tx.commit() {
+                // Whether the write and its mark were committed is not known.
+                let detail = error.to_string();
+                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
+                    detail: detail.clone(),
+                });
+                return Err(WorkGraphError::Store(detail));
+            }
             Ok(Some(item))
         });
-        attention_weighing::marked_write(written, mark_not_made)
+        attention_weighing::marked_write(written, typed_answer)
     }
 
     async fn reconcile_child_join_atomically(
@@ -4614,7 +4640,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         written_by: AttentionItemWriteMark,
     ) -> Result<WorkItem, AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
-        let mut mark_not_made = None;
+        let mut typed_answer = None;
         let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -4694,14 +4720,20 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 // The transaction is let go with the write in it: a write
                 // that owes a mark is never committed without it.
                 let refused = WorkGraphError::Store(error.to_string());
-                mark_not_made = Some(error);
+                typed_answer = Some(error);
                 return Err(refused);
             }
-            tx.commit()
-                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            if let Err(error) = tx.commit() {
+                // Whether the write and its mark were committed is not known.
+                let detail = error.to_string();
+                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
+                    detail: detail.clone(),
+                });
+                return Err(WorkGraphError::Store(detail));
+            }
             Ok(item)
         });
-        attention_weighing::marked_write(written, mark_not_made)
+        attention_weighing::marked_write(written, typed_answer)
     }
 
     async fn get_attention(

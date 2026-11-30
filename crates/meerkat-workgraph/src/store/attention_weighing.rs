@@ -236,11 +236,12 @@ impl AttentionItemWriteMark {
     }
 }
 
-/// Why an item write that carries a mark for the weighing ledger was not
-/// made. Nothing was committed in either case: the write and its mark
-/// commit together or not at all.
+/// Why an item write that carries a mark for the weighing ledger did not
+/// answer `Ok`. The write and its mark commit together or not at all, so
+/// under `Write` and `MarkNotMade` nothing was committed; under
+/// `CommitNotKnown` whether both were committed is not known.
 ///
-/// A third answer is no error: the named writer itself pursues the item,
+/// A fourth answer is no error: the named writer itself pursues the item,
 /// so no record of it is marked; or the machine has no arm for the mark
 /// on a record (nobody is named on a started record, the binding is not
 /// active, the record is unresolved or of another epoch). That is a
@@ -249,13 +250,11 @@ impl AttentionItemWriteMark {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AttentionMarkedWriteError {
-    /// The item write itself was refused or failed, exactly as the method
-    /// without the suffix answers it: a stale revision, a missing item, a
-    /// refusal of the item's machine, a storage failure. A storage failure
-    /// while the mark was read or written is this as well. When the
-    /// failure is that of the transaction's commit call, whether the write
-    /// and its mark were committed is not known: they went the same way,
-    /// and the item read again tells which.
+    /// The item write itself was refused or failed before its commit
+    /// call, exactly as the method without the suffix answers it: a stale
+    /// revision, a missing item, a refusal of the item's machine, a
+    /// storage failure. A storage failure while the mark was read or
+    /// written is this as well. Nothing was committed.
     #[error(transparent)]
     Write(#[from] WorkGraphError),
     /// The write was valid, and whether it owes a mark could not be told
@@ -264,7 +263,10 @@ pub enum AttentionMarkedWriteError {
     /// made, because a write that owes a mark is never committed without
     /// it. It can be made again once the ledger reads, or through the
     /// method without the suffix, which marks nothing. `binding_id` is
-    /// `None` when the ledger's head is what does not read.
+    /// `None` when the ledger's head is what does not read: until the head
+    /// reads again every write that carries a mark through a handle that
+    /// holds a witness is answered so, and the methods without the suffix
+    /// still write.
     #[error(
         "the item write was not made: its mark for the attention weighing ledger could not be made (binding {binding_id:?}): {detail}"
     )]
@@ -272,14 +274,28 @@ pub enum AttentionMarkedWriteError {
         binding_id: Option<String>,
         detail: String,
     },
+    /// The commit call of the write's transaction failed. Whether the
+    /// write and its mark were committed is NOT known: the call can fail
+    /// after the transaction became durable as well as before. The two
+    /// went the same way, and the item read again tells which. A caller
+    /// neither reports the write as not made nor makes it again on this
+    /// answer. `detail` is the storage engine's text, for a log; it
+    /// decides nothing. The method without the suffix answers the same
+    /// failure as it always did, `WorkGraphError::Store` with that text.
+    #[error(
+        "the commit call of the item write failed and whether the write and its mark were committed is not known; read the item again: {detail}"
+    )]
+    CommitNotKnown { detail: String },
 }
 
 impl AttentionMarkedWriteError {
     /// The answer of the method without the suffix: such a write carries
-    /// no mark, so only the write's own error can reach it.
+    /// no mark, so the write's own error and its commit call's failure
+    /// are all that can reach it, each as that method always answered it.
     pub(super) fn into_write_error(self) -> WorkGraphError {
         match self {
             Self::Write(error) => error,
+            Self::CommitNotKnown { detail } => WorkGraphError::Store(detail),
             not_made @ Self::MarkNotMade { .. } => WorkGraphError::Store(not_made.to_string()),
         }
     }
@@ -292,15 +308,16 @@ impl AttentionMarkedWriteError {
     }
 }
 
-/// The answer of an item-moving transaction that may have been stopped by
-/// a mark it could not make: `not_made` when the transaction was let go
-/// for that reason, the transaction's own answer otherwise.
+/// The answer of an item-moving transaction that may have ended with a
+/// typed answer of its own: `typed` when the transaction was let go for a
+/// mark it could not make, or when its commit call failed; the
+/// transaction's own answer otherwise.
 pub(super) fn marked_write<T>(
     written: Result<T, WorkGraphError>,
-    not_made: Option<AttentionMarkedWriteError>,
+    typed: Option<AttentionMarkedWriteError>,
 ) -> Result<T, AttentionMarkedWriteError> {
-    match not_made {
-        Some(not_made) => Err(not_made),
+    match typed {
+        Some(typed) => Err(typed),
         None => written.map_err(AttentionMarkedWriteError::Write),
     }
 }
@@ -4066,10 +4083,11 @@ pub(super) fn initialize_in_creating_transaction(
 ///   unresolved record, nobody named on a started record). The write goes
 ///   on to its commit.
 /// - `MarkNotMade`: whether the write owes a mark could not be told, or
-///   the mark could not be recorded: the ledger's head does not read, a
-///   record of a binding that is not terminal does not read, a stored
-///   binding of the item does not decode or does not recover into the
-///   machine. The caller lets the transaction go: a write that owes a
+///   the mark could not be recorded: the ledger's head does not read
+///   (every write that carries a mark is then answered so until it reads
+///   again), a record of a binding that is not terminal does not read, a
+///   stored binding of the item does not decode or does not recover into
+///   the machine. The caller lets the transaction go: a write that owes a
 ///   mark is never committed without it.
 /// - `Write` with the store's error: reading or writing the ledger's rows
 ///   or the bindings failed in the storage engine. The caller lets the
@@ -17344,6 +17362,16 @@ pub(super) mod tests {
         fn handle_with_no_witness(&self) -> SqliteWorkGraphStore {
             SqliteWorkGraphStore::open(Self::path(&self.dir)).expect("open")
         }
+
+        /// The item as a second store object over the same file reads it:
+        /// a read that does not pass through the object that made a call.
+        async fn item_read_again(&self, item: &WorkItem) -> WorkItem {
+            self.handle_with_no_witness()
+                .get_item(&item.realm_id, &item.namespace, &item.id)
+                .await
+                .expect("the second store object's read")
+                .expect("the item")
+        }
     }
 
     /// A WRITE THAT WAS ANSWERED IS MARKED WHEN THE PROCESS DIES RIGHT AFTER
@@ -17834,11 +17862,14 @@ pub(super) mod tests {
     /// ANSWERS ARE THREE TYPES. Two bindings pursue one item. The record of
     /// the one that is read last is damaged in the file. A write that
     /// carries a mark is then answered `MarkNotMade` naming that binding,
-    /// and nothing of it is in the file: the item stands at its revision
-    /// and the other binding's record, which the same transaction had
+    /// and nothing of it is in the file: the item, read back by a second
+    /// store object, stands whole at its revision under its old name, and
+    /// the other binding's record, which the same transaction had
     /// already marked, is as it was. The plain method still makes the
     /// write: no ledger fails it. With the ledger's row table gone the
-    /// answer is the store's own error, a type apart. With the record put
+    /// answer is the store's own error, a type apart. A ledger head that
+    /// does not read answers `MarkNotMade` naming no binding, and the
+    /// plain method still writes. With the record put
     /// back the write is made and both records take the mark. A damaged
     /// record of a binding that was superseded owes no mark and fails no
     /// write.
@@ -17906,9 +17937,11 @@ pub(super) mod tests {
             ),
             "{not_made:?}"
         );
+        // Read back by a second store object over the file: the item stands
+        // at its revision under its old name, whole.
         assert_eq!(
-            scene.item(&item).await.revision,
-            item.revision,
+            scene.item_read_again(&item).await,
+            item,
             "the write was not made"
         );
         assert_eq!(
@@ -17949,10 +17982,47 @@ pub(super) mod tests {
             "{failed:?}"
         );
         assert_eq!(
-            broken.item(&broken_item).await.revision,
-            broken_item.revision,
+            broken.item_read_again(&broken_item).await,
+            broken_item,
             "the write was not made"
         );
+
+        // A ledger head that does not read refuses every write that carries
+        // a mark, naming no binding; the plain method still writes.
+        let headless = Durable::new(true);
+        let (head_item, _) = headless.goal("the head does not read").await;
+        headless
+            .raw()
+            .execute(
+                "UPDATE workgraph_attention_weighing_head SET epoch = 'not a number'",
+                [],
+            )
+            .expect("the head");
+        let refused = write_item_through(
+            headless.store.as_ref(),
+            ItemWriteSite::Update,
+            &head_item,
+            gate,
+            written_by(operator()),
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(AttentionMarkedWriteError::MarkNotMade {
+                    binding_id: None,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(headless.item_read_again(&head_item).await, head_item);
+        let (next, event) = renamed(&head_item);
+        headless
+            .store
+            .update_item_cas(next, head_item.revision, event)
+            .await
+            .expect("the plain write beside a head that does not read");
 
         // The record reads again: the write is made and both records take
         // the mark.
@@ -18106,6 +18176,93 @@ pub(super) mod tests {
             item = written;
         }
         assert_eq!(answered_for[0] + answered_for[1], 24);
+    }
+
+    /// A COMMIT CALL THAT FAILS IS ANSWERED "NOT KNOWN", A TYPE APART FROM A
+    /// REFUSAL AND FROM A STORAGE FAILURE BEFORE THE COMMIT. The engine is
+    /// made to refuse the commit call by means the store's own connection
+    /// allows and with nothing added to the store: this row's file gets a
+    /// deferred foreign key that every update of an item violates, which
+    /// the engine checks at the commit call and nowhere before it. The
+    /// write that carries a mark is answered `CommitNotKnown`; the plain
+    /// method answers the store's error as it always did. The answer says
+    /// that what became of the write is not known, and the item read again
+    /// tells
+    /// which: here the engine committed nothing, and a second store object
+    /// reads the item whole at its revision under its old name and the
+    /// record with no mark, so the write and its mark went the same way.
+    /// With the refusal gone the same write is made and marked.
+    #[tokio::test]
+    async fn attention_item_write_whose_commit_call_fails_is_answered_not_known() {
+        let scene = Durable::new(true);
+        let gate = Utc::now() + Duration::hours(1);
+        let (item, binding) = scene.goal("the commit call fails").await;
+        let item = scene.start_a_turn(&binding, &item).await;
+        let rows = scene.ledger_rows();
+        scene
+            .raw()
+            .execute_batch(
+                "CREATE TABLE row_commit_parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE row_commit_child (
+                     parent INTEGER NOT NULL REFERENCES row_commit_parent (id)
+                         DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER row_commit_refused AFTER UPDATE ON workgraph_items
+                 BEGIN
+                     INSERT INTO row_commit_child (parent) VALUES (1);
+                 END;",
+            )
+            .expect("the refusal of the commit call");
+
+        let answer = write_item_through(
+            scene.store.as_ref(),
+            ItemWriteSite::Update,
+            &item,
+            gate,
+            written_by(operator()),
+        )
+        .await;
+        assert!(
+            matches!(
+                answer,
+                Err(AttentionMarkedWriteError::CommitNotKnown { .. })
+            ),
+            "{answer:?}"
+        );
+        let (next, event) = renamed(&item);
+        let plain = scene
+            .store
+            .update_item_cas(next, item.revision, event)
+            .await;
+        assert!(
+            matches!(plain, Err(WorkGraphError::Store(_))),
+            "the plain method answers the store's error: {plain:?}"
+        );
+
+        // The item read again tells which.
+        assert_eq!(scene.item_read_again(&item).await, item);
+        assert_eq!(
+            scene.ledger_rows(),
+            rows,
+            "the mark went the way of the write"
+        );
+
+        scene
+            .raw()
+            .execute_batch("DROP TRIGGER row_commit_refused;")
+            .expect("the refusal is gone");
+        let written = write_item_through(
+            scene.store.as_ref(),
+            ItemWriteSite::Update,
+            &item,
+            gate,
+            written_by(operator()),
+        )
+        .await
+        .expect("the write");
+        let row = scene.row(&binding).expect("row");
+        assert_eq!(row.weighing.marked_item_revision, written.revision);
+        assert_eq!(row.marked_by, Some(operator()));
+        assert_eq!(scene.item_read_again(&item).await, written);
     }
 
     /// A WRITE BY A MEMBER THAT ITSELF PURSUES THE ITEM MARKS NO RECORD OF IT.

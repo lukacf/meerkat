@@ -9,15 +9,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use meerkat_core::types::ToolCallView;
 use meerkat_core::{AgentToolDispatcher, SessionId, ToolDispatchContext};
 use serde_json::{Value, json};
 
-use crate::types::{ObserveReadinessRequest, WorkOwnerKey};
+use crate::types::{
+    AttentionListRequest, ClaimWorkItemRequest, ObserveReadinessRequest, WorkAttentionBinding,
+    WorkAttentionBindingId, WorkEdge, WorkGraphEvent, WorkItem, WorkItemFilter, WorkItemId,
+    WorkNamespace, WorkOwnerKey,
+};
 use crate::{
     AttentionTargetRealmResolver, CreateWorkItemRequest, MemoryWorkGraphStore,
-    SqliteWorkGraphStore, WorkGraphError, WorkGraphService, WorkGraphStore, WorkGraphToolSurface,
+    SqliteWorkGraphStore, WorkGraphError, WorkGraphEventFilter, WorkGraphNamespaceRead,
+    WorkGraphService, WorkGraphStore, WorkGraphStoreKind, WorkGraphToolSurface,
 };
 
 const MOB: &str = "feed-mob";
@@ -789,4 +794,440 @@ async fn an_event_the_store_builds_names_the_bound_caller() {
             "sqlite={sqlite}: the observation names the bound caller: {observation}"
         );
     }
+}
+
+/// A store as an implementer outside this crate wrote it against the last
+/// release: it overrides the three transitions a store builds events for,
+/// with the signatures that release has, and nothing newer. It keeps its
+/// items in a bundled memory store and counts the calls of its overrides.
+struct ReleasedStyleStore {
+    inner: MemoryWorkGraphStore,
+    claims: AtomicUsize,
+    observations: AtomicUsize,
+    joins: AtomicUsize,
+}
+
+impl ReleasedStyleStore {
+    fn new() -> Self {
+        Self {
+            inner: MemoryWorkGraphStore::new(),
+            claims: AtomicUsize::new(0),
+            observations: AtomicUsize::new(0),
+            joins: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl WorkGraphStore for ReleasedStyleStore {
+    fn kind(&self) -> WorkGraphStoreKind {
+        WorkGraphStoreKind::Custom
+    }
+
+    async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, WorkGraphError> {
+        self.inner.get_store_time_utc().await
+    }
+
+    async fn insert_item(
+        &self,
+        item: WorkItem,
+        event: WorkGraphEvent,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.inner.insert_item(item, event).await
+    }
+
+    async fn update_item_cas(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.inner
+            .update_item_cas(item, expected_previous_revision, event)
+            .await
+    }
+
+    async fn claim_item_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        request: ClaimWorkItemRequest,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.claims.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .claim_item_atomically(realm_id, namespace, request, observed_at)
+            .await
+    }
+
+    async fn observe_readiness_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        request: ObserveReadinessRequest,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.observations.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .observe_readiness_atomically(realm_id, namespace, request)
+            .await
+    }
+
+    async fn reconcile_child_join_atomically(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        parent_id: &WorkItemId,
+        expected_revision: u64,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.joins.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .reconcile_child_join_atomically(
+                realm_id,
+                namespace,
+                parent_id,
+                expected_revision,
+                observed_at,
+            )
+            .await
+    }
+
+    async fn update_item_and_attention_cas(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        item_event: WorkGraphEvent,
+        attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.inner
+            .update_item_and_attention_cas(
+                item,
+                expected_previous_revision,
+                item_event,
+                attention_updates,
+            )
+            .await
+    }
+
+    async fn get_item(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<Option<WorkItem>, WorkGraphError> {
+        self.inner.get_item(realm_id, namespace, id).await
+    }
+
+    async fn list_items(&self, filter: WorkItemFilter) -> Result<Vec<WorkItem>, WorkGraphError> {
+        self.inner.list_items(filter).await
+    }
+
+    async fn read_namespace_graph(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<(DateTime<Utc>, Vec<WorkItem>, Vec<WorkEdge>), WorkGraphError> {
+        self.inner.read_namespace_graph(realm_id, namespace).await
+    }
+
+    async fn read_namespace_snapshot(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<WorkGraphNamespaceRead, WorkGraphError> {
+        self.inner
+            .read_namespace_snapshot(realm_id, namespace)
+            .await
+    }
+
+    async fn insert_goal(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.inner
+            .insert_goal(item, item_event, attention, attention_event)
+            .await
+    }
+
+    async fn update_attention_cas(
+        &self,
+        attention: WorkAttentionBinding,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+    ) -> Result<WorkAttentionBinding, WorkGraphError> {
+        self.inner
+            .update_attention_cas(attention, expected_previous_revision, event)
+            .await
+    }
+
+    async fn get_attention(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+    ) -> Result<Option<WorkAttentionBinding>, WorkGraphError> {
+        self.inner
+            .get_attention(realm_id, namespace, binding_id)
+            .await
+    }
+
+    async fn list_attention(
+        &self,
+        filter: AttentionListRequest,
+    ) -> Result<Vec<WorkAttentionBinding>, WorkGraphError> {
+        self.inner.list_attention(filter).await
+    }
+
+    async fn list_attention_matching_bounded(
+        &self,
+        filter: AttentionListRequest,
+        observed_at: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<WorkAttentionBinding>, WorkGraphError> {
+        self.inner
+            .list_attention_matching_bounded(filter, observed_at, limit)
+            .await
+    }
+
+    async fn insert_edge(
+        &self,
+        edge: WorkEdge,
+        event: WorkGraphEvent,
+    ) -> Result<WorkEdge, WorkGraphError> {
+        self.inner.insert_edge(edge, event).await
+    }
+
+    async fn insert_edge_validated(
+        &self,
+        edge: WorkEdge,
+        event: WorkGraphEvent,
+    ) -> Result<WorkEdge, WorkGraphError> {
+        self.inner.insert_edge_validated(edge, event).await
+    }
+
+    async fn list_edges(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<Vec<WorkEdge>, WorkGraphError> {
+        self.inner.list_edges(realm_id, namespace).await
+    }
+
+    async fn list_events(
+        &self,
+        filter: WorkGraphEventFilter,
+    ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
+        self.inner.list_events(filter).await
+    }
+}
+
+/// A store written against the released methods compiles as it stands and
+/// still serves: a claim, a parent's end and a readiness observation made
+/// through the service reach its own overrides. Such a store names no actor
+/// on the events those three build (an event the service builds still names
+/// its writer), it says so, and a feed without the caller's own events is
+/// refused on it: it is never answered with those events left in.
+#[tokio::test]
+async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_its_events() {
+    let store = Arc::new(ReleasedStyleStore::new());
+    let members = Members(BTreeMap::from([
+        (SESSION_A.to_string(), member("a")),
+        (SESSION_B.to_string(), member("b")),
+    ]));
+    let service =
+        WorkGraphService::new(store.clone()).with_attention_realm_resolver(Arc::new(members));
+    let surface = WorkGraphToolSurface::new(service.clone());
+    let a = key_json(&member("a"));
+    let b = key_json(&member("b"));
+    assert!(
+        !store.records_event_actors(),
+        "a store that overrides none of the newer methods says it names no actor"
+    );
+
+    // A claim reaches the store's own override.
+    let created = call(
+        &surface,
+        Some(SESSION_A),
+        "workgraph_create",
+        json!({ "title": "a's item" }),
+    )
+    .await;
+    let claimed = call(
+        &surface,
+        Some(SESSION_A),
+        "workgraph_claim",
+        json!({
+            "id": item_id(&created),
+            "expected_revision": revision(&created),
+            "owner": { "key": a },
+        }),
+    )
+    .await;
+    assert_eq!(
+        claimed["item"]["owner"]["key"], a,
+        "the claim is served: {claimed}"
+    );
+    assert_eq!(
+        store.claims.load(Ordering::SeqCst),
+        1,
+        "the claim reached the store's own override"
+    );
+
+    // A parent's end reaches the store's own override.
+    let parent = call(
+        &surface,
+        Some(SESSION_A),
+        "workgraph_create",
+        json!({ "title": "a's parent", "failed_child_join_policy": "propagate" }),
+    )
+    .await;
+    let parent_id = item_id(&parent);
+    let child = call(
+        &surface,
+        Some(SESSION_B),
+        "workgraph_create",
+        json!({ "title": "b's child" }),
+    )
+    .await;
+    let child_id = item_id(&child);
+    call(
+        &surface,
+        Some(SESSION_B),
+        "workgraph_link",
+        json!({ "kind": "parent", "from_id": child_id, "to_id": parent_id }),
+    )
+    .await;
+    let child_now = call(
+        &surface,
+        Some(SESSION_B),
+        "workgraph_get",
+        json!({ "id": child_id }),
+    )
+    .await;
+    call(
+        &surface,
+        Some(SESSION_B),
+        "workgraph_close",
+        json!({
+            "id": child_id,
+            "expected_revision": revision(&child_now),
+            "status": "failed",
+        }),
+    )
+    .await;
+    let parent_now = call(
+        &surface,
+        Some(SESSION_B),
+        "workgraph_get",
+        json!({ "id": parent_id }),
+    )
+    .await;
+    let ended = call(
+        &surface,
+        Some(SESSION_B),
+        "workgraph_claim",
+        json!({
+            "id": parent_id,
+            "expected_revision": revision(&parent_now),
+            "owner": { "key": b },
+        }),
+    )
+    .await;
+    assert_eq!(
+        ended["item"]["status"],
+        json!("failed"),
+        "the failed child ends its parent: {ended}"
+    );
+    assert_eq!(
+        store.joins.load(Ordering::SeqCst),
+        1,
+        "the parent's end reached the store's own override"
+    );
+
+    // A readiness observation reaches the store's own override.
+    let observed_at = Utc::now() + Duration::hours(1);
+    let gated = service
+        .create(CreateWorkItemRequest {
+            title: "a time-gated item".to_string(),
+            not_before: Some(observed_at),
+            ..Default::default()
+        })
+        .await
+        .expect("the host's time-gated item");
+    service
+        .for_caller(member("b"))
+        .await
+        .expect("a service value bound to b")
+        .observe_readiness(ObserveReadinessRequest {
+            id: gated.id.clone(),
+            realm_id: None,
+            namespace: None,
+            expected_revision: gated.revision,
+            observed_at,
+        })
+        .await
+        .expect("the readiness observation");
+    assert_eq!(
+        store.observations.load(Ordering::SeqCst),
+        1,
+        "the observation reached the store's own override"
+    );
+
+    // The events the service builds name their writer; the ones this store
+    // builds name nobody.
+    let events = events_of(&call(&surface, None, "workgraph_events", json!({})).await);
+    let told_all = || events.iter().map(told).collect::<Vec<_>>();
+    let of_kind = |kind: &str| {
+        events
+            .iter()
+            .filter(|event| event["kind"] == json!(kind))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        of_kind("created").iter().any(|event| event["actor"] == a),
+        "a create the service built names its writer: {:?}",
+        told_all()
+    );
+    for kind in ["claimed", "readiness_observed"] {
+        let built = of_kind(kind);
+        assert_eq!(built.len(), 1, "one {kind} event: {:?}", told_all());
+        assert!(
+            built[0].get("actor").is_none(),
+            "the {kind} event this store built names no actor: {}",
+            built[0]
+        );
+    }
+    let ending = events
+        .iter()
+        .rev()
+        .find(|event| event["item_id"].as_str() == Some(parent_id.as_str()))
+        .unwrap_or_else(|| panic!("the parent has events: {:?}", told_all()));
+    assert_eq!(ending["kind"], json!("closed"), "{ending}");
+    assert!(
+        ending.get("actor").is_none(),
+        "the parent's end this store built names no actor: {ending}"
+    );
+
+    // Leaving out the caller's own events needs every event to name its
+    // writer: on this store the request is refused, not answered unfiltered.
+    let refused = try_call(
+        &surface,
+        Some(SESSION_A),
+        "workgraph_events",
+        json!({ "exclude_own": true }),
+    )
+    .await;
+    let refusal = refused.expect_err("exclude_own is refused on a store that names no actor");
+    assert!(
+        refusal.contains("does not support this operation"),
+        "the refusal is the store's typed one: {refusal}"
+    );
+    let plain = try_call(&surface, Some(SESSION_A), "workgraph_events", json!({})).await;
+    assert!(
+        plain.is_ok(),
+        "the same read without exclude_own is answered: {plain:?}"
+    );
 }

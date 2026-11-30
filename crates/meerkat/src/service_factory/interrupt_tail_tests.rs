@@ -70,13 +70,13 @@ pub(super) struct ScriptedModel {
     /// When armed, the next `probe` call holds until the test releases it.
     tool_gate_armed: std::sync::atomic::AtomicBool,
     pub(super) tool_entered: Semaphore,
-    tool_release: Semaphore,
+    pub(super) tool_release: Semaphore,
     /// Builds the builder refuses, from the next one on: a session whose
     /// agent build fails is refused by its materialization.
     refused_builds: AtomicUsize,
     /// The turn-boundary state of the agent the builder built last: the
     /// session's live agent.
-    boundary: StdMutex<Option<meerkat_core::TransientTurnContextStateHandle>>,
+    pub(super) boundary: StdMutex<Option<meerkat_core::TransientTurnContextStateHandle>>,
 }
 
 impl ScriptedModel {

@@ -53700,7 +53700,7 @@
         "type": "boolean"
       },
       "exclude_own": {
-        "description": "Leave out the events the caller itself wrote. The caller is the one\nthe host bound to the service ([`crate::WorkGraphService::caller`]);\na service value with no caller refuses the request.",
+        "description": "Leave out the events the caller itself wrote. The caller is the one\nthe host bound to the service that reads; a service with no bound\ncaller refuses the request.",
         "type": "boolean"
       },
       "labels": {

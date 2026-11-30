@@ -69,8 +69,8 @@ pub struct WorkGraphEventFilter {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub labels: BTreeSet<String>,
     /// Leave out the events the caller itself wrote. The caller is the one
-    /// the host bound to the service ([`crate::WorkGraphService::caller`]);
-    /// a service value with no caller refuses the request.
+    /// the host bound to the service that reads; a service with no bound
+    /// caller refuses the request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclude_own: bool,
     /// The actor whose events are left out. Never read from a request: the
@@ -5507,7 +5507,7 @@ fn sqlite_feed_filter_clauses(
     params: &mut Vec<Box<dyn rusqlite::ToSql>>,
 ) -> Result<(), WorkGraphError> {
     if let Some(excluded) = &filter.exclude_actor {
-        let kind = serde_json::to_value(&excluded.kind)
+        let kind = serde_json::to_value(excluded.kind)
             .ok()
             .and_then(|kind| kind.as_str().map(str::to_string))
             .ok_or_else(|| {

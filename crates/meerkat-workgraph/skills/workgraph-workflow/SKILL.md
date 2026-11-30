@@ -88,6 +88,16 @@ scratch space and not semantic memory.
   the previous page's `next_after_seq`.
 - Use `workgraph_events` for audit history and `workgraph_snapshot` for a
   graph-wide view. Do not reconstruct either from peer chat or task lists.
+- An event's `actor` is the caller that wrote it, as the host knows it: a
+  member's key, or a session's key. An event with no `actor` was written with
+  no caller known to the host; treat it as nobody's own. To follow what
+  others changed since a sequence number, call `workgraph_events` with
+  `after_seq` and `exclude_own: true`: your own events are left out and
+  events with no actor are kept. `labels` on `workgraph_events` keeps only
+  the events of items that carried every listed label when the event was
+  written, so an item relabelled later keeps its earlier events under the
+  old label. An event with no item (a link, an attention change) is in no
+  label's feed.
 - `workgraph_policy_escalate` and `workgraph_attention_reassign` are available
   only with a runtime-bound attention authority. Their absence on an unscoped
   surface is intentional.

@@ -227436,7 +227436,7 @@
                 "type": "null"
               }
             ],
-            "description": "The host's key of the caller whose call wrote this event: a mob\nmember's key for a member's session, a session key for a session that\nis no member's. The service sets it from the caller the host bound to\nit, never from a request. Absent on an event written with no caller\nbound and on every event written before this member existed: such an\nevent is nobody's own."
+            "description": "The host's key of the caller whose call wrote this event: a mob\nmember's key for a member's session, a session key for a session that\nis no member's. It comes from the caller the host bound to the\nwriting service, never from a request. Absent on an event written\nwith no caller bound and on every event an earlier release wrote:\nsuch an event is nobody's own."
           },
           "at": {
             "format": "date-time",

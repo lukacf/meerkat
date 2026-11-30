@@ -242,6 +242,28 @@ Events may carry typed `item_ready`, `lease_expired`, and
 with the mutation that proved it. WorkGraph is a ledger, not a timer: Schedule
 owns recurring readiness and lease-expiry sweeps.
 
+An event also names its `actor`: the caller whose call wrote it, as the host
+knows it. For a tool call this is the member whose session made the call, or
+the session's own key when the session is no member's. It is never taken from
+the call's arguments. An event written with no caller known to the host (a
+host's own service call, a call with no runtime identity, every event an
+earlier release wrote) has no `actor` and is nobody's own.
+
+`workgraph_events` reads the feed after a sequence number and can narrow it:
+
+```json
+{ "after_seq": 412, "exclude_own": true, "labels": ["release"] }
+```
+
+- `exclude_own` leaves out the events the caller itself wrote and keeps the
+  ones with no actor. A surface with no caller bound by the host refuses it.
+- `labels` keeps the events of items that carried every listed label when
+  the event was written. An item relabelled later keeps its earlier events
+  under the old label; an event with no item is in no label's feed.
+
+Both are applied inside the read: a page that says `truncated: true` is full,
+and `next_after_seq` continues it.
+
 For long execution, keep the ownership split. A durable job owns attempts and
 results. When composed by a host, `JobTerminalEvidenceProjector` adds typed
 terminal evidence only; it does not request closure. An authorized host or

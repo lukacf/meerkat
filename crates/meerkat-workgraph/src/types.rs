@@ -1671,10 +1671,10 @@ pub struct WorkGraphEvent {
     pub facts: Vec<WorkGraphFact>,
     /// The host's key of the caller whose call wrote this event: a mob
     /// member's key for a member's session, a session key for a session that
-    /// is no member's. The service sets it from the caller the host bound to
-    /// it, never from a request. Absent on an event written with no caller
-    /// bound and on every event written before this member existed: such an
-    /// event is nobody's own.
+    /// is no member's. It comes from the caller the host bound to the
+    /// writing service, never from a request. Absent on an event written
+    /// with no caller bound and on every event an earlier release wrote:
+    /// such an event is nobody's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<WorkOwnerKey>,
 }

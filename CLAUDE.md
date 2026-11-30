@@ -885,9 +885,14 @@ and its CI must be green before a release tag (`require_ci_green`):
   features (`reader meta:lib part 1 of 3`); a reader with no named tests
   becomes the unit lane's own part rows; a source outside the library's
   source directory keeps the whole binary and the plan names it
-  (`reader_whole_library`, also in the summary line; the lanes self-test
-  pins the count at 0). The guard fails a named test none of its part rows
-  compiles and a part row that would select no test. A row of this lane
+  (`reader_whole_library`: in the plan, its summary line and its GitHub
+  output, and printed by the gate as a warning; the lanes self-test
+  pins the count at 0). An inventory row may state its parts (`parts`)
+  where its sources' paths do not show them. The guard judges a part row
+  by the row's own tests (the definitions in its sources, where they hold
+  one): it fails a named test none of its part rows compiles and a part
+  row that would select no test of its own. `scripts/affected-tests.mjs`
+  prints the same part rows for a local run. A row of this lane
   whose packages name meerkat-meta
   gets the unit jobs' steps for such a row: swap before the build, one
   build job, the memory readings after it. In-crate documentation the

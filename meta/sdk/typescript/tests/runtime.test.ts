@@ -2413,6 +2413,46 @@ describe("MobHandle.updateAgentMemory()", () => {
     });
     assert.equal(result.memoryId, "mem-2");
     assert.equal(result.supersedes, "mem-1");
+    assert.equal(result.recordId, undefined);
+  });
+
+  it("names a record by recordId and reads the record id an answer carries", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({
+      memory_id: "mem-3",
+      supersedes: "mem-2",
+      record_id: "mem-1",
+    }));
+
+    const result = await handle.updateAgentMemory("identity:desk", null, {
+      recordId: "mem-1",
+      title: "School pickup",
+      body: "Pickup moved to 15:30.",
+    });
+
+    assert.deepEqual(calls[0].params, {
+      identity: "identity:desk",
+      record_id: "mem-1",
+      title: "School pickup",
+      body: "Pickup moved to 15:30.",
+    });
+    assert.equal(result.memoryId, "mem-3");
+    assert.equal(result.supersedes, "mem-2");
+    assert.equal(result.recordId, "mem-1");
+
+    setResponse(() => ({ memory_id: "mem-3", deleted: true, record_id: "mem-1" }));
+    const forgotten = await handle.forgetAgentMemory("identity:desk", null, {
+      recordId: "mem-1",
+    });
+    assert.deepEqual(calls[1].params, { identity: "identity:desk", record_id: "mem-1" });
+    assert.equal(forgotten.recordId, "mem-1");
+
+    // A call that names neither id is refused before anything is sent.
+    await assert.rejects(handle.forgetAgentMemory("identity:desk", null));
+    await assert.rejects(
+      handle.updateAgentMemory("identity:desk", null, { title: "T", body: "B" }),
+    );
+    assert.equal(calls.length, 2);
   });
 });
 

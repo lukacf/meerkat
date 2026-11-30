@@ -56,9 +56,75 @@ use super::types::{
 };
 use crate::actor_loop_health::{ActorLoopHealth, ActorLoopHealthKind, ActorLoopHealthReport};
 use crate::memory::records::{
-    ManifestTier, MemoryAuthor, MemoryId, MemoryKind, MemoryScope, NewMemoryRecord, RecordMeta,
-    UsageEvent,
+    ManifestTier, MemoryAuthor, MemoryId, MemoryKind, MemoryRecordEdit, MemoryScope,
+    NewMemoryRecord, RecordMeta, UsageEvent,
 };
+
+/// Which record a memory request addresses.
+///
+/// `memory_id` is the id of one revision, with the meaning it has always
+/// had: an update of it replaces that revision and is refused when it is not
+/// the record's active one, a forget of it tombstones that revision.
+/// `record_id` is the record's id, which stays the same across updates (the
+/// id of its first revision; the id of any of its revisions names the record
+/// where one is taken): an update edits the record's active revision, a
+/// forget forgets the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AgentMemoryTarget {
+    /// The request names `memory_id` alone.
+    Revision(MemoryId),
+    /// The request names `record_id` alone.
+    Record(MemoryId),
+    /// The request names both. They must name one record; the request is
+    /// then served as its `memory_id` alone is.
+    Both {
+        memory_id: MemoryId,
+        record_id: MemoryId,
+    },
+}
+
+/// Why a memory request that names a target is not served.
+#[derive(Debug)]
+pub(crate) enum AgentMemoryTargetError {
+    /// The request's `memory_id` and `record_id` name different records.
+    Mismatch {
+        memory_id: MemoryId,
+        record_id: MemoryId,
+    },
+    /// The memory provider's own refusal or failure.
+    Memory(AgentMemoryError),
+}
+
+impl From<AgentMemoryError> for AgentMemoryTargetError {
+    fn from(error: AgentMemoryError) -> Self {
+        Self::Memory(error)
+    }
+}
+
+/// What an update of an agent memory record answers
+/// ([`IdentityRuntime::revise_agent_memory_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RevisedAgentMemory {
+    /// The id of the revision the update wrote.
+    pub(crate) memory_id: MemoryId,
+    /// The revision the update replaced: the `memory_id` the request named,
+    /// or for a request by `record_id` the record's active revision.
+    pub(crate) supersedes: MemoryId,
+    /// The record's id, where the provider keeps record ids.
+    pub(crate) record_id: Option<MemoryId>,
+}
+
+/// What a forget of an agent memory record answers
+/// ([`IdentityRuntime::forget_agent_memory_target_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ForgottenAgentMemory {
+    /// The provider's answer: the revision the forget named or reached, and
+    /// whether it was withdrawn.
+    pub(crate) result: AgentMemoryForgetResult,
+    /// The record's id, where something was withdrawn and the provider keeps
+    /// record ids.
+    pub(crate) record_id: Option<MemoryId>,
+}
 
 mod build_preparation;
 #[cfg(test)]
@@ -6290,18 +6356,325 @@ impl IdentityRuntime {
             realm: realm.to_string(),
             identity: identity.as_str().to_string(),
         };
-        let record = NewMemoryRecord {
-            kind: MemoryKind::Fact,
-            title: memory.title,
-            description: String::new(),
-            body: memory.body,
-            tags: memory.tags,
-            evidence: Vec::new(),
-            verification: None,
-        };
-        provider
-            .supersede_by(&scope, memory_id, record, author)
+        Self::replace_revision(&provider, &scope, memory_id, memory, author)
             .await
+            .map(|revised| revised.memory_id)
+    }
+
+    /// Replace the revision `memory_id` with one that holds `memory`'s title,
+    /// body and tags: the update of a request by `memory_id`.
+    ///
+    /// The store's own supersede writes it, so `memory_id` must be the
+    /// record's active revision, and the answer names the new revision.
+    /// Where the provider keeps whole records and `memory_id` is the active
+    /// revision, every field the request cannot name (the kind, the
+    /// description, and what backs an unchanged body) is carried from it by
+    /// the store's own edit rule ([`MemoryRecordEdit::applied_to`]).
+    /// Otherwise the new revision holds kind `fact` and no description, and
+    /// the store refuses or takes it as it always did.
+    async fn replace_revision(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        scope: &MemoryScope,
+        memory_id: &str,
+        memory: NewAgentMemory,
+        author: MemoryAuthor,
+    ) -> Result<RevisedAgentMemory, AgentMemoryError> {
+        let active = if provider.supports_whole_records() {
+            provider
+                .read_whole(scope, memory_id)
+                .await?
+                .filter(|whole| whole.record.id == memory_id)
+        } else {
+            None
+        };
+        let (record, record_id) = match active {
+            Some(whole) => (
+                Self::edit_of(memory).applied_to(&whole.record),
+                Some(whole.record_id),
+            ),
+            None => (
+                NewMemoryRecord {
+                    kind: MemoryKind::Fact,
+                    title: memory.title,
+                    description: String::new(),
+                    body: memory.body,
+                    tags: memory.tags,
+                    evidence: Vec::new(),
+                    verification: None,
+                },
+                None,
+            ),
+        };
+        let new_id = provider
+            .supersede_by(scope, memory_id, record, author)
+            .await?;
+        Ok(RevisedAgentMemory {
+            memory_id: new_id,
+            supersedes: memory_id.to_string(),
+            record_id,
+        })
+    }
+
+    /// The field-level edit an update request names: its title, body and
+    /// tags.
+    fn edit_of(memory: NewAgentMemory) -> MemoryRecordEdit {
+        MemoryRecordEdit {
+            title: Some(memory.title),
+            body: Some(memory.body),
+            tags: Some(memory.tags),
+            ..MemoryRecordEdit::default()
+        }
+    }
+
+    /// Whether a request that names both a `memory_id` and a `record_id`
+    /// names one record with them.
+    async fn name_one_record(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        realm: &str,
+        memory_id: &str,
+        record_id: &str,
+    ) -> Result<(), AgentMemoryTargetError> {
+        let ids = provider
+            .record_ids(realm, &[memory_id.to_string(), record_id.to_string()])
+            .await?;
+        match ids.as_slice() {
+            [of_the_revision, of_the_record] if of_the_revision == of_the_record => Ok(()),
+            _ => Err(AgentMemoryTargetError::Mismatch {
+                memory_id: memory_id.to_string(),
+                record_id: record_id.to_string(),
+            }),
+        }
+    }
+
+    /// A request by `record_id` needs a provider that keeps record ids.
+    fn record_ids_kept(provider: &Arc<dyn AgentMemoryProvider>) -> Result<(), AgentMemoryError> {
+        if provider.supports_whole_records() {
+            return Ok(());
+        }
+        Err(AgentMemoryError::Unsupported(
+            "the memory provider keeps no record ids: name the record by `memory_id`".to_string(),
+        ))
+    }
+
+    /// Update the record a request addresses, recorded as written by
+    /// `author`: the revision it wrote, the one it replaced and the record's
+    /// id.
+    ///
+    /// A request by `memory_id` is the update it always was
+    /// ([`Self::replace_revision`]). A request by `record_id` edits the
+    /// record's active revision, whichever revision's id it holds; a record
+    /// that has none (unknown, forgotten, held for review, another
+    /// identity's) is refused. A request that names both is served by its
+    /// `memory_id` once both name one record.
+    pub(crate) async fn revise_agent_memory_by(
+        &self,
+        realm: &str,
+        identity: &AgentIdentity,
+        target: &AgentMemoryTarget,
+        memory: NewAgentMemory,
+        author: MemoryAuthor,
+    ) -> Result<RevisedAgentMemory, AgentMemoryTargetError> {
+        let provider = self.agent_memory_for_write(identity).await?;
+        let scope = MemoryScope::Identity {
+            realm: realm.to_string(),
+            identity: identity.as_str().to_string(),
+        };
+        let memory_id = match target {
+            AgentMemoryTarget::Revision(memory_id) => memory_id,
+            AgentMemoryTarget::Both {
+                memory_id,
+                record_id,
+            } => {
+                Self::record_ids_kept(&provider)?;
+                Self::name_one_record(&provider, realm, memory_id, record_id).await?;
+                memory_id
+            }
+            AgentMemoryTarget::Record(record_id) => {
+                Self::record_ids_kept(&provider)?;
+                let whole = provider
+                    .read_whole(&scope, record_id)
+                    .await?
+                    .ok_or_else(|| {
+                        AgentMemoryError::InvalidRecord(format!(
+                            "record '{record_id}' has no active revision in the requested \
+                             scope: it is unknown, was forgotten or is held for review"
+                        ))
+                    })?;
+                // The store's supersede names the exact revision that was
+                // read: an edit that lands between the read and the write
+                // leaves it not active, and the write is refused.
+                let superseded = whole.record.id.clone();
+                let record = Self::edit_of(memory).applied_to(&whole.record);
+                let new_id = provider
+                    .supersede_by(&scope, &superseded, record, author)
+                    .await?;
+                return Ok(RevisedAgentMemory {
+                    memory_id: new_id,
+                    supersedes: superseded,
+                    record_id: Some(whole.record_id),
+                });
+            }
+        };
+        Ok(Self::replace_revision(&provider, &scope, memory_id, memory, author).await?)
+    }
+
+    /// Forget what a request addresses, recorded as done by `author`.
+    ///
+    /// A request by `memory_id` is the forget it always was: that revision
+    /// is tombstoned, whether or not it is the record's active one. A
+    /// request by `record_id` forgets the record: its active revision,
+    /// whichever revision's id it holds (or the named revision itself while
+    /// it is held for review). A request that names both is served by its
+    /// `memory_id` once both name one record.
+    pub(crate) async fn forget_agent_memory_target_by(
+        &self,
+        realm: &str,
+        identity: &AgentIdentity,
+        target: &AgentMemoryTarget,
+        author: MemoryAuthor,
+    ) -> Result<ForgottenAgentMemory, AgentMemoryTargetError> {
+        let provider = self.agent_memory_for_write(identity).await?;
+        let memory_id = match target {
+            AgentMemoryTarget::Revision(memory_id) => memory_id,
+            AgentMemoryTarget::Both {
+                memory_id,
+                record_id,
+            } => {
+                Self::record_ids_kept(&provider)?;
+                Self::name_one_record(&provider, realm, memory_id, record_id).await?;
+                memory_id
+            }
+            AgentMemoryTarget::Record(record_id) => {
+                Self::record_ids_kept(&provider)?;
+                let scope = MemoryScope::Identity {
+                    realm: realm.to_string(),
+                    identity: identity.as_str().to_string(),
+                };
+                // The revision that is active now is the one the forget
+                // reaches; the store resolves it again in its own operation.
+                let active = provider.read_whole(&scope, record_id).await?;
+                let forgotten = provider
+                    .forget_record_authored(&scope, record_id, author)
+                    .await?;
+                if !forgotten.deleted {
+                    return Ok(ForgottenAgentMemory {
+                        result: forgotten,
+                        record_id: None,
+                    });
+                }
+                // A record that was held for review has no active revision:
+                // the store names the held revision it withdrew.
+                let (revision, record) = match active {
+                    Some(whole) => (whole.record.id, whole.record_id),
+                    None => (forgotten.memory_id.clone(), forgotten.memory_id),
+                };
+                return Ok(ForgottenAgentMemory {
+                    result: AgentMemoryForgetResult {
+                        memory_id: revision,
+                        deleted: true,
+                    },
+                    record_id: Some(record),
+                });
+            }
+        };
+        let result = provider
+            .forget_by(realm, identity, memory_id, author)
+            .await?;
+        let record_id = if result.deleted {
+            Self::record_ids_among(&provider, realm, std::slice::from_ref(&result.memory_id))
+                .await
+                .and_then(|mut record_ids| record_ids.pop())
+        } else {
+            None
+        };
+        Ok(ForgottenAgentMemory { result, record_id })
+    }
+
+    /// The record id of each of the revisions `revisions` of `realm`, in
+    /// order. `None` when the provider keeps no record ids or cannot say
+    /// now: an answer then carries no record id, and is otherwise whole.
+    async fn record_ids_among(
+        provider: &Arc<dyn AgentMemoryProvider>,
+        realm: &str,
+        revisions: &[MemoryId],
+    ) -> Option<Vec<MemoryId>> {
+        if revisions.is_empty() || !provider.supports_whole_records() {
+            return None;
+        }
+        match provider.record_ids(realm, revisions).await {
+            Ok(record_ids) if record_ids.len() == revisions.len() => Some(record_ids),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::debug!(error = %error, "agent memory answer carries no record ids");
+                None
+            }
+        }
+    }
+
+    /// [`Self::record_ids_among`] over this runtime's memory provider.
+    pub(crate) async fn agent_memory_record_ids(
+        &self,
+        realm: &str,
+        revisions: &[MemoryId],
+    ) -> Option<Vec<MemoryId>> {
+        let provider = self
+            .agent_memory
+            .read()
+            .await
+            .as_ref()
+            .map(AgentMemoryRuntimeInjector::provider)?;
+        Self::record_ids_among(&provider, realm, revisions).await
+    }
+
+    /// The one record `record_id` names in `identity`'s memory, as a recall
+    /// answers a record: its active revision. `None` when the record has
+    /// none (unknown, forgotten, held for review, another identity's).
+    pub(crate) async fn recall_agent_memory_record(
+        &self,
+        realm: &str,
+        identity: &AgentIdentity,
+        record_id: &str,
+    ) -> Result<Option<AgentMemoryRecord>, AgentMemoryError> {
+        self.status(identity)
+            .await
+            .map_err(|err| AgentMemoryError::InvalidConfig(err.to_string()))?;
+        let provider = self
+            .agent_memory
+            .read()
+            .await
+            .as_ref()
+            .map(AgentMemoryRuntimeInjector::provider)
+            .ok_or_else(|| {
+                AgentMemoryError::InvalidConfig("agent memory is not configured".to_string())
+            })?;
+        Self::record_ids_kept(&provider)?;
+        let scope = MemoryScope::Identity {
+            realm: realm.to_string(),
+            identity: identity.as_str().to_string(),
+        };
+        let Some(whole) = provider.read_whole(&scope, record_id).await? else {
+            return Ok(None);
+        };
+        // An explicit read marks usage on the revision that was read, as a
+        // recall does; telemetry never fails the read.
+        if let Err(err) = provider
+            .mark_usage(
+                std::slice::from_ref(&whole.record.id),
+                UsageEvent::ExplicitRecall,
+            )
+            .await
+        {
+            tracing::debug!(error = %err, "agent memory explicit-recall usage marking skipped");
+        }
+        let record = whole.record;
+        Ok(Some(AgentMemoryRecord {
+            memory_id: record.id,
+            title: record.title,
+            body: record.body,
+            tags: record.tags,
+            created_at_ms: record.created_at_ms,
+            updated_at_ms: record.updated_at_ms,
+        }))
     }
 
     /// Tiered metadata manifest for the identity's own scope (§8.3).

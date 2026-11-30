@@ -567,11 +567,34 @@ export interface AgentMemoryRecord {
   readonly tags: readonly string[];
   readonly createdAtMs: number;
   readonly updatedAtMs: number;
+  /**
+   * The record's id: it stays the same across updates, while `memoryId`
+   * names one version. Absent with a provider that keeps no record ids.
+   */
+  readonly recordId?: string;
 }
 
 export interface AgentMemoryForgetResult {
   readonly memoryId: string;
   readonly deleted: boolean;
+  /**
+   * The id of the record the withdrawn version belongs to, when one was
+   * withdrawn and the provider keeps record ids.
+   */
+  readonly recordId?: string;
+}
+
+/** The optional `record_id` of an agent memory answer, as a `recordId` member. */
+function recordIdMember(
+  d: Record<string, unknown>,
+  context: string,
+): { readonly recordId?: string } {
+  const recordId = d.record_id;
+  if (recordId === undefined || recordId === null) return {};
+  if (typeof recordId !== "string") {
+    throw new Error(`${context}.record_id must be a string`);
+  }
+  return { recordId };
 }
 
 export interface AgentMemoryRecallResult {
@@ -596,6 +619,7 @@ export function parseAgentMemoryRecord(raw: unknown): AgentMemoryRecord {
     tags: tags,
     createdAtMs,
     updatedAtMs,
+    ...recordIdMember(d, "agent_memory_record"),
   };
 }
 
@@ -618,6 +642,7 @@ export function parseAgentMemoryForgetResult(raw: unknown): AgentMemoryForgetRes
   return {
     memoryId,
     deleted: d.deleted,
+    ...recordIdMember(d, "agent_memory_forget_result"),
   };
 }
 
@@ -625,6 +650,11 @@ export function parseAgentMemoryForgetResult(raw: unknown): AgentMemoryForgetRes
 export interface AgentMemoryUpdateResult {
   readonly memoryId: string;
   readonly supersedes: string;
+  /**
+   * The record's id, which the update leaves as it was. Absent with a
+   * provider that keeps no record ids.
+   */
+  readonly recordId?: string;
 }
 
 /** Manifest row: record metadata without the body (an index, not a dump). */
@@ -635,6 +665,8 @@ export interface AgentMemoryRecordMeta {
   readonly description: string;
   readonly ageDays: number;
   readonly rank: number | null;
+  /** The record's id: `id` names the record's active version. */
+  readonly recordId?: string;
 }
 
 export interface AgentMemoryManifestResult {
@@ -646,6 +678,7 @@ export function parseAgentMemoryUpdateResult(raw: unknown): AgentMemoryUpdateRes
   return {
     memoryId: requiredStringField(d, "memory_id", "agent_memory_update_result"),
     supersedes: requiredStringField(d, "supersedes", "agent_memory_update_result"),
+    ...recordIdMember(d, "agent_memory_update_result"),
   };
 }
 
@@ -663,7 +696,15 @@ export function parseAgentMemoryRecordMeta(raw: unknown): AgentMemoryRecordMeta 
   if (rank !== null && typeof rank !== "number") {
     throw new Error("agent_memory_record_meta.rank must be a number");
   }
-  return { id, kind, title, description, ageDays, rank };
+  return {
+    id,
+    kind,
+    title,
+    description,
+    ageDays,
+    rank,
+    ...recordIdMember(d, "agent_memory_record_meta"),
+  };
 }
 
 export function parseAgentMemoryManifestResult(raw: unknown): AgentMemoryManifestResult {

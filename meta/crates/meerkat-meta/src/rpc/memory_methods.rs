@@ -1,6 +1,7 @@
 //! Parameter parsing for memory RPC methods.
 
 use super::*;
+use crate::identity_first::runtime::AgentMemoryTarget;
 use crate::identity_first::{
     AgentIdentity, AgentMemoryRecallRequest, AgentMemorySelection, NewAgentMemory,
 };
@@ -40,6 +41,7 @@ pub(crate) enum MemoryParamsError {
     IdentityRequired,
     RealmMustBeString,
     MemoryIdRequired,
+    RecordIdMustBeString,
     TitleRequired,
     BodyRequired,
     TagsMustBeArray,
@@ -114,6 +116,9 @@ impl MemoryParamsError {
             }
             MemoryParamsError::MemoryIdRequired => {
                 "memory_id must be a non-empty string".to_string()
+            }
+            MemoryParamsError::RecordIdMustBeString => {
+                "record_id must be a non-empty string when provided".to_string()
             }
             MemoryParamsError::TitleRequired => "title must be a non-empty string".to_string(),
             MemoryParamsError::BodyRequired => "body must be a non-empty string".to_string(),
@@ -214,7 +219,7 @@ pub(crate) struct AgentMemoryRememberRpcRequest {
 pub(crate) struct AgentMemoryForgetRpcRequest {
     pub(crate) identity: AgentIdentity,
     pub(crate) realm: String,
-    pub(crate) memory_id: String,
+    pub(crate) target: AgentMemoryTarget,
 }
 
 /// `meta/memory/quarantine/decide`: one review decision over a
@@ -232,6 +237,10 @@ pub(crate) struct MemoryQuarantineDecideRpcRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentMemoryRecallRpcRequest {
     pub(crate) request: AgentMemoryRecallRequest,
+    /// The one record the recall reads, when the request names a
+    /// `record_id`: the selection, the query and the bound are then not
+    /// consulted.
+    pub(crate) record_id: Option<String>,
 }
 
 /// `meta/agent_memory/update` — supersede within a record's lineage.
@@ -239,7 +248,7 @@ pub(crate) struct AgentMemoryRecallRpcRequest {
 pub(crate) struct AgentMemoryUpdateRpcRequest {
     pub(crate) identity: AgentIdentity,
     pub(crate) realm: String,
-    pub(crate) memory_id: String,
+    pub(crate) target: AgentMemoryTarget,
     pub(crate) memory: NewAgentMemory,
 }
 
@@ -325,21 +334,44 @@ pub(crate) fn parse_agent_memory_update_params(
         .ok_or(MemoryParamsError::ParamsMustBeObject)?;
     let identity = parse_agent_memory_identity(object)?;
     let realm = parse_agent_memory_realm(object)?;
-    let memory_id = object
-        .get("memory_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or(MemoryParamsError::MemoryIdRequired)?
-        .to_string();
+    let memory_target = parse_agent_memory_target(object)?;
     // Same title/body/tags shape and caps as remember, wire-compatibly.
     let remember = parse_agent_memory_remember_params(params)?;
     Ok(AgentMemoryUpdateRpcRequest {
         identity,
         realm,
-        memory_id,
+        target: memory_target,
         memory: remember.memory,
     })
+}
+
+/// The record a request addresses: its `memory_id` (one revision's id, with
+/// the meaning it has always had), its `record_id` (the record's id), or
+/// both. A request that names neither is refused as one that names no
+/// `memory_id`.
+fn parse_agent_memory_target(
+    object: &serde_json::Map<String, Value>,
+) -> Result<AgentMemoryTarget, MemoryParamsError> {
+    let named = |member: &str, refusal: MemoryParamsError| match object.get(member) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| Some(value.to_string()))
+            .ok_or(refusal),
+    };
+    let memory_id = named("memory_id", MemoryParamsError::MemoryIdRequired)?;
+    let record_id = named("record_id", MemoryParamsError::RecordIdMustBeString)?;
+    match (memory_id, record_id) {
+        (Some(memory_id), Some(record_id)) => Ok(AgentMemoryTarget::Both {
+            memory_id,
+            record_id,
+        }),
+        (Some(memory_id), None) => Ok(AgentMemoryTarget::Revision(memory_id)),
+        (None, Some(record_id)) => Ok(AgentMemoryTarget::Record(record_id)),
+        (None, None) => Err(MemoryParamsError::MemoryIdRequired),
+    }
 }
 
 pub(crate) fn parse_agent_memory_manifest_params(
@@ -402,17 +434,11 @@ pub(crate) fn parse_agent_memory_forget_params(
         .ok_or(MemoryParamsError::ParamsMustBeObject)?;
     let identity = parse_agent_memory_identity(object)?;
     let realm = parse_agent_memory_realm(object)?;
-    let memory_id = object
-        .get("memory_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or(MemoryParamsError::MemoryIdRequired)?
-        .to_string();
+    let memory_target = parse_agent_memory_target(object)?;
     Ok(AgentMemoryForgetRpcRequest {
         identity,
         realm,
-        memory_id,
+        target: memory_target,
     })
 }
 
@@ -543,6 +569,18 @@ pub(crate) fn parse_agent_memory_recall_params(
         }
     };
 
+    let record_id = match object.get("record_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or(MemoryParamsError::RecordIdMustBeString)?
+                .to_string(),
+        ),
+    };
+
     Ok(AgentMemoryRecallRpcRequest {
         request: AgentMemoryRecallRequest {
             identity,
@@ -552,7 +590,162 @@ pub(crate) fn parse_agent_memory_recall_params(
             selection,
             max_entries,
         },
+        record_id,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Answers of the agent memory methods
+//
+// Each answer holds the members it has always held, with the values they
+// have always had: `memory_id` (the manifest's `id`) is the id of one
+// revision. Where the provider keeps record ids, the optional member
+// `record_id` names the record that revision belongs to: the id that stays
+// the same across updates. The stdio gateway and the Console build their
+// answers here, so both answer alike.
+// ---------------------------------------------------------------------------
+
+/// `answer` with the member `record_id`, when there is one to name.
+fn with_record_id(mut answer: Value, record_id: Option<&str>) -> Value {
+    if let (Some(record_id), Some(members)) = (record_id, answer.as_object_mut()) {
+        members.insert(
+            "record_id".to_string(),
+            Value::String(record_id.to_string()),
+        );
+    }
+    answer
+}
+
+/// Each of `answers` with the `record_id` of the revision its `member`
+/// names.
+async fn with_record_ids(
+    runtime: &crate::identity_first::IdentityRuntime,
+    realm: &str,
+    answers: Vec<Value>,
+    member: &str,
+) -> Vec<Value> {
+    let revisions: Vec<String> = answers
+        .iter()
+        .filter_map(|answer| answer[member].as_str().map(str::to_string))
+        .collect();
+    // An answer without the member cannot be matched with its record id:
+    // then none is named.
+    let record_ids = if revisions.len() == answers.len() {
+        runtime.agent_memory_record_ids(realm, &revisions).await
+    } else {
+        None
+    };
+    match record_ids {
+        Some(record_ids) => answers
+            .into_iter()
+            .zip(record_ids)
+            .map(|(answer, record_id)| with_record_id(answer, Some(&record_id)))
+            .collect(),
+        None => answers,
+    }
+}
+
+/// The answer of `meta/agent_memory/remember`: the record as written.
+pub(crate) async fn agent_memory_remember_answer(
+    runtime: &crate::identity_first::IdentityRuntime,
+    realm: &str,
+    record: &crate::identity_first::AgentMemoryRecord,
+) -> Value {
+    let answer = serde_json::to_value(record).unwrap_or(Value::Null);
+    with_record_ids(runtime, realm, vec![answer], "memory_id")
+        .await
+        .pop()
+        .unwrap_or(Value::Null)
+}
+
+/// The answer of `meta/agent_memory/recall`: the records the request
+/// selects, or the one record its `record_id` names.
+pub(crate) async fn agent_memory_recall_answer(
+    runtime: &crate::identity_first::IdentityRuntime,
+    recall: AgentMemoryRecallRpcRequest,
+) -> Result<Value, crate::identity_first::AgentMemoryError> {
+    let realm = recall.request.realm.clone();
+    let records = match &recall.record_id {
+        Some(record_id) => runtime
+            .recall_agent_memory_record(&realm, &recall.request.identity, record_id)
+            .await?
+            .into_iter()
+            .collect(),
+        None => runtime.recall_agent_memory(recall.request).await?,
+    };
+    let answers = records
+        .iter()
+        .map(|record| serde_json::to_value(record).unwrap_or(Value::Null))
+        .collect();
+    let records = with_record_ids(runtime, &realm, answers, "memory_id").await;
+    Ok(serde_json::json!({ "records": records }))
+}
+
+/// The answer of `meta/agent_memory/manifest`: the metadata rows.
+pub(crate) async fn agent_memory_manifest_answer(
+    runtime: &crate::identity_first::IdentityRuntime,
+    realm: &str,
+    rows: &[crate::memory::records::RecordMeta],
+) -> Value {
+    let answers = rows
+        .iter()
+        .map(|row| serde_json::to_value(row).unwrap_or(Value::Null))
+        .collect();
+    let records = with_record_ids(runtime, realm, answers, "id").await;
+    serde_json::json!({ "records": records })
+}
+
+/// The answer of `meta/agent_memory/update`.
+pub(crate) fn agent_memory_update_answer(
+    revised: &crate::identity_first::runtime::RevisedAgentMemory,
+) -> Value {
+    with_record_id(
+        serde_json::json!({
+            "memory_id": revised.memory_id,
+            "supersedes": revised.supersedes,
+        }),
+        revised.record_id.as_deref(),
+    )
+}
+
+/// The answer of `meta/agent_memory/forget`.
+pub(crate) fn agent_memory_forget_answer(
+    forgotten: &crate::identity_first::runtime::ForgottenAgentMemory,
+) -> Value {
+    with_record_id(
+        serde_json::to_value(&forgotten.result).unwrap_or(Value::Null),
+        forgotten.record_id.as_deref(),
+    )
+}
+
+/// The refusal of a memory request that names a target. A request whose
+/// `memory_id` and `record_id` name different records is refused invalid
+/// params with `data.kind` `memory_target_mismatch`; every other refusal is
+/// the provider's own, as [`agent_memory_rpc_error`] answers it.
+pub(crate) fn agent_memory_target_rpc_error(
+    operation: &str,
+    error: crate::identity_first::runtime::AgentMemoryTargetError,
+) -> JsonRpcError {
+    match error {
+        crate::identity_first::runtime::AgentMemoryTargetError::Mismatch {
+            memory_id,
+            record_id,
+        } => JsonRpcError {
+            code: -32602,
+            message: format!(
+                "agent memory {operation} failed: memory_id '{memory_id}' and record_id \
+                 '{record_id}' name different records; name the record by one of them"
+            ),
+            data: Some(serde_json::json!({
+                "kind": "memory_target_mismatch",
+                "memory_id": memory_id,
+                "record_id": record_id,
+            })),
+        },
+        crate::identity_first::runtime::AgentMemoryTargetError::Memory(error) => {
+            agent_memory_rpc_error(operation, error)
+        }
+    }
 }
 
 fn parse_agent_memory_identity(
@@ -881,7 +1074,10 @@ mod tests {
 
         assert_eq!(parsed.identity.as_str(), "identity:luka");
         assert_eq!(parsed.realm, "team");
-        assert_eq!(parsed.memory_id, "mem-1");
+        assert_eq!(
+            parsed.target,
+            AgentMemoryTarget::Revision("mem-1".to_string())
+        );
         assert_eq!(parsed.memory.title, "Weekly standup");
         assert_eq!(parsed.memory.body, "Corrected standup time.");
         assert_eq!(parsed.memory.tags, vec!["team".to_string()]);
@@ -996,7 +1192,60 @@ mod tests {
 
         assert_eq!(parsed.identity.as_str(), "identity:luka");
         assert_eq!(parsed.realm, "team");
-        assert_eq!(parsed.memory_id, "mem-1");
+        assert_eq!(
+            parsed.target,
+            AgentMemoryTarget::Revision("mem-1".to_string())
+        );
         Ok(())
+    }
+
+    /// A request names the record it addresses by `memory_id`, by
+    /// `record_id` or by both; one that names neither is refused as one
+    /// without a `memory_id`, and a `record_id` that is no text is refused.
+    #[test]
+    fn agent_memory_requests_name_their_target_by_memory_id_or_record_id() {
+        let forget = |params: Value| parse_agent_memory_forget_params(&params);
+        assert_eq!(
+            forget(json!({"identity": "identity:desk", "record_id": " mem-1 "}))
+                .map(|parsed| parsed.target),
+            Ok(AgentMemoryTarget::Record("mem-1".to_string()))
+        );
+        assert_eq!(
+            forget(
+                json!({"identity": "identity:desk", "memory_id": "mem-2", "record_id": "mem-1"})
+            )
+            .map(|parsed| parsed.target),
+            Ok(AgentMemoryTarget::Both {
+                memory_id: "mem-2".to_string(),
+                record_id: "mem-1".to_string(),
+            })
+        );
+        assert_eq!(
+            forget(json!({"identity": "identity:desk"})).err(),
+            Some(MemoryParamsError::MemoryIdRequired)
+        );
+        assert_eq!(
+            forget(json!({"identity": "identity:desk", "memory_id": "mem-2", "record_id": 7}))
+                .err(),
+            Some(MemoryParamsError::RecordIdMustBeString)
+        );
+        let update = parse_agent_memory_update_params(&json!({
+            "identity": "identity:desk",
+            "record_id": "mem-1",
+            "title": "T",
+            "body": "B"
+        }));
+        assert_eq!(
+            update.map(|parsed| parsed.target),
+            Ok(AgentMemoryTarget::Record("mem-1".to_string()))
+        );
+        let recall = parse_agent_memory_recall_params(&json!({
+            "identity": "identity:desk",
+            "record_id": "mem-1"
+        }));
+        assert_eq!(
+            recall.map(|parsed| parsed.record_id),
+            Ok(Some("mem-1".to_string()))
+        );
     }
 }

@@ -54,10 +54,12 @@ use gating_methods::{
 };
 pub(crate) use gating_methods::{gating_ids_unavailable_rpc_error, parse_gating_audit_cursor};
 use memory_methods::{
-    MemoryParamsError, parse_agent_memory_forget_params, parse_agent_memory_manifest_params,
-    parse_agent_memory_recall_params, parse_agent_memory_remember_params,
-    parse_agent_memory_update_params, parse_memory_index_params, parse_memory_query_params,
-    parse_memory_stores_params,
+    MemoryParamsError, agent_memory_forget_answer, agent_memory_manifest_answer,
+    agent_memory_recall_answer, agent_memory_remember_answer, agent_memory_target_rpc_error,
+    agent_memory_update_answer, parse_agent_memory_forget_params,
+    parse_agent_memory_manifest_params, parse_agent_memory_recall_params,
+    parse_agent_memory_remember_params, parse_agent_memory_update_params,
+    parse_memory_index_params, parse_memory_query_params, parse_memory_stores_params,
 };
 use routing_delivery_methods::{
     RoutingDeliveryParamsError, parse_delivery_history_params, parse_delivery_send_params,
@@ -4193,7 +4195,14 @@ async fn handle_unified_rpc_json_inner(
                     Ok(record) => JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
-                        result: Some(serde_json::to_value(record).unwrap_or(Value::Null)),
+                        result: Some(
+                            agent_memory_remember_answer(
+                                identity_runtime,
+                                &remember_request.realm,
+                                &record,
+                            )
+                            .await,
+                        ),
                         error: None,
                     },
                     Err(err) => JsonRpcResponse {
@@ -4233,24 +4242,25 @@ async fn handle_unified_rpc_json_inner(
                     .await;
             match parse_agent_memory_forget_params(&params) {
                 Ok(forget_request) => match identity_runtime
-                    .forget_agent_memory(
+                    .forget_agent_memory_target_by(
                         &forget_request.realm,
                         &forget_request.identity,
-                        &forget_request.memory_id,
+                        &forget_request.target,
+                        crate::memory::records::MemoryAuthor::Application,
                     )
                     .await
                 {
-                    Ok(result) => JsonRpcResponse {
+                    Ok(forgotten) => JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
-                        result: Some(serde_json::to_value(result).unwrap_or(Value::Null)),
+                        result: Some(agent_memory_forget_answer(&forgotten)),
                         error: None,
                     },
                     Err(err) => JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
                         result: None,
-                        error: Some(agent_memory_rpc_error("forget", err)),
+                        error: Some(agent_memory_target_rpc_error("forget", err)),
                     },
                 },
                 Err(err) => JsonRpcResponse {
@@ -4283,14 +4293,11 @@ async fn handle_unified_rpc_json_inner(
                     .await;
             match parse_agent_memory_recall_params(&params) {
                 Ok(recall_request) => {
-                    match identity_runtime
-                        .recall_agent_memory(recall_request.request)
-                        .await
-                    {
-                        Ok(records) => JsonRpcResponse {
+                    match agent_memory_recall_answer(identity_runtime, recall_request).await {
+                        Ok(answer) => JsonRpcResponse {
                             jsonrpc: JSONRPC_VERSION.to_string(),
                             id: response_id,
-                            result: Some(serde_json::json!({ "records": records })),
+                            result: Some(answer),
                             error: None,
                         },
                         Err(err) => JsonRpcResponse {
@@ -4331,28 +4338,26 @@ async fn handle_unified_rpc_json_inner(
                     .await;
             match parse_agent_memory_update_params(&params) {
                 Ok(update_request) => match identity_runtime
-                    .update_agent_memory(
+                    .revise_agent_memory_by(
                         &update_request.realm,
                         &update_request.identity,
-                        &update_request.memory_id,
+                        &update_request.target,
                         update_request.memory,
+                        crate::memory::records::MemoryAuthor::Application,
                     )
                     .await
                 {
-                    Ok(new_id) => JsonRpcResponse {
+                    Ok(revised) => JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
-                        result: Some(serde_json::json!({
-                            "memory_id": new_id,
-                            "supersedes": update_request.memory_id,
-                        })),
+                        result: Some(agent_memory_update_answer(&revised)),
                         error: None,
                     },
                     Err(err) => JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
                         result: None,
-                        error: Some(agent_memory_rpc_error("update", err)),
+                        error: Some(agent_memory_target_rpc_error("update", err)),
                     },
                 },
                 Err(err) => JsonRpcResponse {
@@ -4395,7 +4400,14 @@ async fn handle_unified_rpc_json_inner(
                     Ok(records) => JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
-                        result: Some(serde_json::json!({ "records": records })),
+                        result: Some(
+                            agent_memory_manifest_answer(
+                                identity_runtime,
+                                &manifest_request.realm,
+                                &records,
+                            )
+                            .await,
+                        ),
                         error: None,
                     },
                     Err(err) => JsonRpcResponse {

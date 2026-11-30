@@ -5,6 +5,11 @@
     clippy::redundant_clone
 )]
 
+// The crate under its own name, in its own unit tests only: the test support
+// files shared with the integration tests name it so.
+#[cfg(test)]
+extern crate self as meerkat_mob_mcp;
+
 mod agent_input;
 mod agent_tools;
 mod child_mcp_servers;
@@ -32,6 +37,12 @@ mod schedule_host;
 mod state_tasks;
 mod surface;
 pub mod temporary_council;
+/// The fixtures of the integration tests (`tests/support`), for the unit
+/// rows that drive a door only a test build has.
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
 mod workgraph_flow;
 pub use agent_tools::{
     AgentMobToolSurface, AgentMobToolSurfaceFactory, archive_session_with_mob_cleanup,

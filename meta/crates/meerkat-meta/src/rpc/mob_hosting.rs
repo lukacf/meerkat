@@ -144,6 +144,23 @@ pub(crate) enum MembersShown {
     NoRoster,
 }
 
+impl MembersShown {
+    /// What a door's member list shows one caller of a mob's members, from
+    /// the list's own counts: `listed` rows before the caller's view was
+    /// applied, `kept` of them after it, and `skipped` roster entries the
+    /// list leaves out for every caller. The caller is shown every member
+    /// when the view kept every listed row and the list skipped no entry. A
+    /// skipped entry is a member of the roster that was judged for nobody,
+    /// so it counts as not shown, whoever asks.
+    pub(crate) fn of_a_listing(listed: usize, kept: usize, skipped: usize) -> Self {
+        if skipped == 0 && kept == listed {
+            Self::Every
+        } else {
+            Self::NotEvery
+        }
+    }
+}
+
 /// What a door with callers knows of the caller of one `meta/mobs/standing`
 /// request: which of the mob's members the door shows that caller, and two
 /// facts of the caller itself. The family asks it before it hands on a word
@@ -1726,6 +1743,35 @@ pub(crate) mod destroy_seam {
 mod tests {
     use super::*;
 
+    /// A caller is shown every member when the member list kept every
+    /// listed row for it and skipped no roster entry. A row the caller's
+    /// view left out, and an entry the list shows to nobody, each make it
+    /// "not every", an empty roster with a skipped entry too.
+    ///
+    /// The row counts; it does not list a roster. A roster that holds an
+    /// entry under a stale runtime id, or one whose binding cannot be read,
+    /// is not rowed from end to end: the rows' fixture has no identity
+    /// runtime, without which the list skips no entry.
+    #[test]
+    fn a_listing_shows_every_member_when_no_row_is_left_out_and_no_entry_was_skipped() {
+        use MembersShown::{Every, NotEvery};
+        for (listed, kept, skipped, shown) in [
+            (0, 0, 0, Every),
+            (2, 2, 0, Every),
+            (2, 1, 0, NotEvery),
+            (2, 0, 0, NotEvery),
+            (2, 2, 1, NotEvery),
+            (0, 0, 1, NotEvery),
+            (2, 1, 1, NotEvery),
+        ] {
+            assert_eq!(
+                MembersShown::of_a_listing(listed, kept, skipped),
+                shown,
+                "listed {listed}, kept {kept}, skipped {skipped}"
+            );
+        }
+    }
+
     /// The withheld answer is the word `unknown`, the one cause
     /// `members_not_visible` and the mob's id, and nothing else on the
     /// wire: no reason and no counts.
@@ -1748,6 +1794,11 @@ mod tests {
     /// other caller, though shown every member of the mob itself, reads
     /// the withheld answer, with the counts and the other causes gone. An
     /// answer without that cause is handed on to both as it is.
+    ///
+    /// The answers are built by the row. It shows the decision on such an
+    /// answer, and not that the mob set gives one (the cause comes about
+    /// through an agent's own tool call, which no row of this crate's
+    /// library makes) nor the Console's way to this decision.
     #[test]
     fn an_answer_read_from_an_owned_mob_is_handed_on_to_an_administrator_alone() {
         use meerkat_contracts::{

@@ -1892,7 +1892,7 @@ async fn a_read_only_console_refuses_the_changes_and_answers_the_reads() {
 /// The answer of `meta/mobs/standing` for `mob_id`, asked until its
 /// `standing` is `word`: what a create, a spawn or a stop left behind
 /// drains on the mob's own loop. An `unknown` on the way names its cause.
-async fn stood(host: &UnifiedRuntime, mob_id: &str, word: &str) -> Value {
+pub(crate) async fn stood(host: &UnifiedRuntime, mob_id: &str, word: &str) -> Value {
     let mut last = Value::Null;
     let waited = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -2226,10 +2226,15 @@ async fn ended(turn: tokio::task::JoinHandle<()>) {
         .expect("the turn's task ends");
 }
 
+/// The name of the agent [`every_caller_views_agents`] keeps from every
+/// caller by a deny of its view.
+const KEPT_BY_A_RULE: &str = "vault";
+
 /// An access configuration that is enforced and gives every caller the
 /// view of agents and nothing else: in the launch mob, and in each mob of
-/// `mobs`, which it so lets every caller address. Nobody the rows ask as is
-/// its administrator, and no rule gives the runtime admin grant.
+/// `mobs`, which it so lets every caller address. One rule denies the view
+/// of the agent [`KEPT_BY_A_RULE`]. Nobody the rows ask as is its
+/// administrator, and no rule gives the runtime admin grant.
 fn every_caller_views_agents(mobs: &[&str]) -> crate::AccessController {
     let views = |id: &str, mobs: Vec<String>| crate::access::AccessRule {
         id: id.to_string(),
@@ -2237,7 +2242,16 @@ fn every_caller_views_agents(mobs: &[&str]) -> crate::AccessController {
         mobs,
         ..crate::access::AccessRule::default()
     };
-    let mut rules = vec![views("views-the-launch-mob", Vec::new())];
+    let mut rules = vec![
+        views("views-the-launch-mob", Vec::new()),
+        crate::access::AccessRule {
+            id: "keeps-one-agent".to_string(),
+            effect: crate::access::AccessEffect::Deny,
+            actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+            agents: vec![KEPT_BY_A_RULE.to_string()],
+            ..crate::access::AccessRule::default()
+        },
+    ];
     if !mobs.is_empty() {
         rules.push(views(
             "views-the-listed-mobs",
@@ -2278,8 +2292,12 @@ async fn listed_on_the_console(app: &axum::Router, mob_id: &str) -> Vec<String> 
     names
 }
 
-/// One `meta/mobs/standing` on the console RPC: the bytes of its answer.
-async fn standing_bytes_on_the_console(app: &axum::Router, mob_id: &str) -> Vec<u8> {
+/// One `meta/mobs/standing` on the console RPC: the status of its answer
+/// and the bytes of its body. The answer's headers are not returned.
+async fn standing_bytes_on_the_console(
+    app: &axum::Router,
+    mob_id: &str,
+) -> (axum::http::StatusCode, Vec<u8>) {
     use tower::ServiceExt;
     let request = axum::http::Request::builder()
         .method("POST")
@@ -2299,10 +2317,12 @@ async fn standing_bytes_on_the_console(app: &axum::Router, mob_id: &str) -> Vec<
         .await
         .expect("the console answers in time")
         .expect("the console answers");
-    axum::body::to_bytes(response.into_body(), 1 << 22)
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 22)
         .await
         .expect("the answer's body")
-        .to_vec()
+        .to_vec();
+    (status, body)
 }
 
 /// A mob's standing needs no admin grant on a console that enforces access
@@ -2312,7 +2332,10 @@ async fn standing_bytes_on_the_console(app: &axum::Router, mob_id: &str) -> Vec<
 /// The caller is shown the mob's one member, so it reads what the host
 /// reads. Its `meta/capabilities` lists the method and the feature
 /// `mob_standing`, and neither `meta/mobs/get` nor `hosted_mobs`. A mob the
-/// caller may not address is refused as an id no mob has.
+/// caller may not address is refused as an id no mob has. Once the mob has
+/// a second member, whose view a rule denies the caller, the same caller
+/// reads the withheld answer while the host reads `idle`: the caller is not
+/// handed the host's answer whatever it is shown.
 #[tokio::test]
 async fn a_caller_without_the_admin_grant_reads_the_standing_of_a_mob_it_may_address() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -2374,6 +2397,24 @@ async fn a_caller_without_the_admin_grant_reads_the_standing_of_a_mob_it_may_add
             "a mob the caller may not address and an id no mob has are refused alike"
         );
     }
+
+    seat(host.mob_handle(), KEPT_BY_A_RULE, None).await;
+    let listed = listed_on_the_console(&app, &launch_mob).await;
+    assert!(
+        matches!(listed.as_slice(), [only] if only.contains("desk")),
+        "the fixture of this row is a caller a rule keeps the second member from: {listed:?}"
+    );
+    let of_the_host = stood(&host, &launch_mob, "idle").await;
+    assert_eq!(
+        of_the_host,
+        json!({"mob_id": launch_mob, "standing": "idle", "counts": zero_counts()}),
+        "the host reads the mob idle with both members"
+    );
+    assert_eq!(
+        console_result(&app, "meta/mobs/standing", json!({"mob_id": launch_mob})).await,
+        withheld(&launch_mob),
+        "the caller is not shown every member now: the withheld answer, not the host's"
+    );
     drop(app);
     shut_down(&host, &[&second]).await;
 }
@@ -2467,7 +2508,9 @@ async fn a_caller_shown_some_members_reads_unknown_with_the_one_cause_and_no_cou
 /// whatever the members it is not shown are doing: byte for byte. A member
 /// private to another person is quiet, then holds a turn at its model, then
 /// is quiet again. The host reads `idle`, `busy` with the run counted, and
-/// `idle`; the caller's three answers are equal as bytes.
+/// `idle`; the caller's three answers are equal in their status and in the
+/// bytes of their body. The row does not compare the answers' headers, and
+/// it does not compare how long each answer took.
 #[tokio::test]
 async fn a_hidden_busy_member_and_a_hidden_quiet_member_read_byte_equal_answers() {
     const OWNER: &str = "person:owner@example.test";
@@ -2508,12 +2551,13 @@ async fn a_hidden_busy_member_and_a_hidden_quiet_member_read_byte_equal_answers(
     let quiet_again = standing_bytes_on_the_console(&app, &launch_mob).await;
 
     assert_eq!(
-        String::from_utf8_lossy(&while_quiet),
-        String::from_utf8_lossy(&while_busy),
-        "a hidden busy member and a hidden quiet member read the same bytes"
+        (while_quiet.0, String::from_utf8_lossy(&while_quiet.1)),
+        (while_busy.0, String::from_utf8_lossy(&while_busy.1)),
+        "a hidden busy member and a hidden quiet member read the same status and bytes"
     );
     assert_eq!(while_busy, quiet_again, "and so after the turn");
-    let answer: Value = serde_json::from_slice(&while_busy).expect("a JSON answer");
+    assert_eq!(while_busy.0, axum::http::StatusCode::OK);
+    let answer: Value = serde_json::from_slice(&while_busy.1).expect("a JSON answer");
     assert_eq!(
         answer["result"],
         withheld(&launch_mob),
@@ -2647,6 +2691,11 @@ async fn standing_for(host: &UnifiedRuntime, mob_id: &str, sight: &SightOfTheRow
 /// to judge: it reads no roster of that mob. Its standing goes to an
 /// administrator, who reads the mob's own answer, and any other caller
 /// reads the withheld one.
+///
+/// The row sets the door's answers itself ([`SightOfTheRow`]): it shows the
+/// family's decision, and not that a Console gives these answers for such a
+/// mob. A Console with a real administrator is the row
+/// `an_administrator_reads_the_standing_of_a_mob_a_member_created_on_a_console_with_sign_in`.
 #[tokio::test]
 async fn the_standing_of_a_mob_a_member_created_goes_to_an_administrator_alone() {
     use crate::rpc::mob_hosting::MembersShown::NoRoster;
@@ -2689,7 +2738,12 @@ async fn the_standing_of_a_mob_a_member_created_goes_to_an_administrator_alone()
 
 /// The same on the console, for its one caller who is no administrator: a
 /// mob a member created reads the withheld answer where the host reads
-/// `idle`.
+/// `idle`. The mob has no member, so no member is kept from the caller: a
+/// door that read the mob's roster would show the caller every member and
+/// hand on the host's answer. The withheld answer is therefore the answer
+/// for a mob whose roster the door does not read, to a caller who is no
+/// administrator. The row does not show an administrator's read; the row
+/// after it does.
 #[tokio::test]
 async fn a_mob_a_member_created_on_the_console() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -2711,6 +2765,139 @@ async fn a_mob_a_member_created_on_the_console() {
         .await,
         withheld(child.as_str()),
         "a mob a member created, to a caller who is no administrator"
+    );
+    drop(app);
+    shut_down(&host, &[child.as_str()]).await;
+}
+
+/// The secret the sign-in tokens of the rows are signed with.
+const SIGNING_SECRET: &str = "mob-hosting-rows-signing";
+/// An administrator of the access configuration of the row with a sign-in.
+const ADMINISTRATOR: &str = "root@example.test";
+/// A person a rule lets address the mob a member created, and who is no
+/// administrator and holds no runtime admin grant.
+const VIEWER: &str = "viewer@example.test";
+
+/// A sign-in token of `email` for the console of the row with a sign-in.
+fn sign_in_token(email: &str) -> String {
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &json!({
+            "iss": "http://127.0.0.1/meta-gateway",
+            "aud": "persistent-gateway",
+            "sub": email,
+            "email": email,
+            "exp": chrono::Utc::now().timestamp() + 300,
+        }),
+        &jsonwebtoken::EncodingKey::from_secret(SIGNING_SECRET.as_bytes()),
+    )
+    .expect("token")
+}
+
+/// One request on the console RPC with a sign-in of `email`: its whole
+/// answer.
+async fn ask_console_as(app: &axum::Router, email: &str, method: &str, params: Value) -> Value {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/console/rpc")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .header(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", sign_in_token(email)),
+        )
+        .body(axum::body::Body::from(
+            json!({"jsonrpc": "2.0", "id": "row", "method": method, "params": params}).to_string(),
+        ))
+        .expect("console request");
+    let response = tokio::time::timeout(Duration::from_mins(1), app.clone().oneshot(request))
+        .await
+        .expect("the console answers in time")
+        .expect("the console answers");
+    let body = axum::body::to_bytes(response.into_body(), 1 << 22)
+        .await
+        .expect("the answer's body");
+    serde_json::from_slice(&body).unwrap_or_else(|error| {
+        panic!("a JSON answer: {error}: {}", String::from_utf8_lossy(&body))
+    })
+}
+
+/// A Console that requires a sign-in, with access rules that name an
+/// administrator: the administrator reads the standing of a mob a member
+/// created as the host reads it, and a signed-in person a rule lets address
+/// that mob, who is no administrator, reads the withheld answer for it at
+/// the same moment. The mob has no member, so no member is kept from the
+/// second person: what is withheld from them is the answer for a mob whose
+/// roster the Console does not read.
+#[tokio::test]
+async fn an_administrator_reads_the_standing_of_a_mob_a_member_created_on_a_console_with_sign_in() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let members_mob = id("c");
+    let mut host = host(&temp, &launch_mob).await;
+    host.set_access_controller(
+        crate::AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec![ADMINISTRATOR.to_string()],
+            rules: vec![crate::access::AccessRule {
+                id: "views-the-members-mob".to_string(),
+                subjects: vec![VIEWER.to_string()],
+                actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+                mobs: vec![members_mob.clone()],
+                ..crate::access::AccessRule::default()
+            }],
+            ..crate::access::AccessControlConfig::default()
+        })
+        .expect("an enforced access configuration"),
+    );
+    let app = host.build_reference_app_router(
+        crate::console_auth_config::parse_console_auth_config(&json!({
+            "shared_secret": SIGNING_SECRET,
+            "email_allowlist": [ADMINISTRATOR, VIEWER],
+        }))
+        .expect("console sign-in configuration"),
+    );
+    let child = member_created_mob(&host, &members_mob).await;
+    assert_eq!(
+        child.as_str(),
+        members_mob,
+        "the fixture of this row is a mob under the id the rule lists"
+    );
+    let names_the_mob = json!({"mob_id": child.as_str()});
+
+    // The fixture: the first person holds the grant as an administrator
+    // (the mob's entry is read to them), the second holds none.
+    let entry = ask_console_as(&app, ADMINISTRATOR, "meta/mobs/get", names_the_mob.clone()).await;
+    assert_eq!(
+        entry["result"]["mob"]["mob_id"],
+        json!(child.as_str()),
+        "the fixture of this row is an administrator the Console signs in: {entry}"
+    );
+    let refused = ask_console_as(&app, VIEWER, "meta/mobs/get", names_the_mob.clone()).await;
+    assert_eq!(
+        refused["error"]["data"]["action"],
+        json!(crate::access::ACTION_RUNTIME_ADMIN),
+        "the fixture of this row is a second person who addresses the mob without the grant: \
+         {refused}"
+    );
+
+    let of_the_host = stood(&host, child.as_str(), "idle").await;
+    let to_the_administrator = ask_console_as(
+        &app,
+        ADMINISTRATOR,
+        "meta/mobs/standing",
+        names_the_mob.clone(),
+    )
+    .await;
+    assert_eq!(
+        to_the_administrator["result"], of_the_host,
+        "an administrator reads the mob's own answer: {to_the_administrator}"
+    );
+    let to_the_other = ask_console_as(&app, VIEWER, "meta/mobs/standing", names_the_mob).await;
+    assert_eq!(
+        to_the_other["result"],
+        withheld(child.as_str()),
+        "a person who is no administrator reads the withheld answer: {to_the_other}"
     );
     drop(app);
     shut_down(&host, &[child.as_str()]).await;

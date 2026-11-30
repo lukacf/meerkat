@@ -10255,12 +10255,17 @@ async fn an_identity_request_of_a_caller_who_is_no_verified_person_states_nothin
 /// admin grant on a console that requires a sign-in and enforces access
 /// rules, all but the standing. A signed-in person no rule names is refused
 /// on each of the other six with the door's access refusal, the reads too,
-/// and nothing is read or changed; the standing of the launch mob, which
-/// every caller addresses, is answered to that person with no grant. A
-/// person a rule gives the grant, and an administrator, are answered by
-/// the family on each of the seven.
+/// and nothing is read or changed. The standing of the launch mob, which
+/// every caller addresses, is answered to that person with no grant: the
+/// mob has no member, so the person is shown every member and reads the
+/// answer the host reads. A person a rule gives the grant reads the list.
+/// An administrator is answered by the family on each of the seven; for
+/// the standing the row asks only that an answer comes, and which answer
+/// each caller reads is rowed with the hosting family
+/// (`rpc::mob_hosting_tests`).
 #[tokio::test]
-async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_grant() {
+async fn the_methods_over_the_mobs_of_the_host_but_the_standing_are_refused_without_the_admin_grant()
+ {
     let temp = tempfile::tempdir().expect("tempdir");
     let launch_mob = format!("door-rows-hosting-{}", uuid::Uuid::new_v4().simple());
     let second = format!("{launch_mob}-second");
@@ -10300,7 +10305,10 @@ async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_gra
         }
     }
     // The standing needs no grant: the same person is answered it for the
-    // launch mob, with the mob's id and a word.
+    // launch mob. The mob has no member, so the person is shown every
+    // member: the answer is the one the host reads, the idle mob with its
+    // counts.
+    let of_the_host = crate::rpc::mob_hosting_tests::stood(&launch, &launch_mob, "idle").await;
     let answer = ask_as(
         &app,
         rpc_request("meta/mobs/standing", &json!({"mob_id": launch_mob})),
@@ -10308,13 +10316,10 @@ async fn the_methods_over_the_mobs_of_the_host_are_refused_without_the_admin_gra
     )
     .await;
     let body = body_of(&answer);
-    if body.get("error").is_some()
-        || body["result"]["mob_id"] != json!(launch_mob)
-        || !body["result"]["standing"].is_string()
-    {
+    if body.get("error").is_some() || body["result"] != of_the_host {
         wrong.push(format!(
-            "meta/mobs/standing: a person without the admin grant is not answered the standing \
-             of the launch mob: {} {:.200}",
+            "meta/mobs/standing: a person without the admin grant does not read the standing \
+             of the launch mob as the host reads it ({of_the_host}): {} {:.200}",
             answer.0, answer.2
         ));
     }

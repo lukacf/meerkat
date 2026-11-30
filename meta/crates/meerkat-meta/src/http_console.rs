@@ -3069,7 +3069,10 @@ async fn console_mob_hosting_rpc(
 /// then the filter it applies ([`retain_visible_member_rows`]) on the
 /// caller's view taken for that mob, over the access cache primed from the
 /// mob's roster as the dispatch primes it. The caller is shown every member
-/// when the filter leaves no row out. Nothing is loaded: the mob is read
+/// when the filter leaves no row out and the list skipped no roster entry
+/// ([`crate::rpc::mob_hosting::MembersShown::of_a_listing`]): an entry the
+/// list shows to nobody was judged for nobody, so it counts as not shown,
+/// for an administrator too. Nothing is loaded: the mob is read
 /// only where the host's mob set manages it now
 /// ([`crate::unified_runtime::MobResolver::resolve_if_loaded`]).
 struct ConsoleMemberSight<'a> {
@@ -3107,15 +3110,14 @@ impl ConsoleMemberSight<'_> {
         if let Some(identity_runtime) = served.identity_runtime.as_ref() {
             prime_current_runtime_aliases_of(identity_runtime, &controller, stored).await;
         }
-        let (mut rows, entries) =
-            console_listed_member_rows(&served.runtime, served.identity_runtime.as_ref()).await;
+        let ConsoleListedMembers {
+            mut rows,
+            entries,
+            skipped,
+        } = console_listed_member_rows(&served.runtime, served.identity_runtime.as_ref()).await;
         let listed = rows.len();
         retain_visible_member_rows(&mut rows, &served.runtime, &entries, Some(&view)).await;
-        if rows.len() == listed {
-            MembersShown::Every
-        } else {
-            MembersShown::NotEvery
-        }
+        MembersShown::of_a_listing(listed, rows.len(), skipped)
     }
 }
 
@@ -10017,33 +10019,54 @@ async fn listed_side_chat_lineages(
     lineages
 }
 
+/// One reading of a mob's roster as `meta/list_members` lists it, before
+/// its caller's view is applied.
+struct ConsoleListedMembers {
+    /// The rows the list answers before the caller's view is applied.
+    rows: Vec<Value>,
+    /// The roster entries the rows were serialized from, the skipped ones
+    /// too.
+    entries: Vec<meerkat_mob::runtime::MobMemberListEntry>,
+    /// How many roster entries the list leaves out for every caller: an
+    /// entry whose runtime alias is no longer its identity's current one,
+    /// and an entry whose binding cannot be read.
+    skipped: usize,
+}
+
 /// The rows `meta/list_members` answers for `runtime`'s mob before its
 /// caller's view is applied, with the roster entries they were serialized
 /// from: every member of the roster, the retiring ones too, apart from an
-/// entry whose runtime alias is no longer its identity's current one, which
-/// the list shows to nobody. The member list filters these rows for its
-/// caller ([`retain_visible_member_rows`]), and the read of a mob's standing
-/// counts how many of them that filter keeps ([`ConsoleMemberSight`]): one
-/// reading of the roster for both.
+/// entry whose runtime alias is no longer its identity's current one or
+/// whose binding cannot be read, which the list shows to nobody and which
+/// is counted as skipped. The member list filters these rows for its caller
+/// ([`retain_visible_member_rows`]), and the read of a mob's standing counts
+/// how many of them that filter keeps and how many entries were skipped
+/// ([`ConsoleMemberSight`]): one reading of the roster for both.
 async fn console_listed_member_rows(
     runtime: &MobRuntime,
     identity_runtime: Option<&Arc<crate::identity_first::IdentityRuntime>>,
-) -> (Vec<Value>, Vec<meerkat_mob::runtime::MobMemberListEntry>) {
+) -> ConsoleListedMembers {
     let handle = runtime.handle();
     let entries = handle.list_members_including_retiring().await;
     let model_registry = console_member_model_registry(runtime);
-    let mut members = Vec::with_capacity(entries.len());
+    let mut rows = Vec::with_capacity(entries.len());
+    let mut skipped = 0;
     for entry in &entries {
         let alias = crate::member_comms_id::runtime_alias_str(entry.agent_identity.as_str());
         if stale_runtime_alias_json_rpc_error("list_members", identity_runtime, alias.as_ref())
             .await
             .is_some()
         {
+            skipped += 1;
             continue;
         }
-        members.push(member_entry_to_console_json(runtime, model_registry.as_ref(), entry).await);
+        rows.push(member_entry_to_console_json(runtime, model_registry.as_ref(), entry).await);
     }
-    (members, entries)
+    ConsoleListedMembers {
+        rows,
+        entries,
+        skipped,
+    }
 }
 
 /// Filter serialized member rows (`meta/list_members`, `find_members`)
@@ -20142,8 +20165,11 @@ async fn handle_console_runtime_rpc_with_visibility(
         })
         .await,
         "meta/list_members" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
-            let (mut members, entries) =
-                console_listed_member_rows(runtime, identity_runtime.as_ref()).await;
+            let ConsoleListedMembers {
+                rows: mut members,
+                entries,
+                skipped: _,
+            } = console_listed_member_rows(runtime, identity_runtime.as_ref()).await;
             retain_visible_member_rows(&mut members, runtime, &entries, access_view).await;
             response_value(response_id, Some(Value::Array(members)), None)
         })
@@ -44227,7 +44253,8 @@ mod mob_hosting_console_access_tests {
     /// runtime admin grant with no resource. A mob's standing needs no
     /// grant at the entry, as the member list needs none.
     #[test]
-    fn every_method_over_the_mobs_of_the_host_needs_runtime_admin_on_the_console() {
+    fn every_method_over_the_mobs_of_the_host_but_the_standing_needs_runtime_admin_on_the_console()
+    {
         for method in crate::rpc::mob_hosting::MOB_HOSTING_METHODS {
             let required = if *method == crate::rpc::mob_hosting::MOBS_STANDING {
                 None

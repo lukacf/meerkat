@@ -1761,12 +1761,19 @@ rm -rf "$shard_outputs"
 
 # Three places list the audit shards in prose: the Makefile's comment at the
 # machine-verify target, the tlc-audits row of docs/reference/build-and-ci.mdx
-# and the tlc-audits entry of CLAUDE.md. Each names the lane's own list
-# (audit_shard() in machine_verify_all_tlc_test.sh) by the two ends of every
-# run of consecutive shard names, and the last two also give the number of
-# shards in words. A shard added to the lane or taken from it fails this
-# check until all three say so.
-lane_shards="$(sed -nE 's/^    ((audits-[a-z]+\|)*audits-[a-z]+)\) return 0 ;;$/\1/p' crates/xtask/tests/machine_verify_all_tlc_test.sh | tr '|' '\n')"
+# and the tlc-audits entry of CLAUDE.md. This check reads the lane's own list
+# (the arm of audit_shard() in machine_verify_all_tlc_test.sh: shard names
+# joined by "|", at any indentation, as the planner's reader takes it) and
+# requires of each place that the set of `audits-<name>` words in it is
+# exactly the set of the two ends of every run of consecutive shard names,
+# and of the docs row and the CLAUDE.md entry also the fixed phrase "the
+# <count in words> hand-written TLC". It reads no word between two names
+# ("through", ".."), so a place that gave the run ends as single shards
+# would pass: the count phrase closes that for the docs row and CLAUDE.md,
+# and nothing does for the Makefile comment, which gives no count. One shard
+# added to the lane or taken from it moves a run end and the count, and
+# fails this check until the places follow.
+lane_shards="$(sed -nE 's/^[[:space:]]*((audits-[a-z0-9]+\|)*audits-[a-z0-9]+)\) return 0 ;;$/\1/p' crates/xtask/tests/machine_verify_all_tlc_test.sh | tr '|' '\n' || true)"
 lane_shard_count="$(printf '%s\n' "$lane_shards" | grep -c 'audits-' || true)"
 # A shard name follows another when the two differ only in the last letter,
 # by one step (audits-o, then audits-q, starts a new run).
@@ -1806,7 +1813,7 @@ lane_shard_word="$(count_in_words "$lane_shard_count")"
 # place says that the lane's list does not; nothing when they agree.
 shard_list_disagreement() {
   local place="$1" text="$2" counted="$3" named
-  named="$(printf '%s\n' "$text" | grep -oE 'audits-[a-z]+' | sort -u || true)"
+  named="$(printf '%s\n' "$text" | grep -oE 'audits-[a-z0-9]+' | sort -u || true)"
   if [ "$named" != "$(printf '%s\n' "$lane_shard_range_ends" | sort -u)" ]; then
     echo " ${place} names the shards$(printf ' %s' ${named:-none}), the lane's runs end at$(printf ' %s' $lane_shard_range_ends);"
   fi
@@ -1822,12 +1829,14 @@ shard_list_disagreements="$(
   shard_list_disagreement "the tlc-audits entry of CLAUDE.md" \
     "$(awk '/^- `tlc-audits`:/ { on = 1; print; next } on && /^- `/ { on = 0 } on' CLAUDE.md)" yes
 )"
-if [ "$lane_shard_count" -gt 0 ] && [ "$lane_shard_word" != none ] && [ -z "$shard_list_disagreements" ]; then
-  ok "TLC lane shard lists: the Makefile comment, the build-and-ci table row and CLAUDE.md name the lane's ${lane_shard_count} audit shards (in words ${lane_shard_word}; runs end at$(printf ' %s' $lane_shard_range_ends))"
-elif [ "$lane_shard_count" -eq 0 ] || [ "$lane_shard_word" = none ]; then
-  bad "TLC lane shard lists: the lane's audit_shard() list was not read, or has a number of shards this check has no word for (${lane_shard_count}; it knows twenty to forty-nine)"
-else
+if [ "$lane_shard_count" -eq 0 ]; then
+  bad "TLC lane shard lists: no audit_shard() arm was read from crates/xtask/tests/machine_verify_all_tlc_test.sh (shard names joined by | on one line that ends in ') return 0 ;;')"
+elif [ "$lane_shard_word" = none ]; then
+  bad "TLC lane shard lists: the lane has ${lane_shard_count} audit shards, a number this check has no word for (it knows twenty to forty-nine)"
+elif [ -n "$shard_list_disagreements" ]; then
   bad "TLC lane shard lists:$(printf '%s' "$shard_list_disagreements" | tr '\n' ' ')"
+else
+  ok "TLC lane shard lists: the Makefile comment, the build-and-ci table row and CLAUDE.md name the lane's ${lane_shard_count} audit shards (in words ${lane_shard_word}; runs end at$(printf ' %s' $lane_shard_range_ends))"
 fi
 
 # setup-tlc-ci is the one TLC install: the repository's immutable mirror of

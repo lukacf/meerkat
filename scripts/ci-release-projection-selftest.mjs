@@ -564,7 +564,7 @@ if (args[0] === "api") {
     WASM: "false", WASM_CHECK_RESULT: "skipped", SDK_HOST_RESULT: "skipped", EXAMPLE_WEB_RESULT: "skipped",
     WASM_TIMERS_RESULT: "skipped", BAZEL_GRAPH_RESULT: "success", RUST_CHANGED: "false", IS_MAIN_PUSH: "true",
     IS_PULL_REQUEST: "false", PLAN_EVENT: "push", CLOSURE_CHECK: "false", RUSTDOC: "false", GOVERNED_JSONL: "false",
-    MCP_CONFINEMENT_POSITIVE: "false", DEFERRED_TO_PUSH: "", READER_NOT_RUN: "",
+    MCP_CONFINEMENT_POSITIVE: "false", DEFERRED_TO_PUSH: "", READER_NOT_RUN: "", READER_WHOLE_LIBRARY: "",
     SDK_HOST: "false", BAZEL_GRAPH: "true", EXAMPLES_BROWSER: "false", EXAMPLE_WEB: "false", EXAMPLE_WEB_WASM: "false",
     MODE: "release-projection", REASON: "release projection", SHARD_COUNT: "0", UNIT_SHARD_COUNT: "6",
     UNIT_DEFERRED: "", UNIT_DEFERRED_COUNT: "0", PACKAGE_COUNT: "0", CLOSURE_COUNT: "0",
@@ -664,6 +664,16 @@ if (args[0] === "api") {
   const notRunRun = runGate({ ...pullRequestGate, READER_NOT_RUN: "integration-tests:test:gpt_live_public_e2e" });
   assert.equal(notRunRun.status, 0, notRunRun.stdout);
   assert.match(notRunRun.stdout, /::notice::readers of changed files that need live-provider credentials run in no CI lane: integration-tests:test:gpt_live_public_e2e/);
+  // A reader row that keeps the whole test binary of a library whose tests
+  // compile in parts is printed as a warning, with its reason, and passes;
+  // a run without one prints no such line.
+  const wholeLibraryRun = runGate({ ...pushGate, READER_WHOLE_LIBRARY: "meta:lib (meta/crates/meerkat-meta/tests/outside_reader.rs is outside meta/crates/meerkat-meta/src)" });
+  assert.equal(wholeLibraryRun.status, 0, wholeLibraryRun.stdout);
+  assert.match(
+    wholeLibraryRun.stdout,
+    /^::warning title=Reader row builds a whole library test binary::a reader row keeps the whole library test binary of a package whose library tests compile in parts: meta:lib \(meta\/crates\/meerkat-meta\/tests\/outside_reader\.rs is outside meta\/crates\/meerkat-meta\/src\)$/m,
+  );
+  assert.doesNotMatch(runGate(pushGate).stdout, /whole library test binary/);
   assert.equal(runGate(pushGate).status, 0, `the gate accepts a push that ran them: ${runGate(pushGate).stdout}`);
   // The WASM timer lane runs with the example web suites' wasm build
   // (example_web_wasm), which a pull request can leave to the push while the

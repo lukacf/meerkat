@@ -2695,6 +2695,17 @@ async fn standing_for(
     mob_id: &str,
     caller: crate::rpc::mob_hosting::StandingCaller,
 ) -> Value {
+    standing_asked_for(host, mob_id, caller)
+        .await
+        .expect("the standing is answered")
+}
+
+/// [`standing_for`], with the door's refusal kept apart from an answer.
+async fn standing_asked_for(
+    host: &UnifiedRuntime,
+    mob_id: &str,
+    caller: crate::rpc::mob_hosting::StandingCaller,
+) -> Result<Value, crate::rpc::JsonRpcError> {
     crate::rpc::mob_hosting::handle_mob_standing_for_a_caller(
         &host.mob_resolver(),
         crate::rpc::mob_addressing::MobRefusalDoor::Callers,
@@ -2702,7 +2713,6 @@ async fn standing_for(
         caller,
     )
     .await
-    .expect("the standing is answered")
 }
 
 /// The standing of a mob another mob's member created goes to an
@@ -3365,7 +3375,15 @@ async fn on_a_console_without_an_administrator_nobody_reads_a_loaded_mobs_standi
 ///   the word of the records, and nothing is loaded;
 /// - with the load in the hold, that caller reads the withheld answer;
 /// - with the load in the hold, an administrator reads the loaded mob's
-///   own answer, with its counts.
+///   own answer, with its counts;
+/// - a mob destroyed inside the hold is refused to a caller who is no
+///   administrator with the refusal of an id the host never had (the code,
+///   the message and the data, with the id put in);
+/// - with the load in the hold and the loaded mob's observation held past
+///   the bound of a standing's answer, that caller reads the withheld
+///   answer.
+///
+/// Not rowed: a read the mob set itself refuses (a set that stood down).
 #[tokio::test]
 async fn a_mob_loaded_between_the_records_read_and_the_ask_is_not_answered_as_a_word_of_the_records()
  {
@@ -3459,6 +3477,107 @@ async fn a_mob_loaded_between_the_records_read_and_the_ask_is_not_answered_as_a_
                 "{case} is not handed an actor's answer as a word of the records"
             );
         }
+    }
+
+    // A mob destroyed inside the hold: a caller who is told the state is
+    // refused as for an id the host never had. The mob is one of its own,
+    // so the steps on the other mob do not depend on this one.
+    let third = id("t");
+    result(
+        &host,
+        "meta/mobs/create",
+        json!({"mob_config": config(&third)}),
+    )
+    .await;
+    let third_id = MobId::from(third.as_str());
+    set.unload_idle_mobs_for_tests().await;
+    assert!(
+        set.mob_inventory()
+            .await
+            .expect("the inventory reads")
+            .dormant
+            .contains(&third_id),
+        "the fixture of this step is a second mob that is not loaded"
+    );
+    let never = id("n");
+    let of_an_id_no_mob_has = standing_asked_for(&host, &never, caller(false))
+        .await
+        .expect_err("an id the host does not have is refused");
+    {
+        let hold = crate::rpc::mob_hosting::destroy_seam::hold_the_next("standing", &third);
+        let late = standing_asked_for(&host, &third, caller(false));
+        tokio::pin!(late);
+        tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                tokio::select! {
+                    answer = &mut late => {
+                        panic!("the request answered before it was held: {answer:?}")
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(5)) => {
+                        if hold.reached.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the request reads the records and reaches the hold");
+        result(&host, "meta/mobs/destroy", json!({"mob_id": third})).await;
+        hold.release.notify_one();
+        let refused = tokio::time::timeout(Duration::from_mins(1), late)
+            .await
+            .expect("the held standing answers")
+            .expect_err("a mob destroyed inside the hold is refused");
+        assert_eq!(
+            (
+                refused.code,
+                refused.message.replace(&third, &never),
+                refused
+                    .data
+                    .map(|data| data.to_string().replace(&third, &never)),
+            ),
+            (
+                of_an_id_no_mob_has.code,
+                of_an_id_no_mob_has.message,
+                of_an_id_no_mob_has.data.map(|data| data.to_string()),
+            ),
+            "the refusal of a mob that is gone is the refusal of an id the host never had"
+        );
+    }
+
+    // The mob loaded inside the hold, and its actor's observation held past
+    // the bound of a standing's answer: the set's typed read gives no
+    // answer in time, and a caller who is no administrator reads the
+    // withheld answer.
+    set.unload_idle_mobs_for_tests().await;
+    assert!(not_loaded().await, "the mob is not loaded again");
+    {
+        let hold = crate::rpc::mob_hosting::destroy_seam::hold_the_next("standing", &second);
+        let late = standing_for(&host, &second, caller(false));
+        tokio::pin!(late);
+        until_held(late.as_mut(), &hold).await;
+        result(&host, "meta/mobs/get", json!({"mob_id": second})).await;
+        assert!(
+            !not_loaded().await,
+            "the fixture of this step is a mob loaded inside the hold"
+        );
+        let (reached, release) =
+            meerkat_mob::MobHandle::arm_idle_observation_test_gate(second_id.clone());
+        hold.release.notify_one();
+        let answer = tokio::time::timeout(Duration::from_mins(1), late)
+            .await
+            .expect("the held standing answers");
+        tokio::time::timeout(Duration::from_secs(1), reached)
+            .await
+            .expect("the read reached the mob's observation before it gave up")
+            .expect("the observation's gate was reached");
+        drop(release);
+        assert_eq!(
+            answer,
+            withheld(&second),
+            "a typed read that does not answer within the bound is the withheld answer"
+        );
     }
     drop(set);
     shut_down(&host, &[&second]).await;

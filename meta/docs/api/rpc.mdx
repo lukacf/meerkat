@@ -1065,8 +1065,9 @@ Limits:
   records. Every other caller reads the `members_not_visible` answer. Only
   one of these eight words is handed on in this way: an answer the mob's
   actor gave goes to an administrator, and every other caller reads the
-  `members_not_visible` answer in its place; a mob that is gone by the
-  time it is asked is refused as an id the host does not have.
+  `members_not_visible` answer in its place, also where the host's read of
+  the mob was refused or did not answer within the bound; a mob that is
+  gone by the time it is asked is refused as an id the host does not have.
 - A mob one of the host's agents created is answered like every other mob:
   while it is loaded, an administrator reads its verdict and any other
   caller who may address it reads the `members_not_visible` answer.

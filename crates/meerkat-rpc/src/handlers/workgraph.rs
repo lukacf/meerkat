@@ -297,7 +297,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{handle_list, handle_snapshot, work_items_response};
+    use super::{handle_events, handle_list, handle_snapshot, work_items_response};
     use crate::protocol::{RpcId, RpcResponse};
     use crate::session_runtime::SessionRuntime;
 
@@ -396,6 +396,68 @@ mod tests {
         ] {
             assert!(!keys.contains_key(absent), "{absent}: {result}");
         }
+    }
+
+    /// `workgraph/events` answers each event with what its store recorded
+    /// beside it: `actor` for an event a caller bound by the host wrote, and
+    /// `previous_labels` for an update that changed the item's labels. An
+    /// event written with no caller has neither key. The page's own members
+    /// are those of the released answer.
+    #[tokio::test]
+    async fn workgraph_events_answers_who_wrote_an_event() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let runtime = workgraph_runtime(&temp);
+        let service = runtime.workgraph_service().expect("workgraph service");
+        let writer = meerkat::WorkOwnerKey::session("019e63c2-0000-7000-8000-0000000000a1")
+            .expect("session key");
+        let bound = service
+            .for_caller(writer.clone())
+            .await
+            .expect("a service value bound to the writer");
+        let created = bound
+            .create(meerkat::CreateWorkItemRequest {
+                title: "written by a bound caller".to_string(),
+                labels: std::collections::BTreeSet::from(["x".to_string()]),
+                ..Default::default()
+            })
+            .await
+            .expect("create");
+        let relabel: meerkat::UpdateWorkItemRequest = serde_json::from_value(json!({
+            "id": created.id,
+            "expected_revision": created.revision,
+            "labels": ["y"],
+        }))
+        .expect("update request");
+        bound.update(relabel).await.expect("relabel");
+        service
+            .create(meerkat::CreateWorkItemRequest {
+                title: "written by the host".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("the host's create");
+
+        let result = result_json(&handle_events(Some(RpcId::Num(1)), None, runtime).await);
+        let events = result["events"].as_array().expect("events");
+        assert_eq!(events.len(), 3, "{result}");
+        assert_eq!(events[0]["actor"], json!(writer), "{result}");
+        assert!(events[0].get("previous_labels").is_none(), "{result}");
+        assert_eq!(events[1]["actor"], json!(writer), "{result}");
+        assert_eq!(events[1]["previous_labels"], json!(["x"]), "{result}");
+        assert!(events[2].get("actor").is_none(), "{result}");
+        assert!(events[2].get("previous_labels").is_none(), "{result}");
+        assert_eq!(result["truncated"], json!(false), "{result}");
+        let page_keys: Vec<&str> = result
+            .as_object()
+            .expect("result object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            page_keys,
+            ["event_high_water_mark", "events", "truncated"],
+            "{result}"
+        );
     }
 
     /// `workgraph/list` and `workgraph/snapshot` continue a walk from the

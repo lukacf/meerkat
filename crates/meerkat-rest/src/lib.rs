@@ -16547,6 +16547,62 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         assert_eq!(walked, created);
     }
 
+    /// `GET /workgraph/events` answers each event with what its store
+    /// recorded beside it: `actor` for an event a caller bound by the host
+    /// wrote, none for the host's own write.
+    #[tokio::test]
+    async fn rest_workgraph_events_answer_who_wrote_an_event() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let writer = meerkat::WorkOwnerKey::session("019e63c2-0000-7000-8000-0000000000a1")
+            .expect("session key");
+        state
+            .workgraph_service
+            .for_caller(writer.clone())
+            .await
+            .expect("a service value bound to the writer")
+            .create(meerkat::CreateWorkItemRequest {
+                title: "written by a bound caller".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("the bound caller's create");
+        state
+            .workgraph_service
+            .create(meerkat::CreateWorkItemRequest {
+                title: "written by the host".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("the host's create");
+        let app = router(state);
+
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/workgraph/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let page: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let events = page["events"].as_array().expect("events");
+        assert_eq!(events.len(), 2, "{page}");
+        assert_eq!(events[0]["actor"], json!(writer), "{page}");
+        assert!(events[1].get("actor").is_none(), "{page}");
+        assert_eq!(page["truncated"], json!(false), "{page}");
+    }
+
     #[tokio::test]
     async fn test_workgraph_rest_routes_are_read_only() {
         use axum::body::Body;

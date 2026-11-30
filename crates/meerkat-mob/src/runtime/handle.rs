@@ -18786,31 +18786,49 @@ impl MobHandle {
     /// The member's progress as MobMachine last recorded it, read from the
     /// published machine state: it enters no actor queue, reads no session
     /// and wakes no member, so it answers for every member of a large mob at
-    /// the cost of one borrow.
+    /// the cost of one roster read and one borrow.
     ///
     /// MobMachine records a member's progress when the member's status is
     /// read ([`Self::member_status`]), so this is as fresh as the last such
     /// read; `last_progress_at_ms` says when the member last advanced. `None`
     /// when the machine holds no observation of the member: it was never
-    /// read, or the mob holds no member under the name. A member the machine
-    /// holds Dormant has no run open here and reads as [`Self::member_status`]
-    /// reads it, with no observation needed.
+    /// read, or the mob holds no member under the name. The machine keeps a
+    /// retired member's last record under its name until a member is next
+    /// spawned under it, so the record is answered only for a member the
+    /// roster lists: a retired member's name reads `None`. The roster read
+    /// is waited for, so `None` never stands for a roster that could not be
+    /// read. The wait is the roster lock's, so it can last as long as a
+    /// roster write does: the apply of a member wake holds the roster while
+    /// it restores the member, and a read that meets it answers after it.
+    /// A member the machine holds Dormant has no
+    /// run open here and reads as [`Self::member_status`] reads it, with no
+    /// observation needed.
     ///
     /// Observation only: nothing that decides routing, admission or
     /// membership reads this.
     #[must_use]
-    pub fn member_recorded_progress(
+    pub async fn member_recorded_progress(
         &self,
         member: &AgentIdentity,
     ) -> Option<MemberProgressSnapshot> {
         let dsl_identity = mob_dsl::AgentIdentity::from_domain(member);
-        // Watch-borrow discipline: the guard stays inside this sync fn and
-        // never crosses an await.
+        // MobMachine keeps the last record under a name until a member is
+        // next spawned, recovered, seated or rotated under it, so a retired
+        // member's name still holds the retired member's record. Only a
+        // member the roster lists is answered. The roster read is waited
+        // for, as the member listing waits for it: a read that could not be
+        // made is never answered as "no record".
+        let listed = self.roster.read().await.get(member).is_some();
+        // Watch-borrow discipline: the guard is taken after the roster read
+        // and never crosses an await.
         let state = self.machine_state_watch_rx.borrow();
         if super::boot_plan::member_is_dormant(&state, &dsl_identity) {
             return Some(super::actor::dormant_member_progress(&state, &dsl_identity));
         }
         state.member_last_observed_at_ms.get(&dsl_identity)?;
+        if !listed {
+            return None;
+        }
         let run_state = if state
             .member_run_open
             .get(&dsl_identity)

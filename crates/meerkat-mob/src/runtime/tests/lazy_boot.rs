@@ -3968,6 +3968,7 @@ async fn a_dormant_members_status_reads_idle_and_healthy_with_its_durable_previe
     // read: it is that fact, and it enters no actor queue.
     let recorded_unread = handle
         .member_recorded_progress(&target)
+        .await
         .expect("a dormant member's recorded progress");
     assert_eq!(recorded_unread.run_state, MemberRunState::Idle);
     assert_eq!(recorded_unread.health, MemberHealthClass::Healthy);
@@ -3984,7 +3985,7 @@ async fn a_dormant_members_status_reads_idle_and_healthy_with_its_durable_previe
         assert_eq!(progress.health, MemberHealthClass::Healthy, "{status:?}");
         assert_eq!(progress.in_flight_work, 0, "{status:?}");
         assert_eq!(
-            handle.member_recorded_progress(&target).as_ref(),
+            handle.member_recorded_progress(&target).await.as_ref(),
             Some(progress),
             "the recorded progress of a dormant member is its status read's"
         );

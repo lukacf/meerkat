@@ -1140,12 +1140,12 @@ flight, the deliveries parked behind its admission and its health class,
 beside the limit that bounds the parked deliveries. Served on
 `POST /console/rpc` only, per mob: `mob_id` selects a mob the caller may
 address, as on every Console method served per mob, and a mob the gateway
-does not serve to the caller is refused like an id no mob has. The read
-enters no actor queue, reads no session and wakes no member.
+does not serve to the caller is refused like an id no mob has. Reading the
+facts enters no actor queue, reads no session and wakes no member.
 
 | Param | Type | Required | Description |
 |-------|------|----------|-------------|
-| `members` | `string[]` | no | The members to answer, at most 256 names. Without it the answer lists the members the caller may view, by the rule of `meta/list_members` |
+| `members` | `string[]` | no | The members to answer, at most 256 names. Without it, or with `null`, the answer lists the members the caller may view, by the rule of `meta/list_members`. An empty list names no member and is answered no row |
 
 ```json
 {
@@ -1164,21 +1164,23 @@ enters no actor queue, reads no session and wakes no member.
 }
 ```
 
-- `answer` is `facts`, `hidden` or `unknown`. A named member reads `hidden`
-  when the access rules refuse the caller the view of that name: the row
-  holds the name and nothing else, and a name no member holds reads the same
-  for that caller. A named member reads `unknown` when the caller may view
-  the name and the mob holds no member under it. A member private to another
-  person is answered exactly as a name no member holds, `hidden` or `unknown`
-  by the same rule, and is on no list. A request that names no member has no
-  `hidden` or `unknown` row.
+- `answer` is `facts`, `hidden` or `unknown`. A caller who is not an access
+  administrator reads `hidden` for every named member it is shown no member
+  under: the row holds the name and nothing else, and it is the same row
+  whether the access rules refuse the caller that name, the member is
+  private to another person, or no member holds the name. Only an access
+  administrator, who is shown every member, reads `unknown`, for a name no
+  member holds. A member private to another person is on no list. A request
+  that names no member has no `hidden` or `unknown` row.
 - Each fact is `{"state": "observed", "value": ...}` or
   `{"state": "not_observed", "cause": ...}`. An observed `0` is a zero; a
   fact that was not read is never spelled as one. The one cause is
-  `never_observed`: the mob records a member's work in flight and health
-  class when the member's status is read (`meta/member_status`), and holds
-  none for this member yet. Both facts are as fresh as that last read.
-  `admission_parked` is read as the request is answered.
+  `never_observed`: the mob records a running member's work in flight and
+  health class when the member's status is read (`meta/member_status`), and
+  holds none for this member yet; both facts are then as fresh as that last
+  read. A member that is seated and not running needs no such read: it reads
+  `observed`, with no work in flight and `healthy`. `admission_parked` is
+  read as the request is answered.
 - `in_flight_work` is the count `meta/member_status` reports as
   `progress.in_flight_work`: the member's open run, its pending tool calls
   and its pending operations. `health` is `healthy`, `degraded`, `wedged` or
@@ -1186,13 +1188,17 @@ enters no actor queue, reads no session and wakes no member.
   the member's admission; a delivery past
   `limits.member_admission_lane_capacity` is refused with
   `mob_member_admission_backlog_full`.
-- `view` is `complete` for a caller entitled to every member of the mob (an
-  access administrator, or the operator of a console that enforces no access
-  rule and keeps nobody apart) and `may_be_incomplete` for every other
-  caller. It states what the caller is entitled to, not what the mob holds:
-  such a caller reads `may_be_incomplete` whether or not a member was left
-  out. The answer carries no count of members left out and no total over
-  members.
+- `view` is `complete` for an access administrator and `may_be_incomplete`
+  for every other caller, the operator of a console with no access rules
+  included: that operator is still kept out of a member private to a person.
+  It states the caller's standing, not what the mob holds: such a caller
+  reads `may_be_incomplete` whether or not a member was left out. An
+  administrator reads `complete` only where it was counted: the answer holds
+  a row for every roster entry the read found, or for every name the request
+  names. It reads `may_be_incomplete` when the listing left an entry out: a
+  roster entry that is a generated runtime id other than its identity's
+  current one, or an entry whose binding could not be read. The answer
+  carries no count of members left out and no total over members.
 
 ### `meta/fork_member` (Console)
 

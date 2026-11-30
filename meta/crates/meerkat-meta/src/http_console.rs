@@ -20085,7 +20085,15 @@ async fn handle_console_runtime_rpc_with_visibility(
             let entries = handle.list_members_including_retiring().await;
             // One reading of the lane gauge for the whole answer.
             let backlog = handle.member_admission_backlog();
-            let members = match named {
+            // Only an administrator is entitled to every member. Every other
+            // caller can be kept out of one: by the access rules, or as the
+            // one operator of a console that identifies nobody is kept out
+            // of a member private to a person.
+            let administrator = access_view.is_some_and(|view| view.is_admin());
+            // How many rows a complete answer holds: one for each roster
+            // entry read, or one for each name the request names.
+            let owed = named.as_ref().map_or(entries.len(), Vec::len);
+            let members: Vec<crate::mob_status_read::MemberStatusRow> = match named {
                 // The members the caller may view: the rows `meta/list_members`
                 // answers, by the same rule.
                 None => {
@@ -20102,6 +20110,10 @@ async fn handle_console_runtime_rpc_with_visibility(
                         .await
                         .is_some()
                         {
+                            // Left out: a generated runtime id that is not
+                            // its identity's current one, or an entry whose
+                            // binding could not be read. The answer then
+                            // holds fewer rows than the roster has entries.
                             continue;
                         }
                         listed.push(crate::mob_handle_runtime::member_entry_to_json(entry));
@@ -20111,70 +20123,77 @@ async fn handle_console_runtime_rpc_with_visibility(
                         .iter()
                         .filter_map(|row| row.get("agent_identity").and_then(Value::as_str))
                         .collect();
-                    entries
-                        .iter()
-                        .filter_map(|entry| {
-                            let alias = crate::member_comms_id::runtime_alias_str(
-                                entry.agent_identity.as_str(),
-                            );
-                            shown.contains(alias.as_ref()).then(|| {
-                                crate::mob_status_read::MemberStatusRow {
-                                    identity: alias.into_owned(),
-                                    answer: crate::mob_status_read::member_facts(
-                                        &handle,
-                                        &backlog,
-                                        &entry.agent_identity,
-                                    ),
-                                }
-                            })
-                        })
-                        .collect()
+                    let mut rows = Vec::with_capacity(shown.len());
+                    for entry in &entries {
+                        let alias = crate::member_comms_id::runtime_alias_str(
+                            entry.agent_identity.as_str(),
+                        );
+                        if !shown.contains(alias.as_ref()) {
+                            continue;
+                        }
+                        rows.push(crate::mob_status_read::MemberStatusRow {
+                            identity: alias.into_owned(),
+                            answer: crate::mob_status_read::member_facts(
+                                &handle,
+                                &backlog,
+                                &entry.agent_identity,
+                            )
+                            .await,
+                        });
+                    }
+                    rows
                 }
                 // Each named member, judged under its name as a read of one
-                // member is (`meta/member_status`): a name the rules refuse
-                // the caller reads hidden whether or not a member holds it,
-                // and a member private to another person reached here under
-                // a name no member holds.
-                Some(names) => names
-                    .into_iter()
-                    .map(|name| {
+                // member is (`meta/member_status`). A caller who is not an
+                // administrator reads one word, `hidden`, for every name it
+                // is shown no member under: a name the rules refuse it, a
+                // member private to another person (reached here under a
+                // name no member holds) and a name no member holds read
+                // alike. Only an administrator, who is shown every member,
+                // reads `unknown` for a name no member holds.
+                Some(names) => {
+                    let mut rows = Vec::with_capacity(names.len());
+                    for name in names {
                         let refused = access_view
                             .filter(|view| view.enforced())
                             .is_some_and(|view| !view.allows_agent(ACTION_AGENT_VIEW, &name));
-                        let answer = if refused {
-                            crate::mob_status_read::MemberStatusAnswer::Hidden
+                        let found = if refused {
+                            None
                         } else {
                             let identity =
                                 crate::member_comms_id::roster_member_id_for_supplied_id(&name);
-                            match entries.iter().find(|entry| entry.agent_identity == identity) {
-                                Some(entry) => crate::mob_status_read::member_facts(
+                            entries.iter().find(|entry| entry.agent_identity == identity)
+                        };
+                        let answer = match found {
+                            Some(entry) => {
+                                crate::mob_status_read::member_facts(
                                     &handle,
                                     &backlog,
                                     &entry.agent_identity,
-                                ),
-                                None => crate::mob_status_read::MemberStatusAnswer::Unknown,
+                                )
+                                .await
                             }
+                            None if administrator && !refused => {
+                                crate::mob_status_read::MemberStatusAnswer::Unknown
+                            }
+                            None => crate::mob_status_read::MemberStatusAnswer::Hidden,
                         };
-                        crate::mob_status_read::MemberStatusRow {
+                        rows.push(crate::mob_status_read::MemberStatusRow {
                             identity: name,
                             answer,
-                        }
-                    })
-                    .collect(),
+                        });
+                    }
+                    rows
+                }
             };
             // Whether the answer can have left a member out is the caller's
-            // entitlement alone, never what the mob holds: an administrator
-            // reads every member, and so does the one operator of a console
-            // that keeps nobody apart and enforces no rule.
-            let entitled_to_every_member = access_view.is_none_or(|view| {
-                view.is_admin() || (!view.enforced() && !view.kept_apart_from_other_people())
-            });
+            // standing alone, never what the mob holds: every caller who is
+            // not an administrator reads `may_be_incomplete` whether or not
+            // a member was left out. An administrator's answer says
+            // `complete` only where it was counted: it holds a row for each
+            // roster entry read, or for each name the request names.
             let answer = crate::mob_status_read::MobStatusAnswer {
-                view: if entitled_to_every_member {
-                    crate::mob_status_read::StatusView::Complete
-                } else {
-                    crate::mob_status_read::StatusView::MayBeIncomplete
-                },
+                view: crate::mob_status_read::view_of(administrator, members.len(), owed),
                 limits: crate::mob_status_read::limits_of(&handle),
                 members,
             };

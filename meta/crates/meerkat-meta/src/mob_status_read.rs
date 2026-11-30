@@ -7,14 +7,15 @@
 //! last recorded them ([`meerkat_mob::MobHandle::member_recorded_progress`]),
 //! the parked deliveries are the mob actor's lane gauge
 //! ([`meerkat_mob::MobHandle::member_admission_backlog`]), and the limit is
-//! the mob's own ([`meerkat_mob::MobHandle::member_admission_limits`]). The
-//! read enters no actor queue, reads no session and wakes no member.
+//! the mob's own ([`meerkat_mob::MobHandle::member_admission_limits`]).
+//! Reading these facts enters no actor queue, reads no session and wakes no
+//! member.
 //!
 //! A fact a read does not hold is said so and never read as a zero: a fact
-//! is `observed` with its value or `not_observed` with its cause. A member
-//! the caller is refused reads `hidden`, with its name and no fact. Who may
-//! read which member is the door's to judge; this module only shapes the
-//! answer.
+//! is `observed` with its value or `not_observed` with its cause. A named
+//! member the caller is shown no member under reads `hidden`, with its name
+//! and no fact, whether a member holds the name or none does. Who may read
+//! which member is the door's to judge; this module only shapes the answer.
 
 use meerkat_mob::ids::AgentIdentity;
 use meerkat_mob::{MemberAdmissionBacklogSnapshot, MemberHealthClass, MobHandle};
@@ -40,6 +41,8 @@ pub(crate) enum StatusFact<T> {
 pub(crate) enum NotObservedCause {
     /// The mob has recorded no observation of the member's progress yet: it
     /// records one when the member's status is read (`meta/member_status`).
+    /// A member that is not running needs none: it reads observed, with no
+    /// work and healthy.
     NeverObserved,
 }
 
@@ -57,10 +60,12 @@ pub(crate) enum MemberStatusAnswer {
         /// The member's health class, as MobMachine last recorded it.
         health: StatusFact<MemberHealthClass>,
     },
-    /// The caller is refused the member under this name. Nothing but the
-    /// name is in the row.
+    /// The caller is shown no member under this name: the access rules
+    /// refuse it the name, or no member it may see holds it. The two read
+    /// alike. Nothing but the name is in the row.
     Hidden,
-    /// The mob holds no member under this name.
+    /// The mob holds no member under this name. Only a caller who is shown
+    /// every member, an administrator, reads it.
     Unknown,
 }
 
@@ -73,15 +78,31 @@ pub(crate) struct MemberStatusRow {
     pub(crate) answer: MemberStatusAnswer,
 }
 
-/// Whether the answer can have left members out. It is decided by what the
-/// caller is entitled to and by nothing else: a caller who is not entitled
-/// to every member reads `may_be_incomplete` whether or not a member was
-/// left out.
+/// Whether the answer can have left members out. It is decided by the
+/// caller's standing and never by what the mob holds: every caller who is
+/// not an administrator reads `may_be_incomplete` whether or not a member
+/// was left out. Only an administrator's answer is `complete`, and only
+/// where it was counted ([`view_of`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StatusView {
     Complete,
     MayBeIncomplete,
+}
+
+/// The view of an answer of `answered` rows where a complete one holds
+/// `owed`: a row for each roster entry read, or for each name the request
+/// names. `complete` is said only to an administrator and only when the
+/// two counts are equal, so an entry the listing left out (a generated
+/// runtime id that is not its identity's current one, an entry whose
+/// binding could not be read, or a row any later filter dropped) reads
+/// `may_be_incomplete`.
+pub(crate) fn view_of(administrator: bool, answered: usize, owed: usize) -> StatusView {
+    if administrator && answered == owed {
+        StatusView::Complete
+    } else {
+        StatusView::MayBeIncomplete
+    }
 }
 
 /// The limits in force for the depths the answer carries.
@@ -100,8 +121,9 @@ pub(crate) struct MobStatusAnswer {
 }
 
 /// The members a request names under `members`: `None` when it names none
-/// (the read then lists the members its caller may view), else each name
-/// once, in the order given.
+/// (no `members`, or `null`: the read then lists the members its caller may
+/// view), else each name once, in the order given. An empty list names no
+/// member and is answered no row.
 pub(crate) fn requested_members(params: &Value) -> Result<Option<Vec<String>>, String> {
     let Some(members) = params.get("members") else {
         return Ok(None);
@@ -143,7 +165,7 @@ pub(crate) fn limits_of(handle: &MobHandle) -> MobStatusLimits {
 /// The facts of the member `identity` of `handle`'s mob, with the parked
 /// deliveries read from `backlog`, one reading of the lane gauge taken for
 /// the whole answer.
-pub(crate) fn member_facts(
+pub(crate) async fn member_facts(
     handle: &MobHandle,
     backlog: &MemberAdmissionBacklogSnapshot,
     identity: &AgentIdentity,
@@ -152,7 +174,7 @@ pub(crate) fn member_facts(
     let admission_parked = StatusFact::Observed {
         value: u64::try_from(parked).unwrap_or(u64::MAX),
     };
-    match handle.member_recorded_progress(identity) {
+    match handle.member_recorded_progress(identity).await {
         Some(progress) => MemberStatusAnswer::Facts {
             in_flight_work: StatusFact::Observed {
                 value: progress.in_flight_work,
@@ -233,5 +255,23 @@ mod tests {
         }
         let many: Vec<String> = (0..=MAX_NAMED_MEMBERS).map(|n| format!("m{n}")).collect();
         assert!(requested_members(&json!({ "members": many })).is_err());
+    }
+
+    /// `complete` is said where it was counted: to an administrator whose
+    /// answer holds a row for every entry owed. One entry skipped reads
+    /// `may_be_incomplete`, and so does every other caller, whatever the
+    /// counts.
+    #[test]
+    fn complete_is_said_only_to_an_administrator_whose_answer_holds_every_row() {
+        assert_eq!(view_of(true, 3, 3), StatusView::Complete);
+        assert_eq!(view_of(true, 0, 0), StatusView::Complete);
+        assert_eq!(view_of(true, 2, 3), StatusView::MayBeIncomplete);
+        for (answered, owed) in [(3, 3), (2, 3), (0, 0)] {
+            assert_eq!(
+                view_of(false, answered, owed),
+                StatusView::MayBeIncomplete,
+                "{answered} of {owed}"
+            );
+        }
     }
 }

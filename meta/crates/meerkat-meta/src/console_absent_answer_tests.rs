@@ -16,7 +16,7 @@ use super::console_human_admission_tests::{BOB, authenticate};
 use super::console_private_audience_tests::fully_composed_console;
 use super::console_private_side_chat_tests::{
     ALICE, ROOT, TestResult, alice_claims, bearer, bob_claims, enforced_console, fork_on_console,
-    runtime, send_on_console,
+    open_console, root_claims, runtime, send_on_console,
 };
 use super::console_side_chat_tests::seeded_member;
 use super::console_token_lapse_tests::console_rpc_as;
@@ -201,8 +201,7 @@ async fn a_fact_for_a_hidden_member_is_answered_as_one_for_an_absent_member() ->
 
 /// A mob status read answers a member hidden from the caller as a name no
 /// member holds, under each posture: named, the two answers are the same
-/// answer (`hidden` where the rules refuse the caller the name, `unknown`
-/// where they do not), and the read that names no member lists neither. The
+/// answer, `hidden`, and the read that names no member lists neither. The
 /// member's owner reads its facts.
 #[tokio::test]
 async fn a_mob_status_read_answers_a_hidden_member_as_an_absent_one() -> TestResult {
@@ -215,10 +214,7 @@ async fn a_mob_status_read_answers_a_hidden_member_as_an_absent_one() -> TestRes
         let app = console_json_router_with_state(state);
         let hidden = console_rpc_as(&app, Some(&bob), METHOD, naming(HIDDEN)).await;
         let absent = console_rpc_as(&app, Some(&bob), METHOD, naming(ABSENT)).await;
-        let expected = match posture {
-            REFUSED => "hidden",
-            _ => "unknown",
-        };
+        let expected = "hidden";
         if absent["result"]["members"] != json!([{ "identity": ABSENT, "answer": expected }]) {
             differences.push(format!(
                 "{posture}: a name no member holds is answered {absent}, expected {expected}"
@@ -249,6 +245,126 @@ async fn a_mob_status_read_answers_a_hidden_member_as_an_absent_one() -> TestRes
             differences.push(format!(
                 "{posture}: the member's owner is answered {owners}"
             ));
+        }
+    }
+    assert!(differences.is_empty(), "{differences:#?}");
+    Ok(())
+}
+
+/// A mob status read says `complete` to an administrator alone. The one
+/// operator of a console that identifies nobody is still kept out of a
+/// member private to a person: the read lists that operator the other
+/// members, and says `may_be_incomplete`, as it says to every caller who is
+/// not an administrator, whether or not a member was left out.
+#[tokio::test]
+async fn a_mob_status_read_is_complete_for_an_administrator_alone() -> TestResult {
+    const METHOD: &str = "meta/mob_status";
+    let console = PrivateSideChat::new("absent-answer-mob-status-view").await?;
+
+    let open = console_json_router_with_state(open_console(&console.runtime));
+    for read in ["first", "second"] {
+        let listed = console_rpc_as(&open, None, METHOD, json!({})).await;
+        assert!(listed["error"].is_null(), "{read} read: {listed:#}");
+        let listed = &listed["result"];
+        assert!(
+            listed.to_string().contains(SHARED) && !listed.to_string().contains(HIDDEN),
+            "{read} read: the operator of a console that identifies nobody is kept out of a \
+             member private to a person: {listed:#}"
+        );
+        assert_eq!(
+            listed["view"],
+            json!("may_be_incomplete"),
+            "{read} read: an answer that left a member out does not say complete: {listed:#}"
+        );
+    }
+
+    let mut state = console.state.clone();
+    state.access = Some(rules_for(ALICE));
+    let enforced = console_json_router_with_state(state);
+    let root = console_rpc_as(&enforced, Some(&bearer(root_claims())), METHOD, json!({})).await;
+    assert!(root["error"].is_null(), "{root:#}");
+    let root = &root["result"];
+    assert!(
+        root.to_string().contains(SHARED) && root.to_string().contains(HIDDEN),
+        "an administrator reads every member: {root:#}"
+    );
+    assert_eq!(root["view"], json!("complete"), "{root:#}");
+    Ok(())
+}
+
+/// A caller who is not an administrator reads one word for a named member
+/// it is not shown, whether a member holds the name or none does, also
+/// under access rules that name the member's exact name: an allow of exactly
+/// the two names, and a deny of exactly the two names under an allow of
+/// every agent. An administrator reads `unknown` for a name no member holds.
+#[tokio::test]
+async fn a_mob_status_read_answers_one_word_for_a_member_it_does_not_show() -> TestResult {
+    const METHOD: &str = "meta/mob_status";
+    let console = PrivateSideChat::new("absent-answer-mob-status-word").await?;
+    let naming = |name: &str| json!({ "members": [name] });
+    let denied_by_name = {
+        let actions = vec!["agent.*".to_string(), "schedule.manage".to_string()];
+        AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec![ROOT.to_string()],
+            rules: vec![
+                AccessRule {
+                    id: "drives-every-agent".to_string(),
+                    subjects: vec!["*".to_string()],
+                    actions: actions.clone(),
+                    agents: vec!["*".to_string()],
+                    ..AccessRule::default()
+                },
+                AccessRule {
+                    id: "keeps-out-of-the-named-agents".to_string(),
+                    effect: crate::access::AccessEffect::Deny,
+                    subjects: vec![BOB.to_string()],
+                    actions,
+                    agents: vec![HIDDEN.to_string(), ABSENT.to_string()],
+                    ..AccessRule::default()
+                },
+            ],
+            ..crate::access::AccessControlConfig::default()
+        })
+        .expect("access controller")
+    };
+    let rules = [
+        (NO_RULES, None),
+        (ALLOWED, Some(rules_for("*"))),
+        (REFUSED, Some(rules_for(ALICE))),
+        (
+            "an allow of exactly the two names",
+            Some(rules_that_name(&[HIDDEN, ABSENT])),
+        ),
+        ("a deny of exactly the two names", Some(denied_by_name)),
+    ];
+    let (bob, root) = (bearer(bob_claims()), bearer(root_claims()));
+    let mut differences = Vec::new();
+    for (posture, access) in rules {
+        let administered = access.is_some();
+        let mut state = console.state.clone();
+        state.access = access;
+        let app = console_json_router_with_state(state);
+        let hidden = console_rpc_as(&app, Some(&bob), METHOD, naming(HIDDEN)).await;
+        let absent = console_rpc_as(&app, Some(&bob), METHOD, naming(ABSENT)).await;
+        if absent["result"]["members"] != json!([{ "identity": ABSENT, "answer": "hidden" }]) {
+            differences.push(format!(
+                "{posture}: a name no member holds is answered {absent}"
+            ));
+        }
+        if masked(&hidden.to_string(), HIDDEN) != masked(&absent.to_string(), ABSENT) {
+            differences.push(format!(
+                "{posture}: the hidden member is answered {hidden}, a name no member holds \
+                 {absent}"
+            ));
+        }
+        if administered {
+            let absent = console_rpc_as(&app, Some(&root), METHOD, naming(ABSENT)).await;
+            if absent["result"]["members"] != json!([{ "identity": ABSENT, "answer": "unknown" }]) {
+                differences.push(format!(
+                    "{posture}: an administrator is answered {absent} for a name no member holds"
+                ));
+            }
         }
     }
     assert!(differences.is_empty(), "{differences:#?}");

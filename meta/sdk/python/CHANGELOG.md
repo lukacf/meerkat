@@ -18,7 +18,8 @@ All notable changes to the Python SDK are documented here.
   `MobStanding`, `MobStandingCounts`, `MOB_STANDINGS`,
   `MOB_STANDING_REASONS`, `MOB_UNKNOWN_CAUSES`, `MOB_STANDING` and
   `supports_mob_standing`. The call needs a gateway that lists the feature
-  capability `mob_standing` (0.9.20 and later); without it the call raises
+  capabilities `hosted_mobs` and `mob_standing` (0.9.20 and later), as the
+  stdio gateway does where it serves the hosting calls; without either the call raises
   `CapabilityUnavailableError` and sends nothing.
 
 ### Changed

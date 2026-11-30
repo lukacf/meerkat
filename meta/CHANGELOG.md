@@ -28,19 +28,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the hosting family (`meta/mobs/*`): it is served where the family is, on
   the stdio gateway and on `/console/rpc`, it loads no mob, and an id the
   host does not have is refused as on `get`. A gateway that serves it lists
-  the feature capability `mob_standing` beside `hosted_mobs`.
+  the feature capability `mob_standing`; the stdio gateway lists it beside
+  `hosted_mobs`.
 
   On the stdio gateway the host reads Meerkat's verdict. On the Console the
   method needs no grant, unlike the other six of the family
   (`runtime.admin`): a caller reads it for a mob the caller may address, and
   what the caller reads follows the members the Console shows that caller,
   judged as `meta/list_members` judges them (`agent.view`, and the rule that
-  keeps an agent private to another person). A caller who is shown every
-  member reads Meerkat's verdict as the host reads it. A caller who is not
+  keeps an agent private to another person). A roster entry that list shows
+  to nobody (one under a generated runtime id that is not its agent's
+  registered one, or whose agent's registered id cannot be read) counts as not
+  shown: while the roster holds one, every caller of the Console reads the
+  `members_not_visible` answer, an administrator too. A caller who is shown
+  every member reads Meerkat's verdict as the host reads it. A caller who is not
   reads `unknown` with the one cause `members_not_visible`, no reason and no
   counts: the mob is not asked, the answer is the same whatever the members
   the caller is not shown are doing, and it names none of them.
-  `meta/capabilities` lists the method and `mob_standing` to a Console
+  Holding `runtime.admin` does not change what a caller reads of a loaded
+  mob. `meta/capabilities` lists the method and `mob_standing` to a Console
   caller without `runtime.admin`, who is listed no other method of the
   family and not `hosted_mobs`.
 
@@ -49,10 +55,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   handed on to an administrator of the access configuration only: the
   Console does not judge the members of such a mob for a caller, so every
   other caller reads the `members_not_visible` answer, also on a Console
-  whose configuration names no administrator. For a mob that is not loaded
-  the word of the host's records (`dormant`, `stopped` and the others) goes
-  to a caller `meta/mobs/get` answers the mob's entry, and every other
-  caller reads the `members_not_visible` answer. Python:
+  whose configuration names no administrator. For a mob that is not
+  loaded, a mob an agent created too, the word of the host's records
+  (`dormant`, `stopped` and the others) goes to a caller whose
+  `meta/mobs/get` of the mob the Console's access check lets through
+  (`runtime.admin` where access is enforced, every caller where it is not),
+  and every other caller reads the `members_not_visible` answer.
+
+  Not shown by a test from end to end on a Console: the withholding of a
+  verdict that names `owned_mob_members_unread` and an administrator's read
+  of one (the decision is tested on a verdict the test builds), and a roster
+  with an entry the member list skips (the count is tested by itself). The
+  decisions for a mob an agent created are tested with the Console's
+  answers set by the test, and on a Console with a sign-in for an
+  administrator and for one caller who is none. Python:
   `runtime.mobs.standing(mob_id)` returns `MobStanding`
   (`supports_mob_standing`, `MOB_STANDINGS`, `MOB_STANDING_REASONS`,
   `MOB_UNKNOWN_CAUSES`, `MobStandingCounts`). TypeScript:

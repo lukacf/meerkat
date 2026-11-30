@@ -17,9 +17,10 @@
   `MobUnknownCause`, `parseMobStanding`, `MOB_STANDING`,
   `supportsMobStanding`, and `MOB_STANDINGS`, `MOB_STANDING_REASONS` and
   `MOB_UNKNOWN_CAUSES` with their `..._TOKENS` tuples. The call needs a
-  gateway that lists the feature capability `mob_standing` (0.9.20 and
-  later); without it the call rejects with `CapabilityUnavailableError` and
-  sends nothing.
+  gateway that lists the feature capabilities `hosted_mobs` and
+  `mob_standing` (0.9.20 and later), as the stdio gateway does where it
+  serves the hosting calls; without either the call rejects with
+  `CapabilityUnavailableError` and sends nothing.
 
 ### Changed
 

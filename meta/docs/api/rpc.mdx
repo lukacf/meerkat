@@ -608,8 +608,11 @@ mob alone lists neither the feature nor the methods. A gateway that does not
 list the feature answers each of them `-32601` (method not found). Call a
 method of this family only on a gateway that lists `hosted_mobs`.
 `meta/mobs/standing` joined the family in 0.9.20: a gateway that serves it
-lists `mob_standing` beside `hosted_mobs`, and a gateway that lists
-`hosted_mobs` without it answers the method `-32601`.
+lists `mob_standing`, and a gateway that does not list `mob_standing`
+answers the method `-32601`. The stdio gateway lists `mob_standing` beside
+`hosted_mobs`. A Console lists it, with the method, also to a caller without
+`runtime.admin`, to whom it lists neither `hosted_mobs` nor the other six
+methods.
 
 | Method | Params | Result |
 |--------|--------|--------|
@@ -978,6 +981,16 @@ same mob: the view of agents (`agent.view`) with the caller's rules, and the
 rule that keeps an agent private to another person from the caller, whether
 access rules are enforced or not.
 
+The members counted are the rows `meta/list_members` answers for the mob
+before the caller's view is applied: every member of the roster, the retiring
+ones too. A roster entry that list shows to nobody counts as not shown,
+whoever asks: an entry under a generated runtime id
+(`rt:<agent>:<generation>`) that is not its agent's registered one, or whose
+agent's registered id cannot be read. While the roster holds such an
+entry, every caller of the Console reads the `members_not_visible` answer,
+an administrator of the access configuration too; the host on the stdio
+gateway reads Meerkat's verdict as before.
+
 - A caller who is shown every member of the mob reads Meerkat's verdict as
   the host reads it, with its `reason`, `causes` and `counts`. A mob with no
   member is such a mob.
@@ -997,6 +1010,11 @@ access rules are enforced or not.
   none of them. A caller who holds no view of any member of a mob that has
   members reads it.
 
+Holding `runtime.admin` changes none of this for a loaded mob. A caller with
+the grant who is no administrator of the access configuration reads the
+`members_not_visible` answer when the Console does not show that caller
+every member, and in the first two cases under Limits.
+
 Limits:
 
 - The verdict's cause `owned_mob_members_unread` is read from the members of
@@ -1011,11 +1029,25 @@ Limits:
   caller who may address it reads the `members_not_visible` answer.
 - A mob that is not loaded has no roster to judge and no actor to ask: the
   host reads a word of its records (`dormant`, `stopped`, `loading`,
-  `unloading`, `held`, `quarantined`, `changed`, `set_incomplete`). That
-  word says what the `state` of the mob's entry says, so a caller
-  `meta/mobs/get` answers that entry (a caller who holds `runtime.admin`
-  where access is enforced, every caller where it is not) reads it. Every
-  other caller reads the `members_not_visible` answer.
+  `unloading`, `held`, `quarantined`, `changed`, `set_incomplete`). This
+  holds for every mob of the host that is not loaded, a mob one of its
+  agents created too. The word goes to a caller whose `meta/mobs/get` of the
+  same mob the Console's access check lets through: a caller who holds
+  `runtime.admin` where access is enforced, every caller where it is not.
+  `meta/mobs/list` shows such a caller the mob's `state` from the same
+  records. Every other caller reads the `members_not_visible` answer.
+
+What the tests of this release do not show:
+
+- The Console withholding a verdict that names `owned_mob_members_unread`,
+  and an administrator reading one, from end to end. The decision is tested
+  on a verdict the test builds: the cause comes about only through an
+  agent's own tool call.
+- A roster that holds an entry the member list skips. The count is tested
+  by itself.
+- The decisions for a mob one of the host's agents created are tested with
+  the Console's answers set by the test, and on a Console with a sign-in
+  for an administrator and for one caller who is none.
 
 The stdio gateway answers its host, which is shown every member: the host
 reads Meerkat's verdict always and never `members_not_visible`.

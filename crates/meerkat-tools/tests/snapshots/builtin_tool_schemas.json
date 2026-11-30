@@ -28,6 +28,13 @@
         "description": "The command to execute (POSIX-style parsing for policy checks)",
         "type": "string"
       },
+      "stdin": {
+        "description": "Text written to the command's standard input, which is then closed: a script for `sh -s` or `python3 -`, or data for a filter. Without it the command reads end of input at once. At most 1 MiB.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
       "timeout_secs": {
         "description": "Timeout in seconds, at least 1 (uses config default if not specified)",
         "format": "uint64",
@@ -38,7 +45,7 @@
         ]
       },
       "working_dir": {
-        "description": "Working directory (relative to project root)",
+        "description": "Working directory, relative to the project root. A relative path in the command is resolved from it. Without it the command runs in the project root, where a relative path names the same file as for the file tools.",
         "type": [
           "string",
           "null"

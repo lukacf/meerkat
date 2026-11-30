@@ -223,6 +223,11 @@ struct ShellRunnerSpecification {
     working_dir: String,
     placement: ExecutionPlacement,
     timeout_secs: u64,
+    /// Text the call gave for the command's standard input. It is part of
+    /// what the job runs, so a replayed call that gives other text is a
+    /// different specification, as a changed command is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stdin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     monitor: Option<MonitorRunnerSpecification>,
 }
@@ -786,13 +791,16 @@ impl JobManager {
             tool_call_id,
             run_id,
             None,
+            None,
         )
         .await
     }
 
     /// Like [`Self::spawn_job_for_call_in_run`], running the call's single
     /// native entry step immediately before the durable job handoff. A
-    /// refusal publishes no job and spawns nothing.
+    /// refusal publishes no job and spawns nothing. `stdin` is the text the
+    /// call gave for the command's standard input, if any.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn spawn_job_for_call_in_run_entering(
         &self,
         command: &str,
@@ -800,6 +808,7 @@ impl JobManager {
         timeout_secs: u64,
         tool_call_id: &str,
         run_id: Option<&meerkat_core::RunId>,
+        stdin: Option<&str>,
         entry: super::custody_spawn::EntryHook<'_>,
     ) -> Result<JobId, ShellError> {
         self.spawn_runner_for_call(
@@ -808,6 +817,7 @@ impl JobManager {
             timeout_secs,
             tool_call_id,
             run_id,
+            stdin,
             None,
             None,
             RestartClass::NonResumable,
@@ -903,6 +913,8 @@ impl JobManager {
             timeout_secs,
             tool_call_id,
             run_id,
+            // A monitor is given no standard-input text.
+            None,
             Some(MonitorRunnerSpecification {
                 protocol: options.protocol,
                 limits: options.limits,
@@ -923,6 +935,7 @@ impl JobManager {
         timeout_secs: u64,
         tool_call_id: &str,
         run_id: Option<&meerkat_core::RunId>,
+        stdin: Option<&str>,
         monitor: Option<MonitorRunnerSpecification>,
         monitor_starter: Option<MonitorStarter>,
         restart_class: RestartClass,
@@ -948,13 +961,16 @@ impl JobManager {
             .await?;
         let shell_path = self.resolved_shell_path().await?;
         let redactions = configured_redactions(&self.config);
-        if redactions
-            .iter()
-            .any(|resolved_value| command.contains(resolved_value))
-        {
+        // The command and the standard-input text are both written into the
+        // durable specification.
+        if redactions.iter().any(|resolved_value| {
+            command.contains(resolved_value)
+                || stdin.is_some_and(|text| text.contains(resolved_value))
+        }) {
             return Err(shell_io(
-                "detached command contains a resolved environment value; reference the \
-                 environment variable instead of persisting credential material",
+                "detached command or its standard-input text contains a resolved environment \
+                 value; reference the environment variable instead of persisting credential \
+                 material",
             ));
         }
         let submitted_at_unix = unix_time_secs();
@@ -963,6 +979,7 @@ impl JobManager {
             working_dir: resolved_dir.display().to_string(),
             placement: placement.clone(),
             timeout_secs,
+            stdin: stdin.map(str::to_owned),
             monitor: monitor.clone(),
         };
         let encoded_spec = encode_shell_artifact(&runner_spec).map_err(|error| {
@@ -1166,6 +1183,7 @@ impl JobManager {
                 ],
                 directory: &resolved_dir,
                 environment: &environment,
+                stdin: stdin.map(str::as_bytes),
             },
             None,
             OwnedProcessGroup::new,
@@ -1175,6 +1193,7 @@ impl JobManager {
             child,
             process_group,
             hold: custody,
+            stdin_feed,
         } = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -1260,6 +1279,7 @@ impl JobManager {
             resume_progress_cursor: 0,
             output_caps: OutputCaps::from_max_output_chars(self.config.max_output_chars),
             custody,
+            stdin_feed,
         };
         let task = match monitor {
             Some(monitor) => spawn_monitor_attempt_task(attempt, monitor),
@@ -1345,6 +1365,7 @@ impl JobManager {
                 ],
                 directory: &resolved_dir,
                 environment: &environment,
+                stdin: runner_spec.stdin.as_deref().map(str::as_bytes),
             },
             None,
             OwnedProcessGroup::new,
@@ -1354,6 +1375,7 @@ impl JobManager {
             child,
             process_group,
             hold: custody,
+            stdin_feed,
         } = match spawned {
             Ok(spawned) => spawned,
             Err(error) => {
@@ -1406,6 +1428,7 @@ impl JobManager {
                 resume_progress_cursor,
                 output_caps: OutputCaps::from_max_output_chars(self.config.max_output_chars),
                 custody,
+                stdin_feed,
             },
             monitor,
         );
@@ -1704,6 +1727,9 @@ struct AttemptTask {
     /// Durable custody of the attempt's process group; settled once
     /// group exit is observed.
     custody: super::custody_spawn::CustodyHold,
+    /// The write of the call's standard-input text, kept while the attempt
+    /// waits for its process.
+    stdin_feed: super::custody_spawn::StdinFeed,
 }
 
 enum MonitorStreamItem {
@@ -1734,6 +1760,7 @@ fn spawn_monitor_attempt_task(
             resume_progress_cursor,
             output_caps: _,
             custody,
+            stdin_feed,
         } = task;
         let started = Instant::now();
         let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::channel(64);
@@ -2090,6 +2117,7 @@ fn spawn_monitor_attempt_task(
         // before containment so a producer cannot remain pipe-blocked behind
         // post-completion output while the process group is asked to exit.
         drop(stdout_rx);
+        drop(stdin_feed);
         // Containment is the first await after the control loop. No store or
         // delivery work may delay revoking the process group's ability to
         // execute.
@@ -2638,6 +2666,7 @@ fn spawn_attempt_task(task: AttemptTask) -> JoinHandle<()> {
             resume_progress_cursor: _,
             output_caps,
             custody,
+            stdin_feed,
         } = task;
         let started = Instant::now();
         let stdout = child.take_stdout();
@@ -2718,6 +2747,9 @@ fn spawn_attempt_task(task: AttemptTask) -> JoinHandle<()> {
                 }
             }
         };
+        // The wait is over: nothing reads the call's standard-input text any
+        // more, so a write still under way stops here.
+        drop(stdin_feed);
         let settled_at_ms = unix_time_ms();
         let mut containment_failures = 0usize;
         loop {
@@ -4043,6 +4075,7 @@ mod durable_tests {
             working_dir: resolved_dir.display().to_string(),
             placement,
             timeout_secs: 5,
+            stdin: None,
             monitor: None,
         }
     }
@@ -4603,6 +4636,7 @@ mod durable_tests {
             )
             .expect("placement"),
             timeout_secs: 5,
+            stdin: None,
             monitor: Some(MonitorRunnerSpecification {
                 protocol: MonitorOutputProtocol::FramedJsonl,
                 limits: MonitorProtocolLimits::default(),
@@ -5193,6 +5227,7 @@ mod durable_tests {
                 5,
                 "refused-shell",
                 None,
+                None,
                 Some(refuse),
             )
             .await
@@ -5237,6 +5272,7 @@ mod durable_tests {
                 None,
                 5,
                 "allowed-shell",
+                None,
                 None,
                 Some(allow),
             )
@@ -6098,6 +6134,7 @@ mod durable_tests {
             working_dir: resolved_dir.display().to_string(),
             placement,
             timeout_secs: 5,
+            stdin: None,
             monitor: Some(MonitorRunnerSpecification {
                 protocol: MonitorOutputProtocol::FramedJsonl,
                 limits: MonitorProtocolLimits::default(),
@@ -6685,6 +6722,7 @@ mod durable_tests {
             working_dir: resolved_dir.display().to_string(),
             placement,
             timeout_secs: 30,
+            stdin: None,
             monitor: Some(MonitorRunnerSpecification {
                 protocol: MonitorOutputProtocol::FramedJsonl,
                 limits: MonitorProtocolLimits::default(),

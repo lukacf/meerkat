@@ -3420,7 +3420,6 @@ mod tests {
     // What the bridge answers for a command larger than one frame of the
     // stream transport.
     #[cfg(not(target_arch = "wasm32"))]
-    #[path = "oversize_delivery.rs"]
     mod oversize_delivery;
 
     #[cfg(not(target_arch = "wasm32"))]

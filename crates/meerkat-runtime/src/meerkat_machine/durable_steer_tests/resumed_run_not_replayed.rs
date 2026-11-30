@@ -1,48 +1,70 @@
-//! A resumed run's failure is not replayed: the runtime stops.
+//! A resumed run's failure is not replayed: the run is closed in the process.
 //!
 //! A run that resumes after a restart continues from its provisional tail,
 //! so a call of its committed rounds may already have run. When its dispatch
 //! is refused before it ran, or it fails in a way the runtime replays for an
-//! ordinary run, the run's inputs are not queued for another attempt: the
-//! runtime stops with the run's tail kept, and the next start repairs the
-//! run as interrupted.
+//! ordinary run, the run's inputs are not queued for another attempt. The
+//! loop settles the run where it stands: the run's inputs end with it in the
+//! commit of its terminal, its tail is closed as an interrupted run with
+//! every row it committed kept, and the runtime goes on serving. Work that is
+//! not the run's own (an input queued behind it, a steer that waited for it,
+//! a steer whose append the failed run discarded) runs once after it, and so
+//! does an input admitted later.
 //!
-//! Two failures keep their own route, on which the failed-run realization
-//! still hands the run's inputs back before they end: a failure that
-//! requires the runtime's teardown (its unregister then ends them), and a
-//! lost store fence (the store keeps them as last committed for the new
-//! owner). The teardown pin below reads the end state only; no row here
-//! reaches a lost fence.
+//! Where that closure cannot be proved the loop settles no more than it can
+//! and asks for a reload, with nothing abandoned: the queued work stays as
+//! the store holds it for the next start. Two rows reach that: a steer the
+//! failed run's surviving image holds but its tail does not, and an input
+//! beside the run that names another run, which keeps the tail held for
+//! reconciliation.
 //!
-//! The session service answers a stop itself for a failure inside its own
-//! apply. These rows are about the failures that reach the runtime loop as
-//! ordinary apply failures: a surface executor's step ahead of that apply,
-//! or an executor that fails the resumed run after it began.
+//! Routes that keep their own way, each with a row here: a failure that
+//! requires the runtime's teardown (the executor stops and the tail stays
+//! for the next start), a cancellation (settled as cancelled), and an
+//! ordinary run (replayed). The session service answers a stop itself for a
+//! failure inside its own apply; no row here goes through it. These rows are
+//! about the failures that reach the runtime loop as ordinary apply
+//! failures: a surface executor's step ahead of that apply, or an executor
+//! that fails the resumed run after it began.
 //!
 //! The rows reconstruct the restart as `waits_across_a_restart` does: the
 //! first runtime is abandoned with its run open, and a fresh runtime
 //! registers the session over the same store and resumes the same run. The
 //! tail that makes the run resumable is stood by the rig, and no executor of
-//! these rows writes a session document: where a row reads that tail after
-//! the stop, it shows that the stop left it in the store, not that a real
-//! round commit survived.
+//! these rows writes a session document: the rows the close keeps are the
+//! rows of that stood tail, not a real round commit's.
 //!
-//! Not rowed here: the loop takes the same stop when it fails a resumed
-//! run's turn state before it calls the executor. No fixture makes that
-//! step fail for a resumed run without a test hook in the loop.
+//! Not rowed here: the loop settles the run the same way when it fails a
+//! resumed run's turn state before it calls the executor. No fixture makes
+//! that step fail for a resumed run without a test hook in the loop.
 use super::waits_across_a_restart::{
-    Abandoned, Restarted, abandon_with_waiting_steers, restart_with_waiting_steers,
+    Abandoned, Restarted, abandon_with_waiting_steers, restart_over, restart_with_waiting_steers,
     settle_live_boundary_work,
 };
 use super::*;
 
 use meerkat_core::lifecycle::RuntimeExecutionKind;
 
-/// The row a runtime stop leaves for an input it ended.
-fn stopped_row() -> (
+/// A stored phase and terminal.
+type StoredEnd = (
     InputLifecycleState,
     Option<crate::input_state::InputTerminalOutcome>,
-) {
+);
+
+/// The row the settlement of a failed resumed run leaves for the run's own
+/// input in these rows: the input was staged for the resumed dispatch, and
+/// it ends with the run, never queued again.
+fn ended_with_the_run_row() -> StoredEnd {
+    (
+        InputLifecycleState::Abandoned,
+        Some(crate::input_state::InputTerminalOutcome::Abandoned {
+            reason: crate::input_state::InputAbandonReason::NeverExecuted,
+        }),
+    )
+}
+
+/// The row a runtime stop leaves for an input it ended.
+fn stopped_row() -> StoredEnd {
     (
         InputLifecycleState::Abandoned,
         Some(crate::input_state::InputTerminalOutcome::Abandoned {
@@ -51,28 +73,40 @@ fn stopped_row() -> (
     )
 }
 
-/// The stored phase and terminal of `input_id`, read from the store itself
-/// (a stopped runtime no longer answers for its inputs) once the row holds a
-/// terminal: the executor's stop hook runs before the stop commits what it
-/// ends. A row that holds none within the bound is returned as it stands.
+/// The row of an input that ran and was consumed.
+fn consumed_row() -> StoredEnd {
+    (
+        InputLifecycleState::Consumed,
+        Some(crate::input_state::InputTerminalOutcome::Consumed),
+    )
+}
+
+/// The stored phase and terminal of `input_id`, read from the store itself.
+async fn stored_row(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    session_id: &SessionId,
+    input_id: &InputId,
+) -> StoredEnd {
+    let stored = store
+        .load_input_state(&MeerkatMachine::logical_runtime_id(session_id), input_id)
+        .await
+        .expect("the input's stored row reads")
+        .expect("the input keeps a stored row");
+    (stored.seed.phase, stored.seed.terminal_outcome)
+}
+
+/// [`stored_row`] once the row holds a terminal. A row that holds none
+/// within the bound is returned as it stands.
 async fn settled_row(
     store: &Arc<dyn crate::store::RuntimeStore>,
     session_id: &SessionId,
     input_id: &InputId,
-) -> (
-    InputLifecycleState,
-    Option<crate::input_state::InputTerminalOutcome>,
-) {
-    let runtime_id = MeerkatMachine::logical_runtime_id(session_id);
+) -> StoredEnd {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let stored = store
-            .load_input_state(&runtime_id, input_id)
-            .await
-            .expect("the input's stored row reads")
-            .expect("the input keeps a stored row");
-        if stored.seed.terminal_outcome.is_some() || tokio::time::Instant::now() >= deadline {
-            return (stored.seed.phase, stored.seed.terminal_outcome);
+        let row = stored_row(store, session_id, input_id).await;
+        if row.1.is_some() || tokio::time::Instant::now() >= deadline {
+            return row;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -90,31 +124,90 @@ async fn standing_tail_run(
         .map(|tail| tail.authority().run_id().clone())
 }
 
-/// Wait, bounded, for what follows the failure of a resumed dispatch: the
-/// executor's stop, or a second dispatch. `true` when the executor stopped.
-async fn executor_stopped_before_a_second_dispatch(
-    stopped: &Notify,
-    dispatches: impl Fn() -> usize,
-) -> bool {
+/// The rows of the provisional tail the store holds for the session.
+async fn standing_tail_rows(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    session_id: &SessionId,
+) -> Vec<meerkat_core::types::Message> {
+    let tail = store
+        .load_whole_blob_provisional_tail(&MeerkatMachine::logical_runtime_id(session_id))
+        .await
+        .expect("the provisional tail reads")
+        .expect("the run's tail stands");
+    meerkat_core::Session::decode_whole_blob_document(tail.candidate_bytes())
+        .expect("the tail's document decodes")
+        .session()
+        .messages()
+        .to_vec()
+}
+
+/// The rows of the session's committed document.
+async fn committed_rows(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    session_id: &SessionId,
+) -> Vec<meerkat_core::types::Message> {
+    store
+        .load_committed_whole_blob_snapshot(&MeerkatMachine::logical_runtime_id(session_id))
+        .await
+        .expect("the committed document reads")
+        .expect("the session has a committed document")
+        .session()
+        .messages()
+        .to_vec()
+}
+
+/// Wait, bounded, until the store holds no provisional tail for the
+/// session. `false` when one still stands at the bound.
+async fn tail_closed(store: &Arc<dyn crate::store::RuntimeStore>, session_id: &SessionId) -> bool {
     tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::select! {
-            () = stopped.notified() => true,
-            () = async {
-                while dispatches() < 2 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            } => false,
+        while standing_tail_run(store, session_id).await.is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .unwrap_or(false)
+    .is_ok()
+}
+
+/// The committed document is the run's kept rows closed once: every row of
+/// `kept_rows`, then one interrupted notice, and nothing else.
+fn assert_closed_once_with_its_rows_kept(
+    committed: &[meerkat_core::types::Message],
+    kept_rows: &[meerkat_core::types::Message],
+) {
+    assert_eq!(
+        &committed[..kept_rows.len().min(committed.len())],
+        kept_rows,
+        "every row the run committed is kept"
+    );
+    assert_eq!(
+        committed.len(),
+        kept_rows.len() + 1,
+        "the close appends one row: {committed:?}"
+    );
+    assert!(
+        matches!(
+            committed.last(),
+            Some(meerkat_core::types::Message::SystemNotice(_))
+        ),
+        "the interrupted notice closes the run: {:?}",
+        committed.last()
+    );
+}
+
+/// Whether the runtime asked the rig's executor to stop, within a short
+/// bound.
+async fn rig_executor_stopped(rig: &DurableSteerRig) -> bool {
+    tokio::time::timeout(
+        Duration::from_millis(200),
+        rig.script.runtime_stopped.notified(),
+    )
+    .await
+    .is_ok()
 }
 
 /// The runs the scripted runner was asked to apply, each with the kind its
 /// primitive carried and its inputs.
-fn scripted_dispatches(
-    rig: &DurableSteerRig,
-) -> Vec<(RunId, Option<RuntimeExecutionKind>, Vec<InputId>)> {
+fn scripted_dispatches(rig: &DurableSteerRig) -> Vec<Dispatch> {
     let runs = rig.script.applied_runs.lock().unwrap().clone();
     runs.into_iter()
         .zip(rig.script.primitive_metadata())
@@ -128,23 +221,54 @@ fn scripted_dispatches(
         .collect()
 }
 
+/// One dispatch an executor received: the run, the kind its primitive
+/// carried, and its inputs.
+type Dispatch = (RunId, Option<RuntimeExecutionKind>, Vec<InputId>);
+
+/// The dispatches without their run ids.
+fn kinds_and_inputs(dispatches: &[Dispatch]) -> Vec<(Option<RuntimeExecutionKind>, Vec<InputId>)> {
+    dispatches
+        .iter()
+        .map(|(_, kind, inputs)| (*kind, inputs.clone()))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The failed resumed run is closed in the process
+// ---------------------------------------------------------------------------
+
 /// A resumed run that fails as an ordinary run's turn fails (the executor
-/// answers a runtime-turn apply failure after the run began) is not
-/// dispatched again: the runtime stops, the run's input ends as stopped
-/// instead of being queued for another attempt, and the tail still stands
-/// once the stop has committed. RED before: the loop realized the failure as
-/// a replay, queued the input again and dispatched it as a new ordinary run,
-/// beside the first run's standing tail.
-async fn a_failed_resumed_run_stops_the_runtime(store: Arc<dyn crate::store::RuntimeStore>) {
+/// answers a runtime-turn apply failure after the run began) is closed in
+/// the process: its tail leaves the store, the committed document holds
+/// every row the run committed and one interrupted notice, its input ends
+/// with it and is never dispatched again, and the runtime is not stopped: an
+/// input admitted afterwards runs once as a new ordinary run that carries
+/// only itself. RED before: the tail stood (on main beside the input's
+/// second dispatch as a new run; in the stop form beside a stopped runtime).
+async fn a_failed_resumed_run_is_closed_in_the_process(store: Arc<dyn crate::store::RuntimeStore>) {
     let restarted = restart_with_waiting_steers(store, &[], true).await;
     let rig = &restarted.rig;
+    let kept_rows = standing_tail_rows(&restarted.store, &rig.session_id).await;
 
     rig.script.step(RunnerStep::FailKeepingImage);
-    let stopped = executor_stopped_before_a_second_dispatch(&rig.script.runtime_stopped, || {
-        rig.script.apply_calls.load(Ordering::SeqCst)
-    })
-    .await;
 
+    assert!(
+        tail_closed(&restarted.store, &rig.session_id).await,
+        "the failed resumed run's tail is closed in this process"
+    );
+    assert_eq!(
+        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the run's input ends with the run: it is never queued for another attempt"
+    );
+    assert_closed_once_with_its_rows_kept(
+        &committed_rows(&restarted.store, &rig.session_id).await,
+        &kept_rows,
+    );
+    assert!(
+        !rig_executor_stopped(rig).await,
+        "the runtime is not stopped"
+    );
     assert_eq!(
         scripted_dispatches(rig),
         vec![(
@@ -154,30 +278,48 @@ async fn a_failed_resumed_run_stops_the_runtime(store: Arc<dyn crate::store::Run
         )],
         "the resumed run is dispatched once, and its input is never dispatched as another run"
     );
-    assert!(stopped, "the failure of a resumed run stops the executor");
+
+    assert_next_run_carries_only_a_fresh_sentinel(rig).await;
+    let dispatches = scripted_dispatches(rig);
     assert_eq!(
-        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
-        stopped_row(),
-        "the run's input ends with the stop: it is never queued for another attempt"
+        dispatches.len(),
+        2,
+        "the resumed run and the later input's run, nothing else: {dispatches:?}"
+    );
+    assert_eq!(
+        dispatches[1].1,
+        Some(RuntimeExecutionKind::ContentTurn),
+        "the later input runs as an ordinary run"
+    );
+    assert_ne!(
+        dispatches[1].0, restarted.crashed_run,
+        "the later input's run is a new run"
+    );
+    assert_eq!(
+        stored_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the failed run's input stays ended"
     );
     assert_eq!(
         standing_tail_run(&restarted.store, &rig.session_id).await,
-        Some(restarted.crashed_run.clone()),
-        "the stop's commit leaves the run's tail in the store"
+        None,
+        "no tail stands after the later run"
     );
 }
 
 #[tokio::test]
-async fn a_resumed_run_that_fails_is_not_dispatched_again_and_the_runtime_stops() {
-    a_failed_resumed_run_stops_the_runtime(Arc::new(crate::store::InMemoryRuntimeStore::new()))
-        .await;
+async fn a_resumed_run_that_fails_is_closed_in_the_process_and_is_not_dispatched_again() {
+    a_failed_resumed_run_is_closed_in_the_process(Arc::new(
+        crate::store::InMemoryRuntimeStore::new(),
+    ))
+    .await;
 }
 
 #[cfg(feature = "sqlite-store")]
 #[tokio::test]
-async fn sqlite_a_resumed_run_that_fails_is_not_dispatched_again_and_the_runtime_stops() {
+async fn sqlite_a_resumed_run_that_fails_is_closed_in_the_process_and_is_not_dispatched_again() {
     let directory = tempfile::tempdir().unwrap();
-    a_failed_resumed_run_stops_the_runtime(Arc::new(
+    a_failed_resumed_run_is_closed_in_the_process(Arc::new(
         crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
     ))
     .await;
@@ -209,9 +351,6 @@ fn refused_reasoning_effort() -> meerkat_core::ReasoningEffortRefusal {
     }))
     .expect("a reasoning effort refusal")
 }
-
-/// One dispatch an [`AnsweringExecutor`] received.
-type Dispatch = (RunId, Option<RuntimeExecutionKind>, Vec<InputId>);
 
 /// Answers every dispatch stamped `ResumeRun` with `answer` before it runs
 /// anything, and completes any other run, so an input dispatched again as an
@@ -297,31 +436,18 @@ struct AnsweredRestart {
     session_id: SessionId,
     batch: InputId,
     crashed_run: RunId,
+    /// The rows of the crashed run's tail, read before the fresh runtime
+    /// registered.
+    kept_rows: Vec<meerkat_core::types::Message>,
     dispatches: Arc<std::sync::Mutex<Vec<Dispatch>>>,
-    /// Whether the executor's stop hook ran before a second dispatch.
-    stopped: bool,
+    stopped: Arc<Notify>,
     stop_reasons: Arc<std::sync::Mutex<Vec<String>>>,
-    /// Kept so the fresh runtime stays in place while the row reads.
-    _machine: Arc<MeerkatMachine>,
-}
-
-impl AnsweredRestart {
-    /// Whether a stop the runtime asked of the executor carries the reason
-    /// of the loop's stop of a resumed run's failure, which names the run.
-    fn stopped_as_a_resumed_runs_failure(&self) -> bool {
-        let prefix = format!("resumed run {} failed: ", self.crashed_run);
-        self.stop_reasons
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|reason| reason.starts_with(&prefix))
-    }
+    machine: Arc<MeerkatMachine>,
 }
 
 /// A persistent run with a round commit is abandoned with its process, a
 /// fresh runtime registers the session over the same store, and its executor
-/// answers the resumed dispatch with `answer`. Returns once the executor
-/// stopped or a second dispatch arrived.
+/// answers the resumed dispatch with `answer`.
 async fn restart_answering_the_resumed_dispatch(
     store: Arc<dyn crate::store::RuntimeStore>,
     answer: ResumedDispatchAnswer,
@@ -332,6 +458,7 @@ async fn restart_answering_the_resumed_dispatch(
         crashed_run,
         ..
     } = abandon_with_waiting_steers(&store, &[], true).await;
+    let kept_rows = standing_tail_rows(&store, &session_id).await;
     let machine = Arc::new(
         MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
     );
@@ -340,7 +467,7 @@ async fn restart_answering_the_resumed_dispatch(
         .await
         .expect("prepare generated runtime bindings");
     let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let stop = Arc::new(Notify::new());
+    let stopped = Arc::new(Notify::new());
     let stop_reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
     machine
         .ensure_session_with_executor(
@@ -348,76 +475,103 @@ async fn restart_answering_the_resumed_dispatch(
             Box::new(AnsweringExecutor {
                 answer,
                 dispatches: Arc::clone(&dispatches),
-                stopped: Arc::clone(&stop),
+                stopped: Arc::clone(&stopped),
                 stop_reasons: Arc::clone(&stop_reasons),
             }),
         )
         .await
         .expect("install the answering executor");
-    let stopped =
-        executor_stopped_before_a_second_dispatch(&stop, || dispatches.lock().unwrap().len()).await;
     AnsweredRestart {
         store,
         session_id,
         batch,
         crashed_run,
+        kept_rows,
         dispatches,
         stopped,
         stop_reasons,
-        _machine: machine,
+        machine,
     }
 }
 
-/// A resumed dispatch the executor refuses before anything ran is not
-/// dispatched again either: the runtime stops with the reason of a resumed
-/// run's failure, the run's input ends as stopped, and the tail still stands
-/// once the stop has committed. `answer` is the refusal: a rejected
-/// primitive, as a surface step ahead of the session service's apply
-/// answers, or a request refused with nothing applied. RED before, for the
-/// rejected primitive: the input was queued again and dispatched as a new
-/// ordinary run. RED before, for the refused request: the runtime was kept,
-/// with no stop, and the run's input ended as never executed beside the
-/// standing tail.
-async fn a_refused_resumed_dispatch_stops_the_runtime(
+/// A resumed dispatch the executor refuses before anything ran is closed in
+/// the process too: the tail leaves the store with the run's rows kept and
+/// one notice, the run's input ends with it and is not dispatched again, the
+/// executor is asked for no stop, and an input admitted afterwards runs once
+/// as a new ordinary run that carries only itself. `answer` is the refusal:
+/// a rejected primitive, as a surface step ahead of the session service's
+/// apply answers, or a request refused with nothing applied. RED before: the
+/// tail stood (on main, for the rejected primitive, beside the input's
+/// second dispatch as a new run, and for the refused request beside a kept
+/// runtime whose next run's first round commit that tail would refuse; in
+/// the stop form beside a stopped runtime).
+async fn a_refused_resumed_dispatch_is_closed_in_the_process(
     store: Arc<dyn crate::store::RuntimeStore>,
     answer: ResumedDispatchAnswer,
 ) {
     let restart = restart_answering_the_resumed_dispatch(store, answer).await;
 
-    assert_eq!(
-        restart.dispatches.lock().unwrap().clone(),
-        vec![(
-            restart.crashed_run.clone(),
-            Some(RuntimeExecutionKind::ResumeRun),
-            vec![restart.batch.clone()],
-        )],
-        "the refused resumed run is dispatched once, and its input is never dispatched as \
-         another run"
-    );
     assert!(
-        restart.stopped,
-        "a refused resumed dispatch stops the executor"
-    );
-    assert!(
-        restart.stopped_as_a_resumed_runs_failure(),
-        "the stop is the loop's stop of a resumed run's failure: {:?}",
-        restart.stop_reasons.lock().unwrap()
+        tail_closed(&restart.store, &restart.session_id).await,
+        "the refused resumed run's tail is closed in this process"
     );
     assert_eq!(
         settled_row(&restart.store, &restart.session_id, &restart.batch).await,
-        stopped_row(),
-        "the run's input ends with the stop: it is never queued for another attempt"
+        ended_with_the_run_row(),
+        "the run's input ends with the run: it is never queued for another attempt"
+    );
+    assert_closed_once_with_its_rows_kept(
+        &committed_rows(&restart.store, &restart.session_id).await,
+        &restart.kept_rows,
+    );
+
+    let later = queued_prompt("admitted after the refused resumed run was closed");
+    let later_id = later.id().clone();
+    let (outcome, _completion) = restart
+        .machine
+        .accept_input_with_completion(&restart.session_id, later)
+        .await
+        .expect("the runtime admits the later input");
+    assert!(outcome.is_accepted());
+    assert_eq!(
+        settled_row(&restart.store, &restart.session_id, &later_id).await,
+        consumed_row(),
+        "the later input runs and is consumed"
+    );
+    let dispatches = restart.dispatches.lock().unwrap().clone();
+    assert_eq!(
+        dispatches[0],
+        (
+            restart.crashed_run.clone(),
+            Some(RuntimeExecutionKind::ResumeRun),
+            vec![restart.batch.clone()],
+        ),
+        "the refused resumed run is dispatched once"
+    );
+    assert_eq!(
+        kinds_and_inputs(&dispatches[1..]),
+        vec![(
+            Some(RuntimeExecutionKind::ContentTurn),
+            vec![later_id.clone()]
+        )],
+        "one ordinary run follows, carrying only the later input: the refused run's input is \
+         never dispatched as another run"
+    );
+    assert_eq!(
+        restart.stop_reasons.lock().unwrap().clone(),
+        Vec::<String>::new(),
+        "the executor is asked for no stop"
     );
     assert_eq!(
         standing_tail_run(&restart.store, &restart.session_id).await,
-        Some(restart.crashed_run.clone()),
-        "the stop's commit leaves the run's tail in the store"
+        None,
+        "no tail stands after the later run"
     );
 }
 
 #[tokio::test]
-async fn a_resumed_dispatch_refused_before_it_ran_is_not_dispatched_again_and_the_runtime_stops() {
-    a_refused_resumed_dispatch_stops_the_runtime(
+async fn a_resumed_dispatch_refused_before_it_ran_is_closed_in_the_process() {
+    a_refused_resumed_dispatch_is_closed_in_the_process(
         Arc::new(crate::store::InMemoryRuntimeStore::new()),
         ResumedDispatchAnswer::RefusedBeforeItRan,
     )
@@ -426,10 +580,9 @@ async fn a_resumed_dispatch_refused_before_it_ran_is_not_dispatched_again_and_th
 
 #[cfg(feature = "sqlite-store")]
 #[tokio::test]
-async fn sqlite_a_resumed_dispatch_refused_before_it_ran_is_not_dispatched_again_and_the_runtime_stops()
- {
+async fn sqlite_a_resumed_dispatch_refused_before_it_ran_is_closed_in_the_process() {
     let directory = tempfile::tempdir().unwrap();
-    a_refused_resumed_dispatch_stops_the_runtime(
+    a_refused_resumed_dispatch_is_closed_in_the_process(
         Arc::new(
             crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
         ),
@@ -439,65 +592,370 @@ async fn sqlite_a_resumed_dispatch_refused_before_it_ran_is_not_dispatched_again
 }
 
 /// The refusal with nothing applied: see
-/// [`a_refused_resumed_dispatch_stops_the_runtime`].
+/// [`a_refused_resumed_dispatch_is_closed_in_the_process`].
 #[tokio::test]
-async fn a_resumed_dispatch_refused_with_nothing_applied_is_not_dispatched_again_and_the_runtime_stops()
- {
-    a_refused_resumed_dispatch_stops_the_runtime(
+async fn a_resumed_dispatch_refused_with_nothing_applied_is_closed_in_the_process() {
+    a_refused_resumed_dispatch_is_closed_in_the_process(
         Arc::new(crate::store::InMemoryRuntimeStore::new()),
         ResumedDispatchAnswer::RequestRefused,
     )
     .await;
 }
 
-/// An input queued behind a resumed run that fails ends with the runtime's
-/// stop, as the run's own input does: it is not dispatched, and its stored
-/// row ends as stopped. RED before: the runtime did not stop, and a second
-/// dispatch carried the queued input.
-#[tokio::test]
-async fn an_input_queued_behind_a_failed_resumed_run_ends_stopped_with_it() {
-    let restarted = restart_with_waiting_steers(
-        Arc::new(crate::store::InMemoryRuntimeStore::new()),
-        &[],
-        true,
-    )
-    .await;
+// ---------------------------------------------------------------------------
+// Work that is not the failed run's own runs once after it
+// ---------------------------------------------------------------------------
+
+/// An input queued behind a resumed run that fails runs once after it: the
+/// run is closed first, then the queued input is dispatched as a new
+/// ordinary run that carries only itself, and completes. The failed run's
+/// own input is not in that run and stays ended. RED before: on main the
+/// second dispatch carried the failed run's input again beside its standing
+/// tail; in the stop form the runtime stopped and the queued input ended as
+/// stopped without running.
+async fn an_input_queued_behind_runs_once_after_the_failed_resumed_run(
+    store: Arc<dyn crate::store::RuntimeStore>,
+) {
+    let restarted = restart_with_waiting_steers(store, &[], true).await;
     let rig = &restarted.rig;
+    let kept_rows = standing_tail_rows(&restarted.store, &rig.session_id).await;
     let behind = queued_prompt("queued behind the resumed run");
     let behind_id = behind.id().clone();
     rig.admit(behind).await;
 
     rig.script.step(RunnerStep::FailKeepingImage);
-    let stopped = executor_stopped_before_a_second_dispatch(&rig.script.runtime_stopped, || {
-        rig.script.apply_calls.load(Ordering::SeqCst)
-    })
+
+    assert!(
+        tail_closed(&restarted.store, &rig.session_id).await,
+        "the failed resumed run's tail is closed in this process"
+    );
+    rig.wait_for_apply_calls(2).await;
+    assert_closed_once_with_its_rows_kept(
+        &committed_rows(&restarted.store, &rig.session_id).await,
+        &kept_rows,
+    );
+    rig.script.step(RunnerStep::Finish);
+    rig.wait_for_phase(&behind_id, InputLifecycleState::Consumed)
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let dispatches = scripted_dispatches(rig);
+    assert_eq!(
+        kinds_and_inputs(&dispatches),
+        vec![
+            (
+                Some(RuntimeExecutionKind::ResumeRun),
+                vec![restarted.batch.clone()]
+            ),
+            (
+                Some(RuntimeExecutionKind::ContentTurn),
+                vec![behind_id.clone()]
+            ),
+        ],
+        "the queued input runs once, alone, after the failed run; the failed run's input is \
+         never dispatched again"
+    );
+    assert_ne!(
+        dispatches[1].0, restarted.crashed_run,
+        "the queued input's run is a new run"
+    );
+    assert_eq!(
+        stored_row(&restarted.store, &rig.session_id, &behind_id).await,
+        consumed_row(),
+        "the queued input ran and is consumed"
+    );
+    assert_eq!(
+        stored_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the failed run's input stays ended"
+    );
+    assert!(
+        !rig_executor_stopped(rig).await,
+        "the runtime is not stopped"
+    );
+}
+
+#[tokio::test]
+async fn an_input_queued_behind_a_failed_resumed_run_runs_once_after_it() {
+    an_input_queued_behind_runs_once_after_the_failed_resumed_run(Arc::new(
+        crate::store::InMemoryRuntimeStore::new(),
+    ))
     .await;
+}
+
+#[cfg(feature = "sqlite-store")]
+#[tokio::test]
+async fn sqlite_an_input_queued_behind_a_failed_resumed_run_runs_once_after_it() {
+    let directory = tempfile::tempdir().unwrap();
+    an_input_queued_behind_runs_once_after_the_failed_resumed_run(Arc::new(
+        crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
+    ))
+    .await;
+}
+
+/// How a steer admitted before the restart stands when the resumed run
+/// fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SteerAtTheFailure {
+    /// It still waits for the run's next boundary.
+    Waiting,
+    /// It joined the run at a boundary after the run's last round commit,
+    /// and the failing executor reports the run's image discarded.
+    JoinedAndDiscarded,
+    /// It joined the run at a boundary after the run's last round commit,
+    /// and the failing executor keeps the run's image.
+    JoinedAndKept,
+}
+
+/// A resumed run fails beside one steer admitted before the restart.
+async fn a_failed_resumed_run_beside_a_steer(at: SteerAtTheFailure) -> (Restarted, InputId) {
+    let restarted = restart_with_waiting_steers(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        &["admitted before the restart E"],
+        true,
+    )
+    .await;
+    let steer = restarted.waiting[0].clone();
+    if at != SteerAtTheFailure::Waiting {
+        settle_live_boundary_work(&restarted.rig).await;
+        restarted
+            .rig
+            .script
+            .step_and_wait(RunnerStep::BoundaryThenToolCalls)
+            .await;
+        restarted.rig.wait_for_applied_durable(1).await;
+    }
+    restarted
+        .rig
+        .script
+        .step(if at == SteerAtTheFailure::JoinedAndDiscarded {
+            RunnerStep::FailDiscardingImage
+        } else {
+            RunnerStep::FailKeepingImage
+        });
+    (restarted, steer)
+}
+
+/// The steer of [`a_failed_resumed_run_beside_a_steer`] takes one follow-up
+/// turn of its own after the failed run is closed, and completes.
+async fn assert_the_steer_runs_once_after_the_closed_run(restarted: &Restarted, steer: &InputId) {
+    let rig = &restarted.rig;
+    assert!(
+        tail_closed(&restarted.store, &rig.session_id).await,
+        "the failed resumed run's tail is closed in this process"
+    );
+    rig.wait_for_apply_calls(2).await;
+    rig.script.step(RunnerStep::Finish);
+    rig.wait_for_phase(steer, InputLifecycleState::Consumed)
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        rig.script.primitives(),
+        vec![vec![restarted.batch.clone()], vec![steer.clone()]],
+        "one follow-up turn carries the steer alone; the failed run's input is never \
+         dispatched again"
+    );
+    assert_eq!(
+        stored_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the failed run's input stays ended"
+    );
+    assert!(
+        !rig_executor_stopped(rig).await,
+        "the runtime is not stopped"
+    );
+}
+
+/// A steer that still waits for the resumed run's next boundary when the run
+/// fails joined nothing: it runs once after the run is closed, as a turn of
+/// its own. RED before: on main the follow-up dispatch carried the failed
+/// run's input again; in the stop form the steer ended as stopped.
+#[tokio::test]
+async fn a_steer_waiting_on_a_failed_resumed_run_runs_once_after_it() {
+    let (restarted, steer) = a_failed_resumed_run_beside_a_steer(SteerAtTheFailure::Waiting).await;
+    assert!(
+        restarted.rig.script.applied_durable().is_empty(),
+        "the steer joined no boundary"
+    );
+    assert_the_steer_runs_once_after_the_closed_run(&restarted, &steer).await;
+}
+
+/// A steer that joined the resumed run after the run's last round commit,
+/// and whose append the failed run's executor reports discarded with the
+/// run's image, is not in what the run committed: it is put back in its lane
+/// and runs once after the run is closed. RED before: as the row above.
+#[tokio::test]
+async fn a_steer_a_failed_resumed_run_discarded_runs_once_after_it() {
+    let (restarted, steer) =
+        a_failed_resumed_run_beside_a_steer(SteerAtTheFailure::JoinedAndDiscarded).await;
+    assert_eq!(
+        restarted.rig.script.applied_durable(),
+        vec![steer.clone()],
+        "the steer joined the resumed run at one boundary"
+    );
+    assert_the_steer_runs_once_after_the_closed_run(&restarted, &steer).await;
+}
+
+// ---------------------------------------------------------------------------
+// Where the closure cannot be proved: the session reloads, nothing abandoned
+// ---------------------------------------------------------------------------
+
+/// A steer that joined the resumed run after the run's last round commit and
+/// that the failing executor keeps in the run's image is in that image but
+/// not in the tail a close would commit. The loop settles nothing of the
+/// run: no second dispatch follows, the tail stands, and the run's input and
+/// the steer keep the rows they had, neither ended, for the next start. RED
+/// before: on main a second dispatch followed; in the stop form both rows
+/// ended as stopped.
+#[tokio::test]
+async fn a_steer_kept_in_the_image_of_a_failed_resumed_run_is_left_for_the_next_start() {
+    let (restarted, steer) =
+        a_failed_resumed_run_beside_a_steer(SteerAtTheFailure::JoinedAndKept).await;
+    let rig = &restarted.rig;
+    assert_eq!(
+        rig.script.applied_durable(),
+        vec![steer.clone()],
+        "the steer joined the resumed run at one boundary"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
     assert_eq!(
         rig.script.primitives(),
         vec![vec![restarted.batch.clone()]],
         "nothing is dispatched after the resumed run"
     );
-    assert!(stopped, "the failure of a resumed run stops the executor");
     assert_eq!(
-        settled_row(&restarted.store, &rig.session_id, &behind_id).await,
-        stopped_row(),
-        "the input queued behind the run ends with the stop"
+        standing_tail_run(&restarted.store, &rig.session_id).await,
+        Some(restarted.crashed_run.clone()),
+        "the run's tail stands for the next start"
     );
+    let batch_row = stored_row(&restarted.store, &rig.session_id, &restarted.batch).await;
+    let steer_row = stored_row(&restarted.store, &rig.session_id, &steer).await;
     assert_eq!(
-        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
-        stopped_row(),
-        "and so does the run's own input"
+        (&batch_row.1, &steer_row.1),
+        (&None, &None),
+        "neither the run's input nor the steer is ended: {batch_row:?} {steer_row:?}"
     );
 }
 
+/// An input beside the failed resumed run that names another run keeps the
+/// run's tail held for reconciliation: the row is stood by the rig as a
+/// steer that was staged once for another run and came back to its lane.
+/// The failed run's own input ends with the run, the close holds the tail,
+/// and the loop asks for a reload instead of serving on: no second dispatch
+/// follows, the other run's input keeps its row, and the store's recovery
+/// answers that the tail is held. RED before: on main a second dispatch
+/// followed; in the stop form the other run's input ended as stopped.
+#[tokio::test]
+async fn an_input_of_another_run_beside_a_failed_resumed_run_keeps_the_tail_held() {
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let abandoned =
+        abandon_with_waiting_steers(&store, &["staged once for another run E"], true).await;
+    let other_runs_input = abandoned.waiting[0].clone();
+    let runtime_id = MeerkatMachine::logical_runtime_id(&abandoned.session_id);
+    let mut row = store
+        .load_input_state(&runtime_id, &other_runs_input)
+        .await
+        .expect("load E's row")
+        .expect("E's row is stored");
+    row.seed.attempt_count = 1;
+    row.seed.last_run_id = Some(RunId::new());
+    store
+        .persist_input_state(
+            &runtime_id,
+            &crate::input_state::InputStatePersistenceRecord::from_machine_snapshot(row)
+                .expect("a queued row that names another run"),
+        )
+        .await
+        .expect("stand E's row as another run's input");
+    let before = stored_row(&store, &abandoned.session_id, &other_runs_input).await;
+
+    let restarted = restart_over(store, abandoned).await;
+    let rig = &restarted.rig;
+    rig.script.step(RunnerStep::FailKeepingImage);
+
+    assert_eq!(
+        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the failed run's own input ends with the run"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        rig.script.primitives(),
+        vec![vec![restarted.batch.clone()]],
+        "nothing is dispatched after the resumed run"
+    );
+    assert_eq!(
+        standing_tail_run(&restarted.store, &rig.session_id).await,
+        Some(restarted.crashed_run.clone()),
+        "the run's tail stands, held"
+    );
+    assert_eq!(
+        stored_row(&restarted.store, &rig.session_id, &other_runs_input).await,
+        before,
+        "the other run's input keeps its row"
+    );
+    let recovery = crate::recovery::recover_durable_tail(restarted.store.as_ref(), &rig.session_id)
+        .await
+        .expect("the held tail's recovery answers");
+    assert!(
+        matches!(recovery, crate::recovery::DurableTailRecoveryOutcome::Held),
+        "the store's recovery holds the tail for reconciliation: {recovery:?}"
+    );
+    // NEGATIVE CASE, apart from work admitted before the failure: an input
+    // offered to this runtime after its loop asked for the reload is not
+    // admitted and not run, and the executor was asked for no stop.
+    let late = queued_prompt("admitted after the loop asked for a reload");
+    let late_id = late.id().clone();
+    let admitted = tokio::time::timeout(
+        Duration::from_secs(5),
+        rig.adapter
+            .accept_input_with_completion(&rig.session_id, late),
+    )
+    .await
+    .expect("the runtime answers the admission");
+    assert!(
+        matches!(
+            admitted,
+            Err(RuntimeDriverError::RecoveryRepairBlocked { .. })
+        ),
+        "the runtime refuses the admission until it reloads: {:?}",
+        admitted.map(|(outcome, _)| outcome.is_accepted())
+    );
+    assert!(
+        restarted
+            .store
+            .load_input_state(
+                &MeerkatMachine::logical_runtime_id(&rig.session_id),
+                &late_id
+            )
+            .await
+            .expect("the refused input's row reads")
+            .is_none(),
+        "the refused input has no stored row"
+    );
+    assert_eq!(
+        rig.script.primitives(),
+        vec![vec![restarted.batch.clone()]],
+        "nothing is dispatched after the resumed run"
+    );
+    assert!(
+        !rig_executor_stopped(rig).await,
+        "the executor is asked for no stop: nothing is abandoned"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Routes that keep their own way
+// ---------------------------------------------------------------------------
+
 /// PIN, green before and after: a resumed dispatch that fails with a
-/// teardown-required failure (the session is unavailable) is not dispatched
-/// again, its input ends as stopped, and the tail still stands once that has
-/// committed. The teardown keeps its own route: the stop this executor is
-/// asked for does not carry the reason of the loop's stop of a resumed run's
-/// failure. The row reads the end state and that reason; it does not read
-/// how the teardown's route realized the run before its stop.
+/// teardown-required failure (the session is unavailable) is not settled in
+/// the process. The executor is stopped, the run's input ends as stopped,
+/// nothing is dispatched again, and the tail still stands once that has
+/// committed, for the next start. The row reads that end state; it does not
+/// read how the teardown's route realized the run before its stop.
 #[tokio::test]
 async fn a_resumed_dispatch_that_requires_teardown_is_not_dispatched_again() {
     let restart = restart_answering_the_resumed_dispatch(
@@ -506,6 +964,14 @@ async fn a_resumed_dispatch_that_requires_teardown_is_not_dispatched_again() {
     )
     .await;
 
+    tokio::time::timeout(Duration::from_secs(10), restart.stopped.notified())
+        .await
+        .expect("the teardown stops the executor");
+    assert_eq!(
+        settled_row(&restart.store, &restart.session_id, &restart.batch).await,
+        stopped_row(),
+        "the run's input ends with the teardown's stop"
+    );
     assert_eq!(
         restart.dispatches.lock().unwrap().clone(),
         vec![(
@@ -514,17 +980,6 @@ async fn a_resumed_dispatch_that_requires_teardown_is_not_dispatched_again() {
             vec![restart.batch.clone()],
         )],
         "the resumed run is dispatched once, and its input is never dispatched as another run"
-    );
-    assert!(restart.stopped, "the teardown stops the executor");
-    assert!(
-        !restart.stopped_as_a_resumed_runs_failure(),
-        "the teardown keeps its own route, not the stop of a resumed run's failure: {:?}",
-        restart.stop_reasons.lock().unwrap()
-    );
-    assert_eq!(
-        settled_row(&restart.store, &restart.session_id, &restart.batch).await,
-        stopped_row(),
-        "the run's input ends with the teardown's stop"
     );
     assert_eq!(
         standing_tail_run(&restart.store, &restart.session_id).await,
@@ -576,103 +1031,10 @@ async fn an_ordinary_run_that_fails_is_still_replayed() {
         .await;
 }
 
-/// The stop of a failed resumed run reached with one steer admitted before
-/// the restart: the rig, the steer, and whether the executor stopped before
-/// a second dispatch. With `joined`, the steer joined the resumed run at a
-/// boundary before the run failed, after the run's last round commit.
-async fn a_failed_resumed_run_beside_a_steer(joined: bool) -> (Restarted, InputId, bool) {
-    let restarted = restart_with_waiting_steers(
-        Arc::new(crate::store::InMemoryRuntimeStore::new()),
-        &["admitted before the restart E"],
-        true,
-    )
-    .await;
-    let steer = restarted.waiting[0].clone();
-    if joined {
-        settle_live_boundary_work(&restarted.rig).await;
-        restarted
-            .rig
-            .script
-            .step_and_wait(RunnerStep::BoundaryThenToolCalls)
-            .await;
-        restarted.rig.wait_for_applied_durable(1).await;
-    }
-    restarted.rig.script.step(RunnerStep::FailKeepingImage);
-    let stopped =
-        executor_stopped_before_a_second_dispatch(&restarted.rig.script.runtime_stopped, || {
-            restarted.rig.script.apply_calls.load(Ordering::SeqCst)
-        })
-        .await;
-    (restarted, steer, stopped)
-}
-
-/// A steer that still waits for the resumed run's next boundary when the run
-/// fails ends with the runtime's stop: it joins no boundary, starts no turn,
-/// and its stored row ends as stopped. RED before: the runtime did not stop
-/// and a second dispatch followed the failed run.
-#[tokio::test]
-async fn a_steer_waiting_on_a_failed_resumed_run_ends_stopped_with_it() {
-    let (restarted, steer, stopped) = a_failed_resumed_run_beside_a_steer(false).await;
-    let rig = &restarted.rig;
-
-    assert_eq!(
-        rig.script.primitives(),
-        vec![vec![restarted.batch.clone()]],
-        "nothing is dispatched after the resumed run"
-    );
-    assert!(
-        rig.script.applied_durable().is_empty(),
-        "the steer joined no boundary"
-    );
-    assert!(stopped, "the failure of a resumed run stops the executor");
-    assert_eq!(
-        settled_row(&restarted.store, &rig.session_id, &steer).await,
-        stopped_row(),
-        "the waiting steer ends with the stop"
-    );
-    assert_eq!(
-        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
-        stopped_row(),
-        "and so does the run's own input"
-    );
-}
-
-/// A steer that joined the resumed run after the run's last round commit
-/// ends with the runtime's stop too: it was applied at one boundary, starts
-/// no turn of its own, and its stored row ends as stopped. RED before: the
-/// runtime did not stop and a second dispatch followed the failed run.
-#[tokio::test]
-async fn a_steer_that_joined_a_failed_resumed_run_ends_stopped_with_it() {
-    let (restarted, steer, stopped) = a_failed_resumed_run_beside_a_steer(true).await;
-    let rig = &restarted.rig;
-
-    assert_eq!(
-        rig.script.applied_durable(),
-        vec![steer.clone()],
-        "the steer joined the resumed run at one boundary"
-    );
-    assert_eq!(
-        rig.script.primitives(),
-        vec![vec![restarted.batch.clone()]],
-        "nothing is dispatched after the resumed run"
-    );
-    assert!(stopped, "the failure of a resumed run stops the executor");
-    assert_eq!(
-        settled_row(&restarted.store, &rig.session_id, &steer).await,
-        stopped_row(),
-        "the joined steer ends with the stop"
-    );
-    assert_eq!(
-        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
-        stopped_row(),
-        "and so does the run's own input"
-    );
-}
-
 /// CONTROL, green before and after: a cancelled resumed run is settled as
-/// cancelled, not stopped. Its input ends as cancelled, its tail is closed
-/// in this process, and the runtime keeps serving: the next input runs as a
-/// new run that carries only itself.
+/// cancelled. Its input ends as cancelled, its tail is closed in this
+/// process, and the runtime keeps serving: the next input runs as a new run
+/// that carries only itself.
 #[tokio::test]
 async fn a_cancelled_resumed_run_is_settled_as_cancelled_and_the_runtime_keeps_serving() {
     let restarted = restart_with_waiting_steers(
@@ -690,16 +1052,10 @@ async fn a_cancelled_resumed_run_is_settled_as_cancelled_and_the_runtime_keeps_s
         (InputLifecycleState::Abandoned, cancelled_terminal()),
         "the cancelled run's input ends as cancelled"
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while standing_tail_run(&restarted.store, &rig.session_id)
-            .await
-            .is_some()
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the cancelled run's tail is closed in this process");
+    assert!(
+        tail_closed(&restarted.store, &rig.session_id).await,
+        "the cancelled run's tail is closed in this process"
+    );
     assert_next_run_carries_only_a_fresh_sentinel(rig).await;
     assert_eq!(
         scripted_dispatches(rig).len(),
@@ -709,73 +1065,46 @@ async fn a_cancelled_resumed_run_is_settled_as_cancelled_and_the_runtime_keeps_s
 }
 
 // ---------------------------------------------------------------------------
-// The next start after the stop
+// The next start after the close
 // ---------------------------------------------------------------------------
 
-/// The rows of the provisional tail the store holds for the session.
-async fn standing_tail_rows(
-    store: &Arc<dyn crate::store::RuntimeStore>,
-    session_id: &SessionId,
-) -> Vec<meerkat_core::types::Message> {
-    let tail = store
-        .load_whole_blob_provisional_tail(&MeerkatMachine::logical_runtime_id(session_id))
-        .await
-        .expect("the provisional tail reads")
-        .expect("the run's tail stands");
-    meerkat_core::Session::decode_whole_blob_document(tail.candidate_bytes())
-        .expect("the tail's document decodes")
-        .session()
-        .messages()
-        .to_vec()
-}
-
-/// The next start after a resumed run's failure stopped the runtime repairs
-/// the run as interrupted, with its content kept. The stop ended the run's
-/// input, so the tail is no continuable run: the durable-tail recovery
-/// commits it with every row the run committed and the interrupted notice,
-/// and the tail leaves the store. A fresh runtime over that store then marks
-/// no run resumable and dispatches nothing: the run's input stays ended and
-/// never runs again.
-async fn the_next_start_repairs_the_stopped_run_as_interrupted(
+/// The next start after a failed resumed run was closed in the process finds
+/// nothing to close: the store's recovery answers that the committed
+/// document is already aligned, the document still holds the run's rows and
+/// one notice, a fresh runtime over that store marks no run resumable and
+/// dispatches nothing, and an input admitted to it runs once as a new
+/// ordinary run that carries only itself. RED before: the earlier runtime
+/// left the tail standing, so the first bound here was not met.
+async fn the_next_start_after_the_close_finds_nothing_to_close(
     store: Arc<dyn crate::store::RuntimeStore>,
-) -> NextStart {
+) {
     let restarted = restart_with_waiting_steers(Arc::clone(&store), &[], true).await;
     let session_id = restarted.rig.session_id.clone();
     let batch = restarted.batch.clone();
+    let kept_rows = standing_tail_rows(&store, &session_id).await;
     restarted.rig.script.step(RunnerStep::FailKeepingImage);
     assert!(
-        executor_stopped_before_a_second_dispatch(&restarted.rig.script.runtime_stopped, || {
-            restarted.rig.script.apply_calls.load(Ordering::SeqCst)
-        })
-        .await,
-        "the failure of a resumed run stops the executor"
+        tail_closed(&store, &session_id).await,
+        "the failed resumed run's tail is closed in the earlier process"
     );
     assert_eq!(
         settled_row(&store, &session_id, &batch).await,
-        stopped_row(),
-        "the stop ends the run's input"
+        ended_with_the_run_row(),
+        "the run's input ended with the run"
     );
-    // The stopped runtime is brought to rest before the next start, as when
-    // its surface unregisters the session after the stop: its teardown still
-    // writes after the stop's commit, and a start in another runtime that
-    // raced those writes would not be what a restart meets.
+    // The earlier runtime is brought to rest before the next start, as when
+    // its surface unregisters the session: a start in another runtime that
+    // raced its writes would not be what a restart meets.
     restarted
         .rig
         .adapter
         .unregister_session(&session_id)
         .await
-        .expect("the stopped runtime unregisters");
-    assert_eq!(
-        settled_row(&store, &session_id, &batch).await,
-        stopped_row(),
-        "the unregister leaves the run's input as the stop ended it"
-    );
-    let kept_rows = standing_tail_rows(&store, &session_id).await;
-    // The stopped runtime is never driven again, as when its process ends.
+        .expect("the earlier runtime unregisters");
+    let closed_rows = committed_rows(&store, &session_id).await;
+    assert_closed_once_with_its_rows_kept(&closed_rows, &kept_rows);
     std::mem::forget(restarted);
 
-    // The next start registers the session first: its registration replaces
-    // the stopped runtime's row, which the recovery reads as not quiescent.
     let next = Arc::new(
         MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
     );
@@ -788,59 +1117,20 @@ async fn the_next_start_repairs_the_stopped_run_as_interrupted(
         None,
         "the next start marks no run resumable"
     );
-
-    let recovered = match crate::recovery::recover_durable_tail(store.as_ref(), &session_id)
+    let recovery = crate::recovery::recover_durable_tail(store.as_ref(), &session_id)
         .await
-        .expect("the kept tail recovers")
-    {
-        crate::recovery::DurableTailRecoveryOutcome::Committed {
-            disposition,
-            recovered,
-            ..
-        } => {
-            assert_eq!(
-                disposition,
-                crate::meerkat_machine::dsl::DurableTailRecoveryDisposition::RepairAndCommitInterrupted,
-                "the run is repaired as interrupted"
-            );
-            recovered
-        }
-        crate::recovery::DurableTailRecoveryOutcome::AlreadyAligned { .. } => {
-            panic!("the kept tail must be committed, not found aligned")
-        }
-        crate::recovery::DurableTailRecoveryOutcome::Held => {
-            panic!("the kept tail must be committed, not held")
-        }
-        crate::recovery::DurableTailRecoveryOutcome::Refused => {
-            panic!("the kept tail must be committed, not refused")
-        }
-        crate::recovery::DurableTailRecoveryOutcome::Continue { .. } => {
-            panic!("a run whose input the stop ended must not continue")
-        }
-    };
-    let messages = recovered.messages();
-    assert_eq!(
-        &messages[..kept_rows.len()],
-        kept_rows.as_slice(),
-        "every row the run committed is kept"
-    );
-    assert_eq!(
-        messages.len(),
-        kept_rows.len() + 1,
-        "the repair appends one row"
-    );
+        .expect("the next start's recovery answers");
     assert!(
         matches!(
-            messages.last(),
-            Some(meerkat_core::types::Message::SystemNotice(_))
+            recovery,
+            crate::recovery::DurableTailRecoveryOutcome::AlreadyAligned { .. }
         ),
-        "the interrupted notice closes the run: {:?}",
-        messages.last()
+        "nothing is left to close: {recovery:?}"
     );
     assert_eq!(
-        standing_tail_run(&store, &session_id).await,
-        None,
-        "the repair consumes the tail"
+        committed_rows(&store, &session_id).await,
+        closed_rows,
+        "the run is closed once: no second notice"
     );
 
     let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -861,79 +1151,21 @@ async fn the_next_start_repairs_the_stopped_run_as_interrupted(
         Vec::<Dispatch>::new(),
         "the next start dispatches nothing: the run's input never runs again"
     );
-    assert_eq!(
-        settled_row(&store, &session_id, &batch).await,
-        stopped_row(),
-        "the run's input stays ended as stopped"
-    );
-    NextStart {
-        store,
-        machine: next,
-        session_id,
-        stopped_input: batch,
-        dispatches,
-    }
-}
 
-/// The fresh runtime of a next start, after it repaired the stopped run.
-struct NextStart {
-    store: Arc<dyn crate::store::RuntimeStore>,
-    machine: Arc<MeerkatMachine>,
-    session_id: SessionId,
-    /// The input of the run the earlier runtime's stop ended.
-    stopped_input: InputId,
-    dispatches: Arc<std::sync::Mutex<Vec<Dispatch>>>,
-}
-
-#[tokio::test]
-async fn the_next_start_after_a_failed_resumed_run_repairs_it_as_interrupted() {
-    the_next_start_repairs_the_stopped_run_as_interrupted(Arc::new(
-        crate::store::InMemoryRuntimeStore::new(),
-    ))
-    .await;
-}
-
-#[cfg(feature = "sqlite-store")]
-#[tokio::test]
-async fn sqlite_the_next_start_after_a_failed_resumed_run_repairs_it_as_interrupted() {
-    let directory = tempfile::tempdir().unwrap();
-    the_next_start_repairs_the_stopped_run_as_interrupted(Arc::new(
-        crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
-    ))
-    .await;
-}
-
-/// Safe later use after the next start: an input admitted to the fresh
-/// runtime, once it repaired the stopped run, runs once as a new ordinary
-/// run that carries only itself, and completes. The input the stop ended is
-/// still not dispatched and still reads as stopped, and no tail stands. The
-/// executors of these rows have no model behind them: the row reads what is
-/// dispatched and stored, not a session's turn over the repaired transcript.
-async fn a_later_input_runs_once_after_the_next_start(store: Arc<dyn crate::store::RuntimeStore>) {
-    let start = the_next_start_repairs_the_stopped_run_as_interrupted(store).await;
     let later = queued_prompt("admitted after the next start");
     let later_id = later.id().clone();
-    let (outcome, _completion) = start
-        .machine
-        .accept_input_with_completion(&start.session_id, later)
+    let (outcome, _completion) = next
+        .accept_input_with_completion(&session_id, later)
         .await
         .expect("the fresh runtime admits the later input");
     assert!(outcome.is_accepted());
-
     assert_eq!(
-        settled_row(&start.store, &start.session_id, &later_id).await,
-        (
-            InputLifecycleState::Consumed,
-            Some(crate::input_state::InputTerminalOutcome::Consumed),
-        ),
+        settled_row(&store, &session_id, &later_id).await,
+        consumed_row(),
         "the later input runs and is consumed"
     );
-    let dispatches = start.dispatches.lock().unwrap().clone();
     assert_eq!(
-        dispatches
-            .iter()
-            .map(|(_, kind, inputs)| (*kind, inputs.clone()))
-            .collect::<Vec<_>>(),
+        kinds_and_inputs(&dispatches.lock().unwrap()),
         vec![(
             Some(RuntimeExecutionKind::ContentTurn),
             vec![later_id.clone()]
@@ -941,20 +1173,20 @@ async fn a_later_input_runs_once_after_the_next_start(store: Arc<dyn crate::stor
         "one ordinary run, carrying only the later input"
     );
     assert_eq!(
-        settled_row(&start.store, &start.session_id, &start.stopped_input).await,
-        stopped_row(),
-        "the input the stop ended stays ended"
+        stored_row(&store, &session_id, &batch).await,
+        ended_with_the_run_row(),
+        "the failed run's input stays ended"
     );
     assert_eq!(
-        standing_tail_run(&start.store, &start.session_id).await,
+        standing_tail_run(&store, &session_id).await,
         None,
         "no tail stands after the later run"
     );
 }
 
 #[tokio::test]
-async fn a_later_input_after_the_next_start_runs_once_as_a_new_run() {
-    a_later_input_runs_once_after_the_next_start(Arc::new(
+async fn the_next_start_after_a_failed_resumed_run_was_closed_finds_nothing_to_close() {
+    the_next_start_after_the_close_finds_nothing_to_close(Arc::new(
         crate::store::InMemoryRuntimeStore::new(),
     ))
     .await;
@@ -962,83 +1194,10 @@ async fn a_later_input_after_the_next_start_runs_once_as_a_new_run() {
 
 #[cfg(feature = "sqlite-store")]
 #[tokio::test]
-async fn sqlite_a_later_input_after_the_next_start_runs_once_as_a_new_run() {
+async fn sqlite_the_next_start_after_a_failed_resumed_run_was_closed_finds_nothing_to_close() {
     let directory = tempfile::tempdir().unwrap();
-    a_later_input_runs_once_after_the_next_start(Arc::new(
+    the_next_start_after_the_close_finds_nothing_to_close(Arc::new(
         crate::store::SqliteRuntimeStore::new(directory.path().join("runtime.sqlite")).unwrap(),
     ))
     .await;
-}
-
-/// NEGATIVE CASE, apart from work admitted before the stop: an input offered
-/// to the runtime only after it stopped is not admitted and not run. The
-/// admission is refused with the typed `NotReady { state: Stopped }`, no
-/// row is stored for the input, nothing is dispatched, and the stopped run's
-/// tail still stands for the next start. RED before: the runtime did not
-/// stop.
-#[tokio::test]
-async fn an_input_admitted_to_the_stopped_runtime_is_not_run() {
-    let restarted = restart_with_waiting_steers(
-        Arc::new(crate::store::InMemoryRuntimeStore::new()),
-        &[],
-        true,
-    )
-    .await;
-    let rig = &restarted.rig;
-    rig.script.step(RunnerStep::FailKeepingImage);
-    assert!(
-        executor_stopped_before_a_second_dispatch(&rig.script.runtime_stopped, || {
-            rig.script.apply_calls.load(Ordering::SeqCst)
-        })
-        .await,
-        "the failure of a resumed run stops the executor"
-    );
-    assert_eq!(
-        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
-        stopped_row(),
-        "the stop ends the run's input"
-    );
-
-    let late = queued_prompt("admitted after the runtime stopped");
-    let late_id = late.id().clone();
-    let admitted = tokio::time::timeout(
-        Duration::from_secs(5),
-        rig.adapter
-            .accept_input_with_completion(&rig.session_id, late),
-    )
-    .await
-    .expect("the stopped runtime answers the admission");
-    assert!(
-        matches!(
-            admitted,
-            Err(RuntimeDriverError::NotReady {
-                state: crate::runtime_state::RuntimeState::Stopped
-            })
-        ),
-        "the stopped runtime refuses the admission as not ready: {:?}",
-        admitted.map(|(outcome, _)| outcome.is_accepted())
-    );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(
-        rig.script.primitives(),
-        vec![vec![restarted.batch.clone()]],
-        "nothing is dispatched after the resumed run"
-    );
-    assert!(
-        restarted
-            .store
-            .load_input_state(
-                &MeerkatMachine::logical_runtime_id(&rig.session_id),
-                &late_id
-            )
-            .await
-            .expect("the refused input's row reads")
-            .is_none(),
-        "the refused input has no stored row"
-    );
-    assert_eq!(
-        standing_tail_run(&restarted.store, &rig.session_id).await,
-        Some(restarted.crashed_run.clone()),
-        "the stopped run's tail still stands"
-    );
 }

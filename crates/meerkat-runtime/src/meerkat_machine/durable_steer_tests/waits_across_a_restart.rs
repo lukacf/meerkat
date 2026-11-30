@@ -119,7 +119,7 @@ pub(super) async fn abandon_with_waiting_steers(
 }
 
 /// The second half: a fresh runtime registers the session over `store`.
-async fn restart_over(
+pub(super) async fn restart_over(
     store: Arc<dyn crate::store::RuntimeStore>,
     abandoned: Abandoned,
 ) -> Restarted {

@@ -207,9 +207,12 @@ sets are read with [`meta/gating/questions`](/api/rpc#meta%2Fgating%2Fquestions)
   the decision notice handler and call `meta/decisions/list` to receive
   notices for open sets. Waiting for the handler alone will not discover
   a new question. A list writes a `held` notice for each open decision of
-  the page this connection has not noticed yet, so register the handler
-  before the first list on a connection: a `held` notice missed there is not
-  sent again on that connection; a list on a new connection notices the
+  the page this connection has not noticed yet (for a decision that waits
+  for a person and that the stdio operator may decide, a `presented` notice
+  in its place), so register the handler before the first list on a
+  connection: a `held` notice missed there is not sent again on that
+  connection, and neither is a `presented` notice once its presentation is
+  recorded; a list on a new connection notices the
   decision again. In the **development version**, the stdio gateway writes a
   `meta/decisions/notice` with `event` `held` and `kind`
   `ask_user.questions` when a set is held, and once for each set still open

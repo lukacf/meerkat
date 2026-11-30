@@ -4,7 +4,7 @@ description: "Meta Python SDK — typed builder API, async runtime, and streamin
 icon: "python"
 ---
 
-*Mirrored from Meerkat Meta main at [0c705d060915](https://github.com/lukacf/meerkat/commit/0c705d0609159b4a4c20a9e5ed124a7605dde97a) on 2026-11-30; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [21bcd2a88844](https://github.com/lukacf/meerkat/commit/21bcd2a88844a2415393c278ea76823da19e1868) on 2026-11-30; Meta version 0.9.19 at that commit.*
 
 The Meta Python SDK provides a typed host API for launching and operating
 Meerkat mobs through the SDK-facing gateway. Apps own policy. Meerkat and
@@ -473,13 +473,13 @@ pair to the same identity starts no second turn in its session, and a
 dispatch that carries one of the two without the other is refused with
 nothing delivered (`invalid delivery identity (... (half-pair))`).
 
-In the **development SDK (not 0.9.19)**, `DispatchInput.connector` accepts
-both keys or neither; supplying only one raises `ValueError` in the helper.
+In the **development SDK (not 0.9.19)**, `DispatchInput.connector` also takes
+`idempotency_key`, so a keyed connector input can be built with the helper.
 It sends the supplied values as given.
 
 Different deliveries may use distinct idempotency keys with the same
 correlation ID. The full constructor and `dispatch_text` also accept the
-pair; the gateway refuses their half-pairs. On a dispatch without
+pair; the gateway refuses a half pair from any of the three. On a dispatch without
 `expected_scope`, with the connector or system origin a correlation id
 that is not a canonical UUID is turned into one deterministically, and the
 gateway carries that UUID, not the source string; with another origin give
@@ -2287,10 +2287,14 @@ for that approver id. With none of these, the decide is refused
 `MetaRuntime.on_decision_notice(handler)` receives each `meta/decisions/notice`.
 With the released **Meta 0.9.19** gateway and SDK, register the handler before
 calling `decisions_list`. As it serves the list, the gateway writes one `held`
-notice for each open decision of the page this connection has not noticed yet;
+notice for each open decision of the page this connection has not noticed yet
+(a decision that waits for a person and that the stdio operator may decide
+gets a `presented` notice instead, also where it was noticed `held` before:
+see [Notices on the stdio gateway](/meta/api/rpc#notices-on-the-stdio-gateway));
 registering the handler alone does not report new questions. Register the
 handler before the first list on a connection: a `held` notice that arrives
-while no handler is set is not sent again on that connection; a list on a new
+while no handler is set is not sent again on that connection, and neither is
+a `presented` notice once its presentation is recorded; a list on a new
 connection notices the decision again.
 
 In the **development version**, the gateway writes a notice when a decision opens, once when the connection

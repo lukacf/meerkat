@@ -158,18 +158,6 @@ pub struct WorkGraphService {
     default_namespace: WorkNamespace,
     namespace_grant: WorkGraphNamespaceGrant,
     attention_realm_resolver: Option<Arc<dyn AttentionTargetRealmResolver>>,
-    /// The store this service was built on, and the one [`Self::store`]
-    /// hands out. `store` above is this same store, or on a copy bound to a
-    /// caller the store's view for that caller.
-    built_on: Arc<dyn WorkGraphStore>,
-    /// The host's key of the caller this copy of the service acts for. A
-    /// bound copy writes through the view of `built_on` for that caller
-    /// ([`crate::WorkGraphAttributedStore::for_actor`]), so the store records
-    /// the caller with every event the copy's writes append. `None` on a
-    /// service value no caller is bound to (a host's own value). Set only by
-    /// [`Self::for_caller`], together with the view; never read from a
-    /// request.
-    caller: Option<WorkOwnerKey>,
 }
 
 /// Resolves a `Session` attention target to the mob member that owns the
@@ -220,7 +208,6 @@ impl WorkGraphService {
     ) -> Self {
         let realm_id = default_realm_id.into();
         Self {
-            built_on: Arc::clone(&store),
             store,
             default_realm_id: Arc::<str>::from(realm_id.clone()),
             default_namespace: default_namespace.clone(),
@@ -229,7 +216,6 @@ impl WorkGraphService {
                 namespace: default_namespace.as_str().to_string(),
             },
             attention_realm_resolver: None,
-            caller: None,
         }
     }
 
@@ -251,27 +237,33 @@ impl WorkGraphService {
     }
 
     /// A copy of this service bound to `caller`, the host's key of the
-    /// session or person a call is made for. On a store with an attributed
-    /// face ([`WorkGraphStore::attributed`]) the copy writes through the
-    /// store's view for `caller`, so every event its writes append, the ones
-    /// the store builds itself included, is recorded with `caller` as its
-    /// actor in the same mutation. On a store without that face the copy
-    /// writes as before and its events are nobody's own. [`Self::store`]
-    /// still hands out the store the service was built on: a service built
-    /// on that store is bound to nobody.
+    /// session or person a call is made for. The copy writes through the
+    /// store's view for `caller`
+    /// ([`crate::WorkGraphAttributedStore::for_actor`]), so every event its
+    /// writes append, the ones the store builds itself included, is recorded
+    /// with `caller` as its actor in the same mutation.
+    ///
+    /// Who a service value writes for is one fact, held by the store it
+    /// writes through ([`Self::caller`]): a service built on a bound copy's
+    /// [`Self::store`] is bound to the same caller. A store with no
+    /// attributed face ([`WorkGraphStore::attributed`]) has no such view:
+    /// the copy then writes as before, its events are nobody's own, and it
+    /// is bound to nobody.
     pub async fn for_caller(&self, caller: WorkOwnerKey) -> Result<Self, WorkGraphError> {
         let mut bound = self.clone();
-        bound.store = match self.built_on.attributed() {
-            Some(attributed) => attributed.for_actor(caller.clone()),
-            None => Arc::clone(&self.built_on),
-        };
-        bound.caller = Some(caller);
+        if let Some(attributed) = self.store.attributed() {
+            bound.store = attributed.for_actor(caller);
+        }
         Ok(bound)
     }
 
-    /// The caller this service value is bound to, if any.
+    /// The caller this service value is bound to, if any: the caller of the
+    /// store view it writes through. Set only by [`Self::for_caller`]; never
+    /// read from a request.
     pub fn caller(&self) -> Option<&WorkOwnerKey> {
-        self.caller.as_ref()
+        self.store
+            .attributed()
+            .and_then(crate::WorkGraphAttributedStore::actor)
     }
 
     /// A copy of this service bound to the caller whose session `session_id`
@@ -302,7 +294,7 @@ impl WorkGraphService {
         if !feed.exclude_own {
             return Ok(None);
         }
-        self.caller.clone().map(Some).ok_or_else(|| {
+        self.caller().cloned().map(Some).ok_or_else(|| {
             WorkGraphError::InvalidInput(
                 "exclude_own leaves out the caller's own events, and this WorkGraph surface has \
                  no caller bound by the host"
@@ -320,13 +312,11 @@ impl WorkGraphService {
                 .map_err(WorkGraphError::InvalidInput)?;
         let default_namespace = WorkNamespace::new(namespace_grant.namespace.clone())?;
         Ok(Self {
-            built_on: Arc::clone(&store),
             store,
             default_realm_id: Arc::<str>::from(namespace_grant.realm_id.clone()),
             default_namespace,
             namespace_grant,
             attention_realm_resolver: None,
-            caller: None,
         })
     }
 
@@ -335,7 +325,7 @@ impl WorkGraphService {
     }
 
     pub fn store(&self) -> &Arc<dyn WorkGraphStore> {
-        &self.built_on
+        &self.store
     }
 
     /// Explicitly enter the trusted execution-coordinator boundary.

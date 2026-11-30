@@ -529,6 +529,12 @@ pub trait WorkGraphAttributedStore: Send + Sync {
     /// The view reads what the store reads.
     fn for_actor(&self, actor: WorkOwnerKey) -> Arc<dyn WorkGraphStore>;
 
+    /// The caller this view of the store writes for: the key
+    /// [`Self::for_actor`] was asked with, `None` for the store itself. It
+    /// is the one place that says who a write through this value is
+    /// recorded for.
+    fn actor(&self) -> Option<&WorkOwnerKey>;
+
     /// The events [`WorkGraphStore::list_public_events`] answers for
     /// `filter`, each as recorded.
     async fn list_public_event_records(
@@ -2127,6 +2133,10 @@ impl WorkGraphAttributedStore for MemoryWorkGraphStore {
             inner: Arc::clone(&self.inner),
             actor: Some(actor),
         })
+    }
+
+    fn actor(&self) -> Option<&WorkOwnerKey> {
+        self.actor.as_ref()
     }
 
     async fn list_public_event_records(
@@ -4182,6 +4192,10 @@ impl WorkGraphAttributedStore for SqliteWorkGraphStore {
             path: self.path.clone(),
             actor: Some(actor),
         })
+    }
+
+    fn actor(&self) -> Option<&WorkOwnerKey> {
+        self.actor.as_ref()
     }
 
     async fn list_public_event_records(

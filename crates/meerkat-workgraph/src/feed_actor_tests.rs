@@ -1083,7 +1083,11 @@ async fn a_feed_filter_is_refused_on_a_store_that_records_nothing_beside_its_eve
     let bound = service
         .for_caller(member("a"))
         .await
-        .expect("a service value bound to a");
+        .expect("a copy of the service for a");
+    assert!(
+        bound.caller().is_none(),
+        "a store that records no writer has no view for a caller: the copy is bound to nobody"
+    );
     for feed in [
         WorkGraphFeedFilter::default().with_labels(BTreeSet::from(["x".to_string()])),
         WorkGraphFeedFilter::default().excluding_own(true),
@@ -1437,35 +1441,44 @@ async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_i
     );
 }
 
-/// Who a service value writes for is one fact, its bound caller. The store a
-/// service hands out is the store it was built on, also from a copy bound
-/// to a caller: a service built on it is bound to nobody and writes for
-/// nobody, while the bound copy itself goes on writing for its caller.
+/// Who a service value writes for is one fact, held by the store it writes
+/// through: its caller is the caller of that store view. So a service built
+/// on the store a bound copy hands out is bound to the same caller and
+/// writes for it, and a service built on the unbound service's store is
+/// bound to nobody and writes for nobody.
 #[tokio::test]
-async fn a_bound_copy_hands_out_the_store_it_was_built_on() {
+async fn who_a_service_writes_for_is_the_caller_of_the_store_it_writes_through() {
     for sqlite in [false, true] {
         let scene = scene(sqlite).await;
+        assert!(scene.service.caller().is_none(), "sqlite={sqlite}");
         let bound = scene
             .service
             .for_caller(member("a"))
             .await
             .expect("a service value bound to a");
-        let rebuilt = WorkGraphService::new(bound.store().clone());
-        assert!(rebuilt.caller().is_none(), "sqlite={sqlite}");
-        let by_nobody = rebuilt
-            .create(CreateWorkItemRequest {
-                title: "written through the handed-out store".to_string(),
-                ..Default::default()
-            })
+        assert_eq!(bound.caller(), Some(&member("a")), "sqlite={sqlite}");
+
+        let on_bound = WorkGraphService::new(bound.store().clone());
+        assert_eq!(
+            on_bound.caller(),
+            Some(&member("a")),
+            "sqlite={sqlite}: a service built on a bound copy's store says whom it writes for"
+        );
+        let on_unbound = WorkGraphService::new(scene.service.store().clone());
+        assert!(on_unbound.caller().is_none(), "sqlite={sqlite}");
+
+        let create = |title: &str| CreateWorkItemRequest {
+            title: title.to_string(),
+            ..Default::default()
+        };
+        let by_a = on_bound
+            .create(create("through the bound copy's store"))
             .await
-            .expect("a create through the rebuilt service");
-        let by_a = bound
-            .create(CreateWorkItemRequest {
-                title: "written by the bound copy".to_string(),
-                ..Default::default()
-            })
+            .expect("a create through the bound copy's store");
+        let by_nobody = on_unbound
+            .create(create("through the unbound service's store"))
             .await
-            .expect("a create through the bound copy");
+            .expect("a create through the unbound service's store");
 
         let records = scene
             .service
@@ -1485,14 +1498,14 @@ async fn a_bound_copy_hands_out_the_store_it_was_built_on() {
                 .clone()
         };
         assert_eq!(
-            writer_of(&by_nobody.id),
-            None,
-            "sqlite={sqlite}: the service built on the handed-out store writes for nobody"
+            writer_of(&by_a.id),
+            on_bound.caller().cloned(),
+            "sqlite={sqlite}: the event names the caller the service says it writes for"
         );
         assert_eq!(
-            writer_of(&by_a.id),
-            Some(member("a")),
-            "sqlite={sqlite}: the bound copy writes for its caller"
+            writer_of(&by_nobody.id),
+            None,
+            "sqlite={sqlite}: the unbound service's event is nobody's own"
         );
     }
 }

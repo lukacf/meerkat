@@ -474,6 +474,7 @@ async fn a_response_progress_arriving_during_a_durable_run_is_not_taken_and_the_
         opened.is_ok(),
         client.tool_runs.load(Ordering::SeqCst)
     );
+    opened.expect("the next host opens the session");
 }
 
 #[tokio::test]
@@ -562,9 +563,10 @@ struct ProgressAndSteer {
 /// cursor names an input the next host discards, so the run is not
 /// continued: the next host opens the session, marks no run resumable and
 /// closes the run as interrupted with its committed round kept. The durable
-/// steer is served once: its notice and the round stand in the transcript
-/// once, it ends consumed with the close, and it does not run again.
-async fn a_durable_steer_admitted_beside_a_waiting_response_progress_is_served_once_after_a_restart(
+/// steer ends consumed, once: its notice and the round stand in the
+/// transcript once, it ends consumed with the close, the next host asks the
+/// model nothing for it, and it does not run again.
+async fn a_run_holding_a_response_progress_and_a_durable_steer_is_closed_and_the_steer_ends_consumed(
     head_canonical: bool,
 ) {
     let root = TempDir::new().expect("temp");
@@ -662,18 +664,18 @@ async fn a_durable_steer_admitted_beside_a_waiting_response_progress_is_served_o
 }
 
 #[tokio::test]
-async fn a_durable_steer_admitted_beside_a_waiting_response_progress_is_served_once_after_a_restart_head_canonical()
+async fn a_run_holding_a_response_progress_and_a_durable_steer_is_closed_and_the_steer_ends_consumed_head_canonical()
  {
-    a_durable_steer_admitted_beside_a_waiting_response_progress_is_served_once_after_a_restart(
+    a_run_holding_a_response_progress_and_a_durable_steer_is_closed_and_the_steer_ends_consumed(
         true,
     )
     .await;
 }
 
 #[tokio::test]
-async fn a_durable_steer_admitted_beside_a_waiting_response_progress_is_served_once_after_a_restart_whole_blob()
+async fn a_run_holding_a_response_progress_and_a_durable_steer_is_closed_and_the_steer_ends_consumed_whole_blob()
  {
-    a_durable_steer_admitted_beside_a_waiting_response_progress_is_served_once_after_a_restart(
+    a_run_holding_a_response_progress_and_a_durable_steer_is_closed_and_the_steer_ends_consumed(
         false,
     )
     .await;
@@ -723,11 +725,12 @@ struct JoinedByAnEphemeralSteer {
 /// answers with a tool call, so that round's commit lists the steer. The
 /// run then waits on the model and the power goes out. The run's cursor
 /// names an input the next host discards, so the run is not continued: the
-/// next host closes it as interrupted with its committed rounds kept. The
-/// durable prompt is served once: its content and its rounds stand in the
-/// transcript once, it ends consumed with the close, and it does not run
-/// again.
-async fn a_durable_prompts_run_joined_by_an_ephemeral_steer_is_served_once_after_a_restart(
+/// next host opens the session, marks no run resumable and closes the run
+/// as interrupted with its committed rounds kept. The durable prompt ends
+/// consumed, once: its content and its rounds stand in the transcript once,
+/// it ends consumed with the close, the next host asks the model nothing
+/// for it, and it does not run again. It gets no answer from the model.
+async fn a_durable_prompts_run_joined_by_an_ephemeral_steer_is_closed_and_the_prompt_ends_consumed(
     head_canonical: bool,
 ) {
     let root = TempDir::new().expect("temp");
@@ -831,21 +834,27 @@ async fn a_durable_prompts_run_joined_by_an_ephemeral_steer_is_served_once_after
                 "notice Generic".to_string(),
             ],
         },
-        "the durable prompt is served once after the restart (the session opened: {}; the \
-         tools before the cut: {})",
+        "the run is closed as interrupted with its rounds kept, and the durable prompt ends \
+         consumed with that close, once (the session opened: {}; the tools before the cut: \
+         {})",
         opened.is_ok(),
         client.tool_runs.load(Ordering::SeqCst)
     );
+    opened.expect("the next host opens the session");
 }
 
 #[tokio::test]
-async fn a_durable_prompts_run_joined_by_an_ephemeral_steer_is_served_once_after_a_restart_head_canonical()
+async fn a_durable_prompts_run_joined_by_an_ephemeral_steer_is_closed_and_the_prompt_ends_consumed_head_canonical()
  {
-    a_durable_prompts_run_joined_by_an_ephemeral_steer_is_served_once_after_a_restart(true).await;
+    a_durable_prompts_run_joined_by_an_ephemeral_steer_is_closed_and_the_prompt_ends_consumed(true)
+        .await;
 }
 
 #[tokio::test]
-async fn a_durable_prompts_run_joined_by_an_ephemeral_steer_is_served_once_after_a_restart_whole_blob()
+async fn a_durable_prompts_run_joined_by_an_ephemeral_steer_is_closed_and_the_prompt_ends_consumed_whole_blob()
  {
-    a_durable_prompts_run_joined_by_an_ephemeral_steer_is_served_once_after_a_restart(false).await;
+    a_durable_prompts_run_joined_by_an_ephemeral_steer_is_closed_and_the_prompt_ends_consumed(
+        false,
+    )
+    .await;
 }

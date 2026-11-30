@@ -18477,7 +18477,7 @@ impl MobActor {
                 // unaccounted until its session's registration has ended.
                 self.idle_marks.note_aborted_task(
                     &replaced.spawn.agent_identity,
-                    Some(&replaced.spawn.admitted_bridge_session_id),
+                    &replaced.spawn.admitted_bridge_session_id,
                 );
                 task.abort();
                 let _ = task.await;
@@ -37415,7 +37415,7 @@ impl MobActor {
                 // has ended.
                 self.idle_marks.note_aborted_task(
                     &slot.spawn.agent_identity,
-                    Some(&slot.spawn.admitted_bridge_session_id),
+                    &slot.spawn.admitted_bridge_session_id,
                 );
                 handle.abort();
                 let _ = handle.await;

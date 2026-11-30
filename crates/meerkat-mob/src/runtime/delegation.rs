@@ -1182,6 +1182,18 @@ impl DelegationExecutionService {
         seat: Option<&RunSeat>,
     ) -> Result<DelegationExecutionHandle, DelegationExecutionError> {
         tracing::debug!("delegation service received a bounded execution request");
+        // The wiring below marks the inboxes it sends its notices to, and
+        // the idle scan ends such a mark on an empty read only when no work
+        // guard stood beside that read (`idle_marks`). A bounded run holds
+        // its own guard across this call and hands in its seat; any other
+        // caller runs this in its own future, so the seating and wiring
+        // hold a guard here, to every way out of the call. A caller that
+        // drops the future ends it as cancelled by the caller.
+        let _seating = seat.is_none().then(|| {
+            self.handle
+                .work_guards
+                .take_caller_held("delegation_seating")
+        });
         let DelegationExecutionRequest {
             identity,
             task,

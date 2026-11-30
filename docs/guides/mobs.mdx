@@ -2803,7 +2803,7 @@ not read to the end are told apart:
 
 | `MobStanding` | Meaning |
 |---------------|---------|
-| `Busy` | Work is in flight or owed: one of the idle close's four counts, or a fact the mob's machine holds (`machine_held`: a member retiring, a flow run open, boot work owed and others), or work the observation accounted for itself (`accounted`: work the actor handed to a task and has not taken back, a member's unfinished run or non-empty inbox, a removed session actor still exiting, durable work of a member whose session is not registered here, commands queued behind the observation), or the mob is still being created |
+| `Busy` | Work is in flight or owed: one of the idle close's four counts, or a fact the mob's machine holds (`machine_held`: a member retiring, a flow run open, boot work owed and others), or work the observation accounted for itself (`accounted`: work the actor handed to a task and has not taken back, a delegation that is seating and wiring its helper, a member's unfinished run or non-empty inbox, a removed session actor still exiting, durable work of a member whose session is not registered here, commands queued behind the observation), or the mob is still being created |
 | `Idle` | A running mob with admission open in which nothing is in flight, and every piece of evidence the observation reads was read complete, found nothing, and held still while it was read |
 | `Finished(Completed)` / `Finished(Destroyed)` | The mob has finished and takes no more work |
 | `Closed(reason)` | Admission is closed and this actor takes no more work. Closed is not finished |
@@ -2847,8 +2847,8 @@ between the observation and idle. There is always at least one, and
 `machine_held` whose documentation says so are provisional: they serve
 observation only and may change in a later release.
 
-Two of the causes can stand for good, not as conditions that pass by
-themselves:
+Some causes do not pass by themselves: they stand for good, or for as long
+as what they name stays.
 
 - `live_channel_unread` passes by itself in the ordinary case: once a
   member's live channel has closed and the rows its close left have been
@@ -2870,6 +2870,27 @@ themselves:
   cannot answer it either, so a mob there never stands idle. One removed
   session actor that never exits keeps every mob over that service at
   `unknown` for the life of the process.
+- `detached_work_lost` stands for the rest of the life of the mob's actor
+  once one task the mob owned ended without settling its work: nothing the
+  observation reads later can show that what that task had started is
+  done. A mob that is loaded anew starts without the cause.
+- `owned_mob_members_unread` stands in the mob's own observation for as
+  long as a session of this mob holds a seated member of another mob. By
+  its own observation, a mob whose members create or own members in other
+  mobs does not stand idle while one of those is seated. `mob/standing`
+  and the `standing` of `mob_list_members` can answer `idle` or `busy` in
+  its place when the host that serves the mob read those mobs too: see
+  the composed answer below.
+- `aborted_task_left_work` stands until the session the aborted task
+  concerned is no longer registered with the runtime: for a member that
+  stays, as long as it stays registered.
+- A mark for a session that no member read of the observation covers (its
+  member has left the roster, or is not read from here) ends only on the
+  runtime's own answer about that session, and the runtime is asked
+  through a member hosted in this process. While the mob hosts no member
+  here, such a mark stands: `aborted_task_left_work`,
+  `previous_attachment_cleanup`, `inputs_owed_to_no_registration`, and
+  `peer_delivery_unconfirmed` once the marked inbox is gone.
 
 The same answer is on the wire as `mob/standing` (`mob_standing` in the Python
 SDK, `mobStanding` in the TypeScript SDK), which needs the console owner and

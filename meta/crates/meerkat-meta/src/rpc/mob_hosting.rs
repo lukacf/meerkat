@@ -1796,9 +1796,9 @@ mod tests {
     /// answer without that cause is handed on to both as it is.
     ///
     /// The answers are built by the row. It shows the decision on such an
-    /// answer, and not that the mob set gives one (the cause comes about
-    /// through an agent's own tool call, which no row of this crate's
-    /// library makes) nor the Console's way to this decision.
+    /// answer, and not that the mob set gives one (no row of this crate's
+    /// library brings the cause about) nor the Console's way to this
+    /// decision.
     #[test]
     fn an_answer_read_from_an_owned_mob_is_handed_on_to_an_administrator_alone() {
         use meerkat_contracts::{

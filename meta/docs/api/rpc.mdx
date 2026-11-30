@@ -998,15 +998,19 @@ gateway reads Meerkat's verdict as before. A mob one of the host's agents
 created has no member list on the Console: nothing is counted for it, and
 the second limit below holds whatever its roster holds.
 
+The list leaves an entry out so only on a gateway that has an identity
+runtime for the mob; without one every roster entry is listed under its id.
 An entry that list shows to nobody is of one of three kinds:
 
-- Its agent's registered id is another one, or its agent has none. The
-  entry stops counting when it leaves the roster.
-- The gateway's identity runtime does not know its agent. The entry stops
-  counting when it leaves the roster, or when the identity runtime comes to
-  know the agent.
-- The read of its agent's registered id fails. The entry stops counting
-  when that read succeeds.
+- Its agent's registered id is another one, or its agent has none.
+- The gateway's identity runtime does not know its agent.
+- The read of its agent's registered id fails.
+
+An entry of any kind is listed again only when its agent's registered id is
+read and is the entry's own id. An agent the identity runtime comes to know,
+and a read that succeeds again, leave the entry of the first kind unless the
+id then read is the entry's own. Otherwise the entry counts until it leaves
+the roster.
 
 Nothing in the member list or in the read of the registered id bounds how
 long such an entry stands, and so how long no caller of the Console reads

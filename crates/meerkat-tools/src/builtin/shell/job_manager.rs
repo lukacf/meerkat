@@ -5780,6 +5780,87 @@ mod durable_tests {
         assert_eq!(starter(&replaced_registry, &lost_id), None);
     }
 
+    /// The shell tool chooses the start by the call it is given. A call with
+    /// a provider call id is the session tool's own start and declares the
+    /// starter job; a direct call without one takes the host's route under a
+    /// key of its own and declares none. Both run the text given on `stdin`.
+    #[tokio::test]
+    async fn a_direct_shell_call_without_a_call_id_runs_its_text_as_the_hosts_start() {
+        use meerkat_core::ops_lifecycle::OperationStarterJob;
+
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, _job_store, config) = durable_fixture(&temp, session_id.clone());
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let manager = Arc::new(
+            JobManager::new(config.clone())
+                .bind_canonical_async_ops(session_id, registry.clone())
+                .with_durable_job_runtime(runtime),
+        );
+        let tool = crate::builtin::shell::ShellTool::with_job_manager(config, manager.clone());
+        let background =
+            |text: &str| serde_json::json!({ "command": "cat", "stdin": text, "background": true });
+        let job_of = |output: crate::builtin::ToolOutput| {
+            let receipt = output.into_json().expect("a background call answers JSON");
+            JobId::from_string(
+                receipt["job_id"]
+                    .as_str()
+                    .expect("the receipt names the job"),
+            )
+        };
+
+        let direct = job_of(
+            tool.call_with_tool_call_id(background("direct text\n"), None, None)
+                .await
+                .expect("a direct call without a call id starts its job"),
+        );
+        let own = job_of(
+            tool.call_with_tool_call_id(background("own text\n"), Some("own-call"), None)
+                .await
+                .expect("the session tool's own call starts its job"),
+        );
+
+        for (job_id, text) in [(&direct, "direct text\n"), (&own, "own text\n")] {
+            let completed = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let status = manager
+                        .get_status(job_id)
+                        .await
+                        .expect("status")
+                        .expect("job");
+                    if matches!(status.status, JobStatus::Completed { .. }) {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the job completes");
+            let JobStatus::Completed { stdout, .. } = &completed.status else {
+                panic!("the job must complete: {completed:?}");
+            };
+            assert_eq!(stdout, text, "the job ran the text its call gave");
+        }
+
+        let starter = |job_id: &JobId| {
+            registry
+                .classify_operation_starter_continuation(&operation_id_for_job(job_id))
+                .expect("classify")
+        };
+        assert_eq!(
+            starter(&direct),
+            None,
+            "a direct call without a call id is the host's start: its job's end wakes nobody"
+        );
+        assert_eq!(
+            starter(&own),
+            Some(OperationStarterJob {
+                job_id: own.to_string(),
+            }),
+            "the call with a provider call id is the session tool's own start"
+        );
+    }
+
     #[tokio::test]
     async fn completed_shell_result_survives_manager_reconstruction() {
         let temp = TempDir::new().expect("tempdir");

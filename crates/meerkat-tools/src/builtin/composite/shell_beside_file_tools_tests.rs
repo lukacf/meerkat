@@ -488,8 +488,8 @@ async fn monitor_start_given_stdin_is_refused_and_starts_nothing() {
     );
 }
 
-/// The text is shown to arrive with sh, bash, zsh and Nushell. With any
-/// other shell program a call that gives `stdin` is refused as invalid
+/// The text is given to sh, bash, zsh and Nushell. With any other shell
+/// program a call that gives `stdin` is refused as invalid
 /// arguments and runs nothing; the same command without `stdin` runs as
 /// before.
 #[tokio::test]
@@ -586,8 +586,8 @@ async fn posix_shell_passes_the_text_on(project: &Project) {
     assert_eq!(printed(&ran), SCRIPT_OUTPUT, "{ran}");
 }
 
-/// bash, the first fallback where Nushell is not installed, is launched as
-/// sh is and passes the text on.
+/// bash, a fallback where Nushell is not installed (after the host's own
+/// `SHELL`, before zsh and sh), is launched as sh is and passes the text on.
 #[tokio::test]
 async fn a_bash_launch_passes_the_text_on_to_the_command() {
     let bash = PathBuf::from("/bin/bash");
@@ -643,6 +643,24 @@ async fn a_nushell_launch_passes_the_text_on_to_the_command() {
     .await;
     assert_eq!(printed(&empty), "string", "{empty}");
 
+    // More than a pipe holds at once reaches Nushell's own commands and an
+    // external command whole.
+    let lines = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n".repeat(4_096);
+    let measured = call(
+        &project.dispatcher,
+        "shell",
+        json!({ "command": "$in | str length --utf-8-bytes", "stdin": lines }),
+    )
+    .await;
+    assert_eq!(printed(&measured), "262144", "{measured}");
+    let counted_outside = call(
+        &project.dispatcher,
+        "shell",
+        json!({ "command": "wc -c", "stdin": lines }),
+    )
+    .await;
+    assert_eq!(printed(&counted_outside), "262144", "{counted_outside}");
+
     let job_id = job_of(
         &call_as(
             &project.dispatcher,
@@ -680,4 +698,99 @@ async fn a_nushell_launch_without_stdin_has_no_input() {
     .await;
 
     assert_eq!(printed(&described), "nothing", "{described}");
+}
+
+/// The job manager judges the program it launches itself. A tool can be
+/// paired with a manager of another configuration, so a manager whose shell
+/// program is not shown to take the text refuses it at the submit, before
+/// anything is stored or run, whatever the calling tool judged. The same
+/// submit without text runs.
+#[tokio::test]
+async fn a_job_manager_refuses_stdin_for_a_program_not_shown_to_take_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("work");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let bin = temp.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fish = bin.join("fish");
+    std::os::unix::fs::symlink("/bin/sh", &fish).unwrap();
+    let session = SessionId::new();
+    let jobs: Arc<dyn meerkat_jobs::DetachedJobStore> =
+        Arc::new(meerkat_jobs::SqliteDetachedJobStore::open(temp.path().join("jobs.db")).unwrap());
+    let blobs: Arc<dyn BlobStore> =
+        Arc::new(meerkat_store::FsBlobStore::new(temp.path().join("blobs")));
+    let runtime = DurableShellJobRuntime::new(
+        "plain-realm",
+        session.clone(),
+        jobs,
+        blobs,
+        Arc::new(NoProjection),
+    )
+    .unwrap();
+    let manager = JobManager::new(ShellConfig {
+        shell: "fish".to_string(),
+        shell_path: Some(fish),
+        ..sh_config(&root)
+    })
+    .bind_canonical_async_ops(
+        session,
+        Arc::new(meerkat_runtime::RuntimeOpsLifecycleRegistry::new()),
+    )
+    .with_durable_job_runtime(runtime);
+
+    let refusal = manager
+        .spawn_job_for_call_in_run_entering(
+            "printf ran > with-stdin",
+            None,
+            5,
+            "manager-with-stdin",
+            None,
+            Some("text\n"),
+            None,
+        )
+        .await;
+    // If the submit was accepted after all, give its job the time to run
+    // before the marker is read.
+    if refusal.is_ok() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while !root.join("with-stdin").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    }
+    let refusal = match refusal {
+        Err(refusal) => refusal,
+        Ok(job_id) => panic!("expected the refusal, got the job {job_id}"),
+    };
+    assert!(refusal.to_string().contains("`fish`"), "{refusal}");
+    assert!(
+        !root.join("with-stdin").exists(),
+        "the refused submit ran nothing"
+    );
+    assert!(
+        manager.list_jobs().await.unwrap().is_empty(),
+        "the refused submit stored no job"
+    );
+
+    manager
+        .spawn_job_for_call_in_run_entering(
+            "printf ran > without-stdin",
+            None,
+            5,
+            "manager-without-stdin",
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the same manager runs a submit without text");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while std::fs::read(root.join("without-stdin")).ok().as_deref() != Some(b"ran".as_slice()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the job without text ran");
 }

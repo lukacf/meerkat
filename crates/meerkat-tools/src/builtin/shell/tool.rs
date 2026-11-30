@@ -459,15 +459,9 @@ impl ShellTool {
                 .await
                 .map_err(BuiltinToolError::from)?;
             if !super::custody_spawn::takes_stdin(&shell_path) {
-                return Err(BuiltinToolError::invalid_args(format!(
-                    "stdin is not taken with the shell program `{}`: the text is shown to \
-                     arrive only with sh, bash, zsh and Nushell. Write the text to a file and \
-                     have the command read that file.",
-                    shell_path
-                        .file_name()
-                        .map(|name| name.to_string_lossy())
-                        .unwrap_or_default()
-                )));
+                return Err(BuiltinToolError::invalid_args(
+                    super::custody_spawn::stdin_not_taken(&shell_path),
+                ));
             }
         }
 

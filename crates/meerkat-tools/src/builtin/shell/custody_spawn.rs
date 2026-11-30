@@ -157,13 +157,26 @@ fn program_name(program: &Path) -> Option<&str> {
     program.file_stem().and_then(OsStr::to_str)
 }
 
-/// Whether text on standard input is shown to arrive with this shell
-/// program. sh, bash and zsh hand their standard input to the command they
-/// run; Nushell does with the flag [`shell_arguments`] adds. Any other
-/// program has no row that shows it, so a call that gives text is refused
-/// for it instead of running without the text.
+/// Whether a call's text on standard input is given to this shell program.
+/// sh, bash and zsh hand their standard input to the command they run;
+/// Nushell does with the flag [`shell_arguments`] adds. Any other program is
+/// not known to, so a call that gives text is refused for it instead of
+/// running without the text.
 pub(super) fn takes_stdin(program: &Path) -> bool {
     matches!(program_name(program), Some("sh" | "bash" | "zsh" | "nu"))
+}
+
+/// What a caller is told when [`takes_stdin`] refuses its text.
+pub(super) fn stdin_not_taken(program: &Path) -> String {
+    format!(
+        "stdin is not taken with the shell program `{}`: the text is given only to sh, \
+         bash, zsh and Nushell. Write the text to a file and have the command read that \
+         file.",
+        program
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default()
+    )
 }
 
 /// The arguments one command is launched with: `-c <command>`.

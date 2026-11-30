@@ -960,6 +960,13 @@ impl JobManager {
             .execution_placement_for_working_dir_async(&resolved_dir)
             .await?;
         let shell_path = self.resolved_shell_path().await?;
+        // Judged here on the program this manager launches: the calling tool
+        // judges its own resolved program, and a tool can be paired with a
+        // manager of another configuration. Refused before the specification
+        // is stored.
+        if stdin.is_some() && !super::custody_spawn::takes_stdin(&shell_path) {
+            return Err(shell_io(super::custody_spawn::stdin_not_taken(&shell_path)));
+        }
         let redactions = configured_redactions(&self.config);
         // The command and the standard-input text are both written into the
         // durable specification.

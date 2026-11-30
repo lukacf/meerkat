@@ -3693,7 +3693,7 @@ impl std::fmt::Display for RecoveryInputDeleteRefusal {
 /// one.
 ///
 /// The two tests are the cold recovery's own. "Unfinished" is
-/// [`input_state_is_recovery_nonterminal`], the predicate that selects the
+/// `input_state_is_recovery_nonterminal`, the predicate that selects the
 /// rows a recovery classifies (and its SQL twin for the stored index), and
 /// "ephemeral" is the stored durability the generated classifier reads, which
 /// answers discard for `Ephemeral` only. So a cold start is never refused

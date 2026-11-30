@@ -1788,6 +1788,7 @@ pub(crate) mod destroy_seam {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

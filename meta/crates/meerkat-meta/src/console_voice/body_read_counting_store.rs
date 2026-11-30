@@ -995,6 +995,7 @@ impl RuntimeStore for BodyReadCountingRuntimeStore {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod tests {
     use super::*;
 

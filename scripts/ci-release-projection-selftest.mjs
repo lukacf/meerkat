@@ -25,6 +25,7 @@ import {
   runProblems,
 } from "./ci-release-evidence.mjs";
 import { loadNonRustReaders, readerPackagesFor } from "./ci-non-rust-readers.mjs";
+import { UNIT_SPLIT_PACKAGES } from "./ci-cargo-lanes.mjs";
 import { classifyReleaseProjection, isForwardPatchBump } from "./release-projection-only.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -167,11 +168,20 @@ try {
   // Their lib and bin unit tests too (the hook reuses the parent's evidence
   // for a projection, so nothing else runs them), and meerkat-contracts'.
   assert.deepEqual(projectionPlan.unit_packages, [...new Set([...readers, "meerkat-contracts"])].sort());
+  // A package whose unit tests build in parts (UNIT_SPLIT_PACKAGES) has a
+  // row per part, each with its part's number.
   assert.deepEqual(
-    projectionPlan.unit_shards.flatMap((shard) => shard.packages).sort(),
+    projectionPlan.unit_shards.filter((shard) => shard.unit_part === undefined || shard.unit_part === 1).flatMap((shard) => shard.packages).sort(),
     projectionPlan.unit_packages,
     "every reader package and meerkat-contracts has a unit row",
   );
+  for (const split of UNIT_SPLIT_PACKAGES.filter((entry) => projectionPlan.unit_packages.includes(entry.package))) {
+    assert.deepEqual(
+      projectionPlan.unit_shards.filter((shard) => shard.packages.includes(split.package)).map((shard) => [shard.packages, shard.unit_part]),
+      Array.from({ length: split.parts }, (_, index) => [[split.package], index + 1]),
+      `${split.package}'s unit row is its ${split.parts} parts, never the whole library test binary`,
+    );
+  }
   assert.ok(projectionPlan.unit_packages.includes("rkat"), "rkat's unit row runs its bin's fenced docs example test");
   assert.deepEqual(
     Object.fromEntries(["generated_contract", "bazel_graph", "machine_authority", "machine_posters", "wasm", "sdk_host", "examples_browser", "example_web", "example_web_wasm"].map((key) => [key, projectionPlan[key]])),
@@ -919,7 +929,7 @@ process.stdout.write(JSON.stringify(fixture[path]));
   assert.equal(metaEnv.GATE_JOB_NAME, "Meta gate");
   assert.equal(
     metaEnv.LANE_UPSTREAMS,
-    "console=console-backends;console-browser*=console-backends;console-acceptance=console-backends;rust-unit*=rust-unit-build",
+    "console=console-backends;console-browser*=console-backends;console-acceptance=console-backends;rust-unit*=rust-unit-build*",
   );
   // The backends waited 100 s for a runner and ran 500 s; the console job
   // ran 400 s after them, a browser leg 300 s after a 63 s queue.
@@ -953,17 +963,18 @@ process.stdout.write(JSON.stringify(fixture[path]));
   budget = runBudget([0], metaRun(600), { ...metaEnv, LANE_UPSTREAMS: "" });
   assert.equal(budget.outputs.exec_path_seconds, "630");
   // The unit lane is a chain too: rust-unit-build compiles the lib test
-  // harness once and each rust-unit leg runs one partition of its archive.
-  // A leg's path holds the build's and the classification's. The build job
-  // is not one of the legs ("rust-unit*" names "rust-unit" and "rust-unit
-  // (...)" only), so its own path is its run time after the classification.
-  // The build ran buildSeconds after a 4 s queue; leg 1 ran 200 s after a
-  // 4 s queue, leg 4 250 s after a 10 s queue.
+  // harness, a part per leg, and each rust-unit leg runs one partition of a
+  // part's archive. A leg's path holds the build's and the classification's.
+  // A build leg is not one of the legs ("rust-unit*" names "rust-unit" and
+  // "rust-unit (...)" only; "rust-unit-build*" names the build's legs), so
+  // its own path is its run time after the classification.
+  // The build ran buildSeconds after a 4 s queue; one leg ran 200 s after a
+  // 4 s queue, another 250 s after a 10 s queue.
   const metaUnitRun = (buildSeconds) => [
     job(metaEnv.CLASSIFICATION_JOB_NAME, 0, 5, 35),
-    job("rust-unit-build", 36, 40, 40 + buildSeconds),
-    job("rust-unit (1/4)", 41 + buildSeconds, 45 + buildSeconds, 245 + buildSeconds),
-    job("rust-unit (4/4)", 41 + buildSeconds, 51 + buildSeconds, 301 + buildSeconds),
+    job("rust-unit-build (part 1/3)", 36, 40, 40 + buildSeconds),
+    job("rust-unit (part 1, 1/2)", 41 + buildSeconds, 45 + buildSeconds, 245 + buildSeconds),
+    job("rust-unit (part 3, 2/2)", 41 + buildSeconds, 51 + buildSeconds, 301 + buildSeconds),
     job("test-typescript", 36, 40, 100),
     { name: metaEnv.GATE_JOB_NAME, created_at: at(2500), started_at: at(2504), completed_at: null, conclusion: null },
   ];
@@ -977,9 +988,9 @@ process.stdout.write(JSON.stringify(fixture[path]));
     },
     `a unit leg's path holds the build's and the classification's: ${budget.stdout}`,
   );
-  assert.match(budget.stdout, /^\| rust-unit \(4\/4\) \| 1 \| 10 \| 250 \| 880 \| 901 \| 882 \| success \|$/m, "a unit leg waits for the build");
-  assert.match(budget.stdout, /^\| rust-unit \(1\/4\) \| 1 \| 4 \| 200 \| 830 \| 845 \| 832 \| success \|$/m, "so does every other leg");
-  assert.match(budget.stdout, /^\| rust-unit-build \| 1 \| 4 \| 600 \| 630 \| 640 \| 631 \| success \|$/m, "the build job waits only for the classification");
+  assert.match(budget.stdout, /^\| rust-unit \(part 3, 2\/2\) \| 1 \| 10 \| 250 \| 880 \| 901 \| 882 \| success \|$/m, "a unit leg waits for the build");
+  assert.match(budget.stdout, /^\| rust-unit \(part 1, 1\/2\) \| 1 \| 4 \| 200 \| 830 \| 845 \| 832 \| success \|$/m, "so does every other leg");
+  assert.match(budget.stdout, /^\| rust-unit-build \(part 1\/3\) \| 1 \| 4 \| 600 \| 630 \| 640 \| 631 \| success \|$/m, "the build job waits only for the classification");
   // Building once does not shorten the path: a build that alone takes more
   // than the budget fails the run by its legs' path, which is longer than
   // the build's own.

@@ -298,6 +298,18 @@ pub(super) async fn finds_with_hold_at(
     ))
     .catch_unwind()
     .await;
+    // Where the row stood when its deadline ended it, for the failure's
+    // text: a row that ends here says nothing else.
+    let stood = matches!(checked, Ok(Err(_))).then(|| {
+        let (feedback, _, dispatched) = script.observations();
+        format!(
+            "{} Find results reached the model, {dispatched} Finds were dispatched, {} requests \
+             were prepared for the first model call, the hold's site was hit {} times",
+            feedback.len(),
+            script.first_requests(),
+            reached.lock().unwrap().hits
+        )
+    });
     fixture.source.stop_custody_recovery();
     source_hold_probe::clear();
     report.release();
@@ -314,7 +326,10 @@ pub(super) async fn finds_with_hold_at(
             concurrent_change: *concurrent.lock().unwrap(),
             ..found
         },
-        Ok(Err(_)) => panic!("the Finds did not settle before the fixture deadline"),
+        Ok(Err(_)) => panic!(
+            "the Finds did not settle before the fixture deadline: {}",
+            stood.unwrap_or_default()
+        ),
         Err(payload) => std::panic::resume_unwind(payload),
     }
 }
@@ -541,4 +556,96 @@ async fn publication_source_refused_work_is_never_reissued_and_no_effect_runs_tw
         "no grant was appended twice"
     );
     assert_eq!(found.helpers, 2, "each work's helper source retained once");
+}
+
+// The original's first model request refused before any response, and
+// prepared again. Another actor's owner change of the owner's publication is
+// in progress while the provider prepares that request, so the provider
+// answers Core's refusal to rebuild and sends nothing. Core waits the change
+// out and prepares the same model operation again. That attempt is the same
+// model call: the model makes its first Find in it, once, and the Find admits
+// its helper. The product promises this second preparation (the first
+// input's custody settling in the background changes the same owners), so
+// every row over this scripted model meets it on a loaded runner.
+//
+// RED before the fix: the scripted model served the Find to the first
+// physical request only. The request prepared again got the plain answer,
+// the turn completed with no Find, and a row waiting for the Find's result
+// ended at its fixture deadline. This row's red is its first count: that
+// script knew one request of the first model call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_model_request_prepared_again_still_makes_its_find() {
+    let script = acquisition_denial::Script::for_approved();
+    let report = Report::new(script.tools().result_tool());
+    let (fixture, _runtime_store) =
+        Fixture::for_configured_helper_report(script.clone(), report.clone()).await;
+    let publication = fixture.source.owner.publication_for_test().clone();
+    script.around_first_request(move |handle| {
+        // The change is held on a thread of its own from before the
+        // provider's handling until just after it.
+        let (held, holding) = std::sync::mpsc::sync_channel(0);
+        let (end, ended) = std::sync::mpsc::sync_channel::<()>(0);
+        let change = std::thread::spawn(move || {
+            let change = publication.begin_owner_change();
+            let _ = held.send(change.is_ok());
+            let _ = ended.recv();
+            drop(change);
+        });
+        assert_eq!(
+            holding.recv().ok(),
+            Some(true),
+            "the control's owner change began"
+        );
+        handle();
+        drop(end);
+        change.join().unwrap();
+    });
+    start_custody_recovery(&fixture);
+    let checked = std::panic::AssertUnwindSafe(tokio::time::timeout(
+        WAIT,
+        Box::pin(async {
+            let first = fixture.submit().await;
+            let finished = fixture.finish(&first).await;
+            assert!(
+                finished.is_ok(),
+                "the original's turn completed: {finished:?}"
+            );
+            assert!(
+                script.first_requests() >= 2,
+                "the first model request was refused and prepared again: {} prepared",
+                script.first_requests()
+            );
+            let (feedback, _, entered) = script.observations();
+            assert_eq!(
+                feedback.len(),
+                1,
+                "the request prepared again made the first Find: {feedback:?}"
+            );
+            assert!(!feedback[0].is_error, "{}", reply(&feedback[0]));
+            assert_eq!(
+                reply(&feedback[0])["worker"]["state"],
+                "input_admitted",
+                "{}",
+                reply(&feedback[0])
+            );
+            assert_eq!(entered, 1, "the Find was dispatched once");
+        }),
+    ))
+    .catch_unwind()
+    .await;
+    fixture.source.stop_custody_recovery();
+    report.release();
+    report.leaf.context.lock().unwrap().take();
+    let cleanup = fixture.shutdown().await;
+    let recovery = fixture.source.join_custody_recovery().await;
+    assert!(cleanup.is_ok(), "{cleanup:?}");
+    assert!(
+        recovery.is_ok(),
+        "the custody recovery joined: {recovery:?}"
+    );
+    match checked {
+        Ok(Ok(())) => (),
+        Ok(Err(_)) => panic!("the turn did not settle before the fixture deadline"),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }

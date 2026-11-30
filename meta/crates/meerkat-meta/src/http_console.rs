@@ -20090,11 +20090,10 @@ async fn handle_console_runtime_rpc_with_visibility(
             // one operator of a console that identifies nobody is kept out
             // of a member private to a person.
             let administrator = access_view.is_some_and(|view| view.is_admin());
-            // Whether the listing left out a roster entry it could not
-            // attribute (a generated runtime id that is not its identity's
-            // current one).
-            let mut left_out = false;
-            let members = match named {
+            // How many rows a complete answer holds: one for each roster
+            // entry read, or one for each name the request names.
+            let owed = named.as_ref().map_or(entries.len(), Vec::len);
+            let members: Vec<crate::mob_status_read::MemberStatusRow> = match named {
                 // The members the caller may view: the rows `meta/list_members`
                 // answers, by the same rule.
                 None => {
@@ -20111,7 +20110,10 @@ async fn handle_console_runtime_rpc_with_visibility(
                         .await
                         .is_some()
                         {
-                            left_out = true;
+                            // Left out: a generated runtime id that is not
+                            // its identity's current one, or an entry whose
+                            // binding could not be read. The answer then
+                            // holds fewer rows than the roster has entries.
                             continue;
                         }
                         listed.push(crate::mob_handle_runtime::member_entry_to_json(entry));
@@ -20180,16 +20182,13 @@ async fn handle_console_runtime_rpc_with_visibility(
                     .collect(),
             };
             // Whether the answer can have left a member out is the caller's
-            // standing alone, never what the mob holds: an administrator's
-            // answer is complete unless the listing left an entry out, and
-            // every other caller's may be incomplete whether or not a member
-            // was left out.
+            // standing alone, never what the mob holds: every caller who is
+            // not an administrator reads `may_be_incomplete` whether or not
+            // a member was left out. An administrator's answer says
+            // `complete` only where it was counted: it holds a row for each
+            // roster entry read, or for each name the request names.
             let answer = crate::mob_status_read::MobStatusAnswer {
-                view: if administrator && !left_out {
-                    crate::mob_status_read::StatusView::Complete
-                } else {
-                    crate::mob_status_read::StatusView::MayBeIncomplete
-                },
+                view: crate::mob_status_read::view_of(administrator, members.len(), owed),
                 limits: crate::mob_status_read::limits_of(&handle),
                 members,
             };

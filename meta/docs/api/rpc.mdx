@@ -1166,10 +1166,12 @@ facts enters no actor queue, reads no session and wakes no member.
   included: that operator is still kept out of a member private to a person.
   It states the caller's standing, not what the mob holds: such a caller
   reads `may_be_incomplete` whether or not a member was left out. An
-  administrator reads `may_be_incomplete` too when the listing left out a
-  roster entry it could not attribute (a generated runtime id that is not
-  its identity's current one). The answer carries no count of members left
-  out and no total over members.
+  administrator reads `complete` only where it was counted: the answer holds
+  a row for every roster entry the read found, or for every name the request
+  names. It reads `may_be_incomplete` when the listing left an entry out: a
+  roster entry that is a generated runtime id other than its identity's
+  current one, or an entry whose binding could not be read. The answer
+  carries no count of members left out and no total over members.
 
 ### `meta/fork_member` (Console)
 

@@ -139,10 +139,19 @@ the offline gate on the result:
   lockfile byte-equal to what the first left. When the first pass did
   rewrite it, the command fails if the second pass rewrites it again. In
   both cases a result that does not settle is refused, not committed.
-- **The gate at the end.** The command fails when the module lock does not
-  record the files as the two passes left them, and says that another run
-  will not change that. Without it such a result would be refused only at
-  the next push, by a gate whose advice is to run the command again.
+- **The gate at the end.** The command fails when the gate does not accept
+  the result, and its closing lines say only what is true of that outcome,
+  which the gate's exit status tells it (the statuses are listed below).
+  Status 4, the module lock does not record the workspace as it is: two
+  passes did not settle that, and since the gate's advice for it is this
+  refresh, the closing says that the refresh has just run and that this is
+  its result. Without
+  the gate such a result would be refused only at the next push, by a gate
+  whose advice is to run the command again. Status 3, generated rows that
+  the Cargo lockfiles do not account for while the workspace is recorded as
+  it is: the refresh did not put that right, and the gate's lines say how
+  to put back a module lock that an evaluation wrote. Any other status: the
+  gate did not accept the result, and nothing more is said.
 
 Two procedures change the versions that lockfile holds, both through the same
 command:
@@ -167,7 +176,58 @@ The offline gate (`make verify-bazel-module-lock-inputs`,
   start of a line, one attribute per line, closed by `)` at the start of a
   line. Every `from_cargo(` or `from_specs(` outside comment lines has to be
   such a call, and every crate repository the module lock records has to be
-  one it read.
+  one it read;
+- a generated crate repository that the Cargo lockfiles do not account for.
+  Each repository the module lock generates for one crate
+  (`<repository>__<crate>-<version>`) has to be a package of that
+  repository's lockfile, with the lockfile's checksum where both state one,
+  and has to be under a crate repository of its own scope;
+- what it cannot read: a module lock that is missing, is not JSON, writes a
+  key twice in one object, has another shape (as far as the gate reads it:
+  the attributes of another extension's repositories are not its business),
+  is nested deeper than the parser reads, holds a value the parser does not
+  convert
+  or records a path that cannot be one; `MODULE.bazel`, the root
+  `Cargo.toml`, a member directory, a recorded input or a Cargo lockfile
+  that cannot be read; and a `workspace.members` pattern with a wildcard
+  anywhere but in its last part, or with `**` (it reads `crates/*`, and
+  does not match a pattern in part). Each scope is read on its own and each
+  record of a file is held to the file, so the same name in a second scope,
+  or a second record of a file, does not stand in for the first.
+
+Each exit status of the gate has one meaning. Every caller treats a nonzero
+status as a refusal; only `make buildbuddy-lock-update` tells them apart.
+
+| Status | Meaning | The gate prints |
+| --- | --- | --- |
+| 0 | Accepted. | How many recorded inputs match their files, and how many generated crate repositories are rows of their Cargo lockfiles. |
+| 4 | Out of date: the module lock was judged not to record the workspace as it is, whatever else is refused with it. An input it records differs from its file, or names a file that does not exist; or it does not record the root `Cargo.toml` or `Cargo.lock`, a member's manifest, a crate repository's lockfile, or a crate repository that `MODULE.bazel` declares. | "is out of date:", each finding, and the refresh command, which is the advice for those findings. Rows the Cargo lockfiles do not account for are listed after them in one or two lists, each with a line that says what the refresh does for its rows. List A, rows in a `general` scope one of whose own recorded inputs does not match the tree: the refresh evaluates the extension of that scope and writes its rows anew. List B, every other row: that was not judged, because no input that the rows' own scope records was found to differ (an input that only another extension or another scope records says nothing of this one), or because the scope is one platform's. |
+| 3 | Foreign rows only: the workspace is recorded as it is, everything could be read, and generated rows are not accounted for by the Cargo lockfiles. | "generates rows that the Cargo lockfiles do not account for:", each row, and how to put back a module lock that an evaluation wrote. |
+| 1 | Any other refusal, with nothing judged out of date: something could not be read, so a part of the check was not made; or a crate repository names no lockfile, or its call cannot be read; or the module lock records a crate repository that the gate did not read in `MODULE.bazel` (a call in another form, or no declaration; which of the two is not judged); or the module lock records no workspace file. | A line of its own for each, with what it needs. Rows the Cargo lockfiles do not account for are listed too, without the advice of status 3: that every workspace file the lock records matches, and what would put the rows right, is said only where every part of the check was made. |
+| 2 | Usage. | The usage line. |
+
+The gate judges the generated rows because Bazel does not. Beside the
+generated rows Bazel records, for the extension, its inputs (the workspace
+files the gate reads, and entries for the environment and for repository
+mappings, which it does not read), a digest of the extension's own code and
+a digest of its use in `MODULE.bazel`. While none of these
+differs, `bb mod deps --lockfile_mode=error` accepts the
+module lock as it stands and `make buildbuddy-lock-update` changes nothing in
+it, whatever its generated rows name. A module lock changed as text, by hand
+or by a merge of two versions of it, can be in that state. So after a merge
+that changed `MODULE.bazel.lock` on both sides, do not keep the merged file:
+put back one side's (`git restore --source=<commit> MODULE.bazel.lock`; the
+commit can also be `origin/main`) and run `make buildbuddy-lock-update`.
+Where something Bazel recorded for the extension differs between that commit
+and the merged tree, the refresh evaluates the extension; where nothing
+does, that commit's file is already the right one.
+
+The row check has two limits. It runs in one direction: the module lock
+generates no repository for some of the packages `Cargo.lock` holds, so a
+lockfile package without a repository is not an error. And it compares name,
+version and checksum, not the generated build files, so a module lock that
+differs from an evaluated one only there is not refused. The procedure above
+is therefore for every such merge, not only for one the gate refuses.
 
 The gate reads text, not Starlark, and that is its known limit. A multi-line
 string can make a line look like the attribute within a call, or like a

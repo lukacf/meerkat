@@ -734,6 +734,11 @@ fn nightly_covers_the_deferred_heavy_lanes() {
         // (ci_runs_the_bounded_tlc_audits_on_machine_authority_changes).
         "make machine-verify MACHINE_VERIFY_PART=machine-verify",
         "make -j2 test-sdk-python test-sdk-typescript",
+        // The shell tool's rows that launch a real Nushell: ignored rows
+        // behind a feature, which no push or pull-request lane runs. The
+        // script fetches the one pinned Nushell release and makes a row
+        // that finds no `nu` fail instead of skipping.
+        "bash scripts/ci-nightly-nushell-rows.sh \"${RUNNER_TEMP}/pinned-nushell\"",
     ] {
         assert!(
             commands.iter().any(|command| command == lane),

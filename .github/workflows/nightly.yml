@@ -29,6 +29,11 @@ name: Nightly
 #                       audit over the whole domains of the inputs its CI
 #                       profile samples, which ci.yml's audit runs sampled
 #   sdk-host          - Python + TypeScript SDK suites, unconditional
+#   nushell-rows      - the shell tool's rows that launch a real Nushell
+#                       (ignored rows behind a feature, which no other lane
+#                       runs), against the one Nushell release the tree pins
+#                       (ci/nushell-pin.json); a row that finds no `nu` fails
+#                       there instead of skipping
 #   gcp-buildbuddy    - the whole BuildBuddy/Bazel graph in `full-fresh`
 #                       mode: prebuild, fmt/static, native nextest lanes,
 #                       governance (seam-inventory, rmat-audit, machine
@@ -72,7 +77,8 @@ name: Nightly
 #          (the integration-fast rows, at most four at once; not
 #          measured yet) > workspace-int-aggregate
 #        release-stack-budget (86-148) > minimal-and-modularity (13-72) >
-#          e2e-fast (3-34) > sdk-host (3-52)
+#          e2e-fast (3-34) > sdk-host (3-52) > nushell-rows (not measured
+#          yet)
 #        machine-verify (40-50) > workspace-unit (117-173) > clippy-full
 #          (30-63) > dense-topology (24-70) > wasm-contract (4-26)
 # Minutes are the range over the 2026-11-01 to 11-07 runs, a job that ran
@@ -974,6 +980,85 @@ jobs:
 
       - name: Python + TypeScript SDK tests
         run: make -j2 test-sdk-python test-sdk-typescript
+
+  # The shell tool's default program is Nushell, and its rows that launch a
+  # real `nu` are ignored rows behind the feature integration-real-tests: no
+  # push or pull-request lane runs them, and where `nu` is absent each prints
+  # that it skips and passes. This job runs them to a verdict against the ONE
+  # Nushell release the tree pins (ci/nushell-pin.json): the rows script
+  # fetches that archive (scripts/fetch-pinned-nushell.py verifies its sha256
+  # before it unpacks the binary), puts the binary's directory in front of
+  # PATH for its one Cargo command and sets MEERKAT_REQUIRE_NUSHELL=1 there,
+  # under which a row that finds no `nu` fails instead of skipping. It
+  # installs nothing on the runner. The same command runs the rows on a
+  # developer's host.
+  #
+  # It is here and not in ci.yml, and no gate reads it: it cannot hold a
+  # pull request, a push or a release, and a pull request that changes the
+  # shell tool gets no result of these rows before it merges. Its contracts
+  # (scripts/ci-nightly-nushell-selftest.mjs) run here too, as the first
+  # step, and in no push or pull-request lane.
+  #
+  # Not run here: any Nushell version but the pinned one, and the crate's
+  # other ignored rows of that feature (the job tools' rows, which launch
+  # `sh`). The time limit is generous on purpose: no hosted run of this
+  # build exists yet, and it is to be set from the first nights.
+  nushell-rows:
+    name: Nushell rows of the shell tool
+    needs: sdk-host
+    if: ${{ !cancelled() && !inputs.graph_only }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # The checkout and nothing else: not the workflow's identity token,
+    # which only the graph job uses.
+    permissions:
+      contents: read
+    env:
+      RUSTC_WRAPPER: sccache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Contracts of the nightly Nushell job
+        run: node scripts/ci-nightly-nushell-selftest.mjs
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust-ci
+
+      - name: Setup sccache
+        id: sccache
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.18.0
+
+      - name: Compile without sccache when its install failed
+        if: ${{ steps.sccache.outcome == 'failure' }}
+        shell: bash
+        run: |
+          echo "::warning::sccache-action did not install sccache (see its Setup sccache step); this job compiles without sccache"
+          echo "RUSTC_WRAPPER=" >> "${GITHUB_ENV}"
+
+      - name: Setup mold linker
+        uses: ./.github/actions/setup-mold-ci
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: nightly-nushell-rows
+          # Registry only, as in the other nightly jobs.
+          cache-targets: "false"
+          cache-on-failure: true
+
+      - name: Install nextest
+        uses: ./.github/actions/setup-cargo-tool-ci
+        with:
+          tool: nextest
+        env:
+          HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
+
+      - name: Nushell rows against the pinned Nushell
+        run: bash scripts/ci-nightly-nushell-rows.sh "${RUNNER_TEMP}/pinned-nushell"
 
   # Default OFF: the self-hosted GCP graph runs only while the repository
   # variable MEERKAT_GCP_BUILDBUDDY_ENABLED is 'true'. Otherwise a scheduled

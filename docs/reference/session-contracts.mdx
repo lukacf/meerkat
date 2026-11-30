@@ -893,7 +893,8 @@ the committed authority is preserved.
   cursor binds are consumed with it, so they do not run twice.
   One failure is settled in the process, without a start: a resumed run that
   fails ahead of the session service in a way the runtime would replay for
-  an ordinary run. Its inputs are not queued for another attempt. In the
+  an ordinary run, or whose request is refused with nothing applied. Its
+  inputs are not queued for another attempt. In the
   commit of the run's terminal every input its cursor binds ends abandoned
   with the stored reason `resumed_run_failed` and keeps the failed run's
   receipt, and then the tail is closed as interrupted. For those inputs this

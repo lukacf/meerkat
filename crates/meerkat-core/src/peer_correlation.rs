@@ -223,6 +223,68 @@ pub enum InboundIdClaim {
 /// receiver's runtime owes the peer that sent it an answer. The answer is a
 /// terminal reply "failed" whose `result` carries the outcome
 /// ([`Self::answer_result`]).
+///
+/// # Where a session ends
+///
+/// An input a committed round of a run had applied is answered, as
+/// [`Self::EndedUnfinished`], only when its session ends before it
+/// answered. Until then its record stands. These are the runtime's entry
+/// points, for such an input.
+///
+/// Ends of the session. Each makes that input's answer owed and runs the
+/// pass that sends what is owed, through the runtime the session's comms
+/// drain serves:
+///
+/// - a retire of the runtime, also one whose later step fails;
+/// - the sweep of a retired runtime's pending inputs;
+/// - a destroy of the runtime;
+/// - a stop of the runtime that leaves its registration standing;
+/// - an unregister of the registration, whose teardown stops the runtime.
+///
+/// A mob's retirement of a member, and the retirement a respawn starts, end
+/// the member's session through these entry points. A sender reads at a
+/// respawn what it reads at a retirement, and the member's successor holds
+/// none of the retired incarnation's records.
+///
+/// Not ends of the session. The session lives on and that input's record
+/// stands, with nothing owed for it:
+///
+/// - a reset of the runtime;
+/// - the recall of one queued input, which ends that input and no other;
+/// - a cancelled run;
+/// - the replacement of the runtime's executor;
+/// - a recycle of the runtime.
+///
+/// Ends that answer nothing. No record of the input's sender is left
+/// afterwards, so nothing is owed and its sender reads nothing:
+///
+/// - a degraded reload: a registration that needs a durability reload is
+///   discarded with no stop, retire or unregister, and the registration
+///   loaded from the store in its place holds none of the records;
+/// - a process that restarts or dies;
+/// - an input that a graceful unregister kept queued for the next start,
+///   when that start ends it.
+///
+/// # What is not promised
+///
+/// An owed answer is held in memory. It stops being owed when the runtime
+/// claims it to send it, before the transport is tried: when the input's
+/// own end is observed, or in the pass an end of the session runs. Nothing
+/// else sends it: there is no retry, no timer and no store for it, and its
+/// delivery is not promised.
+///
+/// - The pass is bounded. An answer whose send is in flight when the bound
+///   is reached is already claimed: it is not sent, and it is lost. An
+///   answer the pass had not reached stays owed and is sent at the next end
+///   of the same registration, if one comes.
+/// - A session whose comms drain serves no runtime runs no pass: what is
+///   owed stays owed, unsent.
+/// - A stop whose cleanup fails runs no pass: what is still owed then is
+///   sent at a retry of the stop or at the registration's next end, if one
+///   comes. An unregister that fails after it has stopped the session's
+///   comms drain has no runtime left to send through, also at its retry.
+///
+/// A sender that reads nothing has learned nothing about its input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]

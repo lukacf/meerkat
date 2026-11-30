@@ -2849,15 +2849,17 @@ async fn a_family_call_made_while_the_read_of_its_mob_is_owed_waits_for_the_read
     let after_the_read = asked_of_the_record(&host, &second_id).await;
     shut_down(&host, &[]).await;
 
+    // Judged first: a build that answers without waiting fails here, on
+    // the number of calls it was seen to hold, and not on an answer.
+    assert_eq!(
+        most_seen_waiting, CALLS_ASKED_OF_THE_RECORD,
+        "every call made while the read was owed was seen waiting for that read before it landed"
+    );
     assert_eq!(
         in_the_window.planned_by_the_agent,
         Err("change_denied".to_string()),
         "the agent that is private to no one is denied by the rules, and not answered as a \
          member private to a person"
-    );
-    assert_eq!(
-        most_seen_waiting, CALLS_ASKED_OF_THE_RECORD,
-        "every call made while the read was owed was seen waiting for that read before it landed"
     );
     // What the calls answer once the mob is read: the rules' answers, and
     // none of them the closed side's.

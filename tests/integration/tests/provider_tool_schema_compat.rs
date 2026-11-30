@@ -176,12 +176,24 @@ fn mob_remote_operator_tools() -> Vec<Arc<ToolDef>> {
 /// lowering exists for. The facade re-export is gated on its
 /// `memory-store-session` feature, which meerkat-rpc (a dependency of this
 /// crate) enables, so feature unification makes it visible here.
+///
+/// With it the family's second tool, `memory_handover`, exactly as the
+/// factory mounts it for a session that can be compacted: an input of
+/// optional lists, one of them a list of objects. Its dispatcher is behind
+/// meerkat-session's `session-compaction` feature, which meerkat-mob (a
+/// dependency of this crate) enables.
 fn memory_tools() -> Vec<Arc<ToolDef>> {
     let dispatcher = meerkat::MemorySearchDispatcher::new(
         Arc::new(meerkat::SimpleMemoryStore::new()),
         meerkat_core::memory::MemorySearchScope::for_session(SessionId::new()),
     );
-    dispatcher.tools().to_vec()
+    let handover = meerkat_session::CompactionHandoverDispatcher::for_session(SessionId::new());
+    dispatcher
+        .tools()
+        .iter()
+        .chain(handover.tools().iter())
+        .cloned()
+        .collect()
 }
 
 fn comms_tools() -> Vec<Arc<ToolDef>> {
@@ -422,6 +434,7 @@ async fn builtin_tool_schemas_lower_into_provider_accepted_shapes() {
         ("comms", "send_message"),
         ("comms", "peers"),
         ("memory", "memory_search"),
+        ("memory", "memory_handover"),
         ("builtin", "shell"),
         ("builtin", "task_create"),
         ("builtin", "apply_patch"),

@@ -19654,10 +19654,14 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     /// within what is left of the archive's own `deadline`.
     ///
     /// The archive is durable when this runs and nothing here changes its
-    /// answer: a refusal and an expired deadline are logged. The step never
-    /// holds the archive past `deadline`. What the deadline cuts off is left
-    /// as it is: a request that was written stays written, and work that was
-    /// not reached yet is untouched.
+    /// answer: a refusal and an expired deadline are logged. The deadline is
+    /// examined wherever the step yields, which the facade's step does
+    /// between its store calls: a store call in progress finishes first,
+    /// bounded by the store's own waits, so the archive may pass `deadline`
+    /// by one such call and no more. What the deadline cuts off is left as
+    /// it is: a request that was written stays written, and work that was
+    /// not reached yet is untouched. An archive that has already used its
+    /// whole deadline asks nothing.
     async fn end_archived_session_background_work_before(
         &self,
         id: &SessionId,

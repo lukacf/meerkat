@@ -3081,8 +3081,10 @@ pub struct SessionShellJobsEnd {
 /// does not stop the others: it is listed and the rest are still asked.
 ///
 /// A caller may drop this future at any await (an archive bounds it by its
-/// deadline): every request is one atomic write, so a job is then either
-/// asked or untouched.
+/// deadline). It yields before each job, whatever the store, so such a bound
+/// is examined between the store calls: a call in progress finishes first.
+/// Every request is one atomic write, so a job is then either asked or
+/// untouched.
 ///
 /// # Errors
 ///
@@ -3100,6 +3102,12 @@ pub async fn end_session_shell_jobs(
     let now = unix_time_ms();
     let mut end = SessionShellJobsEnd::default();
     for job in jobs {
+        // A job store's calls may never yield (the SQLite store runs its
+        // statements where it is called), and a caller's bound is examined
+        // only where this future yields. Yield before each job, so the bound
+        // is examined between the store calls and a job is then either asked
+        // or untouched.
+        tokio::task::yield_now().await;
         if job.terminal_result.is_some()
             || !matches!(
                 job.spec.runner.name(),
@@ -7770,5 +7778,62 @@ mod durable_tests {
                 assert!(ran.exists(), "the host's route started the script");
             }
         }
+    }
+
+    /// The end of a session's shell jobs yields between its store calls, so
+    /// a caller that bounds it (an archive, by its deadline) can stop it
+    /// there even over a store whose calls never yield, as the SQLite job
+    /// store's do not. A bound that has already ended stops it before its
+    /// first request: no job is asked. Without a bound every job is asked.
+    #[tokio::test]
+    async fn the_end_of_a_sessions_jobs_can_be_bounded_between_its_store_calls() {
+        let temp = TempDir::new().expect("tempdir");
+        let store: Arc<dyn DetachedJobStore> = Arc::new(
+            SqliteDetachedJobStore::open(temp.path().join("jobs.db"))
+                .expect("open detached job store"),
+        );
+        let service = DetachedJobService::new(store.clone());
+        let session = SessionId::new();
+        let mut job_ids = Vec::new();
+        for index in 0..3 {
+            let mut spec = test_job_spec(session.clone());
+            spec.execution_intent_id =
+                ExecutionIntentId::from_string(format!("bounded-intent-{index}")).expect("intent");
+            spec.submission_key =
+                JobSubmissionKey::new(format!("bounded-submission-{index}")).expect("submission");
+            job_ids.push(service.submit(spec).await.expect("submit").job_id);
+        }
+
+        let bounded = tokio::time::timeout(
+            Duration::ZERO,
+            end_session_shell_jobs(store.clone(), "test-realm", &session),
+        )
+        .await;
+        assert!(
+            bounded.is_err(),
+            "a bound that has ended stops the step between its store calls: {bounded:?}"
+        );
+        for job_id in &job_ids {
+            let job = service.get(job_id).await.expect("read").expect("job");
+            assert!(
+                job.terminal_result.is_none() && !job.cancel_requested,
+                "a job the bound cut off is untouched: terminal {:?}, cancel requested: {}",
+                job.terminal_result,
+                job.cancel_requested
+            );
+        }
+
+        let end = end_session_shell_jobs(store, "test-realm", &session)
+            .await
+            .expect("end the session's jobs");
+        assert_eq!(
+            (
+                end.cancelled.len(),
+                end.cancel_requested.len(),
+                end.unanswered.len()
+            ),
+            (3, 0, 0),
+            "without a bound every unclaimed job of the session is cancelled: {end:?}"
+        );
     }
 }

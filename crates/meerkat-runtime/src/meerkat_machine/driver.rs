@@ -7311,9 +7311,11 @@ pub(crate) enum FailedRunContributorDisposition {
     /// ordinary run's failure replays. A call of its committed rounds may
     /// already have run, so none of its contributors returns to a lane: the
     /// machine ends them with the run, in the commit of the run's terminal,
-    /// and the loop then closes the run's provisional tail in the process.
-    /// It is realized exactly as [`Self::Terminalized`]; it is a variant of
-    /// its own only so the log says what happened.
+    /// each with the stored reason `ResumedRunFailed` (the staged ones and
+    /// the ones a committed round already applied), and the loop then
+    /// closes the run's provisional tail in the process. The reason tells
+    /// a reader that the run may have carried the input out; the receipt
+    /// stays the failed run's.
     EndedWithResumedRun,
 }
 

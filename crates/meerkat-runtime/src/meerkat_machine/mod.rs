@@ -955,6 +955,7 @@ fn input_terminality_parts(
                 }
                 InputAbandonReason::RequeueExpired => dsl::InputAbandonReason::RequeueExpired,
                 InputAbandonReason::ResumeRefused => dsl::InputAbandonReason::ResumeRefused,
+                InputAbandonReason::ResumedRunFailed => dsl::InputAbandonReason::ResumedRunFailed,
             }),
         ),
     }

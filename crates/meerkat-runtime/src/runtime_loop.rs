@@ -5458,6 +5458,28 @@ fn primitive_dispatched_as_resumed_run(primitive: &RunPrimitive) -> bool {
         == Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun)
 }
 
+/// Mark the registration this loop serves for a reload, through its own
+/// driver's durability health. That health belongs to the registration that
+/// holds this driver, so the mark reaches exactly that registration and
+/// never a successor registered under the same session id. The caller
+/// still holds the loop's authority when it calls this.
+fn mark_own_registration_for_reload(
+    driver: &crate::meerkat_machine::driver::DriverEntry,
+    operation: &'static str,
+    reason: String,
+) {
+    match driver.durability_health_handle() {
+        Some(health) => {
+            health.mark_reload_required(operation, reason);
+        }
+        None => tracing::warn!(
+            operation,
+            %reason,
+            "no persistent runtime registration to mark for a reload"
+        ),
+    }
+}
+
 /// Close the provisional tail of `run_id`, a resumed run whose failure the
 /// loop has just committed with the run's inputs ended
 /// ([`primitive_dispatched_as_resumed_run`]), as an interrupted run: every
@@ -5474,9 +5496,10 @@ fn primitive_dispatched_as_resumed_run(primitive: &RunPrimitive) -> bool {
 /// registration's to judge. It must too when the terminals the close wrote
 /// cannot be adopted: an input the tail's cursor lists that this driver
 /// still holds queued could otherwise run again. Either way the
-/// registration is marked for a reload before this returns, so this
-/// runtime serves and writes nothing more, and the session's queued work
-/// stays as the store holds it for the next start.
+/// registration is marked for a reload before this returns, through this
+/// loop's own driver and under the authority the caller still holds, so
+/// this runtime serves and writes nothing more, and the session's queued
+/// work stays as the store holds it for the next start.
 async fn close_failed_resumed_run_tail(
     driver: &crate::meerkat_machine::SharedDriver,
     completions: Option<&crate::meerkat_machine::SharedCompletionRegistry>,
@@ -5523,9 +5546,11 @@ async fn close_failed_resumed_run_tail(
         "a failed resumed run was not closed in the process; the session reloads before it \
          serves again"
     );
-    authority_binding
-        .require_session_durability_reload("failed_resumed_run_tail_close", reason)
-        .await;
+    mark_own_registration_for_reload(
+        &*driver.lock().await,
+        "failed_resumed_run_tail_close",
+        reason,
+    );
     true
 }
 
@@ -10591,16 +10616,16 @@ async fn process_queue(
                                      round commit; the run is not settled in the process and the \
                                      session reloads"
                                 );
-                                drop(terminal_authority_guard);
-                                authority_binding
-                                    .require_session_durability_reload(
-                                        "failed_resumed_run_applied_join",
-                                        format!(
-                                            "failed resumed run {run_id} holds a steer applied \
-                                             after its last round commit"
-                                        ),
-                                    )
-                                    .await;
+                                // Marked while this loop still holds its
+                                // authority, through its own driver.
+                                mark_own_registration_for_reload(
+                                    &*driver.lock().await,
+                                    "failed_resumed_run_applied_join",
+                                    format!(
+                                        "failed resumed run {run_id} holds a steer applied \
+                                         after its last round commit"
+                                    ),
+                                );
                                 fail_durable_outcome_unknown_waiters(
                                     completions,
                                     &input_ids,
@@ -10613,6 +10638,7 @@ async fn process_queue(
                                     &run_id,
                                 )
                                 .await;
+                                drop(terminal_authority_guard);
                                 return true;
                             }
                             Ok(resolution) => resolution,

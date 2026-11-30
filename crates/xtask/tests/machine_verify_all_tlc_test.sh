@@ -785,10 +785,11 @@ fi
 # while its resume is owed and its delivery was not refused, and the
 # eviction exactly otherwise; a refused mark exists only for an ended
 # operation that holds the fact and a feed entry; the release is enabled
-# for every operation; an eviction is never taken while the resume is owed
-# and not refused and takes the mark with it, and the Held arm changes
-# nothing; only the release adds a mark, for its own operation, and changes
-# nothing else; a mark goes only with a step on its own operation (its
+# for every operation in every state; an eviction is never taken while the
+# resume is owed and not refused and takes the mark with it, and the Held
+# arm changes no variable an eviction assigns, nor a completion cursor; only
+# the release adds a mark, for its own operation, and it changes no other
+# of those variables; a mark goes only with a step on its own operation (its
 # eviction or an arm that removes its fact); an owed end that was not
 # refused stays resumable until the agent's own boundary takes it or the
 # operation begins again. It requires fifteen witnesses reached and refuses

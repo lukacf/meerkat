@@ -59,7 +59,7 @@ if [[ "${1:-}" == "--mutants" ]]; then
   shift
 fi
 if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 6 )); then
-  echo "error: max-steps must be an integer >= 6 (the deepest seeded defect is 6 steps)" >&2
+  echo "error: max-steps must be an integer >= 6 (the deepest witness is 6 steps; two seeded defects are checked at the bound plus one)" >&2
   exit 2
 fi
 
@@ -485,9 +485,10 @@ PY
   # A release that marks an operation nobody declared.
   mutate release_marks_without_the_fact "Invariant" AuditARefusedMarkNamesAnEndedStarter \
     'set_update(RELEASE, MARK, "IF " + HAS_FEED_ENTRY + " THEN " + MARKED + " ELSE " + MARK)' "$@"
-  # A release with a guard: a refusal the machine does not answer.
-  mutate release_refuses_an_undeclared_operation "Invariant" AuditReleaseAnswersForEveryOperation \
-    'add_guard(RELEASE, HOLDS_FACT)' "$@"
+  # A release with a guard: a second refusal of the same end is one the
+  # machine does not answer. Only a state that holds a mark shows it.
+  mutate release_refuses_a_marked_operation "Invariant" AuditReleaseAnswersForEveryOperation \
+    'add_guard(RELEASE, "~((operation_id \\in op_starter_delivery_refused))")' "$@"
   # A release that drops the starter's work: the refusal would change what
   # the classifiers answer.
   mutate release_drops_the_work "Action property" AuditTheReleaseOnlyMarks \
@@ -532,4 +533,8 @@ PY
   mutate declare_over_a_feed_entry "Invariant" AuditContinuesOnlyForAnEndedOperation \
     'drop_guard(DECLARE, "DOMAIN completion_feed_sequences")' "$@"
 fi
-echo "operation starter job audit passed at model_step_count <= ${max_steps}"
+if [[ "${run_mutants}" == "true" ]]; then
+  echo "operation starter job audit passed at model_step_count <= ${max_steps} (two seeded defects at $((max_steps + 1)))"
+else
+  echo "operation starter job audit passed at model_step_count <= ${max_steps}"
+fi

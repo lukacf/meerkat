@@ -48833,7 +48833,7 @@ var ITEM_STATUS_LABEL = {
 };
 var expandedWorkGraphItems = /* @__PURE__ */ new Set();
 var collapsedWorkGraphCards = /* @__PURE__ */ new Set();
-var requestedWorkGraphItemReads = /* @__PURE__ */ new Set();
+var requestedWorkGraphItemReads = /* @__PURE__ */ new WeakMap();
 function rememberFlag2(registry2, key, value) {
   if (value) registry2.add(key);
   else registry2.delete(key);
@@ -48862,13 +48862,15 @@ function ItemRow({
   actions
 }) {
   const [expanded, setExpandedState] = (0, import_react35.useState)(() => expandedWorkGraphItems.has(row.itemId));
+  const onReadItem = actions?.onReadItem;
   const setExpanded = (update) => {
     setExpandedState((value) => {
       const next = update(value);
       rememberFlag2(expandedWorkGraphItems, row.itemId, next);
-      if (!next) {
-        for (const key of [...requestedWorkGraphItemReads]) {
-          if (key.startsWith("".concat(row.itemId, "@"))) requestedWorkGraphItemReads.delete(key);
+      const asked = onReadItem ? requestedWorkGraphItemReads.get(onReadItem) : void 0;
+      if (!next && asked) {
+        for (const key of [...asked]) {
+          if (key.startsWith("".concat(row.itemId, "@"))) asked.delete(key);
         }
       }
       return next;
@@ -48876,12 +48878,13 @@ function ItemRow({
   };
   const hasDetail = itemRowHasDetail(row);
   const detailOwed = row.detailOwed === true;
-  const onReadItem = actions?.onReadItem;
   (0, import_react35.useEffect)(() => {
     if (!expanded || !detailOwed || !onReadItem) return;
+    const asked = requestedWorkGraphItemReads.get(onReadItem) ?? /* @__PURE__ */ new Set();
+    requestedWorkGraphItemReads.set(onReadItem, asked);
     const key = "".concat(row.itemId, "@").concat(row.revision ?? "");
-    if (requestedWorkGraphItemReads.has(key)) return;
-    requestedWorkGraphItemReads.add(key);
+    if (asked.has(key)) return;
+    asked.add(key);
     onReadItem({ itemId: row.itemId, revision: row.revision });
   }, [expanded, detailOwed, onReadItem, row.itemId, row.revision]);
   const terminal = row.status === "completed" || row.status === "cancelled" || row.status === "failed";
@@ -48956,7 +48959,7 @@ function ItemRow({
             {
               className: "cc-work-graph__item-also-under",
               "data-testid": "workgraph-item:".concat(row.itemId, ":detail-owed"),
-              children: "The description, labels and evidence of this item were not read at this version."
+              children: "The description of this item, and any labels or evidence not shown here, were not read at this version."
             }
           ) : null,
           row.alsoUnder && row.alsoUnder.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime61.jsxs)(
@@ -96002,7 +96005,7 @@ function useQuestionSets(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "4aeafcc4640e".trim() : "";
+  const named = true ? "ec9a102be72f".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

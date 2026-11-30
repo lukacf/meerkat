@@ -1846,3 +1846,95 @@ async fn an_ordinary_refused_request_keeps_its_own_reading_beside_a_failed_resum
          then the later input alone"
     );
 }
+
+/// An input a committed round of the run had already applied ends with the
+/// failed resumed run as its staged input does: abandoned with the reason
+/// `resumed_run_failed`, never as consumed. A consumed terminal would carry
+/// no reason, and the reason is what tells a reader that the run may have
+/// carried the input out. The applied input is stood by the rig: a steer
+/// admitted before the restart whose stored row is set to `Applied` and
+/// bound to the run, and which the run's stood tail lists in its cursor
+/// beside the batch input. RED with the applied inputs put back to
+/// consumed: the row reads (Consumed, Consumed).
+#[tokio::test]
+async fn an_input_a_committed_round_applied_ends_with_the_failed_resumed_run() {
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let abandoned =
+        abandon_with_waiting_steers(&store, &["applied by a committed round E"], false).await;
+    let applied = abandoned.waiting[0].clone();
+    let runtime_id = MeerkatMachine::logical_runtime_id(&abandoned.session_id);
+    let mut row = store
+        .load_input_state(&runtime_id, &applied)
+        .await
+        .expect("load E's row")
+        .expect("E's row is stored");
+    row.seed.phase = InputLifecycleState::Applied;
+    row.seed.last_run_id = Some(abandoned.crashed_run.clone());
+    store
+        .persist_input_state(
+            &runtime_id,
+            &crate::input_state::InputStatePersistenceRecord::from_machine_snapshot(row)
+                .expect("an applied row bound to the run"),
+        )
+        .await
+        .expect("stand E's row as applied by the run");
+    super::next_request_recovery::observed_today::stand_continuable_run_tail(
+        &store,
+        &abandoned.session_id,
+        &abandoned.crashed_run,
+        &[abandoned.batch.clone(), applied.clone()],
+    )
+    .await;
+
+    let restarted = restart_over(Arc::clone(&store), abandoned).await;
+    let rig = &restarted.rig;
+    let resumed = scripted_dispatches(rig);
+    assert_eq!(
+        resumed
+            .iter()
+            .map(|(run_id, kind, _)| (run_id.clone(), *kind))
+            .collect::<Vec<_>>(),
+        vec![(
+            restarted.crashed_run.clone(),
+            Some(RuntimeExecutionKind::ResumeRun)
+        )],
+        "the restart resumes the same run"
+    );
+    let mut bound = resumed[0].2.clone();
+    bound.sort_by_key(ToString::to_string);
+    let mut expected = vec![restarted.batch.clone(), applied.clone()];
+    expected.sort_by_key(ToString::to_string);
+    assert_eq!(
+        bound, expected,
+        "the resumed run carries both bound inputs, the staged one and the applied one"
+    );
+
+    rig.script.step(RunnerStep::FailKeepingImage);
+    assert!(
+        tail_closed(&store, &rig.session_id).await,
+        "the failed resumed run's tail is closed in this process"
+    );
+    assert_eq!(
+        settled_row(&store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the staged input ends with the run"
+    );
+    assert_eq!(
+        settled_row(&store, &rig.session_id, &applied).await,
+        ended_with_the_run_row(),
+        "the applied input ends with the run under the same reason, not as consumed"
+    );
+
+    let later_id = a_later_input_runs(rig).await;
+    assert_eq!(
+        rig.script.primitives().len(),
+        2,
+        "counted once a later input has ended: the resumed run and the later input's run"
+    );
+    assert_eq!(
+        rig.script.primitives()[1],
+        vec![later_id],
+        "the later input runs alone: neither bound input is dispatched again"
+    );
+}

@@ -120,6 +120,25 @@ if [[ -n "${unprimed_reads}" ]]; then
   exit 1
 fi
 
+# The machine declares two invariants of the chain itself. The whole-space
+# run and the witness runs keep them with every other generated invariant.
+# A seeded-defect run leaves exactly these two out: TLC reports an invariant
+# the next state breaks before an action property the step breaks, and a
+# deep defect's trace would stop at the first of them, so with them each
+# defect would be refused by the machine's invariant and not by the audit
+# property that names what broke. A name the generated config no longer
+# holds fails the run.
+machine_chain_invariants="starter_continuation_chain_is_within_its_bound
+open_starter_turn_reservation_holds_a_place"
+
+# usage: drop_machine_chain_invariants <cfg>
+drop_machine_chain_invariants() {
+  local cfg="$1" name
+  while IFS= read -r name; do
+    replace_exact_line "  ${name}" "" "${cfg}"
+  done <<< "${machine_chain_invariants}"
+}
+
 # usage: write_cfg <file> <AuditSpec|AuditPathSpec> <property names> <invariant names> [view]
 # (names one per line)
 write_cfg() {
@@ -337,6 +356,7 @@ PY
     else
       write_cfg "${cfg}" "${spec}" "${property}" ""
     fi
+    drop_machine_chain_invariants "${cfg}"
     local status=0
     (cd "${dir}" && run_tlc "mutant-${name}" "${cfg}" "$@") || status=$?
     local log="${work_dir}/mutant-${name}.log"

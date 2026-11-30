@@ -52,7 +52,14 @@
 \* reservations left unsettled since then (audit_unsettled_places).
 \* Properties:
 \*
-\*   every generated invariant of ci.cfg (kept);
+\*   every generated invariant of ci.cfg (kept). Two of them are the
+\*     machine's own statements of what this audit also holds
+\*     (starter_continuation_chain_is_within_its_bound,
+\*     open_starter_turn_reservation_holds_a_place): the whole-space run and
+\*     the witness runs check them; a seeded-defect run leaves those two
+\*     out, so that the defect is refused by the audit property that names
+\*     what broke and not by the machine invariant its next state breaks
+\*     first;
 \*   AuditChainNeverAboveTheBound (invariant): the chain is never above
 \*     eight;
 \*   AuditChainNeverBelowZero (invariant): nor below zero;

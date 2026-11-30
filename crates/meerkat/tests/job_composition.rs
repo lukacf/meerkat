@@ -2655,17 +2655,19 @@ mod shell_family_monitor {
     /// A command that records its own process id in `marker` and then stays
     /// alive for `secs` seconds with a child in its process group, as a
     /// background job that outlives its session's turn does. With
-    /// `ignores_termination` the whole group ignores the termination signal,
-    /// so only a kill ends it.
+    /// `ignores_termination` it and its child ignore the termination signal,
+    /// so only a kill ends the group. The command runs in `sh`, whichever
+    /// shell program the tool launches it with: the shells differ in whether
+    /// an ignored signal stays ignored in their children.
     #[cfg(unix)]
     fn a_command_that_stays_alive(marker: &Path, secs: u32, ignores_termination: bool) -> String {
         let trap = if ignores_termination {
-            "trap '' TERM; "
+            "trap \"\" TERM; "
         } else {
             ""
         };
         format!(
-            "{trap}printf '%s\\n' \"$$\" > '{}'; sleep {secs} & wait",
+            "sh -c '{trap}printf \"%s\\n\" \"$$\" > \"{}\"; sleep {secs} & wait'",
             marker.display()
         )
     }
@@ -3139,8 +3141,9 @@ mod shell_family_monitor {
     /// background jobs its archive ended. A revival builds the session
     /// again; what that build's shell tools read is shown with a job
     /// manager built as a build of the session builds one. The jobs the
-    /// archive ended read cancelled, and the manager's recovery pass, which
-    /// starts a lost job again or settles it, writes nothing to them.
+    /// archive ended read cancelled there, and the manager's recovery pass,
+    /// which starts a lost job again or settles it, starts none of them: each
+    /// stays cancelled with the attempts it had.
     #[tokio::test]
     async fn a_later_build_of_an_archived_session_reads_its_jobs_cancelled() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -3174,18 +3177,13 @@ mod shell_family_monitor {
 
         let mut archived = Vec::new();
         for job_id in [&unclaimed, &lost] {
-            let stored = lifetime
-                .job_store
-                .get(job_id)
-                .await
-                .expect("read job")
-                .expect("job");
+            let before = ended(&lifetime.job_store, job_id, std::time::Duration::ZERO).await;
             assert_eq!(
-                stored.terminal_result,
+                before.terminal_result,
                 Some(JobTerminalResult::Cancelled),
                 "staging: the archive cancelled the session's job {job_id}"
             );
-            archived.push(stored);
+            archived.push(before);
         }
 
         let later_build = lifetime.operator_route_manager(temp.path(), &session_id);
@@ -3203,17 +3201,25 @@ mod shell_family_monitor {
                 "a later build of the session reads the job its archive ended as cancelled: {:?}",
                 read.status
             );
-            let after = lifetime
-                .job_store
-                .get(&before.job_id)
-                .await
-                .expect("read job")
-                .expect("job");
-            assert_eq!(
-                (after.revision, &after.terminal_result),
-                (before.revision, &before.terminal_result),
-                "the later build's recovery pass writes nothing to the cancelled job {}",
-                before.job_id
+            let after = ended(
+                &lifetime.job_store,
+                &before.job_id,
+                std::time::Duration::ZERO,
+            )
+            .await;
+            assert!(
+                after.terminal_result == before.terminal_result
+                    && after.phase == before.phase
+                    && after.attempt_count == before.attempt_count,
+                "the later build's recovery pass starts the cancelled job {} no more: \
+                 phase {:?} then {:?}, attempts {} then {}, terminal {:?} then {:?}",
+                before.job_id,
+                before.phase,
+                after.phase,
+                before.attempt_count,
+                after.attempt_count,
+                before.terminal_result,
+                after.terminal_result
             );
         }
     }

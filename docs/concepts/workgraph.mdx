@@ -208,8 +208,8 @@ For an end it is told of, the ledger's rows show:
 
 - A request was staged at least once: the record reads "ended incomplete".
   The ledger starts nothing for that binding until a write by a named
-  writer other than the goal's own pursuers is marked for it (a member, or
-  the host's operator), which owes one new turn, or until an operator
+  writer other than the binding's own target is marked for it (a member,
+  or the host's operator), which owes one new turn, or until an operator
   acknowledges the end (below). An ordinary reconciliation settles the
   record and leaves it closed for a write nobody is named for.
 - No request was ever staged, and the receipt says so: the attempt started
@@ -226,29 +226,36 @@ the operator's, is the part of the path that marks, not the ledger's.
 
 A store can make that mark in the transaction of the write it stands for.
 Its item-moving methods that end in `_written_by` take who made the write
-from the operation that makes it, and the write and its mark commit
-together or not at all: a write that was answered is marked even when the
-process is killed right after the answer, at exactly the revision that
-write made. A path that writes first and marks in a commit of its own can
-lose the mark to a kill between the two. A store whose host did not opt in
-holds no continuity witness and marks nothing this way, and a write that
-carries no writer marks nothing either. Nor does a write by a writer that
-itself pursues the item, which here means that it holds a Pursue binding
-of the item that is active or paused: a member, or the host's operator,
-that is that binding's target. Such a write marks no record of the item,
-neither its own nor another pursuer's, so two pursuers of one item do not
-keep each other turning. A writer whose bindings of the item are all of
-another mode (it coordinates, reviews, falsifies, judges or observes) is
-another writer, and its write is marked for every record of the item but
-its own. No write marks the record of a binding whose target is the writer
-itself, whatever the binding's mode: a writer owes itself no weighing of
-its own write. That record is left exactly as it is stored, so it is not
-moved forward either: it then stands behind the item, as it does after a
-write that carries no writer. A turn start asked for that binding answers
-by the record's place, as for any record behind its item: the store makes
-no mark there and derives nothing, and a host that counts such a binding
-moves its record itself, with the weighing of a writer's own write, which
-takes a binding of any mode.
+from the operation that makes it, and the write and what it does to the
+ledger commit together or not at all: a write that was answered is on
+record even when the process is killed right after the answer, at exactly
+the revision that write made. A path that writes first and marks in a
+commit of its own can lose the mark to a kill between the two. A store
+whose host did not opt in holds no continuity witness and does nothing to
+the ledger this way, and a write that carries no writer does nothing
+either.
+
+Such a write does two things to the records of the item:
+
+- The writer's own records move with the write. A record of a binding
+  whose target is the writer, whatever the binding's mode, stands at the
+  written revision once the write is answered, with no mark: a writer owes
+  itself no weighing of its own write, and a turn start asked for that
+  binding owes nothing for it. The store moves the record itself, inside
+  the write's transaction, once for each revision the write made: a claim
+  or a readiness observation that first refreshes the item makes two, and
+  the record moves over both. A host never infers this after the commit
+  and tells no weighing for it. A record of the writer's own that already
+  owed a turn (it stood behind the item, was never weighed, or its turn
+  runs) is left as it is stored and still owes that turn.
+- Nobody else's record moves. Every writer that is named is another for
+  every record but its own, whoever it is: a member that pursues the item,
+  a holder of a binding of another mode, a member with no binding of the
+  item, or the host's operator. Another binding's record takes the mark of
+  another's write, a started one included, and is never moved forward: a
+  turn is owed for it. Two writers of one item may so owe each other a
+  turn after each one's write. Whatever the store cannot prove stays "one
+  more turn is owed".
 
 A mark records that another wrote, and nothing more. It gives no binding
 a right to act, and it is no proof that a pursuer is still entitled when
@@ -256,71 +263,38 @@ a turn is later asked for: that is decided then, from the binding, the
 item and the record as they stand.
 
 The answer of such a write keeps four things apart. The write was made:
-every record of the item took the mark, or was left on purpose by the
-ledger's rules, as when the goal's own pursuer wrote. The write was valid
-and was not made, because its mark could not be: a record of the item, or
-the ledger's head, does not read, and a write that owes a mark is never
-committed without it. The write was refused or the store failed before
-the commit, and nothing was committed. Or the commit call itself failed:
-that answer is a type of its own and says that whether the write and its
-mark were committed is not known. They went the same way, and the item
-read again tells which; a caller neither reports the write as not made
-nor makes it again on that answer.
+every record of the item was moved, took the mark, or was left on purpose
+by the ledger's rules. The write was valid and was not made, because what
+it owes the ledger could not be told or recorded: a record of the item, a
+stored binding or the ledger's head does not read, and a write is never
+committed without what it owes the ledger. The write was refused or the
+store failed before the commit, and nothing was committed. Or the commit
+call itself failed: that answer is a type of its own and says that
+whether the write and its part in the ledger were committed is not known.
+They went the same way, and the item read again tells which; a caller
+neither reports the write as not made nor makes it again on that answer.
 
 One consequence: while the ledger's head does not read, every write that
 carries a writer through a store that holds a witness is refused as a
 mark that could not be made, until the head reads again. The caller
 refuses its operation and may ask again later. The methods that carry no
 writer are no way around it: a write made through them is committed
-without the mark it owes.
+without what it owes the ledger.
 
-A second one comes from a damaged row. A stored binding with no weighing
-record whose stored body does not decode, and does not say which item it
-belongs to, is told by the two columns its row is written with, its
-status and its target key. The body is the authority of a binding and the
-columns are written from it in the same statement; a column that reads is
-trusted to leave a row out without decoding it, and a column that does
-not read leaves nothing out. A row whose status column says it ended is
-left out for every write. For any other such row the target key column
-decides, three ways:
+A second one: nothing that is missing or does not read is taken as
+permission. A weighing record of the item that does not read, the
+writer's own included, refuses the write, naming its binding, and so does
+a stored binding that has a weighing record of the item and does not
+decode. The writes that carry a writer are refused on that one item, each
+time they are asked, for as long as it stands so, and on no other item.
+The methods that carry no writer are no way around the refusal. A stored
+binding with no weighing record is read by no such write, whatever it
+holds: it refuses nothing, and since it has no record no turn is ever
+started for it.
 
-- It reads and names the write's writer. Whether that writer pursues the
-  item through the row is not known, and nothing is guessed: the write is
-  refused as a mark that could not be made, naming the binding. No mark
-  is made for another pursuer on a guess, and none that is owed is
-  dropped. Refused are the writes that carry that one writer, on every
-  item of the row's realm and namespace (the row does not say its item),
-  except an item that writer is found to pursue through a binding that
-  has a record. Other writers are not refused by the row.
-- It reads and names another than the write's writer. The row cannot
-  make that writer a pursuer: its write is not refused by the row, and
-  nothing is derived from the row.
-- It does not read. No writer is then shown to be another than the row's
-  target: every write that carries any writer, the host's operator
-  included, is refused in that realm and namespace, with the same
-  exception for each writer.
-
-Where a write is refused, it is refused each time it is asked, through
-every store that holds a witness, for as long as the row stands so. A
-write that carries no writer, a write of another realm or namespace, and
-a write through another store are never refused by such a row. The
-methods that carry no writer are no way around the refusal.
-
-Two limits come with it. No supported operation repairs such a row:
-pausing, resuming and reassigning read the binding first, and the prune
-of ended bindings does not take it, so the writes named above stay
-refused until the file is repaired by other means. (The SQLite store's
-`rebuild_projection_from_events` is a library call with no operator
-surface and no authorization of its own, which writes every item, edge
-and binding of the file again from the event log; a test shows the
-refusal gone after it.) And one situation is not closed: a row damaged in
-its body and also in its target key column, so that the column still
-reads as a well-formed target that is another's, is left out as the
-second way says. If it was the writer's own Pursue binding of the item,
-the write is marked for the item's other pursuers, and one of them may
-start a turn that was not owed. It takes those two cells damaged in that
-way. Only a damaged stored row reads as any of this: a store takes no
-such row as input.
+A writer whose own binding has no weighing record has nothing to move:
+its write is made, and no record is made for it. A record whose binding
+was removed after it ended is moved and marked by nothing.
 
 One limit follows from how the first two cases are told apart: the ledger
 reads the count of stage attempts and nothing else. A turn the runtime

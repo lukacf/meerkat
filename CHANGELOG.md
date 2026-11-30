@@ -165,69 +165,50 @@ them.
   `update_item_and_attention_cas_written_by`, and the public types
   `AttentionItemWriteMark`, which they take, and
   `AttentionMarkedWriteError`, which they answer. A store that keeps the
-  ledger makes the ledger's mark for the write's named writer in the
-  write's own transaction: a write that was answered is marked even when
-  the process is killed right after the answer, at exactly the revision the
-  write made. The error has three variants: `Write(WorkGraphError)`, the
-  write's own refusal or a storage failure before its commit call, as the
-  method without the suffix answers it; `MarkNotMade { binding_id,
-  detail }`, a valid write that was not committed because its mark could
-  not be made (a weighing record of the item, its binding or the ledger's
-  head does not read); and `CommitNotKnown { detail }`, the commit call of
-  the write's transaction failing, after which whether the write and its
-  mark were committed is not known: the item read again tells which, and a
-  caller neither reports the write as not made nor makes it again. While
-  the ledger's head does not read, every write that carries a mark through
-  a handle that holds a witness answers `MarkNotMade`: the caller refuses
-  its operation and may ask again later; the methods without the suffix are
-  no way around it, since they commit the write without the mark it owes.
-  A stored binding of another item never fails the write. A stored binding
-  with no weighing record whose body does not decode, and
-  does not say its item, is told by the status and target key columns its
-  row is written with: the body is the authority and the columns are
-  written from it in the same statement; a column that reads is trusted to
-  leave a row out, and one that does not read leaves nothing out. A row
-  whose status column says it ended is left out. Otherwise, by the target
-  key column: (a) it reads and names the write's named writer: the write
-  answers `MarkNotMade` naming the binding, since whether that writer
-  pursues the item through the row is not known and nothing is guessed;
-  refused are the writes carrying a mark that names that one writer, on
-  every item of the row's realm and namespace except an item the writer is
-  found to pursue through a binding with a record; other writers are not
-  refused by the row. (b) It reads and names another: that writer's write
-  is not refused by the row and nothing is derived from it. (c) It does not
-  read: every write carrying a mark that names any writer, the host's
-  operator included, is refused in that realm and namespace, with the same
-  exception for each writer. A refusal is made each time, while the row
-  stands so; writes with no mark or no named writer, other realms and
-  namespaces, and other stores are never refused by such a row. Two
-  limits: no supported operation repairs such a row (pausing, resuming and
-  reassigning read the binding first; the prune does not take it), so
-  those writes stay refused until the file is repaired by other means (the
-  SQLite store's `rebuild_projection_from_events` is a library call with
-  no operator surface and no authorization of its own, which writes every
-  item, edge and binding of the file again from the event log; a test
-  shows the refusal gone after it); and a row damaged in its body and also
-  in its target key column, so that the column still reads as a well-formed
-  target that is another's, is left out as in (b): if it was the writer's
-  own Pursue binding, another pursuer may start one turn that was not
-  owed. Only a damaged stored row reads as any of this. A mark
-  the ledger's rules leave on purpose is no error: the write is made. A
-  write whose named writer itself pursues the item marks no record of the
-  item. It pursues when it holds a Pursue binding of the item that is
-  active or paused, as a member or as the host's operator that is the
-  binding's target; a holder of bindings of other modes only is another
-  writer, and its write is marked for every record of the item but its own.
-  No write marks the record of a binding whose target is the writer itself,
-  whatever the binding's mode; that record is left as it is stored and so
-  stands behind the item: a turn start asked for that binding answers by
-  the record's place, and a host that counts such a binding moves its
-  record with the weighing of a writer's own write. A mark
-  records that another wrote: it
-  gives no binding a right to act and proves nothing about who is entitled
-  when a turn is later asked for. The claim and the readiness observation
-  keep the answer `Ok(None)` of the methods they are named after: nothing
-  written, nothing marked. Each
+  ledger does the write's part in the ledger in the write's own
+  transaction, so the write and that part commit together or not at all,
+  at exactly the revisions the write made, even when the process is killed
+  right after the answer. It moves the named writer's own records with the
+  write: a record of a binding whose target is the writer, whatever the
+  binding's mode, stands at the written revision when the write is
+  answered, with no mark, moved once for each revision the write made (a
+  claim or a readiness observation that first refreshes the item makes
+  two); a host never infers this after the commit and tells no weighing
+  for it, and a record of the writer's own that already owed a turn is
+  left as stored and still owes it. It moves nobody else's record: every
+  named writer is another for every record but its own, whoever it is (a
+  member that pursues the item, a holder of a binding of another mode, a
+  member with no binding of the item, the host's operator), so another
+  binding's record takes the mark of another's write, a started one
+  included, and a turn is owed for it; two writers of one item may so owe
+  each other a turn after each one's write. A mark records that another
+  wrote: it gives no binding a right to act and proves nothing about who
+  is entitled when a turn is later asked for. The error has three
+  variants: `Write(WorkGraphError)`, the write's own refusal or a storage
+  failure before its commit call, as the method without the suffix answers
+  it; `MarkNotMade { binding_id, detail }`, a valid write that was not
+  committed because its part in the ledger could not be told or recorded
+  (a weighing record of the item, its binding or the ledger's head does
+  not read); and `CommitNotKnown { detail }`, the commit call of the
+  write's transaction failing, after which whether the write and its part
+  in the ledger were committed is not known: the item read again tells
+  which, and a caller neither reports the write as not made nor makes it
+  again. While the ledger's head does not read, every write that carries a
+  mark through a handle that holds a witness answers `MarkNotMade`: the
+  caller refuses its operation and may ask again later; the methods
+  without the suffix are no way around it, since they commit the write
+  without what it owes the ledger. Nothing that is missing or does not
+  read is taken as permission: a weighing record of the item that does not
+  read, the writer's own included, and a stored binding that has a record
+  of the item and does not decode, answer `MarkNotMade` naming the
+  binding, for the writes on that one item and on no other. A stored
+  binding with no weighing record is read by no such write: it refuses
+  nothing, and no turn is ever started for it. A writer whose own binding
+  has no weighing record has nothing to move, and a move or a mark the
+  ledger's rules leave on purpose is no error: the write is made. The
+  claim and the readiness observation keep the answer `Ok(None)` of the
+  methods they are named after: nothing written, nothing moved, nothing
+  marked. Each
   method has a default that drops the mark and calls the method it is named
   after, so an existing implementation compiles unchanged; a store that
   wraps a store with a ledger forwards them. `AttentionItemWriteMark` has

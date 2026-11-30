@@ -314,17 +314,14 @@ pub trait WorkGraphStore: Send + Sync {
     /// mark: nothing is marked for it, and no ledger ever fails it.
     ///
     /// The answer keeps four things apart. `Ok` is the write, made: every
-    /// weighing record of the item took the mark, or was left on purpose
-    /// (the writer itself pursues the item, which means that it holds a
-    /// Pursue binding of it that is active or paused; or the record is of
-    /// a binding whose target is the writer itself, which no write of that
-    /// writer marks, whatever the binding's mode; or the ledger's
-    /// machine has no arm for the mark). `AttentionMarkedWriteError::Write`
+    /// weighing record of the item was moved, took the mark, or was left
+    /// on purpose (see below). `AttentionMarkedWriteError::Write`
     /// is the write's own refusal or a storage failure before its commit
     /// call, as the method without the suffix answers it: nothing was
     /// committed. `AttentionMarkedWriteError::MarkNotMade` is a valid write
-    /// whose mark could not be made: it was not committed, because a write
-    /// that owes a mark is never committed without it. A caller refuses
+    /// whose part in the ledger could not be told or recorded: it was not
+    /// committed, because a write is never committed without what it owes
+    /// the ledger. A caller refuses
     /// its operation with that answer and may ask again later through the
     /// same method; the method without the suffix is no way around it. A
     /// ledger head that does not read answers so for every write that
@@ -343,70 +340,47 @@ pub trait WorkGraphStore: Send + Sync {
     /// from the readiness observation is the answer of the methods they
     /// are named after: nothing was written, and so nothing was marked.
     ///
+    /// What a marked write does to the records of the item, in its own
+    /// transaction:
+    ///
+    /// - The writer's own records move with the write. Every record of a
+    ///   binding whose target is the named writer, whatever the binding's
+    ///   mode, stands at the written revision when the write is answered,
+    ///   with no mark, so a turn start offered for that binding owes
+    ///   nothing for the write. A claim or a readiness observation that
+    ///   refreshes the item first makes two revisions in one call; the
+    ///   record is moved over both. The store does this itself and only
+    ///   here: a host never infers it after the commit and tells no
+    ///   weighing for it. A record of the writer's own that already owed a
+    ///   turn (it stood behind the item, or was never weighed, or its turn
+    ///   runs) is left as stored and still owes it.
+    /// - Nobody else's record moves. Every named writer is another for
+    ///   every record but its own, whoever it is: a member that pursues
+    ///   the item, a holder of a binding of another mode, a member with no
+    ///   binding of the item, or the host's operator. Another binding's
+    ///   record takes the mark of another's write where the ledger's
+    ///   machine has an arm for it, a started one included, and is never
+    ///   moved forward: a turn is owed for it. Two writers of one item may
+    ///   so owe each other a turn after each one's write. What the store
+    ///   cannot prove stays owed.
+    ///
     /// A mark records that another wrote. It gives nobody a right to act
     /// and proves nothing about who is entitled when a turn is later
     /// asked for: that is decided then, from the binding, the item and the
-    /// record as they stand. A record the write leaves unmarked is not
-    /// moved by it either. The record of the writer's own binding of
-    /// another mode than Pursue then stands behind the item, and a turn
-    /// start asked for that binding answers by the record's place, as for
-    /// any record behind its item: the write makes no mark there and
-    /// derives nothing, and a host that counts such a binding moves its
-    /// record with the weighing of a writer's own write, which takes a
-    /// binding of any mode.
+    /// record as they stand.
     ///
-    /// One refusal reaches further than the item it is asked for. A stored
-    /// attention binding with no weighing record whose stored body does
-    /// not decode, and does not say which item it belongs to, is told by
-    /// the two columns its row is written with, its status and its target
-    /// key. The body is the typed authority of a binding and the columns
-    /// are written from it in the same statement; a column that reads is
-    /// trusted to leave a row out without decoding it, and a column that
-    /// does not read leaves nothing out. A row whose status column says it
-    /// ended is left out for every write. For any other such row the
-    /// answer follows its target key column, in three cases:
-    ///
-    /// - The column reads and names the write's named writer. Whether
-    ///   that writer pursues the item through the row is not known, and
-    ///   nothing is guessed: the write answers `MarkNotMade` naming that
-    ///   binding. No mark is made for another pursuer on a guess, and none
-    ///   that is owed is dropped. Refused are the writes that carry a mark
-    ///   naming that one writer, on every item of the row's realm and
-    ///   namespace (the row does not say its item), except an item the
-    ///   writer is found to pursue through a binding that has a record.
-    ///   Other writers are not refused by the row.
-    /// - The column reads and names another than the write's named
-    ///   writer. The row cannot make that writer a pursuer: its write is
-    ///   not refused by the row, and nothing is derived from the row.
-    /// - The column does not read. No writer is then shown to be another
-    ///   than the row's target: every write that carries a mark naming any
-    ///   writer, the host's operator included, is refused in that realm
-    ///   and namespace, with the same exception for each writer.
-    ///
-    /// In the first and the third case the write is refused each time it
-    /// is asked, through every handle that holds a witness, for as long as
-    /// the row stands so. In none of the three is a write refused that
-    /// carries no mark or names nobody, that is of another realm or
-    /// namespace, or that goes through another store. The method without
-    /// the suffix is no way around the refusal, as for every
-    /// `MarkNotMade`.
-    ///
-    /// Two limits, stated as they are. First, no supported operation
-    /// repairs such a row: pausing, resuming and reassigning read the
-    /// binding first, and the prune of ended bindings does not take it, so
-    /// the writes named above stay refused until the file is repaired by
-    /// other means. (The SQLite store's `rebuild_projection_from_events`
-    /// is a library call with no operator surface and no authorization of
-    /// its own, which writes every item, edge and binding of the file
-    /// again from the event log; a test shows the refusal gone after it.)
-    /// Second, one case is not closed: a row damaged in its body and also
-    /// in its target key column, so that the column still reads as a
-    /// well-formed target that is another's, is left out as the second
-    /// case says. If it was the writer's own Pursue binding of the item,
-    /// the write is marked for the item's other pursuers, and one of them
-    /// may start a turn that was not owed. It takes those two cells
-    /// damaged in that way. Only a damaged stored row reads as any of
-    /// this; a store takes no such row as input.
+    /// Nothing that is missing or does not read is taken as permission. A
+    /// weighing record of the item that does not read, the writer's own
+    /// included, answers `MarkNotMade` naming its binding, and so does a
+    /// stored binding that has a record of the item and does not decode:
+    /// the writes that carry a mark are refused on that one item, each
+    /// time, for as long as it stands so, and on no other item. A stored
+    /// binding with no weighing record is read by no such write, whatever
+    /// it holds: it refuses nothing, and since it has no record no turn is
+    /// ever started for it. A writer whose own binding has no weighing
+    /// record has nothing to move: the write is made and no record is made
+    /// for it. A record whose binding was removed after it ended is moved
+    /// and marked by nothing.
     ///
     /// The remaining item-moving method, `reconcile_child_join_atomically`,
     /// has no such sibling: its transaction stops every attention binding
@@ -1464,7 +1438,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         )?;
         // The marks this write owes, read before anything is changed: a
         // mark that cannot be made leaves the store as it was.
-        let marks = guard.item_write_marks(&item, &[], &written_by)?;
+        let marks = guard.item_write_marks(&item, expected_previous_revision, &[], &written_by)?;
         guard.items.insert(key, item.clone());
         guard.append_event(event);
         guard.apply_item_write_marks(marks);
@@ -1563,7 +1537,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         )?;
         // The marks this write owes, read before anything is changed: a
         // mark that cannot be made leaves the store as it was.
-        let marks = guard.item_write_marks(&item, &[], &written_by)?;
+        let marks = guard.item_write_marks(&item, previous.revision, &[], &written_by)?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
             guard.append_event(refresh_event);
@@ -1662,7 +1636,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         )?;
         // The marks this write owes, read before anything is changed: a
         // mark that cannot be made leaves the store as it was.
-        let marks = guard.item_write_marks(&item, &[], &written_by)?;
+        let marks = guard.item_write_marks(&item, previous.revision, &[], &written_by)?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
             guard.append_event(refresh_event);
@@ -2474,7 +2448,8 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .iter()
             .map(|(attention, _, _)| attention)
             .collect();
-        let marks = guard.item_write_marks(&item, &updated, &written_by)?;
+        let marks =
+            guard.item_write_marks(&item, expected_previous_revision, &updated, &written_by)?;
         guard.items.insert(key, item.clone());
         guard.append_event(item_event);
         for (attention, _, event) in attention_updates {
@@ -3739,6 +3714,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 &tx,
                 self.holds_attention_continuity_witness(),
                 &item,
+                expected_previous_revision,
                 &written_by,
             ) {
                 // The transaction is let go with the write in it: a write
@@ -3876,6 +3852,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 &tx,
                 self.holds_attention_continuity_witness(),
                 &item,
+                previous.revision,
                 &written_by,
             ) {
                 // The transaction is let go with the write in it: a write
@@ -4008,6 +3985,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 &tx,
                 self.holds_attention_continuity_witness(),
                 &item,
+                previous.revision,
                 &written_by,
             ) {
                 // The transaction is let go with the write in it: a write
@@ -4793,6 +4771,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 &tx,
                 self.holds_attention_continuity_witness(),
                 &item,
+                expected_previous_revision,
                 &written_by,
             ) {
                 // The transaction is let go with the write in it: a write

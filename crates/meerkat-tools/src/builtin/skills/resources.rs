@@ -84,6 +84,20 @@ fn no_resource_listing_returned(key: &SkillKey) -> String {
     )
 }
 
+/// Whether a resource tool asks the sources for `key` on behalf of this
+/// session. Resources are served only for a skill the session may load,
+/// which is a skill its skill listing shows. The listing is asked for every
+/// key whose source is not the builtin source id; a key it does not show is
+/// answered as a skill that is not found, and no source is asked.
+async fn session_may_load(engine: &SkillRuntime, key: &SkillKey) -> bool {
+    key.source_uuid == SourceUuid::builtin() || skill_is_listed(engine, key).await
+}
+
+/// The answer for a key that names no skill this session can use.
+fn skill_not_found(key: &SkillKey) -> BuiltinToolError {
+    BuiltinToolError::ExecutionFailed(SkillError::NotFound { key: key.clone() }.to_string())
+}
+
 pub struct SkillListResourcesTool {
     engine: Arc<SkillRuntime>,
 }
@@ -145,6 +159,9 @@ impl BuiltinTool for SkillListResourcesTool {
             .canonical_skill_key(&raw_key)
             .await
             .map_err(|e| BuiltinToolError::ExecutionFailed(e.to_string()))?;
+        if !session_may_load(&self.engine, &key).await {
+            return Err(skill_not_found(&key));
+        }
         let artifacts = match self.engine.list_artifacts(&key).await {
             // A successful listing, empty or not, is the source's answer.
             Ok(artifacts) => artifacts,
@@ -212,6 +229,9 @@ impl BuiltinTool for SkillReadResourceTool {
             .canonical_skill_key(&raw_key)
             .await
             .map_err(|e| BuiltinToolError::ExecutionFailed(e.to_string()))?;
+        if !session_may_load(&self.engine, &key).await {
+            return Err(skill_not_found(&key));
+        }
         let artifact = self
             .engine
             .read_artifact(&key, &args.path)

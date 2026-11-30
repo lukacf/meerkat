@@ -1541,8 +1541,8 @@ fi
 # initial state stands for every state; then requires every Running arm to
 # fire in a one-step run (TLC coverage) and its witness reached. --mutants
 # refuses one seeded defect per verdict arm and two for the Unknown lineage,
-# each by the invariant it targets. It needs no step bound, and runs in under
-# a minute.
+# each by the invariant it targets. It needs no step bound; hosted it took
+# 94-141 s on the main pushes of 2026-11-25 to 2026-11-29.
 member_dispatch_admission_audit="${workspace_root}/specs/machines/mob_machine/member_dispatch_admission_audit.sh"
 if [[ ! -x "${member_dispatch_admission_audit}" ]]; then
   echo "error: member dispatch admission audit runner is missing from workspace runfiles: ${member_dispatch_admission_audit}" >&2
@@ -1695,7 +1695,9 @@ fi
 # instances, so the full composition TLC sweep exceeds the required CI budget.
 #
 # The live delegation steer and live media health audits above run on their
-# own first (each is small: well under a minute at its default bound).
+# own first (on the main pushes of 2026-11-25 to 2026-11-29 the live
+# delegation steer audit took 34-52 s hosted and the live media health
+# audit 112-177 s).
 #
 # Scheduling: the two audits and `machine-verify` are independent TLC work.
 # With a total budget of at least four 4-worker shares (TLC_WORKERS, or the

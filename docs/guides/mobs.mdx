@@ -2875,12 +2875,17 @@ as what they name stays.
   observation reads later can show that what that task had started is
   done. A mob that is loaded anew starts without the cause.
 - `owned_mob_members_unread` stands in the mob's own observation for as
-  long as a session of this mob holds a seated member of another mob. By
-  its own observation, a mob whose members create or own members in other
-  mobs does not stand idle while one of those is seated. `mob/standing`
-  and the `standing` of `mob_list_members` can answer `idle` or `busy` in
-  its place when the host that serves the mob read those mobs too: see
-  the composed answer below.
+  long as a session of this mob holds a seated member of another mob:
+  from that member's seating by a member of this mob until the member
+  ends or until the session that seated it is registered anew (the mob
+  unloaded and loaded again, a restart), whichever comes first. By its
+  own observation, a mob whose members create or own members in other
+  mobs does not stand idle while one of its sessions holds one of those;
+  after such a new registration it can stand idle while the member is
+  still seated in its own mob. `mob/standing` and the `standing` of
+  `mob_list_members` can answer `idle` or `busy` in the cause's place
+  when the host that serves the mob read those mobs too: see the
+  composed answer below.
 - `aborted_task_left_work` stands until the session the aborted task
   concerned is no longer registered with the runtime: for a member that
   stays, as long as it stays registered.
@@ -2957,12 +2962,22 @@ answer is the mob's own. For a mob whose only cause is
 that cause and the mob's own counts, in each of these cases: a mob below
 that is stopped, closed, finished or `unknown` for another reason; an
 operation no such mob accounts for, which is also how a member of a mob
-that is not loaded here, or that another host serves, is read (the
-composition reads the mobs of this host only); a change while the mobs
-were read. A mob whose own answer names a second cause beside this one is
-not composed either, and its answer carries both causes. The five seconds
-cover every read of one answer: a composed answer that is late is
-`unknown` with `observation_timed_out` and no counts, like any other.
+that is not loaded here while this mob is, or that another host serves,
+is read (the composition reads the mobs this host serves at that moment
+and loads none); a change while the mobs were read. A mob whose own
+answer names a second cause beside this one is not composed either, and
+its answer carries both causes. The five seconds cover every read of one
+answer: a composed answer that is late is `unknown` with
+`observation_timed_out` and no counts, like any other.
+
+The composition starts from the cause, so it reaches no further than the
+cause does. After a mob was unloaded and loaded again, or the host
+restarted, its sessions no longer hold the members they seated in other
+mobs: the mob's own observation can then read `idle` while those members
+are still seated, and the answer of `mob/standing` is the mob's own,
+without `composed`. Such an `idle` speaks for that mob alone. It says
+nothing of the mobs its members created, also while one of them is busy:
+ask those mobs themselves.
 
 `MobHandle::observe_idle()` and the observation's `standing()` are
 unchanged: they give the mob's own answer. `mob_list_members` gives the

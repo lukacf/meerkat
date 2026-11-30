@@ -89,10 +89,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   first start, and the stand-down of the mobs a launch hosts. A mob that
   went to sleep between the list and the lookup was loaded again. They
   now take a handle only for a mob the set manages at that moment and
-  load nothing. A mob that is not loaded then is read when the set next
-  loads it (the private-member read), is named among the mobs the step
-  did not read, or is left as it is (the stand-down: it has no actor to
-  stop).
+  load nothing. A mob that is not loaded then is read at the private-member
+  read's next reading of the mobs the set manages, is named among the mobs
+  the step did not read, or is left as it is by the stand-down: it has no
+  actor to stop, or its idle unload is being asked, and if its actor
+  declines that unload the stand-down's last look asks it.
 
 - A change of an agent that waits for a person's decision answers that
   decision when the same request is sent again under its `request_id`,

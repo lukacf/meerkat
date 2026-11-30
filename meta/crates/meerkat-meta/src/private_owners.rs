@@ -3125,8 +3125,11 @@ impl PrivateOwners {
     /// loaded (a mob put to sleep between a list and that lookup would be
     /// loaded again, for a read nobody asked of it). A mob that is not
     /// loaded when the seed reads, or whose idle unload is admitted, is read
-    /// when the set loads it again ([`Self::read_loaded_mobs_until_read`]);
-    /// a destroyed one has no member that spawns and needs no owner.
+    /// by the follower at its next reading of the mobs the set manages
+    /// ([`Self::read_loaded_mobs_until_read`]): when the set loads the mob
+    /// again, or, for a mob whose actor declined the unload and stayed
+    /// managed, at the reading the next change of the set brings. A
+    /// destroyed one has no member that spawns and needs no owner.
     async fn read_child_mobs(&self, state: &meerkat_mob_mcp::MobMcpState) -> Result<(), String> {
         // Before the mobs are read: a mob created under an id from here on
         // is not the mob this pass holds.

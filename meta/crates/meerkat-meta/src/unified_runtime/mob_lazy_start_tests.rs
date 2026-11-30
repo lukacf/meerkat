@@ -666,6 +666,18 @@ async fn the_seed_of_a_private_owner_record_loads_no_mob_put_to_sleep_while_it_r
         .await
         .expect("the seed ended")
         .expect("the seed's task");
+    // The attempt that stood still holds the handle of a mob that was put
+    // to sleep under it: whether that attempt lands is not what the row
+    // reads. The seed is tried again until it lands, as the launch tries
+    // it, and it lands without loading the mob.
+    let log = host.mob_handle();
+    for _ in 0..200 {
+        if record.seeded(&log).await.landed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(record.landed(), "the seed lands");
 
     let after = known(&host).await;
     assert_eq!(
@@ -725,14 +737,18 @@ async fn the_first_start_steps_read_of_the_hosted_mobs_loads_no_mob_put_to_sleep
     shut_down(&host, &[]).await;
 }
 
-/// A stand-down of the mobs a launch hosts builds no actor. The row takes
-/// the set's list while a second mob runs, puts that mob to sleep, and has
-/// the stand-down work through the list it took: the mob is not asked (it
-/// has no actor to stop), and it is still known and not loaded. A
-/// stand-down that asked the set's lookup of one mob for each listed mob
-/// would load the mob again in order to shut it down.
+/// A stand-down of the mobs a launch hosts builds no actor, and a child it
+/// could not read at one look is still its to stop at the next. The row
+/// takes the set's list while a second mob runs, puts that mob to sleep,
+/// and has the stand-down work through the list it took: the mob is not
+/// asked (it has no actor to stop), is not noted as asked, and is still
+/// known and not loaded. A stand-down that asked the set's lookup of one
+/// mob for each listed mob would load the mob again in order to shut it
+/// down. The mob is then loaded again, as a mob whose actor declined its
+/// idle unload is managed again, and the stand-down's next look over the
+/// same list asks it and shuts it down.
 #[tokio::test]
-async fn a_stand_down_loads_no_mob_put_to_sleep_since_its_list() {
+async fn a_stand_down_loads_no_mob_put_to_sleep_since_its_list_and_asks_it_at_a_later_look() {
     let stored = StoredHost::new();
     let host = stored.launch().await;
     let default_id = host.mob_handle().mob_id().clone();
@@ -750,13 +766,22 @@ async fn a_stand_down_loads_no_mob_put_to_sleep_since_its_list() {
     );
     asleep(&host, &[&second]).await;
 
+    let mut asked_children = BTreeSet::new();
     let asked = host
         .mob_runtime()
-        .stand_down_listed_children_in_tests(listed, std::time::Instant::now() + SETTLES_WITHIN)
+        .stand_down_listed_children_in_tests(
+            listed.clone(),
+            &mut asked_children,
+            std::time::Instant::now() + SETTLES_WITHIN,
+        )
         .await;
     assert!(
         matches!(asked, Ok(0)),
         "the stand-down asked no child: the one it was told of has no actor"
+    );
+    assert!(
+        asked_children.is_empty(),
+        "a child whose handle was not read is not noted as asked: {asked_children:?}"
     );
     let after = known(&host).await;
     assert_eq!(
@@ -765,6 +790,32 @@ async fn a_stand_down_loads_no_mob_put_to_sleep_since_its_list() {
         "the stand-down loaded no mob"
     );
     assert!(after.not_loaded.contains(&second));
+
+    // The state manages the child again: the next look asks it.
+    let again = set_of(&host)
+        .handle_for(&second)
+        .await
+        .expect("the set serves the second mob again");
+    let asked = host
+        .mob_runtime()
+        .stand_down_listed_children_in_tests(
+            listed,
+            &mut asked_children,
+            std::time::Instant::now() + SETTLES_WITHIN,
+        )
+        .await;
+    assert!(
+        matches!(asked, Ok(1)),
+        "the next look asks the child the state manages again"
+    );
+    assert_eq!(
+        asked_children,
+        BTreeSet::from([second.clone()]),
+        "and notes it as asked"
+    );
+    tokio::time::timeout(SETTLES_WITHIN, again.actor_task_watch().wait())
+        .await
+        .expect("the child's actor ended: the look shut it down");
     shut_down(&host, &[]).await;
 }
 

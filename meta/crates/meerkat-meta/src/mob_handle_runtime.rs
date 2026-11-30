@@ -14427,7 +14427,7 @@ impl MobRuntime {
             detail: format!("child mobs could not be enumerated: {error}"),
         };
         for mob_id in children {
-            if mob_id == root_mob_id || !stood_down.insert(mob_id.clone()) {
+            if mob_id == root_mob_id || stood_down.contains(&mob_id) {
                 continue;
             }
             // The read that loads nothing: a stand-down stops actors and
@@ -14438,12 +14438,16 @@ impl MobRuntime {
                 // No longer managed since the list. Its destroy completed,
                 // or its idle unload is done: no actor of it is left. Or
                 // its idle unload is admitted and not answered: its actor
-                // closes on its own, and the state's stand-down, which
-                // closes the admission of every actor the state runs, waits
-                // for it. Nothing is built to be stopped here.
+                // may yet decline, and the state then manages the child
+                // again. So the child is not noted as asked: the look that
+                // follows the state's own stand-down reads it again, and
+                // shuts it down if the state manages it then. Nothing is
+                // built to be stopped here.
                 Ok(None) => continue,
                 Err(error) => return Err(enumeration_failed(error)),
             };
+            // Noted as asked only once its handle was read.
+            stood_down.insert(mob_id.clone());
             *child_mobs += 1;
             let incarnation = ChildIncarnation::of(&handle);
             if self
@@ -14487,29 +14491,25 @@ impl MobRuntime {
         Ok(())
     }
 
-    /// Test builds only: the stand-down of `children`, as a stand-down that
-    /// was answered that list makes it, and how many of them it asked. For
-    /// a row that changes what the state manages between the list and the
-    /// stand-down's read of each child.
+    /// Test builds only: one look of a stand-down over `children`, as a
+    /// stand-down that was answered that list makes it, and how many of
+    /// them it asked. `stood_down` is the stand-down's record of the
+    /// children it asked, kept from one look to the next. For a row that
+    /// changes what the state manages between the list and the look's read
+    /// of each child, or between two looks.
     #[cfg(test)]
     pub(crate) async fn stand_down_listed_children_in_tests(
         &self,
         children: Vec<meerkat_mob::MobId>,
+        stood_down: &mut std::collections::BTreeSet<meerkat_mob::MobId>,
         deadline: std::time::Instant,
     ) -> Result<usize, crate::child_mob_storage::ChildMobStandDownOutcome> {
         let Some(state) = self.process.agent_mob_mcp_state.as_ref() else {
             return Ok(0);
         };
-        let mut stood_down = std::collections::BTreeSet::new();
         let mut child_mobs = 0_usize;
-        self.stand_down_listed_children(
-            state,
-            children,
-            deadline,
-            &mut stood_down,
-            &mut child_mobs,
-        )
-        .await?;
+        self.stand_down_listed_children(state, children, deadline, stood_down, &mut child_mobs)
+            .await?;
         Ok(child_mobs)
     }
 

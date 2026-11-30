@@ -15593,6 +15593,11 @@ impl MobMcpState {
     /// An owner with no durable authority (`Absent`) or one that cannot be
     /// observed is not an archive: the mob is kept as it is. Returns the list
     /// of scavenged mob IDs.
+    ///
+    /// On a set that loads its mobs on demand this runs the sweep over the
+    /// dormant stores inline, and that sweep asks a store it could not read
+    /// again before it decides: the call can then take the sweep's waits
+    /// (fifteen seconds in all) before it answers.
     #[doc(hidden)]
     pub async fn scavenge_orphaned_bridge_session_scoped_mobs(&self) -> Vec<MobId> {
         if !self
@@ -15741,9 +15746,11 @@ impl MobMcpState {
     /// hands it out: [`Self::mob_handles_snapshot`] is the read that
     /// withholds it.
     ///
-    /// Like every read of the set it takes the set's census first; that is
-    /// the set's own start and loads no mob for this call. A handle is valid
-    /// when it is handed out and is not held for its caller (see
+    /// Like every read of the set it takes the set's census first. That is
+    /// the set's own start, not a load for this call: a set that restores
+    /// eagerly restores its mobs there, and a set that loads on demand
+    /// loads only the mobs whose members hold work. A handle is valid when
+    /// it is handed out and is not held for its caller (see
     /// [`Self::handle_for`]).
     pub async fn handle_if_managed(&self, mob_id: &MobId) -> Result<Option<MobHandle>, MobError> {
         self.ensure_restored().await?;
@@ -33396,6 +33403,50 @@ mod tests {
         assert_eq!(listed[&destroyed], meerkat_mob::MobState::Destroyed);
     }
 
+    /// A destroyed mob the set still manages, as after a destroy through
+    /// the mob's own handle, is handed out by the read of one mob that
+    /// loads nothing, as `handle_for` hands it out: a stand-down asks for
+    /// it to stop an actor that may still run. `mob_handles_snapshot` is
+    /// the read that withholds it.
+    #[tokio::test]
+    async fn handle_if_managed_hands_out_a_destroyed_mob_the_set_still_manages() {
+        let svc = Arc::new(MockSessionSvc::new());
+        let root = tempfile::tempdir().expect("tempdir");
+        let state = persistent_destroy_state(&svc, root.path());
+        let destroyed = state
+            .mob_create_definition(explicit_definition("if-managed-destroyed"))
+            .await
+            .expect("create the mob");
+        let handle = state
+            .handle_for(&destroyed)
+            .await
+            .expect("the mob's handle");
+        handle
+            .destroy()
+            .await
+            .expect("destroy through the mob's own handle");
+        drop(handle);
+        let snapshot = state.mob_handles_snapshot().await.expect("owner snapshot");
+        assert!(
+            snapshot.is_empty(),
+            "the snapshot withholds the destroyed mob"
+        );
+
+        let read = state
+            .handle_if_managed(&destroyed)
+            .await
+            .expect("the read of a destroyed mob the set still manages");
+        assert_eq!(
+            read.as_ref().map(MobHandle::status_observation_snapshot),
+            Some(meerkat_mob::MobState::Destroyed),
+            "the destroyed mob is handed out while the set manages it"
+        );
+        assert_eq!(
+            read.as_ref().map(|handle| handle.mob_id().clone()),
+            Some(destroyed)
+        );
+    }
+
     /// A managed mob whose actor fail-stopped in its startup recovery, with
     /// the cause `status()` reports for it.
     async fn managed_mob_whose_actor_fail_stopped_at_start(
@@ -44535,6 +44586,41 @@ mod tests {
             drop(MobStorage::persistent(path).expect("an empty store in its place"));
         }
 
+        /// A child mob held before its activation is not handed out by the
+        /// read of one mob that loads nothing, and the hold stands as it
+        /// was.
+        #[tokio::test]
+        async fn handle_if_managed_hands_out_no_mob_held_before_its_activation() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let (svc, child, owner, _worker) =
+                seat_child_worker_then_exit(&svc, root.path(), "held-not-handed-out").await;
+            svc.script_observation(
+                &owner,
+                Ok(meerkat_mob::LiveDurableSourceObservation::Absent),
+            );
+            let state = restored_state(&svc, root.path());
+            assert_eq!(
+                state.held_child_mobs().await.expect("the held mobs").len(),
+                1,
+                "the child of an absent owner is held"
+            );
+
+            let read = state
+                .handle_if_managed(&child)
+                .await
+                .expect("the read of a held mob");
+            assert!(
+                read.is_none(),
+                "no handle of a mob held before its activation"
+            );
+            assert_eq!(
+                state.held_child_mobs().await.expect("the held mobs").len(),
+                1,
+                "the hold stands as it was"
+            );
+        }
+
         /// A hold that is settled (the held child's store holds no mob any
         /// more) drops its record with no mob ever managed for it: what
         /// waits on the managed mobs' change signal is woken.
@@ -46583,7 +46669,14 @@ mod tests {
             let root = tempfile::tempdir().expect("tempdir");
             let mobs = mobs_of_an_earlier_process(&svc, root.path(), &["sweep-unread-once"]).await;
             let lazy = lazy_state(&svc, root.path());
-            assert_eq!(inventory(&lazy).await.dormant, mobs);
+            let before = inventory(&lazy).await;
+            assert_eq!(before.dormant, mobs);
+            assert!(
+                before.dormant_creation.is_empty(),
+                "no store was read before the sweep: {:?}",
+                before.dormant_creation
+            );
+            let opens = lazy.store_opens_for_test();
 
             lazy.dormant_duty_faults
                 .store(1, std::sync::atomic::Ordering::SeqCst);
@@ -46599,7 +46692,12 @@ mod tests {
                 lazy.dormant_duty_faults
                     .load(std::sync::atomic::Ordering::SeqCst),
                 0,
-                "the store was asked again after the failed read"
+                "the first ask took the failed read"
+            );
+            assert_eq!(
+                lazy.store_opens_for_test(),
+                opens + 1,
+                "the store was asked again: the second ask is the one open of it"
             );
             let after = inventory(&lazy).await;
             assert_eq!(after.dormant, mobs, "the mob is still not loaded");
@@ -46611,11 +46709,54 @@ mod tests {
             );
         }
 
+        /// A dormant store the sweep could not read at its first ask and
+        /// that owes work at its second is loaded for that work: the duty a
+        /// failed read hid is done at the ask that answers. Here the store
+        /// is empty, which its load sweeps away.
+        #[tokio::test]
+        async fn a_dormant_store_that_owes_work_at_a_later_ask_is_loaded_for_it() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs = mobs_of_an_earlier_process(&svc, root.path(), &["sweep-owes-later"]).await;
+            // A store that holds no mob in the place of the mob's store.
+            let path = store_path(root.path(), &mobs[0]);
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = path.clone().into_os_string();
+                file.push(suffix);
+                let _ = std::fs::remove_file(file);
+            }
+            drop(MobStorage::persistent(&path).expect("an empty store in its place"));
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+
+            lazy.dormant_duty_faults
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            let sweep = lazy.sweep_dormant_stores(Duration::from_millis(1)).await;
+
+            assert_eq!(
+                sweep.loaded,
+                vec![(mobs[0].clone(), DormantSweepLoad::Owes)],
+                "the second ask read a store a load owes work, and the sweep loaded it for that"
+            );
+            let after = inventory(&lazy).await;
+            assert!(
+                after.dormant.is_empty() && managed_ids(&after).is_empty(),
+                "the empty store was swept away by its load: dormant {:?}, managed {:?}",
+                after.dormant,
+                managed_ids(&after)
+            );
+        }
+
         /// A dormant store whose judgement stays not known for every ask
         /// the sweep makes is loaded once, after the last ask and not
         /// before: a store that cannot be read is quarantined by its load
         /// and by nothing else. The sweep says which read stayed not known
         /// and how many times it asked.
+        ///
+        /// The waits between two asks are a bound on asking again, not an
+        /// assertion by time: the row gives the sweep a unit of one
+        /// millisecond and reads what was asked and what was loaded, never
+        /// how long it took.
         #[tokio::test]
         async fn a_dormant_store_the_sweep_could_never_read_is_loaded_once_after_its_last_ask() {
             let svc = Arc::new(MockSessionSvc::new());
@@ -46655,7 +46796,8 @@ mod tests {
                 lazy.dormant_duty_faults
                     .load(std::sync::atomic::Ordering::SeqCst),
                 0,
-                "the store was asked as many times as the sweep asks, and no more"
+                "every failed read was taken by an ask: a sixth ask would have read the store, \
+                 found nothing owed and loaded nothing, so the load above is after the fifth"
             );
             let after = inventory(&lazy).await;
             assert_eq!(
@@ -47350,6 +47492,47 @@ mod tests {
                 "the unload ends as it would have"
             );
             assert_eq!(inventory(&lazy).await.dormant, vec![mob_id]);
+        }
+
+        /// A quarantined mob is not handed out by the read of one mob that
+        /// loads nothing, and the read tries no restore: no store is
+        /// opened, and the store stays quarantined as it was.
+        #[tokio::test]
+        async fn the_handle_of_a_quarantined_mob_is_not_handed_out_and_no_restore_is_tried() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs =
+                mobs_of_an_earlier_process(&svc, root.path(), &["quarantine-original"]).await;
+            let copy = MobId::from("quarantine-copy");
+            copy_store_under(root.path(), &mobs[0], &copy);
+            let lazy = lazy_state(&svc, root.path());
+            lazy.mob_status(&copy)
+                .await
+                .expect_err("the copy has no mob of its own id to serve");
+            assert_eq!(
+                quarantined_ids(&inventory(&lazy).await),
+                vec![copy.clone()],
+                "the copy's store is quarantined"
+            );
+            let opens = lazy.store_opens_for_test();
+
+            let read = lazy
+                .handle_if_managed(&copy)
+                .await
+                .expect("the read of a quarantined mob");
+            assert!(read.is_none(), "no handle of a quarantined mob");
+            assert_eq!(
+                lazy.store_opens_for_test(),
+                opens,
+                "the read opened no store: it tried no restore"
+            );
+            let after = inventory(&lazy).await;
+            assert_eq!(quarantined_ids(&after), vec![copy]);
+            assert_eq!(
+                after.dormant,
+                vec![mobs[0].clone()],
+                "the original is still not loaded"
+            );
         }
 
         /// A mob whose one load is in flight is read from its store: the

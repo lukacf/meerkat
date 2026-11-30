@@ -226,8 +226,10 @@ impl HostedMobLogs {
             ));
         }
         // Of the mobs no longer handed out, the ones the set still knows
-        // are named: a mob destroyed since it was listed is no mob of the
-        // set any more, and its event log is gone.
+        // are named, in whichever of its sets they are now (one put to
+        // sleep and then held or quarantined at its next load included): a
+        // mob destroyed since it was listed is no mob of the set any more,
+        // and its event log is gone.
         if !asleep_since_listed.is_empty() {
             let now = tools.mob_inventory().await.map_err(unavailable)?;
             let known: BTreeSet<String> = now
@@ -235,6 +237,8 @@ impl HostedMobLogs {
                 .iter()
                 .map(|(mob_id, _)| mob_id.to_string())
                 .chain(now.dormant.iter().map(ToString::to_string))
+                .chain(now.held.iter().map(|(mob_id, _)| mob_id.to_string()))
+                .chain(now.quarantined.iter().map(|mob| mob.mob_id.to_string()))
                 .collect();
             asleep_since_listed.retain(|mob| known.contains(mob));
         }

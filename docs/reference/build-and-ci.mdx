@@ -456,7 +456,12 @@ bins in `main-unit`; a test target that needs other features (such as
 xtask's `machine-authority` contracts or the `gpt-live-replay` suite) gets
 a reader row with them, and a push with no `main-unit` (no Rust-relevant
 path, such as a docs-only push) gets reader rows for the lib, bin and
-example targets. A reader whose features need live-provider credentials
+example targets. Such a row can build meerkat-meta's whole library test
+binary for the tests that read a file (`reader meta:lib`, for a push that
+changes only the Console's Vite configuration); the `integration` job
+gives a row whose packages name meerkat-meta the unit jobs' steps for it: 12 GiB of
+swap before the build, one build job, and the memory readings after it. A
+reader whose features need live-provider credentials
 (`integration-real-tests`, `openai-live-e2e`) runs in no CI lane: the plan
 names it (`reader_not_run`) and the `CI gate` prints it. Documentation inside a
 crate is no build input unless the crate compiles it in

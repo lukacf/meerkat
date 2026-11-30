@@ -874,7 +874,11 @@ and its CI must be green before a release tag (`require_ci_green`):
   reader row there, and a push with no `main-unit` gets reader rows for
   lib, bin and example targets. A reader that needs live-provider
   credentials (`integration-real-tests`, `openai-live-e2e`) runs in no CI
-  lane (`reader_not_run`, printed by the gate). In-crate documentation the
+  lane (`reader_not_run`, printed by the gate). A row of this lane whose
+  packages name meerkat-meta (the reader row of Meta's library target, which
+  compiles the whole library test binary for the tests that read the file)
+  gets the unit jobs' steps for such a row: swap before the build, one
+  build job, the memory readings after it. In-crate documentation the
   crate compiles in (`include_str!` of
   its `skills/*/SKILL.md`) is a build input of that crate.
   The unit lanes run `--lib --bins` only; `closure-tests` runs the

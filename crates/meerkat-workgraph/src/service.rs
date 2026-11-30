@@ -158,12 +158,17 @@ pub struct WorkGraphService {
     default_namespace: WorkNamespace,
     namespace_grant: WorkGraphNamespaceGrant,
     attention_realm_resolver: Option<Arc<dyn AttentionTargetRealmResolver>>,
+    /// The store this service was built on, and the one [`Self::store`]
+    /// hands out. `store` above is this same store, or on a copy bound to a
+    /// caller the store's view for that caller.
+    built_on: Arc<dyn WorkGraphStore>,
     /// The host's key of the caller this copy of the service acts for. A
-    /// bound copy writes through the store's view for that caller
+    /// bound copy writes through the view of `built_on` for that caller
     /// ([`crate::WorkGraphAttributedStore::for_actor`]), so the store records
     /// the caller with every event the copy's writes append. `None` on a
     /// service value no caller is bound to (a host's own value). Set only by
-    /// [`Self::for_caller`]; never read from a request.
+    /// [`Self::for_caller`], together with the view; never read from a
+    /// request.
     caller: Option<WorkOwnerKey>,
 }
 
@@ -215,6 +220,7 @@ impl WorkGraphService {
     ) -> Self {
         let realm_id = default_realm_id.into();
         Self {
+            built_on: Arc::clone(&store),
             store,
             default_realm_id: Arc::<str>::from(realm_id.clone()),
             default_namespace: default_namespace.clone(),
@@ -250,12 +256,15 @@ impl WorkGraphService {
     /// store's view for `caller`, so every event its writes append, the ones
     /// the store builds itself included, is recorded with `caller` as its
     /// actor in the same mutation. On a store without that face the copy
-    /// writes as before and its events are nobody's own.
+    /// writes as before and its events are nobody's own. [`Self::store`]
+    /// still hands out the store the service was built on: a service built
+    /// on that store is bound to nobody.
     pub async fn for_caller(&self, caller: WorkOwnerKey) -> Result<Self, WorkGraphError> {
         let mut bound = self.clone();
-        if let Some(attributed) = self.store.attributed() {
-            bound.store = attributed.for_actor(caller.clone());
-        }
+        bound.store = match self.built_on.attributed() {
+            Some(attributed) => attributed.for_actor(caller.clone()),
+            None => Arc::clone(&self.built_on),
+        };
         bound.caller = Some(caller);
         Ok(bound)
     }
@@ -311,6 +320,7 @@ impl WorkGraphService {
                 .map_err(WorkGraphError::InvalidInput)?;
         let default_namespace = WorkNamespace::new(namespace_grant.namespace.clone())?;
         Ok(Self {
+            built_on: Arc::clone(&store),
             store,
             default_realm_id: Arc::<str>::from(namespace_grant.realm_id.clone()),
             default_namespace,
@@ -325,7 +335,7 @@ impl WorkGraphService {
     }
 
     pub fn store(&self) -> &Arc<dyn WorkGraphStore> {
-        &self.store
+        &self.built_on
     }
 
     /// Explicitly enter the trusted execution-coordinator boundary.

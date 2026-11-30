@@ -19162,6 +19162,10 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod lineage_rows;
 
+    // The wake lifecycle of the WorkGraph Flow reconciler.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod workgraph_flow_reconciler_rows;
+
     /// Debug-stack budget for the console observation path.
     ///
     /// Hosts call `mob_handles_snapshot` deep inside request handlers on a

@@ -362,6 +362,17 @@ impl MobMcpState {
                 if changes.is_closed() {
                     continue;
                 }
+                // The handle hands out a receiver as far behind as its own,
+                // which nothing advances. Left so, it reports the state the
+                // mob published before this pass as a change, and the wait
+                // below ends at once on every pass. One poll that does not
+                // wait makes it current here, before the snapshot is read.
+                // That is this pass's subscription: a state published from
+                // here on, during the scan included, still ends the wait. A
+                // receiver that closed in between is left out as above.
+                if matches!(changes.changed().now_or_never(), Some(Err(_))) {
+                    continue;
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 machine_changes.push(
                     async move {

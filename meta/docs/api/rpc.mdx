@@ -3530,13 +3530,19 @@ of what the caller may see may follow.
 ### Notices on the stdio gateway
 
 **Meta 0.9.19:** call `meta/decisions/list` to receive notices on the stdio
-connection. Before the list answers, the gateway writes one
-`meta/decisions/notice` notification for each open decision of the page this
-connection has not noticed yet. A host that never lists receives no notices.
-A later list on the same connection does not repeat a notice, so register
-the notice handler before the first list on a connection: with the released
-SDKs a notice that arrives while no handler is set is not sent again on that
-connection.
+connection. Before the list answers, the gateway writes a
+`meta/decisions/notice` for each open decision of the page: `held` for a
+decision this connection has not noticed yet, or `presented`, with the
+rendering, for a decision that waits for a person and that the stdio operator
+may decide, if this connection has not presented it yet. A host that never
+lists receives no notices. A later list on the same connection writes no
+second `held` notice. A decision that was noticed `held` while it waited for
+its review can still get one `presented` notice at a later list, and a
+presentation that was written but could not be recorded is presented again
+by the next list on that connection. Register the notice handler before the
+first list on a connection: with the released SDKs a `held` notice that
+arrives while no handler is set is not sent again on that connection; a list
+on a new connection notices the decision again.
 
 **Development version:** the gateway also tells the stdio host of an open decision with a
 `meta/decisions/notice` notification, without being asked: when a decision

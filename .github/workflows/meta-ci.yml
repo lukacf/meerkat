@@ -2378,6 +2378,10 @@ jobs:
       # checked on every adapter suite's frame sequences.
       - run: npm --prefix console run contracts:timeline-incremental --silent
       - run: npm --prefix console run typecheck:contracts --silent
+      # The bundle's syntax lowering, and the dev server's configuration:
+      # `npm run dev` pre-bundles with the installed packages and forwards
+      # every backend route of the console's contract to the gateway.
+      - run: npm --prefix console run test:build --silent
       - run: npm --prefix console run test:scenario-registry --silent
       - run: npm --prefix console run e2e:api:list --silent
       - run: npm --prefix console run e2e:browser:list --silent

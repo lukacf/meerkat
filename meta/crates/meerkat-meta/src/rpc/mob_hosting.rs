@@ -204,24 +204,28 @@ fn standing_withheld(mob_id: &MobId) -> meerkat_contracts::MobStandingResult {
         reason: None,
         causes: vec![meerkat_contracts::WireMobUnknownCause::MembersNotVisible],
         counts: None,
+        composed: None,
     }
 }
 
 /// What a caller reads of the mob set's answer `answered` for the mob
 /// `mob_id`, once the door showed that caller every member of the mob
-/// itself. The answer is handed on as it is,
-/// unless it names `owned_mob_members_unread`: that cause was read from the
+/// itself. The answer is handed on as it is, unless it was read from the
 /// members of a mob one of this mob's members owns, whom the door did not
-/// judge for the caller, so only an administrator, from whom no member is
-/// kept, reads it, and any other caller reads the withheld answer.
+/// judge for the caller: an answer that names `owned_mob_members_unread`,
+/// and an answer the set composed over those mobs, which carries the mark
+/// `composed` and no cause. Only an administrator, from whom no member is
+/// kept, reads such an answer, and any other caller reads the withheld
+/// answer.
 fn handed_on_to_a_caller_shown_every_member(
     mob_id: &MobId,
     answered: meerkat_contracts::MobStandingResult,
     administrator: bool,
 ) -> meerkat_contracts::MobStandingResult {
-    let read_from_an_owned_mob = answered
-        .causes
-        .contains(&meerkat_contracts::WireMobUnknownCause::OwnedMobMembersUnread);
+    let read_from_an_owned_mob = answered.composed.is_some()
+        || answered
+            .causes
+            .contains(&meerkat_contracts::WireMobUnknownCause::OwnedMobMembersUnread);
     if read_from_an_owned_mob && !administrator {
         return standing_withheld(mob_id);
     }
@@ -796,9 +800,11 @@ impl HostOfMobs {
     /// It loads nothing: a mob that is not loaded is answered from the
     /// set's records with the word for that (`dormant`, `stopped`,
     /// `quarantined`, `held`, `loading`, `unloading`), without counts. A
-    /// loaded mob's actor is asked once, on its own loop, and the set
-    /// bounds the wait: an actor that does not answer in time reads
-    /// `unknown` with that cause.
+    /// loaded mob's actor is asked on its own loop: once, when the mob's
+    /// members own no mob with members; otherwise the set also asks the
+    /// loaded mobs they own, each once or twice, as it does the mob itself.
+    /// The set bounds the wait for the whole answer: an answer that does
+    /// not come in time reads `unknown` with that cause.
     async fn standing(
         &self,
         params: &Value,
@@ -823,7 +829,10 @@ impl HostOfMobs {
         })
     }
 
-    /// The mob set's own answer for the mob `mob_id`, asked once.
+    /// The mob set's answer for the mob `mob_id`, asked once
+    /// (`MobMcpState::mob_standing`): the set reads a mob whose members own
+    /// mobs together with those mobs, and its answer is then composed over
+    /// them. The host and an administrator read it.
     async fn asked_standing(
         &self,
         mob_id: &MobId,
@@ -834,6 +843,38 @@ impl HostOfMobs {
             .map_err(|error| mob_error(&error))
     }
 
+    /// The mob's own answer for the mob `mob_id`, asked once
+    /// (`MobMcpState::mob_own_standing`): the asked mob's actor alone is
+    /// asked, and no mob its members own is read. A caller who is no
+    /// administrator reads this one: the door did not judge the members of
+    /// those mobs for it, so nothing it reads may differ by what they are
+    /// doing, an answer that comes late included.
+    async fn asked_own_standing(
+        &self,
+        mob_id: &MobId,
+    ) -> Result<meerkat_contracts::MobStandingResult, JsonRpcError> {
+        self.set
+            .mob_own_standing(mob_id)
+            .await
+            .map_err(|error| mob_error(&error))
+    }
+
+    /// The answer a caller of a door is given to read, before the door's
+    /// own rule for it: the set's answer for an administrator
+    /// ([`Self::asked_standing`]), the mob's own for every other caller
+    /// ([`Self::asked_own_standing`]).
+    async fn asked_standing_for_a_caller(
+        &self,
+        mob_id: &MobId,
+        administrator: bool,
+    ) -> Result<meerkat_contracts::MobStandingResult, JsonRpcError> {
+        if administrator {
+            self.asked_standing(mob_id).await
+        } else {
+            self.asked_own_standing(mob_id).await
+        }
+    }
+
     /// The standing of the mob `mob_id`, which the records had at `placed`,
     /// for a caller of a door that shows each caller the members it may
     /// view (`sight`). The caller reads the mob set's answer only where
@@ -841,14 +882,17 @@ impl HostOfMobs {
     /// withheld answer ([`standing_withheld`]) otherwise.
     ///
     /// A loaded mob: the door is asked what it shows the caller of the
-    /// mob's members. The set's answer is handed on when it shows every
-    /// member. When it does not, the set is not asked at all, so nothing the
-    /// members the caller is not shown are doing reaches the answer. A mob
-    /// whose roster the door does not read (a mob a member created) is
-    /// answered to an administrator, from whom no member is kept. The set's
-    /// answer that names `owned_mob_members_unread` was read from members of
-    /// another mob, which the door did not judge: it too is handed on to an
-    /// administrator only.
+    /// mob's members. When it does not show every member, the set is not
+    /// asked at all, so nothing the members the caller is not shown are
+    /// doing reaches the answer. When it does, an administrator reads the
+    /// set's answer, composed over the mobs the mob's members own where
+    /// the set composes one. Every other caller is given the mob's own
+    /// answer, for which no mob below it is asked, and reads it unless it
+    /// names `owned_mob_members_unread`: the door did not judge the members
+    /// of those mobs for the caller, so that caller reads the withheld
+    /// answer, the same whatever those mobs are doing. A mob whose roster
+    /// the door does not read (a mob a member created) is answered to an
+    /// administrator, from whom no member is kept.
     ///
     /// A mob that is not loaded has no roster to read and no actor to ask:
     /// the set answers a word of its own records. That word is what the
@@ -860,26 +904,31 @@ impl HostOfMobs {
         placed: &Standing,
         sight: &dyn MemberSight,
     ) -> Result<meerkat_contracts::MobStandingResult, JsonRpcError> {
+        let administrator = sight.is_administrator();
         if !matches!(placed, Standing::Loaded(_)) {
             if !sight.is_told_the_mobs_state() {
                 return Ok(standing_withheld(mob_id));
             }
-            return self.asked_standing(mob_id).await;
+            return self
+                .asked_standing_for_a_caller(mob_id, administrator)
+                .await;
         }
         match sight.members_shown(mob_id).await {
             MembersShown::Every => {}
-            MembersShown::NoRoster if sight.is_administrator() => {
+            MembersShown::NoRoster if administrator => {
                 return self.asked_standing(mob_id).await;
             }
             MembersShown::NotEvery | MembersShown::NoRoster => {
                 return Ok(standing_withheld(mob_id));
             }
         }
-        let answered = self.asked_standing(mob_id).await?;
+        let answered = self
+            .asked_standing_for_a_caller(mob_id, administrator)
+            .await?;
         Ok(handed_on_to_a_caller_shown_every_member(
             mob_id,
             answered,
-            sight.is_administrator(),
+            administrator,
         ))
     }
 
@@ -1793,12 +1842,12 @@ mod tests {
     /// not judge for the caller. An administrator reads it as it is; any
     /// other caller, though shown every member of the mob itself, reads
     /// the withheld answer, with the counts and the other causes gone. An
-    /// answer without that cause is handed on to both as it is.
+    /// answer without that cause and without the mark of a composed answer
+    /// is handed on to both as it is.
     ///
     /// The answers are built by the row. It shows the decision on such an
-    /// answer, and not that the mob set gives one (no row of this crate's
-    /// library brings the cause about) nor the Console's way to this
-    /// decision.
+    /// answer, and not the Console's way to this decision, which the rows
+    /// of the family show on a mob whose member owns a mob.
     #[test]
     fn an_answer_read_from_an_owned_mob_is_handed_on_to_an_administrator_alone() {
         use meerkat_contracts::{
@@ -1820,6 +1869,7 @@ mod tests {
                 WireMobUnknownCause::OwnedMobMembersUnread,
             ],
             counts,
+            composed: None,
         };
         assert_eq!(
             handed_on_to_a_caller_shown_every_member(&mob_id, read_from_an_owned_mob.clone(), true),
@@ -1837,6 +1887,7 @@ mod tests {
             reason: None,
             causes: vec![WireMobUnknownCause::SessionExitUnread],
             counts,
+            composed: None,
         };
         for administrator in [true, false] {
             assert_eq!(
@@ -1847,6 +1898,57 @@ mod tests {
                 ),
                 of_the_mob_alone,
                 "an answer read from the mob's own members is handed on as it is"
+            );
+        }
+    }
+
+    /// An answer the mob set composed over the mobs this mob's members own
+    /// carries the mark `composed` and no cause: it too was read from
+    /// members the door did not judge for the caller. An administrator
+    /// reads a composed `idle` and a composed `busy` as they are; any other
+    /// caller reads the withheld answer for each, with the word, the counts
+    /// and the mark gone.
+    ///
+    /// The answers are built by the row. On the Console a caller who is no
+    /// administrator is not given a composed answer to begin with: the
+    /// door reads the mob's own answer for it.
+    #[test]
+    fn an_answer_composed_over_owned_mobs_is_handed_on_to_an_administrator_alone() {
+        use meerkat_contracts::{
+            MobStandingResult, WireMobStanding, WireMobStandingComposed, WireMobStandingCounts,
+            WireMobUnknownCause,
+        };
+        let mob_id = MobId::from("desk");
+        for composed_word in [WireMobStanding::Idle, WireMobStanding::Busy] {
+            let composed_over_owned_mobs = MobStandingResult {
+                mob_id: mob_id.to_string(),
+                standing: composed_word,
+                reason: None,
+                causes: Vec::new(),
+                counts: Some(WireMobStandingCounts {
+                    roster_transitions: 0,
+                    runs: 0,
+                    parked_admission: 0,
+                    foreground_owners: 0,
+                }),
+                composed: Some(WireMobStandingComposed {
+                    own_standing: WireMobStanding::Unknown,
+                    own_causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
+                }),
+            };
+            assert_eq!(
+                handed_on_to_a_caller_shown_every_member(
+                    &mob_id,
+                    composed_over_owned_mobs.clone(),
+                    true
+                ),
+                composed_over_owned_mobs,
+                "an administrator reads the answer the mob set composed"
+            );
+            assert_eq!(
+                handed_on_to_a_caller_shown_every_member(&mob_id, composed_over_owned_mobs, false),
+                standing_withheld(&mob_id),
+                "any other caller reads the withheld answer for a composed one"
             );
         }
     }

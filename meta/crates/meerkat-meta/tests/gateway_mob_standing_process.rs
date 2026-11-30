@@ -31,8 +31,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use meerkat_contracts::{
-    MobStandingResult, WireMobStanding, WireMobStandingCounts, WireMobStandingReason,
-    WireMobUnknownCause,
+    MobStandingResult, WireMobStanding, WireMobStandingComposed, WireMobStandingCounts,
+    WireMobStandingReason, WireMobUnknownCause,
 };
 use serde_json::{Value, json};
 
@@ -867,6 +867,24 @@ fn idle(mob_id: &str) -> MobStandingResult {
         reason: None,
         causes: Vec::new(),
         counts: Some(ZERO_COUNTS),
+        composed: None,
+    }
+}
+
+/// The answer the gateway's host reads for a mob whose agent owns a mob
+/// with members, when it could read both: the composed word, no cause, the
+/// mob's own counts at zero, and the mark with what the mob said by itself.
+fn composed(mob_id: &str, word: WireMobStanding) -> MobStandingResult {
+    MobStandingResult {
+        mob_id: mob_id.to_string(),
+        standing: word,
+        reason: None,
+        causes: Vec::new(),
+        counts: Some(ZERO_COUNTS),
+        composed: Some(WireMobStandingComposed {
+            own_standing: WireMobStanding::Unknown,
+            own_causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
+        }),
     }
 }
 
@@ -876,21 +894,22 @@ fn idle(mob_id: &str) -> MobStandingResult {
 ///
 /// - the gateway lists the method and names the feature `mob_standing`;
 /// - the quiet launch mob with its two members reads `idle`: no reason, no
-///   cause, the four counts at zero;
+///   cause, the four counts at zero, and no mark;
 /// - the mob an agent created reads `idle` with its quiet member, `busy`
 ///   with a run counted while a member's turn is held open by the model,
 ///   and `idle` again after it;
-/// - `unknown` with its cause: while its agent owns that mob with members,
-///   the launch mob reads `unknown` and names exactly
-///   `owned_mob_members_unread`, with its counts at zero, and it reads
-///   `idle` again once the agent destroyed the mob;
+/// - composed over that mob: while its agent owns the mob with members,
+///   the launch mob reads `idle` with the mark `composed` while both are
+///   quiet, `busy` with the mark and its own counts at zero while the turn
+///   is held in the agent's mob, and `idle` with the mark again after it;
+///   once the agent destroyed the mob it reads `idle` with no mark;
 /// - an id the host does not have, and a request that names no mob, are
 ///   refused as on `meta/mobs/get`; Core's own method name `mob/standing`
 ///   is not a method of the gateway.
 ///
 /// The gateway then shuts down whole.
 #[test]
-fn an_operator_on_the_stdio_gateway_reads_a_mob_idle_busy_and_unknown_with_its_cause() {
+fn an_operator_on_the_stdio_gateway_reads_a_mob_idle_busy_and_composed_over_its_agents_mob() {
     let model = Model::new();
     let _open_on_unwind = OpenOnDrop(Arc::clone(&model));
     let mut gateway = Gateway::boot("operator", Arc::clone(&model));
@@ -933,33 +952,17 @@ fn an_operator_on_the_stdio_gateway_reads_a_mob_idle_busy_and_unknown_with_its_c
     eprintln!("ROW the operator's read of the agent's mob at rest: {at_rest:?}");
     assert_eq!(at_rest, idle(CHILD));
 
-    // The launch mob, whose agent now owns a mob with a member: quiet, and
-    // not told idle. The foreman's own turn has ended by the time the
-    // answer is other than busy.
+    // The launch mob, whose agent now owns a mob with a member: the host
+    // reads both mobs and composes the answer. The foreman's own turn has
+    // ended by the time the answer is the composed idle.
+    let is_composed_idle =
+        |stood: &MobStandingResult| *stood == composed(MOB_ID, WireMobStanding::Idle);
     let owning = gateway.operators_standing_until(
         MOB_ID,
-        "the launch mob while its agent owns a mob with a member",
-        |stood| {
-            assert_ne!(
-                stood.standing,
-                WireMobStanding::Idle,
-                "a mob whose agent's own mob is unread never stands idle"
-            );
-            stood.standing == WireMobStanding::Unknown
-                && stood.causes == [WireMobUnknownCause::OwnedMobMembersUnread]
-        },
+        "the launch mob while its agent owns a quiet mob with a member",
+        is_composed_idle,
     );
-    eprintln!("ROW the operator's read of the launch mob whose agent owns a mob: {owning:?}");
-    assert_eq!(
-        owning,
-        MobStandingResult {
-            mob_id: MOB_ID.to_string(),
-            standing: WireMobStanding::Unknown,
-            reason: None,
-            causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
-            counts: Some(ZERO_COUNTS),
-        }
-    );
+    eprintln!("ROW the operator's read of the launch mob whose agent owns a quiet mob: {owning:?}");
 
     // A member's first turn, held open by the model.
     gateway.foreman_calls(
@@ -982,11 +985,24 @@ fn an_operator_on_the_stdio_gateway_reads_a_mob_idle_busy_and_unknown_with_its_c
         held.counts.is_some_and(|counts| counts.runs > 0),
         "the held turn is a counted run: {held:?}"
     );
+    assert_eq!(held.composed, None, "the agent's mob answers by itself");
+    let above = gateway.operators_standing_until(
+        MOB_ID,
+        "the launch mob while a turn is held in the mob its agent owns",
+        |stood| *stood == composed(MOB_ID, WireMobStanding::Busy),
+    );
+    eprintln!("ROW the operator's read of the launch mob, a turn held below: {above:?}");
 
     model.open_gate();
     let after_turn = gateway.operators_standing_until(CHILD, "after the turn ended", is_idle);
     eprintln!("ROW the operator's read of the agent's mob after the turn ended: {after_turn:?}");
     assert_eq!(after_turn, idle(CHILD));
+    let quiet_again = gateway.operators_standing_until(
+        MOB_ID,
+        "the launch mob after the turn below ended",
+        is_composed_idle,
+    );
+    eprintln!("ROW the operator's read of the launch mob after the turn below: {quiet_again:?}");
 
     // What the method refuses: an id the host does not have, by that id and
     // never as an absent mob's standing, and a request that names no mob.
@@ -1025,16 +1041,16 @@ fn an_operator_on_the_stdio_gateway_reads_a_mob_idle_busy_and_unknown_with_its_c
         "Core's method name is not the gateway's: {cores}"
     );
 
-    // Once the agent destroyed its mob the launch mob is told idle again.
+    // Once the agent destroyed its mob the launch mob is told idle by
+    // itself again: no mark.
     let destroyed = gateway.foreman_calls("mob_destroy", &json!({ "mob_id": CHILD }));
     eprintln!("ROW the foreman's mob_destroy on the stdio gateway: {destroyed}");
     let finished = gateway.operators_standing_until(
         MOB_ID,
         "the launch mob after its agent destroyed its mob",
-        is_idle,
+        |stood| *stood == idle(MOB_ID),
     );
     eprintln!("ROW the operator's read of the launch mob after the destroy: {finished:?}");
-    assert_eq!(finished, idle(MOB_ID));
 
     gateway.shutdown_and_reap();
 }

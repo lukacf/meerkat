@@ -40,8 +40,8 @@ use futures::FutureExt;
 use meerkat::{AgentFactory, Config, FactoryAgentBuilder};
 use meerkat_client::{LlmError, LlmEvent, LlmRequest};
 use meerkat_contracts::{
-    MobStandingResult, WireMobStanding, WireMobStandingCounts, WireMobStandingReason,
-    WireMobUnknownCause,
+    MobStandingResult, WireMobStanding, WireMobStandingComposed, WireMobStandingCounts,
+    WireMobStandingReason, WireMobUnknownCause,
 };
 use meerkat_core::types::StopReason;
 use meerkat_core::{
@@ -883,77 +883,434 @@ async fn destroys_its_mob_with_its_own_tool(
     );
 }
 
-/// UNKNOWN WITH ITS CAUSE, ON THE LAUNCH'S OWN MOB. An agent of the
-/// launch's mob creates a mob with its own tool and seats a member in it.
-/// The launch's own mob is quiet, and its observation does not read the
-/// members of the mob its agent owns:
+/// The whole answer of the runtime's mob set for `mob_id`, the mark of a
+/// composed answer included: [`MobMcpState::mob_standing`].
+async fn answer_of(runtime: &UnifiedRuntime, mob_id: &str) -> MobStandingResult {
+    mob_set(runtime)
+        .mob_standing(&MobId::from(mob_id))
+        .await
+        .unwrap_or_else(|error| panic!("the mob set answers the standing of {mob_id}: {error}"))
+}
+
+/// What the mob `mob_id` says by itself, with no mob below it read:
+/// [`MobMcpState::mob_own_standing`].
+async fn own_answer_of(runtime: &UnifiedRuntime, mob_id: &str) -> MobStandingResult {
+    mob_set(runtime)
+        .mob_own_standing(&MobId::from(mob_id))
+        .await
+        .unwrap_or_else(|error| panic!("the mob set answers the own standing of {mob_id}: {error}"))
+}
+
+/// [`answer_of`], asked until it is `expected`, within [`SETTLE_BOUND`].
+/// `never` is asserted of every answer on the way.
+async fn answers_at_last(
+    runtime: &UnifiedRuntime,
+    mob_id: &str,
+    expected: &MobStandingResult,
+    when: &str,
+    never: impl Fn(&MobStandingResult),
+) -> MobStandingResult {
+    let mut last = None;
+    let waited = tokio::time::timeout(SETTLE_BOUND, async {
+        loop {
+            let answered = answer_of(runtime, mob_id).await;
+            never(&answered);
+            if answered == *expected {
+                break answered;
+            }
+            if last.as_ref() != Some(&answered) {
+                eprintln!("ROW {when}: on the way: {answered:?}");
+            }
+            last = Some(answered);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    match waited {
+        Ok(answered) => answered,
+        Err(elapsed) => {
+            panic!("{when}: the mob never stood {expected:?} ({elapsed}); last answer: {last:?}")
+        }
+    }
+}
+
+/// COMPOSED OVER THE MOB ITS AGENT OWNS, ON THE LAUNCH'S OWN MOB. An agent
+/// of the launch's mob creates a mob with its own tool and seats a member
+/// in it. The launch's own observation does not read the members of the mob
+/// its agent owns, and by itself the launch's mob says `unknown` with
+/// exactly `owned_mob_members_unread`. The runtime's mob set hosts both
+/// mobs and reads them together:
 ///
-/// - it stands `unknown` and names exactly `owned_mob_members_unread`, with
-///   its counts at zero, and stays so however often it is asked: it is
-///   never told idle while that evidence is unread;
+/// - both quiet: the launch's mob stands `idle` with its counts at zero,
+///   and the answer carries `composed` with what the mob said by itself;
+///   asked for its own answer it says `unknown` with exactly the cause,
+///   however often it is asked, and is never told idle by itself;
 /// - a read of it changes nothing of the mob;
+/// - a turn of the owned mob's member held open: the launch's mob stands
+///   `busy` with the same mark and its own counts still at zero; its own
+///   answer is the same `unknown`;
+/// - the owned mob stopped: nothing is composed, and the launch's mob
+///   stands `unknown` with exactly the cause, never `idle` and never
+///   `busy`; resumed, it stands the composed `idle` again;
 /// - once the agent destroyed its mob with its own tool, the launch's mob
-///   stands `idle` again.
+///   stands `idle` by itself, with no mark.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_launch_mob_stands_unknown_with_its_cause_while_its_agent_owns_a_mob_with_a_member() {
+async fn the_launch_mob_stands_composed_over_the_mob_its_agent_owns() {
+    let temp = tempfile::tempdir().unwrap();
+    let mob_id = fresh_mob_id();
+    let child = format!("{mob_id}-child");
+    let model = RowModel::default();
+    let _open_on_unwind = OpenOnDrop(Arc::clone(&model.gate));
+    let runtime = launch(temp.path(), &mob_id, model.clone()).await;
+    turn(&runtime, WORKER, "say ok").await;
+    let before_the_create =
+        idle_standing_of(&runtime, &mob_id, "before the agent creates a mob").await;
+    before_the_create.assert_idle("before the agent creates a mob");
+    assert_eq!(
+        answer_of(&runtime, &mob_id).await.composed,
+        None,
+        "the mob's own idle carries no mark"
+    );
+
+    creates_a_mob_with_its_own_tool(&runtime, &model, PLANNER, &child).await;
+    let the_mark = WireMobStandingComposed {
+        own_standing: WireMobStanding::Unknown,
+        own_causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
+    };
+    let composed = |word: WireMobStanding| MobStandingResult {
+        mob_id: mob_id.clone(),
+        standing: word,
+        reason: None,
+        causes: Vec::new(),
+        counts: Some(ZERO_COUNTS),
+        composed: Some(the_mark.clone()),
+    };
+    let by_itself = MobStandingResult {
+        mob_id: mob_id.clone(),
+        standing: WireMobStanding::Unknown,
+        reason: None,
+        causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
+        counts: Some(ZERO_COUNTS),
+        composed: None,
+    };
+    let quiet = answers_at_last(
+        &runtime,
+        &mob_id,
+        &composed(WireMobStanding::Idle),
+        "the agent owns a quiet mob with a member",
+        |_| {},
+    )
+    .await;
+    eprintln!("ROW the launch's mob while its agent owns a quiet mob: {quiet:?}");
+
+    // By itself the mob is not told idle, however often it is asked; and
+    // neither read changes anything of the mob.
+    let handle = runtime.mob_handle();
+    let mut machine = handle.machine_state_changes();
+    let _ = machine.changed().now_or_never();
+    let before = facts_of(&handle).await;
+    for _ in 0..5 {
+        assert_eq!(own_answer_of(&runtime, &mob_id).await, by_itself);
+        assert_eq!(answer_of(&runtime, &mob_id).await, quiet);
+    }
+    let after = facts_of(&handle).await;
+    assert_eq!(
+        before, after,
+        "the standing reads changed nothing of the mob"
+    );
+    assert!(
+        machine.changed().now_or_never().is_none(),
+        "the standing reads made the mob machine publish no state"
+    );
+
+    // A turn of the owned mob's member, held open by the model.
+    let child_handle = mob_set(&runtime)
+        .handle_for(&MobId::from(child.as_str()))
+        .await
+        .expect("the runtime's mob set hosts the agent's mob");
+    let spec = BoundedResultSpec::new("standing-row", 4096).expect("bounded result spec");
+    let work = child_handle
+        .start_work_for_identity_bounded(
+            meerkat_mob::AgentIdentity::from(OWNED_WORKER),
+            WorkSpec::new(
+                ContentInput::Text(HELD_TURN.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            spec.clone(),
+        )
+        .await
+        .expect("start the held turn");
+    model.gate.wait_entered(1).await;
+    let busy = answers_at_last(
+        &runtime,
+        &mob_id,
+        &composed(WireMobStanding::Busy),
+        "a turn of the owned mob's member is held",
+        |_| {},
+    )
+    .await;
+    eprintln!("ROW the launch's mob while a turn is held in the mob its agent owns: {busy:?}");
+    assert_eq!(
+        own_answer_of(&runtime, &mob_id).await,
+        by_itself,
+        "by itself the mob says the same while the mob below is busy"
+    );
+    model.gate.open();
+    tokio::time::timeout(SETTLE_BOUND, work.wait_bounded(spec))
+        .await
+        .expect("the held turn ends in time")
+        .expect("the held turn ends with its reply");
+    answers_at_last(
+        &runtime,
+        &mob_id,
+        &quiet,
+        "after the turn below ended",
+        |_| {},
+    )
+    .await;
+
+    // The owned mob stopped: it is neither idle nor busy, so nothing is
+    // composed.
+    mob_set(&runtime)
+        .mob_stop(&MobId::from(child.as_str()))
+        .await
+        .expect("the agent's mob stops");
+    standing_until(
+        "the agent's mob, stopped",
+        "stood stopped",
+        || standing_of(&runtime, &child),
+        |stood| stood.standing == WireMobStanding::Stopped,
+    )
+    .await;
+    let unread = answers_at_last(
+        &runtime,
+        &mob_id,
+        &by_itself,
+        "the mob its agent owns is stopped",
+        |answered| {
+            assert!(
+                answered.standing != WireMobStanding::Idle
+                    && answered.standing != WireMobStanding::Busy,
+                "a mob whose agent's own mob is stopped is never told idle or busy: {answered:?}"
+            );
+        },
+    )
+    .await;
+    eprintln!("ROW the launch's mob while the mob its agent owns is stopped: {unread:?}");
+    for _ in 0..5 {
+        assert_eq!(answer_of(&runtime, &mob_id).await, by_itself);
+    }
+    mob_set(&runtime)
+        .mob_resume(&MobId::from(child.as_str()))
+        .await
+        .expect("the agent's mob resumes");
+    answers_at_last(
+        &runtime,
+        &mob_id,
+        &quiet,
+        "after the mob below resumed",
+        |_| {},
+    )
+    .await;
+
+    destroys_its_mob_with_its_own_tool(&runtime, &model, PLANNER, &child).await;
+    let idle_by_itself = MobStandingResult {
+        mob_id: mob_id.clone(),
+        standing: WireMobStanding::Idle,
+        reason: None,
+        causes: Vec::new(),
+        counts: Some(ZERO_COUNTS),
+        composed: None,
+    };
+    let after_the_destroy = answers_at_last(
+        &runtime,
+        &mob_id,
+        &idle_by_itself,
+        "after the agent destroyed its mob",
+        |_| {},
+    )
+    .await;
+    eprintln!("ROW the launch's mob after its agent destroyed its mob: {after_the_destroy:?}");
+    let _ = runtime.shutdown().await;
+}
+
+/// The ids of the roster of `mob_id`, the retiring entries too, sorted.
+async fn roster_ids_of(runtime: &UnifiedRuntime, mob_id: &str) -> Vec<String> {
+    let mut ids: Vec<String> = mob_set(runtime)
+        .handle_for(&MobId::from(mob_id))
+        .await
+        .unwrap_or_else(|error| panic!("the runtime's mob set hosts {mob_id}: {error}"))
+        .list_members_including_retiring()
+        .await
+        .iter()
+        .map(|entry| entry.agent_identity.as_str().to_string())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// AN AGENT'S OWN MOB TOOLS SEAT NO MEMBER UNDER A RESERVED ID. A member
+/// under a generated runtime id that is not its agent's registered one is
+/// left out of the Console's member list, and the Console then withholds
+/// the mob's standing from every caller. An agent cannot make one: asked
+/// in a real turn, on the launch's mob and on a mob the agent created,
+///
+/// - `mob_spawn_member` refuses the id `rt:ghost:3`, its encoded roster
+///   form, and `rt:planner-a:99`, an id of an agent that is registered
+///   under another id;
+/// - `delegate` and `fork_off` refuse such ids too;
+/// - each refusal is the argument error that names Meta's reserved member
+///   namespace, and neither roster changes;
+/// - a plain id is seated by each of the three tools, so the refusals are
+///   of the id and not of the call.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_own_mob_tools_seat_no_member_under_a_reserved_id() {
     let temp = tempfile::tempdir().unwrap();
     let mob_id = fresh_mob_id();
     let child = format!("{mob_id}-child");
     let model = RowModel::default();
     let runtime = launch(temp.path(), &mob_id, model.clone()).await;
     turn(&runtime, WORKER, "say ok").await;
-    let before_the_create =
-        idle_standing_of(&runtime, &mob_id, "before the agent creates a mob").await;
-    before_the_create.assert_idle("before the agent creates a mob");
-
     creates_a_mob_with_its_own_tool(&runtime, &model, PLANNER, &child).await;
-    let owning = standing_until(
-        "the agent owns a mob with a member",
-        "stood unknown with the one cause",
-        || standing_of(&runtime, &mob_id),
-        |stood| {
-            assert_ne!(
-                stood.standing,
-                WireMobStanding::Idle,
-                "a mob whose agent's own mob is unread never stands idle"
-            );
-            stood.standing == WireMobStanding::Unknown
-                && stood.causes == [WireMobUnknownCause::OwnedMobMembersUnread]
-        },
+    let spawn = |mob: &str, member: &str| json!({ "mob_id": mob, "profile": "worker", "member_id": member });
+    let delegate = |member: &str| {
+        json!({
+            "task": "say ok",
+            "result_label": "row",
+            "max_text_bytes": 256,
+            "member_id": member,
+            "max_run_secs": 20,
+        })
+    };
+    let fork_off = |member: &str| json!({ "member_id": member, "task": "say ok" });
+
+    // The control: a plain id is seated by `mob_spawn_member` in each mob
+    // and taken by `delegate`.
+    let seated = own_tools_turn(
+        &runtime,
+        &model,
+        PLANNER,
+        "plain-ids",
+        vec![
+            ("mob_spawn_member", spawn(&mob_id, "plain-one")),
+            ("mob_spawn_member", spawn(&child, "plain-two")),
+            ("delegate", delegate("plain-helper")),
+        ],
     )
     .await;
-    eprintln!("ROW the launch's mob while its agent owns a mob with a member: {owning:?}");
-    let unknown_with_the_cause = Standing {
-        standing: WireMobStanding::Unknown,
-        reason: None,
-        causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
-        counts: Some(ZERO_COUNTS),
-    };
-    assert_eq!(owning, unknown_with_the_cause);
-
-    // Asked again, the same answer; and the read changes nothing.
-    let handle = runtime.mob_handle();
-    let mut machine = handle.machine_state_changes();
-    let _ = machine.changed().now_or_never();
-    let before = facts_of(&handle).await;
-    for _ in 0..5 {
-        assert_eq!(standing_of(&runtime, &mob_id).await, unknown_with_the_cause);
+    for (is_error, text) in &seated {
+        assert!(!is_error, "a plain member id is seated: {text}");
     }
-    let after = facts_of(&handle).await;
-    assert_eq!(
-        before, after,
-        "the standing read changed nothing of the mob"
-    );
+    let launch_roster = roster_ids_of(&runtime, &mob_id).await;
+    let child_roster = roster_ids_of(&runtime, &child).await;
     assert!(
-        machine.changed().now_or_never().is_none(),
-        "the standing read made the mob machine publish no state"
+        launch_roster.iter().any(|id| id == "plain-one")
+            && child_roster.iter().any(|id| id == "plain-two"),
+        "the agent seats members in both mobs: {launch_roster:?} {child_roster:?}"
     );
 
-    destroys_its_mob_with_its_own_tool(&runtime, &model, PLANNER, &child).await;
-    let after_the_destroy =
-        idle_standing_of(&runtime, &mob_id, "after the agent destroyed its mob").await;
-    eprintln!("ROW the launch's mob after its agent destroyed its mob: {after_the_destroy:?}");
-    after_the_destroy.assert_idle("after the agent destroyed its mob");
+    let refused: Vec<(&str, &'static str, Value, &str)> = vec![
+        (
+            "generated-launch",
+            "mob_spawn_member",
+            spawn(&mob_id, "rt:ghost:3"),
+            "rt:ghost:3",
+        ),
+        (
+            "encoded-launch",
+            "mob_spawn_member",
+            spawn(&mob_id, "mk--rt_cghost_c4"),
+            "rt:ghost:4",
+        ),
+        (
+            "known-launch",
+            "mob_spawn_member",
+            spawn(&mob_id, "rt:planner-a:99"),
+            "rt:planner-a:99",
+        ),
+        (
+            "generated-child",
+            "mob_spawn_member",
+            spawn(&child, "rt:ghost:5"),
+            "rt:ghost:5",
+        ),
+        (
+            "encoded-child",
+            "mob_spawn_member",
+            spawn(&child, "mk--rt_cghost_c6"),
+            "rt:ghost:6",
+        ),
+        (
+            "known-child",
+            "mob_spawn_member",
+            spawn(&child, "rt:planner-a:98"),
+            "rt:planner-a:98",
+        ),
+        (
+            "generated-delegate",
+            "delegate",
+            delegate("rt:ghost:7"),
+            "rt:ghost:7",
+        ),
+        (
+            "known-delegate",
+            "delegate",
+            delegate("rt:planner-a:97"),
+            "rt:planner-a:97",
+        ),
+        (
+            "generated-fork",
+            "fork_off",
+            fork_off("rt:ghost:8"),
+            "rt:ghost:8",
+        ),
+        (
+            "known-fork",
+            "fork_off",
+            fork_off("rt:planner-a:96"),
+            "rt:planner-a:96",
+        ),
+    ];
+    for (stage, tool, args, named) in refused {
+        let answers =
+            own_tools_turn(&runtime, &model, PLANNER, stage, vec![(tool, args.clone())]).await;
+        let (is_error, text) = &answers[0];
+        eprintln!("ROW {stage}: {tool} {args} -> is_error={is_error} {text}");
+        assert!(
+            *is_error
+                && text.contains("invalid_arguments")
+                && text.contains(&format!("member_id '{named}'"))
+                && text.contains("reserved rt:* / mk-- member namespace"),
+            "{stage}: {tool} refuses the reserved member id: {text}"
+        );
+        assert_eq!(
+            roster_ids_of(&runtime, &mob_id).await,
+            launch_roster,
+            "{stage}: the launch's roster is as it was"
+        );
+        assert_eq!(
+            roster_ids_of(&runtime, &child).await,
+            child_roster,
+            "{stage}: the roster of the agent's mob is as it was"
+        );
+    }
+
+    // The control for `fork_off`, last: a plain id is seated in the launch's
+    // mob, and runs in the background from then on.
+    let forked = own_tools_turn(
+        &runtime,
+        &model,
+        PLANNER,
+        "plain-fork",
+        vec![("fork_off", fork_off("plain-fork"))],
+    )
+    .await;
+    assert!(
+        !forked[0].0,
+        "fork_off seats a plain member id: {}",
+        forked[0].1
+    );
     let _ = runtime.shutdown().await;
 }
 

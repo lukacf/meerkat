@@ -82,6 +82,40 @@ async fn launched_on(
     metadata: Arc<dyn crate::runtime::PersistentMetadataStore>,
     model: Arc<dyn meerkat_client::LlmClient>,
 ) -> UnifiedRuntime {
+    launched_with_its_machine(temp, mob_id, stored, metadata, model)
+        .await
+        .0
+}
+
+/// [`launched_on`], with the runtime machine the launch's sessions run on.
+async fn launched_with_its_machine(
+    temp: &tempfile::TempDir,
+    mob_id: &str,
+    stored: bool,
+    metadata: Arc<dyn crate::runtime::PersistentMetadataStore>,
+    model: Arc<dyn meerkat_client::LlmClient>,
+) -> (UnifiedRuntime, Arc<meerkat_runtime::MeerkatMachine>) {
+    let (mut runtime, machine) = bootstrapped_on(temp, mob_id, stored, metadata, model).await;
+    // What a gateway without an identity plane does after its bootstrap: a
+    // launch mob an earlier host of the same state stopped at its shutdown
+    // is run again.
+    runtime
+        .activate_without_identity_context()
+        .await
+        .expect("the launch runs its mob");
+    (runtime, machine)
+}
+
+/// The bootstrap of [`launched_on`], before the launch runs its mob or
+/// installs an identity plane, with the runtime machine its sessions run
+/// on.
+async fn bootstrapped_on(
+    temp: &tempfile::TempDir,
+    mob_id: &str,
+    stored: bool,
+    metadata: Arc<dyn crate::runtime::PersistentMetadataStore>,
+    model: Arc<dyn meerkat_client::LlmClient>,
+) -> (UnifiedRuntime, Arc<meerkat_runtime::MeerkatMachine>) {
     let definition = definition(mob_id);
     let store: Arc<dyn meerkat_runtime::RuntimeStore> =
         Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
@@ -125,7 +159,7 @@ async fn launched_on(
         )
     };
     let spec = MobBootstrapSpec::declared(definition, launch_store, service)
-        .with_session_runtime_adapter(machine)
+        .with_session_runtime_adapter(Arc::clone(&machine))
         .expect("the launch adopts the runtime machine")
         .with_runtime_delivery(MobRuntimeDelivery::new(store, jobs))
         .with_agent_mob_tools(Arc::new(std::sync::RwLock::new(None)))
@@ -136,7 +170,7 @@ async fn launched_on(
             notify_orchestrator_on_resume: true,
             default_llm_client: Some(model),
         });
-    let mut runtime = Box::pin(UnifiedRuntime::bootstrap_with_options(
+    let runtime = Box::pin(UnifiedRuntime::bootstrap_with_options(
         spec,
         MetaConfig {
             modules: Vec::new(),
@@ -153,14 +187,7 @@ async fn launched_on(
     ))
     .await
     .expect("a runtime over a declared store");
-    // What a gateway without an identity plane does after its bootstrap: a
-    // launch mob an earlier host of the same state stopped at its shutdown
-    // is run again.
-    runtime
-        .activate_without_identity_context()
-        .await
-        .expect("the launch runs its mob");
-    runtime
+    (runtime, machine)
 }
 
 /// The launch's mob set.
@@ -2809,6 +2836,21 @@ fn sign_in_token(email: &str) -> String {
 /// One request on the console RPC with a sign-in of `email`: its whole
 /// answer.
 async fn ask_console_as(app: &axum::Router, email: &str, method: &str, params: Value) -> Value {
+    let (_, body) = console_bytes_as(app, email, method, params).await;
+    serde_json::from_slice(&body).unwrap_or_else(|error| {
+        panic!("a JSON answer: {error}: {}", String::from_utf8_lossy(&body))
+    })
+}
+
+/// One request on the console RPC with a sign-in of `email`: the status of
+/// its answer and the bytes of its body. The answer's headers are not
+/// returned.
+async fn console_bytes_as(
+    app: &axum::Router,
+    email: &str,
+    method: &str,
+    params: Value,
+) -> (axum::http::StatusCode, Vec<u8>) {
     use tower::ServiceExt;
     let request = axum::http::Request::builder()
         .method("POST")
@@ -2826,12 +2868,12 @@ async fn ask_console_as(app: &axum::Router, email: &str, method: &str, params: V
         .await
         .expect("the console answers in time")
         .expect("the console answers");
+    let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), 1 << 22)
         .await
-        .expect("the answer's body");
-    serde_json::from_slice(&body).unwrap_or_else(|error| {
-        panic!("a JSON answer: {error}: {}", String::from_utf8_lossy(&body))
-    })
+        .expect("the answer's body")
+        .to_vec();
+    (status, body)
 }
 
 /// A Console that requires a sign-in, with access rules that name an
@@ -2914,6 +2956,756 @@ async fn an_administrator_reads_the_standing_of_a_mob_a_member_created_on_a_cons
     );
     drop(app);
     shut_down(&host, &[child.as_str()]).await;
+}
+
+/// The mob tools of the member `member` of the launch mob, as the member's
+/// own agent has them: bound to the operations registry the runtime holds
+/// for the member's session, so a member it seats in a mob of its own
+/// stands under that session.
+async fn own_mob_tools_of(
+    host: &UnifiedRuntime,
+    machine: &meerkat_runtime::MeerkatMachine,
+    member: &str,
+) -> Arc<dyn meerkat_core::AgentToolDispatcher> {
+    let session = host
+        .mob_handle()
+        .resolve_bridge_session_id(&meerkat_mob::AgentIdentity::from(member))
+        .await
+        .expect("the member's session");
+    let registry = machine
+        .ops_lifecycle_registry(&session)
+        .await
+        .expect("the runtime holds a registry for the member's session");
+    let surface: Arc<dyn meerkat_core::AgentToolDispatcher> =
+        Arc::new(meerkat_mob_mcp::AgentMobToolSurface::new(
+            set_of(host),
+            None,
+            meerkat_runtime::mob_operator_authority::create_only_mob_operator_authority()
+                .expect("the generated authority of a member's mob tools"),
+            "gpt-5.5".to_string(),
+            session.clone(),
+            None,
+            None,
+            None,
+        ));
+    surface
+        .bind_ops_lifecycle(registry, session)
+        .expect("the tools bind to the session's registry")
+        .into_dispatcher()
+}
+
+/// One call of the tool `name` through `tools`: its result.
+async fn calls_its_tool(
+    tools: &Arc<dyn meerkat_core::AgentToolDispatcher>,
+    name: &'static str,
+    args: Value,
+) -> Value {
+    let raw = serde_json::value::RawValue::from_string(args.to_string()).expect("tool arguments");
+    let outcome = tools
+        .dispatch(meerkat_core::types::ToolCallView {
+            id: "mob-hosting-row-call",
+            name,
+            args: &raw,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("the member's {name}: {error:?}"));
+    serde_json::from_str(&outcome.result.text_content()).expect("a JSON tool result")
+}
+
+/// The answer the mob set composes for `mob_id` over the mobs its members
+/// own: the composed word, the mob's own counts at zero, no cause, and the
+/// mark with what the mob said by itself.
+fn composed(mob_id: &str, word: &str) -> Value {
+    json!({
+        "mob_id": mob_id,
+        "standing": word,
+        "counts": zero_counts(),
+        "composed": {
+            "own_standing": "unknown",
+            "own_causes": ["owned_mob_members_unread"],
+        },
+    })
+}
+
+/// The host's answer for `mob_id`, asked until it is `expected`: what a
+/// create, a spawn or an ended turn left behind drains on the mobs' own
+/// loops.
+async fn stands(host: &UnifiedRuntime, mob_id: &str, expected: &Value, when: &str) -> Value {
+    let mut last = Value::Null;
+    let waited = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let answered = result(host, "meta/mobs/standing", json!({"mob_id": mob_id})).await;
+            if answered == *expected {
+                break answered;
+            }
+            last = answered;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    waited.unwrap_or_else(|elapsed| {
+        panic!("{when}: the mob {mob_id} never stood {expected} ({elapsed}); last answer: {last}")
+    })
+}
+
+/// A composed standing goes to the host and to an administrator, and a
+/// caller who is no administrator reads nothing of the mobs below.
+///
+/// A Console with a sign-in and access rules that name an administrator
+/// and give a second person the view of the launch mob's agents: that
+/// person is shown every member of the launch mob and is no administrator.
+/// The launch mob's one member creates a mob with its own tool and seats a
+/// member in it. Then, for the launch mob:
+///
+/// - both mobs quiet: the host and the administrator read `idle` with the
+///   mark `composed` and the mob's own counts at zero;
+/// - a turn of the helper mob's member held at its model: both read `busy`
+///   with the mark, the counts still at zero;
+/// - the helper mob's next observation held past the bound: both read
+///   `unknown` with the one cause `observation_timed_out` and no counts;
+/// - the helper mob stopped: both read the mob's own `unknown` with
+///   `owned_mob_members_unread`, and never `idle` or `busy` on the way.
+///
+/// In each of the four states the second person reads the withheld answer,
+/// with the same status and the same bytes as in the quiet state, and in
+/// the held state its answer comes while the host's read is still waiting:
+/// the mob below is not asked for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_composed_standing_goes_to_an_administrator_and_no_other_caller_reads_the_mobs_below() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let helper = id("h");
+    let (gate, at_the_model) = tokio::sync::watch::channel(true);
+    let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (mut host, machine) = launched_with_its_machine(
+        &temp,
+        &launch_mob,
+        false,
+        Arc::new(InMemoryMetadataStore::new()),
+        Arc::new(ModelThatHolds {
+            gate: at_the_model,
+            held: Arc::clone(&held),
+        }),
+    )
+    .await;
+    let turns = TurnsHeld { gate, held };
+    host.set_access_controller(
+        crate::AccessController::new(crate::access::AccessControlConfig {
+            enabled: true,
+            admins: vec![ADMINISTRATOR.to_string()],
+            rules: vec![crate::access::AccessRule {
+                id: "views-the-launch-mobs-agents".to_string(),
+                subjects: vec![VIEWER.to_string()],
+                actions: vec![crate::access::ACTION_AGENT_VIEW.to_string()],
+                ..crate::access::AccessRule::default()
+            }],
+            ..crate::access::AccessControlConfig::default()
+        })
+        .expect("an enforced access configuration"),
+    );
+    let app = host.build_reference_app_router(
+        crate::console_auth_config::parse_console_auth_config(&json!({
+            "shared_secret": SIGNING_SECRET,
+            "email_allowlist": [ADMINISTRATOR, VIEWER],
+        }))
+        .expect("console sign-in configuration"),
+    );
+    seat(host.mob_handle(), "planner", None).await;
+    let names_the_mob = json!({"mob_id": launch_mob});
+    let to_the_administrator = || async {
+        ask_console_as(
+            &app,
+            ADMINISTRATOR,
+            "meta/mobs/standing",
+            names_the_mob.clone(),
+        )
+        .await["result"]
+            .clone()
+    };
+    let to_the_other = || async {
+        console_bytes_as(&app, VIEWER, "meta/mobs/standing", names_the_mob.clone()).await
+    };
+
+    // The fixture: the second person is shown the launch mob's one member,
+    // and reads the mob's own answer while its member owns no mob.
+    let shown = ask_console_as(&app, VIEWER, "meta/list_members", names_the_mob.clone()).await;
+    assert!(
+        shown["result"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1 && rows[0].to_string().contains("planner")),
+        "the fixture of this row is a second person shown the mob's one member: {shown}"
+    );
+    let at_rest = stood(&host, &launch_mob, "idle").await;
+    assert!(
+        at_rest.get("composed").is_none(),
+        "the mob's own idle carries no mark: {at_rest}"
+    );
+    assert_eq!(to_the_administrator().await, at_rest, "at rest");
+    let (status, body) = to_the_other().await;
+    assert_eq!(
+        (
+            status,
+            serde_json::from_slice::<Value>(&body)
+                .ok()
+                .map(|answer| answer["result"].clone())
+        ),
+        (axum::http::StatusCode::OK, Some(at_rest.clone())),
+        "at rest the second person reads the mob's own answer"
+    );
+
+    // The member creates a mob with its own tool and seats a member in it.
+    let tools = own_mob_tools_of(&host, &machine, "planner").await;
+    calls_its_tool(
+        &tools,
+        "mob_create",
+        json!({"definition": {
+            "id": helper,
+            "profiles": {"helper": {"model": "gpt-5.5", "tools": {"comms": true}}},
+        }}),
+    )
+    .await;
+    calls_its_tool(
+        &tools,
+        "mob_spawn_member",
+        json!({
+            "mob_id": helper,
+            "profile": "helper",
+            "member_id": "helper-one",
+            "runtime_mode": "turn_driven",
+        }),
+    )
+    .await;
+
+    // Quiet: the set reads both mobs and composes `idle`.
+    let composed_idle = composed(&launch_mob, "idle");
+    let quiet = stands(&host, &launch_mob, &composed_idle, "both mobs quiet").await;
+    assert_eq!(to_the_administrator().await, quiet, "both mobs quiet");
+    let withheld_quiet = to_the_other().await;
+    assert_eq!(
+        (
+            withheld_quiet.0,
+            serde_json::from_slice::<Value>(&withheld_quiet.1)
+                .ok()
+                .map(|answer| answer["result"].clone())
+        ),
+        (axum::http::StatusCode::OK, Some(withheld(&launch_mob))),
+        "the second person reads the withheld answer for a mob whose member owns a mob"
+    );
+
+    // Busy: a turn of the helper mob's member is held at its model.
+    turns.hold();
+    let turn = turn_of(
+        &handle_of(&host, &MobId::from(helper.as_str())).await,
+        "helper-one",
+    );
+    turns.until_held(1).await;
+    let composed_busy = composed(&launch_mob, "busy");
+    let busy = stands(&host, &launch_mob, &composed_busy, "a turn held below").await;
+    assert_eq!(to_the_administrator().await, busy, "a turn held below");
+    assert_eq!(
+        to_the_other().await,
+        withheld_quiet,
+        "the second person reads the same status and bytes while a mob below is busy"
+    );
+    turns.let_go();
+    ended(turn).await;
+    stands(&host, &launch_mob, &quiet, "after the turn below ended").await;
+
+    // Late: the helper mob's next observation is held past the bound. The
+    // read that asks it runs into the bound; the second person's read does
+    // not ask it and answers while that read still waits.
+    let late = json!({
+        "mob_id": launch_mob,
+        "standing": "unknown",
+        "causes": ["observation_timed_out"],
+    });
+    for reader in ["the host", "the administrator"] {
+        let (reached, release) =
+            meerkat_mob::MobHandle::arm_idle_observation_test_gate(MobId::from(helper.as_str()));
+        let asked = std::time::Instant::now();
+        let composing = async {
+            let answered = if reader == "the host" {
+                result(&host, "meta/mobs/standing", names_the_mob.clone()).await
+            } else {
+                to_the_administrator().await
+            };
+            (answered, asked.elapsed())
+        };
+        let not_composing = async {
+            reached
+                .await
+                .expect("the composing read reaches the helper mob's observation");
+            (to_the_other().await, asked.elapsed())
+        };
+        let ((answered, answered_after), (other, other_after)) =
+            tokio::join!(composing, not_composing);
+        drop(release);
+        assert_eq!(
+            answered, late,
+            "{reader} reads the bound's answer while a mob below is late"
+        );
+        assert_eq!(
+            other, withheld_quiet,
+            "the second person reads the same status and bytes while a mob below is late"
+        );
+        assert!(
+            other_after < answered_after,
+            "the second person's answer came after {other_after:?}, before {reader}'s read \
+             gave up after {answered_after:?}: the mob below was not asked for it"
+        );
+    }
+    stands(
+        &host,
+        &launch_mob,
+        &quiet,
+        "after the held observations were let go",
+    )
+    .await;
+
+    // Not read: the helper mob is stopped, so the set composes nothing.
+    let set = set_of(&host);
+    set.mob_stop(&MobId::from(helper.as_str()))
+        .await
+        .expect("the helper mob stops");
+    stood(&host, &helper, "stopped").await;
+    let unread = json!({
+        "mob_id": launch_mob,
+        "standing": "unknown",
+        "causes": ["owned_mob_members_unread"],
+        "counts": zero_counts(),
+    });
+    let stopped_below = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answered = result(&host, "meta/mobs/standing", names_the_mob.clone()).await;
+            assert!(
+                answered["standing"] != json!("idle") && answered["standing"] != json!("busy"),
+                "a mob whose member's mob is stopped is never told idle or busy: {answered}"
+            );
+            if answered == unread {
+                break answered;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the launch mob reads its own unknown while the mob below is stopped");
+    assert_eq!(
+        to_the_administrator().await,
+        stopped_below,
+        "a mob below stopped"
+    );
+    assert_eq!(
+        to_the_other().await,
+        withheld_quiet,
+        "the second person reads the same status and bytes while a mob below is stopped"
+    );
+    set.mob_resume(&MobId::from(helper.as_str()))
+        .await
+        .expect("the helper mob resumes");
+    stands(&host, &launch_mob, &quiet, "after the mob below resumed").await;
+    drop(app);
+    shut_down(&host, &[helper.as_str()]).await;
+}
+
+/// A Console without access rules has no administrator: it hands a
+/// composed standing on to nobody. Its one caller is shown the launch
+/// mob's one member, reads the mob's own answer at rest, and reads the
+/// withheld answer once that member owns a mob with a member, while the
+/// host reads the composed `idle`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_console_without_access_rules_hands_a_composed_standing_on_to_nobody() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let helper = id("h");
+    let (host, machine) = launched_with_its_machine(
+        &temp,
+        &launch_mob,
+        false,
+        Arc::new(InMemoryMetadataStore::new()),
+        Arc::new(meerkat_client::TestClient::default()),
+    )
+    .await;
+    let app = console_of(&host, false);
+    seat(host.mob_handle(), "planner", None).await;
+    let names_the_mob = json!({"mob_id": launch_mob});
+    let at_rest = stood(&host, &launch_mob, "idle").await;
+    assert_eq!(
+        console_result(&app, "meta/mobs/standing", names_the_mob.clone()).await,
+        at_rest,
+        "at rest the caller reads the mob's own answer"
+    );
+
+    let tools = own_mob_tools_of(&host, &machine, "planner").await;
+    calls_its_tool(
+        &tools,
+        "mob_create",
+        json!({"definition": {
+            "id": helper,
+            "profiles": {"helper": {"model": "gpt-5.5", "tools": {"comms": true}}},
+        }}),
+    )
+    .await;
+    calls_its_tool(
+        &tools,
+        "mob_spawn_member",
+        json!({
+            "mob_id": helper,
+            "profile": "helper",
+            "member_id": "helper-one",
+            "runtime_mode": "turn_driven",
+        }),
+    )
+    .await;
+    let composed_idle = composed(&launch_mob, "idle");
+    stands(&host, &launch_mob, &composed_idle, "both mobs quiet").await;
+    assert_eq!(
+        listed_on_the_console(&app, &launch_mob).await,
+        ["planner"],
+        "the caller is shown the launch mob's one member"
+    );
+    assert_eq!(
+        console_result(&app, "meta/mobs/standing", names_the_mob).await,
+        withheld(&launch_mob),
+        "the caller of a Console without access rules is no administrator"
+    );
+    drop(app);
+    shut_down(&host, &[helper.as_str()]).await;
+}
+
+/// [`host`] with an identity plane, on a model the row can hold: its
+/// launch declares its mob to its mob set, as [`host`]'s does, and then
+/// installs an identity runtime over the launch's own session service with
+/// a roster of the agents `agents`, each turn-driven, and bootstraps it.
+/// The third value is that identity runtime.
+async fn identity_first_host(
+    temp: &tempfile::TempDir,
+    mob_id: &str,
+    agents: &[&str],
+) -> (
+    UnifiedRuntime,
+    TurnsHeld,
+    Arc<crate::identity_first::IdentityRuntime>,
+) {
+    use crate::identity_first::{
+        AgentIdentity, DurabilityPolicy, DurableAgentSpec, IdentityFirstRuntimeContext,
+        IdentityRuntime, IdentityRuntimeConfig, LocalContinuityStore, LocalLeaseProvider,
+        MobSessionBridge, MutableRosterProvider, RosterProvider,
+    };
+    let (gate, at_the_model) = tokio::sync::watch::channel(true);
+    let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (mut host, _machine) = bootstrapped_on(
+        temp,
+        mob_id,
+        false,
+        Arc::new(InMemoryMetadataStore::new()),
+        Arc::new(ModelThatHolds {
+            gate: at_the_model,
+            held: Arc::clone(&held),
+        }),
+    )
+    .await;
+    let service = host
+        .mob_runtime()
+        .session_service()
+        .cloned()
+        .expect("the launch's session service");
+    let identities = Arc::new(IdentityRuntime::new(IdentityRuntimeConfig {
+        continuity_store: Arc::new(LocalContinuityStore::in_memory().expect("continuity store")),
+        lease_provider: Arc::new(LocalLeaseProvider::new()),
+        runtime_instance_id: mob_id.to_string(),
+        has_runtime_store: true,
+        durability_policy: DurabilityPolicy::SyncWriteThrough,
+        bridge: Some(Arc::new(MobSessionBridge::with_session_service(
+            host.mob_handle(),
+            service,
+        ))),
+        default_timeout: None,
+    }));
+    let roster: Vec<DurableAgentSpec> = agents
+        .iter()
+        .map(|name| {
+            crate::unified_runtime::held_identity_test_support::member(
+                &AgentIdentity::parse(name).expect("an agent's name"),
+            )
+        })
+        .collect();
+    host.install_identity_first_context(Arc::new(IdentityFirstRuntimeContext::new(
+        Arc::clone(&identities),
+        Arc::new(MutableRosterProvider::new(roster.clone())) as Arc<dyn RosterProvider>,
+        None,
+        None,
+        Some(host.mob_handle().definition().clone()),
+    )));
+    if let Err(error) = host
+        .bootstrap_installed_identity_first_context(&roster)
+        .await
+    {
+        panic!("the identity bootstrap of the launch: {error}");
+    }
+    (host, TurnsHeld { gate, held }, identities)
+}
+
+/// The generated runtime id the identity runtime has registered for
+/// `agent` now.
+async fn registered_id_of(
+    identities: &crate::identity_first::IdentityRuntime,
+    agent: &crate::identity_first::AgentIdentity,
+) -> Option<String> {
+    identities
+        .status(agent)
+        .await
+        .expect("the agent's status")
+        .agent_runtime_id
+        .map(|id| id.as_str().to_string())
+}
+
+/// The ids of the mob's roster, the retiring entries too, as the mob's own
+/// handle lists them.
+async fn roster_ids(host: &UnifiedRuntime) -> Vec<String> {
+    let mut ids: Vec<String> = host
+        .mob_handle()
+        .list_members_including_retiring()
+        .await
+        .iter()
+        .map(|entry| entry.agent_identity.as_str().to_string())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// One read of the mob's standing on the Console between two reads of the
+/// host that agree: the host's answer and the Console's for one state of
+/// the mob. Asked again while the host's own answer still moves.
+async fn on_both_doors(host: &UnifiedRuntime, app: &axum::Router, mob_id: &str) -> (Value, Value) {
+    let names_the_mob = json!({"mob_id": mob_id});
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let before = result(host, "meta/mobs/standing", names_the_mob.clone()).await;
+            let on_the_console =
+                console_result(app, "meta/mobs/standing", names_the_mob.clone()).await;
+            let after = result(host, "meta/mobs/standing", names_the_mob.clone()).await;
+            if before == after {
+                break (before, on_the_console);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the host's own answer holds still")
+}
+
+/// A respawn of an agent leaves no roster entry the Console's member list
+/// shows to nobody. On a gateway with an identity plane the roster holds an
+/// agent's member under the agent's own name, at every generation: the
+/// agent is registered under `rt:desk:0`, a respawn asked for while its
+/// turn is held at its model ends that turn and registers `rt:desk:1`, and
+/// a respawn at rest registers `rt:desk:2`. Each time the roster holds the
+/// one entry `desk`, the Console lists it, and the Console reads the mob's
+/// standing as the host reads it (one read on the Console between two of
+/// the host that agree): never the withheld answer.
+///
+/// The row shows no state in which an earlier incarnation is held in its
+/// retirement: the respawn here returns with the held turn ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_respawned_agent_is_listed_and_the_console_reads_what_the_host_reads() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let (host, turns, identities) = identity_first_host(&temp, &launch_mob, &["desk"]).await;
+    let app = console_of(&host, false);
+    let desk = crate::identity_first::AgentIdentity::parse("desk").expect("an agent's name");
+    let on_the_console = || async {
+        console_result(&app, "meta/mobs/standing", json!({"mob_id": launch_mob})).await
+    };
+
+    for (when, registered) in [
+        ("before any respawn", "rt:desk:0"),
+        ("after a respawn under a held turn", "rt:desk:1"),
+        ("after a respawn at rest", "rt:desk:2"),
+    ] {
+        if registered == "rt:desk:1" {
+            turns.hold();
+            let turn = turn_of(&host.mob_handle(), "desk");
+            turns.until_held(1).await;
+            let busy = stood(&host, &launch_mob, "busy").await;
+            assert_eq!(
+                on_the_console().await,
+                busy,
+                "while the agent's turn is held"
+            );
+            tokio::time::timeout(Duration::from_secs(30), identities.respawn_tracked(&desk))
+                .await
+                .expect("the respawn returns while the model still holds")
+                .expect("the respawn under a held turn");
+            ended(turn).await;
+            turns.let_go();
+        }
+        if registered == "rt:desk:2" {
+            identities
+                .respawn_tracked(&desk)
+                .await
+                .expect("the respawn at rest");
+        }
+        assert_eq!(
+            registered_id_of(&identities, &desk).await.as_deref(),
+            Some(registered),
+            "{when}"
+        );
+        let (of_the_host, read_on_the_console) = on_both_doors(&host, &app, &launch_mob).await;
+        assert_eq!(roster_ids(&host).await, ["desk"], "{when}");
+        assert_eq!(
+            listed_on_the_console(&app, &launch_mob).await,
+            ["desk"],
+            "{when}: the Console lists the roster's one entry"
+        );
+        assert!(
+            of_the_host["counts"].is_object(),
+            "{when}: the mob's actor answered the host: {of_the_host}"
+        );
+        assert_eq!(
+            read_on_the_console, of_the_host,
+            "{when}: the Console reads what the host reads"
+        );
+    }
+    drop(app);
+    shut_down(&host, &[]).await;
+}
+
+/// A member seated through the mob's own handle under a generated runtime
+/// id is shown to nobody on the Console, and no member method of the
+/// gateway ends it. Two such ids: `rt:ghost:3`, of an agent the identity
+/// runtime does not know, and `rt:desk:99`, of the agent `desk`, whose
+/// registered id is `rt:desk:0`.
+///
+/// - The mob's handle seats the member: the roster holds it beside `desk`.
+///   Only the handle does: the gateway's own creation of a member refuses
+///   such an id, and so do an agent's own mob tools (rowed in the gateway
+///   target, on the launch mob and on a mob the agent created).
+/// - The Console's member list holds `desk` alone, and the Console answers
+///   the mob's standing with the withheld answer, on a Console without
+///   access rules, while the host reads its own verdict.
+/// - `meta/retire_member` refuses the member under its id, on the Console
+///   and on the stdio door alike (`stale_identity_runtime_binding`, naming
+///   the agent's registered id or none), and under the encoded roster id
+///   (`-32602`). The entry stands, and the Console still withholds.
+/// - Retired through the mob's handle, the entry is gone, and the Console
+///   reads what the host reads again.
+///
+/// The row does not try `meta/mobs/lifecycle`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_under_a_generated_id_is_shown_to_nobody_and_no_member_method_ends_it() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let launch_mob = id("m");
+    let (host, _turns, identities) = identity_first_host(&temp, &launch_mob, &["desk"]).await;
+    let app = console_of(&host, false);
+    let desk = crate::identity_first::AgentIdentity::parse("desk").expect("an agent's name");
+    assert_eq!(
+        registered_id_of(&identities, &desk).await.as_deref(),
+        Some("rt:desk:0"),
+        "the fixture of this row is an agent registered under its first generation"
+    );
+    let on_the_console = || async {
+        console_result(&app, "meta/mobs/standing", json!({"mob_id": launch_mob})).await
+    };
+    let (at_rest, read_at_rest) = on_both_doors(&host, &app, &launch_mob).await;
+    assert_eq!(read_at_rest, at_rest, "before any such member");
+
+    for (name, registered) in [
+        ("rt:ghost:3", Value::Null),
+        ("rt:desk:99", json!("rt:desk:0")),
+    ] {
+        let roster_id = crate::member_comms_id::mob_member_id_str(name).into_owned();
+        Box::pin(
+            host.mob_handle()
+                .spawn_spec(SpawnMemberSpec::new("worker", roster_id.as_str())),
+        )
+        .await
+        .expect("the mob's handle seats a member under a generated id");
+        assert_eq!(
+            roster_ids(&host).await,
+            ["desk", roster_id.as_str()],
+            "{name}: the roster holds the member"
+        );
+        let shown_to_nobody = || async {
+            assert_eq!(
+                listed_on_the_console(&app, &launch_mob).await,
+                ["desk"],
+                "{name}: the Console's member list leaves the entry out"
+            );
+            let of_the_host =
+                result(&host, "meta/mobs/standing", json!({"mob_id": launch_mob})).await;
+            assert!(
+                of_the_host["counts"].is_object()
+                    && of_the_host["causes"] != json!(["members_not_visible"]),
+                "{name}: the host reads its own verdict: {of_the_host}"
+            );
+            assert_eq!(
+                on_the_console().await,
+                withheld(&launch_mob),
+                "{name}: the Console withholds the standing from its caller"
+            );
+        };
+        shown_to_nobody().await;
+
+        let names_the_member = json!({"mob_id": launch_mob, "member_id": name});
+        for refused in [
+            console_refusal(&app, "meta/retire_member", names_the_member.clone()).await,
+            refusal(&host, "meta/retire_member", json!({"member_id": name})).await,
+        ] {
+            assert_eq!(
+                (
+                    &refused["data"]["kind"],
+                    &refused["data"]["live_runtime_member_id"],
+                    &refused["data"]["registered_runtime_member_id"],
+                ),
+                (
+                    &json!("stale_identity_runtime_binding"),
+                    &json!(name),
+                    &registered
+                ),
+                "{name}: a retire under the id is refused as a stale binding: {refused}"
+            );
+        }
+        let names_the_roster_id = json!({"mob_id": launch_mob, "member_id": roster_id});
+        for refused in [
+            console_refusal(&app, "meta/retire_member", names_the_roster_id.clone()).await,
+            refusal(&host, "meta/retire_member", json!({"member_id": roster_id})).await,
+        ] {
+            assert_eq!(
+                refused["code"],
+                json!(-32602),
+                "{name}: a retire under the encoded roster id is refused: {refused}"
+            );
+        }
+        assert_eq!(
+            roster_ids(&host).await,
+            ["desk", roster_id.as_str()],
+            "{name}: the entry stands after the refused retires"
+        );
+        shown_to_nobody().await;
+
+        host.mob_handle()
+            .retire(crate::member_comms_id::mob_member_id(name))
+            .await
+            .expect("the mob's handle retires the member");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while roster_ids(&host).await != ["desk"] {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name}: the entry leaves the roster"));
+        let (of_the_host, read_again) = on_both_doors(&host, &app, &launch_mob).await;
+        assert!(
+            of_the_host["counts"].is_object(),
+            "{name}: the mob's actor answered the host: {of_the_host}"
+        );
+        assert_eq!(
+            read_again, of_the_host,
+            "{name}: the Console reads what the host reads again"
+        );
+    }
+    drop(app);
+    shut_down(&host, &[]).await;
 }
 
 /// The names of `meta/capabilities.feature_capabilities` and `methods` in

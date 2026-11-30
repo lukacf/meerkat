@@ -4670,12 +4670,14 @@ mod tests {
     }
 
     /// The bounded retention of ended operations does not take the end of a
-    /// starter job whose delivery is being made. While its resume is still
-    /// owed, the registration keeps the fact, the work, the record and the
-    /// completion entry together, and the lookup the delivery owner confirms
-    /// a committed row with answers the same end. Once a turn of the agent
-    /// has taken the end, the next eviction releases the operation. A fact
-    /// that was withdrawn is not kept.
+    /// starter job while the resume of its starting run's retained work is
+    /// still owed. From the end on, with no hand-over yet, the registration
+    /// keeps the fact, the work, the record and the completion entry
+    /// together, and the lookup the delivery owner confirms a committed row
+    /// with answers the same end. Once a turn of the agent has taken the
+    /// end, the next eviction releases the operation. Controls: a starter
+    /// whose fact was withdrawn before its end, and a starter with no
+    /// retained work, leave with the retention as before.
     #[test]
     fn retention_keeps_a_starter_end_whose_delivery_is_held_until_a_turn_takes_it() {
         let registry = RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
@@ -4695,12 +4697,6 @@ mod tests {
         let (own, work) = started_with_retained_work(&registry, "job-held");
         registry.complete_operation(&own, done(&own)).unwrap();
         let end = by_job("job-held").expect("the registration owes the end");
-        // As the hand-over does: the offer before the carrier is asked, and
-        // its settle with the carrier's answer, a committed delivery.
-        registry.offer_operation_starter_delivery(&own).unwrap();
-        registry
-            .settle_operation_starter_delivery_offer(&own, true)
-            .unwrap();
 
         another_ends("another-1");
         let kept = by_job("job-held").expect("the held end outlives the retention count");
@@ -4742,6 +4738,21 @@ mod tests {
         another_ends("another-3");
         assert_eq!(by_job("job-withdrawn"), None);
         assert!(registry.snapshot(&lost).unwrap().is_none());
+
+        // Control: a starter whose run holds no retained work is owed no
+        // resume and is not kept.
+        let unbound = background_spec("job-unbound");
+        let unbound_id = unbound.id.clone();
+        registry.register_operation(unbound).unwrap();
+        registry.provisioning_succeeded(&unbound_id).unwrap();
+        registry
+            .declare_operation_starter_job(&unbound_id, "job-unbound")
+            .unwrap();
+        registry
+            .complete_operation(&unbound_id, done(&unbound_id))
+            .unwrap();
+        another_ends("another-4");
+        assert!(registry.snapshot(&unbound_id).unwrap().is_none());
     }
 
     /// A registry with a retention limit of one, and one more operation
@@ -4762,80 +4773,67 @@ mod tests {
         id
     }
 
-    /// The retention keeps at most two operations past its bound: the one
-    /// whose delivery is committed and the one the wake is offering. A later
-    /// offer takes the offered name, a withdrawn offer and a refused
-    /// delivery give their names back, and each operation that loses its
-    /// name is evicted in its turn. Only an end the resume classifier
-    /// answers yes for is offered.
+    /// Every owed end is held from its end, not from a hand-over, and each
+    /// leaves at its own end of entitlement. Three starter jobs of a governed
+    /// run end and none is handed over: the retention (a limit of one) keeps
+    /// all three and nothing else. The delivery owner's refusal releases one,
+    /// for good and however often it is said; a turn that takes the ends
+    /// releases the rest in one pass.
     #[test]
-    fn retention_keeps_at_most_the_committed_and_the_offered_starter_end_past_its_bound() {
+    fn the_retention_holds_every_owed_starter_end_from_its_end_and_releases_each_at_its_own() {
         let registry = retention_of_one();
         let kept = |id: &OperationId| registry.snapshot(id).unwrap().is_some();
+        let owed = |job_id: &str| {
+            registry
+                .starter_job_end_for_resume(job_id)
+                .unwrap()
+                .is_some()
+        };
         let (first, _) = started_with_retained_work(&registry, "job-first");
         let (second, _) = started_with_retained_work(&registry, "job-second");
         let (third, _) = started_with_retained_work(&registry, "job-third");
-
-        // An operation that has not ended, and one that is no starter, are
-        // not offered.
-        assert!(registry.offer_operation_starter_delivery(&first).is_err());
-        let plain = another_ends(&registry, "plain");
-        assert!(registry.offer_operation_starter_delivery(&plain).is_err());
-
-        // The first end's delivery is committed; the second end is offered.
-        registry.complete_operation(&first, done(&first)).unwrap();
-        registry.offer_operation_starter_delivery(&first).unwrap();
+        // A refusal said before the job has ended names no delivery and
+        // marks nothing: the third end is held below like the others.
         registry
-            .settle_operation_starter_delivery_offer(&first, true)
+            .release_starter_job_end_delivery("job-third")
             .unwrap();
-        registry.complete_operation(&second, done(&second)).unwrap();
-        registry.offer_operation_starter_delivery(&second).unwrap();
-        registry.complete_operation(&third, done(&third)).unwrap();
-        assert!(!kept(&plain));
+        for id in [&first, &second, &third] {
+            registry.complete_operation(id, done(id)).unwrap();
+        }
+        let plain = another_ends(&registry, "plain");
+        let newest = another_ends(&registry, "newest");
         assert!(kept(&first) && kept(&second) && kept(&third));
+        assert!(!kept(&plain) && kept(&newest));
+        assert!(owed("job-first") && owed("job-second") && owed("job-third"));
 
-        // The wake offers the third end: the second loses the offered name
-        // and is evicted in its turn. Two operations stay past the bound.
-        registry.offer_operation_starter_delivery(&third).unwrap();
-        let fourth = another_ends(&registry, "fourth");
-        assert!(kept(&first) && !kept(&second) && kept(&third) && kept(&fourth));
-
-        // The carrier committed nothing for the third end (the first is
-        // still pending): its offer is withdrawn.
+        // The delivery owner refuses the second end's delivery for good. A
+        // refusal for a job this registration does not know does nothing.
         registry
-            .settle_operation_starter_delivery_offer(&third, false)
+            .release_starter_job_end_delivery("job-unknown")
+            .unwrap();
+        registry
+            .release_starter_job_end_delivery("job-second")
+            .unwrap();
+        registry
+            .release_starter_job_end_delivery("job-second")
+            .unwrap();
+        let fourth = another_ends(&registry, "fourth");
+        assert!(kept(&first) && !kept(&second) && kept(&third));
+        assert!(!kept(&newest) && kept(&fourth));
+        assert!(owed("job-first") && !owed("job-second") && owed("job-third"));
+
+        // A turn takes the ends: the next eviction releases every operation
+        // that was held, in one pass.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        registry
+            .advance_completion_cursor(
+                CompletionCursorConsumer::AgentApplied,
+                registry.completion_feed_handle().watermark(),
+                Some(&cursor_state),
+            )
             .unwrap();
         let fifth = another_ends(&registry, "fifth");
-        assert!(kept(&first) && !kept(&third) && !kept(&fourth) && kept(&fifth));
-
-        // The delivery owner refuses the first end's row for good.
-        registry
-            .release_starter_job_end_delivery("job-first")
-            .unwrap();
-        let sixth = another_ends(&registry, "sixth");
-        assert!(!kept(&first) && !kept(&fifth) && kept(&sixth));
-        assert_eq!(
-            registry.starter_job_end_for_resume("job-first").unwrap(),
-            None
-        );
-
-        // After the refused first end, the next end is handed over and
-        // committed: it is the one operation kept past the bound.
-        let (next, _) = started_with_retained_work(&registry, "job-next");
-        registry.complete_operation(&next, done(&next)).unwrap();
-        registry.offer_operation_starter_delivery(&next).unwrap();
-        registry
-            .settle_operation_starter_delivery_offer(&next, true)
-            .unwrap();
-        let seventh = another_ends(&registry, "seventh");
-        let eighth = another_ends(&registry, "eighth");
-        assert!(!kept(&sixth) && kept(&next) && !kept(&seventh) && kept(&eighth));
-        assert!(
-            registry
-                .starter_job_end_for_resume("job-next")
-                .unwrap()
-                .is_some()
-        );
+        assert!(!kept(&first) && !kept(&third) && !kept(&fourth) && kept(&fifth));
     }
 
     /// The feed keeps the row of an operation kept past the bound, so a turn
@@ -4848,10 +4846,6 @@ mod tests {
         let feed = registry.completion_feed_handle();
         let (own, _) = started_with_retained_work(&registry, "job-held");
         registry.complete_operation(&own, done(&own)).unwrap();
-        registry.offer_operation_starter_delivery(&own).unwrap();
-        registry
-            .settle_operation_starter_delivery_offer(&own, true)
-            .unwrap();
         let rows = |batch: &meerkat_core::completion_feed::CompletionBatch| {
             batch
                 .entries
@@ -4900,10 +4894,6 @@ mod tests {
         let registry = retention_of_one();
         let (own, _) = started_with_retained_work(&registry, "job-held");
         registry.complete_operation(&own, done(&own)).unwrap();
-        registry.offer_operation_starter_delivery(&own).unwrap();
-        registry
-            .settle_operation_starter_delivery_offer(&own, true)
-            .unwrap();
         another_ends(&registry, "another-1");
         let last = another_ends(&registry, "another-2");
         assert!(registry.snapshot(&own).unwrap().is_some());

@@ -8144,17 +8144,9 @@ async fn a_starter_job_end_committed_before_the_retention_turned_over_is_still_r
         .starter_job_end_for_resume("job-1")
         .expect("lookup")
         .expect("the registration owes the end");
-    // As the hand-over does: the offer before the carrier is asked, and its
-    // settle with the carrier's answer.
-    registry
-        .offer_operation_starter_delivery(&own_id)
-        .expect("the offer");
     let fixture = Fixture::new();
     let session = SessionId::new();
     let (owner, receipt) = committed_starter_end(&fixture, &session, &end).await;
-    registry
-        .settle_operation_starter_delivery_offer(&own_id, true)
-        .expect("the settle");
 
     // Another operation of the session ends before the delivery owner's
     // first pass: the retention limit is one.
@@ -8191,4 +8183,115 @@ async fn a_starter_job_end_committed_before_the_retention_turned_over_is_still_r
     let resumes = sink.resumes();
     assert_eq!(resumes.len(), 1);
     assert_eq!(resumes[0].2, identity);
+}
+
+/// A starter job's end that the retained admission refuses (its starter is
+/// no longer permitted) is settled refused for good, and the drain tells the
+/// runtime of the refusal, once. On the runtime's own registration that
+/// refusal releases the end: the bounded retention of ended operations, here
+/// a limit of one, takes the operation in its turn.
+#[tokio::test]
+async fn a_starter_job_end_the_retained_admission_refuses_is_reported_and_released() {
+    use meerkat_core::ops::{OperationId, OperationResult};
+    use meerkat_core::ops_lifecycle::{OperationKind, OperationSpec, OpsLifecycleRegistry};
+
+    let registry = meerkat_runtime::RuntimeOpsLifecycleRegistry::with_config(
+        meerkat_runtime::OpsLifecycleConfig {
+            max_completed: 1,
+            max_concurrent: None,
+        },
+    );
+    let ends = |name: &str, job_id: Option<&str>| {
+        let id = OperationId::new();
+        registry
+            .register_operation(OperationSpec {
+                id: id.clone(),
+                kind: OperationKind::BackgroundToolOp,
+                owner_session_id: SessionId::new(),
+                display_name: name.into(),
+                source_label: "test".into(),
+                operation_source: None,
+                child_session_id: None,
+                expect_peer_channel: false,
+            })
+            .expect("register");
+        registry.provisioning_succeeded(&id).expect("running");
+        if let Some(job_id) = job_id {
+            registry
+                .declare_operation_starter_job_with_retained_work(
+                    &id,
+                    job_id,
+                    work_identity("starter"),
+                )
+                .expect("the starter fact");
+        }
+        registry
+            .complete_operation(
+                &id,
+                OperationResult {
+                    id: id.clone(),
+                    content: "exit code 0\nresult".into(),
+                    is_error: false,
+                    duration_ms: 1,
+                    tokens_used: 0,
+                },
+            )
+            .expect("the operation ends");
+    };
+    ends("shell background job job-1", Some("job-1"));
+    let end = registry
+        .starter_job_end_for_resume("job-1")
+        .expect("lookup")
+        .expect("the registration owes the end");
+    let fixture = Fixture::new();
+    let session = SessionId::new();
+    let (owner, _receipt) = committed_starter_end(&fixture, &session, &end).await;
+
+    // The registration confirms the end; the retained admission refuses it.
+    let sink = Arc::new(RecordingSink::governed());
+    sink.owes_starter_end(end);
+    *sink.resume_verdict.lock().expect("lock") = Some(ContinuationAdmitError::Refused(
+        meerkat_runtime::RuntimeDeliveryRefusalReason::AuthorityDenied,
+    ));
+    let handle = fixture
+        .owner()
+        .arm(Host::new(Some(sink.clone())))
+        .expect("arm");
+    let mut passes = handle.subscribe_passes();
+    let status = wait_for_status(&fixture, &owner, "shell:job-1", &mut passes, |status| {
+        !matches!(status, ContinuationStatus::Pending { .. })
+    })
+    .await;
+    assert!(
+        matches!(status, ContinuationStatus::Refused { .. }),
+        "{status:?}"
+    );
+    assert!(sink.resumes().is_empty(), "a refused end was resumed");
+    assert_eq!(
+        sink.refused_starter_ends(),
+        [(session, "job-1".to_string())],
+        "the runtime hears the refusal once"
+    );
+
+    // What the runtime does with that call, on its own registration: the
+    // end is still there until the refusal, and leaves with the next
+    // operation that ends after it.
+    ends("another operation", None);
+    assert!(
+        registry
+            .starter_job_end_for_resume("job-1")
+            .expect("lookup")
+            .is_some(),
+        "an end that was not refused yet was not kept"
+    );
+    registry
+        .release_starter_job_end_delivery("job-1")
+        .expect("the refusal reaches the registration");
+    ends("one more operation", None);
+    assert_eq!(
+        registry
+            .starter_job_end_for_resume("job-1")
+            .expect("lookup"),
+        None
+    );
 }

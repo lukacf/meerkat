@@ -16755,15 +16755,16 @@ mod tests {
         assert_eq!(carrier.committed().len(), 8);
     }
 
-    /// The hand-over names the end it offers on the registry that holds the
-    /// job's starter fact before it asks the carrier, and settles the offer
-    /// with the carrier's answer. The end whose delivery it committed
-    /// outlives the registry's bounded retention of ended operations (here a
-    /// limit of one), so the delivery owner can still confirm the row. An
-    /// end the carrier kept back or failed does not, and takes nothing from
-    /// the committed one.
+    /// An end a wake keeps back for a later wake is still owed after the
+    /// registry's bounded retention of ended operations has turned over
+    /// (here a limit of one): the registration holds an end from the moment
+    /// its resume is owed, not from its hand-over. The wake hands over the
+    /// first of two ended starter jobs; other operations end; while the
+    /// first delivery is pending the second is kept back; the delivery owner
+    /// refuses the first, and the next wake finds the second and hands it
+    /// over.
     #[tokio::test]
-    async fn the_hand_over_keeps_the_end_it_committed_past_the_registrys_retention() {
+    async fn an_end_kept_back_for_a_later_wake_outlives_the_registrys_retention() {
         let registry = crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::with_config(
             crate::ops_lifecycle::OpsLifecycleConfig {
                 max_completed: 1,
@@ -16809,7 +16810,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         };
-        let driver = make_shared_ephemeral_driver("retained-hand-over-holds");
+        let driver = make_shared_ephemeral_driver("retained-kept-back-outlives");
         let carrier = RecordingCarrier::new();
         let session = SessionId::new();
         // The wake's batch past `through`, classified by the registry.
@@ -16825,118 +16826,57 @@ mod tests {
             .await
         };
 
-        // The first end is handed over and committed; another operation
-        // ends, and the registry still owes the first.
+        // Two starter jobs end; the wake hands over the first and keeps the
+        // second for a later wake.
         ends("first", Some("job-first"));
-        assert_eq!(hand_over_past(0).await, RetainedHandOver::Through(1));
-        ends("another-1", None);
-        assert!(
-            owed("job-first"),
-            "the committed end did not outlive the retention"
-        );
-
-        // A second end is kept back while the first delivery is pending:
-        // its offer is withdrawn, the first keeps its place.
         ends("second", Some("job-second"));
+        assert_eq!(hand_over_past(0).await, RetainedHandOver::Through(1));
+        assert_eq!(carrier.committed(), ["job-first"]);
+
+        // More operations end than the registry retains. Both ends are
+        // still owed: the committed one for the delivery owner, the one
+        // kept back for the next wake.
+        ends("another-1", None);
+        ends("another-2", None);
+        assert!(owed("job-first") && owed("job-second"));
+
+        // While the first delivery is pending the carrier keeps the second
+        // back, and it stays owed.
         carrier.pending(Some("job-first"));
         assert_eq!(hand_over_past(1).await, RetainedHandOver::AskAgain);
-        ends("another-2", None);
-        assert!(owed("job-first"));
-        assert!(!owed("job-second"), "an end kept back was held");
-
-        // A hand-over the carrier fails holds nothing either.
-        ends("third", Some("job-third"));
-        carrier.pending(None);
-        carrier.fail(&["job-third"]);
-        assert_eq!(hand_over_past(4).await, RetainedHandOver::AskAgain);
         ends("another-3", None);
-        assert!(owed("job-first"));
-        assert!(!owed("job-third"), "an end that was not committed was held");
-        assert_eq!(carrier.committed(), ["job-first"]);
-    }
+        assert!(owed("job-first") && owed("job-second"));
 
-    /// A wake that holds two ended starter jobs hands over the first and
-    /// keeps only that one past the registry's retention: the job that
-    /// waits for a later wake is no delivery yet and leaves in its turn.
-    #[tokio::test]
-    async fn the_hand_over_keeps_only_the_end_it_handed_over_while_another_waits() {
-        let registry = crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::with_config(
-            crate::ops_lifecycle::OpsLifecycleConfig {
-                max_completed: 2,
-                max_concurrent: None,
-            },
-        );
-        let ends = |name: &str, job_id: Option<&str>| {
-            let spec = background_spec(name);
-            let id = spec.id.clone();
-            registry.register_operation(spec).unwrap();
-            registry.provisioning_succeeded(&id).unwrap();
-            if let Some(job_id) = job_id {
-                registry
-                    .declare_operation_starter_job_with_retained_work(
-                        &id,
-                        job_id,
-                        meerkat_core::retained_work::RetainedWorkIdentity::new(
-                            "rt:session:starter",
-                            meerkat_core::lifecycle::RunId::new(),
-                            Vec::new(),
-                            std::collections::BTreeMap::new(),
-                            None,
-                        ),
-                    )
-                    .unwrap();
-            }
-            registry
-                .complete_operation(
-                    &id,
-                    OperationResult {
-                        id: id.clone(),
-                        content: "exit code 0".into(),
-                        is_error: false,
-                        duration_ms: 1,
-                        tokens_used: 0,
-                    },
-                )
-                .unwrap();
-        };
-        let owed = |job_id: &str| {
-            registry
-                .starter_job_end_for_resume(job_id)
-                .unwrap()
-                .is_some()
-        };
-        let driver = make_shared_ephemeral_driver("retained-hand-over-one-of-two");
-        let carrier = RecordingCarrier::new();
-        ends("first", Some("job-first"));
-        ends("waiting", Some("job-waiting"));
-        let batch = registry.completion_feed_handle().list_since(0);
-        let ended = batch_ended_starter_jobs(&batch, 0, &registry);
-        assert_eq!(ended.len(), 2, "the wake holds both ends");
-        assert_eq!(
-            hand_over_retained_starter_job_end(
-                &driver,
-                ended,
-                Some(Arc::clone(&carrier) as Arc<dyn crate::starter_job_end::StarterJobEndCarrier>),
-                &SessionId::new(),
-                Some(&registry),
-            )
-            .await,
-            RetainedHandOver::Through(1)
-        );
+        // The delivery owner refuses the first. A wake that hands the
+        // refused first over again (its cursors had not moved) is answered
+        // that it is already committed: the end is told once, and nothing
+        // holds a refused end again.
+        registry
+            .release_starter_job_end_delivery("job-first")
+            .unwrap();
+        carrier.pending(None);
+        assert_eq!(hand_over_past(0).await, RetainedHandOver::Through(1));
         assert_eq!(carrier.committed(), ["job-first"]);
-        // Two more operations end: the limit is two, the handed-over end is
-        // kept past it, and the waiting one is evicted as the oldest.
-        ends("another-1", None);
-        assert!(owed("job-first") && owed("job-waiting"));
-        ends("another-2", None);
-        assert!(
-            owed("job-first"),
-            "the handed-over end did not outlive the retention"
-        );
-        assert!(
-            !owed("job-waiting"),
-            "an end that was never offered was held"
-        );
+
+        // The next wake hands the second over, under its own job, and the
+        // first leaves with the retention.
+        assert_eq!(hand_over_past(1).await, RetainedHandOver::Through(2));
+        assert_eq!(carrier.committed(), ["job-first", "job-second"]);
+        ends("another-4", None);
+        assert!(owed("job-second") && !owed("job-first"));
+
+        // A turn takes the second end: what was held for it leaves with the
+        // next operation that ends.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        registry
+            .advance_completion_cursor(
+                meerkat_core::ops_lifecycle::CompletionCursorConsumer::AgentApplied,
+                registry.completion_feed_handle().watermark(),
+                Some(&cursor_state),
+            )
+            .unwrap();
+        ends("another-5", None);
+        assert!(!owed("job-second"));
     }
 
     /// One wake starts one governed turn and strands no end. Of the

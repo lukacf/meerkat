@@ -158,9 +158,16 @@
 // path reached 1146 and 1207 s. Runtime's lane therefore runs as two hash
 // partitions (PARTITIONED_UNIT_PACKAGES below). Every partition's row builds
 // the whole crate, so each row models the lane's whole build, and another
-// partition would not lower it. The cap sits above the
-// gate's 18-minute execution budget because it is a model threshold; the
-// gate itself is unchanged.
+// partition would not lower it. A partitioned lane therefore has a model
+// cap of its own (`budgetMinutes` in PARTITIONED_UNIT_PACKAGES, beside the
+// hosted row times it rests on), and PR_UNIT_BUDGET_MINUTES stays the cap
+// of every other row and the packing threshold: with a cap of 21.2 or more
+// a whole-workspace pull request packs Core's rows otherwise, its meerkat+5
+// row then modelling 21.2 (18.9 at 21), and a row of that name took 1144 s
+// on pull request run 45867331773, the execution path (1195 s) the gate
+// failed that run on. The caps sit above
+// the gate's 18-minute execution budget because they are model thresholds;
+// the gate itself is unchanged.
 // The enforced limits are the CI gate's: 1080 s of lane execution and 1200 s
 // push-to-terminal, runner queue excluded (CI_MAX_EXEC_SECONDS and
 // CI_MAX_TERMINAL_SECONDS in ci.yml); ordinary hosted runs supply the
@@ -339,13 +346,100 @@ export const UNIT_SOLO_PACKAGES = ["xtask"];
 // ARCHIVED_UNIT_LANES archive builds it once, but runs on the push only and
 // would add a second job's setup and an artifact transfer to the path. The
 // lane counts once toward the plan's shard cap.
-export const PARTITIONED_UNIT_PACKAGES = [{ package: "meerkat-runtime", partitions: 2 }];
-// Packages whose unit tests never build in one row: a packed row holding
-// both gives `apart` a row of its own; the other rows stay as packed.
+// `budgetMinutes` is the lane's own model cap, in place of
+// PR_UNIT_BUDGET_MINUTES: its rows are never packed, each models the whole
+// crate's build, and what bounds a row is the gate's 1080 s of execution
+// path (the change classification plus the row). Measured on 24 rows of 12
+// hosted runs of 2026-11-26 and 27 (pull requests 45860474734, 45867331773,
+// 45928707258, 45967270975, 45987314961, 45990870692 and 46058072983;
+// pushes 45999560148, 46006162682, 46041534647, 46069266100 and
+// 46079049849), every one at 544,793 or 544,812 lines, a model of 20.9: on
+// eleven of the runs a row took 404-825 s (build 231-389 s, 176-316 s of it
+// meerkat-runtime's own compile; its share of the tests 126-381 s) after
+// 42-71 s of classification, an execution path of 446-870 s. On
+// 45867331773, whose critical path waited 6122 s for runners, the rows took
+// 694 and 1067 s (build 484 and 647 s), paths of 745 and 1118 s, the second
+// over the gate. One tree's build so varies by a factor of two between runners,
+// while the model's minute (35,000 lines) stands for 11-20 s of the crate's
+// own compile on the eleven: the lines the cap counts are not what moves a
+// row across the gate. 24 holds the crate up to 654,749 lines at its
+// closure of 19 (20% above the measured trees; it grew about 1,500 lines a
+// day from 0.9.11 to 0.9.19). If its own compile scales with its lines, an
+// inference, the slowest of the eleven then takes about 890 s on a path of
+// about 935 s. When the lane models above its cap, measure the rows again
+// before raising it. When the measured path has no room, split the crate's
+// unit-test modules into parts built apart (UNIT_SPLIT_PACKAGES), which
+// lowers each row's build; another hash partition does not.
+export const PARTITIONED_UNIT_PACKAGES = [{ package: "meerkat-runtime", partitions: 2, budgetMinutes: 24 }];
+// Packages whose unit tests never build in one row with a crate that builds
+// `builds`: a packed row holding `keep` gives `builds` itself and every
+// other member whose own unit build compiles `builds` (read from cargo's
+// graph: the member's build closure) a row apart; the other rows stay as
+// packed. `keep`'s own unit build must not compile `builds`, or the rule
+// would guard nothing: the planner refuses that. The rule is on
+// the graph and not on a list of names, because the packing regroups as
+// line counts move: a merge that changed no planner file turned the
+// pull-request row core+5 into core+3 on 2026-11-28.
 // meerkat-comms' tests need meerkat-runtime, which compiled beside
 // meerkat-core's unit test in the core+8 row: 14.4 GiB in two rustc
 // processes; hosted runners (15 GiB) dropped that row on the 0.9.16 tree.
-export const UNIT_ROWS_APART = [{ keep: "meerkat-core", apart: "meerkat-comms" }];
+// meerkat-gemini's tests need it too. Measured on 2026-11-29 with four build
+// jobs, each rustc under /usr/bin/time and the row's compilers summed every
+// five seconds: the row core+3 (core, gemini, jobs, llm-core) held 14,211 MiB
+// at once while meerkat_core's lib test (11,030 MiB) and meerkat_runtime's
+// library (6,818 MiB) compiled together, on a runner of 15,983 MiB that adds
+// no swap for it. Its first hosted run (pull request run 46267426034) was
+// cancelled at the job's time limit, leaving no log; locally it passed in
+// six minutes. With gemini in a row of its own, core's lib test compiles
+// alone: 10,209 MiB in that phase. What stays in both rows is
+// meerkat_machine_schema's library (9,408 to 9,605 MiB), which core's own
+// tests need and which its row built before the regrouping too: 12,760 MiB
+// at once in core's row and 13,266 MiB in gemini's while it compiles beside
+// smaller crates.
+export const UNIT_ROWS_APART = [{ keep: "meerkat-core", builds: "meerkat-runtime" }];
+// Packages whose library test binary compiles in parts. A crate's lib test
+// is one rustc of the whole crate with every unit test, and its memory
+// follows the source it compiles. meerkat-meta (978,000 lines, 53% of them
+// unit tests), measured on 2026-11-29 on the tree of f6a2f92164 with one
+// build job, each rustc under /usr/bin/time: the whole lib test binary held
+// 16.51 GiB (2900 s; 3.8 GiB after expansion, 7.6 after type checking, 12.8
+// after borrow checking, 16.0 after monomorphization collection, code
+// generation under two minutes), and the passed main push 46173421040 had
+// 16.99 GiB in use on its runner of 15.61 GiB (15,983 MiB), 2.85 GiB of it
+// in swap, a minute before that compile ended: a capacity warning for every
+// row that builds it, whatever its features (the feature sets differ in a
+// few dozen places). The test profile has no debug info to drop, one build
+// job is already set, and the repository has no larger runner to name.
+// In three parts each compile held 12.06, 12.14 and 12.08 GiB (2355, 2342
+// and 2652 s): a part leaves out 30% of the crate, the other parts' test
+// modules. What every part still compiles is the floor, about 9.9 GiB: the
+// non-test half (454,000 lines) and the test modules that stay ungated
+// (76,000 lines). A fourth part would save about 0.6 GiB more. The crate
+// grows, and these figures with it: the unit jobs warn when a Meta row's
+// memory in use passes 14 GiB; then raise `parts` here, in the list, in the
+// crate's features and its lib.rs lint attribute and in Meta CI's part legs
+// (meta-ci.yml), and run scripts/unit-test-parts.py apply --rebalance.
+// The crate declares `split` and one `part<N>` feature per part, and a
+// unit-test module of part N carries, under its `#[cfg(test)]`,
+//   #[cfg(any(not(feature = "<split>"), feature = "<part>N"))]
+// so a build without `split` and a build with every feature compile every
+// test. Each unit row of such a package (its own row and each of its feature
+// suites) becomes `parts` rows, `<row> part k of n`, that add
+// `--features <split>,<part>k`: the parts together compile and run every
+// unit test of that feature set, each in a smaller compile. Only the first
+// part keeps the package's bin targets, so only it compiles the package's
+// library a second time (for the bins); the others run `--lib` alone.
+// A test module that stays ungated compiles in every part, so the first part
+// runs every test it compiles and each other part runs the tests under its
+// own modules (`list`, which scripts/unit-test-parts.py writes with the
+// gates and checks against them): each test runs in one part.
+// The features leave test modules out and add no code. The plan fails when
+// one of them is in the package's default set, is forwarded by another of
+// its features, or is requested by a workspace dependency, and the lanes
+// self-test fails when a release workflow names one.
+export const UNIT_SPLIT_PACKAGES = [
+  { package: "meerkat-meta", parts: 3, split: "unit-split", part: "unit-part-", list: "ci/meerkat-meta-unit-parts.json" },
+];
 const HEAVY_ANCHOR = "meerkat-mob";
 
 // Hook-parity rows (see the header). Every row runs on the hook's test-thread
@@ -539,6 +633,30 @@ export const FEATURE_UNIT_SUITES = [
   { package: "meerkat-session", id: "compaction", features: ["session-compaction"] },
   { package: "meerkat-auth-core", id: "cloud", features: ["aws-sigv4", "gcp-auth", "azure-ad"] },
   { package: "meerkat-anthropic", id: "cloud", features: ["bedrock", "vertex", "foundry"] },
+  // The schema tests (emit.rs, a module behind `schema`, and the schema rows
+  // of wire/config.rs, wire/live.rs, wire/mob.rs and wire/result.rs) compile
+  // only under `schema`, which the package's own unit row leaves off. Without
+  // this row they ran only where another member of the same build turned the
+  // feature on (nightly's workspace unit lane), never in the rows of a change
+  // to meerkat-contracts itself.
+  { package: "meerkat-contracts", id: "schema", features: ["schema"] },
+  // Three packages whose unit tests behind a non-default feature no row
+  // built by name: meerkat-schedule's schema test (types.rs, schema_tests),
+  // meerkat-workgraph's (types.rs, the manual work item schema) and
+  // meerkat-store's SQLite stores (sqlite_store.rs and
+  // schedule_sqlite_store.rs, 104 tests on 2026-11-29). Each package's own
+  // unit row leaves the feature off, so these tests ran only where Cargo's
+  // feature unification turned it on for the packed row the package sat in,
+  // through another member of that row: in most plans, not in the package's
+  // own pull request, and for schedule and workgraph not in a
+  // whole-workspace push. A repacking moved them in and out with every plan
+  // key equal (UNIT_ROWS_APART took them out of several single-package
+  // pushes). Each suite builds its package under the feature by name and
+  // runs the whole lib under it, so the package's other lib tests run a
+  // second time there.
+  { package: "meerkat-schedule", id: "schema", features: ["schema"] },
+  { package: "meerkat-workgraph", id: "schema", features: ["schema"] },
+  { package: "meerkat-store", id: "sqlite", features: ["sqlite"] },
   { package: "meerkat-mob", id: "openai-live", features: ["experimental-gpt-live", "schema"] },
   { package: "meerkat-mob-mcp", id: "openai-live", features: ["experimental-gpt-live-gate0-harness"] },
   { package: "meerkat-rpc", id: "openai-live", features: ["experimental-gpt-live"] },
@@ -2076,15 +2194,171 @@ function packShards(pkgs, weights, maxShards, model = null) {
     .sort((a, b) => b.estimated_cost - a.estimated_cost || a.name.localeCompare(b.name));
 }
 
-// The packed unit rows with each UNIT_ROWS_APART pair apart: a row holding
-// both becomes the row without `apart` and a row of `apart` alone.
+// The members of a UNIT_ROWS_APART rule: `builds` itself and every package
+// other than `keep` whose unit lane's build closure holds `builds` (a
+// package's closure does not hold the package).
+function unitRowsApartMembers(rule, names, closures) {
+  return names.filter((name) => name !== rule.keep && (name === rule.builds || closures.get(name)?.has(rule.builds)));
+}
+
+// A UNIT_ROWS_APART rule names two workspace packages, and `keep`'s own unit
+// build does not compile `builds`: if it did, `builds` would compile beside
+// `keep`'s unit test in every row, and keeping the members out of that row
+// would guard nothing while the plan still looked guarded.
+export function checkUnitRowsApart(names, closures) {
+  for (const rule of UNIT_ROWS_APART) {
+    for (const name of [rule.keep, rule.builds]) {
+      if (!names.includes(name)) throw new Error(`UNIT_ROWS_APART names unknown package ${name}`);
+    }
+    if (closures.get(rule.keep)?.has(rule.builds)) {
+      throw new Error(
+        `UNIT_ROWS_APART: ${rule.keep}'s own unit build compiles ${rule.builds}, so keeping other packages out of its row guards nothing`,
+      );
+    }
+  }
+}
+
+// The packed unit rows with each UNIT_ROWS_APART rule applied: a row holding
+// `keep` and members that build `builds` becomes the row without them and
+// the members' own row (one row while it models under the packing cap: they
+// all build `builds`, once together).
 function unitRowsApart(shards, weights, model) {
   return shards.flatMap((shard) => {
-    const rule = UNIT_ROWS_APART.find(({ keep, apart }) => shard.packages.includes(keep) && shard.packages.includes(apart));
-    if (!rule) return [shard];
-    const rest = shard.packages.filter((name) => name !== rule.apart);
-    return [...unitRowsApart(packShards(rest, weights, 1, model), weights, model), ...packShards([rule.apart], weights, 1, model)];
+    for (const rule of UNIT_ROWS_APART) {
+      if (!shard.packages.includes(rule.keep)) continue;
+      const apart = unitRowsApartMembers(rule, shard.packages, model.closures);
+      if (apart.length === 0) continue;
+      const rest = shard.packages.filter((name) => !apart.includes(name));
+      return [
+        ...unitRowsApart(packShards(rest, weights, 1, model), weights, model),
+        ...packWithinBudget(apart, weights, 1, model),
+      ];
+    }
+    return [shard];
   });
+}
+
+// A unit row's package flags with more features of its one package: joined
+// to the row's own `--features` list, or added as one.
+function withRowFeatures(flags, features) {
+  const tokens = flags.split(/\s+/).filter(Boolean);
+  const at = tokens.indexOf("--features");
+  if (at < 0) return [...tokens, "--features", features.join(",")].join(" ");
+  tokens[at + 1] = [...tokens[at + 1].split(",").filter(Boolean), ...features].join(",");
+  return tokens.join(" ");
+}
+
+// The unit rows with each UNIT_SPLIT_PACKAGES package in parts: a packed row
+// holding one becomes the row without it and its part rows; a row of the
+// package alone (its own row, or one of its feature suites) becomes its part
+// rows. A part row is the row with `--features <split>,<part>k` added; its
+// name holds no slash (see partitionRows). `unit_part` is the part's number:
+// the rows after the first leave the package's bin targets to the first.
+function unitRowsSplit(rows, weights, model) {
+  return rows.flatMap((row) => {
+    const split = UNIT_SPLIT_PACKAGES.find((entry) => row.packages.includes(entry.package));
+    if (!split) return [row];
+    if (row.packages.length > 1) {
+      const rest = row.packages.filter((name) => name !== split.package);
+      return [
+        ...unitRowsSplit(packShards(rest, weights, 1, model), weights, model),
+        ...unitRowsSplit(packShards([split.package], weights, 1, model), weights, model),
+      ];
+    }
+    if (row.partition) throw new Error(`unit row ${row.name} is partitioned and split: ${split.package} is in both lists`);
+    return Array.from({ length: split.parts }, (_, index) => {
+      const features = [split.split, `${split.part}${index + 1}`];
+      const own = unitPartFilter(split, index + 1);
+      const filter = own && row.filter ? `(${row.filter}) and (${own})` : own ?? row.filter;
+      return {
+        ...row,
+        name: `${row.name} part ${index + 1} of ${split.parts}`,
+        package_flags: withRowFeatures(row.package_flags, features),
+        ...(row.features ? { features: [...row.features, ...features] } : {}),
+        ...(filter ? { filter } : {}),
+        unit_part: index + 1,
+      };
+    });
+  });
+}
+
+// A split package's part list (its `list` file, written and checked by
+// scripts/unit-test-parts.py): the module paths of the unit-test modules
+// gated to each part. It must describe the split the planner runs.
+const unitPartLists = new Map();
+export function unitPartList(split) {
+  if (!unitPartLists.has(split.package)) {
+    const list = JSON.parse(readFileSync(resolve(root, split.list), "utf8"));
+    const said = [list.package, list.split_feature, list.part_feature_prefix, list.parts];
+    const planned = [split.package, split.split, split.part, split.parts];
+    if (JSON.stringify(said) !== JSON.stringify(planned)) {
+      throw new Error(`${split.list} describes ${JSON.stringify(said)}; the planner splits ${JSON.stringify(planned)}`);
+    }
+    const parts = Array.from({ length: split.parts }, (_, index) => String(index + 1));
+    if (JSON.stringify(Object.keys(list.modules ?? {})) !== JSON.stringify(parts)) {
+      throw new Error(`${split.list} must list modules for exactly the parts ${parts.join(", ")}`);
+    }
+    const seen = new Set();
+    for (const part of parts) {
+      const modules = list.modules[part];
+      if (!Array.isArray(modules) || modules.length === 0) throw new Error(`${split.list} lists no module for part ${part}`);
+      for (const module of modules) {
+        if (typeof module !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$/.test(module)) {
+          throw new Error(`${split.list} part ${part} holds ${JSON.stringify(module)}, which is not a module path`);
+        }
+        if (seen.has(module)) throw new Error(`${split.list} lists ${module} twice`);
+        seen.add(module);
+      }
+    }
+    unitPartLists.set(split.package, list);
+  }
+  return unitPartLists.get(split.package);
+}
+
+// The tests a part row runs. An ungated test module compiles in every part,
+// so its tests would run once per part: the first part runs every test it
+// compiles (its own modules and everything ungated, no filter), and each
+// other part runs the tests under its own modules only. Together the parts
+// run each unit test once.
+function unitPartFilter(split, part) {
+  if (part === 1) return null;
+  return `test(/^(${unitPartList(split).modules[String(part)].join("|")})::/)`;
+}
+
+// A split package's features leave test modules out of a test build and must
+// reach no other build: the package declares exactly `split` and `part1` to
+// `part<parts>`, none of them in its default set or forwarded by another
+// feature, and no workspace package requests one through a dependency.
+export function checkUnitSplitPackages(byName, packages) {
+  for (const split of UNIT_SPLIT_PACKAGES) {
+    const pkg = byName.get(split.package);
+    if (!pkg) throw new Error(`unit split names unknown package ${split.package}`);
+    if (!Number.isInteger(split.parts) || split.parts < 2) throw new Error(`unit split of ${split.package} needs at least two parts`);
+    const wanted = [split.split, ...Array.from({ length: split.parts }, (_, index) => `${split.part}${index + 1}`)];
+    const declared = Object.keys(pkg.features).filter((feature) => feature === split.split || feature.startsWith(split.part));
+    if (declared.sort().join(",") !== [...wanted].sort().join(",")) {
+      throw new Error(`unit split of ${split.package} needs exactly the features ${wanted.join(", ")}; the package declares ${declared.join(", ") || "none of them"}`);
+    }
+    const names = new Set(wanted);
+    for (const [feature, enables] of Object.entries(pkg.features)) {
+      if (names.has(feature)) {
+        if (enables.length > 0) throw new Error(`${split.package} feature ${feature} must enable nothing (it only leaves test modules out); it enables ${enables.join(", ")}`);
+        continue;
+      }
+      const forwarded = enables.filter((entry) => names.has(entry));
+      if (forwarded.length > 0) {
+        throw new Error(`${split.package} feature ${feature} enables ${forwarded.join(", ")}: a unit split feature is named by a unit row only${feature === "default" ? ", never by the default set" : ""}`);
+      }
+    }
+    for (const other of packages) {
+      for (const dep of other.dependencies) {
+        const requested = dep.name === split.package ? (dep.features ?? []).filter((feature) => names.has(feature)) : [];
+        if (requested.length > 0) {
+          throw new Error(`${other.name} requests ${split.package}/${requested.join(",")} through a dependency: a unit split feature is named by a unit row only`);
+        }
+      }
+    }
+  }
 }
 
 // The lane script's kind(lib) lane: the one a plan without a lib row leaves
@@ -2698,7 +2972,13 @@ function plan(args) {
     }]),
   );
   result.pr_unit_budget_minutes = PR_UNIT_BUDGET_MINUTES;
-  const featureSuites = FEATURE_UNIT_SUITES.map((suite) => {
+  // Each UNIT_ROWS_APART rule with the packages it keeps out of `keep`'s
+  // row, from this workspace's graph.
+  checkUnitRowsApart(allNames, closures);
+  result.unit_rows_apart = UNIT_ROWS_APART.map((rule) => ({ ...rule, apart: unitRowsApartMembers(rule, allNames, closures).sort() }));
+  checkUnitSplitPackages(byName, packages);
+  // A split package's suites are rows of its parts (UNIT_SPLIT_PACKAGES).
+  const featureSuites = unitRowsSplit(FEATURE_UNIT_SUITES.map((suite) => {
     const pkg = byName.get(suite.package);
     if (!pkg) throw new Error(`feature unit suite names unknown package ${suite.package}`);
     for (const feature of suite.features) {
@@ -2726,7 +3006,7 @@ function plan(args) {
     };
     // A suite names its product; a product's suite runs on its test stack.
     return withProduct(row, productOf.get(suite.package) ?? CORE);
-  });
+  }), weights, model);
   // What a pull-request plan leaves to the push (see the header); the push
   // itself runs everything, and a release projection keeps its own plan.
   const deferToPush = args.event === "pull_request" && !releaseProjection;
@@ -2768,9 +3048,19 @@ function plan(args) {
       if (!Number.isInteger(lane.partitions) || lane.partitions < 2) {
         throw new Error(`partitioned unit lane ${lane.package} needs at least two partitions`);
       }
+      if (lane.budgetMinutes !== undefined && !(Number.isFinite(lane.budgetMinutes) && lane.budgetMinutes > PR_UNIT_BUDGET_MINUTES)) {
+        throw new Error(`partitioned unit lane ${lane.package}: budgetMinutes must be a number above the ${PR_UNIT_BUDGET_MINUTES} min packing cap`);
+      }
       return [lane.package, lane.partitions];
     }),
   );
+  // A partitioned lane's own model cap; every other row has the packing cap.
+  const unitLaneBudgets = new Map(
+    PARTITIONED_UNIT_PACKAGES.filter((lane) => lane.budgetMinutes !== undefined).map((lane) => [lane.package, lane.budgetMinutes]),
+  );
+  const unitRowBudget = (row) =>
+    (row.partition !== undefined ? unitLaneBudgets.get(row.packages[0]) : undefined) ?? PR_UNIT_BUDGET_MINUTES;
+  result.pr_unit_lane_budget_minutes = Object.fromEntries(unitLaneBudgets);
 
   if (releaseProjection) {
     result.mode = RELEASE_PROJECTION_MODE;
@@ -2956,16 +3246,17 @@ function plan(args) {
     );
     result.unit_shards = [
       ...byProduct(result.unit_packages.filter((name) => !soloUnits.includes(name))).flatMap(([product, names]) =>
-        unitRowsApart(packWithinBudget(names, weights, Math.max(1, shardCap - soloUnits.length), model), weights, model).map((shard) => withProduct(shard, product)),
+        unitRowsSplit(unitRowsApart(packWithinBudget(names, weights, Math.max(1, shardCap - soloUnits.length), model), weights, model), weights, model).map((shard) => withProduct(shard, product)),
       ),
       ...soloUnits.flatMap((name) =>
         partitionRows(withProduct(packShards([name], weights, 1, model)[0], productOf.get(name)), partitionedUnits.get(name)),
       ),
     ];
     for (const shard of result.unit_shards) {
-      if (shard.estimated_minutes > PR_UNIT_BUDGET_MINUTES) {
+      const budget = unitRowBudget(shard);
+      if (shard.estimated_minutes > budget) {
         throw new Error(
-          `internal error: pull-request unit lane ${shard.name} models ${shard.estimated_minutes} min, over the ${PR_UNIT_BUDGET_MINUTES} min budget`,
+          `internal error: pull-request unit lane ${shard.name} models ${shard.estimated_minutes} min, over the ${budget} min budget`,
         );
       }
     }
@@ -2982,7 +3273,7 @@ function plan(args) {
       ...(unitOnMain ? result.unit_shards : []),
       ...byProduct(mainUnitScope.filter((name) => !archivedPackages.has(name) && !unitOnMainPackages.has(name))).flatMap(
         ([product, names]) =>
-          unitRowsApart(packShards(names, weights, product === CORE ? args.workspaceShards : Math.min(PRODUCT_MAIN_UNIT_SHARDS, names.length), model), weights, model)
+          unitRowsSplit(unitRowsApart(packShards(names, weights, product === CORE ? args.workspaceShards : Math.min(PRODUCT_MAIN_UNIT_SHARDS, names.length), model), weights, model), weights, model)
             .map((shard) => withProduct(shard, product)),
       ),
     ];
@@ -3268,7 +3559,7 @@ function plan(args) {
       throw new Error(`release-projection unit package ${RELEASE_PROJECTION_UNIT_PACKAGE} is not a workspace package`);
     }
     result.unit_packages = [...new Set([...result.reader_packages, RELEASE_PROJECTION_UNIT_PACKAGE])].sort();
-    result.unit_shards = packWithinBudget(result.unit_packages, weights, args.maxShards, model);
+    result.unit_shards = unitRowsSplit(packWithinBudget(result.unit_packages, weights, args.maxShards, model), weights, model);
   }
   result.test_scope = [...new Set([...result.closure, ...result.reader_packages])].sort();
   result.reader_rows = readerRows({
@@ -3369,10 +3660,12 @@ function plan(args) {
   // Cargo refuses --lib when no package of a run has a library (rkat and
   // surface-build-fixtures are binaries only), so a row names only the
   // kinds its packages have. Its package flags carry its members' test
-  // features (a feature suite's already do).
+  // features (a feature suite's already do). A split package's parts after
+  // the first run its lib tests alone (UNIT_SPLIT_PACKAGES).
   for (const key of ["unit_shards", "unit_feature_shards", "main_unit_shards", "main_feature_unit_shards"]) {
     result[key] = result[key].map((row) => {
-      const flags = targetFlags(row.packages.map((name) => byName.get(name)), { tests: false });
+      const flags = targetFlags(row.packages.map((name) => byName.get(name)), { tests: false })
+        .filter((flag) => !(row.unit_part > 1 && flag === "--bins"));
       if (flags.length === 0) throw new Error(`unit row ${row.name} has no lib or bin target`);
       return { ...row, package_flags: withTestFeatures(row.package_flags, byName), targets: flags.join(" ") };
     });

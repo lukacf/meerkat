@@ -1218,6 +1218,7 @@ fn mob_agent_owner_key_parts(owner_id: &str) -> Option<(&str, &str)> {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
@@ -1408,6 +1409,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod committed_read_tests {
     //! The roster-miss member resolution of a member whose run holds a round

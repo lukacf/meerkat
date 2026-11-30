@@ -12,8 +12,11 @@
 #      boundary into workspace_runfiles for nested Cargo builds.
 #   3. scripts/check_bazel_module_lock_inputs.py
 #      Verifies MODULE.bazel.lock still matches the workspace files it
-#      recorded as crate_universe extension inputs (Cargo.lock and every
-#      member manifest). Offline and always runs: this is the class that
+#      recorded as crate_universe extension inputs (Cargo.lock, every
+#      member manifest, and the Bazel-only crate set's own Cargo lockfile,
+#      tools/bazel/meerkat_live_crates.Cargo.lock), and that every crate
+#      repository MODULE.bazel declares names such a lockfile. Offline and
+#      always runs: this is the class that
 #      broke every BuildBuddy release-binary lane in 0.8.22, when a
 #      one-line Cargo.lock heal landed without a module-lock refresh.
 #   4. scripts/check-bazel-release-features.py

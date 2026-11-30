@@ -8,11 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{Duration, Utc};
 use meerkat_core::types::ToolCallView;
 use meerkat_core::{AgentToolDispatcher, SessionId, ToolDispatchContext};
 use serde_json::{Value, json};
 
-use crate::types::WorkOwnerKey;
+use crate::types::{ObserveReadinessRequest, WorkOwnerKey};
 use crate::{
     AttentionTargetRealmResolver, CreateWorkItemRequest, MemoryWorkGraphStore,
     SqliteWorkGraphStore, WorkGraphError, WorkGraphService, WorkGraphStore, WorkGraphToolSurface,
@@ -112,6 +113,8 @@ fn told(event: &Value) -> (String, String, String) {
 /// The scene every row reads, with its facts by name.
 struct Scene {
     surface: WorkGraphToolSurface,
+    /// The host's own service value, bound to no caller.
+    service: WorkGraphService,
     a_item: String,
     b_item: String,
     plain_item: String,
@@ -212,6 +215,7 @@ async fn scene(sqlite: bool) -> Scene {
 
     Scene {
         surface,
+        service,
         a_item,
         b_item,
         plain_item: item_id(&created_plain),
@@ -445,6 +449,140 @@ async fn a_claim_under_a_bound_caller_keeps_the_owner_the_call_names() {
             claim["actor"],
             key_json(&member("a")),
             "sqlite={sqlite}: the claim's event names the bound caller as its actor: {claim}"
+        );
+    }
+}
+
+/// An event a store builds inside its own transaction names the bound caller
+/// as every other event does: the parent that a failed child ends when a
+/// member's call reaches it, and the readiness observation of a service
+/// value the host bound to a caller.
+#[tokio::test]
+async fn an_event_the_store_builds_names_the_bound_caller() {
+    for sqlite in [false, true] {
+        let scene = scene(sqlite).await;
+        let b = key_json(&member("b"));
+
+        // a's parent takes a child's failure as its own; b's child of it fails.
+        let parent = call(
+            &scene.surface,
+            Some(SESSION_A),
+            "workgraph_create",
+            json!({ "title": "a's parent", "failed_child_join_policy": "propagate" }),
+        )
+        .await;
+        let parent_id = item_id(&parent);
+        let child = call(
+            &scene.surface,
+            Some(SESSION_B),
+            "workgraph_create",
+            json!({ "title": "b's child" }),
+        )
+        .await;
+        let child_id = item_id(&child);
+        call(
+            &scene.surface,
+            Some(SESSION_B),
+            "workgraph_link",
+            json!({ "kind": "parent", "from_id": child_id, "to_id": parent_id }),
+        )
+        .await;
+        let child_now = call(
+            &scene.surface,
+            Some(SESSION_B),
+            "workgraph_get",
+            json!({ "id": child_id }),
+        )
+        .await;
+        call(
+            &scene.surface,
+            Some(SESSION_B),
+            "workgraph_close",
+            json!({
+                "id": child_id,
+                "expected_revision": revision(&child_now),
+                "status": "failed",
+            }),
+        )
+        .await;
+        let parent_now = call(
+            &scene.surface,
+            Some(SESSION_B),
+            "workgraph_get",
+            json!({ "id": parent_id }),
+        )
+        .await;
+        let ended = call(
+            &scene.surface,
+            Some(SESSION_B),
+            "workgraph_claim",
+            json!({
+                "id": parent_id,
+                "expected_revision": revision(&parent_now),
+                "owner": { "key": b },
+            }),
+        )
+        .await;
+        assert_eq!(
+            ended["item"]["status"],
+            json!("failed"),
+            "sqlite={sqlite}: the failed child ends its parent: {ended}"
+        );
+
+        // The host observes a time-gated item's readiness as `b`.
+        let observed_at = Utc::now() + Duration::hours(1);
+        let gated = scene
+            .service
+            .create(CreateWorkItemRequest {
+                title: "a time-gated item".to_string(),
+                not_before: Some(observed_at),
+                ..Default::default()
+            })
+            .await
+            .expect("the host's time-gated item");
+        scene
+            .service
+            .for_caller(member("b"))
+            .await
+            .expect("a service value bound to b")
+            .observe_readiness(ObserveReadinessRequest {
+                id: gated.id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: gated.revision,
+                observed_at,
+            })
+            .await
+            .expect("the readiness observation");
+
+        let events = events_of(&call(&scene.surface, None, "workgraph_events", json!({})).await);
+        let told_all = || events.iter().map(told).collect::<Vec<_>>();
+        let ending = events
+            .iter()
+            .rev()
+            .find(|event| event["item_id"].as_str() == Some(parent_id.as_str()))
+            .unwrap_or_else(|| panic!("sqlite={sqlite}: the parent has events: {:?}", told_all()));
+        assert_eq!(
+            ending["payload"]["item"]["status"],
+            json!("failed"),
+            "sqlite={sqlite}: the parent's last event is its end: {ending}"
+        );
+        assert_eq!(
+            ending["actor"], b,
+            "sqlite={sqlite}: the parent's end names the caller whose call reached it: {ending}"
+        );
+        let observation = events
+            .iter()
+            .find(|event| event["kind"] == json!("readiness_observed"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "sqlite={sqlite}: the observation wrote an event: {:?}",
+                    told_all()
+                )
+            });
+        assert_eq!(
+            observation["actor"], b,
+            "sqlite={sqlite}: the observation names the bound caller: {observation}"
         );
     }
 }

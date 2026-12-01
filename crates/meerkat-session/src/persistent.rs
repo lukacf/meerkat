@@ -55624,19 +55624,24 @@ mod tests {
         );
     }
 
-    /// An archive that leaves early because it converged a terminal an
-    /// earlier attempt left pending (it answers not found and realizes no
-    /// archive of its own) still runs the step that ends the archived
-    /// session's background work: the earlier attempt may have stopped
-    /// before it asked. The rig is the one of the row above (a retired
-    /// runtime with a pending directed terminal and no live session), with
-    /// a builder that records what it is asked.
+    /// An archive that starts from a runtime an earlier stop already retired,
+    /// with that stop's terminal still unpublished, converges the terminal,
+    /// answers not found (the duplicate-archive contract) and still asks the
+    /// builder to end the session's background work, once. A first attempt
+    /// that cannot publish the terminal archives nothing and asks nothing.
+    /// The rig is the one of the row above (a retired runtime with a pending
+    /// directed terminal and no live session), with a builder that records
+    /// what it is asked.
     ///
-    /// What it shows: the step is called on that early return, for that
-    /// session. What it does not: what a real job of the session does there
-    /// (the builder here records and ends nothing).
+    /// What it does NOT show: either of the archive's two early returns
+    /// ("found committed before"). With the step taken out of both, this
+    /// row stays green: the attempt here goes through the archive's ordinary
+    /// end, which turns its answer into not found. No row reaches those two
+    /// returns; that the step is called there is by reading only. Nor does
+    /// it show what a real job of the session does (the builder records and
+    /// ends nothing).
     #[tokio::test]
-    async fn an_archive_that_converges_an_earlier_attempts_terminal_asks_for_the_background_work() {
+    async fn an_archive_of_a_runtime_retired_before_it_asks_for_the_background_work() {
         struct InvalidReceiptArchiveTerminalPublisher;
 
         #[async_trait::async_trait]
@@ -55809,7 +55814,7 @@ mod tests {
         assert_eq!(
             asked_sessions(&asked),
             vec![id],
-            "the early return asks for the session's background work, once"
+            "the archive of the already retired runtime asks for the session's background work, once"
         );
     }
 

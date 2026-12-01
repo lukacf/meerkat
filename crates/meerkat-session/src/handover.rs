@@ -320,6 +320,40 @@ mod tests {
         assert_eq!(schema["required"], json!([]));
     }
 
+    /// The dispatcher's catalog is exactly its one tool, and it says so. A
+    /// gateway is exact only while every dispatcher it holds is, and a
+    /// session whose tools are not an exact catalog has no deferred tool
+    /// catalog (no `tool_catalog_search`, no `tool_catalog_load`). The
+    /// handover tool is composed into every session that can be compacted,
+    /// so it must not take the catalog from one.
+    #[test]
+    fn the_handover_dispatcher_keeps_a_gateway_that_holds_it_exact() {
+        let dispatcher = CompactionHandoverDispatcher::for_session(SessionId::new());
+        let capabilities = dispatcher.tool_catalog_capabilities();
+        assert!(
+            capabilities.exact_catalog,
+            "the dispatcher's catalog is its one tool"
+        );
+        assert!(!capabilities.may_require_catalog_control_plane);
+        let catalog = dispatcher.tool_catalog();
+        assert_eq!(
+            catalog
+                .iter()
+                .map(|entry| entry.tool.name.to_string())
+                .collect::<Vec<_>>(),
+            CompactionHandoverDispatcher::tool_names()
+        );
+
+        let gateway = meerkat_core::ToolGatewayBuilder::new()
+            .add_dispatcher(Arc::new(dispatcher))
+            .build()
+            .unwrap();
+        assert!(
+            gateway.tool_catalog_capabilities().exact_catalog,
+            "a gateway that holds only exact dispatchers and the handover tool is exact"
+        );
+    }
+
     #[tokio::test]
     async fn an_accepted_call_answers_the_fields_it_recorded_as_structured_data() {
         let outcome = dispatch(json!({

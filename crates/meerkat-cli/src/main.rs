@@ -25580,6 +25580,8 @@ mod tests {
     use tokio::sync::RwLock;
 
     mod committed_reads_tests;
+    #[cfg(feature = "session-store")]
+    mod schedule_into_unbuilt_session_rows;
 
     /// Only a revocation is reported as one; every other attempt says what
     /// it did, never that the grant is live.

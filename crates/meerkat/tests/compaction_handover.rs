@@ -856,7 +856,10 @@ mod tests {
 
         // The index time is the time of the compaction: every message one
         // compaction discarded is answered with one time, and the two
-        // compactions with two.
+        // compactions with two. The store keeps that time as the system
+        // clock gave it, to the nanosecond, and the row's two compactions
+        // are eight model turns apart: one time for both is a fault of the
+        // index, not a tie of the clock.
         let times_of = |by: usize| -> std::collections::BTreeSet<String> {
             answered
                 .iter()

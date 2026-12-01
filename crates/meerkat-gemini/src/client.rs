@@ -2427,6 +2427,9 @@ impl GeminiClient {
                                         // function with `STOP`, as it does a final
                                         // answer. A response that yielded a function
                                         // call is a tool round, and its stop says so.
+                                        // The counter is the response's: one candidate
+                                        // is requested (the request never sets
+                                        // `candidateCount`) and so one is read.
                                         Ok(StopReason::EndTurn) if tool_call_index > 0 => {
                                             LlmDoneOutcome::success(StopReason::ToolUse)
                                         }

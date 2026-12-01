@@ -310,7 +310,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   change), so one lost race no longer shows at the door: the operation is
   answered, and the other writer's change is kept. When another writer
   overtakes every one of the four attempts, they still answer the internal
-  error (`-32000`). Shown through the door on the in-memory store and on
+  error (`-32000`), and the overtaken write is not written. A resume that
+  ends so has already made its first write, the one that records its
+  caller as the sender (read from the door; no row shows it): the schedule
+  is still paused. Shown through the door on the in-memory store and on
   the SQLite store, with a second schedule service committing between the
   door's read and its write; not run with two gateway processes on one
   store.

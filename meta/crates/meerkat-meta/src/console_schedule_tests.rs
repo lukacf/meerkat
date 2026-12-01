@@ -3076,12 +3076,13 @@ async fn assert_the_overtaken_write_is_a_conflict(
 
 /// An update writes at the revision it read. Here another writer commits a
 /// change of the schedule between the schedule service's read and its
-/// commit, before every commit the update makes of the schedule, however
-/// many the service makes (the row does not count them), so the store
-/// refuses the update's write as made from a schedule that has been written
-/// since. The door answers the conflict it answers for a revision the
-/// schedule moved past, also when the other change was no new revision, and
-/// nothing of the update is written.
+/// commit, before every commit the update makes of the schedule, so the
+/// store refuses the update's write as made from a schedule that has been
+/// written since. The schedule service applies an update once, so that is
+/// one commit, and the row counts it: an update that loses one race answers
+/// the conflict. The door answers the conflict it answers for a revision
+/// the schedule moved past, also when the other change was no new revision,
+/// and nothing of the update is written.
 async fn an_update_another_writer_overtook_is_a_conflict(
     mob_id: &str,
     inner: Arc<dyn ScheduleStore>,
@@ -3108,6 +3109,12 @@ async fn an_update_another_writer_overtook_is_a_conflict(
     .await;
     assert_the_overtaken_write_is_a_conflict(&overtaking, &inner, &id, &read, meanwhile, &refused)
         .await;
+    assert_eq!(
+        overtaking.others_commits(),
+        1,
+        "the update made one commit of the schedule, and that one was overtaken: an update that \
+         loses one race answers the conflict"
+    );
     fixture.stop().await;
     Ok(())
 }
@@ -3159,9 +3166,9 @@ async fn sqlite_an_update_overtaken_by_a_rename_is_a_conflict() -> TestResult {
 /// A resume records its caller as the sender at the revision it read, and
 /// only then resumes. Here another writer commits a change of the schedule
 /// between the schedule service's read and its commit of that first write,
-/// before every commit that write makes of the schedule: the door answers
-/// the conflict, the schedule stays paused and nothing of the resume is
-/// written.
+/// before every commit that write makes of the schedule (one, counted): the
+/// door answers the conflict, the schedule stays paused and nothing of the
+/// resume is written.
 async fn a_resume_another_writer_overtook_is_a_conflict(
     mob_id: &str,
     inner: Arc<dyn ScheduleStore>,
@@ -3205,6 +3212,12 @@ async fn a_resume_another_writer_overtook_is_a_conflict(
         overtaken.0.phase,
         meerkat::SchedulePhase::Paused,
         "the schedule is still paused"
+    );
+    assert_eq!(
+        overtaking.others_commits(),
+        1,
+        "the resume's first write made one commit of the schedule, and that one was overtaken: \
+         a first write that loses one race answers the conflict"
     );
     fixture.stop().await;
     Ok(())
@@ -3381,7 +3394,7 @@ async fn overtaken_as_it_is(
 /// renames the schedule between the service's read and its commit, once.
 /// The door answers the operation, made on the schedule that writer left:
 /// the store keeps the rename, and the answer of a pause and of a resume
-/// names it (a delete's answer names no schedule).
+/// names it (a delete's answer carries no name).
 async fn an_operation_overtaken_once_acts_on_what_the_other_writer_left(
     mob_id: &str,
     inner: Arc<dyn ScheduleStore>,
@@ -3415,6 +3428,10 @@ async fn an_operation_overtaken_once_acts_on_what_the_other_writer_left(
         }
         AsItIs::Delete => {
             assert_eq!(answer["result"]["deleted"], json!(true), "{answer:#?}");
+            assert!(
+                answer["result"]["name"].is_null(),
+                "a delete's answer carries no name: {answer:#?}"
+            );
             assert_eq!(now.0.phase, meerkat::SchedulePhase::Deleted);
         }
         AsItIs::Resume => {

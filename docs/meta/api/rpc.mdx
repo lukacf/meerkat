@@ -4,7 +4,7 @@ description: "JSON-RPC 2.0 protocol for Meta runtime operations: gating, memory,
 icon: "plug"
 ---
 
-*Mirrored from Meerkat Meta main at [0c705d060915](https://github.com/lukacf/meerkat/commit/0c705d0609159b4a4c20a9e5ed124a7605dde97a) on 2026-11-30; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [99a2e577d873](https://github.com/lukacf/meerkat/commit/99a2e577d8731df4bf322fdda8a4c72294b253a6) on 2026-12-01; Meta version 0.9.19 at that commit.*
 
 Meta exposes its operational API over JSON-RPC 2.0. SDK gateways use JSON lines over stdio, while the embedded console uses `POST /console/rpc` for console-specific methods and explicitly implemented runtime operations. The HTTP dispatcher is not a general stdio passthrough; check `meta/capabilities` on the surface you use.
 
@@ -400,6 +400,55 @@ unwire and send across mobs (`meta/cross_mob/wire`, `meta/cross_mob/unwire`,
 `meta/cross_mob/send`, `meta/cross_mob/wire_local`,
 `meta/cross_mob/unwire_local`) act on the member of the mob the request
 names.
+
+A `meta/cross_mob/send` to a mob on another gateway travels as one request
+on that gateway's control channel, and one such request carries at most
+65,536 bytes: the content together with the member and mob ids. A send
+that does not fit answers `-32602` with
+`{"kind": "request_too_large", "limit_bytes": 65536, "actual_bytes": N}`,
+where `actual_bytes` is the size of the request as it would have been
+written. It is judged before anything is written to the other gateway:
+nothing was sent, nothing is cut to fit, and the same content is refused
+again, so send less or send it in parts. A send to a mob of the same gateway
+has no such frame. The gateway's own request line on stdin has no size
+limit: a large request is read whole, and for a send to another gateway this
+answer is where its size is judged.
+
+**A report from another mob.** A message `meta/cross_mob/send` (or a peer
+gateway's `inject` request) delivers to a member arrives with the receiving
+host's own word on where it came from. The member's model reads a host row
+right before the message, `Report from another mob` or `Report from an
+unverified source`, in the injected-context transcript role, which no
+sender's content takes: a reader of the transcript tells the host's row from
+a sender's text by that role. To the member's model the row is text before
+the content, and a sender's content can begin with the same words: the line
+a model reads is not proof of the source. Nothing in the product reads that
+line, or the content, as the source: the source is the fact the host holds,
+told in the event. Every reader of the member's events gets one agent
+event, `cross_mob_report_received`, with `payload.source`: `{"kind": "mob"}`
+or `{"kind": "unknown", "cause": ...}`. The report names its source's kind,
+not its id: neither the row nor the event names the sending mob or member,
+and both are the same bytes whichever mob sent the message. The host
+establishes the source from its own facts and reads nothing a request says
+about it: a send between two mobs of one process is a mob's, and a peer
+gateway's delivery is a mob's when exactly one contact of the receiving
+host's contact directory pins the key the caller's request verified under.
+Otherwise the source is unknown, with the cause `caller_not_verified` (the
+listener verified no caller key), `key_not_pinned`,
+`key_pinned_by_many_contacts` or `contact_names_no_mob`, and the message is
+delivered all the same. The sender's answer does not change and does not say
+which it was. A member that runs autonomously takes no host row (its
+delivery has no place for one): its model reads the message alone, and the
+event, which its readers still get, is the host's only word on the source.
+The event is a notice: a host that drains no events can drop it.
+
+A member that is no durable identity takes an image through these two doors
+only when its model does, as for `meta/send_message`: `meta/cross_mob/send`
+refuses with `-32602` and the direct send's words, and a peer gateway's
+listener with the control error code `mob_error` and the same words.
+`meta/cross_mob/send` judges the sender first: a request it refuses for its
+sending member is answered that refusal, and nothing about the remote
+member.
 
 What six of these methods record for the Console is kept per mob too:
 `meta/interact` and `meta/send_message` reserve an interaction and record
@@ -1092,6 +1141,7 @@ not establish that no identities are registered.
 | `meta/respawn_member` | `{member_id}` | acceptance acknowledgement; identity-first: resets the identity like `meta/reset` (a fresh session at a new generation); a side chat is refused (`-32602`, `side_chat_restart_refused`; see `meta/fork_member` below) |
 | `meta/reload_member` | `{member_id}` | `{reloaded, disposition, session_id?, generation?, identity, identity_first}`; non-destructive cold reload, same bound session and generation (identity-first only). A session bridge without Core's registration reload falls back to retiring the member and waking it onto the same session at a new generation; Core's retirement ends the member's wiring, so Meta then wires the identity's managed edges again, bounded, and a re-wire that fails is logged and the next reconcile retries it |
 | `meta/member_health` | `{member_id}` | `MemberHealthReport`: lifecycle state, materialization in flight, last delivery error class, actor-loop verdict and open `stall_id`; in-process reads only, so it answers during an actor stall |
+| `meta/mob_status` (Console only) | `{members?: string[]}` | for the members of one mob, each member's work in flight, the deliveries parked behind its admission and its health class, with the limit that bounds the parked deliveries; see [`meta/mob_status`](#meta%2Fmob_status-console) |
 | `meta/reconcile_edges` | none | `UnifiedRuntimeReconcileEdgesReport`; the definition's wiring leaves out every member exempt from it, a Console side chat among them, and a host's own edge discovery policy is never handed one |
 | `meta/rediscover` (SDK/stdin only) | none | `RediscoverReport`, or `{status: "no_discovery_configured"}` |
 | `meta/reconcile_identity` (SDK/stdin only) | none | `{outcomes: {identity: {outcome, ...}}, managed_edges}` (identity-first runtimes only). `outcome` is `created` (with `agent_runtime_id` and `session_id`: the identity was seated, or created by a held pass, on a fresh session; `replaced_session_id` is always `null`), `resumed` (with `agent_runtime_id` and `session_id`: the identity is bound to its own committed session), `dormant`, or `refused` with an `error` object: the `code`, `message` and `data` the same refusal answers as a JSON-RPC error |
@@ -1106,6 +1156,76 @@ so it cannot be continued; a conversation a human continues is a side chat
 source the console's visibility policy hides as unknown (`-32001`,
 `data.kind` `identity_hidden_by_policy`) before its conversation is read, as
 `meta/fork_member` does.
+
+### `meta/mob_status` (Console)
+
+One read of the members of one mob: for each member the work it has in
+flight, the deliveries parked behind its admission and its health class,
+beside the limit that bounds the parked deliveries. Served on
+`POST /console/rpc` only, per mob: `mob_id` selects a mob the caller may
+address, as on every Console method served per mob, and a mob the gateway
+does not serve to the caller is refused like an id no mob has. Reading the
+facts enters no actor queue, reads no session and wakes no member.
+
+| Param | Type | Required | Description |
+|-------|------|----------|-------------|
+| `members` | `string[]` | no | The members to answer, at most 256 names. Without it, or with `null`, the answer lists the members the caller may view, by the rule of `meta/list_members`. An empty list names no member and is answered no row |
+
+```json
+{
+  "view": "may_be_incomplete",
+  "limits": { "member_admission_lane_capacity": 256 },
+  "members": [
+    {
+      "identity": "router",
+      "answer": "facts",
+      "in_flight_work": { "state": "observed", "value": 0 },
+      "admission_parked": { "state": "observed", "value": 0 },
+      "health": { "state": "observed", "value": "healthy" }
+    },
+    { "identity": "delivery", "answer": "hidden" }
+  ]
+}
+```
+
+- `answer` is `facts`, `hidden` or `unknown`. A caller who is not an access
+  administrator reads `hidden` for every named member it is shown no member
+  under: the row holds the name and nothing else, and it is the same row
+  whether the access rules refuse the caller that name, the member is
+  private to another person, or no member holds the name. Only an access
+  administrator, who is shown every member, reads `unknown`, for a name no
+  member holds. A member private to another person is on no list. A request
+  that names no member has no `hidden` or `unknown` row.
+- Each fact is `{"state": "observed", "value": ...}` or
+  `{"state": "not_observed", "cause": ...}`. An observed `0` is a zero; a
+  fact that was not read is never spelled as one. The one cause is
+  `never_observed`: the mob records a running member's work in flight and
+  health class when the member's status is read (`meta/member_status`), and
+  holds none for this member yet; both facts are then as fresh as that last
+  read. A member that is seated and not running needs no such read: it reads
+  `observed`, with no work in flight and `healthy`. `admission_parked` is
+  read as the request is answered. Each row is its own reading, taken after
+  the members are listed: a member retired between the listing and its row
+  still has a row, and in that narrow window its work in flight and health
+  read `not_observed` with `never_observed`.
+- `in_flight_work` is the count `meta/member_status` reports as
+  `progress.in_flight_work`: the member's open run, its pending tool calls
+  and its pending operations. `health` is `healthy`, `degraded`, `wedged` or
+  `unknown`. `admission_parked` is the number of deliveries waiting behind
+  the member's admission; a delivery past
+  `limits.member_admission_lane_capacity` is refused with
+  `mob_member_admission_backlog_full`.
+- `view` is `complete` for an access administrator and `may_be_incomplete`
+  for every other caller, the operator of a console with no access rules
+  included: that operator is still kept out of a member private to a person.
+  It states the caller's standing, not what the mob holds: such a caller
+  reads `may_be_incomplete` whether or not a member was left out. An
+  administrator reads `complete` only where it was counted: the answer holds
+  a row for every roster entry the read found, or for every name the request
+  names. It reads `may_be_incomplete` when the listing left an entry out: a
+  roster entry that is a generated runtime id other than its identity's
+  current one, or an entry whose binding could not be read. The answer
+  carries no count of members left out and no total over members.
 
 ### `meta/fork_member` (Console)
 
@@ -2183,12 +2303,12 @@ first limit. Four limits:
   owner is not read.
 - The refusal is this family's. A Rust host that calls Core's
   `archive_identity` or `remove_identity` itself is not refused, and there
-  the mobs the agent created are lost. When the agent is archived or
-  removed at the host's next start, each of those mobs is removed with its
-  store, and unarchiving the agent does not bring them back. When an
-  archived agent is unarchived and runs before that start, the mobs stay
-  hosted and the agent no longer manages them: it lists none of them, and
-  its calls on them are refused.
+  the mobs the agent created are lost. Once the agent is archived or
+  removed, each of those mobs is removed with its store at its next load,
+  at the latest the host's next start, and unarchiving the agent does not
+  bring them back. When an archived agent is unarchived and runs before
+  those loads, the mobs stay hosted and the agent no longer manages them:
+  it lists none of them, and its calls on them are refused.
 - The refusal answers an archive and a removal asked of this family, and a
   configured agent leaves another way. When the gateway applies a
   configuration that no longer lists the agent, at its start or at a
@@ -3545,6 +3665,20 @@ by the next list on that connection. Register the notice handler before the
 first list on a connection: with the released SDKs a `held` notice that
 arrives while no handler is set is not sent again on that connection; a list
 on a new connection notices the decision again.
+
+**Meta 0.9.19:** further facts of a list's notices. A notice whose write
+fails ends the notices of that list: the open decisions after it on the page
+get no notice in that list, and nothing is marked for them or for the
+decision whose notice was not written, so they are noticed again, by a later
+list if the connection still serves, otherwise on a new connection. Treat a
+second notice for a `decision_id` you have seen as the same decision,
+whether it is `held` or `presented`: a notice is written again after a write
+that failed, after a presentation that could not be recorded, and on a new
+connection, each time with a new `notice_id`. A `presented` notice whose
+presentation was recorded is not written again on that connection either:
+with the released SDKs one that arrives while no handler is set is not sent
+again there. On a candidate launch nothing is presented: a decision the
+stdio operator could otherwise decide is noticed `held`.
 
 **Development version:** the gateway also tells the stdio host of an open decision with a
 `meta/decisions/notice` notification, without being asked: when a decision
@@ -6679,6 +6813,40 @@ plain announcement, it is `on_unhandled` in
   [Mob announcement health](#mob-announcement-health)).
 - `report` is the default for plain announcements, as in 0.9.4. It only
   records and counts the outcome.
+
+An input bound by a run that resumed from its committed rounds after a
+restart is stored abandoned with the reason `resumed_run_failed` when the
+resumed run then fails in one of these ways: its dispatch was refused
+before the session's turn started, the executor answered an ordinary apply
+failure, the request was refused with nothing applied, or the runtime could
+not prepare its turn.
+Its receipt is the failed run's own (`abandoned_with_error`, with the run's
+failure). The public status of such
+an input reads `abandoned` and carries neither the reason nor the failure.
+The gateway that serves the member reads the stored reason and the receipt
+in its own process; for a member behind a peer gateway, that gateway
+answers them to the delivering gateway, which classifies the reading. A
+cancelled resumed run does not get this reason (its inputs end
+`cancelled`); neither does one whose failure the session service answers
+with a stop, nor one whose failure requires the runtime's teardown (the
+last two read from the source, not run). An item whose input carries the
+reason is held under `redeliver` and under `hold`, also with the receipt
+present. `cause` is then the receipt's completion type
+(`abandoned_with_error`), and `handling` does not name the reason; should
+the input have no receipt, `cause` is `resumed_run_failed`. The reason does
+not say that the turn did not run: the run had committed at least one round
+with the input before it failed, and what those rounds did is in the
+session's history. Under `report` the item is recorded and counted only.
+What the runtime does here is stated from the runtime's own tests and
+source; it has not been run end to end through a gateway.
+
+An input abandoned for a reason this Meta does not know, or ended with an
+outcome type it does not know, reads `unknown` whatever its receipt says of
+how the turn ended (completed or failed), and without a receipt: nothing of
+it is redelivered or held, and it never counts as handled. While its
+receipt waits on a callback, it reads `pending`. A receipt that says the
+outcome is unknown holds the item, whatever reason or outcome type stands
+beside it.
 
 An operator has two remedies for what a batch holds:
 

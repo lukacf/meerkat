@@ -834,19 +834,13 @@ impl ScheduleService {
             &candidate.pending_occurrences,
         )?;
         if planned.schedule_mutator.is_none() {
-            self.store
-                .record_refill_deadline_if_current(
-                    &candidate.schedule.schedule_id,
-                    candidate.schedule.revision,
-                    candidate.refill_at_utc,
-                    planned.next_refill_at_utc,
-                )
-                .await?;
-            return Ok(planned
-                .occurrences
-                .iter()
-                .map(|write| write.occurrence().clone())
-                .collect());
+            self.settle_refill_with_nothing_planned(
+                &candidate.schedule,
+                Some(candidate.refill_at_utc),
+                &planned,
+            )
+            .await?;
+            return self.commit_planned_refill(planned).await;
         }
         let refill = self.commit_planned_refill(planned).await;
         if !Self::refused_by_the_store(&refill) {
@@ -855,23 +849,46 @@ impl ScheduleService {
         let (schedule, planned) = self
             .plan_refill_from_store(&candidate.schedule.schedule_id)
             .await?;
-        // With nothing to plan, the refill deadline is recorded against the
-        // candidate's own deadline only where nobody wrote the schedule
-        // since the candidate was read. Where another writer did, nothing
-        // is recorded here: a deadline that writer's commit set stands, and
-        // if it set none the candidate's due deadline stands, the next tick
-        // offers the schedule again and records it then, one tick later.
-        if planned.schedule_mutator.is_none() && schedule == candidate.schedule {
+        if planned.schedule_mutator.is_none() {
+            // The candidate's deadline is the schedule's only where nobody
+            // wrote the schedule since the candidate was read. Where
+            // another writer did, a deadline that writer's commit set
+            // stands, and if it set none the candidate's due deadline
+            // stands: the next tick offers the schedule again and records
+            // it then, one tick later.
+            let offered_deadline_utc =
+                (schedule == candidate.schedule).then_some(candidate.refill_at_utc);
+            self.settle_refill_with_nothing_planned(&schedule, offered_deadline_utc, &planned)
+                .await?;
+        }
+        self.commit_planned_refill(planned).await
+    }
+
+    /// What a refill does for a schedule when its plan holds no planning
+    /// window, so no occurrence: it records the plan's next refill time
+    /// against `offered_deadline_utc`, the refill deadline the schedule was
+    /// offered under, where the caller has one that is still the
+    /// schedule's. Both passes of a candidate's refill end here when they
+    /// plan nothing; a refusal of the record (the deadline is no longer
+    /// current) is the refill's error. `refill_horizon` is offered under no
+    /// deadline and records none, so it has nothing to do here.
+    async fn settle_refill_with_nothing_planned(
+        &self,
+        schedule: &Schedule,
+        offered_deadline_utc: Option<chrono::DateTime<Utc>>,
+        planned: &PlannedScheduleOccurrences,
+    ) -> Result<(), ScheduleDomainError> {
+        if let Some(offered_deadline_utc) = offered_deadline_utc {
             self.store
                 .record_refill_deadline_if_current(
                     &schedule.schedule_id,
                     schedule.revision,
-                    candidate.refill_at_utc,
+                    offered_deadline_utc,
                     planned.next_refill_at_utc,
                 )
                 .await?;
         }
-        self.commit_planned_refill(planned).await
+        Ok(())
     }
 
     /// Write a planned batch with its planning window in one store commit,

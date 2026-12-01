@@ -2159,10 +2159,17 @@ impl SqliteAgentMemoryStore {
     }
 
     /// §8.2 Recorder field-level edit: the active revision of the record
-    /// `memory_id` names is read and superseded in one store operation, so
-    /// a field the edit does not name is the field that revision holds. The
-    /// write law is the supersede's (tier ceiling, taint quarantine); the
-    /// receipt names the record's id, which the edit leaves as it was.
+    /// `memory_id` names is read and superseded in one write transaction
+    /// (also across processes that share the realm file), so a field the
+    /// edit does not name is the field that revision holds. The write law
+    /// is the supersede's (tier ceiling, taint quarantine); the receipt
+    /// names the record's id, which the edit leaves as it was.
+    ///
+    /// Trust: an edit that keeps the body never raises the record's trust.
+    /// The new revision holds the lower of the edited revision's trust and
+    /// the tier this store gives a recorder's write (`agent_observed`); an
+    /// edit that writes a new body is the editor's own statement and holds
+    /// that tier.
     fn edit_with_author_blocking(
         &self,
         scope: &MemoryScope,
@@ -2178,8 +2185,11 @@ impl SqliteAgentMemoryStore {
         let gate = self.gate();
         let events = self.events();
         self.with_realm_conn(scope.realm(), |conn| {
-            let Some(active) = active_revision_of(conn, scope, memory_id)? else {
-                let held = held_revision_of(conn, scope, memory_id)?.is_some();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let Some(active) = active_revision_of(&tx, scope, memory_id)? else {
+                let held = held_revision_of(&tx, scope, memory_id)?.is_some();
                 return Err(AgentMemoryError::InvalidRecord(if held {
                     format!(
                         "record '{memory_id}' is held for review: it can be edited once it is \
@@ -2192,7 +2202,7 @@ impl SqliteAgentMemoryStore {
                     )
                 }));
             };
-            let record_id = first_revision_id(conn, &active.id)?;
+            let record_id = first_revision_id(&tx, &active.id)?;
             let record = edit.applied_to(&active);
             let title = compact_whitespace(&record.title);
             let body = record.body.trim().to_string();
@@ -2212,6 +2222,12 @@ impl SqliteAgentMemoryStore {
                     status: active.status,
                 });
             }
+            let recorder_tier = TrustTier::AgentObserved;
+            let trust = if body == active.body {
+                active.trust.min(recorder_tier)
+            } else {
+                recorder_tier
+            };
             let batch = StagedMutationBatch {
                 kind: StagedBatchKind::FreshWrite,
                 realm: scope.realm().to_string(),
@@ -2225,25 +2241,27 @@ impl SqliteAgentMemoryStore {
                         tags,
                         ..record
                     },
-                    trust: TrustTier::AgentObserved,
+                    trust,
                     derived_from: Vec::new(),
                     rationale: None,
                 }],
             };
-            let receipt = apply_batch_tx(
-                conn,
+            let quarantine = batch_quarantine_reason(&batch, gate.as_deref(), events.as_deref());
+            let receipt = apply_batch_in_tx(
+                &tx,
                 &batch,
-                gate.as_deref(),
-                events.as_deref(),
+                quarantine.as_deref(),
                 &mint_token("direct"),
                 now_ms(),
+                None,
             )?;
             let revision_id = receipt.memory_ids.first().cloned().ok_or_else(|| {
                 AgentMemoryError::Io("edit commit returned no revision id".to_string())
             })?;
-            let revision = load_record(conn, scope.realm(), &revision_id)?.ok_or_else(|| {
+            let revision = load_record(&tx, scope.realm(), &revision_id)?.ok_or_else(|| {
                 AgentMemoryError::Io("edited revision vanished mid-commit".to_string())
             })?;
+            tx.commit().map_err(sql_err)?;
             Ok(AuthoredWriteReceipt {
                 memory_id: record_id,
                 status: revision.status,
@@ -2252,11 +2270,14 @@ impl SqliteAgentMemoryStore {
     }
 
     /// §8.2 Recorder tombstone by record id: the active revision of the
-    /// record `memory_id` names is found and tombstoned in one store
-    /// operation, whichever revision's id was given. A record that is still
-    /// held for review has no active revision: the id its writer was given
-    /// names the held revision, and that one is tombstoned, so a writer can
-    /// take back a write the store is holding.
+    /// record `memory_id` names is found and tombstoned in one write
+    /// transaction, whichever revision's id was given. The transaction
+    /// covers the read (also across processes that share the realm file),
+    /// so the tombstone is never written on a revision another writer
+    /// superseded in between. A record that is still held for review has no
+    /// active revision: the id its writer was given names the held
+    /// revision, and that one is tombstoned, so a writer can take back a
+    /// write the store is holding.
     fn forget_record_blocking(
         &self,
         scope: &MemoryScope,
@@ -2266,13 +2287,15 @@ impl SqliteAgentMemoryStore {
         let gate = self.gate();
         let events = self.events();
         self.with_realm_conn(scope.realm(), |conn| {
-            let (forgotten_revision, record_id) = match active_revision_of(conn, scope, memory_id)?
-            {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_err)?;
+            let (forgotten_revision, record_id) = match active_revision_of(&tx, scope, memory_id)? {
                 Some(active) => {
-                    let record_id = first_revision_id(conn, &active.id)?;
+                    let record_id = first_revision_id(&tx, &active.id)?;
                     (active.id, record_id)
                 }
-                None => match held_revision_of(conn, scope, memory_id)? {
+                None => match held_revision_of(&tx, scope, memory_id)? {
                     Some(held) => (held.id.clone(), held.id),
                     None => {
                         return Ok(AgentMemoryForgetResult {
@@ -2291,14 +2314,16 @@ impl SqliteAgentMemoryStore {
                     rationale: None,
                 }],
             };
-            apply_batch_tx(
-                conn,
+            let quarantine = batch_quarantine_reason(&batch, gate.as_deref(), events.as_deref());
+            apply_batch_in_tx(
+                &tx,
                 &batch,
-                gate.as_deref(),
-                events.as_deref(),
+                quarantine.as_deref(),
                 &mint_token("direct"),
                 now_ms(),
+                None,
             )?;
+            tx.commit().map_err(sql_err)?;
             Ok(AgentMemoryForgetResult {
                 memory_id: record_id,
                 deleted: true,
@@ -5519,36 +5544,88 @@ fn load_record(
 }
 
 /// The id of the record the revision `revision_id` belongs to: the id of
-/// its first revision, the end of its `supersedes` edges. Revisions are
-/// never removed, so the answer is the same after every later edit. A held
-/// record a review released was copied to a successor and tombstoned; the
-/// successor belongs to the record the held one began, so the id the writer
-/// was given for it stays the record's id. An id that names no stored
+/// its first revision, the end of its steps back ([`prior_revision_id`]).
+/// Revisions are never removed, so the answer is the same after every later
+/// edit, and it does not depend on any revision's status: a revision that
+/// was withdrawn is still a step of its record. An id that names no stored
 /// revision stands for itself.
 fn first_revision_id(conn: &Connection, revision_id: &str) -> Result<MemoryId, AgentMemoryError> {
     let mut first = revision_id.to_string();
     let mut seen = std::collections::BTreeSet::from([first.clone()]);
     loop {
-        // The join steps only to a prior revision that is stored.
-        let superseded: Option<String> = conn
-            .query_row(
-                "SELECT prior.memory_id FROM records AS revision \
-                 JOIN records AS prior ON prior.memory_id = revision.supersedes \
-                 WHERE revision.memory_id = ?1",
-                params![first],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_err)?;
-        let prior = match superseded {
-            Some(prior) => Some(prior),
-            None => released_origin_of(conn, &first)?,
-        };
-        match prior {
+        match prior_revision_id(conn, &first)? {
             Some(prior) if seen.insert(prior.clone()) => first = prior,
             _ => return Ok(first),
         }
     }
+}
+
+/// The revision `revision_id` came after, when it has one: the stored
+/// revision it supersedes, or, for the successor a review released a held
+/// record as, that held record (it was copied to the successor and
+/// tombstoned, so the id its writer was given stays the record's id).
+///
+/// This one step is the whole rule of which revisions are one record. A
+/// record's id is the end of these steps ([`first_revision_id`]), and the
+/// revisions of a record are found by the same step taken the other way
+/// ([`later_revision_ids`]). So what a listing shows a record under and
+/// what that id resolves to cannot disagree.
+fn prior_revision_id(
+    conn: &Connection,
+    revision_id: &str,
+) -> Result<Option<MemoryId>, AgentMemoryError> {
+    // The join steps only to a prior revision that is stored.
+    let superseded: Option<String> = conn
+        .query_row(
+            "SELECT prior.memory_id FROM records AS revision \
+             JOIN records AS prior ON prior.memory_id = revision.supersedes \
+             WHERE revision.memory_id = ?1",
+            params![revision_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    match superseded {
+        Some(prior) => Ok(Some(prior)),
+        None => released_origin_of(conn, revision_id),
+    }
+}
+
+/// The revisions of `scope` that came directly after `revision_id`: every
+/// stored revision whose step back ([`prior_revision_id`]) is
+/// `revision_id`, oldest first. A revision keeps the scope of the one it
+/// came after, so the scope's own revisions are all there are.
+fn later_revision_ids(
+    conn: &Connection,
+    scope: &MemoryScope,
+    revision_id: &str,
+) -> Result<Vec<MemoryId>, AgentMemoryError> {
+    let mut candidates: Vec<MemoryId> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT memory_id FROM records \
+                 WHERE scope_kind = ?1 AND scope_key = ?2 AND supersedes = ?3 \
+                 ORDER BY created_at_ms ASC, memory_id ASC",
+            )
+            .map_err(sql_err)?;
+        let rows = stmt
+            .query_map(params![scope.kind_str(), scope.key(), revision_id], |row| {
+                row.get(0)
+            })
+            .map_err(sql_err)?;
+        for row in rows {
+            candidates.push(row.map_err(sql_err)?);
+        }
+    }
+    candidates.push(release_successor_id(revision_id));
+    let mut later = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if prior_revision_id(conn, &candidate)?.as_deref() == Some(revision_id) {
+            later.push(candidate);
+        }
+    }
+    Ok(later)
 }
 
 /// The held record whose release `revision_id` is, when it is one: the
@@ -5577,38 +5654,56 @@ fn released_origin_of(
     Ok(derives_from_origin.then(|| origin.to_string()))
 }
 
-/// The active revision of the record `memory_id` names in `scope`:
-/// `memory_id`'s own revision when it is active, else the revision that
-/// superseded it, or the successor a review released it as, followed to the
-/// active one. `None` when `memory_id` names no revision of `scope`, or the
-/// record's latest revision is not active (tombstoned without a release, or
-/// still held for review).
+/// The active revision of the record `memory_id` names in `scope`.
+///
+/// Any revision's id names its record: the record is found by the steps
+/// back from `memory_id` to the record's id ([`first_revision_id`]), and
+/// its active revision by the same steps taken forward from there
+/// ([`later_revision_ids`]). No revision's status decides the way, so a
+/// revision that was superseded and then withdrawn (a forget by that
+/// revision's own id) still leads to the record's active revision, and a
+/// record a listing shows under an id is the record that id resolves to.
+///
+/// `None` when `memory_id` names no revision of `scope`, when it names a
+/// revision that is held for review ([`held_revision_of`] reads that one),
+/// or when the record has no active revision (it was forgotten).
 fn active_revision_of(
     conn: &Connection,
     scope: &MemoryScope,
     memory_id: &str,
 ) -> Result<Option<super::records::MemoryRecord>, AgentMemoryError> {
-    let mut id = memory_id.trim().to_string();
+    let Some(named) = load_record(conn, scope.realm(), memory_id.trim())? else {
+        return Ok(None);
+    };
+    if named.scope != *scope {
+        return Ok(None);
+    }
+    match named.status {
+        // A record has one active revision at most: a revision is
+        // superseded only while it is the active one.
+        RecordStatus::Active => return Ok(Some(named)),
+        RecordStatus::Quarantined { .. } => return Ok(None),
+        RecordStatus::Superseded { .. } | RecordStatus::Tombstoned => {}
+    }
+    let mut pending = vec![first_revision_id(conn, &named.id)?];
     let mut seen = std::collections::BTreeSet::new();
-    while seen.insert(id.clone()) {
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
         let Some(revision) = load_record(conn, scope.realm(), &id)? else {
-            return Ok(None);
+            continue;
         };
         if revision.scope != *scope {
             return Ok(None);
         }
-        match &revision.status {
-            RecordStatus::Active => return Ok(Some(revision)),
-            RecordStatus::Superseded { by } => id = by.clone(),
-            RecordStatus::Tombstoned => {
-                let successor = release_successor_id(&revision.id);
-                if released_origin_of(conn, &successor)?.as_deref() != Some(revision.id.as_str()) {
-                    return Ok(None);
-                }
-                id = successor;
-            }
-            RecordStatus::Quarantined { .. } => return Ok(None),
+        if revision.status == RecordStatus::Active {
+            return Ok(Some(revision));
         }
+        // Oldest first: the stack takes the youngest last.
+        let mut later = later_revision_ids(conn, scope, &id)?;
+        later.reverse();
+        pending.extend(later);
     }
     Ok(None)
 }
@@ -9722,6 +9817,81 @@ mod tests {
             .await?
             .ok_or("the application's record reads")?;
         assert_eq!(kept.record.trust, TrustTier::AgentObserved);
+        Ok(())
+    }
+
+    /// The same at every trust a stored revision can hold: an edit that
+    /// keeps the body writes the lower of that trust and the tier a
+    /// recorder's write gets. The store's own writers put three of the five
+    /// in an agent's scope: `untrusted` and `agent_verified` by a steward's
+    /// retier, `agent_observed` by every recorder write. No writer puts
+    /// `application` or `operator` there today, so the row sets each tier
+    /// in the stored row itself.
+    #[tokio::test]
+    async fn an_edit_that_keeps_the_body_holds_the_lower_trust_at_every_tier()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        for (stored, kept) in [
+            (TrustTier::Untrusted, TrustTier::Untrusted),
+            (TrustTier::AgentObserved, TrustTier::AgentObserved),
+            (TrustTier::AgentVerified, TrustTier::AgentObserved),
+            (TrustTier::Application, TrustTier::AgentObserved),
+            (TrustTier::Operator, TrustTier::AgentObserved),
+        ] {
+            let tier = stored.as_str();
+            let record_id = store
+                .remember(
+                    REVIEW_REALM,
+                    &lead_identity()?,
+                    new_memory(
+                        &format!("A fact stored at {tier}"),
+                        &format!("The body stored at {tier}."),
+                    ),
+                )
+                .await?
+                .memory_id;
+            {
+                let conn = store.realm_connection(REVIEW_REALM)?;
+                let guard = conn
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.execute(
+                    "UPDATE records SET trust = ?1 WHERE memory_id = ?2",
+                    params![tier, record_id],
+                )?;
+            }
+            let seeded = store
+                .read_whole(&lead_scope(), &record_id)
+                .await?
+                .ok_or("the seeded record reads")?;
+            assert_eq!(seeded.record.trust, stored, "{tier}: as seeded");
+
+            store
+                .edit_authored(
+                    &lead_scope(),
+                    &record_id,
+                    MemoryRecordEdit {
+                        tags: Some(vec!["kept".to_string()]),
+                        ..MemoryRecordEdit::default()
+                    },
+                    lead_author(),
+                )
+                .await?;
+            let edited = store
+                .read_whole(&lead_scope(), &record_id)
+                .await?
+                .ok_or("the edited record reads")?;
+            assert_ne!(
+                edited.record.id, seeded.record.id,
+                "{tier}: the edit wrote a revision"
+            );
+            assert_eq!(edited.record.body, seeded.record.body, "{tier}");
+            assert_eq!(
+                edited.record.trust, kept,
+                "{tier}: an edit that keeps the body"
+            );
+        }
         Ok(())
     }
 

@@ -6,8 +6,8 @@
 # usage: operation_starter_job_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
-# generated constant and invariant, unchanged), then adds the audit's eleven
-# invariants, its eleven action properties and its step bound, and checks them
+# generated constant and invariant, unchanged), then adds the audit's twelve
+# invariants, its twelve action properties and its step bound, and checks them
 # over the whole bounded space (AuditSpec, two operation ids), comparing
 # states by the machine's variables alone (VIEW AuditMachineView; refused
 # when the module reads one of its own variables unprimed). It then runs
@@ -15,7 +15,7 @@
 # steps of the whole space) once per reachability witness, with that
 # witness's negation as an extra action property (a step goal) or invariant
 # (a state goal), and requires TLC to report exactly that violation, so the
-# properties are not vacuous. With --mutants it then seeds forty
+# properties are not vacuous. With --mutants it then seeds forty-three
 # defects into a copy of the generated model:
 # a declaration without its kind guard, without its status guard or
 # without its job guard; a settlement that withdraws after the end, one
@@ -34,7 +34,10 @@
 # recovered feed entry that keeps the fact and a declaration over a feed
 # entry; for the hold: an eviction without its hold guard and one that
 # keeps the mark, a Held arm that answers for a refused end, for Unbound
-# work or after the boundary took the end, a release that marks before the
+# work or after the boundary took the end, a collect without its hold
+# guard, a collect's Held arm that answers for a refused end and one that
+# drops the work, a release
+# that marks before the
 # end or without the fact, one with a guard and one that drops the work, an
 # end that marks, a collect that drops the mark and one that drops the
 # work, and a registration and a recovered record that keep the mark. It
@@ -78,6 +81,7 @@ AuditOutstandingAnswersExactly
 AuditWorkFollowsTheFact
 AuditResumeAnswersExactly
 AuditEvictionAnswersExactly
+AuditCollectAnswersExactly
 AuditARefusedMarkNamesAnEndedStarter
 AuditReleaseAnswersForEveryOperation"
 
@@ -100,6 +104,7 @@ AuditWithdrawRemovesOnlyBeforeTheEnd
 AuditEvictRemovesTheFact
 AuditOperationBeginsWithoutAFact
 AuditNoEvictionOfAnOwedEnd
+AuditNoCollectOfAnOwedEnd
 AuditOnlyTheReleaseMarks
 AuditTheReleaseOnlyMarks
 AuditAMarkGoesOnlyWithItsOperation
@@ -211,7 +216,8 @@ NotAuditWitness${name}" "${audit_invariants}"
 }
 
 for name in FactDeclared FactWithdrawn FactEvicted FactKeptThroughCollect \
-  EvictionHeldForAnOwedEnd RefusalMarked RefusalBeforeTheEndMarksNothing \
+  EvictionHeldForAnOwedEnd CollectHeldForAnOwedEnd RefusalMarked \
+  RefusalBeforeTheEndMarksNothing \
   RefusedEndEvicted TakenEndEvicted; do
   witness "Action property" "${name}" "$@"
 done
@@ -240,6 +246,7 @@ EVICT = "EvictCompletedOpIdle"
 HELD = "EvictCompletedOpHeldIdle"
 RELEASE = "ReleaseOperationStarterDeliveryIdle"
 COLLECT = "CollectCompletedOpIdle"
+COLLECT_HELD = "CollectCompletedOpHeldIdle"
 MARK = "op_starter_delivery_refused"
 HOLDS_FACT = "(operation_id \\in DOMAIN op_starter_jobs)"
 HAS_FEED_ENTRY = "(operation_id \\in DOMAIN completion_feed_sequences)"
@@ -478,6 +485,14 @@ PY
   # boundary has taken would be reported held.
   mutate held_arm_after_the_boundary_took_the_end "Invariant" AuditEvictionAnswersExactly \
     'replace_in_guard(HELD, "completion_agent_applied_cursor", "> completion_agent_applied_cursor", "> 0")' "$@"
+  # A collect without its hold guard: a host's drain would remove the
+  # record of an end whose resume is owed.
+  mutate collect_ignores_the_hold "Action property" AuditNoCollectOfAnOwedEnd \
+    'drop_guard(COLLECT, MARK)' "$@"
+  # A collect's Held arm that answers for a refused end: both arms would
+  # answer, and a drain could leave a refused end in place for good.
+  mutate collect_held_arm_for_a_refused_end "Invariant" AuditCollectAnswersExactly \
+    'drop_exact_guard(COLLECT_HELD, "~((operation_id \\in op_starter_delivery_refused))")' "$@"
   # A release that marks before the end: a refusal said early would free
   # the end's hold before the end exists.
   mutate release_marks_before_the_end "Invariant" AuditARefusedMarkNamesAnEndedStarter \
@@ -499,10 +514,15 @@ PY
   # A collect that drops the mark: a refusal would be forgotten.
   mutate collect_drops_the_mark "Action property" AuditAMarkGoesOnlyWithItsOperation \
     'frame_with(COLLECT, MARK, UNMARKED)' "$@"
-  # A collect that drops the work: an owed end would stop being resumable
-  # while it is still held.
-  mutate collect_drops_the_work "Action property" AuditAnOwedEndStaysResumable \
+  # A collect that drops the work: a collected operation's fact would stay
+  # without the work its declaration named. (A collect is never taken for an
+  # owed end, so this no longer costs an owed end its resume.)
+  mutate collect_drops_the_work "Invariant" AuditWorkFollowsTheFact \
     'frame_with(COLLECT, "op_starter_work", "MapRemove(op_starter_work, operation_id)")' "$@"
+  # A collect's Held arm that drops the work: a drain that leaves an owed
+  # end in place would still cost it its resume.
+  mutate collect_held_arm_drops_the_work "Action property" AuditAnOwedEndStaysResumable \
+    'frame_with(COLLECT_HELD, "op_starter_work", "MapRemove(op_starter_work, operation_id)")' "$@"
   # The next two defects keep a mark for an operation that begins again.
   # A mark needs an end and a release, and the operation must be collected
   # before its id is used again: one step more than the bound.

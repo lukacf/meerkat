@@ -764,7 +764,15 @@ pub trait OpsLifecycleRegistry: Send + Sync {
         ))
     }
 
-    /// Drain all completed operations from the registry, returning their outcomes.
+    /// Drain the completed operations from the registry, returning their
+    /// outcomes.
+    ///
+    /// A registry may keep an ended operation in place and leave it out of
+    /// the answer: the runtime's registry does so for a background job the
+    /// session's own agent started whose end still owes the resume of the
+    /// starting run's retained work (the same operations it keeps past its
+    /// retention bound). Such an operation is drained by a later call, once
+    /// its end has been taken or its delivery was refused.
     fn collect_completed(
         &self,
     ) -> Result<Vec<(OperationId, OperationTerminalOutcome)>, OpsLifecycleError> {

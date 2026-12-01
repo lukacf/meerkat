@@ -4724,6 +4724,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `CollectCompletedOpStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `CollectCompletedOpHeldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `AdmitSurfaceRequestAcceptedInitializing`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)

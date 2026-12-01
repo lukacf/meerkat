@@ -30590,6 +30590,13 @@ macro_rules! meerkat_catalog_machine_dsl {
             emit CompletedOpEvictionHeld { operation_id: operation_id }
         }
 
+        // A host's drain of the ended operations asks for each of them. It
+        // answers as the bounded retention does, by the same two sets of
+        // guards: an operation whose end still owes the resume of its
+        // starting run's retained work, and whose delivery was not refused,
+        // is held and nothing changes; any other ended operation is
+        // collected. So a drain never removes the record an owed end is
+        // answered from.
         transition CollectCompletedOp {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input CollectCompletedOp { operation_id }
@@ -30602,6 +30609,20 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retired)
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Terminated)
             }
+            guard "delivery_refused_or_no_resume_owed" {
+                self.op_starter_delivery_refused.contains(operation_id)
+                || !self.op_starter_jobs.contains_key(operation_id)
+                || self.op_starter_work.get_copied(operation_id) != Some(StarterWorkKind::Retained)
+                || !(self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                || !self.completion_feed_sequences.contains_key(operation_id)
+                || !(self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor)
+            }
             update {
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
@@ -30613,6 +30634,41 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             to Idle
             emit CollectCompletedResult
+        }
+
+        transition CollectCompletedOpHeld {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CollectCompletedOp { operation_id }
+            guard "op_registered" { self.op_statuses.contains_key(operation_id) }
+            guard "op_terminal" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Completed)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Failed)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Aborted)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Cancelled)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retired)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Terminated)
+            }
+            guard "delivery_not_refused" {
+                !self.op_starter_delivery_refused.contains(operation_id)
+            }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "work_retained" {
+                self.op_starter_work.get_copied(operation_id) == Some(StarterWorkKind::Retained)
+            }
+            guard "end_its_attempt_observed_and_not_taken" {
+                (self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                && self.completion_feed_sequences.contains_key(operation_id)
+                && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit CompletedOpEvictionHeld { operation_id: operation_id }
         }
 
         // Surface request lifecycle authority. The surface executor owns

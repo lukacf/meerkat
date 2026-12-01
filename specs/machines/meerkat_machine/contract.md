@@ -16870,6 +16870,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
 - To: `Idle`
 
@@ -16879,6 +16880,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
 - To: `Attached`
 
@@ -16888,6 +16890,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
 - To: `Running`
 
@@ -16897,6 +16900,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
 - To: `Retired`
 
@@ -16906,7 +16910,73 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `op_registered`
   - `op_terminal`
+  - `delivery_refused_or_no_resume_owed`
 - Emits: `CollectCompletedResult`
+- To: `Stopped`
+
+### `CollectCompletedOpHeldIdle`
+- From: `Idle`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Idle`
+
+### `CollectCompletedOpHeldAttached`
+- From: `Attached`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Attached`
+
+### `CollectCompletedOpHeldRunning`
+- From: `Running`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Running`
+
+### `CollectCompletedOpHeldRetired`
+- From: `Retired`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
+- To: `Retired`
+
+### `CollectCompletedOpHeldStopped`
+- From: `Stopped`
+- On: `CollectCompletedOp`(operation_id)
+- Guards:
+  - `op_registered`
+  - `op_terminal`
+  - `delivery_not_refused`
+  - `holds_starter_fact`
+  - `work_retained`
+  - `end_its_attempt_observed_and_not_taken`
+- Emits: `CompletedOpEvictionHeld`
 - To: `Stopped`
 
 ### `AdmitSurfaceRequestAcceptedInitializing`

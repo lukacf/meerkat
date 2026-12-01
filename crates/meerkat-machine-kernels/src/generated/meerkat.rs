@@ -27418,6 +27418,11 @@ pub enum TransitionId {
     KeepEmptyResumeForStarterJobRunning,
     KeepEmptyResumeForStarterJobRetired,
     KeepEmptyResumeForStarterJobStopped,
+    CollectCompletedOpHeldIdle,
+    CollectCompletedOpHeldAttached,
+    CollectCompletedOpHeldRunning,
+    CollectCompletedOpHeldRetired,
+    CollectCompletedOpHeldStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

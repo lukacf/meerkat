@@ -757,10 +757,10 @@ fi
 # background tool operation or a job wait, the start, the retire request,
 # every end, the rollback of an unreturned registration, the declaration
 # with a named and with an empty job, the settlement that withdraws, the
-# eviction and its Held arm, the release of a delivery, the collect, the
-# recovery of an operation record and of a
+# eviction and its Held arm, the release of a delivery, the collect and its
+# Held arm, the recovery of an operation record and of a
 # completion-feed entry, and the advance of either completion cursor, under
-# every generated invariant plus eleven invariants and eleven action properties:
+# every generated invariant plus twelve invariants and twelve action properties:
 # every fact names an operation the instance holds or whose feed entry it
 # keeps; for an end kind and an applier the settlement's Keeps arm is
 # enabled exactly for an end its attempt observed, its Withdraws arm
@@ -793,13 +793,17 @@ fi
 # operation that holds the fact and a feed entry; the release is enabled
 # for every operation in every state; an eviction is never taken while the
 # resume is owed and not refused and takes the mark with it, and the Held
-# arm changes no variable an eviction assigns, nor a completion cursor; only
+# arm changes no variable an eviction assigns, nor a completion cursor; the
+# collect (a host's drain) answers by the same hold, its Held arm exactly
+# while the resume is owed and not refused and the collect exactly
+# otherwise, and a collect is never taken for an owed end; only
 # the release adds a mark, for its own operation, and it changes no other
 # of those variables; a mark goes only with a step on its own operation (its
 # eviction or an arm that removes its fact); an owed end that was not
 # refused stays resumable until the agent's own boundary takes it or the
-# operation begins again. It requires fifteen witnesses reached and refuses
-# forty seeded defects (--mutants). 6 steps reach every witness and every
+# operation's record is read back again. It requires sixteen witnesses
+# reached and refuses forty-three seeded defects (--mutants). 6 steps reach
+# every witness and every
 # seeded defect but two (a registration and a recovered record that keep a
 # mark), which the runner checks at 7.
 # Its whole-space run compares states by the machine's variables alone.

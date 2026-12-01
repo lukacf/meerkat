@@ -1195,12 +1195,14 @@ impl ShellState {
 
         if Self::operation_durability_class(id, kind)? == mm_dsl::OperationDurabilityClass::Discard
         {
-            self.dsl_apply(
-                mm_dsl::MeerkatMachineInput::CollectCompletedOp {
-                    operation_id: mm_dsl::OperationId::from_domain(id).0,
-                },
-                "CollectCompletedOp",
-            )?;
+            // An operation of the discard class is never a starter job (the
+            // declaration is taken for a background tool operation only),
+            // so the machine cannot hold it; a held answer here is a fault.
+            if !self.collect_completed_unless_held(id)? {
+                return Err(OpsLifecycleError::Internal(format!(
+                    "generated authority held an operation of the discard class: {id}"
+                )));
+            }
             self.records.remove(id);
             self.completed_order.retain(|queued| queued != id);
             return Ok(None);
@@ -1326,6 +1328,47 @@ impl ShellState {
         evicted.ok_or_else(|| {
             OpsLifecycleError::Internal(format!(
                 "generated completed-operation eviction authority emitted no effect for {id}"
+            ))
+        })
+    }
+
+    /// Ask the generated machine to collect the ended operation `id`.
+    /// `true` when it was collected, `false` when the machine holds it (the
+    /// resume of its starting run's retained work is still owed for its
+    /// end, by the guards that hold it past the retention bound): a held
+    /// operation keeps its machine record, and the caller keeps its own.
+    fn collect_completed_unless_held(
+        &mut self,
+        id: &OperationId,
+    ) -> Result<bool, OpsLifecycleError> {
+        let operation_id_key = mm_dsl::OperationId::from_domain(id).0;
+        let effects = self.dsl_apply_with_effects(
+            mm_dsl::MeerkatMachineInput::CollectCompletedOp {
+                operation_id: operation_id_key.clone(),
+            },
+            "CollectCompletedOp",
+        )?;
+        let mut collected = None;
+        for effect in effects {
+            match effect {
+                mm_dsl::MeerkatMachineEffect::CollectCompletedResult => {
+                    collected = Some(true);
+                }
+                mm_dsl::MeerkatMachineEffect::CompletedOpEvictionHeld { operation_id }
+                    if operation_id == operation_id_key =>
+                {
+                    collected = Some(false);
+                }
+                other => {
+                    return Err(OpsLifecycleError::Internal(format!(
+                        "unexpected generated completed-operation collect effect: {other:?}"
+                    )));
+                }
+            }
+        }
+        collected.ok_or_else(|| {
+            OpsLifecycleError::Internal(format!(
+                "generated completed-operation collect authority emitted no effect for {id}"
             ))
         })
     }
@@ -4024,12 +4067,13 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         let mut collected = Vec::with_capacity(ids.len());
         for id in ids {
             let outcome = state.terminal_outcome(&id)?;
-            state.dsl_apply(
-                mm_dsl::MeerkatMachineInput::CollectCompletedOp {
-                    operation_id: mm_dsl::OperationId::from_domain(&id).0,
-                },
-                "CollectCompletedOp",
-            )?;
+            // The machine answers for each ended operation: collected, or
+            // held because the resume of its starting run's retained work
+            // is still owed for its end. A held operation is left in place
+            // with its record and its retained work, and is not returned.
+            if !state.collect_completed_unless_held(&id)? {
+                continue;
+            }
             state.completed_order.retain(|queued| queued != &id);
             state.records.remove(&id);
             if let Some(outcome) = outcome {
@@ -4814,6 +4858,88 @@ mod tests {
             .unwrap();
         let fifth = another_ends(&registry, "fifth");
         assert!(!kept(&first) && !kept(&third) && !kept(&fourth) && kept(&fifth));
+    }
+
+    /// A host's drain of the ended operations does not take the end of a
+    /// starter job while the resume of its starting run's retained work is
+    /// still owed. The drain returns the other ended operations and leaves
+    /// the owed one in place and out of its answer: the record, the fact and
+    /// the retained work stay together, and the lookup the delivery owner
+    /// confirms a committed row with answers the same end. A second drain
+    /// changes nothing. Once a turn of the agent has taken the end, the next
+    /// drain returns the operation. Controls in the same drain: an ended
+    /// operation nobody declared, and a starter end whose delivery was
+    /// refused, are drained at once.
+    #[test]
+    fn a_drain_leaves_a_starter_end_whose_resume_is_owed_and_takes_it_once_a_turn_did() {
+        let registry = RuntimeOpsLifecycleRegistry::with_config(OpsLifecycleConfig {
+            max_completed: 8,
+            max_concurrent: None,
+        });
+        let by_job = |job_id: &str| registry.starter_job_end_for_resume(job_id).unwrap();
+        let drain = || -> Vec<OperationId> {
+            registry
+                .collect_completed()
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        };
+
+        let (own, work) = started_with_retained_work(&registry, "job-held");
+        registry.complete_operation(&own, done(&own)).unwrap();
+        let end = by_job("job-held").expect("the registration owes the end");
+        let other = another_ends(&registry, "another");
+        let (refused, _) = started_with_retained_work(&registry, "job-refused");
+        registry
+            .complete_operation(&refused, done(&refused))
+            .unwrap();
+        registry
+            .release_starter_job_end_delivery("job-refused")
+            .unwrap();
+
+        let drained = drain();
+        assert!(
+            drained.contains(&other) && drained.contains(&refused),
+            "the drain left an operation nothing holds: {drained:?}"
+        );
+        assert!(
+            !drained.contains(&own),
+            "the drain took an end whose resume is owed"
+        );
+        let kept = by_job("job-held").expect("the owed end outlives the drain");
+        assert_eq!(kept.retained_work, work);
+        assert_eq!(kept.result_digest, end.result_digest);
+        assert!(
+            registry.snapshot(&own).unwrap().is_some(),
+            "the record is kept with the fact"
+        );
+        assert!(
+            registry.snapshot(&other).unwrap().is_none()
+                && registry.snapshot(&refused).unwrap().is_none(),
+            "a drained operation kept its record"
+        );
+
+        // A second drain finds only the held operation and leaves it.
+        assert!(drain().is_empty(), "a second drain took the owed end");
+        assert!(by_job("job-held").is_some());
+
+        // A turn of the agent takes the end: the next drain returns it.
+        let cursor_state = meerkat_core::EpochCursorState::new();
+        let watermark = registry.completion_feed_handle().watermark();
+        for consumer in [
+            CompletionCursorConsumer::RuntimeInjected,
+            CompletionCursorConsumer::AgentApplied,
+        ] {
+            registry
+                .advance_completion_cursor(consumer, watermark, Some(&cursor_state))
+                .unwrap();
+        }
+        assert_eq!(drain(), [own.clone()]);
+        assert!(
+            registry.snapshot(&own).unwrap().is_none(),
+            "the record is gone once a turn took the end and a drain collected it"
+        );
     }
 
     /// The feed keeps the row of an operation kept past the bound, so a turn

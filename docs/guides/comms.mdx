@@ -402,6 +402,19 @@ uncertainty as `SendError::AmbiguousDelivery` with the envelope id. A receiver
 may have committed the envelope before the acknowledgement was lost, so this
 is not automatic retry authority.
 
+The same value (`ack_timeout_secs`) is the budget of the whole send to a
+trusted peer on a socket, not only of the wait for the ACK: the dial, the frame
+write and the wait for the ACK run under it together, from the moment the send
+dials. A dial that is left waiting (a host that does not answer), a frame the
+peer does not take, and a `Response`, which waits for no ACK, end the send at
+that budget with the result of a missing ACK. Where the dial never completed,
+nothing was sent, and the result still reads as ambiguous. A dial that is
+refused fails at once, as before. In earlier releases the dial and the frame
+write had no bound of their own, and a send to a host that did not answer
+waited as long as the operating system lets a connect wait, which is minutes.
+A reply sent to a callback address that a request declared keeps its own
+bound of 2 seconds.
+
 <Accordion title="MessageIntent variants">
 The `MessageIntent` enum (`crates/meerkat-comms/src/agent/types.rs`) is the
 receiver-side classification of incoming requests and lifecycle notices. It is

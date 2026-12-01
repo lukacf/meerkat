@@ -347,6 +347,48 @@ def _durable_member_alias(member: str) -> str:
     return member
 
 
+def _verify_finish_by(requested: Any, returned_item: Any, *, update: bool = False) -> None:
+    """Confirm, by presence and type alone, that the gateway applied a finish-by request.
+
+    A gateway that knows the field returns the target it stored; an older
+    one returns none. The target's text is the gateway's: it is not read
+    here, and no instant is compared.
+    """
+    if update and requested is None:
+        return  # null is Keep, not Clear.
+    item = returned_item if isinstance(returned_item, dict) else {}
+    returned = item.get("finish_by")
+    item_id, revision = item.get("id"), item.get("revision")
+    # Keep only an intact, exact identity pair; never turn malformed response
+    # data into an id/revision that a caller might use for recovery.
+    context = (
+        {"returned_item_id": item_id, "returned_item_revision": revision}
+        if isinstance(item_id, str) and item_id.strip()
+        and type(revision) is int and 0 <= revision <= 2**64 - 1
+        else {}
+    )
+    expected = requested
+    if update:
+        if isinstance(requested, dict) and requested == {"op": "clear"}:
+            expected = None
+        elif isinstance(requested, dict) and set(requested) == {"op", "value"} and requested.get("op") == "set":
+            expected = requested["value"]
+        else:
+            raise ContractMismatchError(
+                "WorkGraph finish_by response cannot confirm the requested operation; "
+                "the operation may already have committed", **context
+            )
+    if expected is None:
+        matches = returned is None
+    else:
+        matches = isinstance(expected, str) and isinstance(returned, str)
+    if not matches:
+        raise ContractMismatchError(
+            "WorkGraph finish_by was not confirmed by the gateway response; "
+            "the operation may already have committed", **context
+        )
+
+
 def _role_targets_request(role_targets: Mapping[str, Sequence[str]]) -> dict[str, list[str]]:
     """The ``role_targets`` parameter: each role with its member ids."""
     request: dict[str, list[str]] = {}
@@ -5644,16 +5686,34 @@ class MobHandle:
         return WorkGraphGoalResult.from_dict(raw)
 
     async def workgraph_create(self, title: str, **kwargs: Any) -> WorkGraphItem:
-        """Create a new WorkGraph item."""
+        """Create a new WorkGraph item.
+
+        On a finish-by ``ContractMismatchError``, use ``returned_item_id``
+        with ``workgraph_get`` to inspect the possibly committed item instead
+        of repeating create. The error preserves a valid returned revision too.
+        """
         params: dict[str, Any] = {"title": title, **kwargs}
         raw = await self._runtime._rpc("meta/workgraph/create", params)
         item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
+        if "finish_by" in params:
+            _verify_finish_by(params["finish_by"], item_data)
         return WorkGraphItem.from_dict(item_data)
 
     async def workgraph_update(
         self, id: str, expected_revision: int, **kwargs: Any
     ) -> WorkGraphItem:
-        """Update a WorkGraph item's mutable fields (CAS via ``expected_revision``)."""
+        """Update a WorkGraph item's mutable fields (CAS via ``expected_revision``).
+
+        ``finish_by`` omitted or None keeps it. Use
+        ``{"op": "set", "value": "<RFC3339>"}`` to set the nonoperative
+        target, or ``{"op": "clear"}`` to clear it. The helper checks only
+        that the returned item carries a target after a set and none after a
+        clear (it reads no timestamp), and raises ``ContractMismatchError`` if
+        the gateway did not apply it. The mutation may already have committed;
+        it is not retried.
+        Read the error's ``returned_item_id`` with ``workgraph_get`` when present.
+        Terminal items are refused by the gateway before this check.
+        """
         params: dict[str, Any] = {
             "id": id,
             "expected_revision": expected_revision,
@@ -5661,6 +5721,8 @@ class MobHandle:
         }
         raw = await self._runtime._rpc("meta/workgraph/update", params)
         item_data = raw.get("item", raw) if isinstance(raw, dict) else raw
+        if "finish_by" in params:
+            _verify_finish_by(params["finish_by"], item_data, update=True)
         return WorkGraphItem.from_dict(item_data)
 
     async def workgraph_claim(
@@ -5785,9 +5847,15 @@ class MobHandle:
         ``{"kind": "identity", "identity": ...}`` (lowered server-side to an
         owner key against the runtime's mob id), or
         ``{"kind": "owner", "owner_key": {"kind": ..., "id": ...}}``.
+        On a finish-by ``ContractMismatchError``, read ``returned_item_id``
+        with ``workgraph_get`` when present instead of repeating goal creation;
+        the item and its attention binding may already have committed.
         """
         params: dict[str, Any] = {"title": title, "target": target, **kwargs}
         raw = await self._runtime._rpc("meta/workgraph/goal/create", params)
+        if "finish_by" in params:
+            item_data = raw.get("item") if isinstance(raw, dict) else None
+            _verify_finish_by(params["finish_by"], item_data)
         return WorkGraphGoalResult.from_dict(raw)
 
     async def workgraph_goal_confirm(

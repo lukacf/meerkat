@@ -2047,8 +2047,9 @@ mod tests {
     /// the target stays when that read holds the receipt's own revision. A
     /// receipt of an earlier revision than the schedule now holds (another
     /// write came between the write and the gate's read) is answered
-    /// without the target, and so is a receipt whose id names no schedule:
-    /// neither is a schedule the gate judged for this caller.
+    /// without the target, and so is a receipt whose id does not parse, one
+    /// whose id no schedule holds, and one whose schedule the gate cannot
+    /// read: none is a schedule the gate judged for this caller.
     #[tokio::test]
     async fn a_receipt_keeps_its_target_only_for_the_schedule_as_its_write_left_it() {
         let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
@@ -2083,7 +2084,7 @@ mod tests {
             "a receipt of the schedule's own revision keeps its target: {current}"
         );
 
-        // A receipt whose id names no schedule: nothing was judged for it.
+        // A receipt whose id does not parse: nothing was judged for it.
         let unnamed = answered_through_the_gate(
             &service,
             &stored.schedule_id,
@@ -2095,6 +2096,44 @@ mod tests {
             "a receipt whose id does not parse is answered without its target: {unnamed}"
         );
         assert_eq!(unnamed["changed"]["kind"], "updated", "{unnamed}");
+
+        // A receipt whose id parses and that no schedule holds: the read
+        // fails, so nothing was judged for it either.
+        let absent = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!(ScheduleId::new().to_string()), written_at.clone()),
+        )
+        .await;
+        assert!(
+            absent.get("target").is_none(),
+            "a receipt that names an id no schedule holds is answered without its target: \
+             {absent}"
+        );
+
+        // A store the gate cannot read: whether the caller's read answers
+        // the schedule cannot be established, so the target is cut. A create
+        // names no schedule before it is made, so it reaches the tools.
+        let unreadable = ConsoleScheduleToolGate::new(
+            Arc::new(Answers(receipt(
+                json!(stored.schedule_id.to_string()),
+                written_at.clone(),
+            ))),
+            ScheduleService::new(Arc::new(DisabledScheduleStore)),
+        );
+        let create = raw(&json!({
+            "trigger": serde_json::to_value(every_hour()).unwrap(),
+            "target": target,
+        }));
+        let unjudged = unreadable
+            .dispatch(call("meerkat_schedule_create", &create))
+            .await
+            .expect("the create reaches the tools");
+        let unjudged: Value = serde_json::from_str(&unjudged.result.text_content()).unwrap();
+        assert!(
+            unjudged.get("target").is_none(),
+            "a receipt whose schedule cannot be read is answered without its target: {unjudged}"
+        );
 
         // Another write moves the schedule past the receipt's revision.
         let moved = service

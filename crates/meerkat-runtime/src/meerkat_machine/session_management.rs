@@ -9581,18 +9581,18 @@ impl MeerkatMachine {
                         // left for such an input. What the stop made owed
                         // is sent by its own cleanup, before any caller is
                         // answered, so a caller that left at its grace
-                        // loses nothing. A failed cleanup sends nothing:
-                        // what is still owed then is sent at a retry of the
-                        // stop or at the registration's next end, if one
-                        // comes.
-                        if result.is_ok() {
-                            worker_machine
-                                .send_owed_peer_end_answers_of_stopped_registration(
-                                    &worker_session_id,
-                                    &worker_epoch_id,
-                                )
-                                .await;
-                        }
+                        // loses nothing. The pass runs whatever the cleanup
+                        // answered: a cleanup that failed after its sweep's
+                        // commit landed has ended those inputs in the
+                        // store, and the claim of each answer is judged by
+                        // the session's durability health, which refuses
+                        // it where the commit did not land.
+                        worker_machine
+                            .send_owed_peer_end_answers_of_stopped_registration(
+                                &worker_session_id,
+                                &worker_epoch_id,
+                            )
+                            .await;
                         result
                     },
                 ));
@@ -11871,6 +11871,20 @@ ControlFlow::Break(()) => return Ok(()),
             ControlFlow::Continue(handles) => handles,
             ControlFlow::Break(()) => return Ok(()),
         };
+        // The pass that sends the answers this teardown comes to owe for
+        // peer inputs is the teardown's own from here. It is bound while the
+        // teardown holds M, to this registration's machine and to the
+        // runtime its drain served, and it runs once: before Phase 7 where
+        // the teardown gets there, and as this owner drops where the
+        // teardown fails or leaves earlier, so an unregister that failed
+        // after its drain's sweep still sends what that sweep made owed.
+        // The claim of each answer is judged by the session's durability
+        // health, which refuses it where the sweep's commit did not land.
+        let mut peer_end_answers = crate::stack_relief::box_in_own_frame(|| {
+            self.owed_peer_end_answer_pass_through(session_id, peer_ingress_runtime)
+        })
+        .await;
+        peer_end_answers.owe();
         match crate::stack_relief::box_in_own_frame(|| async {
         // Phase 3: drop the mutation gate so the in-flight run and the runtime
         // loop can re-acquire it to commit and exit. Phase 4: await quiescence.
@@ -12554,10 +12568,7 @@ ControlFlow::Break(()) => return Ok(()),
         // transition closes the session's handles, so the answers the
         // machine owes for peer inputs this teardown ended unfinished
         // are sent now, bounded, while a claim can still be applied.
-        crate::stack_relief::box_in_own_frame(|| {
-            self.send_owed_peer_end_answers(session_id, peer_ingress_runtime.as_ref())
-        })
-        .await;
+        crate::stack_relief::box_in_own_frame(|| peer_end_answers.release()).await;
         crate::stack_relief::box_in_own_frame(|| async {
         // Phase 7: stage + commit the final UnregisterSession.
         #[cfg(feature = "live")]
@@ -14435,10 +14446,14 @@ Ok::<(), RuntimeDriverError>(())
         };
 
         // The abandonment and its durable write run detached, owning M and the
-        // runless-terminal announcement: a caller dropped while that write is
-        // in flight cannot lose the notification of a write that commits
-        // later. The detached work hands back M before the announcement, so
-        // an abandoned hand-back releases M first and then tells.
+        // two announcements: a caller dropped while that write is in flight
+        // cannot lose the notification of a write that commits later, nor
+        // the pass for the answers that write made owed. The detached work
+        // hands back M before the announcements, so an abandoned hand-back
+        // releases M first, then tells, then starts the pass.
+        // The pass is bound here, under M: it acts on the registration this
+        // sweep ends.
+        let mut peer_end_answers = self.owed_peer_end_answer_pass(session_id).await;
         let abandonment = crate::tokio::spawn({
             let driver = Arc::clone(&driver);
             let completions = Arc::clone(&completions);
@@ -14450,16 +14465,18 @@ Ok::<(), RuntimeDriverError>(())
                     &completions,
                     reason,
                     &mut runless_terminal,
+                    &mut peer_end_answers,
                 )
                 .await;
-                (gate_guard, runless_terminal, outcome)
+                (gate_guard, runless_terminal, peer_end_answers, outcome)
             }
         });
-        let (gate_guard, mut runless_terminal, outcome) = abandonment.await.map_err(|error| {
-            RuntimeDriverError::Internal(format!(
-                "retired pending-input abandonment for session {session_id} failed: {error}"
-            ))
-        })?;
+        let (gate_guard, mut runless_terminal, mut peer_end_answers, outcome) =
+            abandonment.await.map_err(|error| {
+                RuntimeDriverError::Internal(format!(
+                    "retired pending-input abandonment for session {session_id} failed: {error}"
+                ))
+            })?;
         let prepared = outcome.and_then(|(abandoned, terminal_batches)| {
             let dispatch = match publication_handle {
                 Some(publication_handle) => {
@@ -14479,7 +14496,18 @@ Ok::<(), RuntimeDriverError>(())
         // its publication and before any error returns. Entering retirement
         // abandons nothing here and tells nothing.
         runless_terminal.release();
-        let (abandoned, terminal_batches, dispatch) = prepared?;
+        let (abandoned, terminal_batches, dispatch) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // The sweep failed after its durable step committed (its
+                // archival failed, or its publication could not be
+                // prepared), or its durable step did not commit. What a
+                // committed sweep made owed is sent before the error is
+                // answered; one that did not commit owes no pass.
+                peer_end_answers.release().await;
+                return Err(error);
+            }
+        };
 
         // The dispatch publishes every committed directed batch with its
         // nondirected siblings; its start permit is sent before anything is
@@ -14528,12 +14556,10 @@ Ok::<(), RuntimeDriverError>(())
         // committed round of it had applied): what the sweep made owed is
         // sent now, whatever the publication of the inputs it ended
         // answered, since no completion bridge is left for such an input.
-        // This point is reached only when the sweep's durable step
-        // succeeded and its publication could be prepared: a sweep that
-        // failed before it has returned above and runs no pass, and what is
-        // owed then is sent at the registration's next end, if one comes.
-        self.send_owed_peer_end_answers_through_drain_runtime(session_id)
-            .await;
+        // The pass is the sweep's own: owed at its durable commit and run
+        // by the machine's cleanup runtime, so a caller dropped at any
+        // point after that commit leaves it running or starts it.
+        peer_end_answers.release().await;
         directed_result.and(nondirected_result)?;
         Ok(abandoned)
     }
@@ -14542,14 +14568,17 @@ Ok::<(), RuntimeDriverError>(())
     /// detached work that holds the session's M: abandon every pending input
     /// of the retired session, owing `runless_terminal` when the abandonment
     /// commits, and, when a later step fails, as a conservative re-observation
-    /// after a possibly committed transition. Returns the abandoned count and
-    /// the committed terminal batches, which name the inputs whose waiters the
-    /// abandonment terminates and each directed batch's outbox owner.
+    /// after a possibly committed transition. `peer_end_answers` is owed
+    /// where the abandonment is committed, and only there. Returns the
+    /// abandoned count and the committed terminal batches, which name the
+    /// inputs whose waiters the abandonment terminates and each directed
+    /// batch's outbox owner.
     async fn abandon_retired_pending_inputs_owing(
         driver: &SharedDriver,
         completions: &SharedCompletionRegistry,
         reason: String,
         runless_terminal: &mut super::RunlessTerminalAnnouncement,
+        peer_end_answers: &mut super::OwedPeerEndAnswerPass,
     ) -> Result<
         (
             usize,
@@ -14569,7 +14598,10 @@ Ok::<(), RuntimeDriverError>(())
             reason,
         )?;
         let abandoned = match driver
-            .abandon_pending_inputs(crate::input_state::InputAbandonReason::Retired)
+            .abandon_pending_inputs_owing_peer_end_answers(
+                crate::input_state::InputAbandonReason::Retired,
+                peer_end_answers,
+            )
             .await
         {
             Ok(abandoned) => abandoned,
@@ -14579,6 +14611,8 @@ Ok::<(), RuntimeDriverError>(())
                 // archival) failed, or left its commit uncertain: when inputs
                 // left the active set, a conservative re-observation after a
                 // possibly committed transition is owed, and the error stands.
+                // The pass for peer answers is not conservative: the driver
+                // owed it only if the commit landed.
                 if driver.as_driver().active_input_ids().len() < completion_input_ids.len() {
                     runless_terminal.owe();
                 }

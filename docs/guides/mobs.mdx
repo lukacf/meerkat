@@ -3029,7 +3029,7 @@ goes. The caller may view a mob that it manages and whose host keeps none
 of its members from the caller's member tools. A mob below that the
 caller may not view, or that is not loaded, is left out as if it were
 absent: it is not observed, nothing is looked for below it, and the
-members seated in it are left out of the read of the mob above it. So a
+members seated in it are left out when the mob above it is read. So a
 caller that may view every mob below, all of them loaded, reads the
 answer of `mob/standing`; a caller that may view some reads the
 composition over those, the same bytes with and without the others; and a

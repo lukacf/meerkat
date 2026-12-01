@@ -668,7 +668,7 @@ async fn a_named_member_reads_the_same_after_its_mob_was_unloaded_and_loaded_aga
     );
     assert!(
         not_loaded(&state, &launch).await,
-        "the read of the named member loaded its mob"
+        "reading the named member loaded its mob"
     );
 
     load(&state, &launch).await;
@@ -681,7 +681,7 @@ async fn a_named_member_reads_the_same_after_its_mob_was_unloaded_and_loaded_aga
     assert_eq!(after.to_string(), before.to_string());
     assert!(
         not_loaded(&state, &helper).await,
-        "the read of the named member loaded the mob below"
+        "reading the named member loaded the mob below"
     );
     destroy_all(&state).await;
 }

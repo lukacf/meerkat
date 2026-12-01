@@ -1851,54 +1851,76 @@ class CiWorkflowTests(unittest.TestCase):
 
         # The script's shell ended alone, as by a signal sent to it only: the
         # shell ends by that signal, as a one-line step's command does, and
-        # the sampler, which was not signalled, is gone about a second later.
+        # the sampler, which was not signalled, leaves by itself. The script
+        # says within about a second; the row waits for the fact, and its
+        # limit only names a sampler that never leaves. The run's processes
+        # are told by the session the row starts the step in: another run of
+        # the script on the host (a second checkout running this row, stood
+        # in for here by a bystander) has the same command line and is none
+        # of this run's.
         if not os.path.exists("/proc/self/stat"):
             return
         compile_name, command, _ = COMPILE_PATHS["rust-unit-build"]
         (step,) = [step for step in steps_of(workflow["jobs"]["rust-unit-build"]) if step.get("name") == compile_name]
-        with tempfile.TemporaryDirectory() as tmp:
+        named = READINGS_SCRIPT.name.encode()
+
+        def of_the_script(session):
+            """(pid, parent) of the script's shell and of its sampler: the
+            processes of `session` whose command line names the script."""
+            found = []
+            for entry in os.listdir("/proc"):
+                if entry.isdigit():
+                    try:
+                        command_line = Path(f"/proc/{entry}/cmdline").read_bytes()
+                        # After the command's name: state, parent, group, session.
+                        fields = Path(f"/proc/{entry}/stat").read_text().rsplit(")", 1)[1].split()
+                        if named in command_line and int(fields[3]) == session:
+                            found.append((int(entry), int(fields[1])))
+                    except (OSError, ValueError, IndexError):
+                        pass
+            return found
+
+        def started(tmp, seconds):
+            """The step in a session of its own, its command a stand-in that
+            runs for `seconds`, once its first reading is printed: its shell
+            and its sampler are running."""
             staged(tmp)
             script = Path(tmp) / "step.sh"
             script.write_text(step["run"])
             env = {"PATH": os.environ.get("PATH", ""), "RUNNER_TEMP": str(Path(tmp) / "runner-temp"),
-                   "CARGO_TARGET_DIR": str(Path(tmp) / "target"),
-                   "STAND_IN_ARGUMENTS": str(Path(tmp) / "arguments"), "STAND_IN_SECONDS": "30", "STAND_IN_STATUS": "0"}
-            marker = str(Path(tmp) / "scripts" / READINGS_SCRIPT.name).encode()
+                   "CARGO_TARGET_DIR": str(Path(tmp) / "target"), "STAND_IN_ARGUMENTS": str(Path(tmp) / "arguments"),
+                   "STAND_IN_SECONDS": str(seconds), "STAND_IN_STATUS": "0"}
+            process = subprocess.Popen([shutil.which("bash"), "-e", str(script)], cwd=tmp, env=env, text=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+            ended.append(process)
+            self.assertRegex(process.stdout.readline().rstrip("\n"), reading)
+            return process
 
-            def of_the_script():
-                """(pid, parent) of the script's shell and of its sampler."""
-                found = []
-                for entry in os.listdir("/proc"):
-                    if entry.isdigit():
-                        try:
-                            command_line = Path(f"/proc/{entry}/cmdline").read_bytes()
-                            if marker in command_line.replace(b"./scripts/", str(Path(tmp) / "scripts").encode() + b"/"):
-                                parent = int(Path(f"/proc/{entry}/stat").read_text().rsplit(")", 1)[1].split()[1])
-                                found.append((int(entry), parent))
-                        except (OSError, ValueError, IndexError):
-                            pass
-                return found
-
-            shell = subprocess.Popen([shutil.which("bash"), "-e", str(script)], cwd=tmp, env=env, text=True,
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        ended = []
+        outer_limit = 60
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as elsewhere:
             try:
-                self.assertRegex(shell.stdout.readline().rstrip("\n"), reading)
-                running = of_the_script()
+                # The bystander outlives the row's outer limit: the row ends it.
+                bystander = started(elsewhere, 10 * outer_limit)
+                shell = started(tmp, 30)
+                running = of_the_script(shell.pid)
                 self.assertGreaterEqual(len(running), 2, "the script's shell and its sampler")
                 (own,) = [pid for pid, parent in running if parent == shell.pid]
                 os.kill(own, signal.SIGTERM)
                 self.assertEqual(shell.wait(timeout=10), 128 + signal.SIGTERM)
-                deadline = time.monotonic() + 3
-                while of_the_script() and time.monotonic() < deadline:
+                deadline = time.monotonic() + outer_limit
+                while of_the_script(shell.pid) and time.monotonic() < deadline:
                     time.sleep(0.05)
-                self.assertEqual(of_the_script(), [], "the sampler left with its parent")
+                self.assertEqual(of_the_script(shell.pid), [], "the sampler left with its parent")
+                self.assertGreaterEqual(len(of_the_script(bystander.pid)), 2, "the other run goes on, with its sampler")
             finally:
-                try:
-                    os.killpg(shell.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                shell.stdout.close()
-                shell.wait()
+                for process in ended:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.stdout.close()
+                    process.wait()
 
     def test_the_lib_jobs_build_in_a_step_of_their_own_and_then_only_run(self):
         """The extension-state and voice lib jobs compiled and ran their

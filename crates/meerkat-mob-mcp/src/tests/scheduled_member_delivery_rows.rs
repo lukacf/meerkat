@@ -1061,7 +1061,7 @@ async fn an_archived_identity_entry_probes_missing_and_ready_again_once_unarchiv
     let seated = probe(&hosted.host, &due).await;
     assert!(
         probe_ready(&seated),
-        "the created identity is seated and ready: {seated:?}"
+        "the created identity probes ready: {seated:?}"
     );
 
     let archived = settled_change(&handle, "desk-1", || {
@@ -1115,7 +1115,8 @@ async fn an_archived_identity_entry_probes_missing_and_ready_again_once_unarchiv
     // authority: the unarchive answers the seat's refusal and the identity
     // stays owed its seat, as after any seat that fails (the mob's next
     // start seats it). The row pins the probe of an unarchived entry that
-    // is not seated yet; a seated one is the probe at the row's start.
+    // is not seated yet; the probe at the row's start is ready too, and
+    // nothing in the row reads whether that identity's seat is done.
     let unarchived = settled_change(&handle, "desk-1", || {
         handle.unarchive_identity(
             meerkat_mob::IdentityArchiveChange::new(

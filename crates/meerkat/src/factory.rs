@@ -5120,7 +5120,7 @@ impl AgentFactory {
         Ok(auth_binding)
     }
 
-    /// Materialize the public Live (`gpt-live-1`) realtime target for the
+    /// Materialize the public Live (`gpt-live-1.1`) realtime target for the
     /// host identity, honoring the exact authorized binding-use witness and
     /// the generated AuthMachine lease for the same durable session.
     ///

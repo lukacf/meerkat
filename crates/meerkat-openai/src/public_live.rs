@@ -1,4 +1,5 @@
-//! Public OpenAI Live (`gpt-live-1`) broker adapter over `oai_rt_rs::live`.
+//! Public OpenAI Live (`gpt-live-1.1`, `gpt-live-1`) broker adapter over
+//! `oai_rt_rs::live`.
 //!
 //! This module owns provider mechanics only. It validates a registry-minted
 //! realtime target for the public Live API, creates the WebRTC session with a
@@ -26,6 +27,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use meerkat_core::model_profile::ModelProfile;
 use meerkat_core::model_profile::catalog::ModelReleaseStage;
 use meerkat_core::types::Message;
 use meerkat_llm_core::provider_runtime::errors::ProviderClientError;
@@ -1228,10 +1230,14 @@ impl PublicLiveBrokerFactory {
         })
     }
 
-    fn admit_target(
-        target: ResolvedRealtimeTarget,
-    ) -> Result<AdmittedPublicLiveTarget, ProviderClientError> {
-        let profile = target.profile().profile();
+    /// The catalog facts that make a model a released public Live model: the
+    /// `gpt-live` family, not experimental, realtime-capable. This is the
+    /// one statement of them: the broker applies it to the resolved target's
+    /// witness, and a host composing a public Live authority applies it to
+    /// its identity's catalog profile, so both admit the same rows
+    /// (`gpt-live-1.1`, `gpt-live-1`) and a new released Live model is a
+    /// catalog row and nothing else.
+    pub fn admit_model_profile(profile: &ModelProfile) -> Result<(), ProviderClientError> {
         if profile.model_family != GPT_LIVE_MODEL_FAMILY {
             return Err(ProviderClientError::MissingFeature(
                 "openai-live-model-family",
@@ -1245,6 +1251,13 @@ impl PublicLiveBrokerFactory {
         if !profile.realtime {
             return Err(ProviderClientError::MissingFeature("openai-live-realtime"));
         }
+        Ok(())
+    }
+
+    fn admit_target(
+        target: ResolvedRealtimeTarget,
+    ) -> Result<AdmittedPublicLiveTarget, ProviderClientError> {
+        Self::admit_model_profile(target.profile().profile())?;
         let (identity, _, connection) = target.into_parts();
         if !matches!(
             connection.backend,
@@ -1383,6 +1396,11 @@ impl PublicLiveBrokerFactory {
             input: config.context_seed.initial_input(),
             instructions: Self::session_instructions(config).map_or(Field::Absent, Field::Value),
             store: None,
+            // No WebRTC standby: inference runs from the first frame and
+            // never pauses, so the broker's turn and delegation bookkeeping
+            // always has a provider that is listening.
+            wake_policy: None,
+            idle_timeout_s: None,
         }
     }
 
@@ -3809,6 +3827,18 @@ impl SessionState {
             } => {
                 tracing::info!(%event_id, %code, %message, "public Live provider info");
             }
+            // Standby notices. This broker opens every session without a
+            // wake policy (`session_config`), so the provider has no reason
+            // to send either. They carry no content and the connected
+            // session is the same one before and after, so an unrequested
+            // one is logged with its identity and decides nothing: closing
+            // the call over a lifecycle notice would be the worse outcome.
+            ServerEvent::Resumed { event_id } => {
+                tracing::warn!(%event_id, "public Live resumed a session that requested no standby");
+            }
+            ServerEvent::Paused { event_id } => {
+                tracing::warn!(%event_id, "public Live paused a session that requested no standby");
+            }
             ServerEvent::InputAudioMuted { .. }
             | ServerEvent::InputAudioUnmuted { .. }
             | ServerEvent::UsageUpdated { .. }
@@ -5058,7 +5088,7 @@ mod tests {
     fn session_closed() -> Value {
         json!({
             "type":"session.closed","event_id":"c","session":{
-                "id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0
+                "id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0
             },"reason":"close_requested","usage":{"seconds":1.0}
         })
     }
@@ -5116,27 +5146,38 @@ mod tests {
         ));
         assert!(matches!(
             PublicLiveBrokerFactory::try_from_target(realtime_target(
-                "gpt-live-1",
+                "gpt-live-1.1",
                 OpenAiBackendKind::ChatGptBackend
             )),
             Err(ProviderClientError::MissingFeature(
                 "openai-live-openai-api-backend"
             ))
         ));
-        let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
+        // The original public Live model stays admitted for hosts that pin
+        // it; the session then names that model, not the default.
+        let pinned = PublicLiveBrokerFactory::try_from_target(realtime_target(
             "gpt-live-1",
+            OpenAiBackendKind::OpenAiApi,
+        ))
+        .expect("the original released public row admits");
+        let pinned_session = pinned.session_config(
+            &PublicLiveOpenConfig::new("v=0\r\nOFFER", "marin").expect("valid config"),
+        );
+        assert_eq!(pinned_session.model, "gpt-live-1");
+        let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
+            "gpt-live-1.1",
             OpenAiBackendKind::OpenAiApi,
         ))
         .expect("released public row admits");
         let rendered = format!("{factory:?}");
         assert!(!rendered.contains("credential-secret"));
-        assert!(!rendered.contains("gpt-live-1"));
+        assert!(!rendered.contains("gpt-live"));
     }
 
     #[test]
     fn session_config_selects_client_delegation_voice_and_instructions_only() {
         let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1",
+            "gpt-live-1.1",
             OpenAiBackendKind::OpenAiApi,
         ))
         .expect("admitted factory");
@@ -5144,7 +5185,7 @@ mod tests {
             .expect("valid config")
             .with_instructions("Keep answers short.");
         let session = factory.session_config(&config);
-        assert_eq!(session.model, "gpt-live-1");
+        assert_eq!(session.model, "gpt-live-1.1");
         let audio = session.audio.expect("voice selection");
         assert!(audio.format.is_none(), "WebRTC negotiates media");
         assert_eq!(
@@ -5157,6 +5198,10 @@ mod tests {
             Field::Value("Keep answers short.".to_string())
         );
         assert!(session.client.is_none() && session.input.is_none() && session.store.is_none());
+        assert!(
+            session.wake_policy.is_none() && session.idle_timeout_s.is_none(),
+            "no WebRTC standby: inference runs from the first frame"
+        );
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("OFFER") && !rendered.contains("marin"));
         assert!(!rendered.contains("Keep answers short"));
@@ -5189,7 +5234,7 @@ mod tests {
             .unwrap()
             .with_history(&history);
         let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1",
+            "gpt-live-1.1",
             OpenAiBackendKind::OpenAiApi,
         ))
         .unwrap();
@@ -5225,7 +5270,7 @@ mod tests {
             .unwrap()
             .with_history(&history);
         let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1",
+            "gpt-live-1.1",
             OpenAiBackendKind::OpenAiApi,
         ))
         .unwrap();
@@ -5245,7 +5290,7 @@ mod tests {
             .with_instructions("Speak briefly.")
             .with_context_summary("The agent is comparing two tables.");
         let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1",
+            "gpt-live-1.1",
             OpenAiBackendKind::OpenAiApi,
         ))
         .unwrap();
@@ -5293,7 +5338,7 @@ mod tests {
             .with_history(&recent)
             .with_context_summary("The agent compared two tables.");
         let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1",
+            "gpt-live-1.1",
             OpenAiBackendKind::OpenAiApi,
         ))
         .unwrap();
@@ -5399,7 +5444,7 @@ mod tests {
             .with_instructions("Speak briefly.")
             .with_preceding_history_summary("The user planned a trip.", &following);
         let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1",
+            "gpt-live-1.1",
             OpenAiBackendKind::OpenAiApi,
         ))
         .unwrap();
@@ -5722,7 +5767,7 @@ mod tests {
     #[test]
     fn pending_context_can_carry_the_most_recent_turns_verbatim() {
         let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1",
+            "gpt-live-1.1",
             OpenAiBackendKind::OpenAiApi,
         ))
         .unwrap();
@@ -5813,7 +5858,7 @@ mod tests {
     fn pending_context_after_recent_says_the_recent_turns_are_known() {
         use meerkat_core::types::UserMessage;
         let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1",
+            "gpt-live-1.1",
             OpenAiBackendKind::OpenAiApi,
         ))
         .unwrap();
@@ -5852,7 +5897,7 @@ mod tests {
     #[test]
     fn pending_context_is_instructions_context_distinct_from_the_summary() {
         let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1",
+            "gpt-live-1.1",
             OpenAiBackendKind::OpenAiApi,
         ))
         .unwrap();
@@ -5903,7 +5948,7 @@ mod tests {
             .map(|index| Message::User(meerkat_core::types::UserMessage::text(index.to_string())))
             .collect::<Vec<_>>();
         let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1",
+            "gpt-live-1.1",
             OpenAiBackendKind::OpenAiApi,
         ))
         .unwrap();
@@ -10499,7 +10544,7 @@ mod tests {
                 upgrade.on_upgrade(move |mut socket| async move {
                     // The provider starts the session first (#1794: a close
                     // is held until `session.started`).
-                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0}})).await;
+                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0}})).await;
                     send_json(&mut socket, input_delta("book a table")).await;
                     send_json(&mut socket, delegation_created("dlg_cue", "client")).await;
                     send_json(&mut socket, output_delta_span("one moment", 1500.0, 2000.0)).await;
@@ -10550,7 +10595,7 @@ mod tests {
         let (_, session) = recorder
             .scope(async {
                 PublicLiveBrokerFactory::__try_from_target_with_base_url(
-                    realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+                    realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
                     &format!("http://{address}/v1/"),
                 )
                 .unwrap()
@@ -10625,7 +10670,7 @@ mod tests {
             let held = Arc::clone(&server_held);
             async move {
                 upgrade.on_upgrade(move |mut socket| async move {
-                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0}})).await;
+                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0}})).await;
                     send_json(&mut socket, input_delta("book a table")).await;
                     send_json(&mut socket, delegation_created("dlg_cue", "client")).await;
                     send_json(&mut socket, output_delta_span("one moment", 1500.0, 2000.0)).await;
@@ -10668,7 +10713,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let (_, session) = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
             &format!("http://{address}/v1/"),
         )
         .unwrap()
@@ -10789,7 +10834,7 @@ mod tests {
             let end_floor = Arc::clone(&server_end_floor);
             async move {
                 upgrade.on_upgrade(move |mut socket| async move {
-                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0}})).await;
+                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0}})).await;
                     send_json(&mut socket, input_delta("book a table")).await;
                     send_json(&mut socket, delegation_created("dlg_cue", "client")).await;
                     send_json(&mut socket, output_delta_span("one moment", 1500.0, 2000.0)).await;
@@ -10832,7 +10877,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let (_, session) = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
             &format!("http://{address}/v1/"),
         )
         .unwrap()
@@ -10977,7 +11022,7 @@ mod tests {
             let floor = Arc::clone(&server_floor);
             async move {
                 upgrade.on_upgrade(move |mut socket| async move {
-                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0}})).await;
+                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0}})).await;
                     send_json(&mut socket, input_delta("book a table")).await;
                     send_json(&mut socket, delegation_created("dlg_cue", "client")).await;
                     send_json(&mut socket, input_delta_at("and summarize the report", 1000.0)).await;
@@ -11002,7 +11047,7 @@ mod tests {
         });
         let (_, session) =
             PublicLiveBrokerFactory::__try_from_target_with_base_url_and_request_timeout(
-                realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+                realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
                 &format!("http://{address}/v1/"),
                 REQUEST_TIMEOUT,
             )
@@ -11117,7 +11162,7 @@ mod tests {
             let flood = Arc::clone(&server_flood);
             async move {
                 upgrade.on_upgrade(move |mut socket| async move {
-                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0}})).await;
+                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0}})).await;
                     send_json(&mut socket, input_delta("book a table")).await;
                     send_json(&mut socket, delegation_created("dlg_cue", "client")).await;
                     send_json(&mut socket, output_delta_span("one moment", 1500.0, 2000.0)).await;
@@ -11167,7 +11212,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let (_, session) = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
             &format!("http://{address}/v1/"),
         )
         .unwrap()
@@ -11288,7 +11333,7 @@ mod tests {
             let quiet = Arc::clone(&quiet);
             Box::pin(async move {
                 upgrade.on_upgrade(move |mut socket| async move {
-                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0}})).await;
+                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0}})).await;
                     send_json(&mut socket, input_delta("book a table")).await;
                     send_json(&mut socket, delegation_created("dlg_cue", "client")).await;
                     for _ in 0..3 {
@@ -11361,7 +11406,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let (_, session) = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
             &format!("http://{address}/v1/"),
         )
         .unwrap()
@@ -11511,7 +11556,7 @@ mod tests {
         let capture = Arc::new(std::sync::Mutex::new(Capture::default()));
         let attach = move |State(capture): State<SharedCapture>, upgrade: WebSocketUpgrade| async move {
             upgrade.on_upgrade(move |mut socket| async move {
-                send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0}})).await;
+                send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0}})).await;
                 send_json(&mut socket, input_delta("book a table")).await;
                 send_json(&mut socket, delegation_created("dlg_cue", "client")).await;
                 send_json(&mut socket, output_delta_span("one moment", 1500.0, 2000.0)).await;
@@ -11549,7 +11594,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let (_, session) = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
             &format!("http://{address}/v1/"),
         )
         .unwrap()
@@ -11686,7 +11731,7 @@ mod tests {
             upgrade.on_upgrade(move |mut socket| async move {
                 // The provider starts the session first (#1794: a close
                 // is held until `session.started`).
-                send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0}})).await;
+                send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0}})).await;
                 let notice = recv_json(&mut socket, &capture).await;
                 assert_eq!(notice["type"], "session.instructions.append");
                 assert_eq!(notice["delegation_id"], "dlg_peer");
@@ -11741,7 +11786,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let factory = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
             &format!("http://{address}/v1/"),
         )
         .unwrap();
@@ -11798,7 +11843,7 @@ mod tests {
                 upgrade.on_upgrade(move |mut socket| async move {
                     // The provider starts the session first (#1794: a close
                     // is held until `session.started`).
-                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0}})).await;
+                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0}})).await;
                     let mut commands = Vec::new();
                     for _ in 0..3 {
                         let event = recv_json(&mut socket, &capture).await;
@@ -11830,7 +11875,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let factory = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
             &format!("http://{address}/v1/"),
         )
         .unwrap();
@@ -11883,6 +11928,34 @@ mod tests {
         session.close().await.unwrap();
         while session.next_observation().await.unwrap().is_some() {}
         server.abort();
+    }
+
+    /// Standby notices (`session.resumed`, `session.paused`) are typed since
+    /// the Live 1.1 protocol revision. This broker requests no standby, so an
+    /// unrequested one decides nothing: no observation, no channel error, and
+    /// the turn bookkeeping around it is untouched.
+    #[test]
+    fn unrequested_standby_notices_are_not_provider_errors() {
+        let mut state = SessionState::default();
+        for notice in ["session.resumed", "session.paused"] {
+            state
+                .apply_frame(frame(json!({"type": notice, "event_id": "standby"})))
+                .unwrap();
+            assert!(
+                drain(&mut state).is_empty(),
+                "{notice} must not surface as an unsupported provider event"
+            );
+        }
+        // The control: an event the protocol does not name still fails closed.
+        state
+            .apply_frame(frame(
+                json!({"type":"session.standby.future","event_id":"f"}),
+            ))
+            .unwrap();
+        assert!(matches!(
+            drain(&mut state).as_slice(),
+            [GptLiveBrokerObservation::UnsupportedProviderEvent]
+        ));
     }
 
     #[test]
@@ -11938,7 +12011,7 @@ mod tests {
         state
             .apply_frame(frame(
                 json!({"type":"session.closed","event_id":"c","session":{
-            "id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0
+            "id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0
         },"reason":"close_requested","usage":{"seconds":1.0}}),
             ))
             .unwrap();
@@ -11993,7 +12066,7 @@ mod tests {
     fn media_telemetry_and_readiness_frames_carry_no_observation() {
         let mut state = SessionState::default();
         for value in [
-            json!({"type":"session.started","event_id":"s","session":{"id":"live_x","model":"gpt-live-1","status":"active","expires_at":1.0}}),
+            json!({"type":"session.started","event_id":"s","session":{"id":"live_x","model":"gpt-live-1.1","status":"active","expires_at":1.0}}),
             json!({"type":"session.output_audio.delta","delta":"AAAA","start_ms":0.0,"end_ms":1.0}),
             json!({"type":"session.input_audio.append","audio":"AAAA"}),
             json!({"type":"session.usage.updated","event_id":"u","usage":{"seconds":1.0}}),
@@ -12093,7 +12166,7 @@ mod tests {
     }
 
     async fn serve_sideband(mut socket: WebSocket, capture: SharedCapture) {
-        let snapshot = json!({"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":12345.5});
+        let snapshot = json!({"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":12345.5});
         send_json(
             &mut socket,
             json!({"type":"session.started","event_id":"s","session":snapshot}),
@@ -12160,7 +12233,7 @@ mod tests {
     async fn broker_creates_attaches_seeds_and_lowers_public_events() {
         let (base_url, capture, server) = local_server().await;
         let factory = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
             &base_url,
         )
         .expect("admitted factory");
@@ -12174,7 +12247,7 @@ mod tests {
         {
             let capture = capture.lock().expect("capture lock");
             let body = capture.create_body.as_ref().expect("create body");
-            assert_eq!(body["session"]["model"], "gpt-live-1");
+            assert_eq!(body["session"]["model"], "gpt-live-1.1");
             assert_eq!(body["session"]["delegation"]["type"], "client");
             assert_eq!(body["session"]["audio"]["output"]["voice"], "marin");
             assert!(body["session"]["audio"].get("format").is_none());
@@ -12321,7 +12394,7 @@ mod tests {
             let early = Arc::clone(&server_early);
             async move {
                 upgrade.on_upgrade(move |mut socket| async move {
-                    let started = || json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0}});
+                    let started = || json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0}});
                     if fixture == CloseFixture::StartedBeforeClose {
                         send_json(&mut socket, started()).await;
                         // An observable frame after it, so the client's
@@ -12382,7 +12455,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let (_, session) = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
             &format!("http://{address}/v1/"),
         )
         .unwrap()
@@ -12499,7 +12572,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         let (_, session) = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
             &format!("http://{address}/v1/"),
         )
         .unwrap()
@@ -12531,7 +12604,7 @@ mod tests {
                     upgrade.on_upgrade(move |mut socket| async move {
                     // The provider starts the session first (#1794: a close
                     // is held until `session.started`).
-                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0}})).await;
+                    send_json(&mut socket, json!({"type":"session.started","event_id":"s","session":{"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0}})).await;
                     let mut commands = Vec::new();
                     for _ in 0..3 {
                         let event = recv_json(&mut socket, &capture).await;
@@ -12557,7 +12630,7 @@ mod tests {
                     assert_eq!(close["type"], "session.close");
                     send_json(&mut socket, json!({
                         "type":"session.closed","event_id":"c","session":{
-                            "id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0
+                            "id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0
                         },"reason":"close_requested","usage":{"seconds":1.0}
                     })).await;
                 })
@@ -12578,7 +12651,7 @@ mod tests {
             let factory = thinking_evidence
                 .scope(async {
                     PublicLiveBrokerFactory::__try_from_target_with_base_url(
-                        realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+                        realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
                         &format!("http://{address}/v1/"),
                     )
                     .unwrap()
@@ -12770,7 +12843,7 @@ mod tests {
                 axum::serve(listener, app).await.unwrap();
             });
             let factory = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-                realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+                realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
                 &format!("http://{address}/v1/"),
             )
             .unwrap();
@@ -12856,7 +12929,7 @@ mod tests {
     async fn long_pause_and_delayed_delegation_readout_preserve_output_identity() {
         let capture = Arc::new(std::sync::Mutex::new(Capture::default()));
         async fn quiet_after_output(mut socket: WebSocket, capture: SharedCapture) {
-            let snapshot = json!({"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0});
+            let snapshot = json!({"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0});
             send_json(
                 &mut socket,
                 json!({"type":"session.started","event_id":"s","session":snapshot}),
@@ -12896,7 +12969,7 @@ mod tests {
             axum::serve(listener, app).await.expect("serve fixture");
         });
         let factory = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
             &format!("http://{address}/v1/"),
         )
         .expect("admitted factory");
@@ -12967,7 +13040,7 @@ mod tests {
                     send_json(
                     &mut socket,
                     json!({"type":"session.started","event_id":"s","session":{
-                        "id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0
+                        "id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0
                     }}),
                 )
                 .await;
@@ -12999,7 +13072,7 @@ mod tests {
                 axum::serve(listener, app).await.unwrap();
             });
             let factory = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-                realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+                realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
                 &format!("http://{address}/v1/"),
             )
             .unwrap();
@@ -13047,7 +13120,7 @@ mod tests {
     async fn seed_failure_closes_without_retrying() {
         let capture = Arc::new(std::sync::Mutex::new(Capture::default()));
         async fn reject_seed(mut socket: WebSocket, capture: SharedCapture) {
-            let snapshot = json!({"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":1.0});
+            let snapshot = json!({"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":1.0});
             send_json(
                 &mut socket,
                 json!({"type":"session.started","event_id":"s","session":snapshot}),
@@ -13080,7 +13153,7 @@ mod tests {
             axum::serve(listener, app).await.expect("serve fixture");
         });
         let factory = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1", OpenAiBackendKind::OpenAiApi),
+            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
             &format!("http://{address}/v1/"),
         )
         .expect("admitted factory");

@@ -375,17 +375,17 @@ output are derived projections.
 | `vision` | Model can process image content in user messages | Yes | Yes for chat, Responses, and `gpt-realtime-2`; no for GPT Live rows | Yes |
 | `image_tool_results` | Model can process image content in tool results | Yes | Yes for current chat and Responses rows; no for `gpt-realtime-2` or GPT Live rows | Yes |
 | `inline_video` | Model can process video content in user messages, including inline bytes and provider-readable URI references | No | No | Yes |
-| `realtime` | Model can back a caller-initiated live channel | No | `gpt-realtime-2` (Realtime), `gpt-live-1` (stable public Live), `gpt-live-1-codex` (experimental/private Live) | No current catalog row |
+| `realtime` | Model can back a caller-initiated live channel | No | `gpt-realtime-2` (Realtime), `gpt-live-1.1` and `gpt-live-1` (stable public Live), `gpt-live-1-codex` (experimental/private Live) | No current catalog row |
 | `supports_web_search` | Model supports provider-native web search tools | Yes | Yes for chat catalog rows; not `gpt-realtime-2`, GPT Live, or Codex | Yes |
 
 Catalog eligibility is not host availability. `gpt-realtime-2` uses the
-`openai-realtime` composition. Both GPT Live rows need the separate
+`openai-realtime` composition. The GPT Live rows need the separate
 `openai-live` composition, a host-installed and advertised `execution_identity`
 authority with the appropriate host-owned binding/profile, and an explicit
 `transport: "webrtc"` on `live/open`. Transport flags alone do not install that
 authority, and these rows are not interchangeable `--live-ws` targets.
 `gpt-live-1-codex` additionally requires the `experimental-gpt-live` feature
-and private experimental admission. Both Live rows currently use
+and private experimental admission. Every Live row currently uses
 provider-managed turns, with no vision or explicit-commit capability.
 
 These fields are set in `crates/meerkat-models/src/capabilities/**` (the types live in `crates/meerkat-core/src/model_profile/**`) and exposed via `ModelProfile`. They control:

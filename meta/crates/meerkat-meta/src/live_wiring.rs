@@ -12,7 +12,7 @@
 //! Feature gating: the strict GPT Live machinery here (WebRTC answer, strict
 //! pending/active custody, capability projection, public observation) is
 //! compiled under `openai-live`, which serves the released public
-//! `gpt-live-1` path via `LiveCapabilityProvider::public`. The deprecated
+//! `gpt-live-1.1` path via `LiveCapabilityProvider::public`. The deprecated
 //! private ChatGPT-brokered path adds only its factory identity under
 //! `experimental-gpt-live` via `LiveCapabilityProvider::experimental`.
 
@@ -1258,7 +1258,7 @@ async fn retain_live_rpc_response_delivery(
 /// Meerkat factory that will admit strict GPT Live opens.
 ///
 /// Stock Meta composition uses [`Self::disabled`]. An embedding host may
-/// opt in through `Self::public` (released `gpt-live-1`, `openai-live`) by
+/// opt in through `Self::public` (released `gpt-live-1.1`, `openai-live`) by
 /// supplying its already-configured factory, exact realm, and the composed
 /// open authority, or through the deprecated `Self::experimental` path,
 /// which additionally pins the exact experimental factory identity. Every
@@ -1278,7 +1278,7 @@ struct ConfiguredLiveCapabilityProvider {
     factory: Arc<AgentFactory>,
     realm: RealmId,
     /// Exact experimental factory identity pinned by the deprecated private
-    /// registration. The public `gpt-live-1` path has no factory identity:
+    /// registration. The public `gpt-live-1.1` path has no factory identity:
     /// its admission is the catalog row plus the configured binding, both
     /// already sealed inside `open_authority`.
     experimental_factory: Option<ExperimentalLiveFactoryIdentity>,
@@ -1318,7 +1318,7 @@ impl LiveCapabilityProvider {
         }
     }
 
-    /// Opt in to the public Live (`gpt-live-1`) path using the one atomic
+    /// Opt in to the public Live (`gpt-live-1.1`) path using the one atomic
     /// host registration required for a usable strict channel: the composed
     /// per-open authority (which seals the host-owned execution identity and
     /// configured OpenAI binding) and the sealed WebRTC answer transport.

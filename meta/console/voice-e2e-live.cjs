@@ -29,7 +29,7 @@ const COVERAGE = {
   ownerAckBoundary: "Separate upstream deterministic owner tests gate append after generated authorization and before provider ACK",
   appendObservability: "No public provider-append count; this lane checks peer sends, canonical finals and native spoken-result duplicates",
 };
-const HELP = `PAID Meta console voice acceptance (gpt-live-1 + original gpt-5.5 agent)
+const HELP = `PAID Meta console voice acceptance (gpt-live-1.1 + original gpt-5.5 agent)
 
   npm --prefix console run e2e:voice:live
   node console/voice-e2e-live.cjs --self-test
@@ -1056,7 +1056,7 @@ provider_default = true
       fs.readFileSync(path.join(ROOT, "crates", "meerkat-meta", "console-dist", "console-app.js")));
     if (options.allowStaleBundle) log("embedded-console-bundle", { matchesCurrentBuild: currentBundle });
     else assert.ok(currentBundle, "Gateway embeds a stale console: prepare npm run build, then rebuild the openai-live binary");
-    log("gateway-ready", { pid: gateway.pid, model: "gpt-5.5", voiceModel: "gpt-live-1" });
+    log("gateway-ready", { pid: gateway.pid, model: "gpt-5.5", voiceModel: "gpt-live-1.1" });
     return { url, stop };
   } catch (error) {
     await stop();

@@ -294,6 +294,36 @@ pub trait MemberRuntimeRegistrationHook: Send + Sync {
             "the member's host selected no application tool policy for its prepared surface".into(),
         ))
     }
+
+    /// The native tools the host keeps for a member, asked once before the
+    /// member's construction is composed. `None` (the default): the member
+    /// is composed with every tool its profile mounts, as without this
+    /// method. `Some(names)`: a tool of one of the runtime's own families
+    /// (comms, memory, mob and the others
+    /// [`meerkat_core::ToolSurfaceGate::mounted_native_tools`] lists) is
+    /// composed only when the set names it; the others are absent from the
+    /// member's dispatcher, its catalog and its prepared surface, not
+    /// hidden. A tool the host itself supplies is never left out by the set.
+    ///
+    /// The answer only narrows: a name the profile does not mount is ignored
+    /// and adds no tool. It is a fact of the host, read from what the host
+    /// itself recorded for the member (the tool surface an installed
+    /// application was installed with, for one), never from a name an agent
+    /// supplied. A host answers it so that a member it recorded on an
+    /// earlier release, when the runtime mounted fewer native tools, is
+    /// still built with exactly the tools that record names. A member built
+    /// without a tool its profile mounts is reported in the log, once per
+    /// build, with the names left out.
+    ///
+    /// A refusal abandons the construction before anything of it is started
+    /// and discards the member as a refusal of
+    /// [`Self::prepare_member_surface`] does.
+    async fn select_member_native_tools(
+        &self,
+        _identity: &MemberRuntimeBuildIdentity,
+    ) -> Result<Option<meerkat_core::ToolNameSet>, MobError> {
+        Ok(None)
+    }
 }
 
 /// Where a member's provision records the selection its host made for the
@@ -437,6 +467,24 @@ impl meerkat_core::ToolSurfaceGate for MemberSurfaceGate {
             selected.record(&selection);
         }
         Ok(selection)
+    }
+
+    /// The host's [`MemberRuntimeRegistrationHook::select_member_native_tools`]
+    /// for this member. A refusal is recorded as the host's refusal of the
+    /// member's surface, in the slots of the transaction whose build asks.
+    async fn mounted_native_tools(
+        &self,
+    ) -> Result<Option<meerkat_core::ToolNameSet>, meerkat_core::ToolSurfaceRefusal> {
+        let slots = self.route.slots();
+        self.hook
+            .select_member_native_tools(&self.identity)
+            .await
+            .map_err(|error| {
+                if let Some(refusals) = &slots.refusals {
+                    refusals.record(MemberRegistrationHookCall::PrepareMemberSurface);
+                }
+                meerkat_core::ToolSurfaceRefusal::new(error.to_string())
+            })
     }
 }
 

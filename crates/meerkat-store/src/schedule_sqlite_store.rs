@@ -2448,15 +2448,20 @@ fn verify_authorized_schedule_write_in_txn(
         .map(RefusedWrite))
 }
 
-/// A write the store refuses because another writer's commit came first:
-/// the write's precondition no longer holds (the schedule or the occurrence
-/// it was made from is not what the store holds), or it brings a second
-/// occurrence under the rule of one occurrence per schedule revision and
-/// due time (see `meerkat_schedule::ScheduleStore`). The trait answers it
-/// as `ScheduleStoreError::Concurrency` with this text, as the in-memory
-/// store does. It is carried beside `StoreError`, which has no such class,
-/// and the transaction that found it is dropped, so nothing of the call is
-/// written.
+/// A write the store refuses because its own prior check fails, or because
+/// of the store's rule on new occurrences. The check is the authorized
+/// write's precondition: the schedule or the occurrence the write was made
+/// from is no longer what the store holds (another writer's commit came
+/// first), a row is held where the write expects none, or none where it
+/// expects one. The check answers the same way when it cannot compare, that
+/// is when it cannot make the fingerprint of the held row; that answer is
+/// carried here too and not told apart, as on the in-memory store, which
+/// answers every refusal of the check as one class. The rule is one
+/// occurrence per schedule revision and due time (see
+/// `meerkat_schedule::ScheduleStore`). The trait answers the carrier as
+/// `ScheduleStoreError::Concurrency` with this text. It is carried beside
+/// `StoreError`, which has no such class, and the transaction that found it
+/// is dropped, so nothing of the call is written.
 #[derive(Debug)]
 struct RefusedWrite(String);
 

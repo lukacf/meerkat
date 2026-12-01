@@ -464,8 +464,7 @@ fn driver_over(store: Store, delivery: Arc<AwaitedDelivery>) -> ScheduleDriver {
 /// between the two, and the deletion supersedes the dispatching occurrence:
 /// the await commit's precondition no longer holds. That is a benign stop.
 /// The tick does not fail, and the driver still awaits the delivery it
-/// dispatched, so that the delivery's end is recorded for the superseded
-/// occurrence.
+/// dispatched (its completion is handed to the completion waiter).
 async fn the_await_commit_that_loses_to_a_supersession_still_awaits_the_delivery(inner: Store) {
     let created = ScheduleService::new(Arc::clone(&inner))
         .create(CreateScheduleRequest {

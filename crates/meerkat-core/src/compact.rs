@@ -871,37 +871,57 @@ impl CompactionHandover {
         &mut self,
         members: impl IntoIterator<Item = (String, serde_json::Value)>,
     ) {
+        for (name, value) in members {
+            if value.is_null() {
+                continue;
+            }
+            if value.as_array().is_some_and(Vec::is_empty) {
+                self.clear_member(&name);
+                continue;
+            }
+            self.set_member(name, value);
+        }
+    }
+
+    /// Hold `value` as the member `name`, in the place of what that member
+    /// held: typed when this version reads it and it holds something, as it
+    /// was given otherwise. This is how a stored handover is read, so every
+    /// member of it is kept, whatever its value.
+    fn set_member(&mut self, name: String, value: serde_json::Value) {
         fn read_into<T: serde::de::DeserializeOwned>(
             field: &mut Vec<T>,
             value: &serde_json::Value,
         ) -> bool {
             match Vec::<T>::deserialize(value) {
-                Ok(read) => {
+                Ok(read) if !read.is_empty() => {
                     *field = read;
                     true
                 }
-                Err(_) => {
-                    field.clear();
-                    false
-                }
+                _ => false,
             }
         }
-        for (name, value) in members {
-            if value.is_null() {
-                continue;
-            }
-            self.other.remove(&name);
-            let read = match name.as_str() {
-                HANDOVER_OBLIGATIONS => read_into(&mut self.obligations, &value),
-                HANDOVER_DECISIONS => read_into(&mut self.decisions, &value),
-                HANDOVER_IDS => read_into(&mut self.ids, &value),
-                HANDOVER_NEXT_ACTIONS => read_into(&mut self.next_actions, &value),
-                _ => false,
-            };
-            let cleared = value.as_array().is_some_and(Vec::is_empty);
-            if !read && !cleared {
-                self.other.insert(name, value);
-            }
+        self.clear_member(&name);
+        let read = match name.as_str() {
+            HANDOVER_OBLIGATIONS => read_into(&mut self.obligations, &value),
+            HANDOVER_DECISIONS => read_into(&mut self.decisions, &value),
+            HANDOVER_IDS => read_into(&mut self.ids, &value),
+            HANDOVER_NEXT_ACTIONS => read_into(&mut self.next_actions, &value),
+            _ => false,
+        };
+        if !read {
+            self.other.insert(name, value);
+        }
+    }
+
+    /// Hold nothing as the member `name`.
+    fn clear_member(&mut self, name: &str) {
+        self.other.remove(name);
+        match name {
+            HANDOVER_OBLIGATIONS => self.obligations.clear(),
+            HANDOVER_DECISIONS => self.decisions.clear(),
+            HANDOVER_IDS => self.ids.clear(),
+            HANDOVER_NEXT_ACTIONS => self.next_actions.clear(),
+            _ => {}
         }
     }
 
@@ -1000,7 +1020,9 @@ impl<'de> Deserialize<'de> for CompactionHandover {
         let members =
             std::collections::BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
         let mut handover = Self::default();
-        handover.replace_members(members);
+        for (name, value) in members {
+            handover.set_member(name, value);
+        }
         Ok(handover)
     }
 }

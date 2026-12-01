@@ -1473,10 +1473,13 @@ impl DormantMob {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        let found = self
+            .found_not_dormant()
+            .await
+            .unwrap_or_else(|| "at a later read the mob is dormant".to_string());
         panic!(
-            "the mob set did not unload the idle mob {}: {:?}",
-            self.mob_id,
-            self.found_not_dormant().await
+            "the mob set did not unload the idle mob {}: {found}",
+            self.mob_id
         );
     }
 }
@@ -3209,7 +3212,9 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
         wrong.push(format!("the mob's route as added: {added:?}"));
     }
     if let Some(found) = dormant.found_not_dormant().await {
-        wrong.push(format!("meta/routing/routes/add loaded the mob: {found}"));
+        wrong.push(format!(
+            "after meta/routing/routes/add the mob was not dormant: {found}"
+        ));
     }
 
     asked.insert("meta/routing/routes/list");
@@ -3222,7 +3227,9 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
         wrong.push(format!("the launch mob's routes: {of_the_launch:?}"));
     }
     if let Some(found) = dormant.found_not_dormant().await {
-        wrong.push(format!("meta/routing/routes/list loaded the mob: {found}"));
+        wrong.push(format!(
+            "after meta/routing/routes/list the mob was not dormant: {found}"
+        ));
     }
 
     // A resolve needs the router and delivery modules, which this fixture
@@ -3251,7 +3258,9 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
         ));
     }
     if let Some(found) = dormant.found_not_dormant().await {
-        wrong.push(format!("meta/routing/resolve loaded the mob: {found}"));
+        wrong.push(format!(
+            "after meta/routing/resolve the mob was not dormant: {found}"
+        ));
     }
 
     asked.insert("meta/routing/routes/delete");
@@ -3269,7 +3278,7 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
     }
     if let Some(found) = dormant.found_not_dormant().await {
         wrong.push(format!(
-            "meta/routing/routes/delete loaded the mob: {found}"
+            "after meta/routing/routes/delete the mob was not dormant: {found}"
         ));
     }
 
@@ -3292,7 +3301,9 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
         wrong.push(format!("the mob's delivery history: {history:?}"));
     }
     if let Some(found) = dormant.found_not_dormant().await {
-        wrong.push(format!("meta/delivery/history loaded the mob: {found}"));
+        wrong.push(format!(
+            "after meta/delivery/history the mob was not dormant: {found}"
+        ));
     }
 
     asked.insert("meta/delivery/send");
@@ -3328,7 +3339,9 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
         ));
     }
     if let Some(found) = dormant.found_not_dormant().await {
-        wrong.push(format!("meta/delivery/send loaded the mob: {found}"));
+        wrong.push(format!(
+            "after meta/delivery/send the mob was not dormant: {found}"
+        ));
     }
 
     // The two methods that select a member's events are keyed by the mob
@@ -3353,7 +3366,9 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
         wrong.push(format!("the mob's event subscription: {subscribed:?}"));
     }
     if let Some(found) = dormant.found_not_dormant().await {
-        wrong.push(format!("meta/events/subscribe loaded the mob: {found}"));
+        wrong.push(format!(
+            "after meta/events/subscribe the mob was not dormant: {found}"
+        ));
     }
 
     // The gating owner is the host's: an evaluation for the mob names the
@@ -3377,7 +3392,9 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
         wrong.push(format!("the mob's gating evaluation: {evaluated:?}"));
     }
     if let Some(found) = dormant.found_not_dormant().await {
-        wrong.push(format!("meta/gating/evaluate loaded the mob: {found}"));
+        wrong.push(format!(
+            "after meta/gating/evaluate the mob was not dormant: {found}"
+        ));
     }
 
     // A host with no event log store answers the query that it has none.
@@ -3393,7 +3410,9 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
         wrong.push(format!("the mob's event query: {queried:?}"));
     }
     if let Some(found) = dormant.found_not_dormant().await {
-        wrong.push(format!("meta/query_events loaded the mob: {found}"));
+        wrong.push(format!(
+            "after meta/query_events the mob was not dormant: {found}"
+        ));
     }
     let managed_after = crate::unified_runtime::known(host).await.loaded;
     if managed_after != managed_before {

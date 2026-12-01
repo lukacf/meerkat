@@ -19766,6 +19766,11 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod workgraph_flow_reconciler_rows;
 
+    // A scheduled prompt to a member's identity, for each way the member can
+    // stand when it is due.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod scheduled_member_delivery_rows;
+
     // The member inbox read at this surface's door.
     #[cfg(not(target_arch = "wasm32"))]
     mod member_inbox_wire_rows;

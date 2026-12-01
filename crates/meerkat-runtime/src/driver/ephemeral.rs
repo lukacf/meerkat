@@ -6856,6 +6856,9 @@ impl EphemeralRuntimeDriver {
         // The host-supplied requester is a row fact: it outlives the
         // retired payload (see `InputState::requester`).
         state.requester = input.header().requester.clone();
+        // The delivery marks of a peer message are a row fact too: the
+        // drain took them from the claim it accepted the message under.
+        state.message_marks = resolved.peer_message_marks().clone();
         state.prompt_replay_identity =
             crate::input_state::PromptReplayIdentity::from_input(&input)?;
         state.external_event_replay_identity =
@@ -7137,6 +7140,9 @@ impl EphemeralRuntimeDriver {
         // The host-supplied requester is a row fact: it outlives the
         // retired payload (see `InputState::requester`).
         state.requester = input.header().requester.clone();
+        // The delivery marks of a peer message are a row fact too: the
+        // drain took them from the claim it accepted the message under.
+        state.message_marks = resolved.peer_message_marks().clone();
         state.policy = Some(PolicySnapshot {
             version: resolved.policy().policy_version,
             decision: resolved.policy().clone(),

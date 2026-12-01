@@ -1817,6 +1817,11 @@ pub enum LiveContextDeliveryReadiness {
     #[default]
     Ready,
     Pending,
+    /// A released value that the machine no longer answers: a failed
+    /// bootstrap forgoes its history prefix and observes as `Ready`. It
+    /// keeps its released place so that code written against the released
+    /// values still builds and the values after it keep their order.
+    Failed,
     Revoked,
 }
 

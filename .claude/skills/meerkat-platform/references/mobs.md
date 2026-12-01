@@ -1154,7 +1154,7 @@ depends_on_mode = "all"
 ### Agent-facing delegation tools
 
 With generated authority, `AgentMobToolSurface`
-(`crates/meerkat-mob-mcp/src/agent_tools.rs`) exposes thirteen base definitions:
+(`crates/meerkat-mob-mcp/src/agent_tools.rs`) exposes fourteen base definitions:
 
 | Tool | Purpose |
 |------|---------|
@@ -1167,6 +1167,7 @@ With generated authority, `AgentMobToolSurface`
 | `council` | Fork existing specialist members into a temporary discussion mob, run bounded rounds/merge, and clean up; the sealed outcome is recorded in the convener's transcript as a durable `BackgroundJob` notice (blocking on one-shot hosts) |
 | `mob_retire_member` | Archive a member and its session (manage scope, or the caller owns the member) |
 | `mob_check_member` | Check a member's execution status and output; `standing` says where the member stands in one word, never idle (manage scope, or the caller owns the member) |
+| `mob_member_inbox` | Read what a member was sent that is queued, waiting for a run or taken by one, with each row's sender and clocks and the counts per sender; no row holds content. A caller the host does not entitle to see every member is answered `may_be_incomplete` and is not shown the hand-off history or the ended inputs (manage scope, or the caller owns the member) |
 | `mob_list_members` | List members of a mob (without manage scope: only the caller's own descendants). With manage scope and `include_standing: true` the result also carries the mob's own `standing`, never idle |
 | `mob_list` | List all mobs |
 | `mob_wire` | Wire a member to a local or external peer (creates comms trust) |

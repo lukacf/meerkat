@@ -57,6 +57,7 @@ may apply explicit presets of their own.
 | `mob_spawn_member` | Mob | Yes | `mob` + spawn scope | Spawn a member; the result's `wired` and `parent_wiring` say whether the caller and the new member are wired peers |
 | `mob_retire_member` | Mob | Yes | `mob` + mob scope, or ownership of the member | Retire a member and archive its session |
 | `mob_check_member` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read member execution status and output; `standing` says where the member stands in one word (`finished`, `running`, `retiring`, `broken`, `no_run_open`, `run_state_unread`, `unknown`), never idle |
+| `mob_member_inbox` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read what a member was sent that is queued, waiting for a run or taken by one, with each row's sender and clocks and the counts per sender; no row holds content. See [What a member was sent](#what-a-member-was-sent) |
 | `mob_list_members` | Mob | Yes | `mob` + mob scope; without it, only the members the caller owns | List a mob's members; with mob scope and `include_standing: true` the result also carries the mob's own `standing` (`busy`, `finished`, `closed`, `stopped`, `unknown` with `causes`), never idle |
 | `mob_list` | Mob | Yes | `mob` + generated authority | List the managed mobs the caller may manage |
 | `mob_wire` | Mob | Yes | `mob` + mob scope | Wire a member to a local or external peer |
@@ -885,6 +886,8 @@ tool arguments. Without manage scope over the mob, the forker can still:
   before then, and that `status` and `progress.run_state` are current;
   `not_observed_while_retiring` says the member is retiring and its session
   was not read;
+- read what any of its descendants was sent with `mob_member_inbox` (see
+  [What a member was sent](#what-a-member-was-sent));
 - retire any of its descendants with `mob_retire_member`;
 - list its descendants, and only those, with `mob_list_members`.
 
@@ -897,7 +900,8 @@ its audience hides from the calling member exactly as a member the mob does
 not hold, with manage scope too, and do nothing to it.
 
 From 0.9.15 these tools keep to the audience as well: `mob_check_member`
-and `mob_retire_member` answer a member the audience hides in the same way;
+and `mob_retire_member` (and the later tool `mob_member_inbox`) answer a
+member the audience hides in the same way;
 `wire_members`, `unwire_members`, `mob_wire` and
 `mob_unwire` answer so for either member they name, and `council` for a
 participant; `spawn_member` and `spawn_many_members` answer so for the
@@ -917,7 +921,8 @@ roster rows, so its rule can rest on a member's durable labels.
 From 0.9.15: the
 other mob tools of an agent (`mob_spawn_member`, `fork_off`,
 `council`, `conclude_objective`, `mob_check_member`, `mob_retire_member`,
-`mob_list_members`, `mob_wire` and `mob_unwire`) follow the same rule for a
+`mob_list_members`, `mob_wire` and `mob_unwire`, and the later tool
+`mob_member_inbox`) follow the same rule for a
 mob that has an audience: a refusal the mob answers is passed on whole only
 when its type shows that it names nothing but the mob and the members the
 call itself names, and any other is answered as `the mob refused the call.
@@ -972,6 +977,71 @@ A child whose own turn fails is retired automatically. A child whose turn
 completes stays seated, for inspection or further work, until its forker
 retires it. Meerkat adds no retention limit of its own; a host can apply one
 (Meta's `idle_retire_secs`, for example).
+
+### What a member was sent
+
+`mob_member_inbox` takes a `mob_id` and a `member_id` and reads
+that member's inbox: what it was sent, by whom and when, and how far each
+item has come. Its admission is that of `mob_check_member`: manage scope over
+the mob, or ownership of the member. No row holds the content of a message.
+
+| Field | What it holds |
+|-------|---------------|
+| `queued` | What the member's comms queue holds and the runtime has not taken yet, in arrival order: `from`, `kind` (`message`, `request`, `response`, `ack`, `plain_event`), `interaction_id` and `queued_at` where the item has them |
+| `waiting` | The admitted inputs that wait for a run: `input_id`, `from`, `phase`, `admitted_at`, `updated_at` |
+| `running` | The admitted inputs a run has taken, with the same fields |
+| `delivered` | The hand-offs the queue still keeps a row of (at most 16 per sender, for at most 256 senders): `from`, `kind`, `interaction_id`, `queued_at`, `delivered_at`, `outcome` (`by: "runtime"` with the admission's `answer`, `by: "control"`, or `by: "not_known"`) and the `input_id` of the admitted input where there is one |
+| `ended` | The 16 most recently ended inputs, each with its `outcome` |
+| `senders` | Per sender: how many of its items are `queued`, `waiting` and `running`, and `delivered_kept`, how many of its hand-offs the queue keeps a row of now. No field counts what a sender ever sent. The list names the senders seen in the parts that were read, and is left out when none of `queued`, `waiting` and `running` was read |
+| `completeness` | `complete` or `may_be_incomplete` |
+| `note` | The sentence for that word |
+
+`from` is `{"kind": "member", "member_id": ...}` for a member of the mob,
+`{"kind": "peer", "peer_id": ...}` for a comms peer that is no member (with
+its `display_name` where one is known),
+`{"kind": "no_peer"}` for an input no peer sent (an operator's, a flow step,
+an external event, the system's own) and `{"kind": "not_known"}` when the
+record no longer says.
+
+`queued`, `waiting`, `running`, `delivered`, `ended` and each of a sender's
+four counts say how they were read: `{"state": "observed", "value":
+...}`, `{"state": "not_observed", "cause": ...}` for a part that could not be
+read (`member_not_built`, `no_comms_runtime`, `comms_read_failed`,
+`no_runtime_adapter`, `runtime_read_failed`, `not_read`), or `{"state":
+"hidden"}` for a part this caller is not told. A part that was not read is
+never an empty list, and a count of a part that was not read is never 0.
+
+The read is made for the member the host bound to the calling session, never
+for a name the call carries. On a mob whose host hides members from other
+members' tools (`MobBuilder::with_member_tool_audience`):
+
+- a member the audience hides from the caller is answered exactly as a
+  member the mob does not hold;
+- a caller the audience does not entitle to see every member is answered
+  `may_be_incomplete` on every read, whether or not anything was left out,
+  with no count and no name of what was. It is shown what is queued, waiting
+  and running now of the senders it is shown, in the order of the backlog,
+  and those counts. `delivered`, `ended` and every `delivered_kept` are
+  `hidden`, no row carries an `admission_sequence`, and inputs no peer sent,
+  peers that are no members and peer lifecycle notices are left out;
+- a caller the audience entitles to see every member, and every admitted
+  caller on a mob with no audience, is answered `complete`, and its `waiting`,
+  `running` and `ended` rows carry the session's `admission_sequence`.
+
+What a restricted caller is told of the items it is shown does not change
+with what a sender it is not shown, or anybody who is no member, sends. What
+there is to show can still depend on them, because the member has one queue
+and one run order.
+
+`mob_member_inbox` is mounted with the other agent mob tools wherever a
+profile has `tools.mob` on. A profile's `tools.deny` that lists the earlier
+mob tool names does not deny it: add `mob_member_inbox` to the list to keep a
+member from reading the inboxes of the members it owns. An earlier release
+does not know the name and can refuse to build a member whose deny list holds
+it, so add it once every host that builds the profile's members runs this
+release. Where a host names the native tools a construction keeps (a host
+that records the tool surface of what it builds), a member whose recorded
+set does not name `mob_member_inbox` is built without it.
 
 Host/operator surfaces for placement, binding, grants, observation, live
 member sessions, and hard cancellation are control-plane APIs, not agent

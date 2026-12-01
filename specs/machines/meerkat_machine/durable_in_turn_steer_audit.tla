@@ -23,15 +23,20 @@
 \* job) runs it at a lane-sized bound; run a deeper bound by hand with:
 \*   specs/machines/meerkat_machine/durable_in_turn_steer_audit.sh 22
 \*
-\* The safety run admits the late input as every content input kind. The
-\* admission writes the kind into more than input_is_prompt (a peer
-\* message's admission plan reads it), so a Prompt run no longer stands for
-\* the other kinds. DURABLE_STEER_AUDIT_ALL_KINDS=0 runs the safety run for a
-\* Prompt alone, by hand, and only after the runner has checked on the
-\* generated model the two premises that would let a Prompt stand for every
-\* kind (the kind is written only into input_is_prompt, and nothing that
-\* changes state reads that flag); on today's model the first does not hold
-\* and that mode stops. The runner then requires, once per content kind, that
+\* The audit admits the late input as every content input kind, and the
+\* runner makes each whole-space run once per group of kinds: as a Prompt,
+\* and as each of the four other kinds. The admission writes the kind into
+\* the state as the input_is_prompt flag and nowhere else that tells two
+\* content kinds apart (a peer message's admission plan reads the kind too,
+\* but only for an admission that offers an earlier input, and this audit's
+\* offers none), and nothing that changes state reads that flag, so the two
+\* runs of a pair together reach every state one run over the five kinds
+\* reaches. The runner checks those premises on the generated model and on
+\* this module before it runs TLC, and fails when one stops holding.
+\* DURABLE_STEER_AUDIT_ALL_KINDS=0 makes each of those runs for a Prompt
+\* alone, by hand, and only where the kind is written into the flag and the
+\* execution kind alone; on today's model the plan's updates read it too and
+\* that mode stops. The runner then requires, once per content kind, that
 \* TLC reaches a durable join of the late input (AuditLateNeverJoins violated
 \* with AuditLateKinds narrowed to that kind), so the admission lets every
 \* kind join and the exactly-once invariants are not vacuous for any of them.

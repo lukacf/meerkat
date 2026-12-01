@@ -993,7 +993,9 @@ fn ci_runs_the_bounded_tlc_audits_on_machine_authority_changes() {
             "audits-at",
             "audits-az",
             "audits-ba",
-            "audits-bb"
+            "audits-bb",
+            "audits-bc",
+            "audits-bd"
         ],
         "every audit shard runs"
     );

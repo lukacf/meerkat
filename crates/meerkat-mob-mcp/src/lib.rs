@@ -19739,6 +19739,11 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod workgraph_flow_reconciler_rows;
 
+    // A scheduled prompt to a member's identity, for each way the member can
+    // stand when it is due.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod scheduled_member_delivery_rows;
+
     /// Debug-stack budget for the console observation path.
     ///
     /// Hosts call `mob_handles_snapshot` deep inside request handlers on a

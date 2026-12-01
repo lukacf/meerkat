@@ -6439,9 +6439,12 @@ mod tests {
             })
             .await?;
         let delivery = Arc::new(ControlledCompletionDelivery::default());
-        // A lease a stalled host cannot spend between two renewals: the
-        // renewal runs at half of it. What the row waits on are the store's
-        // own facts, never the time that passed.
+        // A one-second lease, renewed at half of it: a host would have to
+        // stall this test for about a lease between a read of the store and
+        // a tick before the tick could reclaim the occurrence (with the
+        // 25 ms lease this row had, a hundredth of a second did it). What
+        // the row waits on are the store's own facts, never the time that
+        // passed.
         let lease = Duration::seconds(1);
         let driver = ScheduleDriver::new(
             service.clone(),
@@ -6469,9 +6472,13 @@ mod tests {
         assert_eq!(renewed.attempt_count, 1);
 
         // The delivery outlives several lease periods: the stored expiry
-        // moves two whole leases past the first one, which only renewals
-        // can do. Then two ticks: no reclaim, no second dispatch, no
-        // lease-expired receipt, attempt stays 1.
+        // of attempt 1 moves two whole leases past the first one. Only a
+        // renewal moves it, and a renewal stores the store's time plus the
+        // lease, so the driver renewed when the delivery was more than two
+        // leases old. It is not a count of renewals: an undisturbed run
+        // gets there at about its fourth, and by the machine's guards one
+        // late renewal would do. Then two ticks: no reclaim, no second
+        // dispatch, no lease-expired receipt, attempt stays 1.
         wait_for_lease_expiry_after(
             &service,
             &schedule.schedule_id,
@@ -6576,8 +6583,10 @@ mod tests {
             })
             .await?;
         let delivery = Arc::new(HeldAdmissionDelivery::default());
-        // A lease a stalled host cannot spend between two renewals; the row
-        // waits on the store's own facts, never on the time that passed.
+        // A one-second lease, renewed at half of it: a host would have to
+        // stall this test for about a lease before the lease could run
+        // out. The row waits on the store's own facts, never on the time
+        // that passed.
         let lease = Duration::seconds(1);
         let driver = ScheduleDriver::new(
             service.clone(),
@@ -6607,8 +6616,9 @@ mod tests {
                 .lease_expires_at_utc
                 .expect("a dispatching occurrence holds a lease");
             // Several lease periods pass while the call stays open: the
-            // stored expiry moves two whole leases past the first one, which
-            // only renewals can do.
+            // stored expiry moves two whole leases past the first one. Only
+            // a renewal moves it, so the driver renewed when the open call
+            // was more than two leases old.
             let current = wait_for_lease_expiry_after(
                 &service,
                 &schedule.schedule_id,

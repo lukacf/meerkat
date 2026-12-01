@@ -211,6 +211,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   layouts that ran inside script, the tokens streamed and their quotient
   with four decimals, where it printed the quotient with two and said that
   a streamed token read geometry.
+- During a launch that declares its mob to its mob set, between the point
+  where that set begins to answer the wakes of its members' sessions and
+  the launch's serve of its own mob, the wake of a session of a member of
+  that mob, asked by something that holds only the session's id, is refused
+  for now (the retryable busy answer). It was answered as a session no mob
+  holds, and the asker then attached the member's session by itself, past
+  everything the mob's own wake refuses (a broken member, a retiring one, a
+  stopped mob). After the serve the mob answers for the session, as
+  before. The change is in the mob set (`meerkat-mob-mcp`; the root
+  changelog has the whole of it) and is shown here through a launch over a
+  declared store. Which requests of a gateway can arrive in that window
+  was not measured.
 
 ### Security
 

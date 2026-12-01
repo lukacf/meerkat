@@ -467,6 +467,15 @@ pub(crate) enum QueuedInputAbandon {
     Untracked,
 }
 
+/// What a queued peer request or plain peer message is to the machine's
+/// peer records: the interaction id it was sent under, the canonical id of
+/// the peer it came from, and whether it is a request.
+struct PeerInputInteraction {
+    corr_id: mm_dsl::PeerCorrelationId,
+    sender: mm_dsl::PeerId,
+    is_request: bool,
+}
+
 struct DslAuthority(SharedIngressDslAuthority);
 
 impl Clone for DslAuthority {
@@ -2809,6 +2818,9 @@ impl EphemeralRuntimeDriver {
                         InputAbandonReason::RequeueExpired
                     }
                     mm_dsl::InputAbandonReason::ResumeRefused => InputAbandonReason::ResumeRefused,
+                    mm_dsl::InputAbandonReason::ResumedRunFailed => {
+                        InputAbandonReason::ResumedRunFailed
+                    }
                 };
                 Some(InputTerminalOutcome::Abandoned { reason })
             }
@@ -3575,6 +3587,18 @@ impl EphemeralRuntimeDriver {
             reason: Some(reason.into()),
         });
         state.updated_at = now;
+        // The terminal phases this driver realizes for an input it had
+        // queued pass here, in the critical section of the end itself: the
+        // end of a peer request's or a plain peer message's input is
+        // reported to the machine, which holds what the end was. An abandon
+        // may owe the peer an answer. A message whose input ended in any
+        // other way (a run finished with it, a later input superseded it,
+        // an aggregate absorbed it) owes nothing and its sender's record
+        // ends. Two things do not pass here. A run that failed and whose
+        // input went back to its lane is no end. An input consumed at its
+        // accept ends there: no completion is made for it, and the comms
+        // drain ends its sender's record itself.
+        self.report_peer_input_end(input_id);
         Ok(())
     }
 
@@ -5711,6 +5735,9 @@ impl EphemeralRuntimeDriver {
     }
 
     pub(crate) fn finalize_retire(&mut self) -> RetireReport {
+        // A retire that sweeps nothing still ends the session for the
+        // records the machine holds marked.
+        self.report_session_end_for_marked_peer_inputs(&InputAbandonReason::Retired);
         let inputs_pending_drain = self
             .ledger
             .iter()
@@ -7189,7 +7216,110 @@ impl EphemeralRuntimeDriver {
                     },
                 )));
         }
+        // Every sweep of the runtime's inputs (a retire's, a destroy's, a
+        // stop's, a reset's) ends here, whether or not it found an input.
+        self.report_session_end_for_marked_peer_inputs(reason);
         Ok(count)
+    }
+
+    /// The peer interaction a peer request's or plain peer message's input
+    /// answers for: the id its sender's envelope carries, which the comms
+    /// bridge stamps on the input's header and under which the machine
+    /// records the request's requester or the message's sender; the
+    /// canonical id of the peer the input came from, as the bridge stamped
+    /// it on the input's origin; and whether the input is a request.
+    /// `None` for every other input, a peer response or lifecycle notice
+    /// included, and for a peer input whose origin names no peer.
+    fn peer_input_interaction(&self, input_id: &InputId) -> Option<PeerInputInteraction> {
+        let Input::Peer(peer) = self.ledger.get(input_id)?.persisted_input.as_ref()? else {
+            return None;
+        };
+        let is_request = match peer.convention.as_ref() {
+            None | Some(crate::input::PeerConvention::Message) => false,
+            Some(crate::input::PeerConvention::Request { .. }) => true,
+            Some(_) => return None,
+        };
+        let crate::input::InputOrigin::Peer { peer_id, .. } = &peer.header.source else {
+            return None;
+        };
+        let correlation = peer.header.correlation_id.as_ref()?;
+        Some(PeerInputInteraction {
+            corr_id: mm_dsl::PeerCorrelationId::from(correlation.0),
+            sender: mm_dsl::PeerId(peer_id.clone()),
+            is_request,
+        })
+    }
+
+    /// Tell the machine that the input of a peer request or plain peer
+    /// message ended (it was abandoned, consumed, superseded or coalesced),
+    /// in the same critical section as that end: which input, the peer it
+    /// came from and its kind. The driver names
+    /// the input and decides nothing, and it hands the machine no phase,
+    /// attempt count or reason: the machine holds all three for the input
+    /// (the abandoning transition recorded the phase it abandoned from) and
+    /// decides from them whether an answer is owed, to whom and for which
+    /// of the two ends, or whether the record stands marked because the
+    /// session can still act on the input (`PeerInputEnded`). An owed answer
+    /// is held (`peer_end_answers_owed`) until the comms drain claims and
+    /// sends it.
+    ///
+    /// The end itself never fails for this. A report that enables no arm
+    /// changes nothing and owes no answer: the machine holds no record of
+    /// that peer and kind under the id (a request already replied to, a
+    /// request whose input a run finished with, a message recorded by no
+    /// one, an input another peer sent under an id that is not its own).
+    fn report_peer_input_end(&mut self, input_id: &InputId) {
+        let Some(PeerInputInteraction {
+            corr_id,
+            sender,
+            is_request,
+        }) = self.peer_input_interaction(input_id)
+        else {
+            return;
+        };
+        if let Err(error) = self.dsl_apply(
+            mm_dsl::MeerkatMachineInput::PeerInputEnded {
+                corr_id,
+                sender,
+                is_request,
+                input_id: Self::dsl_key(input_id),
+            },
+            "PeerInputEnded",
+        ) {
+            tracing::debug!(
+                %input_id,
+                %error,
+                "the machine recorded nothing for the end of a peer input; its sender is owed no answer"
+            );
+        }
+    }
+
+    /// Tell the machine, for every record it holds marked (an input
+    /// abandoned with its effect in the session's history while the session
+    /// lived on), that the runtime has now swept its inputs or retired for
+    /// `reason`. The driver lists the marks and passes the reason of its own
+    /// sweep; the machine decides (`PeerMarkedInputSessionEnded`): under a
+    /// reason by which the session cannot act any more the marked record
+    /// becomes the owed unfinished answer, under any other the mark stands.
+    /// A report that enables no arm changes nothing.
+    fn report_session_end_for_marked_peer_inputs(&mut self, reason: &InputAbandonReason) {
+        let marked: Vec<mm_dsl::PeerCorrelationId> = self
+            .with_dsl_state(|state| state.peer_inputs_ended_in_history.iter().cloned().collect());
+        for corr_id in marked {
+            if let Err(error) = self.dsl_apply(
+                mm_dsl::MeerkatMachineInput::PeerMarkedInputSessionEnded {
+                    corr_id,
+                    reason: mm_dsl::InputAbandonReason::from(reason),
+                },
+                "PeerMarkedInputSessionEnded",
+            ) {
+                tracing::debug!(
+                    ?reason,
+                    %error,
+                    "the machine kept a marked peer record at a sweep; nothing is owed for it yet"
+                );
+            }
+        }
     }
 
     pub(crate) fn abandon_staged_inputs(
@@ -7754,6 +7884,37 @@ impl EphemeralRuntimeDriver {
                 // As above: a contributor a committed round of the run
                 // already applied did execute, and ends consumed.
                 self.consume_applied_contributors_of_run(run_id, contributing_input_ids)
+            }
+            FailedRunContributorDisposition::EndedWithResumedRun => {
+                // A resumed run continues from its provisional tail, so a
+                // call of its committed rounds may already have run: none of
+                // its contributors returns to a lane, where it would be
+                // dispatched again as a new run over that tail. They end
+                // here, inside this realization and so in the commit of the
+                // run's terminal, every one with the stored reason
+                // `ResumedRunFailed`: the staged ones, and the ones a
+                // committed round already applied. A consumed terminal
+                // would carry no reason, and the reason is what tells a
+                // reader that the run may have carried the input out and
+                // that nothing may deliver it again on its own. The run's
+                // failure receipt is the batch's, unchanged. The loop
+                // closes the run's tail after this commit.
+                tracing::warn!(
+                    run_id = ?run_id,
+                    contributors = contributing_input_ids.len(),
+                    "runtime ended the contributors of a failed resumed run with the run; they \
+                     are not queued for another attempt"
+                );
+                self.abandon_staged_inputs(
+                    contributing_input_ids,
+                    InputAbandonReason::ResumedRunFailed,
+                )?;
+                self.abandon_applied_contributors_of_run(
+                    run_id,
+                    contributing_input_ids,
+                    &InputAbandonReason::ResumedRunFailed,
+                )
+                .map(|_| ())
             }
             FailedRunContributorDisposition::Replayed => {
                 tracing::debug!(
@@ -8785,6 +8946,218 @@ mod tests {
         driver
             .defer_queued_inputs_behind_backlog(std::slice::from_ref(&untracked), None)
             .expect_err("an untracked input in the defer sweep is authority corruption");
+    }
+
+    /// Fail `run_id` as the runtime loop's failed-run realization does
+    /// before it rolls the run's contributors back: `RunFailed` makes it the
+    /// run whose terminal the machine holds, and the run's return leaves the
+    /// running phase.
+    fn fail_the_run(driver: &mut EphemeralRuntimeDriver, run_id: &RunId) {
+        driver
+            .dsl_apply(
+                mm_dsl::MeerkatMachineInput::RunFailed {
+                    run_id: mm_dsl::RunId::from_domain(run_id),
+                    runtime_apply_failure_cause: Some(
+                        mm_dsl::RuntimeApplyFailureCause::RuntimeTurn,
+                    ),
+                    runtime_apply_failure_message: Some("the turn fails at its start".to_string()),
+                    machine_terminal_failure_observed: false,
+                    terminal_failure_source: None,
+                    error: "the turn fails at its start".to_string(),
+                },
+                "RunFailed",
+            )
+            .unwrap();
+        driver
+            .dsl_apply(
+                mm_dsl::MeerkatMachineInput::Fail {
+                    run_id: mm_dsl::RunId::from_domain(run_id),
+                },
+                "Fail",
+            )
+            .unwrap();
+    }
+
+    /// End `input_id` at the generated retry cap as three failed starts of
+    /// `run_id` do. The third start's run fails (`RunFailed`, which makes
+    /// `run_id` the run whose terminal the machine holds) and the failed
+    /// run's rollback ends the input.
+    fn end_at_the_retry_cap(
+        driver: &mut EphemeralRuntimeDriver,
+        input_id: &InputId,
+        run_id: &RunId,
+    ) {
+        for start in 1..=3 {
+            driver
+                .machine_realize_stage_batch(std::slice::from_ref(input_id), run_id)
+                .unwrap();
+            if start == 3 {
+                fail_the_run(driver, run_id);
+            }
+            driver
+                .rollback_staged(std::slice::from_ref(input_id))
+                .unwrap();
+        }
+        assert_eq!(
+            driver.input_phase(input_id),
+            Some(InputLifecycleState::Abandoned),
+            "retry policy must abandon the input at the generated cap"
+        );
+    }
+
+    /// Archive `input_id` as a persistent driver does after the durable
+    /// receipt of its terminal: the machine tracks it no longer.
+    fn archive_as_after_its_receipt(driver: &mut EphemeralRuntimeDriver, input_id: &InputId) {
+        driver
+            .archive_terminal_inputs_after_durable_commit(std::slice::from_ref(input_id))
+            .expect("the ended input is archived as after its durable receipt");
+        assert_eq!(
+            driver.input_phase(input_id),
+            None,
+            "the archive removes the input from the machine's tracking"
+        );
+    }
+
+    /// The persistent form of the same class. A persistent driver archives
+    /// the input the retry cap ended, with its receipt, before the defer
+    /// sweep, and the archive removes every per-input member of the machine.
+    /// The machine answers the sweep from the record its own staged rollback
+    /// resolution wrote: the sweep is a no-op for that input, which is not
+    /// returned to tracking or to a lane. The record is the evidence, not
+    /// the absence: an untracked input it does not name is still refused in
+    /// the same state, and so is a cancellation's sweep of the recorded one.
+    #[tokio::test]
+    async fn defer_is_total_over_an_input_archived_after_the_retry_cap_ended_it() {
+        let mut driver =
+            EphemeralRuntimeDriver::new(LogicalRuntimeId::new("defer-archived-after-cap"));
+
+        let poison = prompt_input("poison");
+        let poison_id = poison.id().clone();
+        driver.accept_input(poison).await.unwrap();
+
+        let innocent = prompt_input("innocent");
+        let innocent_id = innocent.id().clone();
+        driver.accept_input(innocent).await.unwrap();
+
+        let run_id = RunId::new();
+        driver
+            .contract_begin_run_authority(run_id.clone())
+            .expect("runtime run authority should begin through generated DSL");
+        end_at_the_retry_cap(&mut driver, &poison_id, &run_id);
+        archive_as_after_its_receipt(&mut driver, &poison_id);
+
+        driver
+            .defer_queued_inputs_behind_backlog(&[poison_id.clone(), innocent_id.clone()], None)
+            .expect(
+                "defer sweep must be total over a batch member the machine ended at the retry \
+                 cap and the driver archived",
+            );
+        assert_eq!(
+            driver.input_phase(&poison_id),
+            None,
+            "the no-op defer arm must not return an archived input to tracking"
+        );
+        assert!(
+            !driver.has_queued_input(&poison_id),
+            "the no-op defer arm must not return an archived input to a lane"
+        );
+        assert_eq!(driver.dsl_queue_lane(), vec![innocent_id]);
+
+        let unrecorded = InputId::new();
+        driver
+            .defer_queued_inputs_behind_backlog(std::slice::from_ref(&unrecorded), None)
+            .expect_err(
+                "an untracked input the staged rollback record does not name is still \
+                 authority corruption",
+            );
+        driver
+            .defer_queued_inputs_behind_backlog(std::slice::from_ref(&poison_id), Some(&run_id))
+            .expect_err("the record does not answer a cancellation's sweep");
+    }
+
+    /// The record is one run's, and the sweep's arm matches that run. An
+    /// input the cap ended in one run is not answered once another run has
+    /// been staged, nor after that other run failed and ended an input of
+    /// its own: the sweep of the later run passes over its own ended input
+    /// and still refuses the earlier one.
+    #[tokio::test]
+    async fn defer_refuses_an_input_a_staged_rollback_of_an_earlier_run_ended() {
+        let mut driver =
+            EphemeralRuntimeDriver::new(LogicalRuntimeId::new("defer-record-is-one-runs"));
+
+        let earlier = prompt_input("ended in the earlier run");
+        let earlier_id = earlier.id().clone();
+        driver.accept_input(earlier).await.unwrap();
+        let later = prompt_input("ended in the later run");
+        let later_id = later.id().clone();
+        driver.accept_input(later).await.unwrap();
+        let queued = prompt_input("queued behind both");
+        let queued_id = queued.id().clone();
+        driver.accept_input(queued).await.unwrap();
+
+        let earlier_run = RunId::new();
+        driver
+            .contract_begin_run_authority(earlier_run.clone())
+            .expect("the earlier run's authority begins through generated DSL");
+        end_at_the_retry_cap(&mut driver, &earlier_id, &earlier_run);
+        archive_as_after_its_receipt(&mut driver, &earlier_id);
+        driver
+            .defer_queued_inputs_behind_backlog(std::slice::from_ref(&earlier_id), None)
+            .expect("the earlier run's own sweep passes over the input its rollback ended");
+
+        // The later run is staged: the earlier run's record is over.
+        let later_run = RunId::new();
+        driver
+            .contract_begin_run_authority(later_run.clone())
+            .expect("the later run's authority begins through generated DSL");
+        driver
+            .machine_realize_stage_batch(std::slice::from_ref(&later_id), &later_run)
+            .unwrap();
+        driver
+            .defer_queued_inputs_behind_backlog(std::slice::from_ref(&earlier_id), None)
+            .expect_err("a later stage ends the earlier run's record");
+        driver
+            .rollback_staged(std::slice::from_ref(&later_id))
+            .unwrap();
+
+        // The later run fails and ends its own input at the cap.
+        end_at_the_retry_cap_after_one_start(&mut driver, &later_id, &later_run);
+        archive_as_after_its_receipt(&mut driver, &later_id);
+        driver
+            .defer_queued_inputs_behind_backlog(std::slice::from_ref(&earlier_id), None)
+            .expect_err("the later run's sweep does not answer the earlier run's input");
+        driver
+            .defer_queued_inputs_behind_backlog(&[later_id.clone(), queued_id.clone()], None)
+            .expect("the later run's sweep passes over the input its own rollback ended");
+        assert_eq!(driver.input_phase(&later_id), None);
+        assert_eq!(driver.dsl_queue_lane(), vec![queued_id]);
+    }
+
+    /// The remaining two failed starts of an input that already failed one
+    /// start of `run_id`: the last one fails the run and ends the input.
+    fn end_at_the_retry_cap_after_one_start(
+        driver: &mut EphemeralRuntimeDriver,
+        input_id: &InputId,
+        run_id: &RunId,
+    ) {
+        driver
+            .machine_realize_stage_batch(std::slice::from_ref(input_id), run_id)
+            .unwrap();
+        driver
+            .rollback_staged(std::slice::from_ref(input_id))
+            .unwrap();
+        driver
+            .machine_realize_stage_batch(std::slice::from_ref(input_id), run_id)
+            .unwrap();
+        fail_the_run(driver, run_id);
+        driver
+            .rollback_staged(std::slice::from_ref(input_id))
+            .unwrap();
+        assert_eq!(
+            driver.input_phase(input_id),
+            Some(InputLifecycleState::Abandoned),
+            "retry policy must abandon the input at the generated cap"
+        );
     }
 
     #[tokio::test]

@@ -289,6 +289,7 @@ fn compose(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[cfg(feature = "openai-live")]
 #[allow(clippy::expect_used)]
 mod tests {

@@ -3677,6 +3677,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `DeferInputBehindBacklogEndedWithRefusedRunStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeferInputBehindBacklogEndedByStagedRollbackStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `StageForRunIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -8690,6 +8705,399 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AbandonQueuedInputUntrackedDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `PeerMessageSentRecordingAIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingAAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingARunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingARetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingAStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageSentRecordingBStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedAIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedAAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedARunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedARetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedAStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedBIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedBAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedBRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedBRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageEndAnswerArrivedRecordedBStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageReceivedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunRequestStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedRequestStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnrunMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedUnfinishedMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerEndAnswerClaimedDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMessageInputSettledDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryRequestStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedInHistoryMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedRequestStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerMarkedInputSessionEndedMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestBySenderDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimRequestByAnotherDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageBySenderDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimMessageByAnotherDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedBySenderDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimOwedByAnotherDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedInitializing`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveInboundPeerIdClaimUnclaimedDestroyed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerInputEndedSettledMessageStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Effects
 - `RuntimeBound`
@@ -9491,6 +9899,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `QueuedInputAbandonResolved`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `InboundPeerIdClaimResolved`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

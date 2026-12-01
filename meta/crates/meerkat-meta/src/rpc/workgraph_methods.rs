@@ -1419,6 +1419,7 @@ pub(crate) fn console_trusted_principal(
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use meerkat::WorkAttentionStatus;

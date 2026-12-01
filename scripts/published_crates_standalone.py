@@ -28,6 +28,27 @@ scripts/release-rust-crates.sh lists.
       directory with a Cargo configuration (the repository's included): the
       standalone builds run inside it, and a downloader has none.
 
+  published_crates_standalone.py census --out DIR --crate NAME --phase PHASE
+
+      One step of NAME's census: PHASE is package (the packaging and
+      unpacking the census starts with, and no command of the check), then
+      one command each: naive-build, test, list-standalone, list-workspace.
+      The five, run in that order with the same DIR, do the work of the
+      census of NAME in its order: the same packaging, then the same four
+      commands. Each writes its part to DIR/parts; the last reads
+      the parts and writes the census.json the unphased census of NAME
+      writes, so that file exists only when every part does. The packaging
+      fails as it fails in the unphased census (2 when `cargo package`
+      fails, 1 for an oversized crate file). A phase prints
+      its command's output as it arrives, each line behind `  | `, and
+      writes it to the command's log as the unphased census does. A phase
+      exits 1 when its command fails, after writing its part (which records
+      the exit code); the later phases still run, as the unphased census
+      runs its later commands, and the last phase's exit code is the
+      census's: 1 when the row has any problem. A phase whose earlier parts
+      are missing or unreadable, or whose own part exists, is a usage error
+      before its command runs.
+
   published_crates_standalone.py guard [--crate NAME ...]
 
       Static check, no build. For every selected crate:
@@ -1145,10 +1166,32 @@ def parity(entry: dict, workspace: dict[str, set[str]], standalone: dict[str, se
     return problems
 
 
-def run(cmd: list[str], cwd: pathlib.Path, env: dict[str, str], log: pathlib.Path) -> tuple[int, str]:
-    proc = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    log.write_text(f"$ {' '.join(cmd)}\n# cwd {cwd}\n{proc.stdout}\n# rc {proc.returncode}\n")
-    return proc.returncode, proc.stdout
+# What a command's line is printed behind when it is passed through to the
+# caller's own output: it marks the line as the command's, and no line of a
+# command starts the way a workflow command does (`::`).
+ECHO_PREFIX = "  | "
+
+
+def run(cmd: list[str], cwd: pathlib.Path, env: dict[str, str], log: pathlib.Path,
+        echo: bool = False) -> tuple[int, str]:
+    """Run `cmd`, write its output (standard output and error, as one stream)
+    and exit code to `log`, and return both. With `echo` each line is also
+    printed as it arrives, behind ECHO_PREFIX: the same command, the same
+    pipe, the same log and the same return, with the output visible while
+    the command still runs."""
+    if echo:
+        lines = []
+        with subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True) as proc:
+            for line in proc.stdout:
+                lines.append(line)
+                print(ECHO_PREFIX + line.rstrip("\n"), flush=True)
+        code, output = proc.returncode, "".join(lines)
+    else:
+        proc = subprocess.run(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        code, output = proc.returncode, proc.stdout
+    log.write_text(f"$ {' '.join(cmd)}\n# cwd {cwd}\n{output}\n# rc {code}\n")
+    return code, output
 
 
 def build_env(stack: str, target_dir: pathlib.Path, rust_toolchain: str | None) -> dict[str, str]:
@@ -1314,11 +1357,127 @@ def cargo_config_above(path: pathlib.Path) -> pathlib.Path | None:
     return None
 
 
-def census(root: pathlib.Path, crates: list[str], out: pathlib.Path, stack: str, allow_dirty: bool) -> int:
+# The census of one crate is four commands, in this order. `census --phase`
+# runs one of them for one crate and writes what the crate's row needs from it
+# to OUT/parts/<crate>.<phase>.json; the last phase reads the parts back and
+# writes the census.json the unphased census of that crate writes. A workflow
+# job that runs each phase as a step of its own keeps the finished phases'
+# parts and logs when a later phase loses its runner.
+CENSUS_PHASES = ("naive-build", "test", "list-standalone", "list-workspace")
+# Before its commands the census packages and unpacks the release crates. A
+# phased census does that as a step of its own, which runs no command of the
+# check: the step record then says whether a lost runner was packaging or
+# building, and what the step leaves (the unpacked workspace on disk, and in
+# its part the name of the crate's unpacked directory) is all the commands
+# take from it.
+CENSUS_PACKAGING = "package"
+# The steps of a phased census, in the order the unphased census does the
+# same work.
+CENSUS_STEPS = (CENSUS_PACKAGING, *CENSUS_PHASES)
+# What each step's part holds beside `crate` and `phase`: for the packaging
+# the crate's unpacked directory in OUT/ws, which the commands build in; for
+# a command its exit code and what the row reads of its output.
+CENSUS_PART_MEMBERS = {
+    CENSUS_PACKAGING: {"package": str},
+    "naive-build": {"rc": int},
+    "test": {"rc": int, "results": list},
+    "list-standalone": {"rc": int, "listing": str},
+    "list-workspace": {"rc": int, "listing": str},
+}
+
+
+def census_phase(phase: str, crate: str, features: list[str], workspace_features: list[str], root: pathlib.Path,
+                 ws: pathlib.Path, logs: pathlib.Path, standalone_env: dict[str, str],
+                 workspace_env: dict[str, str], echo: bool = False) -> dict:
+    """Run the census command `phase` names for `crate` and return its part:
+    the exit code and what the row reads of the output. With `echo` the
+    command's output is also printed while it runs (`run`)."""
+    feature_args = ["--features", ",".join(features)] if features else []
+    if phase == "naive-build":
+        rc, _ = run([cargo(), "test", "-p", crate, "--no-run"], ws, standalone_env, logs / f"{crate}.naive.log",
+                    echo=echo)
+        return {"rc": rc}
+    if phase == "test":
+        rc, output = run([cargo(), "test", "-p", crate, *feature_args, "--no-fail-fast"], ws, standalone_env,
+                         logs / f"{crate}.test.log", echo=echo)
+        results = re.findall(r"test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored", output)
+        return {"rc": rc, "results": results}
+    if phase == "list-standalone":
+        rc, output = run([cargo(), "test", "-p", crate, *feature_args, "--", "--list", "--format", "terse"],
+                         ws, standalone_env, logs / f"{crate}.list-standalone.log", echo=echo)
+        return {"rc": rc, "listing": output}
+    if phase == "list-workspace":
+        workspace_feature_args = ["--features", ",".join(workspace_features)] if workspace_features else []
+        rc, output = run([cargo(), "test", "-p", crate, *workspace_feature_args, "--", "--list", "--format", "terse"],
+                         root, workspace_env, logs / f"{crate}.list-workspace.log", echo=echo)
+        return {"rc": rc, "listing": output}
+    raise UsageError(f"--phase must be one of {', '.join(CENSUS_PHASES)}, got {phase!r}")
+
+
+def census_row(crate: str, features: list[str], stack: str, entry: dict, parts: dict[str, dict],
+               standalone_dir: str, workspace_dir: str) -> dict:
+    """The crate's row of census.json, from the parts of its four commands."""
+    row: dict = {"crate": crate, "features": features, "stack": stack, "problems": []}
+    row["naive_build"] = parts["naive-build"]["rc"] == 0
+    if not row["naive_build"]:
+        row["problems"].append("default-feature `cargo test --no-run` does not build")
+    row["tests_pass"] = parts["test"]["rc"] == 0
+    row["results"] = parts["test"]["results"]
+    if not row["tests_pass"]:
+        row["problems"].append("`cargo test` with the declared features fails")
+    rc_s, rc_w = parts["list-standalone"]["rc"], parts["list-workspace"]["rc"]
+    if rc_s != 0 or rc_w != 0:
+        row["problems"].append(f"listing failed (standalone rc {rc_s}, workspace rc {rc_w})")
+    else:
+        standalone = parse_listing(parts["list-standalone"]["listing"], standalone_dir)
+        workspace = parse_listing(parts["list-workspace"]["listing"], workspace_dir)
+        row["targets"] = {t: len(n) for t, n in sorted(standalone.items())}
+        row["problems"] += parity(entry, workspace, standalone)
+    return row
+
+
+def census_part_path(out: pathlib.Path, crate: str, phase: str) -> pathlib.Path:
+    return out / "parts" / f"{crate}.{phase}.json"
+
+
+def write_census_part(out: pathlib.Path, crate: str, phase: str, part: dict) -> None:
+    path = census_part_path(out, crate, phase)
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"crate": crate, "phase": phase, **part}, indent=2) + "\n")
+
+
+def read_census_part(out: pathlib.Path, crate: str, phase: str) -> dict:
+    """The part `phase` wrote for `crate`. A part that is missing, unreadable,
+    another crate's or phase's, or without a member the row reads is a usage
+    error: a census is never assembled around a command that did not run."""
+    path = census_part_path(out, crate, phase)
+    try:
+        part = json.loads(path.read_text())
+    except FileNotFoundError:
+        raise UsageError(
+            f"the census of {crate} in {out} has no part of phase `{phase}` ({path}); "
+            f"the phases run in order in one --out directory: {', '.join(CENSUS_STEPS)}"
+        ) from None
+    except (OSError, ValueError) as err:
+        raise UsageError(f"cannot read the census part {path}: {err}") from None
+    members = CENSUS_PART_MEMBERS[phase]
+    if (not isinstance(part, dict) or part.get("crate") != crate or part.get("phase") != phase
+            or any(type(part.get(name)) is not kind for name, kind in members.items())):
+        raise UsageError(f"{path} is not the part of phase `{phase}` of the census of {crate}")
+    return part
+
+
+def census(root: pathlib.Path, crates: list[str], out: pathlib.Path, stack: str, allow_dirty: bool,
+           phase: str | None = None) -> int:
     manifest = load_manifest(root)
     all_crates = release_crates(root)
     dirs = crate_dirs(root)
     rust_toolchain = toolchain(root)
+    if phase is not None and len(crates) != 1:
+        raise UsageError(
+            f"--phase runs one step of one crate's census and {len(crates)} crates are selected; "
+            "name the crate with --crate"
+        )
     # The standalone builds run in out/ws: a Cargo configuration above it (the
     # repository's [env], for one) would reach them, and a downloader has none.
     config = cargo_config_above(out.resolve())
@@ -1327,53 +1486,69 @@ def census(root: pathlib.Path, crates: list[str], out: pathlib.Path, stack: str,
             f"--out {out} lies under {config.parent.parent}, whose Cargo configuration ({config}) the standalone "
             "builds would read; choose a directory outside the repository"
         )
-    out.mkdir(parents=True, exist_ok=False)
     logs = out / "logs"
-    logs.mkdir()
+    ws = out / "ws"
     standalone_env = build_env(stack, out / "target-standalone", rust_toolchain)
     workspace_env = build_env(stack, out / "target-workspace", rust_toolchain)
-    # Every release crate is unpacked: the selected crates' dependencies must
-    # resolve to the unpacked siblings, never to an older registry release.
-    unpacked = package_and_unpack(root, all_crates, all_crates, dirs, out, allow_dirty, standalone_env)
-    ws = out / "ws"
+    earlier: dict[str, dict] = {}
+    if phase in (None, CENSUS_PACKAGING):
+        out.mkdir(parents=True, exist_ok=False)
+        logs.mkdir()
+        # Every release crate is unpacked: the selected crates' dependencies must
+        # resolve to the unpacked siblings, never to an older registry release.
+        unpacked = package_and_unpack(root, all_crates, all_crates, dirs, out, allow_dirty, standalone_env)
+        packages = {name: path.name for name, path in unpacked.items()}
+        if phase is not None:
+            # The packaging step of a phased census ends here, where the
+            # unphased census goes on to its first command. A failed
+            # packaging has raised above, as it does there.
+            (crate,) = crates
+            write_census_part(out, crate, phase, {"package": packages[crate]})
+            print(f"  {crate:<36}{phase}: unpacked as {packages[crate]}", flush=True)
+            return 0
+    else:
+        # A command's phase continues in the directory the packaging made. It
+        # reads every earlier part before it runs its command, so a phase out
+        # of order stops here and not after the command's build.
+        (crate,) = crates
+        earlier = {name: read_census_part(out, crate, name) for name in CENSUS_STEPS[: CENSUS_STEPS.index(phase)]}
+        if census_part_path(out, crate, phase).exists():
+            raise UsageError(
+                f"the census of {crate} in {out} already has the part of phase `{phase}`: "
+                "a phase runs once, so that the phases together run the census's commands once each"
+            )
+        packages = {crate: earlier[CENSUS_PACKAGING]["package"]}
     rows: list[dict] = []
     failed = False
     for crate in crates:
         entry = manifest.get(crate) or {}
-        packaged = tomllib.loads((unpacked[crate] / "Cargo.toml").read_text())
+        packaged = tomllib.loads((ws / packages[crate] / "Cargo.toml").read_text())
         features = standalone_features(packaged)
-        feature_args = ["--features", ",".join(features)] if features else []
-        row: dict = {"crate": crate, "features": features, "stack": stack, "problems": []}
-
-        rc, _ = run([cargo(), "test", "-p", crate, "--no-run"], ws, standalone_env, logs / f"{crate}.naive.log")
-        row["naive_build"] = rc == 0
-        if rc != 0:
-            row["problems"].append("default-feature `cargo test --no-run` does not build")
-
-        rc, output = run([cargo(), "test", "-p", crate, *feature_args, "--no-fail-fast"], ws, standalone_env,
-                         logs / f"{crate}.test.log")
-        row["tests_pass"] = rc == 0
-        row["results"] = re.findall(r"test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored", output)
-        if rc != 0:
-            row["problems"].append("`cargo test` with the declared features fails")
-
-        rc_s, standalone_listing = run([cargo(), "test", "-p", crate, *feature_args, "--", "--list", "--format", "terse"],
-                                       ws, standalone_env, logs / f"{crate}.list-standalone.log")
         # The workspace runs the crate's tests with `workspace-tests` too when
         # it declares that feature: every workspace test build passes it (no
-        # dev-dependency does), and the parity below takes the tests it gates
-        # out again (ci/standalone-workspace-only.toml).
+        # dev-dependency does), and the parity takes the tests it gates out
+        # again (ci/standalone-workspace-only.toml).
         workspace_features = [*features, *([WORKSPACE_TESTS] if WORKSPACE_TESTS in (packaged.get("features") or {}) else [])]
-        workspace_feature_args = ["--features", ",".join(workspace_features)] if workspace_features else []
-        rc_w, workspace_listing = run([cargo(), "test", "-p", crate, *workspace_feature_args, "--", "--list", "--format", "terse"],
-                                      root, workspace_env, logs / f"{crate}.list-workspace.log")
-        if rc_s != 0 or rc_w != 0:
-            row["problems"].append(f"listing failed (standalone rc {rc_s}, workspace rc {rc_w})")
+        shared = (crate, features, workspace_features, root, ws, logs, standalone_env, workspace_env)
+        if phase is None:
+            parts = {name: census_phase(name, *shared) for name in CENSUS_PHASES}
         else:
-            standalone = parse_listing(standalone_listing, unpacked[crate].name)
-            workspace = parse_listing(workspace_listing, str(dirs[crate].relative_to(root)))
-            row["targets"] = {t: len(n) for t, n in sorted(standalone.items())}
-            row["problems"] += parity(entry, workspace, standalone)
+            # A phase runs for hours in a step of its own: its command's
+            # output goes to the step's log as it arrives, so a step that
+            # never ends still shows how far its command came. The command,
+            # its log and its part are the ones of a census that prints
+            # nothing while it runs.
+            part = census_phase(phase, *shared, echo=True)
+            write_census_part(out, crate, phase, part)
+            print(f"  {crate:<36}{phase}: exit code {part['rc']}", flush=True)
+            if phase != CENSUS_PHASES[-1]:
+                # A phase fails as its command fails: its part holds the exit
+                # code for the row, and the step that ran it is not green.
+                # The later phases still run their commands, as the unphased
+                # census does after a failed one.
+                return 0 if part["rc"] == 0 else 1
+            parts = {**earlier, phase: read_census_part(out, crate, phase)}
+        row = census_row(crate, features, stack, entry, parts, packages[crate], str(dirs[crate].relative_to(root)))
         failed |= bool(row["problems"])
         rows.append(row)
         print(f"  {crate:<36}{'FAIL' if row['problems'] else 'OK'}", flush=True)
@@ -1685,6 +1860,8 @@ def main(argv: list[str]) -> int:
     census_parser.add_argument("--stack", choices=("mirror", "default"), default="mirror")
     census_parser.add_argument("--allow-dirty", action="store_true")
     census_parser.add_argument("--shard", default="1/1", help="K/N: test every Nth crate starting at the Kth")
+    census_parser.add_argument("--phase", choices=CENSUS_STEPS,
+                               help="run this one step of the one selected crate's census")
     guard_parser = sub.add_parser("guard")
     guard_parser.add_argument("--crate", action="append", default=[])
     floor_parser = sub.add_parser("floor")
@@ -1717,7 +1894,7 @@ def main(argv: list[str]) -> int:
             raise UsageError(f"--shard must be K/N with 1 <= K <= N, got {args.shard}")
         k, n = int(match.group(1)), int(match.group(2))
         crates = crates[k - 1 :: n]
-        return census(ROOT, crates, args.out, args.stack, args.allow_dirty)
+        return census(ROOT, crates, args.out, args.stack, args.allow_dirty, args.phase)
     except OversizedPackage as err:
         print_size_problems(err.problems)
         return 1

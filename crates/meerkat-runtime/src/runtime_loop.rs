@@ -5427,6 +5427,159 @@ fn failed_run_contributor_disposition(
     }
 }
 
+/// Whether the loop dispatches `primitive` as a resumed run: it carries the
+/// `ResumeRun` kind [`resumed_run_primitive`] stamps on a run that continues
+/// from its provisional tail. A call of such a run's committed rounds may
+/// already have run. So where the session keeps serving after a failure of
+/// the run and the loop would hand that failure to the failed-run
+/// realization as replayable, the loop settles the run in the process
+/// instead. The realization ends the run's inputs with the run, in the
+/// commit of the run's terminal
+/// (`FailedRunContributorDisposition::EndedWithResumedRun`), so none of them
+/// is queued for another attempt; [`close_failed_resumed_run_tail`] then
+/// closes the run's tail as an interrupted run, with everything the run
+/// committed kept; and the loop goes on with the work queued beside the
+/// run. That covers a failure for which an ordinary run's inputs are queued
+/// again, and a request refused with nothing applied, for which that
+/// realization ends an ordinary run's inputs.
+///
+/// Not covered, each on its own route: an executor that answers `Stopped`
+/// (the session service answers a resumed run's failure inside its own
+/// apply that way), which stops the executor; a cancellation and a
+/// suspension; a failure that requires the runtime's teardown, a lost store
+/// fence included, whose failed-run realization still hands the run's
+/// inputs back before the teardown ends them or the store keeps them as
+/// last committed; and a registration that must reload. A run without a
+/// tail keeps its batch's own kind and is not such a dispatch.
+fn primitive_dispatched_as_resumed_run(primitive: &RunPrimitive) -> bool {
+    primitive
+        .turn_metadata()
+        .and_then(|metadata| metadata.execution_kind)
+        == Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun)
+}
+
+/// Mark the registration this loop serves for a reload, through its own
+/// driver's durability health. That health belongs to the registration that
+/// holds this driver, so the mark reaches exactly that registration and
+/// never a successor registered under the same session id. The caller
+/// still holds the loop's authority when it calls this.
+fn mark_own_registration_for_reload(
+    driver: &crate::meerkat_machine::driver::DriverEntry,
+    operation: &'static str,
+    reason: String,
+) {
+    match driver.durability_health_handle() {
+        Some(health) => {
+            health.mark_reload_required(operation, reason);
+        }
+        None => tracing::warn!(
+            operation,
+            %reason,
+            "no persistent runtime registration to mark for a reload"
+        ),
+    }
+}
+
+/// Close the provisional tail of `run_id`, a resumed run whose failure the
+/// loop has just committed with the run's inputs ended
+/// ([`primitive_dispatched_as_resumed_run`]), as an interrupted run: every
+/// row the run committed is kept, the calls of a staged response are
+/// answered as outcome-unknown, and the interrupted notice is appended, as
+/// a registration's recovery closes such a tail. A crash between that
+/// commit and this close leaves the same state for the next registration's
+/// recovery, which closes the tail once.
+///
+/// Returns whether the loop must exit for a reload. It must when a tail is
+/// left standing: the recovery holds it (as beside an input that names
+/// another run), refuses it or fails, or another run's tail stands. That
+/// tail would refuse the next run's first round commit, and it is the next
+/// registration's to judge. It must too when the terminals the close wrote
+/// cannot be adopted: an input the tail's cursor lists that this driver
+/// still holds queued could otherwise run again. Either way the
+/// registration is marked for a reload before this returns, through this
+/// loop's own driver and under the authority the caller still holds, so
+/// this runtime serves and writes nothing more, and the session's queued
+/// work stays as the store holds it for the next start.
+async fn close_failed_resumed_run_tail(
+    driver: &crate::meerkat_machine::SharedDriver,
+    completions: Option<&crate::meerkat_machine::SharedCompletionRegistry>,
+    authority_binding: &RuntimeLoopAuthorityBinding,
+    run_id: &RunId,
+) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    authority_binding
+        .run_before_failed_resumed_run_tail_close_test_hook()
+        .await;
+    let left = {
+        let mut driver = driver.lock().await;
+        if driver
+            .repair_settled_run_tail(&authority_binding.session_id, run_id)
+            .await
+        {
+            Some(format!(
+                "failed resumed run {run_id}'s provisional tail still stands"
+            ))
+        } else {
+            // A committed close consumed the inputs the tail's cursor
+            // lists. One this driver still holds queued (a steer a round
+            // commit of the run took into the tail) is adopted with that
+            // terminal, so the loop never runs its content again.
+            driver
+                .adopt_settled_cancelled_run_inputs(run_id, completions)
+                .await
+                .err()
+                .map(|error| {
+                    format!(
+                        "the terminals the close of failed resumed run {run_id}'s tail wrote \
+                         were not adopted: {error}"
+                    )
+                })
+        }
+    };
+    let Some(reason) = left else {
+        return false;
+    };
+    tracing::error!(
+        session_id = %authority_binding.session_id,
+        %run_id,
+        %reason,
+        "a failed resumed run was not closed in the process; the session reloads before it \
+         serves again"
+    );
+    mark_own_registration_for_reload(
+        &*driver.lock().await,
+        "failed_resumed_run_tail_close",
+        reason,
+    );
+    true
+}
+
+/// Answer the waiters of `input_ids` with the failure of `run_id` through
+/// the machine's process-local completion authority, which writes nothing:
+/// for a run whose terminal is committed while its session must reload.
+async fn answer_failed_run_waiters_process_locally(
+    driver: &crate::meerkat_machine::SharedDriver,
+    completions: Option<&crate::meerkat_machine::SharedCompletionRegistry>,
+    input_ids: &[InputId],
+    run_id: &RunId,
+    detail: RunFailureCompletionDetail,
+) {
+    let Some(completions) = completions else {
+        return;
+    };
+    let driver_guard = driver.lock().await;
+    let mut registry = completions.lock().await;
+    if let Err(wait_error) = resolve_process_local_failed_run_waiters(
+        &driver_guard,
+        &mut registry,
+        input_ids.to_vec(),
+        run_id,
+        detail,
+    ) {
+        fail_completion_waiters(&mut registry, input_ids, wait_error.to_string());
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn try_inputs_to_primitive_with_boundary(
     inputs: &[(InputId, Input)],
@@ -5733,6 +5886,15 @@ impl RuntimeLoopAuthorityBinding {
         if let Some(machine) = self.machine.upgrade() {
             machine
                 .run_runtime_loop_before_terminal_commit_test_hook(&self.session_id)
+                .await;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    async fn run_before_failed_resumed_run_tail_close_test_hook(&self) {
+        if let Some(machine) = self.machine.upgrade() {
+            machine
+                .run_runtime_loop_before_failed_resumed_run_tail_close_test_hook(&self.session_id)
                 .await;
         }
     }
@@ -7378,10 +7540,18 @@ enum FailedBatchBacklogOutcome {
 /// Canonical post-failure backlog handling for a terminally failed batch.
 ///
 /// The machine's failure realization may have resolved individual batch
-/// members past the queued world (max-attempts abandonment, boundary-applied
-/// members) — the defer sweep is total over those via the machine's
-/// `DeferInputBehindBacklogAlreadyResolved` no-op arm, so a defer error here
-/// is projection corruption, never a machine-owned resolution.
+/// members past the queued world: its staged rollback resolution ends a
+/// member at the attempt cap (`ResolveStagedRollbackMaxAttemptsExhausted`)
+/// or for a stop of the member's run (`ResolveStagedRollbackRunStopped`),
+/// and boundary-applied members sit in no lane. The defer sweep is total
+/// over those through the machine's no-op arms:
+/// `DeferInputBehindBacklogAlreadyResolved` while the member is still
+/// tracked, and `DeferInputBehindBacklogEndedByStagedRollback` once a
+/// persistent driver has archived an ended member with its receipt (the
+/// machine answers from the record that resolution wrote for this run).
+/// The arms for an exactly cancelled run and for a refused request cover
+/// their archived members. So a defer error here is projection corruption,
+/// never a machine-owned resolution.
 ///
 /// Callers must drop any driver-authority guard before invoking this: a stop
 /// hook may re-enter machine control, while required cleanup is handed off
@@ -8228,9 +8398,39 @@ fn resumed_run_primitive(
     // input, so it recalls nothing rather than replay a stale value.
     metadata.request_only_context.clear();
     if from_tail {
-        metadata.execution_kind = Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun);
+        mark_dispatch_resumed_from_tail(&mut primitive);
     }
     Ok(primitive)
+}
+
+/// Mark the primitive of a run that resumes from its provisional tail as the
+/// run's resumed dispatch. `primitive` is built from the recorded semantics
+/// of the run's bound inputs, so it still has the kind the run started with
+/// and the apply intent of a terminal peer response among them.
+///
+/// The dispatch kind becomes `ResumeRun`.
+///
+/// A terminal peer response's apply intent, "append the notice and run", is
+/// the content turn's that the response started: that turn appended the
+/// notice, the run's tail holds it, and a resumed dispatch appends nothing.
+/// So where the recorded kind is the content turn, the intent is carried out
+/// and the resumed dispatch does not carry it. The intent's own check is a
+/// first dispatch's (one notice, at a run start, as a content turn): a
+/// resumed dispatch is no content turn, and it lists every input the run
+/// bound since, a steer a committed round applied among them, so that check
+/// would refuse the resumed run of every terminal peer response. A recorded
+/// kind other than the content turn keeps the intent, and the turn-state
+/// preparation refuses that resumed dispatch as it refuses a first dispatch
+/// of that kind.
+fn mark_dispatch_resumed_from_tail(primitive: &mut RunPrimitive) {
+    let RunPrimitive::StagedInput(staged) = primitive else {
+        return;
+    };
+    let metadata = staged.turn_metadata.get_or_insert_with(Default::default);
+    if metadata.execution_kind == Some(meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn) {
+        metadata.peer_response_terminal_apply_intent = None;
+    }
+    metadata.execution_kind = Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun);
 }
 
 async fn process_queue(
@@ -9369,6 +9569,7 @@ async fn process_queue(
                         }
                     }
                 };
+                let dispatched_as_resumed_run = primitive_dispatched_as_resumed_run(&primitive);
                 let turn_start =
                     prepare_turn_state_for_primitive(driver, &run_id, &primitive).await;
                 if let Ok(crate::run_progress::TurnStartSignal::Signalled) = turn_start {
@@ -9396,8 +9597,14 @@ async fn process_queue(
                                 failure,
                                 // Turn-state preparation failed before the
                                 // executor was called, so nothing is in flight.
-                                contributor_disposition:
-                                    crate::meerkat_machine::FailedRunContributorDisposition::Replayed,
+                                // A resumed run's inputs are still not queued
+                                // again over its provisional tail: they end
+                                // with the run, and the tail is closed below.
+                                contributor_disposition: if dispatched_as_resumed_run {
+                                    crate::meerkat_machine::FailedRunContributorDisposition::EndedWithResumedRun
+                                } else {
+                                    crate::meerkat_machine::FailedRunContributorDisposition::Replayed
+                                },
                             },
                             authority_binding.commit_deadline(),
                         )
@@ -9431,6 +9638,26 @@ async fn process_queue(
                     match terminalization_outcome {
                         OwnedRuntimeLoopTerminalizationOutcome::Persisted => {
                             authority_binding.release_ended_run_tool_markers(&run_id);
+                            if dispatched_as_resumed_run
+                                && close_failed_resumed_run_tail(
+                                    driver,
+                                    completions,
+                                    authority_binding,
+                                    &run_id,
+                                )
+                                .await
+                            {
+                                answer_failed_run_waiters_process_locally(
+                                    driver,
+                                    completions,
+                                    &input_ids,
+                                    &run_id,
+                                    completion_reason,
+                                )
+                                .await;
+                                drop(queue_authority_guard);
+                                return true;
+                            }
                         }
                         OwnedRuntimeLoopTerminalizationOutcome::Rejected(terminalization_error) => {
                             tracing::error!(
@@ -9510,12 +9737,19 @@ async fn process_queue(
                     }
                     // Same backlog semantics as a failed apply: other queued
                     // work must not strand behind the rolled-back batch until
-                    // an unrelated external wake.
+                    // an unrelated external wake. A failed resumed run's
+                    // batch ended with the run: none of it is in a lane, so
+                    // nothing is deferred and the lanes alone decide.
+                    let rolled_back_input_ids: &[InputId] = if dispatched_as_resumed_run {
+                        &[]
+                    } else {
+                        &input_ids
+                    };
                     match resolve_failed_batch_backlog(
                         driver,
                         completions,
                         executor,
-                        &input_ids,
+                        rolled_back_input_ids,
                         None,
                         handoff,
                         turn_finalization_guard,
@@ -10357,6 +10591,28 @@ async fn process_queue(
                             )
                             .await;
                         }
+                        // A run dispatched as a resumed run never takes the
+                        // replay an ordinary run's failure takes: a call of
+                        // its committed rounds may already have run, and its
+                        // provisional tail stands. Where the loop would hand
+                        // the failure over as replayable, the run is settled
+                        // in the process instead: its inputs end with it in
+                        // the commit of its terminal, its tail is closed as
+                        // an interrupted run, and the loop goes on with the
+                        // work queued beside it. A `Stopped` answer (the
+                        // session service's own, above), a cancellation, a
+                        // teardown and a registration that must reload keep
+                        // their own routes.
+                        let settles_resumed_run = dispatched_as_resumed_run
+                            && !cancelled
+                            && !teardown_required
+                            && contributor_disposition
+                                == crate::meerkat_machine::FailedRunContributorDisposition::Replayed;
+                        let contributor_disposition = if settles_resumed_run {
+                            crate::meerkat_machine::FailedRunContributorDisposition::EndedWithResumedRun
+                        } else {
+                            contributor_disposition
+                        };
                         // Durable Steer inputs that joined this run: an
                         // unapplied or discarded append returns to its lane;
                         // a retained one is consumed now, because this run
@@ -10369,6 +10625,52 @@ async fn process_queue(
                         )
                         .await
                         {
+                            // A steer that joined the resumed run after
+                            // its last round commit and that the core
+                            // witnesses as applied is in the live image but
+                            // not in the tail the close below commits, and
+                            // the session continues from that commit: ending
+                            // the steer as consumed, as below for a run whose
+                            // image survives, would lose it. Its closure
+                            // cannot be proved here, so nothing of the run is
+                            // settled: the session reloads, and the next
+                            // start finds the run, its inputs and the steer
+                            // as a crash at this point leaves them.
+                            Ok(resolution)
+                                if settles_resumed_run && !resolution.retained.is_empty() =>
+                            {
+                                tracing::error!(
+                                    %run_id,
+                                    retained = resolution.retained.len(),
+                                    "a failed resumed run holds a steer applied after its last \
+                                     round commit; the run is not settled in the process and the \
+                                     session reloads"
+                                );
+                                // Marked while this loop still holds its
+                                // authority, through its own driver.
+                                mark_own_registration_for_reload(
+                                    &*driver.lock().await,
+                                    "failed_resumed_run_applied_join",
+                                    format!(
+                                        "failed resumed run {run_id} holds a steer applied \
+                                         after its last round commit"
+                                    ),
+                                );
+                                fail_durable_outcome_unknown_waiters(
+                                    completions,
+                                    &input_ids,
+                                    &run_id,
+                                )
+                                .await;
+                                fail_durable_outcome_unknown_waiters(
+                                    completions,
+                                    &resolution.retained,
+                                    &run_id,
+                                )
+                                .await;
+                                drop(terminal_authority_guard);
+                                return true;
+                            }
                             Ok(resolution) => resolution,
                             Err(error) => {
                                 tracing::error!(
@@ -10511,6 +10813,35 @@ async fn process_queue(
                         match terminalization_outcome {
                             OwnedRuntimeLoopTerminalizationOutcome::Persisted => {
                                 authority_binding.release_ended_run_tool_markers(&run_id);
+                                // A failed resumed run settled in the process:
+                                // its failure is committed now with its inputs
+                                // ended, so its tail is closed as an
+                                // interrupted run before anything else runs.
+                                // A close that leaves the tail standing ends
+                                // the loop for a reload.
+                                if settles_resumed_run
+                                    && close_failed_resumed_run_tail(
+                                        driver,
+                                        completions,
+                                        authority_binding,
+                                        &run_id,
+                                    )
+                                    .await
+                                {
+                                    // The run's terminal is committed and its
+                                    // inputs ended; the session reloads before
+                                    // anything else runs.
+                                    answer_failed_run_waiters_process_locally(
+                                        driver,
+                                        completions,
+                                        &input_ids,
+                                        &run_id,
+                                        completion_detail.clone(),
+                                    )
+                                    .await;
+                                    drop(terminal_authority_guard);
+                                    return true;
+                                }
                                 // The cancel dropped the run future, so the
                                 // run's last round commit is still the store's
                                 // provisional tail. The cancellation is
@@ -10773,11 +11104,16 @@ async fn process_queue(
                         // re-enter the machine — never call it under the
                         // authority guard (ask 21c deadlock pattern).
                         drop(terminal_authority_guard);
+                        // A settled resumed run's batch ended with the run:
+                        // none of it is in a lane, so nothing is deferred and
+                        // the lanes alone decide whether the loop goes on.
+                        let rolled_back_input_ids: &[InputId] =
+                            if settles_resumed_run { &[] } else { &input_ids };
                         match resolve_failed_batch_backlog(
                             driver,
                             completions,
                             executor,
-                            &input_ids,
+                            rolled_back_input_ids,
                             cancelled.then_some(&run_id),
                             handoff,
                             turn_finalization_guard,
@@ -12709,6 +13045,205 @@ mod tests {
             None
         );
         Ok(())
+    }
+
+    const TERMINAL_INTENT_NEEDS_A_CONTENT_TURN: &str =
+        "terminal peer-response apply intent requires ContentTurn execution kind";
+
+    /// The primitive of a run a terminal peer response started, built from
+    /// the response's recorded semantics the way a resumed run's primitive is
+    /// built before its dispatch is marked. `recorded_kind` stands in for the
+    /// execution kind the machine recorded at the response's admission.
+    fn terminal_peer_response_primitive(
+        recorded_kind: meerkat_core::lifecycle::RuntimeExecutionKind,
+    ) -> RunPrimitive {
+        let input =
+            make_terminal_peer_response(TEST_PEER_RESPONSE_ROUTE_ID, TEST_PEER_RESPONSE_REQUEST_ID);
+        let mut semantics =
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(&input, true)
+                .expect("generated admission semantics");
+        semantics.execution_kind = recorded_kind;
+        try_inputs_to_primitive_with_boundary(
+            &[(input.id().clone(), input)],
+            semantics.boundary,
+            &[semantics],
+        )
+        .expect("single input metadata cannot conflict")
+    }
+
+    /// `recorded` as its resumed dispatch is expected: the same primitive with
+    /// the given dispatch kind and apply intent, and nothing else changed.
+    fn with_dispatch_kind_and_intent(
+        recorded: &RunPrimitive,
+        intent: Option<PeerResponseTerminalApplyIntent>,
+    ) -> RunPrimitive {
+        let mut expected = recorded.clone();
+        let RunPrimitive::StagedInput(staged) = &mut expected else {
+            panic!("a staged primitive: {recorded:?}");
+        };
+        let metadata = staged
+            .turn_metadata
+            .as_mut()
+            .expect("the primitive carries turn metadata");
+        metadata.execution_kind = Some(meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun);
+        metadata.peer_response_terminal_apply_intent = intent;
+        expected
+    }
+
+    /// The run a terminal peer response started, resumed from its tail: the
+    /// recorded primitive is the content turn the first dispatch passed the
+    /// check with, and its resumed dispatch is a resumed run without the apply
+    /// intent, so the check has nothing to refuse. Nothing else of the
+    /// primitive changes: the notice append is still listed, and the session
+    /// layer appends none of a resumed run's inputs again.
+    #[test]
+    fn the_resumed_dispatch_of_a_terminal_peer_responses_content_turn_carries_no_apply_intent() {
+        let recorded = terminal_peer_response_primitive(
+            meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+        );
+        assert!(recorded.is_peer_response_terminal_notice_and_run());
+        assert_eq!(
+            recorded.peer_response_terminal_apply_intent_violation(),
+            None,
+            "the first dispatch, a content turn with the intent, passes the check"
+        );
+
+        let mut resumed = recorded.clone();
+        mark_dispatch_resumed_from_tail(&mut resumed);
+        assert_eq!(
+            resumed,
+            with_dispatch_kind_and_intent(&recorded, None),
+            "the resumed dispatch is a resumed run without the apply intent, otherwise unchanged"
+        );
+        assert_eq!(
+            resumed.peer_response_terminal_apply_intent_violation(),
+            None,
+            "the turn-state preparation admits the resumed dispatch"
+        );
+    }
+
+    /// The same run with a second bound input whose projection is a notice
+    /// too (a peer's message here, standing in for a steer a committed round
+    /// applied). As a first dispatch that primitive would be refused: two
+    /// notices. Its resumed dispatch carries no apply intent and is admitted.
+    #[test]
+    fn the_resumed_dispatch_of_a_terminal_peer_responses_run_with_a_second_bound_input_carries_no_apply_intent()
+     {
+        let response =
+            make_terminal_peer_response(TEST_PEER_RESPONSE_ROUTE_ID, TEST_PEER_RESPONSE_REQUEST_ID);
+        let joined = make_peer_message(TEST_PEER_RESPONSE_ROUTE_ID, "bound to the run since");
+        let response_semantics =
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(
+                &response, true,
+            )
+            .expect("generated admission semantics");
+        let joined_semantics =
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(
+                &joined, true,
+            )
+            .expect("generated admission semantics");
+        let recorded = try_inputs_to_primitive_with_boundary(
+            &[
+                (response.id().clone(), response),
+                (joined.id().clone(), joined),
+            ],
+            response_semantics.boundary,
+            &[response_semantics, joined_semantics],
+        )
+        .expect("the two inputs' metadata merge");
+        assert_eq!(
+            recorded.peer_response_terminal_apply_intent_violation(),
+            Some("terminal peer-response apply intent requires exactly one SystemNotice append"),
+            "as a first dispatch the two-notice primitive is refused"
+        );
+
+        let mut resumed = recorded.clone();
+        mark_dispatch_resumed_from_tail(&mut resumed);
+        assert_eq!(
+            resumed,
+            with_dispatch_kind_and_intent(&recorded, None),
+            "the resumed dispatch is a resumed run without the apply intent, otherwise unchanged"
+        );
+        assert_eq!(
+            resumed.peer_response_terminal_apply_intent_violation(),
+            None,
+            "the turn-state preparation admits the resumed dispatch"
+        );
+    }
+
+    /// A recorded primitive that carries the apply intent with a kind other
+    /// than the content turn is refused as a first dispatch, and its resumed
+    /// dispatch keeps the intent and is refused with the same words. (The
+    /// machine's recovery refuses such a row, so no restart records one; the
+    /// kinds here stand in for it.)
+    #[test]
+    fn a_resumed_dispatch_whose_recorded_kind_is_not_a_content_turn_keeps_the_intent_and_is_refused()
+     {
+        for recorded_kind in [
+            meerkat_core::lifecycle::RuntimeExecutionKind::ResumePending,
+            meerkat_core::lifecycle::RuntimeExecutionKind::ResumeRun,
+        ] {
+            let recorded = terminal_peer_response_primitive(recorded_kind);
+            assert_eq!(
+                recorded.peer_response_terminal_apply_intent_violation(),
+                Some(TERMINAL_INTENT_NEEDS_A_CONTENT_TURN),
+                "a first dispatch recorded as {recorded_kind:?} is refused"
+            );
+
+            let mut resumed = recorded.clone();
+            mark_dispatch_resumed_from_tail(&mut resumed);
+            assert_eq!(
+                resumed,
+                with_dispatch_kind_and_intent(
+                    &recorded,
+                    Some(PeerResponseTerminalApplyIntent::AppendContentAndRun)
+                ),
+                "the resumed dispatch of a run recorded as {recorded_kind:?} keeps the intent"
+            );
+            assert_eq!(
+                resumed.peer_response_terminal_apply_intent_violation(),
+                Some(TERMINAL_INTENT_NEEDS_A_CONTENT_TURN),
+                "the turn-state preparation refuses it with the same words"
+            );
+        }
+    }
+
+    /// An ordinary run's resumed dispatch is marked as before: the dispatch
+    /// kind becomes `ResumeRun` and nothing else changes.
+    #[test]
+    fn the_resumed_dispatch_of_an_ordinary_run_changes_only_its_kind() {
+        let input = make_prompt("an ordinary prompt");
+        let semantics =
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(&input, true)
+                .expect("generated admission semantics");
+        let recorded = try_inputs_to_primitive_with_boundary(
+            &[(input.id().clone(), input)],
+            semantics.boundary,
+            &[semantics],
+        )
+        .expect("single input metadata cannot conflict");
+        let recorded_metadata = recorded
+            .turn_metadata()
+            .expect("the primitive carries turn metadata");
+        assert_eq!(
+            (
+                recorded_metadata.execution_kind,
+                recorded_metadata.peer_response_terminal_apply_intent,
+            ),
+            (
+                Some(meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn),
+                None,
+            ),
+            "an ordinary prompt is recorded as a content turn without an apply intent"
+        );
+
+        let mut resumed = recorded.clone();
+        mark_dispatch_resumed_from_tail(&mut resumed);
+        assert_eq!(
+            resumed,
+            with_dispatch_kind_and_intent(&recorded, None),
+            "only the dispatch kind changes"
+        );
     }
 
     fn make_peer_message(peer_id: &str, body: &str) -> Input {

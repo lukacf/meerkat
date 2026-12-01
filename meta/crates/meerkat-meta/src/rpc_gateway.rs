@@ -1157,6 +1157,7 @@ fn parse_gateway_modules(params: &Value) -> (Vec<ModuleConfig>, Vec<PreSpawnData
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod tests {
     use super::*;
 
@@ -9494,6 +9495,96 @@ comms = true
             .expect("callback wrapper must preserve the inner factory's durable-memory seam");
     }
 
+    /// The gateway's wrapping builder ends an archived session's background
+    /// shell jobs as the factory builder it wraps ends them. The trait's
+    /// default ends nothing, so without the forward the shell jobs of a
+    /// retired member of a gateway's mob would run on.
+    #[tokio::test]
+    async fn callback_builder_forwards_the_end_of_an_archived_sessions_background_work() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let job_store: Arc<dyn meerkat::DetachedJobStore> =
+            Arc::new(meerkat::MemoryDetachedJobStore::new());
+        let mut inner = FactoryAgentBuilder::new(AgentFactory::new(tmp.path()), Config::default());
+        inner.default_detached_job_store = Some(Arc::clone(&job_store));
+        let (stdout_tx, _stdout_rx) = mpsc::channel(1);
+        let builder = StdioCallbackAgentBuilder {
+            inner,
+            bridge: StdioCallbackBridge::new(stdout_tx),
+            has_session_builder: false,
+            session_store: None,
+            detached_jobs: None,
+            installed_artifacts: None,
+            member_build_guard: None,
+        };
+
+        // A session built under a mob's realm tag, as a member's is, with one
+        // shell job of its own that no worker has claimed.
+        let realm = meerkat_core::mob_realm_id("gateway-team").expect("mob realm id");
+        let mut session = meerkat_core::Session::new();
+        session
+            .set_session_metadata(meerkat_core::SessionMetadata {
+                schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+                model: "gpt-5.5".to_string(),
+                model_fallback: None,
+                max_tokens: 1024,
+                structured_output_retries: meerkat_core::config::default_structured_output_retries(
+                ),
+                provider: meerkat_core::Provider::OpenAI,
+                self_hosted_server_id: None,
+                provider_params: None,
+                tooling: meerkat_core::SessionTooling::default(),
+                keep_alive: false,
+                comms_name: None,
+                peer_meta: None,
+                realm_id: Some(realm.clone()),
+                instance_id: None,
+                backend: None,
+                config_generation: None,
+                auth_binding: None,
+                mob_member_binding: None,
+            })
+            .expect("record the session's realm");
+        let jobs = meerkat::DetachedJobService::new(Arc::clone(&job_store));
+        let receipt = jobs
+            .submit(meerkat::JobSpec::new(
+                realm.as_str(),
+                session.id().clone(),
+                meerkat::ExecutionIntentId::new(),
+                meerkat::InteractionLineageId::new(),
+                meerkat::ToolIdentity::new("shell", "1").expect("tool"),
+                meerkat::RunnerIdentity::new("meerkat.shell", "1").expect("runner"),
+                meerkat::RestartClass::Adoptable,
+                meerkat::CanonicalArgumentsHash::new("hash-archived-session").expect("hash"),
+                meerkat::JobSubmissionKey::new("archived-session").expect("submission key"),
+            ))
+            .await
+            .expect("submit the session's shell job");
+
+        builder
+            .end_archived_session_background_work(
+                &session,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            )
+            .await
+            .expect(
+                "the callback wrapper ends the archived session's jobs through its inner builder",
+            );
+
+        let after = jobs
+            .get(&receipt.job_id)
+            .await
+            .expect("read the job")
+            .expect("the job");
+        assert_eq!(
+            after.terminal_result,
+            Some(meerkat::JobTerminalResult::Cancelled),
+            "the archived session's shell job is cancelled through the gateway's builder \
+             (phase {:?}, cancel requested: {})",
+            after.phase,
+            after.cancel_requested
+        );
+    }
+
     /// `cleanup_completed` is a four-way conjunction, and the response used to
     /// carry only its result, so a blocked shutdown named no phase. These pin
     /// that each blocking phase is now distinguishable ON THE WIRE, which is
@@ -16561,6 +16652,19 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
             .await
     }
 
+    // Forwarded: the inner factory builder holds the detached-job store its
+    // builds record a session's background shell jobs in. The trait's
+    // default ends nothing, and a retired member's jobs would then run on.
+    async fn end_archived_session_background_work(
+        &self,
+        session: &meerkat_core::Session,
+        deadline: meerkat_core::time_compat::Instant,
+    ) -> Result<(), SessionError> {
+        self.inner
+            .end_archived_session_background_work(session, deadline)
+            .await
+    }
+
     async fn build_agent(
         &self,
         req: &CreateSessionRequest,
@@ -23140,6 +23244,7 @@ impl crate::MemoryConflictBridge for GatewayMemoryConflictBridge {
     }
 }
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod native_host_cleanup_tests {
     use super::*;
     use std::sync::Mutex;
@@ -24423,6 +24528,7 @@ mod native_host_cleanup_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod dispatch_end_admission_tests {
     //! Once the dispatch loop has ended, whatever ended it, no request is
     //! dispatched and none is left unanswered; and a signal delivered while
@@ -24735,6 +24841,7 @@ mod dispatch_end_admission_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod prepared_application_tests {
     use super::*;
@@ -25111,6 +25218,7 @@ mod prepared_application_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod host_app_routes_tests {
     use super::*;
     use crate::gateway_composition::ConsoleAuthPosture;
@@ -25617,6 +25725,7 @@ mod host_app_routes_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[path = "gateway_console_nested_mob_tests.rs"]
 mod gateway_console_nested_mob_tests;
 
@@ -25624,6 +25733,7 @@ mod gateway_console_nested_mob_tests;
 /// a terminal `Abort`: the host's admission is closed before the gateway
 /// joins anything the pass still owns.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod held_bootstrap_close_tests {
     use super::*;
@@ -26227,6 +26337,7 @@ mod held_bootstrap_close_tests {
 /// mob tools installed the way the gateway installs them, a scripted SDK host
 /// and a scripted model.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod callback_tool_inheritance_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -27016,6 +27127,7 @@ comms = true
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod in_flight_drain_tests {
     //! The in-flight drain phase of a graceful shutdown: its init parameter,
@@ -27735,6 +27847,7 @@ mod in_flight_drain_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod provider_credentials_tests {
     use super::*;
 
@@ -27947,6 +28060,7 @@ mod provider_credentials_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod identity_root_forwarding_tests {
     use super::*;
     use std::io::Write;
@@ -28584,6 +28698,7 @@ mod identity_root_forwarding_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod identity_creation_launch_tests {
     use super::*;
     use crate::identity_creation::{IdentityCreationPolicy, PolicyRefusal, RuntimeOptionPolicy};
@@ -28872,6 +28987,7 @@ mod identity_creation_launch_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod stdio_connection_entry_tests {
     //! The realm MCP administration's entry: the stdio connection admits a
     //! write while it is open, and refuses `not_authenticated` once it
@@ -29100,6 +29216,7 @@ mod strict_live_private_owner_tests {
 /// directory, creates agents through Core, and reads the model requests a
 /// steward dream over the launch's context source composed.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod steward_context_tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex as StdMutex;
@@ -29815,6 +29932,7 @@ comms = true
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod member_keyed_routing_config_tests {
     #![allow(clippy::expect_used)]
 

@@ -43,6 +43,8 @@ mod owed_lifecycle_intent;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod parallel_resume_restore;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod peer_input_ended_unrun;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod poisoned_scope_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod profile_web_search_rows;
@@ -62588,7 +62590,6 @@ async fn test_a_wired_peer_retiring_during_a_retirement_stage_does_not_fail_stop
 #[tokio::test]
 async fn test_retiring_member_is_not_routable_before_disposal_completes() {
     let (handle, service) = create_test_mob(sample_definition()).await;
-    service.set_archive_delay_ms(250);
 
     let mut spec = SpawnMemberSpec::new("worker", "w-1");
     spec.runtime_mode = Some(crate::MobRuntimeMode::TurnDriven);
@@ -62597,13 +62598,35 @@ async fn test_retiring_member_is_not_routable_before_disposal_completes() {
         .resolve_bridge_session_id(&AgentIdentity::from("w-1"))
         .await
         .expect("session-backed");
+    // The disposal is held at its session archive until this row has read
+    // the retiring member, so "before disposal completes" does not rest on
+    // how fast the host runs the reads below.
+    let archive_gate = Arc::new(TestRuntimeControlBarrier::new());
+    service
+        .retirement_archive_gates
+        .write()
+        .await
+        .insert(session_id.clone(), Arc::clone(&archive_gate));
 
     let retire_handle = {
         let handle = handle.clone();
         tokio::spawn(async move { handle.retire(AgentIdentity::from("w-1")).await })
     };
 
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    // The actor takes the retire command in its own time: wait for the
+    // machine-owned Retiring status the row asserts below.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !handle
+            .list_members_including_retiring()
+            .await
+            .iter()
+            .any(|entry| entry.status == crate::runtime::handle::MobMemberStatus::Retiring)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the retire command marks w-1 Retiring");
 
     let all_members = handle.list_all_members().await;
     assert_eq!(
@@ -62655,6 +62678,7 @@ async fn test_retiring_member_is_not_routable_before_disposal_completes() {
         "blocked turns must not reach the backing session"
     );
 
+    archive_gate.release_all();
     retire_handle
         .await
         .expect("retire join")
@@ -75492,6 +75516,10 @@ struct RuntimeBackedRealCommsSessionService {
     session_counter: AtomicU64,
     runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
     keep_alive_turns_complete_immediately: std::sync::atomic::AtomicBool,
+    /// A keep-alive turn that is cancelled ends as the real session service
+    /// ends a cancelled turn (`AgentError::Cancelled`), which the runtime
+    /// realizes as a cancelled run, instead of ending as a completed turn.
+    cancelled_keep_alive_turns_end_cancelled: AtomicBool,
     append_system_context_delay_ms: AtomicU64,
     block_runtime_turns: AtomicBool,
     fail_runtime_turns: AtomicBool,
@@ -75553,6 +75581,7 @@ impl RuntimeBackedRealCommsSessionService {
             session_counter: AtomicU64::new(0),
             runtime_adapter,
             keep_alive_turns_complete_immediately: std::sync::atomic::AtomicBool::new(false),
+            cancelled_keep_alive_turns_end_cancelled: AtomicBool::new(false),
             append_system_context_delay_ms: AtomicU64::new(0),
             block_runtime_turns: AtomicBool::new(false),
             fail_archive: AtomicBool::new(false),
@@ -75724,6 +75753,11 @@ impl RuntimeBackedRealCommsSessionService {
 
     fn set_keep_alive_turns_complete_immediately(&self, enabled: bool) {
         self.keep_alive_turns_complete_immediately
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    fn set_cancelled_keep_alive_turns_end_cancelled(&self, enabled: bool) {
+        self.cancelled_keep_alive_turns_end_cancelled
             .store(enabled, Ordering::Relaxed);
     }
 
@@ -76743,6 +76777,19 @@ impl MobSessionService for RuntimeBackedRealCommsSessionService {
                 .remove(&(session_id.clone(), run_id.clone()));
             if !boundary_cancelled {
                 woken.await;
+            }
+            if self
+                .cancelled_keep_alive_turns_end_cancelled
+                .load(Ordering::Relaxed)
+            {
+                self.active_runtime_runs.write().await.remove(session_id);
+                self.pending_runtime_boundary_cancels
+                    .write()
+                    .await
+                    .remove(&(session_id.clone(), run_id.clone()));
+                return Err(SessionError::Agent(
+                    meerkat_core::error::AgentError::Cancelled,
+                ));
             }
         }
 

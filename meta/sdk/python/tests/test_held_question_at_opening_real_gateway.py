@@ -62,6 +62,15 @@ was seeded before the gateway starts. Three steps, in this order:
            PYTHONPATH=sdk/python python3 -m pytest \\
            sdk/python/tests/test_held_question_at_opening_real_gateway.py -q
 
+``scripts/run-sdk-held-question-rows.sh`` (``make
+test-sdk-held-question-rows``, from ``meta``) does the three steps for both
+SDKs, each on a seeded directory of its own under one temporary parent that
+it removes, prints how many rows ran and how many were skipped, and fails
+unless every row ran. Meta CI runs it in the ``rust-integration`` shard that
+builds the seed step's test target. The SDK's ordinary suite names no seeded
+directory and skips these rows with their reason; a seeded directory named
+without a gateway is not a skip but a failure.
+
 The directory is the fixture's own and disposable. The seed step refuses a
 path that is not absolute, a symbolic link or a path through one, a
 directory that is not absent or empty, a carrier file that already exists,
@@ -153,14 +162,20 @@ def _is_executable_file(path: str) -> bool:
 def _why_skipped() -> str | None:
     """Why the rows are skipped, or ``None`` when they run.
 
-    A row is skipped only for a variable that is NOT SET. A gateway
-    variable that is set and names no executable file is not a reason to
-    skip: the row runs and fails (:func:`_the_gateway_is_executable`), as
-    it does for a seeded directory that was supplied and is wrong.
+    A row is skipped only while NO seeded directory is named: with neither
+    variable set, or with a gateway and no seeded directory. A seeded
+    directory that is named is a request to run the rows, so nothing
+    supplied with it is a reason to skip: the row runs and fails for a
+    gateway variable that is not set or names no executable file
+    (:func:`_the_gateway_is_executable`), as it does for a seeded directory
+    that was supplied and is wrong. A set gateway variable that names no
+    executable file fails the row with no seeded directory too.
     """
+    if _SEEDED_STATE:
+        return None
     if not _GATEWAY_BIN:
         return f"META_GATEWAY_BIN is not set: {_NEEDS}"
-    if _is_executable_file(_GATEWAY_BIN) and not _SEEDED_STATE:
+    if _is_executable_file(_GATEWAY_BIN):
         return f"META_SDK_HELD_QUESTION_STATE is not set: {_NEEDS}"
     return None
 
@@ -169,7 +184,12 @@ _SKIP_REASON = _why_skipped()
 
 
 def _the_gateway_is_executable() -> None:
-    """Fail the row for a gateway path that was supplied and is wrong."""
+    """Fail the row for a gateway that was not supplied with a seeded
+    directory, or that was supplied and is wrong."""
+    assert _GATEWAY_BIN, (
+        "META_SDK_HELD_QUESTION_STATE names a seeded directory and "
+        f"META_GATEWAY_BIN is not set: {_NEEDS}"
+    )
     assert _is_executable_file(_GATEWAY_BIN), (
         f"META_GATEWAY_BIN names no executable file: {_GATEWAY_BIN}"
     )

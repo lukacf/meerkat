@@ -46,6 +46,7 @@ mod controller;
 mod engine;
 mod model;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod nested_member_tests;
 pub(crate) mod unknown_keys;
 

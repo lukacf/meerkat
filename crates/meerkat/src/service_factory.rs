@@ -2035,9 +2035,91 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
         })
         .await
     }
+
+    async fn end_archived_session_background_work(
+        &self,
+        session: &Session,
+        deadline: meerkat_core::time_compat::Instant,
+    ) -> Result<(), SessionError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // A shell-capable build records its background jobs in the job
+            // store of this builder's sessions, under the realm the build
+            // resolved, which the session's metadata keeps. Where either is
+            // absent, no build of the session recorded a job to end.
+            let Some(job_store) = self.session_detached_job_store() else {
+                return Ok(());
+            };
+            let Some(realm_id) = session
+                .session_metadata()
+                .and_then(|metadata| metadata.realm_id)
+            else {
+                return Ok(());
+            };
+            let session_id = session.id();
+            let end = meerkat_tools::builtin::shell::end_session_shell_jobs(
+                job_store,
+                realm_id.as_str(),
+                session_id,
+                Some(deadline),
+            )
+            .await
+            .map_err(|error| {
+                SessionError::Agent(meerkat_core::error::AgentError::InternalError(format!(
+                    "the background shell jobs of archived session {session_id} could not be listed: {error}"
+                )))
+            })?;
+            if !end.cancelled.is_empty() || !end.cancel_requested.is_empty() {
+                tracing::info!(
+                    session_id = %session_id,
+                    cancelled = end.cancelled.len(),
+                    cancel_requested = end.cancel_requested.len(),
+                    "the background shell jobs an archived session left running were asked to end"
+                );
+            }
+            if !end.unanswered.is_empty() || !end.not_reached.is_empty() {
+                // Job ids and the store's error only: never a job's command
+                // or environment.
+                let refused = end
+                    .unanswered
+                    .iter()
+                    .map(|(job_id, error)| format!("{job_id}: {error}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let not_reached = end
+                    .not_reached
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(SessionError::Agent(
+                    meerkat_core::error::AgentError::InternalError(format!(
+                        "background shell jobs of archived session {session_id} were left running: \
+                         {} could not be asked to end ({refused}); {} were not asked before the \
+                         archive's deadline ({not_reached})",
+                        end.unanswered.len(),
+                        end.not_reached.len()
+                    )),
+                ));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (session, deadline);
+        Ok(())
+    }
 }
 
 impl FactoryAgentBuilder {
+    /// The detached-job store the sessions of this builder record their
+    /// background jobs in. A session request names no job store of its own
+    /// (its build options carry none), so every build of this builder
+    /// records in this one; the end of an archived session's jobs reads the
+    /// same store through this one place.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn session_detached_job_store(&self) -> Option<Arc<dyn meerkat_jobs::DetachedJobStore>> {
+        self.default_detached_job_store.clone()
+    }
+
     /// Build the agent for `req`, with `external_tools` as the request's
     /// external tool dispatcher.
     ///
@@ -2160,7 +2242,7 @@ impl FactoryAgentBuilder {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if build_config.detached_job_store_override.is_none()
-            && let Some(job_store) = self.default_detached_job_store.clone()
+            && let Some(job_store) = self.session_detached_job_store()
         {
             build_config.detached_job_store_override = Some(job_store);
         }

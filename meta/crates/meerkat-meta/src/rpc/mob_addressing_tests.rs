@@ -1416,7 +1416,8 @@ impl DormantMob {
     /// nowhere fail the same check.
     async fn found_not_dormant(&self) -> Option<String> {
         let (managed, dormant, found) = self.where_the_set_has_it().await;
-        (!(dormant && !managed)).then_some(found)
+        let stayed_dormant = dormant && !managed;
+        (!stayed_dormant).then_some(found)
     }
 
     /// `None` while the mob set's inventory has the mob managed, which is

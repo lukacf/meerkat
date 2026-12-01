@@ -235,6 +235,7 @@ mod delivery_wait;
 mod disposal;
 #[cfg(feature = "runtime-adapter")]
 mod durable_resume;
+mod member_inbox;
 #[cfg(feature = "runtime-adapter")]
 pub use durable_resume::{DurableResumeGate, DurableResumeRequest, DurableResumeVerdict};
 mod edge_locks;
@@ -549,9 +550,10 @@ pub use handle::{
     GovernedInputCustody, HELPER_RESULT_TRUNCATION_MARKER, HelperOptions, HelperResult,
     HostBindReport, HostBindRequest, HostCapabilityReport, HostRevokeReport,
     InitializeAdaptiveRunRequest, MEMBER_ADMISSION_LANE_CAPACITY, MEMBER_RELOAD_TOTAL_TIMEOUT,
-    MemberAdmissionBacklogGauge, MemberAdmissionBacklogSnapshot, MemberBoundedTurnResult,
-    MemberDeliveryReceipt, MemberHandle, MemberInputAdmission, MemberLifecycleSettlement,
-    MemberPreviewUnavailable, MemberReloadDisposition, MemberReloadOutcome, MemberReloadRefusal,
+    MemberAdmissionBacklogGauge, MemberAdmissionBacklogSnapshot, MemberAdmissionLimits,
+    MemberBoundedTurnResult, MemberDeliveryReceipt, MemberHandle, MemberHealthClass,
+    MemberInputAdmission, MemberLifecycleSettlement, MemberPreviewUnavailable, MemberProgressEvent,
+    MemberProgressSnapshot, MemberReloadDisposition, MemberReloadOutcome, MemberReloadRefusal,
     MemberRespawnReceipt, MemberRunState, MemberTargetAbsence, MemberTurnEventSender,
     MemberTurnHandle, MemberTurnOptions, MobActorTaskWait, MobActorTaskWatch, MobDestroyError,
     MobDestroyMemberRefusal, MobDestroyReport, MobEventsSubscription, MobEventsSubscriptionConfig,
@@ -602,6 +604,10 @@ pub use member_build_preparer::{
     MemberBuildPreparer, MemberBuildReport,
 };
 pub use member_history_proxy::MemberHistoryPageDomain;
+pub use member_inbox::{
+    MemberInboxArriving, MemberInboxCompleteness, MemberInboxDelivered, MemberInboxInput,
+    MemberInboxRead, MemberInboxSender, MemberInboxSenderCounts, MemberInboxUnread,
+};
 pub use member_live_proxy::MemberLiveStatusDomain;
 pub use member_wake_config::MemberWakeRetryBackoff;
 #[cfg(feature = "runtime-adapter")]

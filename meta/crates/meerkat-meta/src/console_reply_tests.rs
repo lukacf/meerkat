@@ -1300,6 +1300,30 @@ async fn a_view_policy_withholds_the_item_like_the_thread() -> TestResult {
     Ok(())
 }
 
+/// Whether the kernel's lock table names a holder of `custody`, for a lock
+/// the row knows is held. One reading of the table can skip a held entry
+/// (the kernel hands it out a page at a time and resumes by position, see
+/// `tests/support/custody_wait.rs`), and a host whose locks change while the
+/// table is read makes that likelier. So a reading that names a holder is
+/// the fact, and a reading that names none is asked again, up to
+/// `HELD_READINGS` times with a short pause between two. `Some(false)` when
+/// none of them named a holder, `None` when a reading could not be made.
+#[cfg(target_os = "linux")]
+async fn held_custody_named(custody: &std::path::Path) -> Option<bool> {
+    /// The readings asked of a held lock before the table is taken not to
+    /// name this file on this host.
+    const HELD_READINGS: usize = 20;
+    for reading in 0..HELD_READINGS {
+        if reading > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if custody_wait::custody_holder_named(custody)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// A later policy change reaches the items delivered before it: replies
 /// delivered while the console kept every payload, then the composition
 /// restarts with a console whose policy withholds private replies. The
@@ -1352,10 +1376,11 @@ async fn a_later_policy_withholds_the_earlier_item_like_the_thread() -> TestResu
         // and where the kernel's lock table cannot be read too, so its
         // return is no observed release. What is observed: the table names
         // the custody's holder while this composition is live (so it can
-        // name this file here), and names none after the wait.
+        // name this file here), and names none after the wait. The holder
+        // is read as a held lock is: one reading can skip it.
         #[cfg(target_os = "linux")]
         assert_eq!(
-            custody_wait::custody_holder_named(&custody),
+            held_custody_named(&custody).await,
             Some(true),
             "the kernel's lock table names the live composition's execution custody: without \
              that, no release of it can be observed on this host"

@@ -34,6 +34,8 @@ mod lift_plan_bound;
 mod member_creation;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod member_creation_upcall;
+#[cfg(not(target_arch = "wasm32"))]
+mod member_inbox_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod member_tool_grant_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
@@ -62741,6 +62743,7 @@ async fn test_spawn_rejects_duplicate_id_while_first_spawn_is_pending() {
 async fn test_stop_fails_pending_spawns_and_cleans_up_provisioned_session() {
     let (handle, service) = create_test_mob(sample_definition()).await;
     service.set_create_session_delay_ms(220);
+    let sessions_made_before = service.session_counter.load(Ordering::Relaxed);
 
     let pending_spawn = {
         let handle = handle.clone();
@@ -62754,7 +62757,15 @@ async fn test_stop_fails_pending_spawns_and_cleans_up_provisioned_session() {
                 .await
         })
     };
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    // The stop is asked while the spawn is pending in its session create.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while service.create_session_in_flight.load(Ordering::Relaxed) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the pending spawn never reached its session create"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     handle.stop().await.expect("stop should succeed");
     assert_eq!(handle.status().await.unwrap(), MobState::Stopped);
@@ -62773,11 +62784,35 @@ async fn test_stop_fails_pending_spawns_and_cleans_up_provisioned_session() {
         other => panic!("expected typed pending-spawn cancellation, got: {other}"),
     }
 
-    tokio::time::sleep(Duration::from_millis(260)).await;
+    // The create the stop found in flight is not dropped with the canceled
+    // spawn: it runs to its end and provisions a session, which the
+    // cleanup of the canceled spawn then retires. The row waits for both
+    // facts, not for a time: the create has ended, and no session is live.
+    // (No live session alone is also what is read before the create ends.)
+    // So the row also holds that a stop does not drop the create it finds
+    // in flight: the mock lowers its count of creates in flight only where
+    // a create returns, and a dropped create would leave this wait at its
+    // bound, reading one create in flight and no live session.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let creates_in_flight = service.create_session_in_flight.load(Ordering::Relaxed);
+        let active_sessions = service.active_session_count().await;
+        if creates_in_flight == 0 && active_sessions == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "canceled pending spawn should retire any provisioned session during cleanup: \
+             last read {creates_in_flight} session create(s) in flight and {active_sessions} \
+             active session(s)"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The create that ended made one session: the one the cleanup retired.
     assert_eq!(
-        service.active_session_count().await,
-        0,
-        "canceled pending spawn should retire any provisioned session during cleanup"
+        service.session_counter.load(Ordering::Relaxed),
+        sessions_made_before + 1,
+        "the canceled spawn's create should have provisioned one session"
     );
 }
 
@@ -106606,6 +106641,8 @@ mod member_history;
 /// stores (restored member, keyed duplicate, mid-turn refusal).
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod member_instruction_gates;
+/// A member's recorded progress, read without the actor, and the lane limits.
+mod member_recorded_progress;
 /// Operator-instruction target records on a dormant member's session over a
 /// host-store realm: recorded store-only, without a wake.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]

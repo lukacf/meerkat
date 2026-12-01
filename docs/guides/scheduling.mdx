@@ -503,6 +503,33 @@ its window. A resume by name is accepted while the target still takes no
 delivery: the schedule is active again and each fire ends as the delivery
 says.
 
+A pause, a resume and a delete name no revision: they act on the schedule
+as it is, and so do the two calls for a target. A schedule write carries
+the state it was made from, and a store refuses it when another writer
+(another process on the same store, for one) committed in between. Such an
+operation has no state of the schedule to lose, so the refusal is not its
+answer: the operation reads the schedule again and is applied again, to the
+schedule the other writer left, and a resume plans its occurrences again
+from the store. An operation the other writer already made answers what it
+answers for that state: a pause of a schedule that writer paused answers
+the paused schedule, a delete of one it deleted the deleted schedule. The
+operation is applied once and at most three more times. A refusal of the
+last one is the answer: the store's concurrency refusal
+(`ScheduleStoreError::Concurrency` from `ScheduleService`), which the
+schedule tools, JSON-RPC, REST and the MCP server answer as their internal
+error, and nothing of the operation is written. It takes another writer's
+commit between each of the four reads and its commit to get there; making
+the call again is safe. Every refusal the store answers as a concurrency
+refusal is taken this way. One of them is not about another writer: the
+store's rule of one occurrence for one due time, for the occurrences a
+resume plans. A resume that meets it plans again from the store each time,
+and where it is refused every time that refusal is its answer. An update is
+not applied again this way: it carries
+one caller's changes, made against the schedule that caller read. An update
+that names a revision (`expected_revision`) is refused when the schedule
+moved past it, and an update whose commit another writer overtook answers
+the store's refusal, as before.
+
 Occurrence phase is more detailed:
 
 - `pending`
@@ -526,6 +553,16 @@ superseded is recorded on that occurrence and leaves the schedule as it is.
 Binding the session a schedule created into its target does not move the
 revision: the first session a `materialize_on_demand_session` target creates
 is recorded in the stored target at the revision the schedule has.
+
+The new revision's first plan starts one minute before the time it is made
+(the revise, or the resume of a schedule revised while paused). A due time at
+which an older revision already started a delivery is not planned again: it
+keeps its one occurrence, the older revision's, and its one delivery (the
+one exception, a delivery whose lease lapsed before the revise, is under
+[Executor Lease And Crash Recovery](#executor-lease-and-crash-recovery)). A due
+time whose older occurrence had no delivery started (pending, or claimed with
+no dispatch yet) is planned again under the new revision. A schedule that is
+due once and has fired plans nothing when it is revised.
 
 Use `schedule/occurrences` or `GET /schedules/{id}/occurrences` to inspect what actually fired and why.
 
@@ -620,6 +657,14 @@ ends `misfired`. When an earlier attempt did record its dispatch:
 - A crash before the dispatch start was recorded leaves no evidence, and the
   policy applies as before: keeping crash recovery then needs
   `catch_up_within` with a window longer than the lease.
+
+A revise does not carry that evidence to the new revision. An occurrence
+whose delivery started, whose lease then lapsed and which is pending again
+when the schedule is revised counts, for the revise, as one with no delivery
+started: it is superseded, and the new revision plans its due time as a new
+occurrence with a delivery identity of its own. A target that admitted the
+earlier attempt can then receive that due time a second time. This is the
+at-least-once rule of a lost lease, and a revise does not narrow it.
 
 With a runtime that keeps no store, an input that completed and was archived
 looks the same as one that was never admitted: a late redelivery with only a

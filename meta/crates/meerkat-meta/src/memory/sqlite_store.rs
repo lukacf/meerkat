@@ -9503,6 +9503,7 @@ mod tests {
     /// A held edit leaves the record's content and its id as they were, and
     /// its release makes the edit the record's content under the same id. A
     /// held new record that is released keeps the id its writer was given.
+    /// A release does not raise the trust of a body the held edit kept.
     #[tokio::test]
     async fn a_record_keeps_its_id_through_a_held_edit_and_through_a_release()
     -> Result<(), Box<dyn Error>> {
@@ -9605,6 +9606,74 @@ mod tests {
                 .await?,
             [held_new.memory_id.clone()],
             "the released revision belongs to the record the held one began"
+        );
+
+        // A release does not raise the trust of a body the held edit kept:
+        // a record stored untrusted, a held edit of its tags alone, and the
+        // review that releases it.
+        let (web_title, web_body) = ("Web claim", "A page said the library closes at six.");
+        let web_claim = store
+            .remember(
+                REVIEW_REALM,
+                &lead_identity()?,
+                new_memory(web_title, web_body),
+            )
+            .await?
+            .memory_id;
+        {
+            let conn = store.realm_connection(REVIEW_REALM)?;
+            let guard = conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.execute(
+                "UPDATE records SET trust = 'untrusted' WHERE memory_id = ?1",
+                params![web_claim],
+            )?;
+        }
+        let held_tags = store
+            .edit_authored(
+                &lead_scope(),
+                &web_claim,
+                MemoryRecordEdit {
+                    tags: Some(vec!["library".to_string()]),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        assert!(matches!(held_tags.status, RecordStatus::Quarantined { .. }));
+        let chain = store.supersede_chain(REVIEW_REALM, &web_claim, 8).await?;
+        let held_tag_edit = chain.last().ok_or("the held tag edit")?;
+        assert_ne!(held_tag_edit.id, web_claim);
+        assert_eq!(
+            held_tag_edit.trust,
+            TrustTier::Untrusted,
+            "a held edit that keeps the body is held at the body's trust"
+        );
+        store
+            .review_quarantined(review(
+                &held_tag_edit.id,
+                web_title,
+                web_body,
+                QuarantineDecision::Release,
+            ))
+            .await?;
+        let released_tag_edit = store
+            .read_whole(&lead_scope(), &web_claim)
+            .await?
+            .ok_or("the released tag edit reads")?;
+        assert!(
+            released_tag_edit
+                .record
+                .tags
+                .iter()
+                .any(|tag| tag == "library")
+        );
+        assert_eq!(released_tag_edit.record.body, web_body);
+        assert_eq!(
+            released_tag_edit.record.trust,
+            TrustTier::Untrusted,
+            "a release does not raise the trust of a body the held edit kept"
         );
         Ok(())
     }
@@ -9817,6 +9886,51 @@ mod tests {
             .await?
             .ok_or("the application's record reads")?;
         assert_eq!(kept.record.trust, TrustTier::AgentObserved);
+
+        // "The body is kept" is one test. A stored body with white space
+        // around it is kept by an edit that does not name the body, though
+        // the new revision stores it trimmed: its trust stays.
+        let padded = store
+            .remember(
+                REVIEW_REALM,
+                &lead_identity()?,
+                new_memory("Opening hours", "The pool opens at seven."),
+            )
+            .await?
+            .memory_id;
+        {
+            let conn = store.realm_connection(REVIEW_REALM)?;
+            let guard = conn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.execute(
+                "UPDATE records SET body = '  The pool opens at seven.  ', trust = 'untrusted' \
+                 WHERE memory_id = ?1",
+                params![padded],
+            )?;
+        }
+        store
+            .edit_authored(
+                &lead_scope(),
+                &padded,
+                MemoryRecordEdit {
+                    tags: Some(vec!["pool".to_string()]),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        let kept_padded = store
+            .read_whole(&lead_scope(), &padded)
+            .await?
+            .ok_or("the padded record reads")?;
+        assert_eq!(kept_padded.record.body, "The pool opens at seven.");
+        assert!(kept_padded.record.tags.iter().any(|tag| tag == "pool"));
+        assert_eq!(
+            kept_padded.record.trust,
+            TrustTier::Untrusted,
+            "a body kept but for the white space around it keeps its trust"
+        );
         Ok(())
     }
 

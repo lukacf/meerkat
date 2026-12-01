@@ -717,7 +717,7 @@ none.
 | `reason` | Present with `finished` (`completed` or `destroyed`) and with `closed` (why admission closed: `idle_close`, `last_owner_released`, `stand_down`, `shutdown`, `durability_fail_stop`, `actor_lost`, `dispatch_failed`). |
 | `causes` | Present with `unknown`, and never empty there: one word for each piece of evidence the read did not have. |
 | `counts` | Present when the mob's actor answered: roster changes in flight, member turns and flow runs in flight or accepted (`runs`), commands parked before their admission, and foreground owners. Diagnostics: all four at zero is not by itself idle. They are the asked mob's own, also in a composed answer. |
-| `composed` | Present when the host composed `standing` over the mobs the mob's members own (see `owned_mob_members_unread` below): `{own_standing, own_causes}`, what the mob said by itself. Absent when the answer is the mob's own. |
+| `composed` | Present when the host composed `standing` over the mobs the mob's members own (see `owned_mob_members_unread` below): `{own_standing, own_causes}`, what the mob's own observation said (`own_standing` is `unknown` or `idle`). Absent when nothing was composed. |
 
 `standing` is one of:
 
@@ -736,12 +736,15 @@ each. Three on a gateway:
 
 - `owned_mob_members_unread`: a member of this mob created or owns another
   mob that has members. The mob's own read does not read those members, so
-  by itself this mob does not read `idle` while that mob has a member. The
-  host serves that mob too and reads the mobs together. When it could read
-  every such mob that is loaded, and each stands `idle`, `busy` or
-  `unknown` with this one cause, the answer is composed: `busy` when one of
-  them is working, `idle` when none is and nothing moved while they were
-  read. A composed answer has no `causes`, keeps the asked mob's own
+  by itself this mob does not read `idle` while one of its sessions holds
+  such a member. The host serves that mob too and reads the mobs together;
+  it finds the mobs a member created also after this mob was unloaded and
+  loaded again, when the mob's own read no longer names the cause and can
+  read `idle`. When it could read every such mob, and each stands `idle`,
+  `busy` or `unknown` with this one cause, the answer is composed: `busy`
+  when one of them is working, `idle` when none is and nothing moved while
+  they were read. A mob below that has finished is left out. A composed
+  answer has no `causes`, keeps the asked mob's own
   `counts` (a composed `busy` has all four at zero: the work is in a mob
   below) and carries `composed`:
 
@@ -762,15 +765,20 @@ each. Three on a gateway:
   }
   ```
 
-  `composed.own_causes` are what the mob said by itself, not causes of the
-  answer: read the causes of an answer from its own `causes`. In every
-  other case the answer stays the mob's own `unknown` with this cause, and
-  is never `idle` or `busy`: a mob below that is not loaded, or stands
-  stopped, closed, finished or `unknown` for another reason, or a member's
-  operation that no such mob accounts for. A host unloads a mob that is
-  idle, and the read loads nothing: once a mob below is unloaded the answer
-  is the mob's own `unknown` again. A mob one of the host's agents created
-  is a mob of the host and has a standing of its own here.
+  `composed` holds what the mob's own observation said: `own_standing` is
+  `unknown` with this cause in `own_causes`, or `idle` for a mob that was
+  loaded again. `composed.own_causes` are not causes of the answer: read
+  the causes of an answer from its own `causes`. In every other case
+  nothing is composed, and the answer is `unknown` with this cause and no
+  `composed`, never `idle` or `busy`: a mob below that is not loaded, or
+  stands stopped, closed or `unknown` for another reason, or a member's
+  operation that no such mob accounts for. That `unknown` is the mob's own
+  observation where its read named the cause, and the host's word where
+  the mob read `idle` and a mob was found below it; the answer is the same
+  in both. A host unloads a mob that is idle, and the read loads nothing:
+  once a mob below is unloaded the answer is that `unknown` again. A mob
+  one of the host's agents created is a mob of the host and has a standing
+  of its own here.
 - `observation_timed_out`: the mob's actor did not answer within five
   seconds.
 - `members_not_visible`: the Console's answer for a loaded mob to a caller

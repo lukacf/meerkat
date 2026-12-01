@@ -6636,10 +6636,12 @@ export interface MobStandingComposed {
  * its own read does not read the members of a mob its members own. The host
  * serves those mobs too and reads them together: when it could read them all
  * it answers `idle` when all are quiet, or `busy` when one of them is
- * working, and the answer then carries `composed`, with what the mob said by
- * itself. `counts` stay the asked mob's own, also in a composed answer. When
- * the host could not read them all, the answer stays the mob's own
- * `unknown`, and `composed` is `null`. Read the causes of an answer from
+ * working, and the answer then carries `composed`, with what the mob's own
+ * observation said (`unknown` with that cause, or `idle` for a mob that was
+ * loaded again). `counts` stay the asked mob's own, also in a composed
+ * answer. When the host could not read them all, the answer is `unknown`
+ * with `owned_mob_members_unread`, and `composed` is `null`. Read the causes
+ * of an answer from
  * `causes` alone: `composed.ownCauses` are not causes of the answer.
  *
  * It is what the gateway said when it was asked: the mob may be busy again

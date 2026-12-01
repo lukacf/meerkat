@@ -4539,10 +4539,12 @@ class MobStanding:
     members of a mob its members own. The host serves those mobs too and
     reads them together: when it could read them all it answers ``idle``
     when all are quiet, or ``busy`` when one of them is working, and the
-    answer then carries :attr:`composed`, with what the mob said by itself.
-    ``counts`` stay the asked mob's own, also in a composed answer. When
-    the host could not read them all, the answer stays the mob's own
-    ``unknown``, without :attr:`composed`. Read the causes of an answer
+    answer then carries :attr:`composed`, with what the mob's own
+    observation said (``unknown`` with that cause, or ``idle`` for a mob
+    that was loaded again). ``counts`` stay the asked mob's own, also in a
+    composed answer. When the host could not read them all, the answer is
+    ``unknown`` with ``owned_mob_members_unread``, without
+    :attr:`composed`. Read the causes of an answer
     from :attr:`causes` alone: ``composed.own_causes`` are not causes of
     the answer.
 

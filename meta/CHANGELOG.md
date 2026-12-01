@@ -24,10 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   those mobs too and reads them together: when it could read every one, the
   answer is composed, `idle` when all are quiet and `busy` when one of them
   is working, and carries `composed` (`own_standing`, `own_causes`) with
-  what the mob said by itself, no `causes`, and the asked mob's own
-  `counts`. When it could not (a mob below that is not loaded, stopped,
-  closed, finished or unknown for another reason), the answer stays the
-  mob's own `unknown` with that cause. The method is one of
+  what the mob's own observation said (`unknown` with the cause, or `idle`
+  for a mob that was loaded again), no `causes`, and the asked mob's own
+  `counts`. A mob below that has finished is left out. When the host could
+  not read them all (a mob below that is not loaded, stopped, closed or
+  unknown for another reason), the answer is `unknown` with that cause and
+  no `composed`. The method is one of
   the hosting family (`meta/mobs/*`): it is served where the family is, on
   the stdio gateway and on `/console/rpc`, it loads no mob, and an id the
   host does not have is refused as on `get`. A gateway that serves it lists

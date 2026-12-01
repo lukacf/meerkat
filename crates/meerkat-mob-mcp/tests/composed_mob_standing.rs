@@ -33,8 +33,8 @@ use meerkat_core::ops_lifecycle::{
 use meerkat_core::types::ToolCallView;
 use meerkat_core::{ContentInput, HandlingMode, SessionId};
 use meerkat_mob::{
-    AgentIdentity, BoundedResultSpec, MobId, MobStanding, MobUnknownCause, WorkOrigin, WorkSpec,
-    WorkTurnHandle,
+    AgentIdentity, BoundedResultSpec, MobHandle, MobId, MobStanding, MobUnknownCause, WorkOrigin,
+    WorkSpec, WorkTurnHandle,
 };
 use meerkat_mob_mcp::{AgentMobToolSurface, HostedMobIdle, MobMcpState};
 use serde_json::{Value, json};
@@ -1491,7 +1491,7 @@ impl meerkat_mob::MemberToolAudience for HideKeptMembers {
             labels.and_then(|labels| labels.get("kept_for")).cloned()
         };
         match kept_for(target_labels) {
-            Some(keeper) => kept_for(caller_labels) != Some(keeper),
+            Some(person) => kept_for(caller_labels) != Some(person),
             None => false,
         }
     }
@@ -1535,9 +1535,9 @@ async fn the_tool_gives_the_mobs_own_answer_when_the_host_hides_a_member_from_it
         spec.runtime_mode = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
         spec.backend = Some(meerkat_mob::MobBackendKind::Session);
         match kept_for {
-            Some(keeper) => spec.with_labels(std::collections::BTreeMap::from([(
+            Some(person) => spec.with_labels(std::collections::BTreeMap::from([(
                 "kept_for".to_string(),
-                keeper.to_string(),
+                person.to_string(),
             )])),
             None => spec,
         }

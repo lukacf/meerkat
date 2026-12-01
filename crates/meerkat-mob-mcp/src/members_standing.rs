@@ -17,6 +17,22 @@
 //! an outstanding claim) and the runtime's non-waiting read of the session.
 //! A name that is no member is skipped.
 //!
+//! A MEMBER THAT WAS NOT WOKEN. A mob that was loaded holds a member with
+//! nothing to do seated and not materialized: it has no session in the
+//! runtime here until something wakes it. Such a member is read as the
+//! mob's own observation reads it, from the same two facts and without
+//! waking it: whether a live channel's close replay of its session is
+//! still outstanding in this process, and what the store holds for its
+//! session's runtime, read cold (recovery work or a pending delivery, the
+//! work a start wakes a member for). Nothing durable and no replay is a
+//! quiet member, and it is read. So a quiet member reads the same before
+//! its mob is unloaded and after it is loaded again: the answer does not
+//! tell a caller how long ago its member's mob was loaded. The store reads
+//! of one answer share [`MEMBER_STORE_READ_BOUND`]. A session the runtime
+//! answers it holds no registration of is read from the store in the same
+//! way. A member with no session in this process that the mob does not
+//! hold so (another host serves it, or it is broken) is not read.
+//!
 //! WHAT IS LEFT OUT. The mob's own observation is not asked. No member
 //! outside the list is read, no mob below, and none of the mob's own work.
 //! Of a named session, every operation of the member kind is left out, in
@@ -30,12 +46,15 @@
 //! - `busy`: a named member has work of its own. That is ONE undivided
 //!   fact: an entry waiting in its inbox, an input it accepted, a run in
 //!   flight, a live channel or its close replay, an open operation of
-//!   another kind. Nothing in the answer tells these apart: no cause, count
+//!   another kind, durable work the store holds for a member that was not
+//!   woken. Nothing in the answer tells these apart: no cause, count
 //!   or flag says whether an entry waits or a run is open, or who sent the
 //!   entry.
 //! - `unknown`, with causes: no named member was seen with work, and one
-//!   could not be read. `sessions_not_readable`: a named member has no
-//!   session registered on this host. `member_work_unvalidated`: a fact of
+//!   could not be read. `sessions_not_readable`: nothing in this process
+//!   holds a named member's session and nothing says what it holds (the
+//!   store did not say, or the member is not one the mob holds here
+//!   waiting for a wake). `member_work_unvalidated`: a fact of
 //!   a named member's session could not be read (its inbox, the runtime's
 //!   read, or a session whose durability is degraded); that one cause
 //!   stands for every such fact. No named member read at all is `unknown`
@@ -60,9 +79,10 @@ use std::collections::BTreeSet;
 use meerkat_contracts::{WireMobStanding, WireMobUnknownCause};
 use meerkat_core::agent::CommsRuntime as _;
 use meerkat_core::service::SessionServiceCommsExt as _;
+use meerkat_core::time_compat::Instant;
 use meerkat_core::types::SessionId;
 use meerkat_mob::{AgentIdentity, CommandAuthority, ControlScope, MobError, MobId};
-use meerkat_runtime::{SessionQuiescenceRead, SessionQuiescenceUnavailable};
+use meerkat_runtime::{SessionQuiescenceRead, SessionQuiescenceUnavailable, SessionWorkState};
 
 #[cfg(target_arch = "wasm32")]
 use crate::tokio;
@@ -71,6 +91,12 @@ use crate::{HostedMobIdle, MobMcpState, MobStandingWords, hosted_set};
 /// How many times in all one member's session is asked while the runtime
 /// answers that a lock it does not wait for is held.
 pub(crate) const MEMBER_READ_ASKS: usize = 3;
+
+/// How long in all the store reads of one answer may take: the reads of
+/// the named members whose sessions the runtime does not hold. It is the
+/// bound a mob's own observation gives its store reads. Past it the store
+/// is not asked, and such a member could not be read.
+pub(crate) const MEMBER_STORE_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The standing of the named members of one mob
 /// ([`MobMcpState::members_standing`]).
@@ -146,7 +172,8 @@ enum MemberReading {
     Quiet,
     /// It has work of its own: one fact, whatever the work is.
     Busy,
-    /// It has no session registered on this host.
+    /// Nothing in this process holds its session, and nothing says what the
+    /// session holds.
     NoSessionHere,
     /// A fact of its session could not be read.
     Unread,
@@ -158,7 +185,9 @@ enum MemberReading {
 enum OwnWork {
     Quiet,
     Work,
-    /// The runtime holds no registration of the session.
+    /// The runtime holds no registration of the session, and nothing has
+    /// said what the session holds: the store is asked next
+    /// ([`cold_own_work`]), and this stays where the store did not say.
     NotRegistered,
     /// The read could not say: a session whose durability is degraded, or
     /// an answer the read refuses for a reason asking again does not cure.
@@ -197,6 +226,32 @@ fn asked_own_work(mut ask: impl FnMut() -> SessionQuiescenceRead) -> OwnWork {
         }
     }
     OwnWork::Unread
+}
+
+/// The own work of a session the runtime does not hold, from the two reads
+/// a mob's own scan makes of such a member: whether a live channel's close
+/// replay of the session is still outstanding in this process
+/// (`replay_outstanding`), and what the store holds for the session's
+/// runtime, read cold (`stored`; `None` when the store was not asked, the
+/// bound for one answer's store reads being spent, or did not answer in
+/// time, or failed).
+///
+/// Nothing durable and no replay is a quiet session: the member was not
+/// woken since its mob was loaded and holds nothing a start would wake it
+/// for. That is what the mob's own observation counts it as, on the same
+/// two facts, so the two reads say the same of a member whether its mob
+/// was loaded again since it last ran or not. A replay or durable work is
+/// work. A registration that appeared between the runtime's answer and the
+/// store's could not be read here: the next ask reads it live. A store
+/// that did not say leaves the session not readable, never quiet.
+fn cold_own_work(replay_outstanding: bool, stored: Option<SessionWorkState>) -> OwnWork {
+    match (replay_outstanding, stored) {
+        (true, _) | (_, Some(SessionWorkState::HoldsWork(_))) => OwnWork::Work,
+        (false, Some(SessionWorkState::Idle)) => OwnWork::Quiet,
+        (false, Some(SessionWorkState::Registered)) => OwnWork::Unread,
+        // The store cannot tell, an answer a later runtime adds, or none.
+        (false, _) => OwnWork::NotRegistered,
+    }
 }
 
 /// One named member, from its inbox (`waiting`: whether it holds an entry
@@ -278,41 +333,95 @@ impl MobMcpState {
             }
         };
         let roster = handle.list_all_members().await;
+        let named: BTreeSet<&AgentIdentity> = members.iter().collect();
+        // The named members on the roster: each one's session, and whether
+        // the mob machine holds the member seated and not materialized in
+        // this process (the state its actor last published, read without a
+        // command; reading it wakes nothing).
+        let asked: Vec<(Option<SessionId>, bool)> = roster
+            .iter()
+            .filter(|entry| named.contains(&entry.agent_identity))
+            .map(|entry| {
+                (
+                    entry.bridge_session_id().cloned(),
+                    handle.member_unmaterialized(&entry.agent_identity),
+                )
+            })
+            .collect();
         drop(handle);
         let Some(runtime) = self.runtime_adapter.as_ref() else {
             return MembersStandingView::unknown(vec![WireMobUnknownCause::NoRuntimeAdapter]);
         };
-        let named: BTreeSet<&AgentIdentity> = members.iter().collect();
-        let mut readings = Vec::with_capacity(named.len());
-        for entry in roster
-            .iter()
-            .filter(|entry| named.contains(&entry.agent_identity))
-        {
-            readings.push(match entry.bridge_session_id() {
-                Some(session_id) => self.member_reading(runtime, session_id).await,
+        let store_reads_until = Instant::now() + MEMBER_STORE_READ_BOUND;
+        let mut readings = Vec::with_capacity(asked.len());
+        for (session_id, unmaterialized) in &asked {
+            readings.push(match session_id {
+                Some(session_id) => {
+                    self.member_reading(runtime, session_id, *unmaterialized, store_reads_until)
+                        .await
+                }
                 None => MemberReading::NoSessionHere,
             });
         }
         MembersStandingView::of_readings(&readings)
     }
 
-    /// One named member's session, read once.
+    /// One named member's session, read once. `unmaterialized`: the mob
+    /// machine holds the member seated and not materialized in this
+    /// process.
     async fn member_reading(
         &self,
         runtime: &meerkat_runtime::MeerkatMachine,
         session_id: &SessionId,
+        unmaterialized: bool,
+        store_reads_until: Instant,
     ) -> MemberReading {
         let Some(comms) = self.session_service.comms_runtime(session_id).await else {
-            return MemberReading::NoSessionHere;
+            if !unmaterialized {
+                // No session of the member lives in this process, and the
+                // mob does not hold it here waiting for a wake: another
+                // host serves it, or it is broken. Nothing here says what
+                // it holds.
+                return MemberReading::NoSessionHere;
+            }
+            // Not woken since its mob was loaded: it has no inbox in this
+            // process, and what waits for it is a delivery the store
+            // holds, which the store's answer counts.
+            let own = stored_own_work(runtime, session_id, store_reads_until).await;
+            return member_reading(Some(false), own);
         };
         let waiting = comms
             .peer_ingress_queue_snapshot()
             .await
             .ok()
             .map(|inbox| inbox.total_count != 0 || inbox.outstanding_claim.is_some());
-        let own = asked_own_work(|| runtime.session_quiescence(session_id, &comms));
+        let own = match asked_own_work(|| runtime.session_quiescence(session_id, &comms)) {
+            OwnWork::NotRegistered => stored_own_work(runtime, session_id, store_reads_until).await,
+            held => held,
+        };
         member_reading(waiting, own)
     }
+}
+
+/// [`cold_own_work`] of `session_id`, a session the runtime does not hold:
+/// the two reads, the store's under what is left of the bound for one
+/// answer's store reads. Neither registers the session or wakes it.
+async fn stored_own_work(
+    runtime: &meerkat_runtime::MeerkatMachine,
+    session_id: &SessionId,
+    store_reads_until: Instant,
+) -> OwnWork {
+    let replay_outstanding = runtime.session_live_close_replay_outstanding(session_id);
+    let remaining = store_reads_until.saturating_duration_since(Instant::now());
+    let stored = if remaining.is_zero() {
+        None
+    } else {
+        tokio::time::timeout(remaining, runtime.session_work_state(session_id))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    };
+    cold_own_work(replay_outstanding, stored)
 }
 
 #[cfg(test)]
@@ -439,5 +548,67 @@ mod tests {
             word(&[]),
             json!({ "standing": "unknown", "members_read": 0 })
         );
+    }
+
+    /// A MEMBER THAT WAS NOT WOKEN IS READ FROM THE STORE. For a session
+    /// the runtime does not hold: nothing durable and no replay outstanding
+    /// is a quiet member, read like any other, and the answer over it is
+    /// the answer over a member read quiet from its live session, byte for
+    /// byte. A close replay still outstanding is work whatever the store
+    /// says. A registration that appeared since is a fact that could not
+    /// be read here. A store that cannot tell, or was not asked or did not
+    /// answer within the bound, leaves the session not readable: never
+    /// quiet by guess.
+    #[test]
+    fn a_session_the_runtime_does_not_hold_is_read_from_what_the_store_holds() {
+        use meerkat_runtime::RuntimeRecoveryWorkUnobserved as Unobserved;
+        let quiet = cold_own_work(false, Some(SessionWorkState::Idle));
+        assert_eq!(quiet, OwnWork::Quiet);
+        // No inbox in this process: nothing waits there.
+        let cold = MembersStandingView::of_readings(&[member_reading(Some(false), quiet)]);
+        let live = MembersStandingView::of_readings(&[member_reading(Some(false), OwnWork::Quiet)]);
+        println!("ROW a member not woken, nothing durable: {}", json!(cold));
+        assert_eq!(
+            json!(cold).to_string(),
+            r#"{"members_read":1,"standing":"idle"}"#
+        );
+        assert_eq!(json!(cold).to_string(), json!(live).to_string());
+
+        for stored in [
+            Some(SessionWorkState::Idle),
+            Some(SessionWorkState::Registered),
+            Some(SessionWorkState::Unobserved(
+                Unobserved::RecoveryScanUnsupported,
+            )),
+            None,
+        ] {
+            assert_eq!(cold_own_work(true, stored), OwnWork::Work, "{stored:?}");
+        }
+        assert_eq!(
+            cold_own_work(false, Some(SessionWorkState::Registered)),
+            OwnWork::Unread
+        );
+        for not_said in [
+            Some(SessionWorkState::Unobserved(
+                Unobserved::RecoveryScanUnsupported,
+            )),
+            Some(SessionWorkState::Unobserved(
+                Unobserved::DeliveryListingUnsupported,
+            )),
+            None,
+        ] {
+            let own = cold_own_work(false, not_said);
+            assert_eq!(own, OwnWork::NotRegistered, "{not_said:?}");
+            let view = MembersStandingView::of_readings(&[member_reading(Some(false), own)]);
+            assert_eq!(
+                json!(view),
+                json!({
+                    "standing": "unknown",
+                    "causes": ["sessions_not_readable"],
+                    "members_read": 0,
+                }),
+                "{not_said:?}"
+            );
+        }
     }
 }

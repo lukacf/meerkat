@@ -56292,6 +56292,12 @@ fn summarize_runtime_parity_command_result(result: &MeerkatMachineCommandResult)
         MeerkatMachineCommandResult::ActiveInputs(inputs) => {
             format!("active_inputs:{}", inputs.len())
         }
+        MeerkatMachineCommandResult::SessionInputs(read) => format!(
+            "session_inputs:waiting={},running={},ended_tail={}",
+            read.waiting.len(),
+            read.running.len(),
+            read.ended_tail.len()
+        ),
         MeerkatMachineCommandResult::LlmReconfigured(report) => format!(
             "llm_reconfigured:{}->{}",
             report.previous_identity.model, report.new_identity.model

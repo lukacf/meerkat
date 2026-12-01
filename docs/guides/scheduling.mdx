@@ -524,6 +524,16 @@ occurrences the latest revise or delete superseded; the next revise or delete
 replaces the list. A delivery that finishes after its occurrence was
 superseded is recorded on that occurrence and leaves the schedule as it is.
 
+The new revision's first plan starts one minute before the time it is made
+(the revise, or the resume of a schedule revised while paused). A due time at
+which an older revision already started a delivery is not planned again: it
+keeps its one occurrence, the older revision's, and its one delivery (the
+one exception, a delivery whose lease lapsed before the revise, is under
+[Executor Lease And Crash Recovery](#executor-lease-and-crash-recovery)). A due
+time whose older occurrence had no delivery started (pending, or claimed with
+no dispatch yet) is planned again under the new revision. A schedule that is
+due once and has fired plans nothing when it is revised.
+
 Use `schedule/occurrences` or `GET /schedules/{id}/occurrences` to inspect what actually fired and why.
 
 ## Executor Lease And Crash Recovery
@@ -617,6 +627,14 @@ ends `misfired`. When an earlier attempt did record its dispatch:
 - A crash before the dispatch start was recorded leaves no evidence, and the
   policy applies as before: keeping crash recovery then needs
   `catch_up_within` with a window longer than the lease.
+
+A revise does not carry that evidence to the new revision. An occurrence
+whose delivery started, whose lease then lapsed and which is pending again
+when the schedule is revised counts, for the revise, as one with no delivery
+started: it is superseded, and the new revision plans its due time as a new
+occurrence with a delivery identity of its own. A target that admitted the
+earlier attempt can then receive that due time a second time. This is the
+at-least-once rule of a lost lease, and a revise does not narrow it.
 
 With a runtime that keeps no store, an input that completed and was archived
 looks the same as one that was never admitted: a late redelivery with only a

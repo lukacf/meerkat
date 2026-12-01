@@ -1481,6 +1481,10 @@ printf '%s\n' \
   'echo "Error: Invariant AuditEndedOwnerAcceptsNothing is violated."' \
   'echo "Error: Action property AuditCustodyEndLatches is violated."' \
   'echo "Error: Action property AuditCustodyEndKeepsTheFacts is violated."' \
+  'echo "Error: Invariant custody_unrestored_members_are_seated is violated."' \
+  'echo "Error: Action property AuditBuildPreparationRetryRefusesWakes is violated."' \
+  'echo "Error: Action property AuditBuildPreparationRetryEndsOnlyItsCause is violated."' \
+  'echo "Error: Invariant build_preparation_retry_belongs_to_a_member is violated."' \
   'echo "State 1: <Initial predicate>"' \
   > "$tlc_env_tmp/tlc"
 chmod +x "$tlc_env_tmp/tlc"
@@ -1541,7 +1545,7 @@ lane_part_output() {
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ad audits-ah"
+audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ad audits-ah audits-at"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
 all_out="$(lane_part_output)" || failed_parts+=" all"
@@ -1976,8 +1980,6 @@ fi
 # What the rows do not see:
 #   - a run that prints no line of a form its row reads under the stand-in
 #     tlc: it is in neither side;
-#   - the member residency runner's seeded defects, as a class: the lane
-#     gives that runner no --mutants, so neither side runs them;
 #   - for the steer runner, a third mode of the runner, or a run it drops
 #     in both modes;
 #   - an argument given to every part of a runner alike: a row's reference
@@ -2124,7 +2126,7 @@ lane_split_findings() {
   done < "$split_tmp/split-runners"
   split_runner_findings "$created_identity_runner" created_identity_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
   split_runner_findings "$identity_entry_runner" identity_entry_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
-  split_runner_findings "$member_residency_runner" member_residency_run_lines part_reference_arguments "space witness" "$shard_runs"
+  split_runner_findings "$member_residency_runner" member_residency_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
   split_runner_findings "$durable_steer_runner" durable_steer_run_lines durable_steer_reference_arguments "run" "$shard_runs"
 }
 split_findings="$(lane_split_findings "$census_tmp/lane-shard-runs")"
@@ -2137,7 +2139,8 @@ fi
 # The rows refuse what they exist for, each by its own finding with the run
 # it is about: a part dropped (the created identity runner's cycle run, the
 # identity entry runner's legacy-end, the member residency runner's
-# witnesses), a mode dropped (the steer runner's recovery scene) or run
+# witnesses and, apart, its seeded defects), a mode dropped (the steer
+# runner's recovery scene) or run
 # without its seeded defects, a run repeated through a second part (the
 # held run beside the hosted part that holds it), parts that differ in
 # their other arguments, a runner run twice without a row, a row whose
@@ -2200,7 +2203,10 @@ split_case identity-entry-run-repeated \
   "" "$identity_entry_runner --mutants --part held"
 split_case member-residency-part-dropped \
   "$member_residency_runner: runs no shard runs: " "witness SealedDormant;" \
-  "$member_residency_runner --part witnesses" ""
+  "$member_residency_runner --mutants --part witnesses" ""
+split_case member-residency-defects-dropped \
+  "$member_residency_runner: runs no shard runs: " "mutant replay_unseat_keeps_phase;" \
+  "$member_residency_runner --mutants --part mutants" ""
 split_case steer-recovery-scene-dropped \
   "$durable_steer_runner: runs no shard runs: " "run recovery-governed;" \
   "$steer_scene_run" ""
@@ -2209,21 +2215,22 @@ split_case steer-recovery-defects-dropped \
   "$steer_scene_run" "$steer_main_run --recovery-scene"
 split_case parts-differ-in-other-arguments \
   "$member_residency_runner: its parts differ in their other arguments ((none);--mutants;)" "" \
-  "$member_residency_runner --part witnesses" "$member_residency_runner --mutants --part witnesses"
+  "$member_residency_runner --mutants --part witnesses" "$member_residency_runner --part witnesses"
 split_case runner-run-twice-without-a-row \
   "specs/machines/mob_machine/arrived_audit.sh is run more than once by the shards, or with --part, and has no exactly-once row" "" \
   "" "specs/machines/mob_machine/arrived_audit.sh 4
 specs/machines/mob_machine/arrived_audit.sh 4 --scene"
 split_case row-of-a-runner-run-once-and-whole \
   "$member_residency_runner has an exactly-once row and the shards run it once, under its reference arguments" "" \
-  "$member_residency_runner --part spaces
-$member_residency_runner --part witnesses" "$member_residency_runner"
+  "$member_residency_runner --mutants --part spaces
+$member_residency_runner --mutants --part witnesses
+$member_residency_runner --mutants --part mutants" "$member_residency_runner"
 # A row that reads no line of one of its kinds: the member residency
 # runner's row with a function that reads its whole-space runs only.
 spaces_only_run_lines() {
   member_residency_run_lines | grep '^space ' || true
 }
-kind_unread_findings="$(split_runner_findings "$member_residency_runner" spaces_only_run_lines part_reference_arguments "space witness" "$census_tmp/lane-shard-runs")"
+kind_unread_findings="$(split_runner_findings "$member_residency_runner" spaces_only_run_lines part_reference_arguments "space witness mutant" "$census_tmp/lane-shard-runs")"
 if ! grep -qFx "$member_residency_runner: its reference prints no witness line" <<< "$kind_unread_findings"; then
   split_case_failures+=" a-kind-of-run-line-unread"
 fi

@@ -305,14 +305,39 @@ where
         .map_err(|_| SendError::Io(declared_reply_timeout_error(address)))?
 }
 
-/// Apply the callback-only deadline at the socket-routing choke point.
-/// Durable trusted routes deliberately retain their transport's normal
-/// lifetime; a sender-declared callback can never impose an unbounded connect,
-/// write, or ACK wait on the responder.
+/// Run one socket send to its end, inside the bound of its route.
+///
+/// A send has one wait, whatever it is waiting for: its dial, its frame
+/// write and its wait for the acknowledgement run under it together.
+///
+/// * A sender-declared callback gets the short callback-only deadline: an
+///   untrusted address can never impose a long connect, write or
+///   acknowledgement wait on the responder. It ends as a timed-out I/O
+///   error.
+/// * A durable trusted route gets the send budget, `send_budget`: the
+///   router's `ack_timeout_secs`, the budget the in-process lane gives a
+///   send. A send still in flight when it ends has no acknowledgement and
+///   ends as such a send always did, [`SendError::PeerOffline`]. For a dial
+///   that never completed nothing was sent; a frame that was being written,
+///   or was written and not yet acknowledged, the receiver may hold. Before
+///   this bound the dial and the frame write of a trusted route had none of
+///   their own and waited as long as the operating system lets a connect or
+///   a write wait, which for a host that does not answer is minutes.
+///
+/// A dial that is refused ends the operation at once, having used none of
+/// the budget: whatever a send does after a refusal starts with a whole
+/// wait of its own.
+///
+/// A budget of zero is not a wait of no length. A router configured with
+/// `ack_timeout_secs` 0 waits for no acknowledgement, and its sends are
+/// dialled and written as they were before the budget, with no bound: a
+/// wait of no length would end every such send at its dial, before
+/// anything was sent.
 #[cfg(not(target_arch = "wasm32"))]
 async fn run_socket_route_operation<T, F>(
     address: &str,
     is_declared_reply: bool,
+    send_budget: Duration,
     operation: F,
 ) -> Result<T, SendError>
 where
@@ -320,8 +345,13 @@ where
 {
     if is_declared_reply {
         run_declared_reply_with_timeout(address, operation).await
-    } else {
+    } else if send_budget.is_zero() {
         operation.await
+    } else {
+        match tokio::time::timeout(send_budget, operation).await {
+            Ok(result) => result,
+            Err(_) => Err(SendError::PeerOffline),
+        }
     }
 }
 
@@ -1076,11 +1106,14 @@ impl Router {
         let result = {
             let wait_for_ack = should_wait_for_ack(&envelope.kind);
             let is_declared_reply = matches!(&dest_entry, ResolvedDest::Declared(_));
+            // One budget for the whole send on a trusted route: the dial,
+            // the frame write and the wait for the acknowledgement.
+            let send_budget = Duration::from_secs(self.config.ack_timeout_secs);
             match addr {
                 #[cfg(unix)]
                 PeerAddr::Uds(path) => {
                     let display = path.display().to_string();
-                    run_socket_route_operation(&display, is_declared_reply, async {
+                    run_socket_route_operation(&display, is_declared_reply, send_budget, async {
                         self.fits_one_frame(&envelope)?;
                         let mut stream = UnixStream::connect(&path).await?;
                         self.send_on_stream(&mut stream, envelope, wait_for_ack)
@@ -1095,7 +1128,7 @@ impl Router {
                 )
                 .into()),
                 PeerAddr::Tcp(addr_str) => {
-                    run_socket_route_operation(&addr_str, is_declared_reply, async {
+                    run_socket_route_operation(&addr_str, is_declared_reply, send_budget, async {
                         self.fits_one_frame(&envelope)?;
                         let mut stream = TcpStream::connect(&addr_str).await?;
                         self.send_on_stream(&mut stream, envelope, wait_for_ack)
@@ -2327,15 +2360,19 @@ mod tests {
         ));
     }
 
-    /// The production socket-routing wrapper applies its deadline only to a
-    /// declared callback. Advancing beyond that budget must not complete a
-    /// pending operation selected as durable trusted routing.
+    /// The production socket-routing wrapper applies the callback deadline
+    /// only to a declared callback. Advancing beyond that deadline must not
+    /// complete a pending operation selected as durable trusted routing: a
+    /// trusted route ends at the send budget, and as a send without an
+    /// acknowledgement.
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test(start_paused = true)]
     async fn trusted_socket_route_operation_has_no_declared_reply_deadline() {
+        let send_budget = Duration::from_secs(DEFAULT_ACK_TIMEOUT_SECS);
         let mut operation = Box::pin(run_socket_route_operation(
             "tcp://trusted-peer:4311",
             false,
+            send_budget,
             std::future::pending::<Result<(), SendError>>(),
         ));
         assert!(
@@ -2347,6 +2384,15 @@ mod tests {
         assert!(
             futures::poll!(operation.as_mut()).is_pending(),
             "trusted routes must not inherit the untrusted callback deadline"
+        );
+
+        tokio::time::advance(send_budget).await;
+        assert!(
+            matches!(
+                futures::poll!(operation.as_mut()),
+                std::task::Poll::Ready(Err(SendError::PeerOffline))
+            ),
+            "a trusted route ends at the send budget as a send without an acknowledgement"
         );
     }
 
@@ -2370,9 +2416,15 @@ mod tests {
         };
         envelope.sign(&router.keypair);
 
-        let error = run_socket_route_operation("tcp://declared-callback", true, async {
-            router.send_on_stream(&mut sender, envelope, false).await
-        })
+        // The send budget handed over here is shorter than the callback
+        // deadline, and is not what ends a declared route: the outcome is
+        // the callback deadline's own, not a send without an acknowledgement.
+        let error = run_socket_route_operation(
+            "tcp://declared-callback",
+            true,
+            Duration::from_secs(1),
+            async { router.send_on_stream(&mut sender, envelope, false).await },
+        )
         .await
         .expect_err("non-reading declared callback must time out");
         assert!(matches!(
@@ -2936,5 +2988,409 @@ mod tests {
         assert!(!router.unstage_correlated_reply_endpoint(dest, Uuid::new_v4()));
         assert!(router.unstage_correlated_reply_endpoint(dest, correlation));
         assert!(!router.unstage_correlated_reply_endpoint(dest, correlation));
+    }
+
+    /// A router whose sends have a budget of one second, so that a row sees
+    /// the budget end without waiting the default thirty.
+    #[cfg(unix)]
+    fn router_with_a_one_second_send_budget() -> Router {
+        let (_inbox, inbox_sender) = Inbox::new_transport_only();
+        Router::new(
+            Keypair::generate(),
+            CommsConfig {
+                ack_timeout_secs: 1,
+                ..CommsConfig::default()
+            },
+            inbox_sender,
+            true,
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn plain_message(body: String) -> MessageKind {
+        MessageKind::Message {
+            objective_id: None,
+            body,
+            blocks: None,
+            content_taint: None,
+            handling_mode: None,
+            in_reply_to: None,
+        }
+    }
+
+    /// A loopback TCP address at which a dial is left waiting: it neither
+    /// completes nor is refused, as a dial to a host that does not answer.
+    ///
+    /// The listener never accepts and holds a queue of one. Linux completes
+    /// the dials that fit its accept queue and drops the first packet of
+    /// every later one, so that dial stays in its connect. The dials that
+    /// completed are held open for as long as the address is used.
+    #[cfg(target_os = "linux")]
+    struct AddressThatTakesNoDial {
+        address: String,
+        _listener: tokio::net::TcpListener,
+        _held: Vec<TcpStream>,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn an_address_that_takes_no_dial() -> AddressThatTakesNoDial {
+        let socket = tokio::net::TcpSocket::new_v4().expect("staging: a TCP socket");
+        socket
+            .bind("127.0.0.1:0".parse().expect("staging: a loopback address"))
+            .expect("staging: bind the listener");
+        let listener = socket
+            .listen(1)
+            .expect("staging: listen with a queue of one");
+        let local = listener
+            .local_addr()
+            .expect("staging: the listener's address");
+
+        // Dials are made until one is left waiting; no count is assumed.
+        let mut held = Vec::new();
+        let mut left_waiting = false;
+        for _ in 0..64 {
+            match tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(local)).await
+            {
+                Ok(Ok(stream)) => held.push(stream),
+                Ok(Err(error)) => panic!("staging: a dial to the full listener failed: {error}"),
+                Err(_) => {
+                    left_waiting = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            left_waiting,
+            "staging: no dial to the listener was left waiting after {} completed",
+            held.len()
+        );
+        // Once more, with a longer wait: the address stays one that takes
+        // no dial, and the first wait did not end on a slow scheduler alone.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(local))
+                .await
+                .is_err(),
+            "staging: a second dial to the full listener is left waiting too"
+        );
+        AddressThatTakesNoDial {
+            address: format!("tcp://{local}"),
+            _listener: listener,
+            _held: held,
+        }
+    }
+
+    /// A send on a trusted TCP route has one budget, the router's
+    /// `ack_timeout_secs`, over its dial, its frame write and its wait for
+    /// the acknowledgement together. A dial that is left waiting ends the
+    /// send at that budget as a send without an acknowledgement does
+    /// ([`SendError::PeerOffline`]); the operating system's own limit for a
+    /// connect, minutes on Linux, is not waited for.
+    ///
+    /// What ends earlier than it did, with nothing sent: a dial that would
+    /// have completed only on a late retransmit of its first packet (Linux
+    /// sends it again after about 1, 3, 7, 15, 31 and 63 seconds), and a
+    /// dial to a `tcp://name:port` address whose name takes longer than the
+    /// budget to resolve.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_trusted_tcp_send_whose_dial_is_left_waiting_ends_at_the_send_budget() {
+        let router = router_with_a_one_second_send_budget();
+        let peer_pubkey = Keypair::generate().public_key();
+        let dest = peer_pubkey.to_peer_id();
+        let staged = an_address_that_takes_no_dial().await;
+        router
+            .add_trusted_peer_for_source(
+                peer("takes-no-dial", peer_pubkey.0, &staged.address),
+                GeneratedCommsTrustAuthoritySourceKind::MeerkatMachinePeerProjection,
+                false,
+            )
+            .expect("trust add");
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            router.send(
+                dest,
+                plain_message("to a host that does not answer".to_string()),
+            ),
+        )
+        .await
+        .expect(
+            "a send whose dial is left waiting ends at its budget; \
+             it was still dialling when the row's own wait of 20s ended",
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(result, Err(SendError::PeerOffline)),
+            "a dial left waiting for the whole budget ends as a send without \
+             an acknowledgement, got {result:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(10),
+            "the send ends at the configured budget of 1s, got {elapsed:?}"
+        );
+        drop(staged);
+    }
+
+    /// A response waits for no acknowledgement, so on a trusted route its
+    /// dial and its frame write were all there was to it, and neither had a
+    /// bound. It now ends at the send budget like every other kind.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_response_on_a_trusted_route_whose_dial_is_left_waiting_ends_at_the_send_budget() {
+        let router = router_with_a_one_second_send_budget();
+        let peer_pubkey = Keypair::generate().public_key();
+        let dest = peer_pubkey.to_peer_id();
+        let staged = an_address_that_takes_no_dial().await;
+        router
+            .add_trusted_peer_for_source(
+                peer("takes-no-dial", peer_pubkey.0, &staged.address),
+                GeneratedCommsTrustAuthoritySourceKind::MeerkatMachinePeerProjection,
+                false,
+            )
+            .expect("trust add");
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            router.send_with_id(dest, Uuid::new_v4(), response_kind("no dial"), None),
+        )
+        .await
+        .expect(
+            "a response whose dial is left waiting ends at the send budget; \
+             it was still dialling when the row's own wait of 20s ended",
+        );
+        let elapsed = started.elapsed();
+
+        // A dial that had completed would have ended this send at once as
+        // queued: a response is not acknowledged.
+        assert!(
+            matches!(result, Err(SendError::PeerOffline)),
+            "a response whose dial is left waiting for the whole budget ends \
+             as a send without an acknowledgement, got {result:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(10),
+            "the send ends at the configured budget of 1s, got {elapsed:?}"
+        );
+        drop(staged);
+    }
+
+    /// The send budget covers the frame write on a real socket: a trusted
+    /// peer that takes the connection and never reads leaves a frame larger
+    /// than the socket's buffers half written. What ends earlier than it
+    /// did: a frame that a slow reader, or a slow link, takes longer than
+    /// the budget to take. Such a frame may have arrived in part or whole,
+    /// so the outcome is the one of a missing acknowledgement.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_trusted_uds_send_whose_frame_is_not_read_ends_at_the_send_budget() {
+        let router = router_with_a_one_second_send_budget();
+        let peer_pubkey = Keypair::generate().public_key();
+        let dest = peer_pubkey.to_peer_id();
+        // A short path: macOS limits a socket path to 103 bytes.
+        let socket_path = std::path::PathBuf::from("/tmp")
+            .join(format!("rkat-tr-{}.sock", Uuid::new_v4().simple()));
+        let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind the peer");
+        router
+            .add_trusted_peer_for_source(
+                peer(
+                    "never-reads",
+                    peer_pubkey.0,
+                    &format!("uds://{}", socket_path.display()),
+                ),
+                GeneratedCommsTrustAuthoritySourceKind::MeerkatMachinePeerProjection,
+                false,
+            )
+            .expect("trust add");
+        let never_reads = tokio::spawn(async move {
+            let (_never_read, _) = listener.accept().await.expect("accept the send");
+            std::future::pending::<()>().await;
+        });
+
+        let started = tokio::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            router.send(dest, plain_message("x".repeat(900 * 1024))),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        never_reads.abort();
+        let _ = std::fs::remove_file(&socket_path);
+
+        let result = outcome.expect(
+            "a send whose frame is not read ends at its budget; \
+             it was still writing when the row's own wait of 20s ended",
+        );
+        assert!(
+            matches!(result, Err(SendError::PeerOffline)),
+            "a frame not taken within the budget ends as a send without an \
+             acknowledgement, got {result:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(10),
+            "the send ends at the configured budget of 1s, got {elapsed:?}"
+        );
+    }
+
+    /// The send budget of a trusted route covers the frame write, on a
+    /// stream small enough that the row depends on no kernel buffer size: a
+    /// frame the peer never takes ends the send exactly at the budget, as a
+    /// send without an acknowledgement. A response is written here, the kind
+    /// that waits for no acknowledgement, so the write is all there is.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_trusted_route_frame_write_that_is_not_taken_ends_at_the_send_budget() {
+        let router = test_router();
+        let send_budget = Duration::from_secs(router.config.ack_timeout_secs);
+        let recipient = Keypair::generate().public_key();
+        let (mut sender, _never_reads) = tokio::io::duplex(1024);
+        let mut envelope = Envelope {
+            id: Uuid::new_v4(),
+            from: router.keypair.public_key(),
+            to: recipient,
+            kind: response_kind(&"x".repeat(900 * 1024)),
+            sig: crate::identity::Signature::new([0u8; 64]),
+        };
+        envelope.sign(&router.keypair);
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            send_budget * 20,
+            run_socket_route_operation("tcp://trusted-peer:4311", false, send_budget, async {
+                router.send_on_stream(&mut sender, envelope, false).await
+            }),
+        )
+        .await
+        .expect(
+            "a frame the peer never takes ends the send at its budget; \
+             it was still being written when the row's own wait ended",
+        );
+
+        assert!(
+            matches!(result, Err(SendError::PeerOffline)),
+            "a frame not taken within the budget ends as a send without an \
+             acknowledgement, got {result:?}"
+        );
+        assert_eq!(
+            started.elapsed(),
+            send_budget,
+            "the write ends at the send budget"
+        );
+    }
+
+    /// The wait for the acknowledgement is part of the send's one budget
+    /// and not a new wait that begins when the frame is written. Here the
+    /// peer takes the frame after two thirds of the budget and never
+    /// acknowledges it: the send ends at the budget, where it used to end a
+    /// whole acknowledgement wait after the write.
+    ///
+    /// What ends earlier than it did: a send whose dial, frame write and
+    /// acknowledgement wait each fit the budget and together pass it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_trusted_route_acknowledgement_wait_ends_at_the_sends_one_budget() {
+        let router = test_router();
+        let send_budget = Duration::from_secs(router.config.ack_timeout_secs);
+        let recipient = Keypair::generate().public_key();
+        let (mut sender, receiver) = tokio::io::duplex(1024);
+        let mut envelope = Envelope {
+            id: Uuid::new_v4(),
+            from: router.keypair.public_key(),
+            to: recipient,
+            kind: plain_message("x".repeat(900 * 1024)),
+            sig: crate::identity::Signature::new([0u8; 64]),
+        };
+        envelope.sign(&router.keypair);
+        let frame_taken_after = send_budget * 2 / 3;
+        let slow_reader = tokio::spawn(async move {
+            tokio::time::sleep(frame_taken_after).await;
+            let mut framed = Framed::new(receiver, TransportCodec::new(DEFAULT_MAX_MESSAGE_BYTES));
+            let _frame = framed.next().await;
+            std::future::pending::<()>().await;
+        });
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            send_budget * 20,
+            run_socket_route_operation("tcp://trusted-peer:4311", false, send_budget, async {
+                router.send_on_stream(&mut sender, envelope, true).await
+            }),
+        )
+        .await
+        .expect("a send that is never acknowledged ends");
+        let elapsed = started.elapsed();
+        slow_reader.abort();
+
+        assert!(
+            matches!(result, Err(SendError::PeerOffline)),
+            "a send that is not acknowledged within the budget ends as a send \
+             without an acknowledgement, got {result:?}"
+        );
+        assert_eq!(
+            elapsed, send_budget,
+            "the send ends at its one budget, not a whole acknowledgement wait \
+             after a frame that was taken {frame_taken_after:?} into it"
+        );
+    }
+
+    /// A budget of zero is not a wait of no length: a router configured
+    /// with `ack_timeout_secs` 0 waits for no acknowledgement, and its dial
+    /// and its frame write run with no bound, as they did before the send
+    /// budget. The dial here takes a moment, as a dial on a network does; a
+    /// wait of no length would end the send in that moment as a send
+    /// without an acknowledgement, with nothing written.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_send_budget_of_zero_leaves_the_dial_and_the_frame_write_unbounded() {
+        let router = test_router();
+        let recipient = Keypair::generate().public_key();
+        let (mut sender, receiver) = tokio::io::duplex(1024);
+        let mut envelope = Envelope {
+            id: Uuid::new_v4(),
+            from: router.keypair.public_key(),
+            to: recipient,
+            kind: response_kind("zero budget"),
+            sig: crate::identity::Signature::new([0u8; 64]),
+        };
+        envelope.sign(&router.keypair);
+        let sent_id = envelope.id;
+        let peer_task = tokio::spawn(async move {
+            let mut framed = Framed::new(receiver, TransportCodec::new(DEFAULT_MAX_MESSAGE_BYTES));
+            framed
+                .next()
+                .await
+                .expect("the peer receives a frame")
+                .expect("the frame decodes")
+                .envelope
+                .id
+        });
+
+        let dial_takes = Duration::from_millis(50);
+        let result = tokio::time::timeout(
+            Duration::from_mins(10),
+            run_socket_route_operation("tcp://trusted-peer:4311", false, Duration::ZERO, async {
+                tokio::time::sleep(dial_takes).await;
+                router.send_on_stream(&mut sender, envelope, false).await
+            }),
+        )
+        .await
+        .expect("a send under a budget of zero ends");
+
+        let outcome = result.expect(
+            "under a budget of zero the send is still dialled and its frame \
+             written: zero is no wait for an acknowledgement, not a wait of \
+             no length",
+        );
+        assert_eq!(
+            outcome.delivery,
+            meerkat_core::comms::PeerDeliveryOutcome::Queued
+        );
+        assert_eq!(
+            peer_task.await.expect("the peer's task"),
+            sent_id,
+            "the frame reached the peer"
+        );
     }
 }

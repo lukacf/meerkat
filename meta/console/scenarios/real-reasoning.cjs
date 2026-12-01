@@ -140,7 +140,7 @@ async function repeatedReasoning(host) {
       const bodies = await viewport().locator(".cc-rich-thinking__body").allTextContents();
       const answers = await viewport().getByText(answer, { exact: true }).count();
       if (bodies.length === 2 && bodies.every(text => text === source) && answers === 1) return true;
-      throw new Error(`the page holds ${bodies.length} thinking blocks ${JSON.stringify(bodies)} and the final answer ${answers} times`);
+      throw new Error(`the page holds ${bodies.length} thinking blocks ${JSON.stringify(bodies)} and ${answers} final answers`);
     }, `${host} ${label}: two complete rendered thinking blocks and one final answer`);
     const actual = await viewport().locator(".cc-rich-thinking__body").allTextContents();
     assert.deepEqual(actual, [source, source], `${host} ${label}: exact raw reasoning source in both distinct blocks`);

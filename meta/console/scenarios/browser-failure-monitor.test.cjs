@@ -987,7 +987,11 @@ function reloadedPage() {
   const page = new EventEmitter();
   const frame = {};
   page.mainFrame = () => frame;
-  const request = () => ({ url: () => `${origin}/console/experience?mobs=*` });
+  const request = (options = {}) => ({
+    url: () => `${origin}/console/experience?mobs=*`,
+    isNavigationRequest: () => Boolean(options.navigation),
+    frame: () => options.frame || frame,
+  });
   const start = item => { page.emit("request", item); return item; };
   return { page, frame, request, start, documents: replacedDocumentRequests(page) };
 }
@@ -1001,13 +1005,17 @@ test("a reload's own cancellations are the requests in flight when it begins and
   s.documents.reloading();
   // The old document is still running until the frame navigates.
   const late = s.start(s.request());
+  // The reload's own navigation request is of neither document; a child
+  // frame's navigation request is the old document's.
+  const reload = s.start(s.request({ navigation: true }));
+  const childNavigation = s.start(s.request({ navigation: true, frame: {} }));
   s.page.emit("framenavigated", {});
-  assert.equal(s.documents.ofReplacedDocument(late), true, "another frame's navigation is not this document's end");
   const last = s.start(s.request());
+  assert.equal(s.documents.ofReplacedDocument(last), true, "another frame's navigation is not this document's end");
   s.page.emit("framenavigated", s.frame);
   const fresh = s.start(s.request());
-  assert.deepEqual([finished, failed, inFlight, late, last, fresh].map(item => s.documents.ofReplacedDocument(item)),
-    [false, false, true, true, true, false]);
+  assert.deepEqual([finished, failed, inFlight, late, reload, childNavigation, last, fresh].map(item => s.documents.ofReplacedDocument(item)),
+    [false, false, true, true, false, true, true, false]);
 });
 
 test("each reload replaces one document: a request of the document before it is no longer its own", () => {

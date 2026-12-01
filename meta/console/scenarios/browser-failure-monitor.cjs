@@ -417,12 +417,19 @@ async function untilLastInitializingStart(page, { origin, reason, initialization
 // one that had ended before the reload. The scenario calls `reloading()`
 // when its reload begins and asks `ofReplacedDocument(request)` of a failed
 // request while the reload's allowance is open. Each reload replaces one
-// document.
+// document. The reload's own navigation request begins before the frame
+// navigates and is of neither document: it is not in the set.
 function replacedDocumentRequests(page) {
   const inFlight = new Set();
   let replaced = new Set(), collecting = false;
   const ended = request => inFlight.delete(request);
-  page.on("request", request => { inFlight.add(request); if (collecting) replaced.add(request); });
+  // A navigation request whose frame the browser cannot name is not known to
+  // be the old document's: it is left out too.
+  const navigates = request => {
+    if (!request.isNavigationRequest()) return false;
+    try { return request.frame() === page.mainFrame(); } catch { return true; }
+  };
+  page.on("request", request => { inFlight.add(request); if (collecting && !navigates(request)) replaced.add(request); });
   page.on("requestfinished", ended);
   page.on("requestfailed", ended);
   page.on("framenavigated", frame => { if (frame === page.mainFrame()) collecting = false; });

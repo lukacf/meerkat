@@ -8,9 +8,10 @@
 //! summary row. It is never read out of the summary's prose, and a later
 //! compaction carries it on without asking anyone to write it again.
 //!
-//! The last row is about the search tool beside it: what a compaction
+//! The last rows are about the search tool beside it: what a compaction
 //! discards is indexed with the offset it had and the compaction's time,
-//! and after two compactions a search names each message by that pair.
+//! and after two compactions a search names each message by that pair; and
+//! a session with a memory store keeps its deferred tool catalog.
 
 #![allow(
     clippy::expect_used,
@@ -102,6 +103,9 @@ mod tests {
     /// that is not a summary request, and counts the summary requests.
     struct ScriptedClient {
         contexts: Mutex<Vec<Vec<Message>>>,
+        /// The names of the tools each request that was not a summary
+        /// request offered.
+        offered: Mutex<Vec<Vec<String>>>,
         compactions: Mutex<usize>,
         /// The input tokens every answer reports from now on.
         input_tokens: Mutex<u64>,
@@ -111,9 +115,21 @@ mod tests {
         fn new() -> Self {
             Self {
                 contexts: Mutex::new(Vec::new()),
+                offered: Mutex::new(Vec::new()),
                 compactions: Mutex::new(0),
                 input_tokens: Mutex::new(0),
             }
+        }
+
+        /// The names of the tools the newest request that was not a summary
+        /// request offered.
+        fn newest_offered(&self) -> Vec<String> {
+            self.offered
+                .lock()
+                .expect("offered")
+                .last()
+                .cloned()
+                .expect("a model request was served")
         }
 
         /// The messages of the newest request that was not a summary request.
@@ -207,6 +223,13 @@ mod tests {
                     .lock()
                     .expect("contexts")
                     .push(request.messages.clone());
+                self.offered.lock().expect("offered").push(
+                    request
+                        .tools
+                        .iter()
+                        .map(|tool| tool.name.to_string())
+                        .collect(),
+                );
                 let prompt = opening_prompt(request);
                 let search_word = prompt
                     .as_deref()
@@ -275,6 +298,16 @@ mod tests {
         /// A session whose compaction trigger is `threshold` tokens, or
         /// the default policy's.
         async fn create_with(&self, threshold: Option<u64>) -> SessionId {
+            self.create_built(threshold, None).await
+        }
+
+        /// A session with the compaction trigger of [`Self::create_with`]
+        /// and, when given, a host's own tools beside the built-in ones.
+        async fn create_built(
+            &self,
+            threshold: Option<u64>,
+            external_tools: Option<Arc<dyn meerkat_core::AgentToolDispatcher>>,
+        ) -> SessionId {
             let session = Session::new();
             let id = session.id().clone();
             let request = CreateSessionRequest {
@@ -289,6 +322,7 @@ mod tests {
                 build: Some(SessionBuildOptions {
                     auto_compact_threshold_override: threshold.and_then(std::num::NonZeroU64::new),
                     override_memory: meerkat_core::ToolCategoryOverride::Enable,
+                    external_tools,
                     ..SessionBuildOptions::default()
                 }),
                 labels: None,
@@ -905,6 +939,124 @@ mod tests {
         }
 
         assert!(unmet.is_empty(), "{unmet:#?}");
+        host.stand_down().await;
+    }
+
+    /// The tool catalog's control tools: what a model searches and loads a
+    /// deferred tool with.
+    const CATALOG_CONTROL_TOOLS: [&str; 2] = ["tool_catalog_search", "tool_catalog_load"];
+    /// Two tools of a host that stay behind the tool catalog until the model
+    /// loads them.
+    const HOSTS_DEFERRED_TOOLS: [&str; 2] = ["ledger_lookup", "ledger_audit"];
+
+    /// A host's own tools, each deferred: the dispatcher's catalog is exact
+    /// and lists every tool as one the model loads through the catalog.
+    struct HostsDeferredTools {
+        tools: Arc<[Arc<meerkat_core::ToolDef>]>,
+        catalog: Arc<[meerkat_core::ToolCatalogEntry]>,
+    }
+
+    impl HostsDeferredTools {
+        fn new() -> Self {
+            let provenance = || meerkat_core::types::ToolProvenance {
+                kind: meerkat_core::types::ToolSourceKind::Callback,
+                source_id: "host".into(),
+                artifact: None,
+            };
+            let tools: Vec<Arc<meerkat_core::ToolDef>> = HOSTS_DEFERRED_TOOLS
+                .into_iter()
+                .map(|name| {
+                    Arc::new(meerkat_core::ToolDef {
+                        audience: Default::default(),
+                        name: name.into(),
+                        description: format!("The host's tool {name}."),
+                        input_schema: serde_json::json!({"type": "object"}),
+                        provenance: Some(provenance()),
+                    })
+                })
+                .collect();
+            let catalog: Vec<meerkat_core::ToolCatalogEntry> = tools
+                .iter()
+                .map(|tool| {
+                    meerkat_core::ToolCatalogEntry::session_deferred(
+                        Arc::clone(tool),
+                        true,
+                        provenance(),
+                    )
+                })
+                .collect();
+            Self {
+                tools: tools.into(),
+                catalog: catalog.into(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::AgentToolDispatcher for HostsDeferredTools {
+        fn tools(&self) -> Arc<[Arc<meerkat_core::ToolDef>]> {
+            Arc::clone(&self.tools)
+        }
+
+        fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
+            meerkat_core::ToolCatalogCapabilities {
+                exact_catalog: true,
+                may_require_catalog_control_plane: false,
+            }
+        }
+
+        fn tool_catalog(&self) -> Arc<[meerkat_core::ToolCatalogEntry]> {
+            Arc::clone(&self.catalog)
+        }
+
+        async fn dispatch(
+            &self,
+            call: meerkat_core::ToolCallView<'_>,
+        ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+            Ok(meerkat_core::ToolResult::new(call.id.to_string(), "ok".to_string(), false).into())
+        }
+    }
+
+    /// A session with a memory store keeps its deferred tool catalog. A host
+    /// gives the session tools that stay behind the catalog; the session
+    /// also has the search tool (it has a memory store) and the handover
+    /// tool (it can be compacted). The model's first request is offered the
+    /// catalog's two control tools and neither deferred tool: the built-in
+    /// memory tools take the catalog from no session.
+    #[tokio::test]
+    async fn a_session_with_a_memory_store_keeps_its_deferred_tool_catalog() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(ScriptedClient::new());
+        let host = Host::open(temp.path(), Arc::clone(&client)).await;
+        let id = host
+            .create_built(None, Some(Arc::new(HostsDeferredTools::new())))
+            .await;
+
+        host.run_prompt(&id, "say what tools you have").await;
+        let offered = client.newest_offered();
+        for built_in in [SEARCH_TOOL, HANDOVER_TOOL] {
+            assert!(
+                offered.iter().any(|name| name == built_in),
+                "setup: the session has `{built_in}`: {offered:?}"
+            );
+        }
+
+        let mut unmet: Vec<String> = Vec::new();
+        for control in CATALOG_CONTROL_TOOLS {
+            if !offered.iter().any(|name| name == control) {
+                unmet.push(format!(
+                    "the session has deferred tools and is not offered `{control}`"
+                ));
+            }
+        }
+        for deferred in HOSTS_DEFERRED_TOOLS {
+            if offered.iter().any(|name| name == deferred) {
+                unmet.push(format!(
+                    "`{deferred}` is a deferred tool and is offered before the model loaded it"
+                ));
+            }
+        }
+        assert!(unmet.is_empty(), "{unmet:#?}\noffered: {offered:?}");
         host.stand_down().await;
     }
 }

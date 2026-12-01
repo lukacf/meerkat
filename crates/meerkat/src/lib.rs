@@ -373,6 +373,8 @@ pub use meerkat_schedule::{
 pub use meerkat_tools::ToolError;
 #[cfg(not(target_arch = "wasm32"))]
 pub use meerkat_workgraph::SqliteWorkGraphStore;
+// The WorkGraph event feed: an event as its store recorded it, the feed's
+// page and filters, and the store face that records who wrote an event.
 pub use meerkat_workgraph::{
     AddEvidenceRequest, AttentionBindingRequest, AttentionBindingResult,
     AttentionContextProjection, AttentionContinueOutcome, AttentionContinueResult,
@@ -417,6 +419,9 @@ pub use meerkat_workgraph::{
     CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
     UpdateWorkItemWithTargets, WorkFinishByUpdate, WorkGoalView, WorkGraphItemViewsResponse,
     WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
+};
+pub use meerkat_workgraph::{
+    WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
 };
 
 // AgentFactory and build_agent types

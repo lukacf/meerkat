@@ -17,6 +17,7 @@ pub use ::tokio;
 
 mod error;
 mod execution_machine;
+mod feed;
 mod generated;
 mod machine;
 pub(crate) mod machines;
@@ -46,7 +47,10 @@ pub use machine::{
 };
 #[cfg(test)]
 mod admission_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod feed_actor_tests;
 
+pub use feed::{WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage};
 pub use rest_contract::{
     WORKGRAPH_REST_PATHS, WorkGraphRestOperationDescriptor, WorkGraphRestPathDescriptor,
     WorkGraphRestRoute, workgraph_rest_path_catalog, workgraph_rest_request_response_schema,
@@ -54,8 +58,9 @@ pub use rest_contract::{
 };
 pub use service::{AttentionTargetRealmResolver, WorkExecutionBridge, WorkGraphService};
 pub use store::{
-    DisabledWorkGraphStore, MemoryWorkGraphStore, WorkGraphAdmissionFence, WorkGraphEventFilter,
-    WorkGraphNamespaceRead, WorkGraphStore, WorkGraphStoreKind, WorkItemAdmissionInsert,
+    DisabledWorkGraphStore, MemoryWorkGraphStore, WorkGraphAdmissionFence,
+    WorkGraphAttributedStore, WorkGraphEventFilter, WorkGraphNamespaceRead, WorkGraphStore,
+    WorkGraphStoreKind, WorkItemAdmissionInsert,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{SqliteWorkGraphStore, WORKGRAPH_DOMAIN, prepare_pre_0_8_10_workgraph_attention};

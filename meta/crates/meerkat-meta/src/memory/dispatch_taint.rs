@@ -715,6 +715,7 @@ impl AgentLlmClient for TaintObservingLlmClient {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
@@ -1224,6 +1225,7 @@ mod tests {
 /// the same default and is not caught here. That gap is structural and tracked
 /// separately - do not read this test as protecting future wrappers.
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod request_attempt_authority_forwarding {
     use super::*;
     use std::sync::Arc;

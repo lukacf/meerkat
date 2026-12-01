@@ -3529,7 +3529,36 @@ of what the caller may see may follow.
 
 ### Notices on the stdio gateway
 
-The gateway tells the stdio host of each open decision with a
+**Meta 0.9.19:** call `meta/decisions/list` to receive notices on the stdio
+connection. Before the list answers, the gateway writes a
+`meta/decisions/notice` for each open decision of the page: `held` for a
+decision this connection has not noticed yet, or `presented`, with the
+rendering, for a decision that waits for a person and that the stdio operator
+may decide, if this connection has not presented it yet. A host that never
+lists receives no notices. A later list on the same connection writes no
+second `held` notice. A decision that was noticed `held` while it waited for
+its review can still get one `presented` notice at a later list, and a
+presentation that was written but could not be recorded is presented again
+by the next list on that connection. Register the notice handler before the
+first list on a connection: with the released SDKs a `held` notice that
+arrives while no handler is set is not sent again on that connection; a list
+on a new connection notices the decision again.
+
+**Meta 0.9.19:** further facts of a list's notices. A notice whose write
+fails ends the notices of that list: the open decisions after it on the page
+get no notice in that list, and nothing is marked for them or for the
+decision whose notice was not written, so they are noticed again, by a later
+list if the connection still serves, otherwise on a new connection. Treat a
+second notice for a `decision_id` you have seen as the same decision,
+whether it is `held` or `presented`: a notice is written again after a write
+that failed, after a presentation that could not be recorded, and on a new
+connection, each time with a new `notice_id`. A `presented` notice whose
+presentation was recorded is not written again on that connection either:
+with the released SDKs one that arrives while no handler is set is not sent
+again there. On a candidate launch nothing is presented: a decision the
+stdio operator could otherwise decide is noticed `held`.
+
+**Development version:** the gateway also tells the stdio host of an open decision with a
 `meta/decisions/notice` notification, without being asked: when a decision
 its own runtime opens is held (after the hold is stored), and, once the
 connection serves, for each decision that was open when the gateway read
@@ -3549,7 +3578,7 @@ operator at a later list.) A
 host that reads the pipe itself receives these notifications whether or not
 it lists decisions; a notification needs no answer.
 
-What these notices do not cover. The gateway learns of no write another
+**Development version:** What these notices do not cover. The gateway learns of no write another
 process makes to the same store. An unsolicited notice of a decision
 another process opens after the gateway's reading at its start (the moments
 between that reading and the answer to `meta/init` included) is not
@@ -3558,7 +3587,7 @@ supported: a host that needs such decisions asks with
 behind its own runtime's openings it lists the open decisions of the store
 again, and that list holds what another process opened too.
 
-The reading at the start is an ordinary connection to the store: on a store
+**Development version:** The reading at the start is an ordinary connection to the store: on a store
 file that exists it opens the file for writing and settles its journal
 mode and schema, and it opens nothing when the file does not exist. After
 that reading a gateway reads the store for a notice once for each decision,
@@ -3567,7 +3596,7 @@ fell behind. Each of those reads is such a connection too: a moment at
 which another process that writes to the store can be answered that the
 store is held.
 
-A decision that is no longer open when its notice is due (decided, withdrawn
+**Development version:** A decision that is no longer open when its notice is due (decided, withdrawn
 or past its deadline since the gateway read or opened it) is not noticed,
 and neither is one whose read the store still refuses after a few tries;
 the host's list shows both as they are. The read before a notice records
@@ -6662,6 +6691,40 @@ plain announcement, it is `on_unhandled` in
   [Mob announcement health](#mob-announcement-health)).
 - `report` is the default for plain announcements, as in 0.9.4. It only
   records and counts the outcome.
+
+An input bound by a run that resumed from its committed rounds after a
+restart is stored abandoned with the reason `resumed_run_failed` when the
+resumed run then fails in one of these ways: its dispatch was refused
+before the session's turn started, the executor answered an ordinary apply
+failure, the request was refused with nothing applied, or the runtime could
+not prepare its turn.
+Its receipt is the failed run's own (`abandoned_with_error`, with the run's
+failure). The public status of such
+an input reads `abandoned` and carries neither the reason nor the failure.
+The gateway that serves the member reads the stored reason and the receipt
+in its own process; for a member behind a peer gateway, that gateway
+answers them to the delivering gateway, which classifies the reading. A
+cancelled resumed run does not get this reason (its inputs end
+`cancelled`); neither does one whose failure the session service answers
+with a stop, nor one whose failure requires the runtime's teardown (the
+last two read from the source, not run). An item whose input carries the
+reason is held under `redeliver` and under `hold`, also with the receipt
+present. `cause` is then the receipt's completion type
+(`abandoned_with_error`), and `handling` does not name the reason; should
+the input have no receipt, `cause` is `resumed_run_failed`. The reason does
+not say that the turn did not run: the run had committed at least one round
+with the input before it failed, and what those rounds did is in the
+session's history. Under `report` the item is recorded and counted only.
+What the runtime does here is stated from the runtime's own tests and
+source; it has not been run end to end through a gateway.
+
+An input abandoned for a reason this Meta does not know, or ended with an
+outcome type it does not know, reads `unknown` whatever its receipt says of
+how the turn ended (completed or failed), and without a receipt: nothing of
+it is redelivered or held, and it never counts as handled. While its
+receipt waits on a callback, it reads `pending`. A receipt that says the
+outcome is unknown holds the item, whatever reason or outcome type stands
+beside it.
 
 An operator has two remedies for what a batch holds:
 

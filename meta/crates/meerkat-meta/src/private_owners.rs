@@ -2742,6 +2742,15 @@ impl PrivateOwners {
         OwedMobReadInTests(self.clone(), mob_id.to_string())
     }
 
+    /// Test builds only: how many callers are in
+    /// [`Self::read_of_the_mob_awaited`] now. Each watches the mobs' reads
+    /// from its entry to its return, and nothing else watches them, so a row
+    /// sees by it that a request is waiting for a read it owes.
+    #[cfg(test)]
+    pub(crate) fn reads_of_mobs_awaited_in_tests(&self) -> usize {
+        self.inner.mob_reads.0.receiver_count()
+    }
+
     /// Test builds only: hold the identity `identity` as one whose
     /// retirement the memory store recorded as private, as the read of
     /// that store does. A row then has a member the record holds only as
@@ -4855,6 +4864,7 @@ impl SpawnMemberCustomizer for ChildOwnerPropagation {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;

@@ -3722,6 +3722,8 @@ Read the public event history of the namespace. Params are a
   Maximum events returned; above 1,000 is `INVALID_PARAMS`.
 </ParamField>
 
+The feed filters of the `workgraph_events` tool (`labels`, `exclude_own`) are not parameters of this method: it reads the whole public feed of the namespace.
+
 The result is `{"events": [...], "truncated": bool, "next_after_seq": N,
 "event_high_water_mark": N}`, in `seq` order. `truncated` is true when
 matching events exist after the last one returned, and `next_after_seq` is
@@ -3736,7 +3738,13 @@ Each event carries `seq`, `realm_id`, `namespace`, optional `item_id`, `kind`
 `attention_updated`), `at`, a kind-specific `payload` (an item event carries
 the whole item), and any typed `facts`
 committed with the mutation (`{"kind": "item_ready" | "lease_expired" |
-"namespace_terminal", ...}`). Flow execution-binding events are kept in the
+"namespace_terminal", ...}`). Beside an event's own members the answer carries
+what the store recorded with the event: an optional `actor` (the key of the
+caller whose call wrote it, when the host knew one) and, on an update that
+changed the item's labels, `previous_labels` (the labels before it). The two
+are typed by the schema entry `WorkGraphFeedPage` and its `WorkGraphEventRecord`;
+the entry `WorkGraphEventsResponse` and its `WorkGraphEvent` are unchanged, and a
+reader of those reads past the two members. Flow execution-binding events are kept in the
 durable journal but omitted from this projection.
 
 ### workgraph/goal/status
@@ -3999,7 +4007,14 @@ transport details.
 | `live/interrupt` | Interrupt the assistant turn on a live channel (barge-in) |
 | `live/truncate` | Truncate assistant output at a client-tracked playback cursor |
 | `live/playback_complete` | Report completed client playback for one generated assistant output |
-| `live/refresh` | Apply mutable session config (instructions/tools/audio) to an open channel; config-only, does not replay history; identity swaps and canonical transcript/user-content rewrites return typed reopen-required errors |
+| `live/refresh` | Queue a mutable config update for an open channel. Refresh does not replay history; close and reopen to change model or provider identity or to replay changes to canonical history or its user-content registry. |
+
+A `live/refresh` result of `{"status":"queued"}` means the host accepted the command.
+Queue acceptance does not confirm that the provider applied the update.
+Neither the WebSocket nor the WebRTC data channel sends a refresh success
+receipt. A scoped `command_rejected` can arrive without closing the channel.
+A terminal adapter error closes the channel without forwarding that error
+observation. A disconnect alone does not identify the cause.
 
 Public Live WebRTC channels also send the notification
 `live/assistant_playback_hint { channel_id, hint: "duck" | "restore" }`: duck

@@ -5,6 +5,23 @@
 //! persistence projections, SDK transport, console projection, and operator
 //! surfaces.
 
+// A unit-test build in parts (`unit-split` with fewer than all parts, see
+// Cargo.toml) leaves the other parts' test modules out, so an import or a
+// helper only they use is unused in that build alone. Every other build
+// keeps the lints: a build without `unit-split`, and a build with every
+// feature (Clippy's), which compiles every part.
+#![cfg_attr(
+    all(
+        feature = "unit-split",
+        not(all(
+            feature = "unit-part-1",
+            feature = "unit-part-2",
+            feature = "unit-part-3"
+        ))
+    ),
+    allow(unused_imports, dead_code)
+)]
+
 pub(crate) mod boxed_future;
 pub(crate) mod identity_control_target;
 pub mod identity_creation;
@@ -50,6 +67,7 @@ pub mod council_wiring;
 pub mod decisions;
 pub mod detached_completion;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod detached_delivery_route_tests;
 pub(crate) mod document_mcp_marker;
 pub mod durable_decisions;
@@ -75,6 +93,7 @@ pub mod live_wiring;
 pub mod mcp_apps_sandbox;
 pub mod member_comms_id;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod member_identity_guard_tests;
 pub mod member_key;
 #[cfg(not(target_arch = "wasm32"))]
@@ -113,6 +132,7 @@ pub mod shutdown_signal;
 pub(crate) mod side_chat;
 pub mod spec_update_ceremony;
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod sqlite_lock_profile_tests;
 pub mod state_dir_claim;
 pub mod storage_doctor;

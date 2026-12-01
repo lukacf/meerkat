@@ -41,9 +41,14 @@ import {
   MOB_CHAIN_CLIPPY_HEADS,
   MOB_CHAIN_INVALIDATED,
   PARTITIONED_UNIT_PACKAGES,
+  PR_UNIT_BUDGET_MINUTES,
   ROW_DURATIONS,
   UNIT_ROWS_APART,
   UNIT_SOLO_PACKAGES,
+  UNIT_SPLIT_PACKAGES,
+  checkUnitRowsApart,
+  checkUnitSplitPackages,
+  unitPartList,
   WAVE_FIRST_SECONDS,
   WAVE_LANES,
   lockScope,
@@ -53,11 +58,14 @@ import {
   rowKey,
   waveOf,
   compiledInDocKeys,
+  readerEntryParts,
+  readerLibraryParts,
   readerRows,
   touchesGuardLane,
   withTestFeatures,
 } from "./ci-cargo-lanes.mjs";
 import { readMetadata, workspacePackages } from "./rust-test-selector.mjs";
+import { loadNonRustReaders } from "./ci-non-rust-readers.mjs";
 import { CORE, loadProducts } from "./ci-products.mjs";
 
 const PRODUCTS = loadProducts();
@@ -92,6 +100,11 @@ function planFor(paths, extra = []) {
   assert.equal(result.status, 0, `classifier failed: ${result.stderr}`);
   return JSON.parse(result.stdout);
 }
+
+// A unit row's model cap: a partitioned lane's own (`budgetMinutes` in
+// PARTITIONED_UNIT_PACKAGES), every other row's the packing cap.
+const unitRowBudget = (plan, row) =>
+  (row.partition !== undefined ? plan.pr_unit_lane_budget_minutes[row.packages[0]] : undefined) ?? plan.pr_unit_budget_minutes;
 
 // A two-wave lane's rows from its GitHub outputs, both waves together: which
 // wave a row starts in is the duration table's call.
@@ -130,9 +143,14 @@ function assertLanes(plan, label) {
     assert.equal(plan.package_model[name].heavy_chain, true, `${label}: ${name} is deferred only because it compiles meerkat-mob`);
   }
   for (const shard of unitRows.shards) {
+    const budget = unitRowBudget(plan, shard);
     assert.ok(
-      shard.estimated_minutes <= plan.pr_unit_budget_minutes,
-      `${label}: pull-request unit lane ${shard.name} models ${shard.estimated_minutes} min, over the ${plan.pr_unit_budget_minutes} min budget`,
+      shard.estimated_minutes <= budget,
+      `${label}: pull-request unit lane ${shard.name} models ${shard.estimated_minutes} min, over the ${budget} min budget`,
+    );
+    assert.ok(
+      shard.packages.length === 1 || shard.estimated_minutes <= plan.pr_unit_budget_minutes,
+      `${label}: packed unit lane ${shard.name} models ${shard.estimated_minutes} min, over the ${plan.pr_unit_budget_minutes} min packing cap`,
     );
     for (const name of shard.packages) {
       assert.ok(!plan.package_model[name].heavy_chain, `${label}: ${name} must not run its unit tests in the pull request`);
@@ -174,7 +192,76 @@ function assertLanes(plan, label) {
 // of a partitioned lane are the same build, field for field, named
 // "<lane> k of n" and running `--partition hash:k/n` for every k of 1..n,
 // once each and in order, so together they run each of its tests once.
-function unitLanesOf(rows, label) {
+// A split package's part rows (UNIT_SPLIT_PACKAGES) as the one row they
+// stand for. The parts of a row are named "<row> part k of n" for every k of
+// 1..n, once each and in order; each is that row with the split feature and
+// its own part feature added, so together they compile every unit-test
+// module once; the first keeps the row's targets and the others run `--lib`
+// alone, so the package's bin tests run once per row.
+function unitPartLanes(rows, label) {
+  const lanes = [];
+  const groups = new Map();
+  for (const row of rows) {
+    if (row.unit_part === undefined) {
+      lanes.push(row);
+      continue;
+    }
+    const split = UNIT_SPLIT_PACKAGES.find((entry) => row.packages.includes(entry.package));
+    assert.ok(split, `${label}: ${row.name} is a part of a package in UNIT_SPLIT_PACKAGES`);
+    assert.deepEqual(row.packages, [split.package], `${label}: ${row.name} builds ${split.package} alone`);
+    const suffix = ` part ${row.unit_part} of ${split.parts}`;
+    assert.ok(row.name.endsWith(suffix), `${label}: ${row.name} is named after its part`);
+    const added = [split.split, `${split.part}${row.unit_part}`];
+    const tokens = row.package_flags.split(" ");
+    const at = tokens.indexOf("--features");
+    assert.ok(at >= 0, `${label}: ${row.name} passes features`);
+    const features = tokens[at + 1].split(",");
+    for (const feature of added) assert.equal(features.filter((name) => name === feature).length, 1, `${label}: ${row.name} passes ${feature} once`);
+    assert.deepEqual(
+      features.filter((name) => name === split.split || name.startsWith(split.part)),
+      added,
+      `${label}: ${row.name} passes the split feature and its own part only`,
+    );
+    const rest = features.filter((name) => !added.includes(name));
+    const lane = {
+      ...row,
+      name: row.name.slice(0, -suffix.length),
+      package_flags: rest.length > 0 ? [...tokens.slice(0, at + 1), rest.join(","), ...tokens.slice(at + 2)].join(" ") : [...tokens.slice(0, at), ...tokens.slice(at + 2)].join(" "),
+      ...(row.features ? { features: row.features.filter((name) => !added.includes(name)) } : {}),
+    };
+    delete lane.unit_part;
+    // A part after the first runs the tests under its own modules only (the
+    // first runs every test it compiles), on top of its row's own filter.
+    if (row.unit_part > 1) {
+      const own = `test(/^(${unitPartList(split).modules[String(row.unit_part)].join("|")})::/)`;
+      const joined = /^\((.*)\) and \((.*)\)$/.exec(row.filter ?? "");
+      if (joined && joined[2] === own) {
+        lane.filter = joined[1];
+      } else {
+        assert.equal(row.filter, own, `${label}: ${row.name} runs the tests of its own modules`);
+        delete lane.filter;
+      }
+    }
+    if (!groups.has(lane.name)) {
+      assert.equal(row.unit_part, 1, `${label}: ${lane.name} starts with its first part`);
+      groups.set(lane.name, { lane, split, parts: [] });
+      lanes.push(lane);
+    } else if (row.targets !== undefined) {
+      assert.equal(row.targets, "--lib", `${label}: ${row.name} runs the lib tests alone`);
+      lane.targets = groups.get(lane.name).lane.targets;
+    }
+    const group = groups.get(lane.name);
+    assert.deepEqual(lane, group.lane, `${label}: ${row.name} is its row with its part's features`);
+    group.parts.push(row.unit_part);
+  }
+  for (const { lane, split, parts } of groups.values()) {
+    assert.deepEqual(parts, Array.from({ length: split.parts }, (_, i) => i + 1), `${label}: ${lane.name} runs every part once`);
+  }
+  return lanes;
+}
+
+function unitLanesOf(allRows, label) {
+  const rows = unitPartLanes(allRows, label);
   const lanes = [];
   const partitioned = new Map();
   for (const row of rows) {
@@ -633,10 +720,18 @@ function assertArchivedLanes(plan, label) {
 
 // Runtime's ordinary unit tests remain in the pull request even when its
 // authorization dependency has native facade fixtures in its own dev graph.
-// The lane runs as the rows of its hash partitions (below).
+// The lane runs as the rows of its hash partitions (below), under a model
+// cap of its own; the packing cap of the other rows stays where it was.
 {
   const plan = planFor(["crates/meerkat-runtime/src/lib.rs"]);
-  assert.equal(plan.pr_unit_budget_minutes, 21, "runtime uses the 21-minute surrogate packing cap");
+  assert.equal(plan.pr_unit_budget_minutes, 21, "the packing cap of the pull-request unit rows stays 21");
+  assert.deepEqual(plan.pr_unit_lane_budget_minutes, { "meerkat-runtime": 24 }, "runtime's partitioned lane has the one cap of its own");
+  for (const lane of PARTITIONED_UNIT_PACKAGES) {
+    assert.ok(
+      lane.budgetMinutes === undefined || lane.budgetMinutes > PR_UNIT_BUDGET_MINUTES,
+      `${lane.package}: a lane's own cap is above the packing cap`,
+    );
+  }
   assert.deepEqual(
     unitLanesOf(unitOf(plan).shards, "runtime touch").map((shard) => shard.packages).sort(),
     [["meerkat-runtime"]],
@@ -644,8 +739,12 @@ function assertArchivedLanes(plan, label) {
   );
   assert.deepEqual(plan.unit_deferred, [], "runtime unit tests are not deferred");
   assert.ok(!plan.unit_deferred_chain.includes("meerkat-runtime"), "runtime remains outside the mob build chain");
-  const runtimeLane = unitOf(plan).shards.find((shard) => shard.packages.includes("meerkat-runtime"));
-  assert.ok(runtimeLane.estimated_minutes <= plan.pr_unit_budget_minutes, "runtime's unit lane fits the budget");
+  const runtimeRows = unitOf(plan).shards.filter((shard) => shard.packages.includes("meerkat-runtime"));
+  assert.ok(runtimeRows.length > 0, "runtime's unit lane has rows");
+  for (const row of runtimeRows) {
+    assert.equal(unitRowBudget(plan, row), 24, `${row.name}: a partition row has the lane's own cap`);
+    assert.ok(row.estimated_minutes <= 24, `${row.name}: runtime's unit lane fits its cap`);
+  }
 }
 
 // A partitioned unit lane (PARTITIONED_UNIT_PACKAGES): a pull request runs
@@ -805,13 +904,21 @@ function assertArchivedLanes(plan, label) {
 }
 
 // Budget by construction: every package outside the chain models under the
-// pull-request unit budget on its own, so no changed-package plan can
-// exceed it; every package inside the chain is deferred.
+// pull-request unit budget on its own (a partitioned lane's package under
+// that lane's own cap), so no changed-package plan can exceed it; every
+// package inside the chain is deferred. A whole-workspace pull request packs
+// no row above the packing cap.
 {
   const plan = planFor(["Cargo.lock"]);
   for (const [name, model] of Object.entries(plan.package_model)) {
     if (!model.heavy_chain) {
-      assert.ok(model.estimated_minutes <= plan.pr_unit_budget_minutes, `${name} models ${model.estimated_minutes} min alone, over budget`);
+      const budget = plan.pr_unit_lane_budget_minutes[name] ?? plan.pr_unit_budget_minutes;
+      assert.ok(model.estimated_minutes <= budget, `${name} models ${model.estimated_minutes} min alone, over its ${budget} min budget`);
+    }
+  }
+  for (const row of plan.unit_shards) {
+    if (row.packages.length > 1) {
+      assert.ok(row.estimated_minutes <= plan.pr_unit_budget_minutes, `${row.name} is packed under the packing cap`);
     }
   }
   assert.deepEqual(plan.unit_deferred, plan.unit_deferred_chain, "workspace mode defers exactly the chain");
@@ -829,11 +936,58 @@ function assertArchivedLanes(plan, label) {
     const lanes = unitOf(plan).shards.filter((shard) => shard.packages.includes(name));
     assert.deepEqual(lanes.map((shard) => shard.packages), [[name]], `${name} runs its unit tests in a lane of its own`);
   }
-  // A UNIT_ROWS_APART pair builds its unit tests in two rows, each once.
-  for (const { keep, apart } of UNIT_ROWS_APART) {
-    const pair = (shard) => shard.packages.filter((name) => name === keep || name === apart);
-    const rows = unitOf(plan).shards.map(pair).filter((names) => names.length > 0);
-    assert.deepEqual(rows.sort(), [[apart], [keep]], `${keep} and ${apart} run in different unit rows`);
+  // A UNIT_ROWS_APART rule keeps every package whose unit build compiles
+  // `builds` out of `keep`'s row: in the pull request's rows and in the
+  // push's main unit rows. The members come from the workspace's graph
+  // (the plan names them), so a regrouping cannot bring one back.
+  assert.deepEqual(
+    plan.unit_rows_apart.map(({ keep, builds }) => ({ keep, builds })),
+    UNIT_ROWS_APART,
+    "the plan names each rule's members",
+  );
+  for (const { keep, builds, apart } of plan.unit_rows_apart) {
+    assert.ok(apart.includes(builds), `${builds} itself stays out of ${keep}'s row`);
+    for (const name of ["meerkat-comms", "meerkat-gemini"]) {
+      assert.ok(apart.includes(name), `${name}'s unit build compiles ${builds}: it stays out of ${keep}'s row`);
+    }
+    for (const rows of [plan.unit_shards, plan.main_unit_shards]) {
+      for (const shard of rows.filter((row) => row.packages.includes(keep))) {
+        assert.deepEqual(
+          shard.packages.filter((name) => apart.includes(name)),
+          [],
+          `${shard.name}: no member compiles ${builds} beside ${keep}'s unit test`,
+        );
+      }
+    }
+  }
+  // The rule's own check. It accepts this workspace's graph (the plan above
+  // was made), and refuses a graph in which `keep`'s own unit build compiles
+  // `builds` (keeping the members out of its row would then guard nothing)
+  // and a rule that names a package the workspace does not have.
+  for (const { keep, builds } of UNIT_ROWS_APART) {
+    const names = [keep, builds, "another"];
+    checkUnitRowsApart(names, new Map([[keep, new Set()], [builds, new Set([keep])], ["another", new Set([builds])]]));
+    assert.throws(
+      () => checkUnitRowsApart(names, new Map([[keep, new Set([builds])], [builds, new Set()], ["another", new Set()]])),
+      new RegExp(`UNIT_ROWS_APART: ${keep}'s own unit build compiles ${builds}, so keeping other packages out of its row guards nothing`),
+    );
+    assert.throws(() => checkUnitRowsApart([keep, "another"], new Map()), new RegExp(`UNIT_ROWS_APART names unknown package ${builds}`));
+    assert.throws(() => checkUnitRowsApart([builds, "another"], new Map()), new RegExp(`UNIT_ROWS_APART names unknown package ${keep}`));
+  }
+  // The packing that ran once as "core+3" (pull request run 46267426034:
+  // meerkat-gemini, whose tests need meerkat-runtime, in meerkat-core's
+  // row) is refused: with one row allowed for exactly its four packages,
+  // gemini still gets a row of its own.
+  {
+    const once = ["meerkat-core", "meerkat-gemini", "meerkat-jobs", "meerkat-llm-core"];
+    const four = planFor(once.map((name) => `crates/${name}/src/lib.rs`), ["--event", "pull_request", "--max-shards", "1"]);
+    assert.deepEqual([...four.packages].sort(), once, "the four packages of that row changed");
+    assert.deepEqual(
+      four.unit_shards.map((shard) => [...shard.packages].sort()).sort(),
+      [["meerkat-core", "meerkat-jobs", "meerkat-llm-core"], ["meerkat-gemini"]],
+      "meerkat-gemini does not build in meerkat-core's row",
+    );
+    assertLanes(four, "the core+3 packing");
   }
   // The nested-Cargo canaries' binary (the downstream-cargo-canary test
   // group) runs as count partitions of its own, one per canary, and in no
@@ -937,7 +1091,7 @@ function assertArchivedLanes(plan, label) {
       [".github/workflows/ci.yml", "    # Native dependency changes must retain", "    # Native dependency changes keep", []],
       [".github/workflows/ci.yml", "          # No --nocapture: libtest captures", "          # Without --nocapture libtest captures", []],
       [".github/workflows/ci.yml", "    # step before the tests prints the restriction", "\n    # step before the tests prints its restriction", []],
-      ["Makefile", "CONFINEMENT_SHELL_POSITIVE_COUNT := 4\n", "CONFINEMENT_SHELL_POSITIVE_COUNT := 3\n", ["mcp_confinement_positive"]],
+      ["Makefile", "CONFINEMENT_SHELL_POSITIVE_COUNT := 5\n", "CONFINEMENT_SHELL_POSITIVE_COUNT := 4\n", ["mcp_confinement_positive"]],
       ["Makefile", "--no-tests=fail --no-fail-fast -E", "--no-tests=fail -E", ["mcp_confinement_positive"]],
       ["Makefile", "test-mob-dense-topology:\n", "test-mob-dense-topology: build\n", []],
       [".config/nextest.toml", "[profile.default]\n", "[profile.default]\ndefault-filter = 'not test(/confinement/)'\n", ["mcp_confinement_positive"]],
@@ -2134,7 +2288,9 @@ for (const path of [
         const lib = row.packages.some((name) => LIB_KINDS.some((kind) => kinds.get(name).has(kind)));
         const bins = row.packages.some((name) => kinds.get(name).has("bin"));
         assert.equal(flags.includes("--lib"), lib, `${where}: --lib exactly when a package has a library`);
-        assert.equal(flags.includes("--bins"), bins, `${where}: --bins exactly when a package has a binary`);
+        // A split package's parts after the first leave its binaries to the
+        // first part's row (UNIT_SPLIT_PACKAGES).
+        assert.equal(flags.includes("--bins"), bins && !(row.unit_part > 1), `${where}: --bins exactly when a package has a binary`);
         checked += 1;
       }
     }
@@ -2641,6 +2797,206 @@ for (const path of [
   const realtime = (suites) => suites.filter((suite) => suite.packages[0] === "meerkat-openai" && suite.features.includes("realtime"));
   assert.equal(realtime(unitOf(openai).suites).length, 1, "a pull request that changes meerkat-openai runs its realtime suite");
   assert.equal(realtime(facade.main_feature_unit_shards).length, 1, "main runs meerkat-openai's realtime suite");
+  // meerkat-contracts' schema tests (emit.rs and the schema rows of its wire
+  // modules) are behind `schema`, which its own unit row leaves off: its
+  // suite runs them in the pull request and on main, beside that row.
+  const contracts = planFor(["crates/meerkat-contracts/src/wire/mob.rs"], ["--event", "pull_request"]);
+  const schema = (suites) => suites.filter((suite) => suite.packages[0] === "meerkat-contracts" && suite.features.includes("schema"));
+  assert.deepEqual(
+    schema(unitOf(contracts).suites).map((suite) => [suite.name, suite.package_flags, suite.targets]),
+    [["contracts[schema]", "-p meerkat-contracts --features schema", "--lib --bins"]],
+    "a pull request that changes meerkat-contracts runs its schema suite",
+  );
+  assert.ok(
+    unitOf(contracts).shards.some((shard) => shard.packages.includes("meerkat-contracts")),
+    "and keeps the package's own unit row, the default-feature build",
+  );
+  assert.equal(schema(facade.main_feature_unit_shards).length, 1, "main runs meerkat-contracts' schema suite");
+  // Three packages keep unit tests behind a feature their own unit row leaves
+  // off (meerkat-schedule and meerkat-workgraph `schema`, meerkat-store
+  // `sqlite`). A main push ran them only where the row the package was packed
+  // into resolved the feature through another member, so each has a suite of
+  // its own: in a pull request that changes the package, and on every push
+  // that reaches Core, whichever package it changes. A pull request that
+  // changes another package, and a push that reaches no Core package, run
+  // none of them.
+  const ownFeatureSuites = [
+    ["meerkat-schedule", "crates/meerkat-schedule/src/types.rs", ["schedule[schema]", "-p meerkat-schedule --features schema", "--lib"]],
+    ["meerkat-workgraph", "crates/meerkat-workgraph/src/types.rs", ["workgraph[schema]", "-p meerkat-workgraph --features schema", "--lib"]],
+    ["meerkat-store", "crates/meerkat-store/src/sqlite_store.rs", ["store[sqlite]", "-p meerkat-store --features sqlite", "--lib"]],
+  ];
+  const ownFeatureRows = (suites) => suites
+    .filter((suite) => ownFeatureSuites.some(([, , [name]]) => name === suite.name))
+    .map((suite) => [suite.name, suite.package_flags, suite.targets]);
+  const allOwnFeatureRows = ownFeatureSuites.map(([, , row]) => row);
+  for (const [name, source, row] of ownFeatureSuites) {
+    assert.deepEqual(
+      ownFeatureRows(unitOf(planFor([source], ["--event", "pull_request"])).suites),
+      [row],
+      `a pull request that changes ${name} runs its own feature suite and no other package's`,
+    );
+    assert.deepEqual(
+      ownFeatureRows(planFor([source], ["--event", "push"]).main_feature_unit_shards),
+      allOwnFeatureRows,
+      `a push that changes ${name} runs the three feature suites`,
+    );
+  }
+  // The pushes whose packed rows stopped resolving those features when a
+  // member left meerkat-core's row (UNIT_ROWS_APART), and the whole workspace.
+  for (const [label, changed] of [
+    ["the whole workspace", [".github/workflows/ci.yml"]],
+    ["meerkat-contracts", ["crates/meerkat-contracts/src/wire/mob.rs"]],
+    ["meerkat-tools", ["crates/meerkat-tools/src/lib.rs"]],
+    ["meerkat-runtime", ["crates/meerkat-runtime/src/lib.rs"]],
+    ["meerkat-comms", ["crates/meerkat-comms/src/lib.rs"]],
+  ]) {
+    assert.deepEqual(
+      ownFeatureRows(planFor(changed, ["--event", "push"]).main_feature_unit_shards),
+      allOwnFeatureRows,
+      `a push that changes ${label} runs the three feature suites`,
+    );
+  }
+  assert.deepEqual(
+    ownFeatureRows(unitOf(contracts).suites),
+    [],
+    "a pull request that changes another package runs none of them",
+  );
+  assert.deepEqual(
+    ownFeatureRows(planFor(["meta/crates/meerkat-meta/src/lib.rs"], ["--event", "push"]).main_feature_unit_shards),
+    [],
+    "a push that reaches no Core package runs none of them",
+  );
+  // meerkat-meta's library test binary compiles in parts (UNIT_SPLIT_PACKAGES):
+  // its own unit row and each of its feature suites are rows of its parts,
+  // `<row> part k of n`, each with the split feature and its own part
+  // feature; the first part keeps the bin targets and the others run the lib
+  // tests alone. No row compiles the whole library test binary.
+  {
+    const meta = planFor(["meta/crates/meerkat-meta/src/lib.rs"], ["--event", "push"]);
+    const metaRows = [...meta.main_unit_shards, ...meta.main_feature_unit_shards].filter((row) => row.packages.includes("meerkat-meta"));
+    const split = UNIT_SPLIT_PACKAGES.find((entry) => entry.package === "meerkat-meta");
+    assert.ok(split, "meerkat-meta's unit rows are split");
+    const suites = FEATURE_UNIT_SUITES.filter((suite) => suite.package === "meerkat-meta");
+    const expected = [
+      ["meta", []],
+      ...suites.map((suite) => [`meta[${suite.id}]`, suite.features]),
+    ].flatMap(([name, features]) =>
+      Array.from({ length: split.parts }, (_, index) => [
+        `${name} part ${index + 1} of ${split.parts}`,
+        `-p meerkat-meta --features ${[...features, split.split, `${split.part}${index + 1}`].join(",")}`,
+        index === 0 ? "--lib --bins" : "--lib",
+      ]),
+    );
+    assert.deepEqual(
+      metaRows.map((row) => [row.name, row.package_flags, row.targets]),
+      expected,
+      "every Meta unit row is a part row: its features, the split feature and its part",
+    );
+    for (const row of metaRows) {
+      assert.ok(
+        row.package_flags.split(" --features ")[1].split(",").includes(split.split),
+        `${row.name} does not compile the whole library test binary`,
+      );
+    }
+    // The parts stand for the rows they replace (unitPartLanes checks each
+    // part against its row): the package's own row and its suites.
+    assert.deepEqual(
+      unitPartLanes(metaRows, "meta parts").map((row) => [row.name, row.package_flags]),
+      [["meta", "-p meerkat-meta"], ...suites.map((suite) => [`meta[${suite.id}]`, featureSuiteFlags(suite)])],
+    );
+    // Each test runs in one part: the first part's rows carry no filter (they
+    // run every test they compile, the ungated modules' included), and each
+    // other part's rows select the tests under that part's own modules, which
+    // the part list names once each (scripts/unit-test-parts.py keeps the
+    // list equal to the gates in the source).
+    const list = unitPartList(split);
+    for (const row of metaRows) {
+      if (row.unit_part === 1) {
+        assert.equal(row.filter, undefined, `${row.name} runs every test it compiles`);
+      } else {
+        assert.equal(row.filter, `test(/^(${list.modules[String(row.unit_part)].join("|")})::/)`, `${row.name} runs its own modules' tests`);
+      }
+    }
+    const listed = Object.values(list.modules).flat();
+    assert.equal(new Set(listed).size, listed.length, "no module is in two parts");
+    for (const module of listed) {
+      assert.ok(!listed.some((other) => other !== module && other.startsWith(`${module}::`)), `${module} holds no other listed module`);
+    }
+    const parts = spawnSync("python3", ["-I", join(root, "scripts/unit-test-parts.py"), "check"], { cwd: root, encoding: "utf8" });
+    assert.equal(parts.status, 0, `scripts/unit-test-parts.py check failed: ${parts.stdout}${parts.stderr}`);
+    // The check's own rules, on a fixture crate: it refuses a part attribute
+    // it cannot read as the gate of a top-level `mod`, whose code would
+    // compile in one part and be selected by no later part's row.
+    const partsSelftest = spawnSync("python3", ["-I", join(root, "scripts/unit-test-parts-selftest.py")], { cwd: root, encoding: "utf8" });
+    assert.equal(partsSelftest.status, 0, `scripts/unit-test-parts-selftest.py failed: ${partsSelftest.stdout}${partsSelftest.stderr}`);
+    // Meta CI's own legs of the same parts (meta-ci.yml) take their filter
+    // from the tool: it is the planner's, part by part.
+    for (let part = 1; part <= split.parts; part += 1) {
+      const said = spawnSync("python3", ["-I", join(root, "scripts/unit-test-parts.py"), "filter", String(part)], { cwd: root, encoding: "utf8" });
+      assert.equal(said.status, 0, said.stderr);
+      assert.equal(
+        said.stdout.trim(),
+        metaRows.find((row) => row.unit_part === part).filter ?? "",
+        `scripts/unit-test-parts.py filter ${part} is the filter of the planner's part ${part} rows`,
+      );
+    }
+    // The split features leave test modules out and must reach no other
+    // build. The plan refuses them in the default set, behind another
+    // feature, with an expansion of their own, in a workspace dependency,
+    // and when the declared part features are not exactly the planned ones.
+    const names = [split.split, ...Array.from({ length: split.parts }, (_, index) => `${split.part}${index + 1}`)];
+    const real = WORKSPACE_BY_NAME.get("meerkat-meta");
+    const withFeatures = (features) => new Map([...WORKSPACE_BY_NAME, ["meerkat-meta", { ...real, features }]]);
+    const all = [...WORKSPACE_BY_NAME.values()];
+    checkUnitSplitPackages(WORKSPACE_BY_NAME, all);
+    assert.deepEqual(
+      Object.keys(real.features).filter((feature) => feature === split.split || feature.startsWith(split.part)).sort(),
+      [...names].sort(),
+      "meerkat-meta declares exactly the split feature and one feature per part",
+    );
+    for (const feature of names) assert.deepEqual(real.features[feature], [], `${feature} enables nothing`);
+    assert.throws(
+      () => checkUnitSplitPackages(withFeatures({ ...real.features, default: [...(real.features.default ?? []), split.split] }), all),
+      /feature default enables unit-split: a unit split feature is named by a unit row only, never by the default set/,
+    );
+    assert.throws(
+      () => checkUnitSplitPackages(withFeatures({ ...real.features, "openai-live": [...real.features["openai-live"], names[1]] }), all),
+      /feature openai-live enables unit-part-1: a unit split feature is named by a unit row only/,
+    );
+    assert.throws(
+      () => checkUnitSplitPackages(withFeatures({ ...real.features, [names[1]]: ["openai-live"] }), all),
+      /feature unit-part-1 must enable nothing/,
+    );
+    assert.throws(
+      () => checkUnitSplitPackages(withFeatures({ ...real.features, [`${split.part}${split.parts + 1}`]: [] }), all),
+      /needs exactly the features/,
+    );
+    assert.throws(
+      () => checkUnitSplitPackages(WORKSPACE_BY_NAME, [
+        ...all,
+        { name: "consumer", dependencies: [{ name: "meerkat-meta", features: [split.split] }] },
+      ]),
+      /consumer requests meerkat-meta\/unit-split through a dependency/,
+    );
+    // No release workflow, release script or Makefile names one: a shipped
+    // build's features are written out there (meta-release.yml builds the
+    // gateways with `--features openai-live`), so none can be made with a
+    // split feature.
+    const named = new RegExp(`(^|[^A-Za-z0-9_-])(${names.join("|")})([^A-Za-z0-9_-]|$)`);
+    const releaseFiles = [
+      ...readdirSync(join(root, ".github/workflows")).filter((name) => name.includes("release")).map((name) => `.github/workflows/${name}`),
+      ...readdirSync(join(root, "scripts")).filter((name) => name.startsWith("release")).map((name) => `scripts/${name}`),
+      ...readdirSync(join(root, "meta/scripts")).filter((name) => name.includes("release")).map((name) => `meta/scripts/${name}`),
+      "Makefile",
+      "meta/Makefile",
+    ];
+    assert.ok(releaseFiles.includes(".github/workflows/meta-release.yml") && releaseFiles.includes(".github/workflows/release.yml"));
+    for (const path of releaseFiles) {
+      const hit = readFileSync(join(root, path), "utf8").split("\n").findIndex((line) => named.test(line));
+      assert.equal(hit, -1, `${path}:${hit + 1} names a unit split feature: no release build may be made with one`);
+    }
+    assert.match("--features openai-live,unit-split", named, "the scan finds a split feature in a feature list");
+  }
   for (const suite of unitOf(facade).suites) {
     assert.ok(suite.estimated_minutes <= facade.pr_unit_budget_minutes, `${suite.name} fits the pull-request budget`);
   }
@@ -2992,6 +3348,301 @@ for (const path of [
   const noneLines = Object.fromEntries(noneGithub.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
   assert.equal(noneLines.integration_count, "0");
   assert.deepEqual(JSON.parse(noneLines.integration_matrix).include, [{ name: "none", packages: "" }]);
+}
+
+// A reader row can build meerkat-meta's whole library test. A push that
+// changes only a file Meta's library tests read (the Console's Vite
+// configuration) plans no Rust lane: the integration job runs "reader
+// meta:lib" and no main-unit row builds that library. Main push 46356936382
+// was such a push, and the row's runner was lost 82 minutes into the job's
+// test step, without a log. So the integration job gives a row whose
+// packages name meerkat-meta what the unit jobs give one: swap before the
+// build, one build job, and the memory readings after it, selected by the
+// same condition, which the planner's row meets. (A row that builds Meta's
+// library only as a dependency of another package is not selected, here or
+// in the unit jobs.)
+{
+  const ciWorkflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+  const github = run(["--format", "github", "--event", "push", "--", "meta/console/vite.config.ts"]);
+  assert.equal(github.status, 0, github.stderr);
+  const lines = Object.fromEntries(github.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+  const readers = JSON.parse(lines.integration_matrix).include.filter((row) => row.name.startsWith("reader meta:lib"));
+  // The row runs the tests that read the file, in the part of the library
+  // test binary that holds them (the next block).
+  assert.deepEqual(
+    readers.map((row) => [row.packages.split(" ").slice(0, 2).join(" "), row.tests.split(" ")[0]]),
+    [["-p meerkat-meta", "--lib"]],
+    "a push that changes only the Console's Vite configuration runs Meta's library target as a reader row of the integration job",
+  );
+  assert.equal(lines.main_unit_shard_count, "0", "and plans no main-unit row that builds that library");
+  // A pull request plans no such row: its readers that compile meerkat-mob
+  // are left to the push, so the job's shorter pull-request limit never
+  // meets the one build job.
+  const pullRequest = run(["--format", "github", "--event", "pull_request", "--", "meta/console/vite.config.ts"]);
+  assert.equal(pullRequest.status, 0, pullRequest.stderr);
+  const pullRequestLines = Object.fromEntries(pullRequest.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+  assert.equal(pullRequestLines.integration_count, "0", "a pull request with the same change runs no integration row");
+  assert.match(pullRequestLines.deferred_to_push, /reader rows [^;]*\bmeta:lib\b/, "and names the reader row it left to the push");
+  const selects = "contains(matrix.packages, '-p meerkat-meta')";
+  assert.ok(readers[0].packages.includes("-p meerkat-meta"), "the reader row meets the Meta rows' condition");
+  const stepOf = (job, name) => {
+    const lines = jobLines(ciWorkflow, job);
+    const start = lines.indexOf(`      - name: ${name}`);
+    assert.ok(start >= 0, `${job} has the step "${name}"`);
+    let end = start + 1;
+    while (end < lines.length && !lines[end].startsWith("      - name: ")) end += 1;
+    return lines.slice(start + 1, end);
+  };
+  const swap = "Show the runner's size and add swap (meerkat-meta rows)";
+  assert.deepEqual(stepOf("integration", swap), stepOf("unit", swap), "the integration job adds swap for a row whose packages name meerkat-meta with the unit job's step");
+  assert.ok(stepOf("integration", swap).includes(`        if: \${{ ${selects} }}`), "selected by the Meta rows' condition");
+  assert.deepEqual(
+    stepOf("integration", "Show memory after the tests (meerkat-meta rows)"),
+    stepOf("unit", "Show memory after the unit tests (meerkat-meta rows)"),
+    "the integration job shows memory after such a row with the unit job's step",
+  );
+  const tests = stepOf("integration", "Integration tests (tests/*.rs binaries of the suite package, its named targets, or a reader row's targets)");
+  assert.ok(tests.includes(`          META_ROW: \${{ ${selects} }}`), "the integration job's test step knows a row whose packages name meerkat-meta");
+  const oneJob = tests.indexOf('          if [[ "${META_ROW}" == "true" ]]; then');
+  assert.ok(oneJob >= 0 && tests[oneJob + 1] === "            export CARGO_BUILD_JOBS=1" && tests[oneJob + 2] === "          fi", "and builds it with one build job");
+  assert.ok(oneJob < tests.findIndex((line) => line.includes("./scripts/repo-cargo nextest run ")), "before the build starts");
+  // The steps sit around the test step in the unit job's order.
+  const names = jobLines(ciWorkflow, "integration").filter((line) => line.startsWith("      - name: ")).map((line) => line.slice("      - name: ".length));
+  assert.deepEqual(
+    names.slice(names.indexOf(swap)),
+    [
+      swap,
+      "Integration tests (tests/*.rs binaries of the suite package, its named targets, or a reader row's targets)",
+      "Show memory after the tests (meerkat-meta rows)",
+      "Upload sccache server log",
+    ],
+    "swap, the tests, the memory readings, then the diagnostics upload",
+  );
+}
+
+// A reader row of a package whose library test binary compiles in parts
+// (UNIT_SPLIT_PACKAGES) builds the part that holds its tests, never the
+// whole binary: the row adds the split feature and the part's feature, as
+// the unit rows of that package do. The part is read from the reader
+// inventory's sources (the module each file stands for) and the part list.
+// A reader with no named tests becomes the unit lane's own part rows.
+{
+  const split = UNIT_SPLIT_PACKAGES.find((entry) => entry.package === "meerkat-meta");
+  const list = unitPartList(split);
+  const partFlags = (part) => `-p meerkat-meta --features ${split.split},${split.part}${part}`;
+  const named = (names) => `--lib -E test(/(^|::)(${names.join("|")})$/)`;
+  const buildsLibrary = (row) => row.packages[0] === "meerkat-meta" && row.test_flags.split(" ").includes("--lib");
+  const libraryRows = (plan) => plan.reader_rows.filter(buildsLibrary).map((row) => [row.name, row.package_flags, row.test_flags]);
+  const push = (paths) => planFor(paths, ["--event", "push"]);
+  // The module of a source holds a listed module of one part.
+  const vite = push(["meta/console/vite.config.ts"]);
+  assert.deepEqual(
+    libraryRows(vite),
+    [["reader meta:lib part 1 of 3", partFlags(1), named(["writes_the_console_sandbox_sources_over_stale_copies"])]],
+    "the Console's Vite configuration is read by a test of part 1: the reader row builds part 1",
+  );
+  assert.deepEqual(vite.reader_whole_library, [], "and no row of that plan builds the whole library test binary");
+  assert.deepEqual(
+    libraryRows(push(["meta/tests/memory-evals/prompts/hygienist-v0.md"])),
+    [["reader meta:lib part 3 of 3", partFlags(3), named(["embedded_prompt_matches_calibration_bundle"])]],
+    "a reader whose source holds a module of part 3 builds part 3",
+  );
+  // A source with no listed module at or under it, or over it, holds only
+  // ungated tests: every part compiles them and the first part's rows run
+  // them.
+  assert.ok(
+    !Object.values(list.modules).flat().some((module) => module === "memory::steward" || module.startsWith("memory::steward::")),
+    "fixture: memory::steward holds no listed module",
+  );
+  assert.deepEqual(
+    libraryRows(push(["meta/tests/memory-evals/prompts/steward-v0.md"])),
+    [["reader meta:lib part 1 of 3", partFlags(1), named(["embedded_prompt_matches_calibration_bundle"])]],
+    "a reader whose source holds only ungated tests builds part 1",
+  );
+  // Readers of several parts are one row per part, each with the tests of
+  // the entries placed there: no row names a test its part compiles out.
+  assert.deepEqual(
+    libraryRows(push(["meta/console/vite.config.ts", "meta/tests/memory-evals/profiles/distiller-v0.toml", "meta/tests/memory-evals/prompts/hygienist-v0.md"])),
+    [
+      ["reader meta:lib part 1 of 3", partFlags(1), named(["writes_the_console_sandbox_sources_over_stale_copies"])],
+      ["reader meta:lib part 2 of 3", partFlags(2), named(["external_profile_loads_from_evals_layout"])],
+      ["reader meta:lib part 3 of 3", partFlags(3), named(["embedded_prompt_matches_calibration_bundle"])],
+    ],
+    "one row per part, each with its own entries' tests",
+  );
+  // A reader with no named tests (library code every test can reach) needs
+  // its whole target: the unit lane's own part rows, the bins in the first
+  // part and each later part's own modules.
+  const skill = push(["meta/.claude/skills/meerkat-meta/SKILL.md"]);
+  assert.deepEqual(
+    libraryRows(skill),
+    Array.from({ length: split.parts }, (_, index) => [
+      `reader meta:package part ${index + 1} of ${split.parts}`,
+      partFlags(index + 1),
+      index === 0 ? "--lib --bins" : `--lib -E test(/^(${list.modules[String(index + 1)].join("|")})::/)`,
+    ]),
+    "a reader in Meta's library code runs the library's tests as the unit lane's part rows",
+  );
+  assert.deepEqual(skill.reader_whole_library, []);
+  for (const plan of [vite, skill]) {
+    for (const row of plan.reader_rows.filter(buildsLibrary)) {
+      assert.ok(row.package_flags.includes(split.split), `${row.name} does not compile the whole library test binary`);
+      assert.ok(!/\s/.test(row.test_flags.split(" -E ")[1] ?? ""), `${row.name}: the integration job splits the row's tests at spaces, and its filter holds none`);
+    }
+  }
+
+  // Every reader entry of a split package's library is placed in parts. An
+  // entry whose source lies outside the library's source directory cannot
+  // be placed: its row keeps the whole binary, and the plan names it
+  // (reader_whole_library, also in the plan's summary line). The count over
+  // the real inventory is pinned here, so an entry that cannot be placed
+  // shows in the change that adds it.
+  const inventory = loadNonRustReaders();
+  const meta = WORKSPACE_BY_NAME.get("meerkat-meta");
+  const rowsFor = (selection, entries) => {
+    const result = { main_unit_shards: [], unit_packages: [], unit_shards: [], integration_suites: [] };
+    const rows = readerRows({
+      selections: [selection],
+      result,
+      byName: WORKSPACE_BY_NAME,
+      heavyChain: new Set(),
+      deferToPush: false,
+      deferred: { reader_rows: [] },
+      compiledInDocs: new Set(),
+      unified: new Map([["meerkat-meta", new Set()]]),
+      entries,
+    });
+    return { rows: rows.map((row) => `${row.package_flags} | ${row.test_flags}`), whole: result.reader_whole_library };
+  };
+  const census = { entries: 0, whole: [], parts: {} };
+  for (const entry of inventory.entries) {
+    if (entry.package !== split.package || entry.target !== "lib" || entry.path === "./") continue;
+    census.entries += 1;
+    const selection = { package: entry.package, target: entry.target, scope: entry.scope, tests: entry.tests, features: entry.features, paths: [entry.path], reads: [entry.path] };
+    const { rows, whole } = rowsFor(selection, inventory.entries);
+    census.whole.push(...whole);
+    assert.ok(rows.length > 0, `${entry.path}: the reader plans a row`);
+    for (const row of rows) {
+      const part = row.match(/--features \S*unit-part-(\d+)/)?.[1] ?? "whole";
+      census.parts[part] = (census.parts[part] ?? 0) + 1;
+    }
+    const placed = readerLibraryParts(split, meta, entry.sources);
+    assert.ok(placed.parts, `${entry.path}: its sources are placed in parts`);
+    if (entry.tests !== null && entry.scope === "target") {
+      assert.equal(rows.length, placed.parts.length, `${entry.path}: one row per part that holds its sources`);
+    }
+  }
+  assert.ok(census.entries >= 13, `the inventory lists Meta's library readers (${census.entries})`);
+  assert.deepEqual(census.whole, [], "no reader entry of Meta's library keeps the whole library test binary");
+  assert.equal(census.parts.whole ?? 0, 0, "reader rows of Meta's library that build the whole binary: 0");
+  // The fallback, on an entry the real inventory does not hold.
+  const outside = "meta/crates/meerkat-meta/tests/outside_reader.rs";
+  const unplaced = rowsFor(
+    { package: "meerkat-meta", target: "lib", scope: "target", tests: ["reads_a_file"], features: [], paths: ["meta/x.txt"], reads: ["meta/x.txt"] },
+    [{ path: "meta/x.txt", package: "meerkat-meta", target: "lib", scope: "target", tests: ["reads_a_file"], features: [], sources: [outside] }],
+  );
+  assert.deepEqual(unplaced.rows, ["-p meerkat-meta | --lib -E test(/(^|::)(reads_a_file)$/)"], "a source outside the library's sources keeps the whole binary");
+  assert.deepEqual(unplaced.whole, [`meta:lib (${outside} is outside meta/crates/meerkat-meta/src)`], "and the plan names the row and the source");
+  assert.deepEqual(readerLibraryParts(split, meta, [outside]), { whole: `${outside} is outside meta/crates/meerkat-meta/src` });
+  // A selection whose entries are not known is not guessed at.
+  const unknown = rowsFor(
+    { package: "meerkat-meta", target: "lib", scope: "target", tests: ["reads_a_file"], features: [], paths: ["meta/x.txt"], reads: ["meta/x.txt"] },
+    [],
+  );
+  assert.deepEqual(unknown.rows, ["-p meerkat-meta | --lib -E test(/(^|::)(reads_a_file)$/)"]);
+  assert.deepEqual(unknown.whole, ["meta:lib (no inventory entry names the test reads_a_file)"]);
+  // The module a source stands for: src/a/b.rs and src/a/b/mod.rs are a::b,
+  // and a listed module over the file gates all of it.
+  const some = Object.entries(list.modules).map(([part, modules]) => [Number(part), modules.find((module) => module.includes("::"))]);
+  for (const [part, module] of some) {
+    const words = module.split("::");
+    const file = `meta/crates/meerkat-meta/src/${words.slice(0, -1).join("/")}`;
+    assert.deepEqual(readerLibraryParts(split, meta, [`${file}.rs`]).parts.includes(part), true, `${file}.rs holds ${module} of part ${part}`);
+    assert.deepEqual(readerLibraryParts(split, meta, [`${file}/mod.rs`]).parts.includes(part), true, `${file}/mod.rs holds ${module} of part ${part}`);
+    assert.deepEqual(readerLibraryParts(split, meta, [`meta/crates/meerkat-meta/src/${words.join("/")}/inner.rs`]).parts, [part], `a file under ${module} is of part ${part}`);
+  }
+  assert.deepEqual(
+    readerLibraryParts(split, meta, ["meta/crates/meerkat-meta/src/lib.rs"]).parts,
+    Array.from({ length: split.parts }, (_, index) => index + 1),
+    "the library's root file holds every part",
+  );
+  // A module declared elsewhere with #[path] is listed under the module that
+  // declares it and keeps its file's name: a source with no listed module at,
+  // under or over the module its path stands for takes the part of a listed
+  // module that carries the file's name. (The reader guard checks the real
+  // inventory's rows of this kind against the gates.)
+  const everyListed = Object.entries(list.modules).flatMap(([part, modules]) => modules.map((module) => [Number(part), module]));
+  const elsewhere = everyListed.find(([, module]) => {
+    const leaf = module.split("::").at(-1);
+    return (
+      module.includes("::") &&
+      !everyListed.some(([, other]) => other === leaf || other.startsWith(`${leaf}::`)) &&
+      new Set(everyListed.filter(([, other]) => other.split("::").includes(leaf)).map(([part]) => part)).size === 1
+    );
+  });
+  assert.ok(elsewhere, "fixture: a listed module whose own name is no top-level module and is of one part");
+  assert.deepEqual(
+    readerLibraryParts(split, meta, [`meta/crates/meerkat-meta/src/${elsewhere[1].split("::").at(-1)}.rs`]).parts,
+    [elsewhere[0]],
+    `a top-level file named after ${elsewhere[1]} is of part ${elsewhere[0]}`,
+  );
+  assert.deepEqual(
+    readerLibraryParts(split, meta, ["meta/crates/meerkat-meta/src/no_listed_module_has_this_name.rs"]).parts,
+    [1],
+    "a source no listed module is at, under, over or named after builds part 1",
+  );
+
+  // An inventory entry may state its parts, where the planner's reading of
+  // its sources' paths would not find its tests: a source that is the parent
+  // of gated modules of several parts is read as holding all of them. The
+  // stated parts replace that reading (the reader guard checks them like
+  // any other placement).
+  const parent = "meta/crates/meerkat-meta/src/lib.rs";
+  const statedSelection = { package: "meerkat-meta", target: "lib", scope: "target", tests: ["reads_a_file"], features: [], paths: ["meta/x.txt"], reads: ["meta/x.txt"] };
+  const entryWith = (parts) => [{ path: "meta/x.txt", package: "meerkat-meta", target: "lib", scope: "target", tests: ["reads_a_file"], features: [], sources: [parent], parts }];
+  assert.deepEqual(
+    rowsFor(statedSelection, entryWith(null)).rows,
+    Array.from({ length: split.parts }, (_, index) => `${partFlags(index + 1)} | ${named(["reads_a_file"])}`),
+    "by its path, the library's root file is placed in every part",
+  );
+  assert.deepEqual(
+    rowsFor(statedSelection, entryWith([2])).rows,
+    [`${partFlags(2)} | ${named(["reads_a_file"])}`],
+    "an entry that states part 2 gets the row of part 2 only",
+  );
+  assert.deepEqual(readerEntryParts(split, meta, entryWith([2])[0]), { parts: [2] });
+  assert.deepEqual(readerEntryParts(split, meta, entryWith(null)[0]), readerLibraryParts(split, meta, [parent]));
+  assert.throws(
+    () => rowsFor(statedSelection, entryWith([split.parts + 1])),
+    new RegExp(`states part ${split.parts + 1} of meerkat-meta, whose library tests compile in ${split.parts} parts`),
+    "a stated part the split does not have is an inventory error",
+  );
+}
+
+// A reader row that keeps a split library's whole test binary is named where
+// a person reads a hosted run: the plan's GitHub output carries
+// reader_whole_library, the changes job passes it on, and the gate prints it
+// as a warning.
+{
+  const github = run(["--format", "github", "--event", "push", "--", "meta/console/vite.config.ts"]);
+  assert.equal(github.status, 0, github.stderr);
+  const lines = Object.fromEntries(github.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+  assert.ok(Object.hasOwn(lines, "reader_whole_library"), "the plan's GitHub output has reader_whole_library");
+  assert.equal(lines.reader_whole_library, "", "and it is empty when every reader row builds a part");
+  const ciWorkflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+  assert.ok(
+    jobLines(ciWorkflow, "changes").includes("      reader_whole_library: ${{ steps.plan.outputs.reader_whole_library }}"),
+    "the changes job passes reader_whole_library on",
+  );
+  const gate = jobLines(ciWorkflow, "gate");
+  assert.ok(gate.includes("          READER_WHOLE_LIBRARY: ${{ needs.changes.outputs.reader_whole_library }}"), "the gate reads it");
+  const at = gate.indexOf('          if [[ -n "${READER_WHOLE_LIBRARY}" ]]; then');
+  assert.ok(at >= 0, "the gate looks at it");
+  assert.equal(
+    gate[at + 1],
+    '            echo "::warning title=Reader row builds a whole library test binary::a reader row keeps the whole library test binary of a package whose library tests compile in parts: ${READER_WHOLE_LIBRARY}"',
+    "and prints the rows as a warning",
+  );
 }
 
 // Bazel graph check selection: Bazel-relevant paths, any Cargo manifest, and
@@ -4016,7 +4667,7 @@ for (const path of [
         // The feature suites of the closure's packages, and only those, each
         // on its product's test stack.
         assert.deepEqual(
-          plan.main_feature_unit_shards.map((row) => row.package_flags).sort(),
+          unitPartLanes(plan.main_feature_unit_shards, label).map((row) => row.package_flags).sort(),
           FEATURE_UNIT_SUITES.filter((suite) => plan.closure.includes(suite.package))
             .map((suite) => featureSuiteFlags(suite)).sort(),
           `${label}: the feature suites of the product's closure`,

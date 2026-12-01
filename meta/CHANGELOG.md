@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Breaking
-
-- Meta Python SDK: `DispatchInput.connector(content, correlation_id=cid)` now raises `ValueError` when constructing the input. Previously the helper returned an input; dispatch with only a correlation ID was refused later. Code that handled only the dispatch refusal must now handle the error at construction. The gateway key-pair rule and wire format are unchanged.
-
 ### Added
 
 - WorkGraph items in the Python and TypeScript SDKs carry an optional
@@ -28,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Meta Python SDK: `DispatchInput.connector` accepts `idempotency_key` beside `correlation_id`, so a keyed connector input can be built with the helper. The helper builds what it is given; a dispatch that carries one of the two keys without the other is refused by the gateway, as before.
+- Mob announcements, delivery handling: an item whose input was abandoned with the reason `resumed_run_failed` is held under `redeliver` and under `hold`, also when the run's failure receipt is present. The runtime stores that reason for an input bound by a run that resumed from its committed rounds after a restart, when the resumed run then fails in one of these ways (its dispatch refused before the session's turn started, an ordinary apply failure the executor answered, a request refused with nothing applied, or a turn the runtime could not prepare); the input's receipt is the failed run's own (`abandoned_with_error`, with the run's failure), and the public status of the input reads `abandoned` and carries neither the reason nor the failure. `handling.cause` is the receipt's completion type and does not name the reason; should the input have no receipt, it is `resumed_run_failed`. The reason does not say that the turn did not run: the run had committed at least one round with the input before it failed. Under `report` the item is recorded and counted only. A cancelled resumed run does not get this reason, nor does one whose failure the session service answers with a stop or whose failure requires the runtime's teardown (the last two read from the source, not run); what the runtime does here is stated from its own tests and source and has not been run end to end through a gateway. An input abandoned for a reason this Meta does not know, or ended with an outcome type it does not know, reads `unknown` whatever its receipt says of how the turn ended (completed or failed), and without a receipt: nothing of it is redelivered or held, and it never counts as handled. While its receipt waits on a callback, it reads `pending`. A receipt that says the outcome is unknown holds the item, whatever reason or outcome type stands beside it.
 - The decision verbs (`meta/decisions/list`, `get`, `rendering`, `present`,
   `decide` and `withdraw` on the stdio gateway, and the Console's
   `meta/decisions/list`, `get`, `rendering` and `withdraw`): the message of
@@ -88,6 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - The stdio gateway now tells its host of an open durable decision without being asked: it writes the `meta/decisions/notice` (`event` `held`) of a decision the gateway's own runtime opens when it opens, and of each decision already open once when the connection starts. A member's question set (`kind` `ask_user.questions`) so reaches a host that never lists decisions. `on_decision_notice` / `onDecisionNotice` receive these notices; a `held` notice that arrives before a handler is registered is kept (the newest 1024 decisions) and handed over at registration. A host's own `meta/decisions/list` writes its notices as before, also for a decision it was already told of, so a host with a handler that also lists sees `held` twice for one decision. A gateway serves its agents' questions only on a launch with a roster: on a launch without one a question set already in the store is still noticed and still listed by `meta/decisions/list`, but `meta/gating/questions` returns no set and `meta/gating/decide` refuses its id, so such a notice is not a readable question. The start warning of a gateway whose Console admits nobody now names the roster and this case; nothing but its text changed.
 
+- A retired member's background shell jobs end with it under a gateway too. Core now ends the shell jobs and monitors of a session when that session is archived (see Core's changelog: a member's retirement, and the old session of a member respawned or reset onto a fresh one). The stdio gateway builds its members through a builder that wraps Core's, and that wrapper forwards the new step; without the forward a gateway's members would have kept their jobs running. A member or a helper that starts a background command and is then retired no longer leaves it running. No Meta method, type or SDK changes.
+
 ### Fixed
 
 - A change of an agent that waits for a person's decision answers that
@@ -134,6 +134,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   decision that was approved and carried out is such a change. The RPC
   reference states these limits under "Requests, operations and retries".
 
+- `JsonFileSessionStore` no longer evicts an aged write lock whose owner
+  is alive under another user. Stale lock recovery asked `kill -0 <owner>`
+  and read every non-zero exit of it as "the owner is gone", so "operation
+  not permitted", the answer for a live process the caller may not signal,
+  counted as a dead owner and the lock was removed. On Linux and macOS the
+  store now asks the kernel itself and counts an owner as gone only on "no
+  such process": a process it may not signal, and any other failure of the
+  probe, counts as alive, and the writer is answered `LockHeld`. On those
+  systems the probe no longer starts the `kill` program. Other systems
+  keep the `kill` probe's behaviour.
+
+  The lock records its owner's process id and nothing else of the owner,
+  so "alive" means that a process with that id exists. For a deployment:
+
+  - An aged lock held by a live process of another user now stays until
+    that process exits.
+  - An aged lock whose owner has exited, and whose process id a live
+    process of another user has since been given, now stays as well, until
+    that process exits. It was recovered before, because that process read
+    as gone. After a restart of the host the low ids go to system
+    processes, so this can meet a store that does not run as root, also
+    one that shares its sessions file with nobody. A process of the
+    store's own user that was given the id already kept the lock held,
+    and still does.
+  - A lock whose owner's id belongs to no process is recovered as before.
+
+  A lock that stays although its owner is gone is cleared by deleting the
+  lock file (the data file's path with the extension `lock`, or the
+  `with_lock_path` path) while no writer is running.
+
 - The stdio gateway (`rpc_gateway`) answers Meerkat's question about the
   form a build records a named auth binding in. A build records a binding
   stamped with the realm that declares it, so a member whose realm inherits
@@ -151,6 +181,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   form. The HTTP gateway (`meta_gateway`) uses the wrapped builder directly
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
+- Identity calls (`meta/identity/*`, and an agent's identity tools) no
+  longer treat the members of a mob the host loaded a moment ago as private
+  to a person until the host has read who they are private to. The host
+  reads that just after it loads the mob, and a call that arrived before
+  the read finished took every member this process had not built itself
+  for one private to a person. By the source, and not run on the release
+  without the fix: a peer named in a create or an update was then answered
+  as a name no agent holds (`peer_unknown`), and an agent's list, get or
+  directory did not show it the agents of a mob not yet read. An agent's
+  identity call, and anyone's change or plan that names peers, now waits
+  for the read, at most 2 seconds, as a control request for the mob already
+  does, and is answered from what the read found. A read that has not
+  finished by then is answered as before. The wait is the control request's
+  own, so it also lasts while the host's first reading of any of its mobs
+  (at its start, or of another mob it has just loaded) is on its first
+  attempt: such a call for another mob can wait for that too, within the
+  same 2 seconds. While a mob's read keeps failing, each such call waits
+  its own 2 seconds and is then answered as before, as each control request
+  does. Calls that do not depend on who is private (a host's or a
+  person's reads, and their changes that name no peer) do not wait.
+
+- Console: a key typed into the composer while a reply streams no longer
+  reads the document's selection, in a browser that announces a text
+  field's selection change at the field itself (Chromium does). A typed
+  key moves the caret, and three listeners of the transcript (the scroll
+  position, the window of mounted turns and the quote button) read the
+  selection for every such change; just after a streamed token had changed
+  the page, that read made the browser lay the page out at once, inside
+  the key's own event. They now leave a text field's own selection change
+  unread, unless they hold something it could release (a pinned selection,
+  a shown quote button). A selection made in the transcript is read as
+  before, and so is every change in a browser that announces all of them
+  at the document. What differs is seen only in a browser that keeps the
+  page's selection while a text field has focus: there a typed key no
+  longer puts the transcript back into reading mode, no longer brings back
+  a quote button that was dismissed, and no longer picks up a selection
+  kept from before a listener started (windowing turned on, the quote
+  action enabled again), which now waits for the next change of the
+  document's selection. The browser typing bench
+  (`npm run perf:typing:browser`) prints what it judged: the number of
+  layouts that ran inside script, the tokens streamed and their quotient
+  with four decimals, where it printed the quotient with two and said that
+  a streamed token read geometry.
+
+### Security
+
+- The dependency audit of Meta's feature sets passes again. `meta/deny.toml`
+  now ignores three informational notices that a crate has no maintainer,
+  each with a dated reason: RUSTSEC-2026-0543 (`chrono`), RUSTSEC-2026-0555
+  (`chrono-tz`) and RUSTSEC-2026-0542 (`humantime`). None reports a defect
+  and none has a patched version; Meta uses `chrono` for timestamps directly
+  and takes the other two through Meerkat's schedule, tools and core crates
+  and `object_store`. The root `deny.toml` records who uses each crate and
+  what would replace it. A vulnerability reported against any of the three
+  has its own advisory id and still fails the audit. `meta/deny.toml` also
+  ignores RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3, an arithmetic bug in
+  its AVX-512 backend) as not affecting Meta's builds: in that version the
+  backend is compiled only by a nightly compiler, and Meta builds on the
+  pinned stable toolchain. The ignore does not check the compiler: a build
+  with a nightly compiler compiles that backend, the reason does not cover
+  it, and such a build needs `--cfg curve25519_dalek_backend="serial"` (the
+  advisory's workaround for these versions). The entry states when it is to
+  be removed.
 
 ### Upgrade notes
 
@@ -168,8 +261,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   writers can drop it when rewriting an item.
 
 - A host that speaks JSON-RPC to the stdio gateway itself, never calls `meta/decisions/list`, and treats a notification it does not expect as an error now receives a `meta/decisions/notice` for each durable decision the runtime opens and for each one already open when it connects: ignore the notification, or read it. The sentence "a host that never lists decisions receives no notices" no longer holds. Hosts on the SDKs see no change unless they registered a notice handler.
-
-- For a keyed connector input, use `DispatchInput.connector(content, correlation_id=cid, idempotency_key=key)`. For an unkeyed input, use `DispatchInput.connector(content)`. Supply both values or neither. The old helper had no `idempotency_key` parameter; passing only that new parameter raises `ValueError` in the updated helper. Existing paired inputs built with the full `DispatchInput` constructor need no change.
 
 ## [0.9.19] - 2026-11-26
 

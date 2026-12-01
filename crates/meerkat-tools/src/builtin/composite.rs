@@ -282,6 +282,12 @@ impl CompositeDispatcher {
     }
 
     /// Create a composite with session-canonical operation and detached-job authority.
+    ///
+    /// `project_root` roots the file tools; the shell runs in
+    /// `shell_config.project_root`. Pass one root for both (or leave
+    /// `project_root` unset, which takes the shell's): an explicit root that
+    /// differs from the shell's is not refused, and a relative path then names
+    /// one file for the file tools and another for a shell command.
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_ops_lifecycle_and_durable_shell(
@@ -303,6 +309,13 @@ impl CompositeDispatcher {
         // whichever directory the host process happens to be in into
         // apply_patch / view_image. Fail closed when no concrete root is supplied
         // (dogma row #299).
+        //
+        // An explicit root wins over the shell config's. The two are not
+        // compared: a caller that passes an explicit root different from
+        // `shell_config.project_root` roots the file tools (apply_patch,
+        // view_image, the blob file tools) on the explicit one and runs the
+        // shell in the other, so a relative path then names different files
+        // for them. The factory passes one root for both.
         let project_root = project_root
             .or_else(|| shell_config.as_ref().map(|cfg| cfg.project_root.clone()))
             .ok_or_else(|| CompositeDispatcherError::ToolInitFailed {
@@ -1372,6 +1385,10 @@ impl AgentToolDispatcher for CompositeDispatcher {
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mgr) = self.job_manager {
+            // A job this session's host lost is found here, so that a run
+            // that calls no shell job tool is told of it: its end goes on
+            // the completion feed, which this boundary reads next.
+            mgr.recover_at_model_call_boundary().await;
             // Cleanup marker only. Agent-visible completion publication comes
             // from the canonical completion feed, not external update polling.
             let _ = mgr.drain_completed().await;
@@ -1511,6 +1528,10 @@ impl AgentToolDispatcher for CompositeDispatcher {
     ) -> Option<Arc<dyn meerkat_core::completion_feed::CompletionEnrichmentProvider>> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mgr) = self.job_manager {
+            // The agent that is given this manager as its completion
+            // enrichment reads the completion feed at its model-call
+            // boundaries: from here on its polls may find a lost job.
+            mgr.serve_an_agents_boundaries();
             return Some(Arc::clone(mgr)
                 as Arc<
                     dyn meerkat_core::completion_feed::CompletionEnrichmentProvider,
@@ -1546,6 +1567,9 @@ impl AgentToolDispatcher for CompositeDispatcher {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod builtin_owner_tests;
+
+#[cfg(all(test, unix))]
+mod shell_beside_file_tools_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

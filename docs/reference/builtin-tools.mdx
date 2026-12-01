@@ -1239,6 +1239,45 @@ It commits and returns a stable job ID and enables durable status/list/cancel
 operations. This does not claim that the subprocess survives a host restart:
 the durable record survives and reports the non-resumable worker loss.
 
+A background job and a monitor end with the session they were started for.
+When that session is archived (an archive a caller asks for, a mob member's
+retirement, or the old session of a member that is respawned or reset onto a
+fresh one), each shell job and monitor whose origin is that session and that
+has not ended is asked to end, as `shell_job_cancel` asks; a monitor an
+operator started for the session through the host's route is one of them. A
+job no worker runs is cancelled at once. A running job's worker ends its
+process group at its next lease heartbeat, ten seconds apart, and the job
+ends as `cancelled`; until then its record reads `cancel_requested` without a
+terminal result. The archive makes the requests under its own deadline and
+does not wait for a job to end. A session that is not archived keeps its
+jobs, and a session revived after its archive comes back with them
+cancelled. A command that has to outlive the session that starts it does not
+belong in a background job of that session.
+
+After a restart the session does not have to call a shell job tool to learn
+that a job was lost. Its next model call finds the job: the job ends as
+`worker_lost`, and the request of that call carries the end as a background
+job notice (a failed job, `non-resumable shell worker was lost`), once, with
+one `background_job_completed` event. The end starts no run of its own. A job
+is found once its lease has run out. A running job renews its lease every 10
+seconds, each time to its `timeout_secs` plus 60 seconds from then: with the
+default timeout of 30 seconds a lost job is found by a model call more than
+90 seconds after the host died, and a job started with a timeout of N seconds
+by one more than N plus 60 seconds after. A model call before that leaves the
+job as running and reads again once the lease has ended. Two edges:
+
+- A run that a restart resumes at its tool round is told at its next model
+  call, not before the round's calls are answered.
+- If the store cannot be read at a model call, the call goes out without the
+  notice, a warning is logged, and the next model call reads again.
+
+Only a model call finds a lost job this way. An agent's build polls the same
+tools while it waits for its MCP servers, before the agent exists; that poll
+leaves the job as running, and the session's first model call finds it.
+
+A model call runs no recorded monitor again and ends none; that stays with
+the session's next shell job call (see the `monitor_start` entry below).
+
 ### Timeout hierarchy
 
 Tool execution has layered deadlines; the narrowest applicable layer wins.
@@ -1297,6 +1336,10 @@ The engine parses the command into an executable and arguments, canonicalizes
 that complete invocation, and matches the full canonical string against the
 pattern set.
 
+The policy judges the command line only, never the text a call gives on
+`stdin`: an allowed interpreter (`sh -s`, `python3 -`) runs whatever script it
+is given there, exactly as it runs a script file.
+
 **Source:** `crates/meerkat-tools/src/builtin/shell/security.rs`
 </Accordion>
 
@@ -1309,8 +1352,33 @@ Execute a shell command. Uses POSIX-style parsing for policy checks; runs via Nu
   The command to execute (POSIX-style parsing for policy checks).
 </ParamField>
 
+<ParamField body="stdin" type="String" default="None">
+  Text written to the command's standard input, which is then closed: a script
+  for `sh -s` or `python3 -`, or data for a filter. It saves quoting a
+  multi-line script into `command`. At most 1 MiB; a longer text is refused
+  before anything runs and belongs in a file. Without `stdin` the command reads
+  end of input at once. The command never reads the host's own standard input.
+  The text is written while the command runs. It is passed on by sh, bash, zsh
+  and Nushell, the default `[shell] program`; under Nushell an external command
+  reads it and it is also the command's `$in` (an empty string for a call that
+  gives empty text, nothing for a call without `stdin`; shown with Nushell
+  0.117.0). With any other shell program a call that gives `stdin` is refused
+  as invalid arguments and runs nothing. That includes a fallback: where
+  Nushell is not installed the tool uses the host's `SHELL`, then bash, zsh and
+  sh, so a host whose `SHELL` is outside the four (fish, for one) refuses
+  `stdin` until `[shell] program` names one of them.
+  With `background: true` the text is stored with the job's specification, like
+  the command, and a text that contains the resolved value of one of the
+  shell's environment variables is refused. The security mode judges `command`
+  only, never the text on `stdin`, exactly as for a script file the command
+  runs.
+</ParamField>
+
 <ParamField body="working_dir" type="String" default="Project root">
-  Working directory (relative to project root).
+  Working directory (relative to project root). The file tools (`apply_patch`,
+  `view_image`, `blob_save_file`, `blob_load_file`) resolve their paths against
+  the same project root, so without `working_dir` a relative path names the
+  same file for them and for the command.
 </ParamField>
 
 <ParamField body="timeout_secs" type="u64" default="Config default (30)">
@@ -1397,6 +1465,9 @@ the tool.
 | `notification_window_ms` | `60000` | Rate-limit window. |
 | `max_retained_diagnostic_bytes` | `262144` | Retained non-frame diagnostics cap. |
 
+`monitor_start` takes no `stdin`: the monitor's command reads end of input. A
+call that names `stdin` is refused as invalid arguments and starts nothing.
+
 ```json
 {
   "job_id": "job_<uuid-v7>",
@@ -1431,8 +1502,10 @@ must implement the corresponding idempotency/checkpoint behavior.
   `checkpoint_resumable` one that recorded a checkpoint, is run again after a
   restart lost its worker, at the session's next shell job call (a
   `background` `shell` command, `shell_jobs`, `shell_job_status`,
-  `shell_job_cancel` or `monitor_start`). A background `shell` command is
-  never run again; it ends as `worker_lost`.
+  `shell_job_cancel` or `monitor_start`). A model call alone does not run it
+  again and does not end it. A background `shell` command is never run again;
+  it ends as `worker_lost`, which the session's next model call finds (see
+  above).
 - It counts against the shell family's limit of concurrent processes, and
   its lifetime is its `timeout_secs`.
 

@@ -280,7 +280,9 @@ pub const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// its first attempt (a request can be the one that loaded its mob). It is
 /// the control channel's own bound, well inside the time a default caller
 /// waits for an answer ([`DEFAULT_CONTROL_TIMEOUT`]): the answer of a read
-/// that is still owed after it reaches such a caller.
+/// that is still owed after it reaches such a caller. A call of a mob's
+/// identity family that judges by the same record waits the same bound for
+/// the same reads before it asks the record.
 pub(crate) const MEMBERS_APART_READ_WAIT: Duration = Duration::from_secs(2);
 
 // Twice the wait fits inside the time a default caller waits.
@@ -3821,6 +3823,7 @@ async fn serve_one(stream: &mut ControlStream, serving: ControlServing) {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;

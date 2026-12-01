@@ -11495,19 +11495,29 @@ async fn handle_workgraph_command(
             limit,
             json,
         } => {
+            // The event page answer with what the store recorded beside each
+            // event (who wrote it, the labels before it); no feed filter.
             let page = service
-                .events_page(meerkat::WorkGraphEventFilter {
-                    realm_id: None,
-                    namespace: parse_work_namespace(namespace)?,
-                    all_namespaces,
-                    after_seq,
-                    limit,
-                })
+                .events_page_in_feed(
+                    meerkat::WorkGraphEventFilter {
+                        realm_id: None,
+                        namespace: parse_work_namespace(namespace)?,
+                        all_namespaces,
+                        after_seq,
+                        limit,
+                    },
+                    &meerkat::WorkGraphFeedFilter::default(),
+                )
                 .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&page)?);
             } else {
-                print_workgraph_events(&page.events);
+                let events: Vec<meerkat::WorkGraphEvent> = page
+                    .events
+                    .iter()
+                    .map(|record| record.event.clone())
+                    .collect();
+                print_workgraph_events(&events);
                 if let Some(next_after_seq) = page.next_after_seq {
                     println!(
                         "{} events, more with --after-seq {next_after_seq}",

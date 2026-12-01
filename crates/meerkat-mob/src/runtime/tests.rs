@@ -43,6 +43,8 @@ mod owed_lifecycle_intent;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod parallel_resume_restore;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod peer_input_ended_unrun;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod poisoned_scope_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod profile_web_search_rows;
@@ -62587,7 +62589,6 @@ async fn test_a_wired_peer_retiring_during_a_retirement_stage_does_not_fail_stop
 #[tokio::test]
 async fn test_retiring_member_is_not_routable_before_disposal_completes() {
     let (handle, service) = create_test_mob(sample_definition()).await;
-    service.set_archive_delay_ms(250);
 
     let mut spec = SpawnMemberSpec::new("worker", "w-1");
     spec.runtime_mode = Some(crate::MobRuntimeMode::TurnDriven);
@@ -62596,13 +62597,35 @@ async fn test_retiring_member_is_not_routable_before_disposal_completes() {
         .resolve_bridge_session_id(&AgentIdentity::from("w-1"))
         .await
         .expect("session-backed");
+    // The disposal is held at its session archive until this row has read
+    // the retiring member, so "before disposal completes" does not rest on
+    // how fast the host runs the reads below.
+    let archive_gate = Arc::new(TestRuntimeControlBarrier::new());
+    service
+        .retirement_archive_gates
+        .write()
+        .await
+        .insert(session_id.clone(), Arc::clone(&archive_gate));
 
     let retire_handle = {
         let handle = handle.clone();
         tokio::spawn(async move { handle.retire(AgentIdentity::from("w-1")).await })
     };
 
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    // The actor takes the retire command in its own time: wait for the
+    // machine-owned Retiring status the row asserts below.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !handle
+            .list_members_including_retiring()
+            .await
+            .iter()
+            .any(|entry| entry.status == crate::runtime::handle::MobMemberStatus::Retiring)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the retire command marks w-1 Retiring");
 
     let all_members = handle.list_all_members().await;
     assert_eq!(
@@ -62654,6 +62677,7 @@ async fn test_retiring_member_is_not_routable_before_disposal_completes() {
         "blocked turns must not reach the backing session"
     );
 
+    archive_gate.release_all();
     retire_handle
         .await
         .expect("retire join")
@@ -75490,7 +75514,16 @@ struct RuntimeBackedRealCommsSessionService {
     session_comms_names: RwLock<HashMap<SessionId, String>>,
     session_counter: AtomicU64,
     runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
+    /// Whether this service reports that it keeps durable sessions. It
+    /// keeps every session it created in memory for its own lifetime, so a
+    /// row whose mob outlives no service may switch this on to have the mob
+    /// keep a member's session across a release of its runtime.
+    keeps_durable_sessions: AtomicBool,
     keep_alive_turns_complete_immediately: std::sync::atomic::AtomicBool,
+    /// A keep-alive turn that is cancelled ends as the real session service
+    /// ends a cancelled turn (`AgentError::Cancelled`), which the runtime
+    /// realizes as a cancelled run, instead of ending as a completed turn.
+    cancelled_keep_alive_turns_end_cancelled: AtomicBool,
     append_system_context_delay_ms: AtomicU64,
     block_runtime_turns: AtomicBool,
     fail_runtime_turns: AtomicBool,
@@ -75551,7 +75584,9 @@ impl RuntimeBackedRealCommsSessionService {
             session_comms_names: RwLock::new(HashMap::new()),
             session_counter: AtomicU64::new(0),
             runtime_adapter,
+            keeps_durable_sessions: AtomicBool::new(false),
             keep_alive_turns_complete_immediately: std::sync::atomic::AtomicBool::new(false),
+            cancelled_keep_alive_turns_end_cancelled: AtomicBool::new(false),
             append_system_context_delay_ms: AtomicU64::new(0),
             block_runtime_turns: AtomicBool::new(false),
             fail_archive: AtomicBool::new(false),
@@ -75723,6 +75758,11 @@ impl RuntimeBackedRealCommsSessionService {
 
     fn set_keep_alive_turns_complete_immediately(&self, enabled: bool) {
         self.keep_alive_turns_complete_immediately
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    fn set_cancelled_keep_alive_turns_end_cancelled(&self, enabled: bool) {
+        self.cancelled_keep_alive_turns_end_cancelled
             .store(enabled, Ordering::Relaxed);
     }
 
@@ -76406,7 +76446,7 @@ impl MobSessionService for RuntimeBackedRealCommsSessionService {
     }
 
     fn supports_persistent_sessions(&self) -> bool {
-        false
+        self.keeps_durable_sessions.load(Ordering::Acquire)
     }
 
     fn supports_runtime_turn_apply(&self) -> bool {
@@ -76743,6 +76783,19 @@ impl MobSessionService for RuntimeBackedRealCommsSessionService {
             if !boundary_cancelled {
                 woken.await;
             }
+            if self
+                .cancelled_keep_alive_turns_end_cancelled
+                .load(Ordering::Relaxed)
+            {
+                self.active_runtime_runs.write().await.remove(session_id);
+                self.pending_runtime_boundary_cancels
+                    .write()
+                    .await
+                    .remove(&(session_id.clone(), run_id.clone()));
+                return Err(SessionError::Agent(
+                    meerkat_core::error::AgentError::Cancelled,
+                ));
+            }
         }
 
         self.active_runtime_runs.write().await.remove(session_id);
@@ -76945,6 +76998,38 @@ async fn create_test_mob_with_persistent_runtime_backed_real_comms(
     let service = Arc::new(RuntimeBackedRealCommsSessionService::with_runtime_adapter(
         runtime_adapter,
     ));
+    let storage = MobStorage::in_memory();
+    let handle = MobBuilder::new(definition, storage)
+        .with_session_service(service.clone())
+        .allow_ephemeral_sessions(true)
+        .create()
+        .await
+        .expect("create mob");
+
+    (handle, service)
+}
+
+/// [`create_test_mob_with_persistent_runtime_backed_real_comms`] whose
+/// service reports that it keeps durable sessions: real comms between the
+/// members' sessions, a store-backed runtime under each, and a mob that
+/// keeps a member's session where it would on a durable service.
+async fn create_test_mob_with_durable_sessions_and_real_comms(
+    definition: MobDefinition,
+) -> (MobHandle, Arc<RuntimeBackedRealCommsSessionService>) {
+    let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
+        Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+    let blob_store: Arc<dyn meerkat_core::BlobStore> =
+        Arc::new(meerkat_store::MemoryBlobStore::new());
+    let runtime_adapter = Arc::new(
+        meerkat_runtime::MeerkatMachine::persistent(runtime_store, blob_store)
+            .expect("construct runtime authority"),
+    );
+    let service = Arc::new(RuntimeBackedRealCommsSessionService::with_runtime_adapter(
+        runtime_adapter,
+    ));
+    service
+        .keeps_durable_sessions
+        .store(true, Ordering::Release);
     let storage = MobStorage::in_memory();
     let handle = MobBuilder::new(definition, storage)
         .with_session_service(service.clone())

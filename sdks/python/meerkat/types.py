@@ -740,6 +740,8 @@ from .generated.types import WorkGraphEvent as WorkGraphEvent  # noqa: E402
 from .generated.types import ConfigEnvelope as ConfigEnvelope  # noqa: E402
 from .generated.types import WorkGraphItemsResponse as WorkGraphItemsResponse  # noqa: E402
 from .generated.types import WorkGraphEventsResponse as WorkGraphEventsResponse  # noqa: E402
+from .generated.types import WorkGraphEventRecord as WorkGraphEventRecord  # noqa: E402
+from .generated.types import WorkGraphFeedPage as WorkGraphFeedPage  # noqa: E402
 
 # Re-export of the generated wire type — the contract inventory gate enforces
 # that the snapshot wrapper consumes the generated shape, not a hand mirror.

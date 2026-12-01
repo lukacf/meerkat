@@ -53,7 +53,8 @@ pub use custody_types::{
 pub use job_cancel_tool::ShellJobCancelTool;
 pub use job_manager::{
     CancelJobDisposition, DurableShellJobRuntime, JobManager, MonitorRerunAdmission,
-    MonitorRerunAnswer, MonitorStartOptions, ShellJobDeliveryProjector,
+    MonitorRerunAnswer, MonitorStartOptions, SessionShellJobsEnd, ShellJobDeliveryProjector,
+    end_session_shell_jobs,
 };
 pub use job_status_tool::ShellJobStatusTool;
 pub use jobs_list_tool::ShellJobsListTool;
@@ -71,3 +72,5 @@ pub use types::{BackgroundJob, JobId, JobStatus, JobSummary, JobSummaryStatus};
 mod confinement_tests;
 #[cfg(all(test, unix))]
 mod own_jobs_tests;
+#[cfg(all(test, feature = "integration-real-tests"))]
+mod real_shell_job_fixture;

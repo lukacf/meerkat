@@ -3324,6 +3324,7 @@ fn auth_error_reason(error: &DecisionPolicyError) -> &'static str {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used)]
 mod last_activity_tests {
     use super::*;
@@ -3415,6 +3416,7 @@ mod last_activity_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod topology_mob_tests {
     use super::*;
@@ -3471,6 +3473,7 @@ mod topology_mob_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 #[allow(clippy::expect_used)]
 mod identity_changes_flag_tests {
     use super::*;
@@ -3604,6 +3607,7 @@ mod identity_changes_flag_tests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 #[allow(clippy::expect_used)]
 mod access_priming_tests {
     use super::*;

@@ -189,24 +189,279 @@ pub enum PeerResponseSenderVerdict {
     NotAddressee,
 }
 
-/// Who holds an inbound peer interaction's id, as seen by another candidate
-/// that arrives under the same id
-/// ([`crate::handles::PeerInteractionHandle::inbound_id_claim`]).
+/// Who holds an inbound peer interaction's id, as seen by a candidate that
+/// arrives under the same id
+/// ([`crate::handles::PeerInteractionHandle::resolve_inbound_id_claim`]).
 ///
-/// An inbound request's id is that interaction's identity on both sides while
-/// the request is outstanding, so only its recorded requester may send under
-/// the id again (a redelivery). The first request to use an id keeps it.
+/// On the receiving side an id is held by at most one of: an outstanding
+/// inbound request, for its recorded requester; a queued plain message's
+/// sender record, for that sender; and an answer owed for an input that
+/// ended, for the peer it is owed to. The first input to use an id keeps it
+/// until its record ends. While a request holds the id, only its requester
+/// may send under it again (a redelivery). While a message's sender record
+/// or an owed answer holds it, only that peer's own plain message may.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum InboundIdClaim {
-    /// No inbound request is outstanding under the id.
+    /// Nothing holds the id.
     Unclaimed,
-    /// The candidate's sender is the outstanding request's recorded requester.
+    /// The candidate's sender holds the id, and the candidate is one that
+    /// peer may send under it again.
     ClaimedBySender,
-    /// Another peer's outstanding request holds the id, or the candidate has
-    /// no admitted sender, or the machine could not judge it: the candidate
-    /// must not be admitted.
+    /// The id is held and the candidate may not join it: another peer's
+    /// request, message or owed answer holds it; or the candidate's own
+    /// sender holds it with a message or an owed answer and the candidate is
+    /// not that peer's plain message; or the candidate has no admitted
+    /// sender. The infallible form
+    /// ([`crate::handles::PeerInteractionHandle::inbound_id_claim`]) also
+    /// answers this when the machine could not judge. The candidate must not
+    /// be admitted.
     ClaimedByAnother,
+}
+
+/// How an accepted peer input (a request or a plain message) ended when its
+/// receiver's runtime owes the peer that sent it an answer. The answer is a
+/// terminal reply "failed" whose `result` carries the outcome
+/// ([`Self::answer_result`]).
+///
+/// # Where a session ends
+///
+/// An input a committed round of a run had applied is answered, as
+/// [`Self::EndedUnfinished`], only when its session ends before it
+/// answered. Until then its record stands. These are the runtime's entry
+/// points, for such an input.
+///
+/// Ends of the session. Each makes that input's answer owed and runs the
+/// pass that sends what is owed, through the runtime the session's comms
+/// drain serves:
+///
+/// - a retire of the runtime, also one whose later step fails;
+/// - the sweep of a retired runtime's pending inputs, once its durable
+///   commit has landed, also when a later step of it fails;
+/// - a destroy of the runtime, once its durable commit has landed, also
+///   when a later step of it fails;
+/// - a stop of the runtime that leaves its registration standing;
+/// - an unregister of the registration, whose teardown stops the runtime,
+///   also the one the runtime starts itself when an executor reports that
+///   its session requires teardown and the loop exits.
+///
+/// Each pass runs in work the runtime owns: a caller that goes away does
+/// not stop it. The pass of a destroy and of the sweep is owed where their
+/// durable commit lands and runs once. It runs when a step after that
+/// commit fails, when the caller is dropped while the destroy or the sweep
+/// is in flight or while the pass is sending, and when the destroy's own
+/// task ends before it answers. A pass takes its list of what is owed while
+/// no end of the session stands between its sweep and its commit, so it
+/// sends nothing for an end whose commit is still open. Where the runtime's
+/// cleanup runtime could not be started, the pass of a destroy, a sweep or
+/// an unregister runs in the future that released it, and one dropped
+/// unreleased is not run.
+///
+/// A mob's retirement of a member ends the member's session through these
+/// entry points, and so does a respawn that seats the successor on a new
+/// session: a sender reads at such a respawn what it reads at a
+/// retirement, and the successor holds none of the retired incarnation's
+/// records. A respawn that keeps the member's session retires and destroys
+/// no session. It cancels the member's current run, which is no end, then
+/// releases the old incarnation's registration by an unregister, the last
+/// entry point above, and keeps the session for the successor. Where the
+/// session commits each round, that unregister keeps the eligible queued
+/// inputs queued for the successor's first wake; every other input ends
+/// stopped. A seat session that no build created has no registration, and
+/// a mob without a runtime adapter unregisters none: nothing is ended or
+/// sent then.
+///
+/// Not ends of the session. The session lives on and that input's record
+/// stands, with nothing owed for it:
+///
+/// - a reset of the runtime;
+/// - the recall of one queued input, which ends that input and no other;
+/// - a cancelled run;
+/// - a run that was resumed and then failed, which the runtime settles in
+///   the process;
+/// - the replacement of the runtime's executor;
+/// - a recycle of the runtime.
+///
+/// Ends that answer nothing. No record of the input's sender is left
+/// afterwards, so nothing is owed and its sender reads nothing:
+///
+/// - a degraded reload: a registration that needs a durability reload is
+///   discarded with no stop, retire or unregister, and the registration
+///   loaded from the store in its place holds none of the records;
+/// - a process that restarts or dies;
+/// - the archive of a session that has no registration in the process: the
+///   retire runs on a registration loaded from the store for the archive,
+///   which holds none of the records, and that registration is removed
+///   again before the pass, which then sends nothing;
+/// - an input that a graceful unregister kept queued for the next start,
+///   when that start ends it.
+///
+/// # What is not promised
+///
+/// An owed answer is held in memory. It stops being owed when the runtime
+/// claims it to send it, before the transport is tried: when the input's
+/// own end is observed, or in the pass an end of the session runs. Nothing
+/// else sends it: a claimed answer's send is tried once, no timer sends
+/// what stays owed, and no store holds it. Its delivery is not promised.
+///
+/// - The pass is bounded. An answer whose send is in flight when the bound
+///   is reached is already claimed: it is not owed any more and its send is
+///   not repeated. The send is cut where it stands, and the runtime that
+///   owed the answer does not learn whether it reached the peer. An answer
+///   the pass had not reached stays owed and is sent at the next end of the
+///   same registration, if one comes. The wait for a change to the session
+///   that is under way when the pass starts counts in the bound: a pass
+///   that waits past it sends nothing and leaves everything owed as it was.
+/// - An input whose run failed and that went back to its lane has not
+///   ended, and the peer's record stands. Its delivery has no waiter left
+///   to observe a later end: when it ends while its session lives on, its
+///   answer is owed and is sent at the session's next end, if one comes.
+///   The same holds for an input whose run a store fence gap suspended. Its
+///   waiter was answered at the suspension, which is no end, and the run
+///   resumes in the same process with the peer's record standing. A run
+///   suspended before a round of it committed starts again from its inputs,
+///   and a failure of it sends the input back to its lane as an ordinary
+///   run's does. A run suspended after a committed round resumes from
+///   there, and when it fails its inputs end with it: the answer for one
+///   the run had only staged is owed then and is sent at the session's next
+///   end, if one comes, and one a committed round had applied keeps its
+///   record until the session ends.
+/// - A session whose comms drain serves no runtime runs no pass: what is
+///   owed stays owed, unsent.
+/// - A stop or an unregister that fails still runs its pass. The stop's
+///   cleanup runs it whatever the cleanup answered. An unregister that
+///   fails after it has stopped the session's comms drain starts its own
+///   as it fails, through the runtime that drain served; a retry of that
+///   unregister finds the drain's slot empty and sends nothing.
+/// - An end whose durable commit does not land sends nothing for the
+///   inputs it would have ended: the store holds them as they were, and a
+///   registration loaded from it may still run them. A destroy or a sweep
+///   of a retired runtime runs no pass then. A stop or an unregister runs
+///   one, and on a session that commits to a store the registration, which
+///   then needs a durability reload, refuses its claims. A sweep that is
+///   refused before it starts (the runtime is not retired, its registration
+///   is gone, or the session is degraded) ends no input and runs no pass.
+/// - An end whose step fails after its durable commit (the archival of the
+///   inputs it ended fails; for a destroy or a sweep also when the
+///   session's own transition is not applied, or the publication of those
+///   inputs cannot be prepared or fails) has failed, and its pass still
+///   runs. Where the archival failed,
+///   a session that commits to a store needs a durability reload; having
+///   degraded only after a committed end, it still applies the claim of an
+///   answer it owes, and no other input, so the pass sends. An answer that
+///   pass does not send (its transport refuses it, or the pass's bound is
+///   reached first, which its wait for a change to the session that is
+///   under way counts in) is discarded with the registration at the reload:
+///   no store holds which answers were sent, so the registration loaded in
+///   its place cannot owe them again. Where a commit of an unregister after
+///   its sweep's commit does not land, the session needs an ordinary
+///   durability reload, since a commit of its own is missing: it refuses the
+///   pass's claims, nothing is sent though the end is in the store, and the
+///   answers are discarded with the registration at the reload.
+///
+/// A sender that reads nothing has learned nothing about its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PeerInputEndOutcome {
+    /// The receiver accepted the input and ended it before anything took it
+    /// up: it was queued and no attempt was counted. It was not processed.
+    EndedWithoutRun,
+    /// The receiver accepted the input and took it up, and it ended before
+    /// a run finished with it. "Took it up" is: a run held it, or an attempt
+    /// was counted and it was queued again. An attempt is counted when a
+    /// run stages the input and also when its staging is tried and refused,
+    /// so no run need have held it. It may have been processed in part.
+    ///
+    /// An answer is owed only for an input the receiving session can no
+    /// longer act on. An input a committed round of a run had applied is in
+    /// the session's history: when its run is cancelled and the session
+    /// lives on, nothing is owed and the session can still answer it. It is
+    /// answered this way only when the session is retired, destroyed or
+    /// stopped before it answered.
+    EndedUnfinished,
+}
+
+/// The `result` object of the answer frame, as it is read back. Only
+/// `outcome` is typed; a receiver may send more fields.
+#[derive(Deserialize)]
+struct PeerInputEndAnswerResult {
+    outcome: PeerInputEndOutcome,
+}
+
+impl PeerInputEndOutcome {
+    /// One sentence for a reader of the answer's `result`: what became of
+    /// the input.
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::EndedWithoutRun => {
+                "The receiver accepted this input and then ended it before any run took it. \
+                 It was not processed."
+            }
+            Self::EndedUnfinished => {
+                "The receiver accepted this input and took it up, and it ended before a run \
+                 finished with it. It may have been processed in part; the receiver's runtime \
+                 will not take it up again."
+            }
+        }
+    }
+
+    /// The `result` of the terminal reply "failed" by which a runtime
+    /// answers an accepted peer input that ended this way. A requester's
+    /// model reads it as the result of its request's reply; for a plain
+    /// message the sender's runtime reads `outcome` and tells its model in
+    /// its own words.
+    pub fn answer_result(self) -> serde_json::Value {
+        serde_json::json!({
+            "outcome": self,
+            "detail": self.detail(),
+        })
+    }
+
+    /// What the sender's model is told when the peer `addressee` accepted a
+    /// plain message from it and the message then ended this way. Each
+    /// outcome has words of its own: only an input nothing took up is said
+    /// to have ended without a run and unprocessed. The notice names the
+    /// addressee, by the label ingress holds for it or, where it has none,
+    /// by its peer id, and no interaction id: the sender's machine holds
+    /// which send was answered, and the model is told the outcome, not a
+    /// handle.
+    pub fn message_sender_notice(self, addressee: &str) -> String {
+        match self {
+            Self::EndedWithoutRun => format!(
+                "A message you sent to {addressee} was accepted by its runtime and then \
+                 ended without a run. {addressee} did not process it and will not."
+            ),
+            Self::EndedUnfinished => format!(
+                "A message you sent to {addressee} was accepted by its runtime and taken \
+                 up there, and it ended before a run finished with it. {addressee} may \
+                 have processed it in part; its runtime will not take it up again."
+            ),
+        }
+    }
+
+    /// The outcome an answer frame's `result` names: `Some` only for a JSON
+    /// object whose `outcome` is one this version knows. Any other value,
+    /// an array included, names none.
+    pub fn from_answer_result(result: &serde_json::Value) -> Option<Self> {
+        if !result.is_object() {
+            return None;
+        }
+        PeerInputEndAnswerResult::deserialize(result)
+            .ok()
+            .map(|answer| answer.outcome)
+    }
+}
+
+/// An answer a runtime owes for an accepted peer input that ended
+/// ([`crate::handles::PeerInteractionHandle::end_answer_owed`]): the peer it
+/// is owed to, and how the input ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OwedPeerEndAnswer {
+    /// The peer the input came from, as its admission recorded it.
+    pub addressee: crate::comms::PeerId,
+    /// Which of the two ends it was.
+    pub outcome: PeerInputEndOutcome,
 }
 
 /// Typed lifecycle state of an interaction stream reservation (U6 / dogma #5).

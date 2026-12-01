@@ -1297,7 +1297,7 @@ async fn a_member_of_another_mob_seated_under_a_members_session_is_unknown() {
 
 /// THE MOB'S OWN ADMISSION, THE MEMBERS ITS MEMBERS SEAT LEFT OUT. The
 /// observation has a second word for a caller that may not be told of the
-/// mobs below this one (`standing_without_seated_members`). A member of
+/// mobs below this one (`without_seated_members(0).standing()`). A member of
 /// another mob is being seated under a member's session, is seated, and is
 /// being retired: the mob's standing answers busy, then unknown with
 /// `owned_mob_members_unread`, then busy again; the second word answers
@@ -1315,7 +1315,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
     let scene = Scene::two_wired_members("seats").await;
     let at_rest = scene.observed_idle().await;
     assert_eq!(
-        at_rest.standing_without_seated_members(),
+        at_rest.without_seated_members(0).standing(),
         MobStanding::Idle,
         "{at_rest:?}"
     );
@@ -1342,7 +1342,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         format!(
             "standing {} without seated members {}",
             observed.standing().as_str(),
-            observed.standing_without_seated_members().as_str()
+            observed.without_seated_members(0).standing().as_str()
         )
     };
 
@@ -1360,7 +1360,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
     assert_eq!(seating.standing(), MobStanding::Busy, "{seating:?}");
     assert_eq!(seating.accounted.member_work_seating_only, 1, "{seating:?}");
     assert_eq!(
-        seating.standing_without_seated_members(),
+        seating.without_seated_members(0).standing(),
         MobStanding::Idle,
         "{seating:?}"
     );
@@ -1381,7 +1381,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         "{seated:?}"
     );
     assert_eq!(
-        seated.standing_without_seated_members(),
+        seated.without_seated_members(0).standing(),
         MobStanding::Idle,
         "{seated:?}"
     );
@@ -1420,7 +1420,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
     );
     assert_eq!(own_work.standing(), MobStanding::Busy, "{own_work:?}");
     assert_eq!(
-        own_work.standing_without_seated_members(),
+        own_work.without_seated_members(0).standing(),
         MobStanding::Busy,
         "{own_work:?}"
     );
@@ -1450,7 +1450,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         "{retiring:?}"
     );
     assert_eq!(
-        retiring.standing_without_seated_members(),
+        retiring.without_seated_members(0).standing(),
         MobStanding::Idle,
         "{retiring:?}"
     );
@@ -1465,7 +1465,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         .expect("the second member has retired");
     let ended = scene.observed_idle().await;
     assert_eq!(
-        ended.standing_without_seated_members(),
+        ended.without_seated_members(0).standing(),
         MobStanding::Idle,
         "{ended:?}"
     );
@@ -1829,6 +1829,106 @@ async fn an_item_in_a_marked_object_is_busy_and_a_gone_object_is_unknown() {
             .iter()
             .all(|mark| mark.session_id != scene.first_session),
         "the mark of a member that left the roster is cleared"
+    );
+}
+
+/// THE MARKS OF A MOB'S LAST MEMBER END WITH ITS RETIREMENT. The scan ends a
+/// mark of a session that is off the roster only by asking the runtime
+/// through a comms object: the marked one, or a member's hosted here. A mob
+/// whose last member was retired hosts no member, and that member's own
+/// object is gone with its session: nothing is left to ask through. (A
+/// delegation's mob after its one helper was retired is such a mob.)
+///
+/// What ends those marks is the mob's own fact: the terminal of the
+/// retirement, which archived the session. The second member is retired
+/// first. The first, now the last, is marked twice (a hand-over to an
+/// object that is gone, and an aborted task): unknown while it is seated.
+/// Once it is retired the mob reads idle and holds no mark of its session.
+///
+/// THE LIMIT, in the same row: a mark of a session this mob's retirement
+/// did not archive, whose object is gone, still stands in the mob that
+/// hosts no member: unknown with `peer_delivery_unconfirmed`, never idle.
+#[tokio::test]
+async fn the_marks_of_a_mobs_last_member_end_when_its_retirement_archived_its_session() {
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("last-member").await;
+    scene.observed_idle().await;
+    let marks = Arc::clone(&scene.handle.idle_marks);
+
+    retire_to_terminal(&scene.handle, &scene.second)
+        .await
+        .expect("retire the second member");
+    scene.observed_idle().await;
+
+    let gone: Arc<dyn CoreCommsRuntime> = Arc::new(
+        meerkat_comms::CommsRuntime::inproc_only("scan-last-member-object-gone")
+            .expect("create a comms runtime"),
+    );
+    marks.note_inbox_handover(&scene.first_session, &gone, None, HandoverSite::Row);
+    drop(gone);
+    marks.note_aborted_task(&scene.first, &scene.first_session);
+    let seated = scene.handle.observe_idle().await.expect("observe");
+    eprintln!("ROW the last member is marked and seated, UNKNOWN: {seated:?}");
+    assert!(
+        causes_of(&seated).contains(&MobUnknownCause::PeerDeliveryUnconfirmed),
+        "{seated:?}"
+    );
+
+    // The last member is retired: its session is archived, and the mob
+    // hosts no member through which the runtime could be asked.
+    retire_to_terminal(&scene.handle, &scene.first)
+        .await
+        .expect("retire the last member");
+    let mut ended = scene.handle.observe_idle().await.expect("observe");
+    eprintln!(
+        "ROW the last member retired, the first observation: {:?}",
+        ended.standing()
+    );
+    for _ in 0..40 {
+        if ended.standing() == MobStanding::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ended = scene.handle.observe_idle().await.expect("observe");
+    }
+    eprintln!(
+        "ROW the last member retired, the last observation: {:?}",
+        ended.standing()
+    );
+    assert_eq!(
+        ended.standing(),
+        MobStanding::Idle,
+        "the retired member's marks ended with its retirement: {ended:?}"
+    );
+    assert!(
+        marks
+            .inbox_handovers()
+            .iter()
+            .all(|mark| mark.session_id != scene.first_session),
+        "no hand-over mark of the retired member's session is left"
+    );
+    assert!(
+        !marks
+            .snapshot()
+            .aborted_task_sessions
+            .contains(&scene.first_session),
+        "no aborted-task mark of the retired member's session is left"
+    );
+
+    // The limit: a session this mob's retirement did not archive.
+    let stranger = SessionId::new();
+    let gone: Arc<dyn CoreCommsRuntime> = Arc::new(
+        meerkat_comms::CommsRuntime::inproc_only("scan-stranger-object-gone")
+            .expect("create a comms runtime"),
+    );
+    marks.note_inbox_handover(&stranger, &gone, None, HandoverSite::Row);
+    drop(gone);
+    let unknown = scene.handle.observe_idle().await.expect("observe");
+    eprintln!("ROW a mark of a session the mob did not archive, UNKNOWN: {unknown:?}");
+    assert_eq!(
+        causes_of(&unknown),
+        [MobUnknownCause::PeerDeliveryUnconfirmed],
+        "nothing to ask through, and no retirement of this mob archived it: {unknown:?}"
     );
 }
 

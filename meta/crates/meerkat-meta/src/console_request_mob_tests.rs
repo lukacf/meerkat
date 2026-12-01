@@ -3153,6 +3153,7 @@ const TOLD_APART_HERE: &[(&str, &str)] = &[
     ("meta/list_members", "{}"),
     ("meta/mob_events/query", "{}"),
     ("meta/mob_events/subscribe", "{}"),
+    ("meta/mob_status", "{}"),
     ("meta/topology/query", "{}"),
     ("meta/workgraph/snapshot", "{}"),
 ];
@@ -3316,12 +3317,14 @@ fn answered_for(
     if !body["error"].is_null() {
         return None;
     }
-    let (of_the_launch_mob, of_the_second_mob) =
-        if matches!(method, "meta/list_members" | "meta/find_members") {
-            (ONLY_IN_THE_LAUNCH_MOB, ONLY_IN_THE_SECOND_MOB)
-        } else {
-            (launch_mob, second_mob)
-        };
+    let (of_the_launch_mob, of_the_second_mob) = if matches!(
+        method,
+        "meta/list_members" | "meta/find_members" | "meta/mob_status"
+    ) {
+        (ONLY_IN_THE_LAUNCH_MOB, ONLY_IN_THE_SECOND_MOB)
+    } else {
+        (launch_mob, second_mob)
+    };
     match (
         answer.2.contains(of_the_launch_mob),
         answer.2.contains(of_the_second_mob),
@@ -3797,7 +3800,7 @@ async fn every_method_served_per_mob_tells_two_mobs_apart() {
     }
     // A caller who is no administrator and may address the second mob is
     // served that mob's member too, through its view of that mob.
-    for method in ["meta/list_members", "meta/find_members"] {
+    for method in ["meta/list_members", "meta/find_members", "meta/mob_status"] {
         let mut params: Value = TOLD_APART_HERE
             .iter()
             .find(|(told, _)| *told == method)

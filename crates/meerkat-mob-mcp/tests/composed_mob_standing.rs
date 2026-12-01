@@ -33,8 +33,8 @@ use meerkat_core::ops_lifecycle::{
 use meerkat_core::types::ToolCallView;
 use meerkat_core::{ContentInput, HandlingMode, SessionId};
 use meerkat_mob::{
-    AgentIdentity, BoundedResultSpec, MobHandle, MobId, MobStanding, MobUnknownCause, WorkOrigin,
-    WorkSpec, WorkTurnHandle,
+    AgentIdentity, BoundedResultSpec, MobId, MobStanding, MobUnknownCause, WorkOrigin, WorkSpec,
+    WorkTurnHandle,
 };
 use meerkat_mob_mcp::{AgentMobToolSurface, HostedMobIdle, MobMcpState};
 use serde_json::{Value, json};
@@ -1497,17 +1497,20 @@ impl meerkat_mob::MemberToolAudience for HideKeptMembers {
     }
 }
 
-/// A MEMBER THE HOST HIDES FROM THE CALLER: THE MOBS BELOW ARE LEFT OUT.
-/// A host builds a mob with a member tool audience. Its planner owns a
-/// quiet helper mob, and the caller manages both mobs. While the audience
-/// hides no member from the caller, the tool gives the composed `idle`.
-/// Once the mob seats a member the audience hides from the caller, the
-/// caller's view of the mob is filtered: nothing is looked for below it,
-/// and the tool answers the mob's own admission with the members its
-/// members seat left out, `idle` with no mark, the same value while the
-/// helper mob is quiet and while it is busy.
+/// A MEMBER THE HOST HIDES FROM THE CALLER IN THE MOB IT ASKED ABOUT: THE
+/// TOOL DOES NOT SAY IDLE. A host builds a mob with a member tool audience.
+/// Its planner owns a quiet helper mob, and the caller manages both mobs.
+/// While the audience hides no member from the caller, the tool gives the
+/// composed `idle`. Once the mob seats a member the audience hides from the
+/// caller, the caller's view of the mob is filtered: nothing is looked for
+/// below it, and the tool answers the mob's own admission with the members
+/// its members seat left out, never `idle`. That admission reads idle
+/// here, so the answer is `unknown` with the one cause and no mark, the
+/// same value while the helper mob is quiet and while it is busy. An
+/// `idle` there would be said of the helper mob too, which the caller
+/// manages and which was not read for it.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_tool_gives_the_mobs_own_answer_when_the_host_hides_a_member_from_its_caller() {
+async fn the_tool_does_not_say_idle_when_the_host_hides_a_member_of_the_asked_mob() {
     let scene = Scene::new().await;
     let guarded = scene.owned_id("guarded");
     let helper = scene.owned_id("guarded-helper");
@@ -1576,11 +1579,14 @@ async fn the_tool_gives_the_mobs_own_answer_when_the_host_hides_a_member_from_it
             "the tool, a member hidden from the caller, the helper mob quiet",
             |listed| {
                 assert_ne!(listed["standing"], json!("busy"), "{listed}");
-                is_idle(listed) && listed.get("composed").is_none()
+                assert_ne!(listed["standing"], json!("idle"), "{listed}");
+                is_unknown_with_the_cause(listed)
             },
         )
         .await;
-    assert_own_idle(&filtered, "a member hidden, the helper mob quiet");
+    assert!(filtered.get("composed").is_none(), "{filtered}");
+    assert_eq!(filtered["counts"], zero_counts(), "{filtered}");
+    assert_says_what_it_covers(&filtered, "a member hidden, the helper mob quiet");
     // The console owner still reads the composed answer: nothing is hidden
     // from it.
     let wire = scene
@@ -1608,6 +1614,108 @@ async fn the_tool_gives_the_mobs_own_answer_when_the_host_hides_a_member_from_it
         );
     }
     eprintln!("ROW the tool, a member hidden from the caller, the helper mob busy: {filtered}");
+    scene.ends_the_held_turn(work, spec).await;
+    scene.fixture.teardown().await;
+}
+
+/// A SURFACE THAT REFUSES THE READS BELOW: THE TOOL DOES NOT SAY IDLE. The
+/// launch's planner owns a helper mob with one member, and a caller
+/// manages both mobs. On the owner's surface its tool composes. Its tools
+/// then run on a second surface over the same two mobs whose console
+/// principal is not the owner: that surface refuses the read that looks
+/// for the mobs below a mob. Nothing below is read there, so the tool
+/// answers the launch's own admission with the members its members seat
+/// left out, never `idle`: that admission reads idle, and the answer is
+/// `unknown` with the one cause, the mob's own counts and no mark, the
+/// same value while the helper mob is quiet and while its member runs a
+/// turn. An `idle` there would be said of a busy helper mob that the
+/// caller manages and that was not read.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tool_does_not_say_idle_on_a_surface_that_refuses_the_reads_below() {
+    let scene = Scene::new().await;
+    let launch = scene.launch();
+    let helper = scene.owned_id("refused-helper");
+    scene
+        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
+        .await;
+    let owners_tools = scene.tools_managing(&[&launch, &helper]).await;
+    let shown = scene
+        .lists_standing(
+            &owners_tools,
+            &launch,
+            "the tool on the owner's surface",
+            is_idle,
+        )
+        .await;
+    assert_composed_idle(&shown, "the owner's surface");
+
+    // A second surface over the same mobs, for a console principal that is
+    // not the owner, and the same caller's tools on it.
+    let surface = MobMcpState::new_in_memory_as(meerkat_mob::MobControlPrincipal::External(
+        meerkat_core::auth::PrincipalId::new("standing-reader").expect("principal"),
+    ));
+    let mut authority =
+        meerkat_runtime::mob_operator_authority::create_only_mob_operator_authority()
+            .expect("generated authority");
+    for mob in [&launch, &helper] {
+        let handle = scene
+            .state()
+            .handle_for(mob)
+            .await
+            .unwrap_or_else(|error| panic!("the handle of {mob}: {error}"));
+        authority = meerkat_runtime::mob_operator_authority::grant_manage_mob(
+            &authority,
+            mob.as_str(),
+            handle.live_incarnation(),
+        )
+        .unwrap_or_else(|error| panic!("grant manage scope over {mob}: {error}"));
+        surface.mob_insert_handle(mob.clone(), handle).await;
+    }
+    let tools: Arc<dyn AgentToolDispatcher> = Arc::new(AgentMobToolSurface::new(
+        Arc::clone(&surface),
+        None,
+        authority,
+        "claude-sonnet-4-5".to_string(),
+        SessionId::new(),
+        None,
+        None,
+        None,
+    ));
+
+    let refused = scene
+        .lists_standing(
+            &tools,
+            &launch,
+            "the tool on a surface that refuses the reads below, the helper mob quiet",
+            |listed| {
+                assert_ne!(listed["standing"], json!("idle"), "{listed}");
+                assert_ne!(listed["standing"], json!("busy"), "{listed}");
+                is_unknown_with_the_cause(listed)
+            },
+        )
+        .await;
+    assert!(refused.get("composed").is_none(), "{refused}");
+    assert_eq!(refused["counts"], zero_counts(), "{refused}");
+    assert_says_what_it_covers(&refused, "a surface that refuses the reads below");
+
+    let (work, spec) = scene.holds_a_turn_of(&helper, "helper-one").await;
+    scene
+        .stands(
+            &launch,
+            "mob/standing on the owner's surface, a turn held in the helper mob",
+            is_busy,
+        )
+        .await;
+    for _ in 0..5 {
+        assert_eq!(
+            scene.listed_standing(&tools, &launch).await,
+            refused,
+            "the same answer while the helper mob is busy"
+        );
+    }
+    eprintln!(
+        "ROW the tool on a surface that refuses the reads below, the helper mob busy: {refused}"
+    );
     scene.ends_the_held_turn(work, spec).await;
     scene.fixture.teardown().await;
 }
@@ -1776,341 +1884,485 @@ async fn the_tool_gives_the_mobs_own_answer_when_the_host_hides_a_member_of_a_mo
     scene.fixture.teardown().await;
 }
 
-// ---------------------------------------------------------------------------
-// The standing of named members (`MobMcpState::members_standing`)
-// ---------------------------------------------------------------------------
+/// A MEMBER THAT DELEGATED. The first `delegate` of a session makes the host
+/// create that session's implicit delegation mob, and for a session that is
+/// a member of one mob the creation record names that member: the mob it
+/// sits in, that mob's incarnation and its identity. The helper is retired
+/// when its result is in, and the implicit mob stays, with no member.
+///
+/// Every delegation here is a real tool call of a real member turn, over the
+/// production runtime-backed composition; only the model is scripted.
+mod a_member_that_delegated {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
-impl Scene {
-    /// The standing of the named members of `mob`, as text.
-    async fn members_standing(&self, mob: &MobId, members: &[&str]) -> String {
-        let members: Vec<AgentIdentity> = members
-            .iter()
-            .map(|member| AgentIdentity::from(*member))
-            .collect();
-        let answered = self
-            .state()
-            .members_standing(mob, &members)
-            .await
-            .unwrap_or_else(|error| panic!("the members' standing of {mob}: {error}"));
-        serde_json::to_string(&answered).expect("the members' standing as text")
-    }
+    use meerkat_client::LlmRequest;
+    use meerkat_core::{ContentInput, HandlingMode, Message, SessionId};
+    use meerkat_mob::{
+        AgentIdentity, BoundedResultSpec, MobBackendKind, MobDefinition, MobId, MobProvenance,
+        MobRuntimeMode, ProfileBinding, ProfileName, WorkOrigin, WorkSpec, WorkTurnHandle,
+    };
+    use meerkat_mob_mcp::MobMcpState;
+    use serde_json::{Value, json};
 
-    /// [`Self::members_standing`], asked until it is `wanted`.
-    async fn members_stand(&self, mob: &MobId, members: &[&str], wanted: &str, when: &str) {
-        let mut last = String::new();
-        let waited = tokio::time::timeout(SETTLE_BOUND, async {
-            loop {
-                let answered = self.members_standing(mob, members).await;
-                if answered == wanted {
-                    break;
+    use super::support::{
+        ScriptedCouncilClient, ScriptedTurn, TurnGate, agent_mob_tools_state_with_config,
+        last_user_text, participant_profile,
+    };
+    use super::{SETTLE_BOUND, zero_counts};
+
+    /// The markers around the one tool call a delegating turn makes.
+    const DELEGATES: &str = "CS-DELEGATES:";
+    const DELEGATES_END: &str = ":CS-DELEGATES-END";
+    /// A helper task that waits at the rig's gate before it answers.
+    const HELD_HELPER_TASK: &str = "CS-HELD-HELPER";
+    /// The member of the launch's mob that delegates.
+    const MEMBER: &str = "delegator";
+    const HELPER: &str = "helper-one";
+    const HELPER_ANSWER: &str = "COMPOSED-STANDING-HELPER-ANSWER";
+    const CALL_ID: &str = "delegate-once";
+
+    /// The scripted model of every session of a rig. A turn whose text
+    /// carries a call between the markers makes that `delegate` call and,
+    /// once the call's result stands in the request, records it in `seen`
+    /// and answers `delegated`. A helper turn whose task is the held one
+    /// waits at `gate`; every other helper turn answers at once.
+    fn script(
+        seen: Arc<Mutex<Option<String>>>,
+        gate: Arc<TurnGate>,
+    ) -> impl Fn(&LlmRequest) -> ScriptedTurn + Send + Sync + 'static {
+        move |request| {
+            let user = last_user_text(request);
+            let (Some(start), Some(end)) = (user.find(DELEGATES), user.rfind(DELEGATES_END)) else {
+                if user.contains(HELD_HELPER_TASK) {
+                    return ScriptedTurn::Gated(Arc::clone(&gate), HELPER_ANSWER.to_string());
                 }
-                last = answered;
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                return ScriptedTurn::Text(HELPER_ANSWER.to_string());
+            };
+            let result = request.messages.iter().find_map(|message| match message {
+                Message::ToolResults { results, .. } => results
+                    .iter()
+                    .find(|result| result.tool_use_id == CALL_ID)
+                    .map(|result| result.text_content()),
+                _ => None,
+            });
+            if let Some(result) = result {
+                *seen.lock().unwrap() = Some(result);
+                return ScriptedTurn::Text("delegated".to_string());
             }
-        })
-        .await;
-        assert!(
-            waited.is_ok(),
-            "{when}: the members' standing was never {wanted}; last answer: {last}"
-        );
-        eprintln!("ROW {when}: {members:?} {wanted}");
-    }
-
-    /// The named members read the same bytes, asked several times: the
-    /// scene around them is one this read does not look at.
-    async fn members_still_stand(&self, mob: &MobId, members: &[&str], wanted: &str, when: &str) {
-        for _ in 0..5 {
-            let answered = self.members_standing(mob, members).await;
-            assert_eq!(answered, wanted, "{when}");
+            let args: Value = serde_json::from_str(&user[start + DELEGATES.len()..end])
+                .expect("the scripted delegate call");
+            ScriptedTurn::ToolCalls(vec![(CALL_ID.to_string(), "delegate".to_string(), args)])
         }
-        eprintln!("ROW {when}: {members:?} {wanted}");
     }
-}
 
-/// One named member read, quiet.
-const ONE_IDLE: &str = r#"{"standing":"idle","members_read":1}"#;
-/// One named member read, with work of its own.
-const ONE_BUSY: &str = r#"{"standing":"busy","members_read":1}"#;
+    /// The launch's mob with one member whose profile mounts the agent mob
+    /// tools, over the production runtime-backed composition.
+    struct Rig {
+        state: Arc<MobMcpState>,
+        launch: MobId,
+        session: SessionId,
+        /// The result the model got back for its `delegate` call.
+        seen: Arc<Mutex<Option<String>>>,
+        gate: Arc<TurnGate>,
+        _temp: tempfile::TempDir,
+    }
 
-/// THE NAMED MEMBERS' STANDING MOVES ONLY WITH A NAMED MEMBER'S OWN WORK.
-/// A host that shows a caller only the planner asks for the planner alone.
-/// The answer is the same bytes, `idle` with one member read, through
-/// everything the caller is not shown:
-///
-/// - the other member of the mob holding a turn;
-/// - a quiet mob the planner created (a turn held in such a mob: the row
-///   below);
-/// - a member being seated under the planner's session, seated, and being
-///   retired (the mob's own word is `busy` during the first and the last,
-///   and `unknown` with `owned_mob_members_unread` in between);
-/// - the mob's own work: a foreground owner holding the mob.
-///
-/// And it moves with the planner's own work: `busy` while an operation of
-/// another kind stands open under its session (its own turn: the last
-/// row). Asked for the other member, the answer is that member's.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_named_members_standing_moves_only_with_a_named_members_own_work() {
-    let scene = Scene::new().await;
-    let launch = scene.launch();
-    scene
-        .members_stand(&launch, &[PLANNER], ONE_IDLE, "the planner alone, at rest")
-        .await;
+    impl Rig {
+        async fn new(config: meerkat::Config) -> Self {
+            let temp = tempfile::tempdir().expect("temp dir");
+            let seen = Arc::new(Mutex::new(None));
+            let gate = TurnGate::new();
+            let client = Arc::new(ScriptedCouncilClient::new(script(
+                Arc::clone(&seen),
+                Arc::clone(&gate),
+            )));
+            let state =
+                agent_mob_tools_state_with_config(temp.path(), client, config, |state| state);
+            let launch = MobId::from(format!(
+                "a-member-delegated-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let mut profile = participant_profile("a member that delegates");
+            profile.tools.mob = true;
+            profile.external_addressable = true;
+            let mut definition = MobDefinition::explicit(launch.clone());
+            definition.profiles.insert(
+                ProfileName::from("participant"),
+                ProfileBinding::Inline(Box::new(profile)),
+            );
+            state
+                .mob_create_definition(definition)
+                .await
+                .expect("create the launch's mob");
+            state
+                .mob_spawn(
+                    &launch,
+                    ProfileName::from("participant"),
+                    AgentIdentity::from(MEMBER),
+                    Some(MobRuntimeMode::TurnDriven),
+                    Some(MobBackendKind::Session),
+                    None,
+                )
+                .await
+                .expect("seat the member");
+            let session = state
+                .handle_for(&launch)
+                .await
+                .expect("the launch's handle")
+                .resolve_bridge_session_id(&AgentIdentity::from(MEMBER))
+                .await
+                .expect("the member has a session");
+            Self {
+                state,
+                launch,
+                session,
+                seen,
+                gate,
+                _temp: temp,
+            }
+        }
 
-    // The member that is not named holds a turn.
-    let (work, spec) = scene.holds_a_turn_of(&launch, WORKER).await;
-    scene
-        .members_still_stand(
-            &launch,
-            &[PLANNER],
-            ONE_IDLE,
-            "the other member holds a turn",
+        /// Start one turn of the member that makes one `delegate` call for
+        /// the helper task `task`, bounded by `max_run_secs` when given.
+        async fn member_delegates(&self, task: &str, max_run_secs: Option<u64>) -> WorkTurnHandle {
+            let mut call = json!({
+                "task": task,
+                "member_id": HELPER,
+                "result_label": "helper_result",
+                "max_text_bytes": 8192,
+                "tooling": {
+                    "mode": "profile",
+                    "source": {
+                        "type": "inline",
+                        "model": "claude-haiku-4-5-20251001",
+                        "tools": { "comms": true }
+                    }
+                },
+            });
+            if let Some(max_run_secs) = max_run_secs {
+                call["max_run_secs"] = json!(max_run_secs);
+            }
+            self.state
+                .handle_for(&self.launch)
+                .await
+                .expect("the launch's handle")
+                .start_work_for_identity_bounded(
+                    AgentIdentity::from(MEMBER),
+                    WorkSpec::new(
+                        ContentInput::Text(format!("{DELEGATES}{call}{DELEGATES_END}")),
+                        WorkOrigin::Internal,
+                    ),
+                    HandlingMode::Queue,
+                    turn_spec(),
+                )
+                .await
+                .expect("start the delegating turn")
+        }
+
+        /// The member's session's implicit delegation mob.
+        async fn implicit_mob(&self) -> MobId {
+            let waited = tokio::time::timeout(SETTLE_BOUND, async {
+                loop {
+                    if let Some(mob) = self
+                        .state
+                        .find_implicit_mob_for_bridge_session(&self.session.to_string())
+                        .await
+                    {
+                        break mob;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await;
+            waited.expect("the member's session has an implicit delegation mob")
+        }
+
+        /// The answer of `mob/standing` for `mob`, as the wire carries it.
+        async fn standing(&self, mob: &MobId) -> Value {
+            let answered = self.state.mob_standing(mob).await.unwrap_or_else(|error| {
+                panic!("the surface answers the standing of {mob}: {error}")
+            });
+            serde_json::to_value(&answered).expect("the standing as the wire carries it")
+        }
+
+        /// [`Self::standing`] of the launch's mob, asked until `settled`
+        /// accepts the answer. Every answer on the way is judged by
+        /// `never`: one it accepts fails the row at once.
+        async fn launch_stands(
+            &self,
+            when: &str,
+            never: impl Fn(&Value) -> bool,
+            settled: impl Fn(&Value) -> bool,
+        ) -> Value {
+            let mut last = Value::Null;
+            let waited = tokio::time::timeout(SETTLE_BOUND, async {
+                loop {
+                    let answered = self.standing(&self.launch).await;
+                    assert!(
+                        !never(&answered),
+                        "{when}: an answer the row must never read: {answered}"
+                    );
+                    if settled(&answered) {
+                        break answered;
+                    }
+                    last = answered;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            let Ok(answered) = waited else {
+                panic!("{when}: the standing never settled; last answer: {last}");
+            };
+            eprintln!("ROW {when}: {answered}");
+            answered
+        }
+
+        async fn teardown(self) {
+            self.gate.open();
+            let handles = self.state.mob_handles_snapshot().await.unwrap_or_default();
+            for (mob_id, handle) in handles {
+                if self.state.mob_destroy(&mob_id).await.is_err() {
+                    let _ = handle.shutdown().await;
+                }
+            }
+        }
+    }
+
+    fn turn_spec() -> BoundedResultSpec {
+        BoundedResultSpec::new("turn", 8192).expect("result spec")
+    }
+
+    /// Wait for `turn` to end and answer its final text.
+    async fn finish(turn: WorkTurnHandle, what: &str) -> String {
+        let Ok(ended) = tokio::time::timeout(SETTLE_BOUND, turn.wait_bounded(turn_spec())).await
+        else {
+            panic!("{what} did not end within {SETTLE_BOUND:?}");
+        };
+        match ended {
+            Ok(turn) => turn.result().result().text().to_string(),
+            Err(error) => panic!("{what} failed: {error:?}"),
+        }
+    }
+
+    /// `idle` with no mark: the mob's own word alone.
+    fn bare_idle(answered: &Value) -> bool {
+        answered["standing"] == json!("idle") && answered.get("composed").is_none()
+    }
+
+    /// `idle` the surface composed over a mob whose own observation read
+    /// `idle`: the whole answer but the mob's id.
+    fn composed_idle_over_an_idle_mob(answered: &Value) -> bool {
+        answered["standing"] == json!("idle")
+            && answered["composed"] == json!({ "own_standing": "idle" })
+            && answered.get("causes").is_none()
+            && answered.get("reason").is_none()
+            && answered["counts"] == zero_counts()
+    }
+
+    fn says_idle(answered: &Value) -> bool {
+        answered["standing"] == json!("idle")
+    }
+
+    /// A MEMBER THAT DELEGATED ONCE, AND WAS THEN RETIRED. The member makes
+    /// one `delegate` call; the helper is seated in the session's implicit
+    /// mob, runs to its result and is retired; the turn ends. Then the member
+    /// itself is retired: its session is archived and the implicit mob is
+    /// left as it is, with no member of the launch's mob standing over it.
+    ///
+    /// - With the helper retired and the member still seated, `mob/standing`
+    ///   of the launch's mob answers `idle` with the mark over its own
+    ///   `idle`: the implicit mob holds nothing open, since a helper whose
+    ///   retirement completed is a finished fact and no open delivery.
+    /// - After the member's retirement the answer is the same: the implicit
+    ///   mob is read as a mob below, found by no session.
+    /// - No answer on the way is a bare `idle` while the implicit mob exists.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_that_delegated_once_leaves_its_mob_idle_before_and_after_its_own_retire() {
+        let rig = Rig::new(meerkat::Config::default()).await;
+
+        // THE DELEGATION: one real `delegate` call of the member's own turn.
+        let turn = rig
+            .member_delegates("answer for the composed standing row", None)
+            .await;
+        assert_eq!(finish(turn, "the delegating turn").await, "delegated");
+        let helper_result = rig
+            .seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the model saw the delegate call's result");
+        eprintln!("ROW the delegate call's result: {helper_result}");
+        let helper_result: Value =
+            serde_json::from_str(&helper_result).expect("the delegate result is JSON");
+        assert_eq!(helper_result["output"], json!(HELPER_ANSWER));
+        assert!(
+            helper_result["retirement_error"].is_null(),
+            "the helper's retirement completed: {helper_result}"
+        );
+
+        // The implicit delegation mob: its creation record and its roster.
+        let implicit = rig.implicit_mob().await;
+        let handle = rig
+            .state
+            .handle_for(&implicit)
+            .await
+            .expect("the implicit mob's handle");
+        let record = handle
+            .provenance()
+            .await
+            .expect("the implicit mob's creation record");
+        let seated = handle.list_all_members().await.len();
+        drop(handle);
+        eprintln!(
+            "ROW the implicit delegation mob {implicit}: {seated} member(s), creation record \
+             {record:?}"
+        );
+        assert!(
+            matches!(
+                &record,
+                MobProvenance::Member { parent_mob_id, creator_identity, .. }
+                    if *parent_mob_id == rig.launch
+                        && *creator_identity == AgentIdentity::from(MEMBER)
+            ),
+            "the record names the member that delegated: {record:?}"
+        );
+        assert_eq!(seated, 0, "the helper was retired with its result");
+
+        // THE FIRST PIN: the helper retired, the member still seated.
+        let implicit_alone = rig.standing(&implicit).await;
+        eprintln!("ROW the implicit mob by itself, its helper retired: {implicit_alone}");
+        rig.launch_stands(
+            "the helper retired, the member still seated",
+            bare_idle,
+            composed_idle_over_an_idle_mob,
         )
         .await;
-    scene
-        .members_stand(&launch, &[WORKER], ONE_BUSY, "asked for that member")
-        .await;
-    scene
-        .members_stand(
-            &launch,
-            &[PLANNER, WORKER],
-            r#"{"standing":"busy","members_read":2}"#,
-            "asked for both",
+
+        // THE RETIREMENT of the member. Its session is archived; the implicit
+        // mob is left as it is.
+        rig.state
+            .mob_retire(&rig.launch, AgentIdentity::from(MEMBER))
+            .await
+            .expect("retire the member");
+        let implicit_alone = rig.standing(&implicit).await;
+        eprintln!(
+            "ROW the implicit mob by itself, after the member's retirement: {implicit_alone}"
+        );
+        assert_ne!(
+            implicit_alone["standing"],
+            json!("absent"),
+            "the implicit mob is still there after the retirement: {implicit_alone}"
+        );
+
+        // THE SECOND PIN: the member retired, its implicit mob still there.
+        let answered = rig
+            .launch_stands(
+                "the member retired, its implicit mob still there",
+                bare_idle,
+                composed_idle_over_an_idle_mob,
+            )
+            .await;
+        // Asked again, the answer stays.
+        for _ in 0..5 {
+            assert_eq!(
+                rig.standing(&rig.launch).await,
+                answered,
+                "asked again while the implicit mob is there"
+            );
+        }
+
+        rig.teardown().await;
+    }
+
+    /// THE CONTRAST: A HELPER WHOSE END IS HELD. The member delegates with a
+    /// short limit; the helper is seated and waits in its model call; the
+    /// run reaches its limit and is held there, before the helper's cancel
+    /// and retirement. The `delegate` call answers that the helper's end is
+    /// still under way, and the member's turn ends. The helper is still a
+    /// member of the implicit mob and its retirement has not completed: what
+    /// was handed to it is still open.
+    ///
+    /// While that holds, `mob/standing` of the launch's mob never answers
+    /// `idle`, composed or bare: it answers `busy` with the mark, because the
+    /// held run keeps the implicit mob busy. Once the held end is let go and
+    /// the helper is retired, the launch's mob reads `idle` with the mark, as
+    /// in the row above.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_helper_whose_end_is_held_keeps_the_delegating_members_mob_from_idle() {
+        let mut config = meerkat::Config::default();
+        // The call waits 12 s of a 16 s bound for the helper, then answers.
+        config
+            .tools
+            .tool_timeouts
+            .insert("delegate".to_string(), Duration::from_secs(16));
+        let rig = Rig::new(config).await;
+        let (reached, release) =
+            meerkat_mob::hold_delegation_limit_for_test(AgentIdentity::from(HELPER));
+
+        let turn = rig.member_delegates(HELD_HELPER_TASK, None).await;
+        rig.gate.wait_entered(1).await;
+        tokio::time::timeout(SETTLE_BOUND, reached)
+            .await
+            .expect("the run reaches its limit")
+            .expect("the run is held at its limit");
+        assert_eq!(finish(turn, "the delegating turn").await, "delegated");
+        let answered_call = rig
+            .seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the model saw the delegate call's result");
+        eprintln!("ROW the delegate call's answer while the helper's end is held: {answered_call}");
+
+        let implicit = rig.implicit_mob().await;
+        let seated = rig
+            .state
+            .handle_for(&implicit)
+            .await
+            .expect("the implicit mob's handle")
+            .list_all_members()
+            .await
+            .len();
+        assert_eq!(
+            seated, 1,
+            "the helper is still a member while its end is held"
+        );
+        let implicit_alone = rig.standing(&implicit).await;
+        eprintln!("ROW the implicit mob by itself, the helper's end held: {implicit_alone}");
+
+        // The held state: asked for a while, never idle.
+        let mut held = Value::Null;
+        for _ in 0..100 {
+            let answered = rig.standing(&rig.launch).await;
+            assert!(
+                !says_idle(&answered),
+                "idle while the helper's end is held: {answered}"
+            );
+            if answered != held {
+                eprintln!("ROW the launch's mob, the helper's end held: {answered}");
+                held = answered;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // What it read while the end was held: `busy`, composed over the
+        // implicit mob, which the held run keeps busy.
+        assert_eq!(held["standing"], json!("busy"), "{held}");
+        assert_eq!(
+            held["composed"],
+            json!({ "own_standing": "idle" }),
+            "composed over the implicit mob: {held}"
+        );
+
+        // The end is let go: the helper is cancelled and retired.
+        let _ = release.send(());
+        rig.gate.open();
+        rig.launch_stands(
+            "the held end let go, the helper retired",
+            bare_idle,
+            composed_idle_over_an_idle_mob,
         )
         .await;
-    scene.ends_the_held_turn(work, spec).await;
-    scene
-        .members_stand(
-            &launch,
-            &[PLANNER, WORKER],
-            r#"{"standing":"idle","members_read":2}"#,
-            "both, the turn ended",
-        )
-        .await;
-
-    // A mob the planner created, quiet (the row below holds a turn in it).
-    let helper = scene.owned_id("helper");
-    scene
-        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
-        .await;
-    scene
-        .own_observation_names_the_owned_members(&launch, 1, "the planner created a mob")
-        .await;
-    scene
-        .members_stand(&launch, &[PLANNER], ONE_IDLE, "a quiet mob below")
-        .await;
-    scene.destroys_its_mob(&launch, PLANNER, &helper).await;
-    scene
-        .stands(&launch, "mob/standing, the mob below destroyed", is_idle)
-        .await;
-    scene
-        .members_stand(&launch, &[PLANNER], ONE_IDLE, "the mob below destroyed")
-        .await;
-
-    // A member being seated under the planner's session, seated, and being
-    // retired.
-    let planner = scene.session_of(&launch, PLANNER).await;
-    let registry = scene.registry_of(&planner).await;
-    let child = SessionId::new();
-    let member = OperationId::new();
-    registry
-        .register_operation(OperationSpec {
-            id: member.clone(),
-            kind: OperationKind::MobMemberChild,
-            owner_session_id: planner.clone(),
-            display_name: "a member being seated".to_string(),
-            source_label: "members-standing-row".to_string(),
-            operation_source: Some(OperationSource::session_child(child.clone())),
-            child_session_id: Some(child),
-            expect_peer_channel: false,
-        })
-        .expect("register the member's operation");
-    let seating = scene
-        .stands(&launch, "mob/standing, a member being seated", is_busy)
-        .await;
-    assert!(seating.get("composed").is_none(), "{seating}");
-    scene
-        .members_still_stand(&launch, &[PLANNER], ONE_IDLE, "a member being seated")
-        .await;
-    registry
-        .provisioning_succeeded(&member)
-        .expect("the member is seated");
-    scene
-        .stays_unknown_with_the_cause(&launch, "mob/standing, the member seated")
-        .await;
-    scene
-        .members_still_stand(&launch, &[PLANNER], ONE_IDLE, "the member seated")
-        .await;
-    registry
-        .request_retire(&member)
-        .expect("the member's retirement starts");
-    let retiring = scene
-        .stands(&launch, "mob/standing, the member being retired", is_busy)
-        .await;
-    assert!(retiring.get("composed").is_none(), "{retiring}");
-    scene
-        .members_still_stand(&launch, &[PLANNER], ONE_IDLE, "the member being retired")
-        .await;
-    registry
-        .mark_retired(&member)
-        .expect("the member's retirement ends");
-    scene
-        .stands(&launch, "mob/standing, the member retired", is_idle)
-        .await;
-
-    // The mob's own work: a foreground owner holds the mob.
-    let held = scene
-        .state()
-        .handle_for(&launch)
-        .await
-        .expect("the launch's handle")
-        .acquire_owner()
-        .expect("a foreground owner of the launch's mob");
-    let owned = scene
-        .stands(&launch, "mob/standing, a foreground owner", is_busy)
-        .await;
-    assert_eq!(owned["counts"]["foreground_owners"], json!(1), "{owned}");
-    scene
-        .members_still_stand(
-            &launch,
-            &[PLANNER],
-            ONE_IDLE,
-            "a foreground owner holds the mob",
-        )
-        .await;
-    drop(held);
-
-    // The planner's own work moves the word.
-    let own_operation = OperationId::new();
-    registry
-        .register_operation(OperationSpec {
-            id: own_operation.clone(),
-            kind: OperationKind::BackgroundToolOp,
-            owner_session_id: planner.clone(),
-            display_name: "the planner's own operation".to_string(),
-            source_label: "members-standing-row".to_string(),
-            operation_source: None,
-            child_session_id: None,
-            expect_peer_channel: false,
-        })
-        .expect("register the planner's own operation");
-    scene
-        .members_stand(&launch, &[PLANNER], ONE_BUSY, "an operation of its own")
-        .await;
-    registry
-        .provisioning_succeeded(&own_operation)
-        .expect("the operation runs");
-    registry
-        .fail_operation(&own_operation, "the row ends it".to_string())
-        .expect("the operation ends");
-    scene
-        .members_stand(&launch, &[PLANNER], ONE_IDLE, "its operation ended")
-        .await;
-    scene.fixture.teardown().await;
-}
-
-/// A TURN HELD IN A MOB BELOW DOES NOT MOVE THE NAMED MEMBER'S STANDING.
-/// The planner created a mob and a member of that mob holds a turn: the
-/// mob's standing is `busy` with the mark, and the standing of the planner
-/// alone is the same bytes as with no mob below.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_turn_held_in_a_mob_below_does_not_move_the_named_members_standing() {
-    let scene = Scene::new().await;
-    let launch = scene.launch();
-    scene
-        .members_stand(&launch, &[PLANNER], ONE_IDLE, "no mob below")
-        .await;
-    let helper = scene.owned_id("helper");
-    scene
-        .creates_a_mob(&launch, PLANNER, &helper, &["helper-one"])
-        .await;
-    let (work, spec) = scene.holds_a_turn_of(&helper, "helper-one").await;
-    let busy = scene
-        .stands(&launch, "mob/standing, a turn held below", is_busy)
-        .await;
-    assert_composed_busy(&busy, "a turn held below");
-    scene
-        .members_still_stand(
-            &launch,
-            &[PLANNER],
-            ONE_IDLE,
-            "a turn held in the mob below",
-        )
-        .await;
-    scene.ends_the_held_turn(work, spec).await;
-    scene.fixture.teardown().await;
-}
-
-/// THE NAMED MEMBERS' STANDING DOES NOT WAIT FOR THE MOB'S ACTOR. The
-/// mob's next observation is held, and a read of the mob's standing waits
-/// in it. The named members' standing answers at once, the same bytes as
-/// before: it asks the mob's actor nothing. A name that is no member is
-/// skipped, and a read that names no member of the mob says `unknown` with
-/// no cause and no member read; a mob the host does not know reads
-/// `absent`. A turn the planner itself holds reads `busy` for the planner
-/// and leaves the other member's answer as it was.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_named_members_standing_does_not_wait_for_the_mobs_actor() {
-    let scene = Scene::new().await;
-    let launch = scene.launch();
-    scene
-        .members_stand(&launch, &[PLANNER], ONE_IDLE, "the planner alone, at rest")
-        .await;
-
-    let (asked, release) = MobHandle::arm_idle_observation_test_gate(launch.clone());
-    let observing = tokio::spawn({
-        let state = Arc::clone(scene.state());
-        let launch = launch.clone();
-        async move { state.mob_standing(&launch).await }
-    });
-    tokio::time::timeout(SETTLE_BOUND, asked)
-        .await
-        .expect("the read of the mob's standing asks the mob")
-        .expect("the gate was armed");
-    let asked_at = std::time::Instant::now();
-    let answered = scene.members_standing(&launch, &[PLANNER]).await;
-    let took = asked_at.elapsed();
-    eprintln!("ROW the mob's observation held (answered after {took:?}): {answered}");
-    assert_eq!(answered, ONE_IDLE);
-    assert!(
-        took < Duration::from_secs(2),
-        "the named members' standing does not wait for the mob's actor: {took:?}"
-    );
-    drop(release);
-    let _ = tokio::time::timeout(Duration::from_secs(20), observing).await;
-
-    assert_eq!(
-        scene
-            .members_standing(&launch, &[PLANNER, "no-such-member"])
-            .await,
-        ONE_IDLE,
-        "a name that is no member is skipped"
-    );
-    assert_eq!(
-        scene.members_standing(&launch, &["no-such-member"]).await,
-        r#"{"standing":"unknown","members_read":0}"#
-    );
-    assert_eq!(
-        scene.members_standing(&launch, &[]).await,
-        r#"{"standing":"unknown","members_read":0}"#
-    );
-    assert_eq!(
-        scene
-            .members_standing(&scene.owned_id("no-such-mob"), &[PLANNER])
-            .await,
-        r#"{"standing":"absent","members_read":0}"#
-    );
-
-    // The planner's own turn moves the word, and only for the planner.
-    let (work, spec) = scene.holds_a_turn_of(&launch, PLANNER).await;
-    scene
-        .members_stand(&launch, &[PLANNER], ONE_BUSY, "a turn of its own")
-        .await;
-    scene
-        .members_still_stand(&launch, &[WORKER], ONE_IDLE, "the other member meanwhile")
-        .await;
-    scene.ends_the_held_turn(work, spec).await;
-    scene
-        .members_stand(&launch, &[PLANNER], ONE_IDLE, "its turn ended")
-        .await;
-    scene.fixture.teardown().await;
+        rig.teardown().await;
+    }
 }

@@ -5165,6 +5165,33 @@ pub trait CommsRuntime: Send + Sync {
         self.send(cmd).await
     }
 
+    /// Dispatch a peer message command together with its optional delivery
+    /// marks ([`crate::comms::PeerMessageMarks`]: a brief, its attachments)
+    /// and the origin of the governed work that sends it, if any. A runtime
+    /// that carries marks sends them signed in the message's envelope, and
+    /// its receipt says, for each mark, what the sender knows of its
+    /// delivery.
+    ///
+    /// With no mark this is [`Self::send_with_governed_origin`]. The default
+    /// refuses a marked send as unsupported, so a runtime that does not carry
+    /// marks never sends a marked message without them.
+    async fn send_marked(
+        &self,
+        cmd: CommsCommand,
+        marks: crate::comms::PeerMessageMarks,
+        origin: Option<crate::GovernedSendOrigin>,
+    ) -> Result<crate::comms::MarkedSendReceipt, SendError> {
+        if marks.is_empty() {
+            return self
+                .send_with_governed_origin(cmd, origin)
+                .await
+                .map(crate::comms::MarkedSendReceipt::unmarked);
+        }
+        Err(SendError::Unsupported(
+            "delivery marks not supported by this CommsRuntime".to_string(),
+        ))
+    }
+
     #[doc(hidden)]
     fn stream(&self, scope: StreamScope) -> Result<EventStream, StreamError> {
         let scope_desc = match scope {
@@ -5363,6 +5390,22 @@ pub trait CommsRuntime: Send + Sync {
     ) -> Result<crate::interaction::PeerIngressQueueSnapshot, CommsCapabilityError> {
         Err(CommsCapabilityError::Unsupported(
             "peer_ingress_queue_snapshot".to_string(),
+        ))
+    }
+
+    /// Snapshot the peer-ingress queue with when each queued item entered
+    /// it and what it handed off, in one reading, without draining it.
+    ///
+    /// This is the read to use for a member's inbox: its answer holds the
+    /// queued surface exactly as [`Self::peer_ingress_queue_snapshot`]
+    /// answers it, and beside it the clocks, the queue's bound and the
+    /// delivered record. It is a read-only projection: nothing in it can
+    /// authorize queue mutation.
+    async fn peer_ingress_inbox_snapshot(
+        &self,
+    ) -> Result<crate::interaction::PeerIngressInboxSnapshot, CommsCapabilityError> {
+        Err(CommsCapabilityError::Unsupported(
+            "peer_ingress_inbox_snapshot".to_string(),
         ))
     }
 
@@ -6499,6 +6542,51 @@ mod tests {
         let result =
             <NoopCommsRuntime as CommsRuntime>::add_private_trusted_peer(&runtime, peer).await;
         assert!(matches!(result, Err(SendError::Unsupported(_))));
+    }
+
+    /// A runtime that does not carry delivery marks refuses a marked send:
+    /// it never sends the message without them. Without a mark the marked
+    /// send is the plain send.
+    #[tokio::test]
+    async fn test_comms_runtime_default_refuses_a_marked_send_and_never_sends_it_unmarked() {
+        let runtime = NoopCommsRuntime {
+            notify: Arc::new(Notify::new()),
+        };
+        let command = || crate::comms::CommsCommand::PeerMessage {
+            to: crate::comms::PeerRoute::new(PeerId::new()),
+            body: "status".to_string(),
+            blocks: None,
+            content_taint: None,
+            handling_mode: crate::types::HandlingMode::Queue,
+            objective_id: None,
+            in_reply_to: None,
+        };
+        let marks = crate::comms::PeerMessageMarks::default().with_brief(crate::comms::PeerBrief {
+            topic: crate::comms::PeerBriefTopic::parse("status").expect("a topic"),
+        });
+
+        let marked =
+            <NoopCommsRuntime as CommsRuntime>::send_marked(&runtime, command(), marks, None).await;
+        let Err(SendError::Unsupported(reason)) = marked else {
+            panic!("a marked send must be refused as unsupported: {marked:?}");
+        };
+        assert!(reason.contains("delivery marks"), "{reason}");
+
+        // Without a mark it answers exactly as the plain send does.
+        let plain = <NoopCommsRuntime as CommsRuntime>::send(&runtime, command()).await;
+        let unmarked = <NoopCommsRuntime as CommsRuntime>::send_marked(
+            &runtime,
+            command(),
+            crate::comms::PeerMessageMarks::default(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            unmarked
+                .map(|marked| marked.receipt)
+                .map_err(|e| e.to_string()),
+            plain.map_err(|e| e.to_string())
+        );
     }
 
     /// T-12: bridge-reply waiter + declared-reply-endpoint trait defaults.

@@ -580,8 +580,10 @@ import {
   parseAttentionListResult,
   parseGoalStatusResult,
   parseWorkGraphEvent,
+  parseWorkGraphFeedPage,
   parseWorkGraphSnapshot,
   parseWorkItem,
+  type WorkGraphFeedPage,
   type AttentionListRequest,
   type AttentionListResult,
   type GoalStatusRequest,
@@ -3015,6 +3017,21 @@ export class MeerkatClient {
       "Invalid workgraph event list",
     ).map((entry) => parseWorkGraphEvent(entry));
     return { events };
+  }
+
+  /**
+   * Read WorkGraph events with what the store recorded beside each.
+   *
+   * The same `workgraph/events` method that {@link listWorkGraphEvents}
+   * reads, answered as a page of `WorkGraphEventRecord`: an event's own
+   * members with its `actor` (the host's key of the caller whose call wrote
+   * it) and, for an update that changed the item's labels, its
+   * `previous_labels`. Both are absent where nothing was recorded, and on
+   * every event of a server that predates them.
+   */
+  async listWorkGraphEventRecords(filter: WorkGraphEventFilter = {}): Promise<WorkGraphFeedPage> {
+    const result = await this.request("workgraph/events", filter);
+    return parseWorkGraphFeedPage(result);
   }
 
   async getWorkGraphGoalStatus(params: GoalStatusRequest): Promise<GoalStatusResult> {

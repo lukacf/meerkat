@@ -3334,6 +3334,181 @@ async fn mob_observe_does_not_bypass_per_agent_view() {
 }
 
 // ---------------------------------------------------------------------------
+// The mob status read: queue, health and limits per member
+// ---------------------------------------------------------------------------
+
+/// The rows of a `meta/mob_status` answer by member name.
+fn mob_status_rows(answer: &Value) -> BTreeMap<String, Value> {
+    answer["result"]["members"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a mob status answer lists members: {answer:#}"))
+        .iter()
+        .map(|row| {
+            let identity = row["identity"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a mob status row names its member: {row:#}"));
+            (identity.to_string(), row.clone())
+        })
+        .collect()
+}
+
+/// Whether a mob status row carries the member's facts, each one observed:
+/// the work the mob holds in flight for it and the deliveries parked behind
+/// its admission as numbers, and its health as one of the mob's classes.
+fn mob_status_row_carries_observed_facts(row: &Value) -> bool {
+    let observed_number =
+        |fact: &Value| fact["state"] == json!("observed") && fact["value"].is_u64();
+    row["answer"] == json!("facts")
+        && observed_number(&row["in_flight_work"])
+        && observed_number(&row["admission_parked"])
+        && row["health"]["state"] == json!("observed")
+        && ["healthy", "degraded", "wedged", "unknown"]
+            .iter()
+            .any(|class| row["health"]["value"] == json!(class))
+}
+
+/// One read answers, for each member its caller may view, the work in flight,
+/// the deliveries parked behind the member's admission and its health, beside
+/// the limit that bounds the parked deliveries. A member the access rules
+/// refuse the caller reads `hidden` when the request names it: the row holds
+/// its name and that word and nothing else, so no fact of it reads as a zero,
+/// and a name no member holds reads the same for that caller. An
+/// administrator reads the refused member's facts, and reads a name no member
+/// holds as `unknown`. The answer tells every caller who is not entitled to
+/// all members that it may be incomplete, whether or not it left one out, and
+/// a member such a caller may not view changes no byte of it. A mob the
+/// gateway does not serve to the caller is refused as on every other request.
+#[tokio::test]
+async fn the_mob_status_read_answers_facts_per_member_and_hidden_for_a_refused_one() {
+    let (_temp_dir, mut runtime) = build_access_runtime_fixture().await;
+    // Callers with no token view "router" only; root is the administrator.
+    let controller = AccessController::new(anonymous_router_only_config()).expect("controller");
+    runtime.set_access_controller(controller);
+    let app = runtime.build_reference_app_router(decision_state(false));
+    let root = person_token("root@example.test");
+    const ABSENT: &str = "nobody-holds-this-name";
+    let named = json!({ "members": ["router", "delivery", ABSENT] });
+
+    // The mob classifies a member's health when its status is read: read
+    // each member's once, as a caller who may, so the facts below are
+    // observations.
+    let status = rpc(&app, "meta/member_status", json!({ "member_id": "router" })).await;
+    assert_eq!(status["error"], Value::Null, "{status:#}");
+    let status = rpc_as(
+        &app,
+        &root,
+        "meta/member_status",
+        json!({ "member_id": "delivery" }),
+    )
+    .await;
+    assert_eq!(status["error"], Value::Null, "{status:#}");
+
+    // With no member named, the read lists the members the caller may view.
+    let listed = rpc(&app, "meta/mob_status", json!({})).await;
+    assert_eq!(listed["error"], Value::Null, "{listed:#}");
+    let rows = mob_status_rows(&listed);
+    assert_eq!(
+        rows.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["router"],
+        "a caller is listed the members it may view and no other: {listed:#}"
+    );
+    assert!(
+        mob_status_row_carries_observed_facts(&rows["router"]),
+        "the viewable member's facts are observed: {listed:#}"
+    );
+    // A depth is read beside the limit in force for it.
+    assert_eq!(
+        listed["result"]["limits"]["member_admission_lane_capacity"],
+        json!(meerkat_mob::MEMBER_ADMISSION_LANE_CAPACITY),
+        "{listed:#}"
+    );
+    // The answer says that it may leave members out to every caller who is
+    // not entitled to all of them, whether or not it left one out.
+    assert_eq!(
+        listed["result"]["view"],
+        json!("may_be_incomplete"),
+        "{listed:#}"
+    );
+    // A member the caller may not view changes nothing in that answer: with
+    // one more of them in the mob it reads byte for byte the same.
+    runtime
+        .spawn(SpawnMemberSpec::from_wire(
+            "lead".to_string(),
+            MeerkatId::from("archive").to_string(),
+            Some("You are archive.".to_string().into()),
+            None,
+            None,
+        ))
+        .await
+        .expect("spawn a member the caller may not view");
+    let with_one_more = rpc(&app, "meta/mob_status", json!({})).await;
+    assert_eq!(
+        with_one_more.to_string(),
+        listed.to_string(),
+        "a member the caller may not view shows in no part of the answer"
+    );
+
+    // Named, a member the rules refuse the caller reads hidden, as a name no
+    // member holds does, and neither row holds anything but its name and
+    // that word.
+    let answer = rpc(&app, "meta/mob_status", named.clone()).await;
+    assert_eq!(answer["error"], Value::Null, "{answer:#}");
+    let rows = mob_status_rows(&answer);
+    assert!(
+        mob_status_row_carries_observed_facts(&rows["router"]),
+        "{answer:#}"
+    );
+    assert_eq!(
+        rows["delivery"],
+        json!({ "identity": "delivery", "answer": "hidden" }),
+        "a refused member's row holds no fact: {answer:#}"
+    );
+    assert_eq!(
+        rows[ABSENT],
+        json!({ "identity": ABSENT, "answer": "hidden" }),
+        "a refused caller cannot tell a name no member holds from a member: {answer:#}"
+    );
+
+    // An administrator reads the refused member's facts, and a name no member
+    // holds as unknown.
+    let answer = rpc_as(&app, &root, "meta/mob_status", named).await;
+    assert_eq!(answer["error"], Value::Null, "{answer:#}");
+    let rows = mob_status_rows(&answer);
+    for member in ["router", "delivery"] {
+        assert!(
+            mob_status_row_carries_observed_facts(&rows[member]),
+            "an administrator reads {member}'s facts: {answer:#}"
+        );
+    }
+    assert_eq!(
+        rows[ABSENT],
+        json!({ "identity": ABSENT, "answer": "unknown" }),
+        "{answer:#}"
+    );
+    // A caller entitled to every member is told the answer is complete.
+    assert_eq!(answer["result"]["view"], json!("complete"), "{answer:#}");
+
+    // A mob the gateway does not serve to the caller is refused as on every
+    // other request, with the requested id and nothing else.
+    let foreign = rpc(
+        &app,
+        "meta/mob_status",
+        json!({ "mob_id": "a-mob-this-gateway-does-not-serve" }),
+    )
+    .await;
+    assert_eq!(
+        foreign["error"]["data"],
+        json!({
+            "kind": "foreign_mob_target",
+            "requested_mob_id": "a-mob-this-gateway-does-not-serve",
+        }),
+        "{foreign:#}"
+    );
+
+    let _ = runtime.mob_handle().stop().await;
+}
+
+// ---------------------------------------------------------------------------
 // §10.3 memory read actions + §9.3 console Memory panel
 // ---------------------------------------------------------------------------
 

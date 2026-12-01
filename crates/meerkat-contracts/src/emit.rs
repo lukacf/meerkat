@@ -413,6 +413,11 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WorkGraphSnapshot": schema_for!(meerkat_workgraph::WorkGraphSnapshot),
         "WorkGraphItemsResponse": schema_for!(meerkat_workgraph::WorkGraphItemsResponse),
         "WorkGraphEventsResponse": schema_for!(meerkat_workgraph::WorkGraphEventsResponse),
+        // The event page answer with what the store recorded beside each
+        // event: the answer `workgraph/events` sends. Its definitions hold
+        // `WorkGraphEventRecord`, as the entry above holds `WorkGraphEvent`;
+        // a reader of the entry above reads past the record's two members.
+        "WorkGraphFeedPage": schema_for!(meerkat_workgraph::WorkGraphFeedPage),
         // Phase 4c — auth-binding wire types.
         "WireAuthBindingRef": schema_for!(crate::wire::WireAuthBindingRef),
         "WireBackendProfile": schema_for!(crate::wire::WireBackendProfile),

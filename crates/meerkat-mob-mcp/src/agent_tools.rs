@@ -4568,8 +4568,8 @@ fn build_tool_defs_with_profile_support(
              and it is removed from the mob roster. The member can no longer receive messages \
              or run turns after retirement. Retiring a member also retires every member it \
              forked (its fork_off children and their descendants), deepest first. The mobs the \
-             retired member created itself and its delegates end with its session, at the \
-             next start of the host. Use \
+             retired member created itself and its delegates end with its session: each at \
+             its next load, at the latest the next start of the host. Use \
              mob_check_member first if you need the member's final output before retiring it.\n\n\
              Retired members cannot be re-spawned. To replace a retired member, spawn a new \
              one with a different member_id using the same profile.",
@@ -4636,7 +4636,10 @@ fn build_tool_defs_with_profile_support(
              words, whatever was read: \"{MOB_STANDING_COVERS}\". You may view a mob that \
              you manage and whose host keeps none of its members from your member tools. \
              So idle here is never a statement about a mob below that you may not view or \
-             that is not loaded. \
+             that is not loaded. If a member of this mob itself is kept from your member \
+             tools, or this host cannot look below the mob for you, nothing below is read \
+             and the answer is never idle: where the mob itself is quiet it is unknown \
+             with that cause. \
              Asking costs the mob one step of its own work loop, in which it reads its \
              members, so ask when you need the answer, not on every list. Without manage \
              scope the result has no `standing`, asked or not: you are told about your own \

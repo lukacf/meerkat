@@ -130,7 +130,8 @@ and `mob_not_running` are two that leave it a member). A helper whose call
 ended with its host stays too: a restarted host restores it seated and
 idle. A helper that stays does so until its owner's session is archived
 (for an owner that is a
-mob member retired by its mob: until the host's next start) or it is
+mob member retired by its mob: until the helper's mob is next loaded, at the
+latest the host's next start) or it is
 retired with `mob_retire_member` by a session that manages the mob (the
 error's `session_manages_mob` says whether the caller does), or by the host.
 On a Meta
@@ -1113,7 +1114,13 @@ Since 0.9.4 a hook that refuses a restored member's registration
 (`select_destination`, `select_agent_mandate`, `prepare_member_surface` or
 `verify_member_surface`) gets the same cleanup as a refusal for a new member:
 the restore removes that registration exactly (recorded in the session's
-history; inputs it still held end `Stopped`) and releases its owner context.
+history) and releases its owner context. Since 0.9.5 that removal keeps the
+inputs the registration recovered from the store as the store holds them,
+for the next start: the refusal ends nothing a later start would run.
+What still ends `Stopped`: an input admitted while the registration stood;
+the inputs bound to a run the registration marked resumable whose stop was
+asked; and, once the registration had served live work (an admission, a
+deduplicated resubmission or a recycle), every input it still held.
 The member stays Broken with `MobError::MemberRegistrationRefused`, shown as
 `registration_refusal` in its status, until an explicit repair, and
 `ensure_member_live` returns that refusal without asking the hook again. The
@@ -1171,11 +1178,22 @@ that identity's next spawn goes above the recovered high-water.
 When a session's mobs end depends on what archives the session. A member
 its mob retires has its session archived by the mob, and the mobs that
 session owns (the mobs its agent created with `mob_create`, and the session's
-implicit mob with its delegates and forks) end with it at the next start of
-the host: the mob's retire archives the session and leaves its mobs to that
-start. The archive of a store-owned identity is such a retirement: each of
-the mobs its agent created is removed with its store at the host's next
-start, and unarchiving the identity does not bring them back. A session
+implicit mob with its delegates and forks) end with it, each at its own next
+load and at the latest at the next start of the host: the mob's retire
+archives the session and leaves its mobs as they are, and a mob that is
+loaded again finds its owner archived and is torn down. So such a mob lives
+while it stays loaded. A host that restores every mob at its start (the
+eager policy) loads it there. Under `OnDemand` the first lookup of the mob
+after the idle unload made it dormant loads it, and so does the host's next
+start: with the mobs whose members hold work, or in the sweep over the
+dormant stores that follows (see
+[Restoring mobs on demand](#restoring-mobs-on-demand)). Under either policy
+any other load of the mob's store by its host ends it the same way: the
+host owner's redefinition of a stopped mob (`MobMcpState::mob_redefine`)
+loads it again. The archive of a
+store-owned identity is such a retirement: each of the mobs its agent
+created is removed with its store in the same way, and unarchiving the
+identity does not bring them back. A session
 archived through a surface's own archive call (JSON-RPC
 `session/archive`, the REST and MCP archive) has its mobs destroyed at that
 call. A
@@ -1831,7 +1849,7 @@ members are not retired by this cascade. Keeping a seat does not guarantee
 that a new turn or scheduled delivery will be accepted, or that an earlier
 operation can return its result to its original recipient.
 The mobs the retired member created itself and its delegates end with its
-session, at the next start of the host.
+session: each at its next load, at the latest the next start of the host.
 
 Retiring a declared identity that its host's roster still lists does not
 remove it: the identity entry outlives the retirement, and the host's next
@@ -2283,9 +2301,19 @@ owns the default mob like every mob it hosts:
   until a later serve or a stand-down. A serve refused on its arguments (another
   mob's definition, a declaration the store does not admit) releases
   nobody. What is refused under the default mob's id (a create, a handle, a
-  destroy) is refused at once. A default mob in memory is held the same
-  way: a lookup of it waits for the launch's first serve, which creates
-  it.
+  destroy) is refused at once. An operation that holds only the id of a
+  session (a turn on it, a cold attach, a delivery addressed to it) does
+  not wait either: on a host that states that its set answers the wake of
+  a member's session (`answer_wakes_of_unserved_member_sessions`), such an
+  operation on a session whose stored member binding names the default mob
+  is refused as busy, retryably, for as long as this wait is on (a serve
+  refused on its arguments does not end it). Once the wait has ended the
+  set answers as for every other mob: a loaded mob answers for the session
+  itself, and a store the serve left quarantined refuses the operation as
+  any quarantined mob's does. A set that has stood down hosts no mob and
+  answers for no session. A default mob in memory
+  is held the same way: a lookup of it waits for the launch's first serve,
+  which creates it.
 - A store that cannot be opened or read, that holds another mob, or whose
   build the composition refuses, is quarantined under the default mob's id,
   and the serve answers the typed quarantine; the file is kept as found.
@@ -2898,7 +2926,12 @@ as what they name stays.
   through a member hosted in this process. While the mob hosts no member
   here, such a mark stands: `aborted_task_left_work`,
   `previous_attachment_cleanup`, `inputs_owed_to_no_registration`, and
-  `peer_delivery_unconfirmed` once the marked inbox is gone.
+  `peer_delivery_unconfirmed` once the marked inbox is gone. One case
+  needs no such answer: the marks of a member this mob retired end when
+  that retirement has archived the member's session, so a mob whose last
+  member was retired (a delegation's mob after its helper, for one) does
+  not keep them. A retirement that only released the member's runtime,
+  and one that has not ended, end no mark.
 
 The same answer is on the wire as `mob/standing` (`mob_standing` in the Python
 SDK, `mobStanding` in the TypeScript SDK), which needs the console owner and
@@ -2949,14 +2982,35 @@ when it could read them all (see below), answers over all of them:
   cause) and the mobs below it are quiet;
 - `busy` when one of them is busy.
 
-Two facts say which mobs are below a mob. A loaded mob records its owner:
+Three facts say which mobs are below a mob. A loaded mob records its owner:
 it is below the mob when that owner is the session of one of the mob's
-members. And every mob records, once, at its creation, the session that
+members. Every mob records, once, at its creation, the session that
 created it: a mob that is not loaded (or is being loaded, or is held) is
 below the mob when that session is the session of one of the mob's
-members. The second fact is durable and is read without loading the mob.
+members. And a mob a member created (with its own tool, or through a host
+that created it for the member, as a session's implicit delegation mob
+is) also records that member: the mob the member sat in, that mob's
+incarnation and the member's identity. A member's session is replaced
+when the member is respawned, a retired member has none, and neither the
+owner nor the creation record is written again. So where the record
+names this mob as it is now, the created mob stays below it for as long
+as it exists: found by the session that a member of that identity has
+now, at any generation, and found all the same when no such member is
+seated. A record that names an earlier incarnation of the mob's id is not
+this mob's. (A mob a respawned or retired member created lives while it
+stays loaded: it ends with the member's old session at its next load, at
+the latest the next start of the host.) The creation record is durable
+and is read without loading the mob.
 A mob below that has finished (completed or destroyed) is left out: it
 takes no more work and holds none.
+
+So the ordinary life of a worker does not leave its mob `unknown`. A
+worker that delegated once and was retired leaves the mob its delegation
+created behind; that mob is still below the worker's mob and is read
+with it: quiet, the answer is `idle` with `composed`; working, `busy`
+with `composed`. Where such a mob is not loaded it is not read, and the
+answer is `unknown` with `owned_mob_members_unread`, as for any mob below
+that was not read.
 
 The read starts from the mob's own answer, which is one of two: `unknown`
 with that one cause, or `idle`. The second matters after the mob was
@@ -3011,15 +3065,18 @@ of the mob and every wake of one of its member sessions clears; and every
 host answering the wake of a member session through its mob. The answer
 changes when that mob is loaded again and can be read, or is destroyed.
 
-What is found below a mob has three limits. A mob this host holds no
+What is found below a mob has four limits. A mob this host holds no
 record of (another host serves it, or this host has not read its stores
 yet) is not found. A mob whose creation record names no session (a host's
 own create, a create whose creator was ambiguous, a store written before
 the record existed) or cannot be read is below no mob and changes no
-other mob's answer. And a member that a session seated in a mob it
-neither owns nor created is tied to that session only by the operation
-standing under it: after the session was registered anew (the mob loaded
-again, a restart), that mob is not found from it.
+other mob's answer. A mob that a host built for a member's session, with
+no creation record that names the member, has only its owner to say whose
+it is: after that member was respawned nothing recorded says it, and the
+mob is below no mob. And a member that a session seated
+in a mob it neither owns nor created is tied to that session only by the
+operation standing under it: after the session was registered anew (the
+mob loaded again, a restart), that mob is not found from it.
 
 `MobHandle::observe_idle()` and the observation's `standing()` are
 unchanged: they give the mob's own answer.
@@ -3039,7 +3096,9 @@ what it covers in the member `covers`, always in the same words, whatever
 was read: "this mob and the mobs below it that you may view and that are
 loaded; it says nothing of any other mob below, not even whether one
 exists". An `idle` from the tool is never a statement about a mob below
-that the caller may not view or that is not loaded.
+that the caller may not view or that is not loaded. A mob whose creator
+is seated no longer is left out in the same way where the caller may not
+view it.
 
 The tool's answer has limits that follow from that rule:
 
@@ -3051,7 +3110,13 @@ The tool's answer has limits that follow from that rule:
 - A member of the asked mob itself that its host keeps from the caller
   still moves that mob's word: it is the mob the caller manages. Such a
   caller is given the mob's own admission with every seated member left
-  out, and nothing is looked for below.
+  out, and nothing is looked for below. That answer is never `idle`: an
+  `idle` of the tool is said of the mobs below its caller may view, and
+  none was read. Where the mob itself is quiet the answer is `unknown`
+  with `owned_mob_members_unread`, the same whatever is below; busy and
+  the other causes show as they are. A surface that refuses the reads
+  below a mob (its console principal is not the owner, or it is standing
+  down) answers the same way.
 - Three things of a left-out mob can still show. `unstable`: an
   observation answers it when what it read moved in every one of its
   attempts; it names nothing, and any member's activity can cause it. A
@@ -3061,30 +3126,6 @@ The tool's answer has limits that follow from that rule:
   out too until that member is seated. And an operation that nothing
   accounts for is left out beside a left-out mob, where without that mob
   it would keep the answer `unknown`.
-
-A host that shows a caller only some members of a mob cannot give that
-caller the mob's word at all: it would tell of members and mobs the
-caller is not shown. `MobMcpState::members_standing(mob_id, members)` is
-the read for such a host. It is given the members the caller may see and
-answers from those members' own sessions and nothing else: `busy` when
-one of them has work of its own (one undivided fact, with no cause or
-count), `idle` when each of them was read quiet in turn (one after
-another, not at one instant), `unknown` with `sessions_not_readable` or
-`member_work_unvalidated` when one could not be read (with no cause when
-no named member was read at all), and `members_read`,
-the number of named members that were read. A name that is no member is
-skipped and not counted. A member that a named session seated, is seating
-or is retiring is no work of that session. A member whose session the
-runtime does not hold (nothing woke it since its mob was loaded) is read
-as the mob's own observation reads such a member, from what the store
-holds for that one session and without waking it: nothing durable is
-quiet, durable work is `busy`, and a store that does not say is
-`sessions_not_readable`. So a quiet member reads the same before its mob
-is unloaded and after it is loaded again. The mob's actor is not asked,
-no other member and no mob below is read, nothing is loaded, and a mob
-that is not served answers the word the host holds for it (`dormant`,
-`held` and so on). It needs the console owner and shares the five-second
-bound.
 
 When a mob start's durable recovery fails before the actor admits a command
 (`DurabilityFailStop`), `MobHandle::status` and `MobHandle::resume` return the

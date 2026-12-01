@@ -492,6 +492,35 @@ impl IdleScanMarks {
         marks.session_mark_raised(SessionMarkKind::InputsRequeued, session_id);
     }
 
+    /// This mob's retirement of the member whose session is `session_id`
+    /// reached its terminal with that session ARCHIVED (MobMachine's
+    /// `ObserveMemberRetirementArchived` with the disposal `Archived`,
+    /// committed). No registration of the session is left to take what was
+    /// handed to it, so every mark that ends on "the runtime holds no
+    /// registration of the session" ends here: its inbox hand-over marks
+    /// and its three session marks.
+    ///
+    /// The scan ends such a mark only by asking the runtime through a comms
+    /// object (the marked one, or a member's hosted here). A mob whose last
+    /// member was retired has none to ask through, and the retired
+    /// member's own object is gone: without this, the marks of a retired
+    /// worker would stand for as long as its mob has no other member.
+    ///
+    /// Called by the actor's own step, which never runs beside the scan. A
+    /// mark raised after it is a new mark and stands by the scan's rule.
+    pub(crate) fn note_session_archived_by_retirement(&self, session_id: &SessionId) {
+        let mut marks = self.marks();
+        marks
+            .inbox_handovers
+            .retain(|mark| &mark.session_id != session_id);
+        marks.aborted_task_sessions.remove(session_id);
+        marks.previous_attachment_cleanup.remove(session_id);
+        marks.inputs_requeued.remove(session_id);
+        marks
+            .ending_read_once
+            .retain(|(_, marked)| marked != session_id);
+    }
+
     /// The remote turn loop's last scan read its store, or could not.
     pub(crate) fn set_remote_turn_scan_failed(&self, failed: bool) {
         self.remote_turn_scan_failed.store(failed, Ordering::SeqCst);

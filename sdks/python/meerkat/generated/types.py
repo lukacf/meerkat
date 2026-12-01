@@ -5503,6 +5503,34 @@ class WorkGraphEventsResponse:
 
 
 @dataclass
+class WorkGraphFeedPage:
+    """One page of the event feed
+([`WorkGraphService::events_page_in_feed`](crate::WorkGraphService::events_page_in_feed)):
+the members of the event page answer
+([`WorkGraphEventsResponse`](crate::WorkGraphEventsResponse)), with each
+event as its store recorded it. As JSON it is that answer with `actor`
+and `previous_labels` beside the members of each event, so a reader of
+the event page answer reads it as that answer."""
+    events: list[WorkGraphEventRecord]
+    event_high_water_mark: Optional[int] = None
+    next_after_seq: Optional[int] = None
+    truncated: Optional[bool] = None
+
+    @classmethod
+    def from_wire(cls, value: Any) -> "WorkGraphFeedPage":
+        """Fail-closed wire parser (K21): raises MeerkatError
+        (INVALID_RESPONSE) on missing or mistyped fields.
+        """
+        data = _expect_wire_object(value, 'WorkGraphFeedPage')
+        return cls(
+            event_high_water_mark=(_expect_wire_int(data['event_high_water_mark'], 'WorkGraphFeedPage.event_high_water_mark') if data.get('event_high_water_mark') is not None else None),
+            events=[WorkGraphEventRecord.from_wire(_item) for _item in _expect_wire_list(_require_wire_field(data, 'events', 'WorkGraphFeedPage'), 'WorkGraphFeedPage.events')],
+            next_after_seq=(_expect_wire_int(data['next_after_seq'], 'WorkGraphFeedPage.next_after_seq') if data.get('next_after_seq') is not None else None),
+            truncated=(_expect_wire_bool(data['truncated'], 'WorkGraphFeedPage.truncated') if data.get('truncated') is not None else None),
+        )
+
+
+@dataclass
 class WorkGraphIdParams:
     """Parameters identifying a single WorkGraph item by id within an optional
 realm/namespace scope (`workgraph/get`)."""
@@ -5771,6 +5799,49 @@ class WorkGraphEvent:
             payload=data.get('payload'),
             realm_id=_expect_wire_str(_require_wire_field(data, 'realm_id', 'WorkGraphEvent'), 'WorkGraphEvent.realm_id'),
             seq=(_expect_wire_int(data['seq'], 'WorkGraphEvent.seq') if data.get('seq') is not None else None),
+        )
+
+
+@dataclass
+class WorkGraphEventRecord:
+    """One event of the ledger as its store recorded it: the event itself, the
+host's key of the caller whose call wrote it, and the labels its item
+carried before it when the event changed them.
+
+[`WorkGraphEvent`] is the event; the two facts beside it are recorded by a
+store that has an attributed face
+([`WorkGraphStore::attributed`](crate::WorkGraphStore::attributed)), in
+the mutation that appends the event. As JSON a record is the event's own
+object with `actor` and `previous_labels` beside the event's members,
+each left out when it is not recorded."""
+    at: str
+    kind: WorkGraphEventKind
+    namespace: str
+    realm_id: str
+    actor: Optional[WorkOwnerKey] = None
+    facts: Optional[list[Any]] = None
+    item_id: Optional[str] = None
+    payload: Optional[Any] = None
+    previous_labels: Optional[list[str]] = None
+    seq: Optional[int] = None
+
+    @classmethod
+    def from_wire(cls, value: Any) -> "WorkGraphEventRecord":
+        """Fail-closed wire parser (K21): raises MeerkatError
+        (INVALID_RESPONSE) on missing or mistyped fields.
+        """
+        data = _expect_wire_object(value, 'WorkGraphEventRecord')
+        return cls(
+            actor=(WorkOwnerKey.from_wire(data['actor']) if data.get('actor') is not None else None),
+            at=_expect_wire_str(_require_wire_field(data, 'at', 'WorkGraphEventRecord'), 'WorkGraphEventRecord.at'),
+            facts=(list(_expect_wire_list(data['facts'], 'WorkGraphEventRecord.facts')) if data.get('facts') is not None else None),
+            item_id=(_expect_wire_str(data['item_id'], 'WorkGraphEventRecord.item_id') if data.get('item_id') is not None else None),
+            kind=parse_work_graph_event_kind(_require_wire_field(data, 'kind', 'WorkGraphEventRecord')),
+            namespace=_expect_wire_str(_require_wire_field(data, 'namespace', 'WorkGraphEventRecord'), 'WorkGraphEventRecord.namespace'),
+            payload=data.get('payload'),
+            previous_labels=([_expect_wire_str(_item, 'WorkGraphEventRecord.previous_labels[]') for _item in _expect_wire_list(data['previous_labels'], 'WorkGraphEventRecord.previous_labels')] if data.get('previous_labels') is not None else None),
+            realm_id=_expect_wire_str(_require_wire_field(data, 'realm_id', 'WorkGraphEventRecord'), 'WorkGraphEventRecord.realm_id'),
+            seq=(_expect_wire_int(data['seq'], 'WorkGraphEventRecord.seq') if data.get('seq') is not None else None),
         )
 
 

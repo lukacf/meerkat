@@ -581,6 +581,83 @@ async fn a_second_mobs_identity_records_are_kept_under_its_own_mob_id() {
     shut_down(&host, &[&second_id]).await;
 }
 
+/// A mob the mob set manages when a private-owner record's seed runs has
+/// its private members read by that seed: a record that built none of them
+/// reads the mob's spawn log from the handle the set holds for it. The seed
+/// takes that handle from the set's own view of the mobs it manages, so the
+/// mob stays as it was: managed before the seed and after it.
+#[tokio::test]
+async fn a_mob_the_set_manages_when_the_seed_runs_has_its_private_members_read() {
+    const OWNER: &str = "console-caller:v1:aa";
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (host, _sessions) = launch(&temp, definition("host")).await;
+    let second_id = second_mob(&host, definition("second")).await;
+    let second = set_of(&host)
+        .handle_for(&second_id)
+        .await
+        .expect("the set serves the second mob");
+    let seated = Box::pin(
+        second.spawn_spec(
+            SpawnMemberSpec::new("worker", "side").with_labels(BTreeMap::from([(
+                crate::access::PRIVATE_TO_LABEL.to_string(),
+                OWNER.to_string(),
+            )])),
+        ),
+    )
+    .await;
+    assert!(
+        seated.is_ok(),
+        "a private member of the second mob: {:?}",
+        seated.as_ref().err()
+    );
+    let managed_before: Vec<_> = set_of(&host)
+        .mob_handles_snapshot()
+        .await
+        .expect("the set's handles")
+        .into_iter()
+        .map(|(mob_id, _)| mob_id)
+        .collect();
+    assert!(
+        managed_before.contains(&second_id),
+        "the set manages the second mob when the seed runs: {managed_before:?}"
+    );
+
+    // A record that builds no member, over the launch's mob set: its seed
+    // is the first reading it makes of the mob.
+    let record = crate::private_owners::PrivateOwners::default();
+    record.bind_child_mobs(&set_of(&host));
+    assert_eq!(
+        record.owner_of(second_id.as_str(), "side"),
+        None,
+        "the record did not build the member and has read nothing yet"
+    );
+    let default_handle = host.mob_handle();
+    for _ in 0..200 {
+        if record.seeded(&default_handle).await.landed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(record.landed(), "the record's seed landed");
+    assert_eq!(
+        record.owner_of(second_id.as_str(), "side").as_deref(),
+        Some(OWNER),
+        "the seed read the private member of a mob the set managed when it ran"
+    );
+    let managed_after: Vec<_> = set_of(&host)
+        .mob_handles_snapshot()
+        .await
+        .expect("the set's handles")
+        .into_iter()
+        .map(|(mob_id, _)| mob_id)
+        .collect();
+    assert_eq!(
+        managed_after, managed_before,
+        "the seed changed nothing of what the set manages"
+    );
+    shut_down(&host, &[&second_id]).await;
+}
+
 /// A mob the mob set came to manage after a private-owner record's seed
 /// landed has its private members read: a record that built none of them
 /// reads the mob's spawn log when it reads the mobs its set manages again.

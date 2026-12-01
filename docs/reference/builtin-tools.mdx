@@ -966,7 +966,7 @@ MCP), and `MobHandle::retire` itself, which Meta's retire paths and idle
 sweep use. A descendant forked while its subtree is being retired is retired
 with it.
 The mobs the retired member created itself and its delegates end with its
-session, at the next start of the host.
+session: each at its next load, at the latest the next start of the host.
 
 A child whose own turn fails is retired automatically. A child whose turn
 completes stays seated, for inspection or further work, until its forker
@@ -1254,6 +1254,30 @@ jobs, and a session revived after its archive comes back with them
 cancelled. A command that has to outlive the session that starts it does not
 belong in a background job of that session.
 
+After a restart the session does not have to call a shell job tool to learn
+that a job was lost. Its next model call finds the job: the job ends as
+`worker_lost`, and the request of that call carries the end as a background
+job notice (a failed job, `non-resumable shell worker was lost`), once, with
+one `background_job_completed` event. The end starts no run of its own. A job
+is found once its lease has run out. A running job renews its lease every 10
+seconds, each time to its `timeout_secs` plus 60 seconds from then: with the
+default timeout of 30 seconds a lost job is found by a model call more than
+90 seconds after the host died, and a job started with a timeout of N seconds
+by one more than N plus 60 seconds after. A model call before that leaves the
+job as running and reads again once the lease has ended. Two edges:
+
+- A run that a restart resumes at its tool round is told at its next model
+  call, not before the round's calls are answered.
+- If the store cannot be read at a model call, the call goes out without the
+  notice, a warning is logged, and the next model call reads again.
+
+Only a model call finds a lost job this way. An agent's build polls the same
+tools while it waits for its MCP servers, before the agent exists; that poll
+leaves the job as running, and the session's first model call finds it.
+
+A model call runs no recorded monitor again and ends none; that stays with
+the session's next shell job call (see the `monitor_start` entry below).
+
 ### Timeout hierarchy
 
 Tool execution has layered deadlines; the narrowest applicable layer wins.
@@ -1478,8 +1502,10 @@ must implement the corresponding idempotency/checkpoint behavior.
   `checkpoint_resumable` one that recorded a checkpoint, is run again after a
   restart lost its worker, at the session's next shell job call (a
   `background` `shell` command, `shell_jobs`, `shell_job_status`,
-  `shell_job_cancel` or `monitor_start`). A background `shell` command is
-  never run again; it ends as `worker_lost`.
+  `shell_job_cancel` or `monitor_start`). A model call alone does not run it
+  again and does not end it. A background `shell` command is never run again;
+  it ends as `worker_lost`, which the session's next model call finds (see
+  above).
 - It counts against the shell family's limit of concurrent processes, and
   its lifetime is its `timeout_secs`.
 

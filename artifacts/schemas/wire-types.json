@@ -228016,6 +228016,240 @@
     "title": "WorkGraphEventsResponse",
     "type": "object"
   },
+  "WorkGraphFeedPage": {
+    "$defs": {
+      "WorkGraphEventKind": {
+        "enum": [
+          "created",
+          "updated",
+          "readiness_observed",
+          "claimed",
+          "released",
+          "blocked",
+          "closed",
+          "linked",
+          "evidence_added",
+          "attention_created",
+          "attention_updated",
+          "execution_bound",
+          "execution_transitioned"
+        ],
+        "type": "string"
+      },
+      "WorkGraphEventRecord": {
+        "description": "One event of the ledger as its store recorded it: the event itself, the\nhost's key of the caller whose call wrote it, and the labels its item\ncarried before it when the event changed them.\n\n[`WorkGraphEvent`] is the event; the two facts beside it are recorded by a\nstore that has an attributed face\n([`WorkGraphStore::attributed`](crate::WorkGraphStore::attributed)), in\nthe mutation that appends the event. As JSON a record is the event's own\nobject with `actor` and `previous_labels` beside the event's members,\neach left out when it is not recorded.",
+        "properties": {
+          "actor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkOwnerKey"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The host's key of the caller whose call wrote this event: a mob\nmember's key for a member's session, a session key for a session that\nis no member's. It comes from the caller the host bound to the\nwriting service, never from a request. Absent on an event written\nwith no caller bound, on every event an earlier release wrote and on\nevery event of a store with no attributed face: such an event is\nnobody's own."
+          },
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "facts": {
+            "description": "Facts atomically observed by this mutation. A fact is never appended by\na read-only query or by an observability projection after commit.",
+            "items": {
+              "$ref": "#/$defs/WorkGraphFact"
+            },
+            "type": "array"
+          },
+          "item_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkGraphEventKind"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "payload": true,
+          "previous_labels": {
+            "description": "The labels the item carried before this event, on an event that\nchanged them; the labels after it are those of the item in the\nevent's payload. Absent on an event that changed no label and on\nevery event an earlier release wrote. A label feed keeps an event\nwhose item carried the asked labels before it or after it, so the\nevent that takes a label off an item is still in that label's feed.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ],
+            "uniqueItems": true
+          },
+          "realm_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "realm_id",
+          "namespace",
+          "kind",
+          "at"
+        ],
+        "type": "object"
+      },
+      "WorkGraphFact": {
+        "description": "Typed transition facts recorded by the same durable commit as the mutation\nthat first observes them. These are ledger facts, not wake instructions.\nSchedule may cause an observing mutation, but WorkGraph never owns a timer.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "item_id": {
+                "type": "string"
+              },
+              "item_revision": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "item_ready",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "item_id",
+              "item_revision"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "expired_owner": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              },
+              "item_id": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "lease_expired",
+                "type": "string"
+              },
+              "lease_expires_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "observed_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "item_id",
+              "expired_owner",
+              "lease_expires_at",
+              "observed_at"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "namespace_terminal",
+                "type": "string"
+              },
+              "namespace": {
+                "type": "string"
+              },
+              "observed_at": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "namespace",
+              "observed_at"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "One page of the event feed\n([`WorkGraphService::events_page_in_feed`](crate::WorkGraphService::events_page_in_feed)):\nthe members of the event page answer\n([`WorkGraphEventsResponse`](crate::WorkGraphEventsResponse)), with each\nevent as its store recorded it. As JSON it is that answer with `actor`\nand `previous_labels` beside the members of each event, so a reader of\nthe event page answer reads it as that answer.",
+    "properties": {
+      "event_high_water_mark": {
+        "description": "The ledger's highest sequence in the namespace at this read, internal\nexecution events included. Absent when the ledger is empty.",
+        "format": "int64",
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "events": {
+        "items": {
+          "$ref": "#/$defs/WorkGraphEventRecord"
+        },
+        "type": "array"
+      },
+      "next_after_seq": {
+        "description": "Pass back as `after_seq` for the next page: the `seq` of the last\nevent returned. Present exactly when `truncated` is true, except on a\n`limit: 0` page.",
+        "format": "int64",
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "truncated": {
+        "description": "Matching events exist after the last event returned. Absent only from\na server that predates the field, which does not mean the page is\ncomplete.",
+        "type": [
+          "boolean",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "events"
+    ],
+    "title": "WorkGraphFeedPage",
+    "type": "object"
+  },
   "WorkGraphItemsResponse": {
     "$defs": {
       "WorkItem": {

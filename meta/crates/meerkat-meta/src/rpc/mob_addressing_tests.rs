@@ -523,6 +523,7 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
     ("meta/mob_labels/delete", true, true, UnknownMob::Foreign),
     ("meta/mob_labels/get", true, true, UnknownMob::Foreign),
     ("meta/mob_labels/set", true, true, UnknownMob::Foreign),
+    ("meta/mob_status", false, true, UnknownMob::Foreign),
     (
         "meta/mobpacks/apply_operation",
         true,
@@ -1746,6 +1747,7 @@ const CONSOLE_METHODS_THAT_SERVE_ONE_MOB: &[&str] = &[
     "meta/mob_labels/delete",
     "meta/mob_labels/get",
     "meta/mob_labels/set",
+    "meta/mob_status",
     "meta/reconcile_edges",
     "meta/reload_member",
     "meta/reset",

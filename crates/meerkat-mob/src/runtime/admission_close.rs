@@ -742,13 +742,6 @@ impl MobIdleObservation {
         self.unread.owned_mob_members_unread = self.unread.owned_mob_members_unread.min(kept);
         self
     }
-
-    /// [`Self::standing`] of [`Self::without_seated_members`] with nothing
-    /// kept: the second word of the observation, the mob's own admission
-    /// with every member its members seat left out.
-    pub fn standing_without_seated_members(&self) -> MobStanding {
-        self.without_seated_members(0).standing()
-    }
 }
 
 /// Owner presence and the Closing state of one mob, shared by its handles and

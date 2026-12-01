@@ -1705,6 +1705,17 @@ impl CoreCommsRuntime for CommsRuntime {
         })
     }
 
+    async fn peer_ingress_inbox_snapshot(
+        &self,
+    ) -> Result<meerkat_core::PeerIngressInboxSnapshot, meerkat_core::CommsCapabilityError> {
+        let inbox = self.inbox.lock().await;
+        inbox.classified_inbox_snapshot().ok_or_else(|| {
+            meerkat_core::CommsCapabilityError::Unsupported(
+                "peer_ingress_inbox_snapshot: classified inbox not initialized".to_string(),
+            )
+        })
+    }
+
     async fn peer_ingress_runtime_snapshot(
         &self,
     ) -> Result<meerkat_core::PeerIngressRuntimeSnapshot, meerkat_core::CommsCapabilityError> {
@@ -3328,6 +3339,18 @@ impl CommsRuntime {
                     park_bound.as_secs_f64()
                 ),
             }),
+            // Larger than one frame of the stream transport, judged before
+            // any connection: nothing was sent, so this is not an ambiguous
+            // delivery.
+            Err(crate::router::SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
+            }) => Err(SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
+            }),
             Err(
                 error @ (crate::router::SendError::Transport(_) | crate::router::SendError::Io(_)),
             ) => Err(SendError::AmbiguousDelivery {
@@ -4834,6 +4857,15 @@ async fn spawn_plain_uds_listener(
 mod tests {
     use super::*;
     use crate::classify::test_support;
+
+    #[cfg(feature = "workspace-tests")]
+    #[path = "inbox_read_rows.rs"]
+    mod inbox_read_rows;
+    // What a send answers when the message is larger than the stream
+    // transport carries.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "send_size_tests.rs"]
+    mod send_size_tests;
 
     async fn snapshot_runtime_candidates(
         runtime: &CommsRuntime,

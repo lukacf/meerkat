@@ -326,17 +326,23 @@ their members account for exactly what the mob did not match; otherwise the
 answer is `unknown` with that cause and no `composed`. The mobs below are
 found also after the mob was unloaded and loaded again, or the host
 restarted (its own observation then reads `idle`): every mob records the
-session that created it, read without loading the mob. A mob below that is
+session that created it, read without loading the mob. A mob a member
+created (its implicit delegation mob included) also records that member
+(its mob, that mob's incarnation, its identity), so it stays below the mob
+its creator sat in for as long as it exists: after the member was respawned
+onto a new session, and after it was retired. A worker that delegated once
+and was retired therefore leaves its mob `idle` (with `composed`) once the
+mob it left behind is quiet, not `unknown`. A mob below that is
 not loaded is not called quiet, so the answer stays `unknown` with the cause
 until it is loaded again or destroyed; a mob that reads `idle` with no mob
 found below it answers a plain `idle`. The `standing` of `mob_list_members`
 is the same read as far as its caller's view goes: a mob below that the
 caller does not manage, whose host keeps a member from the caller's member
 tools, or that is not loaded is left out as if it were absent, and every
-such `standing` carries `covers`, which says so. A host that shows a caller
-only some members of a mob asks `MobMcpState::members_standing(mob_id,
-members)` instead: `busy`, `idle` or `unknown` from those members' own
-sessions alone.
+such `standing` carries `covers`, which says so. Where nothing below can be
+looked at for the caller (a member of the asked mob is kept from it, or the
+host refuses the read) the tool never says `idle`: a quiet mob then reads
+`unknown` with `owned_mob_members_unread`.
 `MobMcpState::mob_inventory` reads the managed, held and quarantined
 mobs in one read (each id in exactly one), and `quarantined_mobs` and
 `held_child_mobs` fail rather than answer empty when the restore fails. A

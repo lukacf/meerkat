@@ -1021,7 +1021,10 @@ fn schedule_id_param(params: &Value) -> Result<ScheduleId, JsonRpcError> {
 
 /// Write `request` to the schedule at `expected`, the revision the call
 /// read. A schedule that moved on meanwhile is answered as a conflict and
-/// left as it is: a write never overwrites a change it did not see.
+/// left as it is: a write never overwrites a change it did not see. So is a
+/// write the store refuses because another writer committed between the
+/// service's read and its commit, whether or not that change was a new
+/// revision.
 pub(super) async fn update_at(
     service: &ScheduleService,
     schedule_id: &ScheduleId,
@@ -1042,6 +1045,17 @@ pub(super) async fn update_at(
                     Err(revision_conflict(expected, now.revision))
                 }
                 _ => Err(schedule_error(error)),
+            }
+        }
+        // The store refuses a write made from a schedule that another
+        // writer has written since the service read it, and writes nothing
+        // of it: the schedule changed meanwhile, at the revision it is at
+        // now, which is the one the call read when that change was no new
+        // revision.
+        Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(_))) => {
+            match service.get(schedule_id).await {
+                Ok(now) => Err(revision_conflict(expected, now.revision)),
+                Err(error) => Err(schedule_error(error)),
             }
         }
         Err(error) => Err(schedule_error(error)),

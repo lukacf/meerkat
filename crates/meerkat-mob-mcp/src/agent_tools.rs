@@ -4639,7 +4639,13 @@ fn build_tool_defs_with_profile_support(
              that is not loaded. If a member of this mob itself is kept from your member \
              tools, or this host cannot look below the mob for you, nothing below is read \
              and the answer is never idle: where the mob itself is quiet it is unknown \
-             with that cause. \
+             with that cause. A mob that a member of this mob created and that still \
+             exists after that member was retired has no member to answer for it: while \
+             you may view such a mob, the answer is unknown with the cause \
+             created_mob_creator_not_seated and names it in \
+             `mobs_without_seated_creator` (finish or destroy that mob, or seat a member \
+             of the same name again); a mob of that kind you may not view is left out \
+             like any other. \
              Asking costs the mob one step of its own work loop, in which it reads its \
              members, so ask when you need the answer, not on every list. Without manage \
              scope the result has no `standing`, asked or not: you are told about your own \

@@ -592,7 +592,10 @@ Lifecycle and identity:
   `owned_mob_members_unread` or `idle`; that answer carries `composed` (the mob's own
   `own_standing` and `own_causes`), still the mob's own `counts`, and no `causes` of its
   own. Otherwise, and without `composed`, the answer is the mob's own, or `unknown` with
-  `owned_mob_members_unread` where a mob below could not be read (not loaded, for one)
+  `owned_mob_members_unread` where a mob below could not be read (not loaded, for one);
+  a mob one of its members created that still exists while its creator is seated no
+  longer keeps the answer `unknown` with `created_mob_creator_not_seated`, the ids in
+  `mobs_without_seated_creator`
 - `mob/members`, `mob/list_members_matching`, `mob/member_status`
 - `mob/spawn`, `mob/spawn_many`, `mob/spawn_helper`, `mob/fork_helper`
 - `mob/ensure_member`, `mob/reconcile`

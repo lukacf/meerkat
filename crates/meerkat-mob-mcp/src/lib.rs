@@ -640,15 +640,18 @@ pub const MOB_STANDING_ANSWER_BOUND: std::time::Duration = std::time::Duration::
 /// so that a tool result and a wire answer say the same. The words are the
 /// wire's ([`wire_mob_standing`]); the sentence is for a reader. `idle` is
 /// said only where the observation itself says idle: a quiet running mob
-/// whose evidence was not all read reads `unknown` with each cause. Two
-/// answers are not the mob's own observation, both given by the surface
+/// whose evidence was not all read reads `unknown` with each cause. Three
+/// answers are not the mob's own observation, all given by the surface
 /// that hosts the mob after it read the mobs below it
 /// ([`MobMcpState::mob_standing`]): a composed `idle` or `busy`, which
-/// carries `composed`; and `unknown` with the cause
+/// carries `composed`; `unknown` with the cause
 /// `owned_mob_members_unread` in place of an own `idle`, when a mob one of
 /// its members created was found and could not be read with it, in the
 /// words the mob's own observation uses while a session of it holds a
-/// member of that mob.
+/// member of that mob; and `unknown` with the cause
+/// `created_mob_creator_not_seated`, with `mobs_without_seated_creator`,
+/// while a mob one of its members created still exists and that member is
+/// seated no longer.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct MobStandingView {
@@ -676,6 +679,13 @@ pub struct MobStandingView {
     /// beside every other answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub composed: Option<meerkat_contracts::WireMobStandingComposed>,
+    /// Beside the cause `created_mob_creator_not_seated`: the ids of the
+    /// mobs that a member of this mob created, that still exist unfinished,
+    /// and whose creator is seated in this mob no longer. Only mobs the
+    /// caller may view are named; empty, and left out, beside every other
+    /// answer.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mobs_without_seated_creator: Vec<String>,
     /// The same answer as one sentence.
     pub sentence: String,
 }
@@ -688,6 +698,8 @@ struct MobStandingWords {
     counts: Option<meerkat_contracts::WireMobStandingCounts>,
     /// The mark of a composed answer: see [`Self::composed`].
     composed: Option<meerkat_contracts::WireMobStandingComposed>,
+    /// See [`Self::beside_mobs_without_seated_creator`].
+    mobs_without_seated_creator: Vec<String>,
 }
 
 impl MobStandingWords {
@@ -698,6 +710,7 @@ impl MobStandingWords {
             causes: Vec::new(),
             counts: None,
             composed: None,
+            mobs_without_seated_creator: Vec::new(),
         }
     }
 
@@ -710,6 +723,7 @@ impl MobStandingWords {
             causes: vec![cause],
             counts: None,
             composed: None,
+            mobs_without_seated_creator: Vec::new(),
         }
     }
 
@@ -813,6 +827,7 @@ impl MobStandingWords {
                 foreground_owners: count(observation.busy.foreground_owners),
             }),
             composed: None,
+            mobs_without_seated_creator: Vec::new(),
         }
     }
 
@@ -843,6 +858,7 @@ impl MobStandingWords {
                 own_standing: own.standing,
                 own_causes: own.causes,
             }),
+            mobs_without_seated_creator: Vec::new(),
         }
     }
 
@@ -861,6 +877,27 @@ impl MobStandingWords {
             causes: vec![meerkat_contracts::WireMobUnknownCause::OwnedMobMembersUnread],
             ..Self::of_observation(observation)
         }
+    }
+
+    /// These words, said of a mob below which `mobs` were found: each was
+    /// created by a member of the mob, still exists unfinished, and its
+    /// creator is seated in the mob no longer
+    /// ([`MobMcpState::mob_standing`]). Such a mob hangs under the mob and
+    /// under no member of it, and nothing reads it together with the mob:
+    /// in place of `idle`, and beside the causes of an `unknown`, the
+    /// answer is `unknown` with the cause `created_mob_creator_not_seated`
+    /// and the ids of those mobs. Words that are neither `idle` nor
+    /// `unknown` stay as they are, and so do all words when `mobs` is
+    /// empty.
+    fn beside_mobs_without_seated_creator(mut self, mobs: Vec<MobId>) -> Self {
+        use meerkat_contracts::{WireMobStanding as Word, WireMobUnknownCause as Cause};
+        if mobs.is_empty() || !matches!(self.standing, Word::Idle | Word::Unknown) {
+            return self;
+        }
+        self.standing = Word::Unknown;
+        self.causes.push(Cause::CreatedMobCreatorNotSeated);
+        self.mobs_without_seated_creator = mobs.iter().map(ToString::to_string).collect();
+        self
     }
 
     /// The same answer as one sentence.
@@ -936,6 +973,29 @@ impl MobStandingWords {
                 "This read cannot say where the mob stands: treat it as unknown, not as idle."
                     .to_string()
             }
+            Word::Unknown if self.causes.contains(&Cause::CreatedMobCreatorNotSeated) => {
+                let others: Vec<&str> = self
+                    .causes
+                    .iter()
+                    .filter(|cause| **cause != Cause::CreatedMobCreatorNotSeated)
+                    .map(|cause| cause.as_str())
+                    .collect();
+                let else_unread = if others.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " What else it could not read or validate: {}.",
+                        others.join(", ")
+                    )
+                };
+                format!(
+                    "A mob that a member of this mob created still exists, and the member that \
+                     created it is seated in this mob no longer ({}). This read does not read \
+                     such a mob together with this one: treat this mob as unknown, not as \
+                     idle.{else_unread}",
+                    self.mobs_without_seated_creator.join(", ")
+                )
+            }
             Word::Unknown => {
                 let causes: Vec<&str> = self.causes.iter().map(|cause| cause.as_str()).collect();
                 format!(
@@ -990,6 +1050,7 @@ impl MobStandingWords {
             causes: self.causes,
             counts: self.counts,
             composed: self.composed,
+            mobs_without_seated_creator: self.mobs_without_seated_creator,
         }
     }
 
@@ -1001,6 +1062,7 @@ impl MobStandingWords {
             causes: self.causes,
             counts: self.counts,
             composed: self.composed,
+            mobs_without_seated_creator: self.mobs_without_seated_creator,
         }
     }
 }

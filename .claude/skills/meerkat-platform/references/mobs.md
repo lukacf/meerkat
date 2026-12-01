@@ -326,7 +326,14 @@ their members account for exactly what the mob did not match; otherwise the
 answer is `unknown` with that cause and no `composed`. The mobs below are
 found also after the mob was unloaded and loaded again, or the host
 restarted (its own observation then reads `idle`): every mob records the
-session that created it, read without loading the mob. A mob below that is
+session that created it, read without loading the mob. A mob a member
+created also records that member (its mob, that mob's incarnation, its
+identity), so it stays below its creator after the member was respawned onto
+a new session. Once the creator is retired and no member of that identity is
+seated, the mob it sat in answers `unknown` with
+`created_mob_creator_not_seated` (ids in `mobs_without_seated_creator`) for
+as long as the created mob exists unfinished: nothing reads a mob that hangs
+under no member. A mob below that is
 not loaded is not called quiet, so the answer stays `unknown` with the cause
 until it is loaded again or destroyed; a mob that reads `idle` with no mob
 found below it answers a plain `idle`. The `standing` of `mob_list_members`

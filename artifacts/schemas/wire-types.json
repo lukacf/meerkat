@@ -148329,6 +148329,11 @@
             "type": "string"
           },
           {
+            "const": "created_mob_creator_not_seated",
+            "description": "A mob that a member of this mob created still exists, and the\nmember that created it is seated in this mob no longer: no\nseated member answers for it. Nothing went unread; the mob\nbelow has nobody of this mob standing over it. The answer names\neach such mob in `mobs_without_seated_creator`. Said by a\nsurface that reads the mobs below a mob (`mob/standing`, an\nagent tool's standing), never by the mob's own observation.",
+            "type": "string"
+          },
+          {
             "const": "observation_timed_out",
             "description": "The mob's actor did not answer the observation within the\nsurface's bound: it may be inside a long command.",
             "type": "string"
@@ -148385,6 +148390,13 @@
       },
       "mob_id": {
         "type": "string"
+      },
+      "mobs_without_seated_creator": {
+        "description": "With the cause `created_mob_creator_not_seated`: the ids of the mobs\nthat a member of this mob created and whose creator is seated in\nthis mob no longer, as far as the caller may be told of them. Empty\nand left out otherwise. A reader that does not know this member\nreads the answer without it.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
       },
       "reason": {
         "anyOf": [
@@ -208627,6 +208639,11 @@
             "type": "string"
           },
           {
+            "const": "created_mob_creator_not_seated",
+            "description": "A mob that a member of this mob created still exists, and the\nmember that created it is seated in this mob no longer: no\nseated member answers for it. Nothing went unread; the mob\nbelow has nobody of this mob standing over it. The answer names\neach such mob in `mobs_without_seated_creator`. Said by a\nsurface that reads the mobs below a mob (`mob/standing`, an\nagent tool's standing), never by the mob's own observation.",
+            "type": "string"
+          },
+          {
             "const": "observation_timed_out",
             "description": "The mob's actor did not answer the observation within the\nsurface's bound: it may be inside a long command.",
             "type": "string"
@@ -209069,6 +209086,11 @@
       {
         "const": "member_operation_missing",
         "description": "The mob holds a member as seated whose operation its owner's\nregistry does not hold as running or in flight.",
+        "type": "string"
+      },
+      {
+        "const": "created_mob_creator_not_seated",
+        "description": "A mob that a member of this mob created still exists, and the\nmember that created it is seated in this mob no longer: no\nseated member answers for it. Nothing went unread; the mob\nbelow has nobody of this mob standing over it. The answer names\neach such mob in `mobs_without_seated_creator`. Said by a\nsurface that reads the mobs below a mob (`mob/standing`, an\nagent tool's standing), never by the mob's own observation.",
         "type": "string"
       },
       {

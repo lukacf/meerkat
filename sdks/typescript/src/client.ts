@@ -3209,7 +3209,11 @@ export class MeerkatClient {
    * exception: `"unknown"` with `"owned_mob_members_unread"` is also the
    * host's word when the mob by itself reads idle and a mob one of its
    * members created could not be read with it (it is not loaded, for
-   * one). Read the causes of
+   * one). A mob that one of the mob's members created, that still exists,
+   * and whose creator is seated in the mob no longer keeps the answer
+   * `"unknown"` with the cause `"created_mob_creator_not_seated"`, and
+   * `mobs_without_seated_creator` holds the ids of those mobs. Read the
+   * causes of
    * an answer from its own `causes`: a composed answer has none, and
    * `composed.own_causes` are what the mob said by itself, not a reason why
    * the answer is unknown. The three vocabularies may grow: a word this SDK

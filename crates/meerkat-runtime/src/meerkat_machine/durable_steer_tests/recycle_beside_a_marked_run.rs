@@ -12,6 +12,8 @@
 //! on is reconstructed in one test process.
 
 use super::*;
+use crate::SessionServiceRuntimeExt as _;
+use meerkat_core::lifecycle::RuntimeExecutionKind;
 
 /// What a durable run's round commit leaves in the store: a committed base
 /// and the run's provisional tail, whose cursor binds `bound`.
@@ -257,4 +259,344 @@ async fn recycle_with_no_marked_run_and_an_attached_executor_is_taken() {
     rig.script.step(RunnerStep::Finish);
     rig.wait_for_phase(&batch, InputLifecycleState::Consumed)
         .await;
+}
+
+// What a recycle asked for beside a marked run leaves of the run's input,
+// and what runs afterwards. The three scenes below were first read on the
+// code that took such a recycle.
+
+/// An input's phase and the run it is bound to.
+type Seed = (InputLifecycleState, Option<RunId>);
+
+/// A run of one durable steer whose process died at a committed round, and
+/// the next process's registration of the session, with no executor yet.
+struct KeptSteerRun {
+    store: Arc<dyn crate::store::RuntimeStore>,
+    next: Arc<MeerkatMachine>,
+    session_id: SessionId,
+    run: RunId,
+    steer: InputId,
+}
+
+/// Register `session_id` on a new machine over `store`, as a process does at
+/// its start.
+async fn register_on_a_new_machine(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    session_id: &SessionId,
+) -> Arc<MeerkatMachine> {
+    let next = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(store)).expect("persistent machine"),
+    );
+    let _bindings = next
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("prepare generated runtime bindings");
+    next
+}
+
+async fn a_run_of_one_durable_steer_kept_at_the_next_registration() -> KeptSteerRun {
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let crashed = DurableSteerRig::persistent(Arc::clone(&store)).await;
+    let session_id = crashed.session_id.clone();
+    let steer = peer_steer("a word from the peer");
+    let steer_id = steer.id().clone();
+    crashed.admit(steer).await;
+    crashed.wait_for_apply_calls(1).await;
+    let run = crashed
+        .script
+        .active_run
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("active run");
+    stand_resumable_run_tail(&store, &session_id, &run, std::slice::from_ref(&steer_id)).await;
+    // The first runtime is never driven again, as when its process dies with
+    // the run open.
+    std::mem::forget(crashed);
+    let next = register_on_a_new_machine(&store, &session_id).await;
+    assert_eq!(
+        next.resumable_run_id(&session_id).await,
+        Some(run.clone()),
+        "the next registration marks the run resumable"
+    );
+    KeptSteerRun {
+        store,
+        next,
+        session_id,
+        run,
+        steer: steer_id,
+    }
+}
+
+/// What the store holds for `input_id`.
+async fn stored_seed(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    session_id: &SessionId,
+    input_id: &InputId,
+) -> Option<Seed> {
+    store
+        .load_input_state(&MeerkatMachine::logical_runtime_id(session_id), input_id)
+        .await
+        .expect("the input's stored row reads")
+        .map(|stored| (stored.seed.phase, stored.seed.last_run_id))
+}
+
+/// What a status read answers for `input_id`.
+async fn live_seed(
+    machine: &MeerkatMachine,
+    session_id: &SessionId,
+    input_id: &InputId,
+) -> Option<Seed> {
+    machine
+        .input_state(session_id, input_id)
+        .await
+        .expect("the status read answers")
+        .map(|stored| (stored.seed.phase, stored.seed.last_run_id))
+}
+
+/// How the start's tail recovery answers under the session's hosting claim.
+async fn hosted_tail_recovery(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    machine: &Arc<MeerkatMachine>,
+    session_id: &SessionId,
+) -> &'static str {
+    let claim = machine
+        .hosting_authority()
+        .grant(session_id)
+        .expect("this owner hosts the session");
+    let (outcome, _) = crate::recovery::recover_durable_tail_under_hosting_claim(
+        store.as_ref(),
+        session_id,
+        machine,
+        &claim,
+        crate::recovery::DurableTailDriveRole::Host,
+    )
+    .await
+    .expect("the start's tail recovery answers");
+    match outcome {
+        crate::recovery::DurableTailRecoveryOutcome::Committed { .. } => "committed",
+        crate::recovery::DurableTailRecoveryOutcome::AlreadyAligned { .. } => "already aligned",
+        crate::recovery::DurableTailRecoveryOutcome::Held => "held",
+        crate::recovery::DurableTailRecoveryOutcome::Refused => "refused",
+        crate::recovery::DurableTailRecoveryOutcome::Continue { .. } => "continue",
+    }
+}
+
+/// Each run the executor was asked for: whether it was asked as a resumed
+/// run, and its inputs.
+fn asked_runs(rig: &DurableSteerRig) -> Vec<(bool, Vec<InputId>)> {
+    rig.script
+        .primitive_metadata()
+        .into_iter()
+        .map(|(inputs, metadata)| {
+            (
+                metadata.and_then(|metadata| metadata.execution_kind)
+                    == Some(RuntimeExecutionKind::ResumeRun),
+                inputs,
+            )
+        })
+        .collect()
+}
+
+/// Whether the executor was asked for `applies` runs within `seconds`.
+async fn asked_within(rig: &DurableSteerRig, applies: usize, seconds: u64) -> bool {
+    let mut observable = rig.script.applies_observable.subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(seconds),
+        observable.wait_for(|seen| *seen >= applies),
+    )
+    .await
+    .is_ok()
+}
+
+/// What is read after a recycle was asked for beside a marked run.
+#[derive(Debug, PartialEq, Eq)]
+struct AfterTheRecycleWasAsked {
+    /// Whether the recycle was taken.
+    recycle_taken: bool,
+    /// The run the machine keeps marked resumable.
+    marked_run: Option<RunId>,
+    /// What a status read answers for the run's input, and what the store
+    /// holds for it.
+    live: Option<Seed>,
+    stored: Option<Seed>,
+    /// How the start's tail recovery answers.
+    tail_recovery: &'static str,
+    /// Whether the executor was asked for a run within five seconds of its
+    /// attachment, and the runs it was asked for.
+    asked: bool,
+    runs: Vec<(bool, Vec<InputId>)>,
+}
+
+/// A recycle asked for beside a marked run leaves the run's input as the
+/// store holds it: a status read and the stored row both answer the input
+/// staged and bound to the run, the run stays marked, the start's tail
+/// recovery continues it, and once an executor attaches the run is asked
+/// for again, as a resumed run, with its own input.
+///
+/// When such a recycle was taken, the status read answered the input queued
+/// while its stored row stayed staged and bound, and the executor was asked
+/// for nothing.
+#[tokio::test]
+async fn a_recycle_asked_beside_a_marked_run_leaves_its_input_bound_and_the_run_resumes() {
+    let kept = a_run_of_one_durable_steer_kept_at_the_next_registration().await;
+    let runtime_id = MeerkatMachine::logical_runtime_id(&kept.session_id);
+    let recycle =
+        crate::traits::RuntimeControlPlane::recycle(kept.next.as_ref(), &runtime_id).await;
+    let marked_run = kept.next.resumable_run_id(&kept.session_id).await;
+    let live = live_seed(&kept.next, &kept.session_id, &kept.steer).await;
+    let stored = stored_seed(&kept.store, &kept.session_id, &kept.steer).await;
+    let tail_recovery = hosted_tail_recovery(&kept.store, &kept.next, &kept.session_id).await;
+    let rig =
+        DurableSteerRig::with_adapter_for_session(Arc::clone(&kept.next), kept.session_id.clone())
+            .await;
+    let asked = asked_within(&rig, 1, 5).await;
+    let bound = Some((InputLifecycleState::Staged, Some(kept.run.clone())));
+    assert_eq!(
+        AfterTheRecycleWasAsked {
+            recycle_taken: recycle.is_ok(),
+            marked_run,
+            live,
+            stored,
+            tail_recovery,
+            asked,
+            runs: asked_runs(&rig),
+        },
+        AfterTheRecycleWasAsked {
+            recycle_taken: false,
+            marked_run: Some(kept.run.clone()),
+            live: bound.clone(),
+            stored: bound,
+            tail_recovery: "continue",
+            asked: true,
+            runs: vec![(true, vec![kept.steer.clone()])],
+        },
+        "the recycle is not taken, the run's input reads as the store holds it, and the marked \
+         run resumes with it (the recycle answered {recycle:?})"
+    );
+}
+
+/// What is read once a next prompt was admitted after a recycle was asked
+/// for beside a marked run.
+#[derive(Debug, PartialEq, Eq)]
+struct ANextPromptAfterTheRecycle {
+    /// Whether the marked run was asked for again within five seconds.
+    marked_run_resumed: bool,
+    /// The phases the run's input and the next prompt end in.
+    steer: Option<InputLifecycleState>,
+    prompt: Option<InputLifecycleState>,
+    /// The runs the executor was asked for.
+    runs: Vec<(bool, Vec<InputId>)>,
+}
+
+/// A next prompt admitted after a recycle was asked for beside a marked run
+/// is run: the marked run resumes and ends, and the prompt then starts a run
+/// of its own.
+///
+/// When such a recycle was taken, the prompt waited behind the marked run,
+/// which nothing resumed.
+#[tokio::test]
+async fn a_next_prompt_after_a_recycle_was_asked_beside_a_marked_run_is_run() {
+    let kept = a_run_of_one_durable_steer_kept_at_the_next_registration().await;
+    let runtime_id = MeerkatMachine::logical_runtime_id(&kept.session_id);
+    let _ = crate::traits::RuntimeControlPlane::recycle(kept.next.as_ref(), &runtime_id).await;
+    let _ = hosted_tail_recovery(&kept.store, &kept.next, &kept.session_id).await;
+    let rig =
+        DurableSteerRig::with_adapter_for_session(Arc::clone(&kept.next), kept.session_id.clone())
+            .await;
+    let marked_run_resumed = asked_within(&rig, 1, 5).await;
+    let prompt = queued_prompt("a next prompt");
+    let prompt_id = prompt.id().clone();
+    rig.admit(prompt).await;
+    if marked_run_resumed {
+        // The scripted runner commits no session document, so the hand-stood
+        // tail leaves the store before the run's terminal.
+        super::waits_across_a_restart::discard_the_stood_tail_of(&kept.store, &kept.session_id)
+            .await;
+    }
+    // Every run the runtime starts is finished until the prompt is consumed.
+    let mut finished = 0;
+    let _ = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let phase = rig.stored(&prompt_id).await.map(|stored| stored.seed.phase);
+            if phase == Some(InputLifecycleState::Consumed) {
+                return;
+            }
+            if *rig.script.applies_observable.borrow() > finished {
+                rig.script.step(RunnerStep::Finish);
+                finished += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        ANextPromptAfterTheRecycle {
+            marked_run_resumed,
+            steer: rig
+                .stored(&kept.steer)
+                .await
+                .map(|stored| stored.seed.phase),
+            prompt: rig.stored(&prompt_id).await.map(|stored| stored.seed.phase),
+            runs: asked_runs(&rig),
+        },
+        ANextPromptAfterTheRecycle {
+            marked_run_resumed: true,
+            steer: Some(InputLifecycleState::Consumed),
+            prompt: Some(InputLifecycleState::Consumed),
+            runs: vec![
+                (true, vec![kept.steer.clone()]),
+                (false, vec![prompt_id.clone()]),
+            ],
+        },
+        "the marked run resumes and ends, and the next prompt then runs"
+    );
+}
+
+/// CONTROL, as before: a restart after a recycle was asked for beside a
+/// marked run. The next registration reads the stored row, marks the run
+/// and resumes it, whether or not the recycle was taken.
+#[tokio::test]
+async fn a_restart_after_a_recycle_was_asked_beside_a_marked_run_resumes_the_run() {
+    let kept = a_run_of_one_durable_steer_kept_at_the_next_registration().await;
+    let runtime_id = MeerkatMachine::logical_runtime_id(&kept.session_id);
+    let _ = crate::traits::RuntimeControlPlane::recycle(kept.next.as_ref(), &runtime_id).await;
+    // The process ends: its machine is never driven again.
+    let KeptSteerRun {
+        store,
+        next,
+        session_id,
+        run,
+        steer,
+    } = kept;
+    std::mem::forget(next);
+    let restarted = register_on_a_new_machine(&store, &session_id).await;
+    let marked_run = restarted.resumable_run_id(&session_id).await;
+    let live = live_seed(&restarted, &session_id, &steer).await;
+    let stored = stored_seed(&store, &session_id, &steer).await;
+    let tail_recovery = hosted_tail_recovery(&store, &restarted, &session_id).await;
+    let rig =
+        DurableSteerRig::with_adapter_for_session(Arc::clone(&restarted), session_id.clone()).await;
+    let asked = asked_within(&rig, 1, 5).await;
+    let bound = Some((InputLifecycleState::Staged, Some(run.clone())));
+    assert_eq!(
+        (
+            marked_run,
+            live,
+            stored,
+            tail_recovery,
+            asked,
+            asked_runs(&rig)
+        ),
+        (
+            Some(run),
+            bound.clone(),
+            bound,
+            "continue",
+            true,
+            vec![(true, vec![steer])],
+        ),
+        "the restart's registration reads the stored row, and the run resumes with its input"
+    );
 }

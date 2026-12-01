@@ -5393,6 +5393,22 @@ pub trait CommsRuntime: Send + Sync {
         ))
     }
 
+    /// Snapshot the peer-ingress queue with when each queued item entered
+    /// it and what it handed off, in one reading, without draining it.
+    ///
+    /// This is the read to use for a member's inbox: its answer holds the
+    /// queued surface exactly as [`Self::peer_ingress_queue_snapshot`]
+    /// answers it, and beside it the clocks, the queue's bound and the
+    /// delivered record. It is a read-only projection: nothing in it can
+    /// authorize queue mutation.
+    async fn peer_ingress_inbox_snapshot(
+        &self,
+    ) -> Result<crate::interaction::PeerIngressInboxSnapshot, CommsCapabilityError> {
+        Err(CommsCapabilityError::Unsupported(
+            "peer_ingress_inbox_snapshot".to_string(),
+        ))
+    }
+
     /// Snapshot the current peer runtime surface for read-only diagnostics.
     ///
     /// This extends the queued ingress projection with the currently observed

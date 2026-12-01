@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # TLC audit of MobMachine member residency (Dormant, Waking, Live).
 #
-# usage: member_residency_audit.sh [--mutants] [--part spaces|witnesses]
+# usage: member_residency_audit.sh [--mutants] [--part spaces|witnesses|mutants]
 #                                   [extra tlc args...]
 #
 # --part spaces runs only the whole-space runs, --part witnesses only the
-# witness runs (and, with --mutants, the mutants); with no --part it runs
-# both, in that order. The canonical lane runs the two parts in two shards.
+# witness runs, --part mutants only the seeded defects (it needs --mutants);
+# with no --part it runs the whole-space runs, then the witness runs and,
+# with --mutants, the seeded defects. The canonical lane runs the three
+# parts in three shards, each with --mutants.
 #
 # Derives the TLC configs from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's model
@@ -150,8 +152,8 @@ while [[ $# -gt 0 ]]; do
       ;;
     --part)
       part="${2:-}"
-      if [[ "${part}" != "spaces" && "${part}" != "witnesses" ]]; then
-        echo "error: --part needs spaces or witnesses, got '${part}'" >&2
+      if [[ "${part}" != "spaces" && "${part}" != "witnesses" && "${part}" != "mutants" ]]; then
+        echo "error: --part needs spaces, witnesses or mutants, got '${part}'" >&2
         exit 2
       fi
       shift 2
@@ -161,6 +163,10 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+if [[ "${part}" == "mutants" && "${run_mutants}" != "true" ]]; then
+  echo "error: --part mutants runs the seeded defects and needs --mutants" >&2
+  exit 2
+fi
 # Each run's distinct-state floor is 90% of the whole space its first green
 # run found, so a guard that silently disables arms fails the lane.
 seed_states=3078
@@ -802,7 +808,7 @@ check_space() {
 }
 
 tlc_args=("$@")
-if [[ "${part}" != "witnesses" ]]; then
+if [[ "${part}" == "all" || "${part}" == "spaces" ]]; then
   check_space seed "${seed_states}" "${seed_covered_actions[@]}"
   check_space wake "${wake_states}" "${wake_covered_actions[@]}"
   check_space retire "${retire_states}" "${retire_covered_actions[@]}"
@@ -820,66 +826,68 @@ if [[ "${part}" == "spaces" ]]; then
   exit 0
 fi
 
-# Each witness is <run>:<kind>:<name>: a state goal's negation joins the
-# invariants, a step goal's negation ([][~step]_vars) joins the properties.
-for witness in \
-  "seed:Invariant:SealedDormant" "seed:Invariant:SealedEndpointPending" \
-  "wake:Action property:WokeLive" "wake:Action property:Released" \
-  "wake:Action property:StopCloses" "wake:Invariant:StaleInStopped" \
-  "wake:Invariant:Drift" "wake:Invariant:BrokenWake" \
-  "wake:Action property:CommsLessWokeLive" \
-  "retire:Action property:RetireCloses" "retire:Action property:ArchiveOnlyArchived" \
-  "retire:Action property:DestroyBeatsRotation" "retire:Action property:DestroyBeatsHostPending" \
-  "retire:Action property:RotatedStopped" \
-  "resume:Action property:ResumeJoins" "resume:Action property:ResumeReservesLive" \
-  "resume:Action property:ResumeFinishedLive" "resume:Action property:ResumeJoinsAfterReadiness" \
-  "edge:Invariant:HeldEdge" "edge:Invariant:EdgeRepairOwed" \
-  "wake:Action property:UnbornCreated" "retire:Action property:UnbornArchived" \
-  "retire:Action property:ReseatCreated" "retire:Invariant:RotationGrant" \
-  "seat:Invariant:SeatUnborn" "seat:Action property:RotatedUnborn" \
-  "seat:Invariant:BothSeated" "seat:Invariant:SeatEndpointPending" \
-  "seat:Action property:Rotated" "seat:Action property:ReleasedSpawn" \
-  "wake2:Action property:CrossNotice" "wake2:Action property:RetireBesideWaking" \
-  "retire:Action property:ExemptArchived" "retire:Action property:ExemptRotated" \
-  "rotate-same:Action property:SameSessionWokeLive" \
-  "rotate-same:Action property:DestroyEndsSameSession" \
-  "rotate-same:Invariant:StaleScopeAfterRotation" \
-  "rotate-same:Action property:EntryRotatedSameSession" \
-  "rotate-same:Action property:HostMarkKept" \
-  "rotate-same:Action property:HeldSuccessorRefused" \
-  "recover-rotation:Action property:RecoveredFreshRotated" \
-  "recover-rotation:Action property:RecoveredSameRotated" \
-  "replay-same:Invariant:ReplayedKeptTopology" \
-  "replay-same:Action property:ReplayedSuccessorWokeLive" \
-  "wake:Action property:BuildPreparationRetryRecorded" \
-  "wake:Action property:BuildPreparationRetryRefusedWake" \
-  "wake:Action property:BuildPreparationRetryResolved" \
-  "retire:Action property:BuildPreparationRetryRetired"; do
-  run="${witness%%:*}"
-  rest="${witness#*:}"
-  kind="${rest%%:*}"
-  name="${rest#*:}"
-  cfg="${work_dir}/witness-${name}.cfg"
-  if [[ "${kind}" == "Invariant" ]]; then
-    write_cfg "${run}" "${cfg}" "
+if [[ "${part}" == "all" || "${part}" == "witnesses" ]]; then
+  # Each witness is <run>:<kind>:<name>: a state goal's negation joins the
+  # invariants, a step goal's negation ([][~step]_vars) joins the properties.
+  for witness in \
+    "seed:Invariant:SealedDormant" "seed:Invariant:SealedEndpointPending" \
+    "wake:Action property:WokeLive" "wake:Action property:Released" \
+    "wake:Action property:StopCloses" "wake:Invariant:StaleInStopped" \
+    "wake:Invariant:Drift" "wake:Invariant:BrokenWake" \
+    "wake:Action property:CommsLessWokeLive" \
+    "retire:Action property:RetireCloses" "retire:Action property:ArchiveOnlyArchived" \
+    "retire:Action property:DestroyBeatsRotation" "retire:Action property:DestroyBeatsHostPending" \
+    "retire:Action property:RotatedStopped" \
+    "resume:Action property:ResumeJoins" "resume:Action property:ResumeReservesLive" \
+    "resume:Action property:ResumeFinishedLive" "resume:Action property:ResumeJoinsAfterReadiness" \
+    "edge:Invariant:HeldEdge" "edge:Invariant:EdgeRepairOwed" \
+    "wake:Action property:UnbornCreated" "retire:Action property:UnbornArchived" \
+    "retire:Action property:ReseatCreated" "retire:Invariant:RotationGrant" \
+    "seat:Invariant:SeatUnborn" "seat:Action property:RotatedUnborn" \
+    "seat:Invariant:BothSeated" "seat:Invariant:SeatEndpointPending" \
+    "seat:Action property:Rotated" "seat:Action property:ReleasedSpawn" \
+    "wake2:Action property:CrossNotice" "wake2:Action property:RetireBesideWaking" \
+    "retire:Action property:ExemptArchived" "retire:Action property:ExemptRotated" \
+    "rotate-same:Action property:SameSessionWokeLive" \
+    "rotate-same:Action property:DestroyEndsSameSession" \
+    "rotate-same:Invariant:StaleScopeAfterRotation" \
+    "rotate-same:Action property:EntryRotatedSameSession" \
+    "rotate-same:Action property:HostMarkKept" \
+    "rotate-same:Action property:HeldSuccessorRefused" \
+    "recover-rotation:Action property:RecoveredFreshRotated" \
+    "recover-rotation:Action property:RecoveredSameRotated" \
+    "replay-same:Invariant:ReplayedKeptTopology" \
+    "replay-same:Action property:ReplayedSuccessorWokeLive" \
+    "wake:Action property:BuildPreparationRetryRecorded" \
+    "wake:Action property:BuildPreparationRetryRefusedWake" \
+    "wake:Action property:BuildPreparationRetryResolved" \
+    "retire:Action property:BuildPreparationRetryRetired"; do
+    run="${witness%%:*}"
+    rest="${witness#*:}"
+    kind="${rest%%:*}"
+    name="${rest#*:}"
+    cfg="${work_dir}/witness-${name}.cfg"
+    if [[ "${kind}" == "Invariant" ]]; then
+      write_cfg "${run}" "${cfg}" "
   NotAuditWitness${name}" ""
-  else
-    write_cfg "${run}" "${cfg}" "" "
+    else
+      write_cfg "${run}" "${cfg}" "" "
   NotAuditWitness${name}"
-  fi
-  status=0
-  run_tlc "witness-${name}" "${cfg}" "$@" || status=$?
-  log="${work_dir}/witness-${name}.log"
-  if ! grep -q "Error: ${kind} NotAuditWitness${name} is violated" "${log}"; then
-    cat "${log}"
-    echo "error: witness ${name} is not reachable (tlc exit ${status})" >&2
-    exit 1
-  fi
-  depth="$(grep -cE '^State [0-9]+:' "${log}" || true)"
-  echo "witness ${name} reached in ${depth} states"
-done
+    fi
+    status=0
+    run_tlc "witness-${name}" "${cfg}" "$@" || status=$?
+    log="${work_dir}/witness-${name}.log"
+    if ! grep -q "Error: ${kind} NotAuditWitness${name} is violated" "${log}"; then
+      cat "${log}"
+      echo "error: witness ${name} is not reachable (tlc exit ${status})" >&2
+      exit 1
+    fi
+    depth="$(grep -cE '^State [0-9]+:' "${log}" || true)"
+    echo "witness ${name} reached in ${depth} states"
+  done
+fi
 
-if [[ "${run_mutants}" == "true" ]]; then
+if [[ "${run_mutants}" == "true" && "${part}" != "witnesses" ]]; then
   # Shared edit helpers for the mutants: each mutant's python edit runs after
   # this prelude, rewrites the copied model.tla in place and must find each
   # anchor it names.
@@ -1373,6 +1381,8 @@ add_guard("ClassifyMemberReleaseRunning", "((scope_agent_runtime_id = None) \\/ 
 fi
 if [[ "${part}" == "witnesses" ]]; then
   echo "member residency audit reached every witness (witness runs)"
+elif [[ "${part}" == "mutants" ]]; then
+  echo "member residency audit refused every seeded defect (mutant runs)"
 else
   echo "member residency audit passed over the whole reachable space of its domains"
 fi

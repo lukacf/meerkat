@@ -251,6 +251,10 @@ pub fn spawn_comms_drain(
                 // binder is offered only a sender the transport established.
                 let sender_authentication = claim.sender_authentication();
                 let governed_send_origin = claim.governed_send_origin().cloned();
+                // The delivery marks the claim holds for this item. A claim
+                // keeps them only for a sender whose authentication was
+                // established, so a mark read here is that sender's.
+                let message_marks = claim.message_marks().clone();
                 let (claim, candidate) = match claim.delivery_contract() {
                     meerkat_core::PeerIngressDeliveryContract::DurableRuntime => {
                         let candidate = claim.candidate().cloned();
@@ -824,7 +828,7 @@ pub fn spawn_comms_drain(
                         }
 
                         let subscriber = comms_runtime.interaction_subscriber(&interaction_id);
-                        let input = match classified_interaction_to_runtime_input(
+                        let mut input = match classified_interaction_to_runtime_input(
                             &candidate,
                             &runtime_id,
                         ) {
@@ -847,6 +851,17 @@ pub fn spawn_comms_drain(
                                 return;
                             }
                         };
+                        if candidate_class == PeerInputClass::ActionableMessage {
+                            // What the message attaches is shown to the
+                            // receiving agent by this host, as host context
+                            // before the message's own notice.
+                            crate::peer_attachments::attach_notice_lines(
+                                adapter.peer_attachment_blob_store(),
+                                &mut input,
+                                &message_marks,
+                            )
+                            .await;
+                        }
                         let governed = governed_comms_origin(
                             &candidate,
                             sender_authentication,

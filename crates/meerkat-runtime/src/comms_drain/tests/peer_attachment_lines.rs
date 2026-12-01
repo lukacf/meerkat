@@ -10,7 +10,9 @@
 //! cannot read are shown in the same words, with no blob id, and logged in
 //! the same line: the receiver learns nothing about a store it may not read.
 
-use super::peer_message_marks::{accept_one_marked_message, marks_with_two_attachments, row};
+use super::peer_message_marks::{
+    accept_one_marked_message, accept_one_marked_message_as, marks_with_two_attachments, row,
+};
 use super::*;
 use meerkat_core::PeerIngressSenderAuthentication;
 use meerkat_core::blob::{BlobId, BlobPayload, BlobRef, BlobStore, BlobStoreError};
@@ -162,6 +164,36 @@ async fn a_peer_message_without_attachments_is_shown_with_no_attachment_lines() 
         shown_before_the_message(&row(&adapter, &session_id, &input_id).await),
         Vec::<String>::new()
     );
+}
+
+/// A steered message that names attachments is accepted as any steered
+/// message is, its row holds them as typed facts, and no line is shown: the
+/// runtime refuses host context on a steered peer input, so the host
+/// attaches none.
+#[tokio::test]
+async fn a_steered_message_keeps_its_attachments_on_its_row_and_is_shown_no_lines() {
+    let adapter = machine_with_blob_store(HostBlobStore {
+        held: Some(BlobId::new("sha256:report")),
+        other_reads: OtherReads::NotFound,
+    });
+    let session_id = SessionId::new();
+    adapter
+        .register_session(session_id.clone())
+        .await
+        .expect("register session");
+
+    let input_id = accept_one_marked_message_as(
+        &adapter,
+        &session_id,
+        PeerIngressSenderAuthentication::SignatureVerified,
+        marks_with_two_attachments(),
+        HandlingMode::Steer,
+    )
+    .await;
+
+    let row = row(&adapter, &session_id, &input_id).await;
+    assert_eq!(row.state.message_marks(), &marks_with_two_attachments());
+    assert_eq!(shown_before_the_message(&row), Vec::<String>::new());
 }
 
 /// A writer that keeps what a subscriber prints.

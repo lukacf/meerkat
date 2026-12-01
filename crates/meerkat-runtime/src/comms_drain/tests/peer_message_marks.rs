@@ -71,8 +71,8 @@ pub(super) fn marks_with_two_attachments() -> PeerMessageMarks {
     ])
 }
 
-/// The drain of `adapter`'s session takes one peer message whose envelope
-/// carried `marks`, from a sender the transport established as
+/// The drain of `adapter`'s session takes one queued peer message whose
+/// envelope carried `marks`, from a sender the transport established as
 /// `authentication` says. The session has no executor, so the message stays
 /// queued. Returns the input the runtime accepted it as.
 pub(super) async fn accept_one_marked_message(
@@ -81,6 +81,25 @@ pub(super) async fn accept_one_marked_message(
     authentication: PeerIngressSenderAuthentication,
     marks: PeerMessageMarks,
 ) -> InputId {
+    accept_one_marked_message_as(
+        adapter,
+        session_id,
+        authentication,
+        marks,
+        HandlingMode::Queue,
+    )
+    .await
+}
+
+/// [`accept_one_marked_message`] for a message its sender sent with
+/// `handling_mode`.
+pub(super) async fn accept_one_marked_message_as(
+    adapter: &Arc<MeerkatMachine>,
+    session_id: &SessionId,
+    authentication: PeerIngressSenderAuthentication,
+    marks: PeerMessageMarks,
+    handling_mode: HandlingMode,
+) -> InputId {
     let peer_handle = Arc::clone(
         adapter
             .prepare_bindings(session_id.clone())
@@ -88,7 +107,8 @@ pub(super) async fn accept_one_marked_message(
             .expect("the session's bindings")
             .peer_interaction(),
     );
-    let message = actionable_message_candidate(1);
+    let mut message = actionable_message_candidate(1);
+    message.interaction.handling_mode = handling_mode;
     let queue = TestPeerIngressQueue::new([message.clone()]);
     queue.authenticate_senders(authentication);
     queue.carry_marks(message.interaction.id, marks);

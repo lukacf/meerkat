@@ -19,11 +19,14 @@ use std::sync::{
 use uuid::Uuid;
 
 // The attachment types are exported one by one with their first use from
-// another crate: the two the delivery marks name are exported here, the
-// checks and limits stay private until a tool uses them.
+// another crate: the two the delivery marks name, and the lines a receiving
+// host shows with the most attachments it shows them for. The sender's
+// checks and the text limit stay private until a tool uses them.
 #[allow(dead_code)]
 mod attachment;
-pub use attachment::{PeerAttachment, PeerAttachmentContent};
+pub use attachment::{
+    MAX_PEER_ATTACHMENTS, PeerAttachment, PeerAttachmentContent, peer_attachment_notice_lines,
+};
 
 /// Comms request intent used for all supervisor bridge commands.
 ///

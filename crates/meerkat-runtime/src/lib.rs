@@ -124,6 +124,7 @@ pub mod mob_adapter;
 pub mod mob_operator_authority;
 pub mod ops_lifecycle;
 pub(crate) mod panic_boundary;
+pub(crate) mod peer_attachments;
 pub mod peer_handling_mode;
 pub mod policy;
 pub mod policy_table;
@@ -1001,11 +1002,22 @@ impl TestPeerIngressRuntimeFinalizer {
             .candidate()
             .cloned()
             .ok_or_else(|| "test runtime finalizer requires a runtime candidate".to_string())?;
-        let input = crate::comms_bridge::classified_interaction_to_runtime_input(
+        let mut input = crate::comms_bridge::classified_interaction_to_runtime_input(
             &candidate,
             &self.runtime_id,
         )
         .map_err(|error| format!("test peer-ingress projection failed: {error}"))?;
+        // The delivery marks the claim holds, as the drain takes them: the
+        // lines for what the message attaches, and the marks for the row.
+        let message_marks = claim.message_marks().clone();
+        if claim.class() == meerkat_core::PeerInputClass::ActionableMessage {
+            crate::peer_attachments::attach_notice_lines(
+                self.machine.peer_attachment_blob_store(),
+                &mut input,
+                &message_marks,
+            )
+            .await;
+        }
         let facts = meerkat_core::interaction::PeerIngressClaimCommitFacts {
             claim_id: claim.claim_id(),
             raw_item_id: claim.raw_item_id(),
@@ -1028,8 +1040,6 @@ impl TestPeerIngressRuntimeFinalizer {
             ),
             _ => None,
         };
-        // The delivery marks the claim holds, as the drain takes them.
-        let message_marks = claim.message_marks().clone();
         let finalization = match expected_member.as_ref() {
             Some(expected_member) => {
                 self.machine

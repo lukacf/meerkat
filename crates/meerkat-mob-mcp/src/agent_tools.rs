@@ -4636,7 +4636,10 @@ fn build_tool_defs_with_profile_support(
              words, whatever was read: \"{MOB_STANDING_COVERS}\". You may view a mob that \
              you manage and whose host keeps none of its members from your member tools. \
              So idle here is never a statement about a mob below that you may not view or \
-             that is not loaded. \
+             that is not loaded. If a member of this mob itself is kept from your member \
+             tools, or this host cannot look below the mob for you, nothing below is read \
+             and the answer is never idle: where the mob itself is quiet it is unknown \
+             with that cause. \
              Asking costs the mob one step of its own work loop, in which it reads its \
              members, so ask when you need the answer, not on every list. Without manage \
              scope the result has no `standing`, asked or not: you are told about your own \

@@ -1297,7 +1297,7 @@ async fn a_member_of_another_mob_seated_under_a_members_session_is_unknown() {
 
 /// THE MOB'S OWN ADMISSION, THE MEMBERS ITS MEMBERS SEAT LEFT OUT. The
 /// observation has a second word for a caller that may not be told of the
-/// mobs below this one (`standing_without_seated_members`). A member of
+/// mobs below this one (`without_seated_members(0).standing()`). A member of
 /// another mob is being seated under a member's session, is seated, and is
 /// being retired: the mob's standing answers busy, then unknown with
 /// `owned_mob_members_unread`, then busy again; the second word answers
@@ -1315,7 +1315,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
     let scene = Scene::two_wired_members("seats").await;
     let at_rest = scene.observed_idle().await;
     assert_eq!(
-        at_rest.standing_without_seated_members(),
+        at_rest.without_seated_members(0).standing(),
         MobStanding::Idle,
         "{at_rest:?}"
     );
@@ -1342,7 +1342,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         format!(
             "standing {} without seated members {}",
             observed.standing().as_str(),
-            observed.standing_without_seated_members().as_str()
+            observed.without_seated_members(0).standing().as_str()
         )
     };
 
@@ -1360,7 +1360,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
     assert_eq!(seating.standing(), MobStanding::Busy, "{seating:?}");
     assert_eq!(seating.accounted.member_work_seating_only, 1, "{seating:?}");
     assert_eq!(
-        seating.standing_without_seated_members(),
+        seating.without_seated_members(0).standing(),
         MobStanding::Idle,
         "{seating:?}"
     );
@@ -1381,7 +1381,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         "{seated:?}"
     );
     assert_eq!(
-        seated.standing_without_seated_members(),
+        seated.without_seated_members(0).standing(),
         MobStanding::Idle,
         "{seated:?}"
     );
@@ -1420,7 +1420,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
     );
     assert_eq!(own_work.standing(), MobStanding::Busy, "{own_work:?}");
     assert_eq!(
-        own_work.standing_without_seated_members(),
+        own_work.without_seated_members(0).standing(),
         MobStanding::Busy,
         "{own_work:?}"
     );
@@ -1450,7 +1450,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         "{retiring:?}"
     );
     assert_eq!(
-        retiring.standing_without_seated_members(),
+        retiring.without_seated_members(0).standing(),
         MobStanding::Idle,
         "{retiring:?}"
     );
@@ -1465,7 +1465,7 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         .expect("the second member has retired");
     let ended = scene.observed_idle().await;
     assert_eq!(
-        ended.standing_without_seated_members(),
+        ended.without_seated_members(0).standing(),
         MobStanding::Idle,
         "{ended:?}"
     );

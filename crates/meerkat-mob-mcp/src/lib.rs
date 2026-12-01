@@ -33,7 +33,6 @@ mod identity_entry_doors_tests;
 pub mod lineage;
 #[cfg(all(feature = "openai-live", not(target_arch = "wasm32")))]
 pub mod live_delegation;
-mod members_standing;
 mod public_definition;
 mod public_mcp;
 pub mod run_accounting;
@@ -61,7 +60,6 @@ pub use detached_delivery::{
     DetachedCompletionDelivered, DetachedCompletionError, DetachedDeliveryUnavailable,
     DetachedOwnerError, DetachedOwnerHost, detached_completion_notice,
 };
-pub use members_standing::MembersStandingView;
 pub use public_definition::{decode_public_mob_definition, decode_public_profile};
 pub use public_mcp::{
     handle_public_tools_call, public_tool_names, public_tools_list,

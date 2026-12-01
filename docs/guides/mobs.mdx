@@ -3016,10 +3016,10 @@ record of (another host serves it, or this host has not read its stores
 yet) is not found. A mob whose creation record names no session (a host's
 own create, a create whose creator was ambiguous, a store written before
 the record existed) or cannot be read is below no mob and changes no
-other mob's answer. And a member that a session seated in a mob it
-neither owns nor created is tied to that session only by the operation
-standing under it: after the session was registered anew (the mob loaded
-again, a restart), that mob is not found from it.
+other mob's answer. And a member that a session seated
+in a mob it neither owns nor created is tied to that session only by the
+operation standing under it: after the session was registered anew (the
+mob loaded again, a restart), that mob is not found from it.
 
 `MobHandle::observe_idle()` and the observation's `standing()` are
 unchanged: they give the mob's own answer.
@@ -3051,7 +3051,13 @@ The tool's answer has limits that follow from that rule:
 - A member of the asked mob itself that its host keeps from the caller
   still moves that mob's word: it is the mob the caller manages. Such a
   caller is given the mob's own admission with every seated member left
-  out, and nothing is looked for below.
+  out, and nothing is looked for below. That answer is never `idle`: an
+  `idle` of the tool is said of the mobs below its caller may view, and
+  none was read. Where the mob itself is quiet the answer is `unknown`
+  with `owned_mob_members_unread`, the same whatever is below; busy and
+  the other causes show as they are. A surface that refuses the reads
+  below a mob (its console principal is not the owner, or it is standing
+  down) answers the same way.
 - Three things of a left-out mob can still show. `unstable`: an
   observation answers it when what it read moved in every one of its
   attempts; it names nothing, and any member's activity can cause it. A
@@ -3061,30 +3067,6 @@ The tool's answer has limits that follow from that rule:
   out too until that member is seated. And an operation that nothing
   accounts for is left out beside a left-out mob, where without that mob
   it would keep the answer `unknown`.
-
-A host that shows a caller only some members of a mob cannot give that
-caller the mob's word at all: it would tell of members and mobs the
-caller is not shown. `MobMcpState::members_standing(mob_id, members)` is
-the read for such a host. It is given the members the caller may see and
-answers from those members' own sessions and nothing else: `busy` when
-one of them has work of its own (one undivided fact, with no cause or
-count), `idle` when each of them was read quiet in turn (one after
-another, not at one instant), `unknown` with `sessions_not_readable` or
-`member_work_unvalidated` when one could not be read (with no cause when
-no named member was read at all), and `members_read`,
-the number of named members that were read. A name that is no member is
-skipped and not counted. A member that a named session seated, is seating
-or is retiring is no work of that session. A member whose session the
-runtime does not hold (nothing woke it since its mob was loaded) is read
-as the mob's own observation reads such a member, from what the store
-holds for that one session and without waking it: nothing durable is
-quiet, durable work is `busy`, and a store that does not say is
-`sessions_not_readable`. So a quiet member reads the same before its mob
-is unloaded and after it is loaded again. The mob's actor is not asked,
-no other member and no mob below is read, nothing is loaded, and a mob
-that is not served answers the word the host holds for it (`dormant`,
-`held` and so on). It needs the console owner and shares the five-second
-bound.
 
 When a mob start's durable recovery fails before the actor admits a command
 (`DurabilityFailStop`), `MobHandle::status` and `MobHandle::resume` return the

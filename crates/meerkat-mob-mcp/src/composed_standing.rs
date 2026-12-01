@@ -44,7 +44,12 @@
 //! there is the caller's to view, that mob is read as the console owner's
 //! read reads it. A caller that may not view the mob it asked about is
 //! given that mob's own admission with every seated member left out, and
-//! nothing is looked for below.
+//! nothing is looked for below; so is a caller on a surface that refuses
+//! the reads below a mob (its console principal is not the owner, or the
+//! set stood down). That admission is given as it reads, but never as
+//! `idle`: an `idle` of the tool is said of the mobs below that its caller
+//! may view, and none of them was read. In place of `idle` the answer is
+//! `unknown` with the one cause and no mark.
 //!
 //! Three things of a left-out mob can still show. `unstable`: an
 //! observation answers it when what it read moved in every one of its
@@ -397,6 +402,26 @@ fn compose(tree: &[TreeMob]) -> Option<ComposedStanding> {
     held_still.then_some(ComposedStanding::Idle)
 }
 
+/// The words of a mob for an agent's tool where NOTHING BELOW COULD BE
+/// LOOKED AT: this state refused a read below, or the tool's caller may
+/// not view the mob it asked about. They are the mob's own admission with
+/// the members its members seat left out, so they do not move with a mob
+/// below: whether one exists, has a member, or is gaining or losing one.
+/// And they are never `idle`: an `idle` of the tool is said of the mobs
+/// below that its caller may view
+/// ([`crate::agent_tools::MOB_STANDING_COVERS`]), and none of them was
+/// read. In place of `idle` they say what this surface says wherever what
+/// is below a mob was not read: `unknown` with the one cause
+/// `owned_mob_members_unread`, the mob's own counts and no mark.
+fn words_with_nothing_read_below(observation: &MobIdleObservation) -> MobStandingWords {
+    let own = observation.without_seated_members(0);
+    if own_reading(&own) == OwnReading::Idle {
+        MobStandingWords::created_mobs_unread(&own)
+    } else {
+        MobStandingWords::of_observation(&own)
+    }
+}
+
 /// What only moves forward in one member session, as the mob's own scan
 /// reads it: two reads that are equal describe one unchanged session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -579,9 +604,11 @@ impl MobMcpState {
     /// refuses the read answers `unknown` with `observation_failed`; a read
     /// that is not answered within the bound, the reads of the mobs below
     /// included, answers `unknown` with `observation_timed_out`; neither
-    /// has counts. A read below that is refused composes nothing: the
-    /// answer is then the mob's own admission with every seated member
-    /// left out.
+    /// has counts. A read below that this state refuses (its console
+    /// principal is not the owner, or the set stood down) composes nothing,
+    /// and nothing below was looked at: the answer is then the mob's own
+    /// admission with every seated member left out, never `idle`
+    /// ([`words_with_nothing_read_below`]).
     ///
     /// The view's sentence says what an agent's answer covers: the mobs
     /// below that its caller may read, in the same words whether a mob was
@@ -607,10 +634,8 @@ impl MobMcpState {
             .await
             // A read below that this state refuses is one whose view could
             // not be asked: the caller's answer does not move with the
-            // mobs below.
-            .unwrap_or_else(|_| {
-                MobStandingWords::of_observation(&observation.without_seated_members(0))
-            })
+            // mobs below, and it is not `idle`.
+            .unwrap_or_else(|_| words_with_nothing_read_below(&observation))
         };
         tokio::time::timeout(crate::MOB_STANDING_ANSWER_BOUND, asked)
             .await
@@ -660,10 +685,9 @@ impl MobMcpState {
                 .await?
             {
                 // The caller may not view the mob it asked about: its own
-                // admission with every seated member left out.
-                OwnedTree::NotLooked => {
-                    MobStandingWords::of_observation(&observation.without_seated_members(0))
-                }
+                // admission with every seated member left out, never
+                // `idle`.
+                OwnedTree::NotLooked => words_with_nothing_read_below(observation),
                 OwnedTree::NothingComposed(own) => uncomposed(&own, true),
                 OwnedTree::Read(tree) => {
                     let own = tree
@@ -1071,8 +1095,8 @@ impl MobMcpState {
     /// The console owner's check is the read's first statement, as it is
     /// each observation's. An agent's tool reaches this read too; a
     /// refusal here ends its read below as a refused observation does, and
-    /// the tool answers the mob's own admission
-    /// ([`Self::mob_standing_for_agent`]), never an error.
+    /// the tool answers the mob's own admission, never `idle`
+    /// ([`Self::mob_standing_for_agent`]), and never an error.
     async fn mobs_below(
         &self,
         mob_id: &MobId,
@@ -2084,9 +2108,13 @@ mod tests {
     /// read goes on. Nothing else moved: every mob is as quiet as before.
     /// The read composes nothing: the second round's reads are no longer
     /// the caller's to have. It answers what a caller that may not view
-    /// the mob it asked about is always given, the mob's own admission
-    /// with the members its members seat left out and no mark, the same
-    /// bytes as an answer asked while the view is withheld throughout.
+    /// the mob it asked about is always given: the mob's own admission
+    /// with the members its members seat left out, never `idle`. That
+    /// admission reads idle here, and nothing below was looked at for this
+    /// caller, so the answer is `unknown` with the one cause and no mark,
+    /// the same bytes as an answer asked while the view is withheld
+    /// throughout. An `idle` there would be said of the helper mob too,
+    /// which the caller manages and which was not read for it.
     /// Once the audience hides nothing again, the tool composes `idle`
     /// again.
     #[tokio::test(flavor = "multi_thread")]
@@ -2152,8 +2180,12 @@ mod tests {
         let withdrawn = &listed["standing"];
         println!("ROW the tool, its view withdrawn between the rounds: {withdrawn}");
         assert!(withdrawn.get("composed").is_none(), "{withdrawn}");
-        assert!(withdrawn.get("causes").is_none(), "{withdrawn}");
-        assert_eq!(withdrawn["standing"], json!("idle"), "{withdrawn}");
+        assert_eq!(
+            withdrawn["causes"],
+            json!(["owned_mob_members_unread"]),
+            "{withdrawn}"
+        );
+        assert_eq!(withdrawn["standing"], json!("unknown"), "{withdrawn}");
         assert!(withdrawn["counts"].is_object(), "{withdrawn}");
         // The answer of a view withheld throughout: the same bytes.
         let withheld = call_json(&tools, "mob_list_members", asks.clone()).await;

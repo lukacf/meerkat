@@ -7,7 +7,7 @@ import { WorkGraphGraphView } from "../panels/WorkGraphGraphView";
 import type { ConsoleFrame, WorkGraphWireItem } from "../types";
 import { buildWorkGraphOperatorResultFrame, mapFramesToTimelineEntries } from "./adapters";
 
-const AGENT = { agent_id: "planner", label: "Planner" };
+const AGENT = { agent_id: "planner", member_id: "planner", label: "Planner", kind: "identity" };
 const AVAILABLE = "2026-07-08T09:00:00Z";
 
 function item(finishBy?: string): WorkGraphWireItem {
@@ -55,16 +55,14 @@ describe("finish-by response display", () => {
   // Every row here renders a day, and a day on these views is the viewer's
   // own. So each row runs in a zone it is given, never the host's: UTC here,
   // and the zone row sets another inside itself. The rows then read the same
-  // on a host in any zone.
-  let hostTimeZone: string | undefined;
+  // on a host in any zone. The zone is set through the test runner's own
+  // environment stub, which puts the host's value back after each row.
   beforeEach(() => {
-    hostTimeZone = process.env.TZ;
-    process.env.TZ = "UTC";
+    vi.stubEnv("TZ", "UTC");
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   });
   afterEach(() => {
-    if (hostTimeZone === undefined) delete process.env.TZ;
-    else process.env.TZ = hostTimeZone;
+    vi.unstubAllEnvs();
   });
 
   it.each(["2026-07-01T12:00:00Z", "2030-01-02T12:00:00Z"])(
@@ -117,8 +115,7 @@ describe("finish-by response display", () => {
   // viewer's own, also where the timestamp's first ten characters name
   // another day.
   it("names the same day on the card and in the graph details, in the viewer's own time, near midnight in another zone", () => {
-    const previousTimeZone = process.env.TZ;
-    process.env.TZ = "America/Los_Angeles";
+    vi.stubEnv("TZ", "America/Los_Angeles");
     try {
       // 03:30 on 2 January in UTC is 19:30 on 1 January in Los Angeles, and
       // 01:15 on 9 July in UTC is 18:15 on 8 July there.
@@ -136,8 +133,7 @@ describe("finish-by response display", () => {
       expect(detail).toMatch(/Finish by\s*2030-01-01/);
       expect(detail).not.toContain("2030-01-02");
     } finally {
-      if (previousTimeZone === undefined) delete process.env.TZ;
-      else process.env.TZ = previousTimeZone;
+      vi.stubEnv("TZ", "UTC");
     }
   });
 

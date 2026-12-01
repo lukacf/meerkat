@@ -49,7 +49,7 @@ impl PeerBriefTopic {
     ///
     /// # Errors
     /// [`PeerBriefTopicError`] when the text is empty, longer than
-    /// [`PEER_BRIEF_TOPIC_MAX_BYTES`], holds a control character, or starts
+    /// `PEER_BRIEF_TOPIC_MAX_BYTES`, holds a control character, or starts
     /// or ends with white space.
     pub fn parse(topic: impl Into<String>) -> Result<Self, PeerBriefTopicError> {
         let topic = topic.into();

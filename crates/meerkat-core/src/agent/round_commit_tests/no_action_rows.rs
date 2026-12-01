@@ -833,7 +833,7 @@ async fn a_later_run_by_a_build_without_the_record_is_never_answered_with_the_ol
 
     // What a build without the record does on its next run: the member
     // stays, and the run's own messages follow, stamped with its run id.
-    let mut session = live.session.clone();
+    let mut session = live.session;
     session.push(Message::User(meerkat_core::types::UserMessage::text(
         "a later prompt".to_string(),
     )));
@@ -926,7 +926,7 @@ async fn a_copied_or_edited_record_is_not_answered() {
 
     // Another place in the transcript under the same binding.
     let mut shifted = live.session.clone();
-    let mut value = stored.clone();
+    let mut value = stored;
     value["transcript_len"] = serde_json::json!(live.session.messages().len() + 1);
     shifted.set_metadata_unchecked_for_test(key, value);
     assert_eq!(
@@ -1115,7 +1115,7 @@ async fn the_record_has_one_writer_and_its_binding_shows_consistency_not_authors
     // Nor does one set it on a session that holds none.
     let mut bare = fresh_session();
     bare.set_metadata(key, stored.clone());
-    assert!(!bare.backfill_metadata_if_absent(key, stored.clone()));
+    assert!(!bare.backfill_metadata_if_absent(key, stored));
     assert!(!bare.metadata().contains_key(key));
 
     // The limit: a document authored outside this API that carries a

@@ -90,6 +90,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A gateway that loads its mobs on demand no longer loads a mob again
+  that was just put to sleep, with no request naming it. Two reads listed
+  the mobs the mob set manages and then asked the set's lookup of one mob
+  for each, and that lookup loads a mob that is stored and not loaded: the
+  background read of who the members of the host's mobs are private to
+  (it starts with the gateway and is tried again until it lands), and the
+  one-time step that sets notes aside at a composition's first start. A
+  mob that went to sleep between the list and the lookup was loaded
+  again. They now take a handle only for a mob the set manages at that
+  moment and load nothing. A mob that is not loaded then is read at the
+  private-member read's next reading of the mobs the set manages, or is
+  named among the mobs the step did not read. The two reads load nothing
+  themselves. Each still rests on the mob set's own start, which the first
+  read of the set takes: a set that loads on demand loads there the mobs
+  whose members hold work, and every stored mob when its start scan cannot
+  tell which those are. The background read starts with the gateway, so
+  that start can run under it.
+
 - **A message from another mob no longer brings an image to a member whose model takes none.** `meta/cross_mob/send` and a peer gateway's `inject` request delivered to a member that is no durable identity without judging the content, so an image reached a model that cannot take one; a direct send to the same member (`meta/send_message`, the Console) refused it. Both doors now make the direct send's check: `meta/cross_mob/send` refuses with `-32602` and the direct send's words, and the control listener answers `inject` with the error code `mob_error` and the same words. `meta/cross_mob/send` judges the sender first: a request it refuses for its sending member is answered that refusal, and nothing about the remote member. A self-hosted model is judged with the host config the member's mob is built with. A text turn is delivered as before, and `CrossMobError` is unchanged: a Rust caller of `UnifiedRuntime::send_cross_mob` that reaches such a member checks the content itself, as for the direct member send.
 - A change of an agent that waits for a person's decision answers that
   decision when the same request is sent again under its `request_id`,
@@ -276,6 +294,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   changelog has the whole of it) and is shown here through a launch over a
   declared store. Which requests of a gateway can arrive in that window
   was not measured.
+
+- Console schedules: a `meta/schedule/update`, or the first write of a
+  `meta/schedule/resume`, that another writer overtakes between the
+  schedule service's read and its commit now answers `-32009`
+  `schedule_revision_conflict` and changes nothing. The store refuses such
+  a write, and the door answered that refusal with its internal error
+  (`-32000`) where a change made from an older read is documented to
+  answer the conflict. The door now reads the schedule again and names the
+  revision it finds as `actual_revision`. When the other writer's change
+  made no new revision (a rename, for one, or the schedule host's own
+  planning, which records its cursor on the schedule and which no caller
+  sees), `actual_revision` equals `expected_revision`: the schedule's record
+  still changed after the call read it, and reading it again is still the
+  remedy. When that second read fails,
+  its error is the answer. Not changed: a `meta/schedule/pause`, a
+  `meta/schedule/delete` and the second write of a resume (the one that
+  resumes the schedule once the sender is recorded) take no revision and
+  still answer the internal error when they lose such a race. Shown
+  through the door on the in-memory store and on the SQLite store, with a
+  second schedule service committing between the door's read and its
+  write; not run with two gateway processes on one store.
 
 ### Security
 

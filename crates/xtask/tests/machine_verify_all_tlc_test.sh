@@ -783,11 +783,11 @@ fi
 # a declaration is taken only for a registered background tool
 # operation that has not ended and holds no feed entry, and for a named
 # job; only a declaration writes a fact; a fact goes only with a step on
-# its own operation (a withdrawal, an eviction, a rollback, a registration,
-# a recovered record, a recovered feed entry: a collect and an end keep
-# it); the Withdraws arm is taken only before the end and removes exactly
-# that fact; an eviction
-# removes the evicted operation's fact and no other; a rollback, a
+# its own operation (a withdrawal, an eviction, a collect, a rollback, a
+# recovered feed entry: an end keeps it, and a registration and a recovered
+# record never meet one); the Withdraws arm is taken only before the end
+# and removes exactly that fact; an eviction and a collect
+# remove their own operation's fact and no other; a rollback, a
 # registration, a recovered record and a recovered feed entry begin without
 # a fact; for an ended operation the eviction's Held arm is enabled exactly
 # while its resume is owed and its delivery was not refused, and the
@@ -798,16 +798,14 @@ fi
 # arm changes no variable an eviction assigns, nor a completion cursor; the
 # collect (a host's drain) answers by the same hold, its Held arm exactly
 # while the resume is owed and not refused and the collect exactly
-# otherwise, and a collect is never taken for an owed end; only
+# otherwise, and a collect is never taken for an owed end, takes the mark
+# with it and changes no completion-feed entry; only
 # the release adds a mark, for its own operation, and it changes no other
-# of those variables; a mark goes only with a step on its own operation (its
-# eviction or an arm that removes its fact); an owed end that was not
-# refused stays resumable until the agent's own boundary takes it or the
-# operation's record is read back again. It requires sixteen witnesses
-# reached and refuses forty-three seeded defects (--mutants). 6 steps reach
-# every witness and every
-# seeded defect but two (a registration and a recovered record that keep a
-# mark), which the runner checks at 7.
+# of those variables; a mark goes only with its own operation's eviction or
+# collect; an owed end that was not refused stays resumable until the
+# agent's own boundary takes it. It requires sixteen witnesses
+# reached and refuses forty-one seeded defects (--mutants). 6 steps reach
+# every witness and every seeded defect.
 # Its whole-space run compares states by the machine's variables alone.
 # It runs in shard audits-ah.
 operation_starter_job_audit="${workspace_root}/specs/machines/meerkat_machine/operation_starter_job_audit.sh"

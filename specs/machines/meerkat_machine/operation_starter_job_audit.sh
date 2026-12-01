@@ -15,16 +15,15 @@
 # steps of the whole space) once per reachability witness, with that
 # witness's negation as an extra action property (a step goal) or invariant
 # (a state goal), and requires TLC to report exactly that violation, so the
-# properties are not vacuous. With --mutants it then seeds forty-three
+# properties are not vacuous. With --mutants it then seeds forty-one
 # defects into a copy of the generated model:
 # a declaration without its kind guard, without its status guard or
 # without its job guard; a settlement that withdraws after the end, one
 # that never removes, one that withdraws for an end its attempt observed,
 # one that keeps the fact for a cancel entry, and a Keeps arm and an
 # AfterEnd arm that remove the fact; a recovery that writes the fact; an
-# eviction that
-# keeps it; a collect that drops it; a rollback, a registration and a
-# recovered record that keep a fact; a continuation classifier that answers
+# eviction and a collect that keep it; a rollback that keeps a fact; a
+# continuation classifier that answers
 # yes without the fact and one that answers yes for any stored end; an
 # outstanding classifier that answers yes without the fact, and one each
 # that still answers yes after the wake or the boundary took the end; a
@@ -39,16 +38,18 @@
 # drops the work, a release
 # that marks before the
 # end or without the fact, one with a guard and one that drops the work, an
-# end that marks, a collect that drops the mark and one that drops the
-# work, and a registration and a recovered record that keep the mark. It
+# end that marks, a boundary that forgets a refusal when it takes an end,
+# and a collect that keeps the mark, one that keeps the work
+# and one that drops the operation's completion-feed sequence. None is
+# seeded for a registration or a recovered record: the machine refuses both
+# for an id it still holds and a fact names only a held operation, so
+# neither meets a fact, a work kind or a mark. It
 # checks each with the one audit property it breaks
 # (and every generated invariant), in the narrow space but for two (a
 # recovered feed entry that keeps the fact, a declaration over a feed
 # entry), which need a second operation id, and requires TLC to refuse it
-# with that property. The two defects that keep the mark need one step
-# more than the bound (an end, a release, a collect and then the step under
-# test) and are checked at the bound plus one. An anchor this script expects
-# but cannot find fails the run.
+# with that property. An anchor this script expects but cannot find fails
+# the run.
 # Each TLC run is held to the canonical lane's per-run cap (tlc_run_cap.sh)
 # and fails closed as TLC INCOMPLETE.
 set -euo pipefail
@@ -62,7 +63,7 @@ if [[ "${1:-}" == "--mutants" ]]; then
   shift
 fi
 if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 6 )); then
-  echo "error: max-steps must be an integer >= 6 (the deepest witness is 6 steps; two seeded defects are checked at the bound plus one)" >&2
+  echo "error: max-steps must be an integer >= 6 (the deepest witness is 6 steps)" >&2
   exit 2
 fi
 
@@ -133,8 +134,7 @@ indented_lines() {
 }
 
 # usage: write_cfg <file> <AuditSpec|AuditPathSpec> <property names> <invariant names> [view]
-# (names one per line). The step bound is ${cfg_steps}: the run's bound, but
-# for the seeded defects that say they need one step more.
+# (names one per line). The step bound is ${cfg_steps}: the run's bound.
 cfg_steps="${max_steps}"
 write_cfg() {
   local cfg="$1" spec="$2" properties="$3" invariants="$4" view="${5:-}"
@@ -215,7 +215,7 @@ NotAuditWitness${name}" "${audit_invariants}"
   echo "witness ${name} reached in ${depth} states"
 }
 
-for name in FactDeclared FactWithdrawn FactEvicted FactKeptThroughCollect \
+for name in FactDeclared FactWithdrawn FactEvicted FactCollected \
   EvictionHeldForAnOwedEnd CollectHeldForAnOwedEnd RefusalMarked \
   RefusalBeforeTheEndMarksNothing \
   RefusedEndEvicted TakenEndEvicted; do
@@ -409,26 +409,24 @@ PY
   # A recovery that writes the fact: a record read back after a restart
   # would name a starter.
   mutate recovery_writes_the_fact "Action property" AuditOnlyADeclarationWritesAFact \
-    'set_update("RecoverOpRecordIdle", "op_starter_jobs", "MapSet(op_starter_jobs, operation_id, \"job_1\")")' "$@"
+    'frame_with("RecoverOpRecordIdle", "op_starter_jobs", "MapSet(op_starter_jobs, operation_id, \"job_1\")")' "$@"
   # An eviction that keeps the fact.
   mutate evict_keeps_the_fact "Action property" AuditEvictRemovesTheFact \
     'keep_var("EvictCompletedOpIdle", "op_starter_jobs")' "$@"
-  # A collect that drops the fact: the end of a collected operation would no
-  # longer continue the agent.
-  mutate collect_drops_the_fact "Action property" AuditFactGoesOnlyWithItsOperation \
-    'frame_with("CollectCompletedOpIdle", "op_starter_jobs", "MapRemove(op_starter_jobs, operation_id)")' "$@"
+  # A collect that keeps the fact: a drained operation's fact would name an
+  # operation the instance no longer holds, and no later step could remove
+  # it.
+  mutate collect_keeps_the_fact "Action property" AuditEvictRemovesTheFact \
+    'keep_var(COLLECT, "op_starter_jobs")' "$@"
   # A rollback that keeps the fact: it would name an operation the instance
   # no longer holds, and no step could remove it.
   mutate rollback_keeps_the_fact "Invariant" AuditFactNamesAHeldOperation \
     'keep_var("RollbackUnreturnedOpIdle", "op_starter_jobs")' "$@"
-  # A registration that keeps a fact: a later operation of the same id would
-  # begin with an earlier operation's starter.
-  mutate registration_keeps_a_kept_fact "Action property" AuditOperationBeginsWithoutAFact \
-    'keep_var("RegisterOpAcceptedIdle", "op_starter_jobs")' "$@"
-  # A recovered record that keeps a fact: a record read back would name a
-  # starter.
-  mutate recovery_keeps_a_kept_fact "Action property" AuditOperationBeginsWithoutAFact \
-    'keep_var("RecoverOpRecordIdle", "op_starter_jobs")' "$@"
+  # No defect is seeded for a registration or a recovered record that keeps
+  # a fact, a work kind or a mark: the machine refuses both for an id it
+  # still holds, and a fact names only an operation the instance holds
+  # (AuditFactNamesAHeldOperation), so neither ever meets one of the three,
+  # and neither arm writes one.
   # A continuation classifier that answers yes without the fact: the end of
   # an operation nobody declared would continue the agent.
   mutate continues_without_the_fact "Invariant" AuditContinuationAnswersExactly \
@@ -511,35 +509,32 @@ PY
   # An end that marks: an end would arrive refused, and never be held.
   mutate end_marks_the_delivery_refused "Action property" AuditOnlyTheReleaseMarks \
     'frame_with("CompleteOpIdle", MARK, MARKED)' "$@"
-  # A collect that drops the mark: a refusal would be forgotten.
-  mutate collect_drops_the_mark "Action property" AuditAMarkGoesOnlyWithItsOperation \
-    'frame_with(COLLECT, MARK, UNMARKED)' "$@"
-  # A collect that drops the work: a collected operation's fact would stay
-  # without the work its declaration named. (A collect is never taken for an
-  # owed end, so this no longer costs an owed end its resume.)
-  mutate collect_drops_the_work "Invariant" AuditWorkFollowsTheFact \
-    'frame_with(COLLECT, "op_starter_work", "MapRemove(op_starter_work, operation_id)")' "$@"
+  # A boundary that forgets a refusal when it takes an end: a mark would go
+  # by a step that is neither its operation's eviction nor its collect.
+  mutate take_forgets_the_mark "Action property" AuditAMarkGoesOnlyWithItsOperation \
+    'frame_with("AdvanceAgentCompletionCursorIdle", MARK, "{}")' "$@"
+  # A collect that keeps the mark: a later operation of the same id would
+  # begin refused.
+  mutate collect_keeps_the_mark "Action property" AuditNoCollectOfAnOwedEnd \
+    'keep_var(COLLECT, MARK)' "$@"
+  # A collect that keeps the work: work held for an operation that holds no
+  # fact.
+  mutate collect_keeps_the_work "Invariant" AuditWorkFollowsTheFact \
+    'keep_var(COLLECT, "op_starter_work")' "$@"
+  # A collect that drops the operation's completion-feed sequence: the public
+  # feed could still list a row the machine no longer answers for.
+  mutate collect_drops_the_feed_entry "Action property" AuditNoCollectOfAnOwedEnd \
+    'frame_with(COLLECT, "completion_feed_sequences", "MapRemove(completion_feed_sequences, operation_id)")' "$@"
   # A collect's Held arm that drops the work: a drain that leaves an owed
   # end in place would still cost it its resume.
   mutate collect_held_arm_drops_the_work "Action property" AuditAnOwedEndStaysResumable \
     'frame_with(COLLECT_HELD, "op_starter_work", "MapRemove(op_starter_work, operation_id)")' "$@"
-  # The next two defects keep a mark for an operation that begins again.
-  # A mark needs an end and a release, and the operation must be collected
-  # before its id is used again: one step more than the bound.
-  cfg_steps="$((max_steps + 1))"
-  # A registration that keeps the mark: a later operation of the same id
-  # would begin refused.
-  mutate registration_keeps_the_mark "Invariant" AuditARefusedMarkNamesAnEndedStarter \
-    'keep_var("RegisterOpAcceptedIdle", MARK)' "$@"
-  # A recovered record that keeps the mark.
-  mutate recovery_keeps_the_mark "Invariant" AuditARefusedMarkNamesAnEndedStarter \
-    'keep_var("RecoverOpRecordIdle", MARK)' "$@"
-  cfg_steps="${max_steps}"
-  # No defect is seeded for the three other arms that remove a mark: a
+  # No defect is seeded for the other arms that could meet a mark: a
   # withdrawal and a rollback are taken only before the end and a recovered
   # feed entry only for an operation without a feed entry, and a mark names
   # an ended operation with a feed entry (AuditARefusedMarkNamesAnEndedStarter),
-  # so none of them ever meets one.
+  # so none of them ever meets one; a registration and a recovered record
+  # never meet one either (see above).
   # The next two defects need a completion sequence that another operation
   # raised, so they are checked in the whole space.
   mutant_spec=AuditSpec
@@ -553,8 +548,4 @@ PY
   mutate declare_over_a_feed_entry "Invariant" AuditContinuesOnlyForAnEndedOperation \
     'drop_guard(DECLARE, "DOMAIN completion_feed_sequences")' "$@"
 fi
-if [[ "${run_mutants}" == "true" ]]; then
-  echo "operation starter job audit passed at model_step_count <= ${max_steps} (two seeded defects at $((max_steps + 1)))"
-else
-  echo "operation starter job audit passed at model_step_count <= ${max_steps}"
-fi
+echo "operation starter job audit passed at model_step_count <= ${max_steps}"

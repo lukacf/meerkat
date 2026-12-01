@@ -22,7 +22,10 @@ use std::time::Duration;
 use meerkat_client::{LlmClient, LlmError, LlmEvent, LlmRequest};
 use meerkat_core::Message;
 use meerkat_core::types::StopReason;
-use meerkat_meta::{UnifiedRuntime, handle_unified_rpc_json};
+use meerkat_meta::native_startup::refuse_unready_state_dir;
+use meerkat_meta::{
+    MobTerminalShutdownOutcome, StorageLayoutError, UnifiedRuntime, handle_unified_rpc_json,
+};
 use meerkat_mob::{MobDefinition, SpawnMemberSpec};
 use serde_json::{Value, json};
 
@@ -738,6 +741,51 @@ async fn teardown(runtime: UnifiedRuntime) {
         teardown.teardown_may_proceed(),
         "teardown must not be blocked by a member's runtime readiness: {teardown:?}"
     );
+}
+
+/// How long a row that starts its runtime twice waits for its state
+/// directory to admit the second start. Generous: on a loaded host the row
+/// only takes longer; it does not read a slow host as a refusal.
+const RESTART_WAIT: Duration = Duration::from_secs(30);
+
+/// End the first launch of a row that starts a second runtime on the same
+/// state directory: shut it down, require that the shutdown settled its
+/// mob, drop the runtime, and wait until the directory admits a successor.
+///
+/// A start refuses a directory whose `runtime.sqlite` is still under Core's
+/// execution custody once the runtime store of the launch that held it has
+/// dropped (`RuntimeInUse`). The last holder releases that custody after
+/// the shutdown has answered, when the runtime and what it handed to its
+/// tasks have dropped. The row waits on that fact, read by the probe every
+/// start runs, never on the time that passed. A refusal of any other kind,
+/// or one that outlasts the wait, fails the row with the refusal and the
+/// first launch's shutdown report.
+async fn end_launch_for_a_restart(runtime: UnifiedRuntime, state_dir: &Path) {
+    let report = runtime.shutdown().await;
+    assert!(
+        report.mob_stop.is_ok()
+            && matches!(
+                &report.mob_terminal_shutdown,
+                MobTerminalShutdownOutcome::Completed(members) if members.is_clean()
+            ),
+        "the first launch's shutdown settled its mob: {report:#?}"
+    );
+    drop(runtime);
+    let deadline = std::time::Instant::now() + RESTART_WAIT;
+    loop {
+        match refuse_unready_state_dir(state_dir, None).await {
+            Ok(()) => return,
+            Err(StorageLayoutError::RuntimeInUse { .. })
+                if std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(refusal) => panic!(
+                "the state directory does not admit a second launch: {refusal}; the first \
+                 launch's shutdown report: {report:#?}"
+            ),
+        }
+    }
 }
 
 /// A member bound to a goal may move the goal's attention with its own
@@ -1625,7 +1673,7 @@ async fn a_start_pauses_a_stored_binding_onto_a_member_private_to_a_person() {
             json!("active"),
             "the stored binding is active before the restart: {listed:#?}"
         );
-        runtime.shutdown().await;
+        end_launch_for_a_restart(runtime, state_dir.path()).await;
         stored_binding
     };
 
@@ -1715,7 +1763,7 @@ async fn a_start_clears_the_deadline_of_a_paused_binding_onto_a_member_private_t
             before["status"]["until"].is_string(),
             "the binding is paused with a deadline before the restart: {before:#?}"
         );
-        runtime.shutdown().await;
+        end_launch_for_a_restart(runtime, state_dir.path()).await;
         stored_binding
     };
 

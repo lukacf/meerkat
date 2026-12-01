@@ -1596,11 +1596,12 @@ impl MobActor {
         // Only a respawn's successor is built with the hold, so only a
         // respawn's activation reads the comms runtime here: a spawn that is
         // no respawn has nothing to release and reads nothing more than it
-        // did.
+        // did. The provision asks for the hold on this same fact, a respawn
+        // origin.
         #[cfg(feature = "runtime-adapter")]
         {
             let SpawnActivationRoute::Receipt(receipt) = &route;
-            if receipt.classify_respawn_topology {
+            if receipt.respawn_origin.is_some() {
                 held_listeners
                     .take(self.provisioner.as_ref(), &state.member_ref)
                     .await;

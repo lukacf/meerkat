@@ -1127,7 +1127,7 @@ fn a_spawn_releases_only_the_listeners_of_the_session_it_built() {
         .find(".take(self.provisioner.as_ref(), &state.member_ref)")
         .expect("the take is there");
     let respawn_only = activation[..taken]
-        .rfind("if receipt.classify_respawn_topology {")
+        .rfind("if receipt.respawn_origin.is_some() {")
         .expect("the activation takes only for a respawn");
     assert!(
         !activation[respawn_only..taken].contains('}'),

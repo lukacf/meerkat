@@ -2181,12 +2181,12 @@ first limit. Four limits:
   owner is not read.
 - The refusal is this family's. A Rust host that calls Core's
   `archive_identity` or `remove_identity` itself is not refused, and there
-  the mobs the agent created are lost. When the agent is archived or
-  removed at the host's next start, each of those mobs is removed with its
-  store, and unarchiving the agent does not bring them back. When an
-  archived agent is unarchived and runs before that start, the mobs stay
-  hosted and the agent no longer manages them: it lists none of them, and
-  its calls on them are refused.
+  the mobs the agent created are lost. Once the agent is archived or
+  removed, each of those mobs is removed with its store at its next load,
+  at the latest the host's next start, and unarchiving the agent does not
+  bring them back. When an archived agent is unarchived and runs before
+  those loads, the mobs stay hosted and the agent no longer manages them:
+  it lists none of them, and its calls on them are refused.
 - The refusal answers an archive and a removal asked of this family, and a
   configured agent leaves another way. When the gateway applies a
   configuration that no longer lists the agent, at its start or at a

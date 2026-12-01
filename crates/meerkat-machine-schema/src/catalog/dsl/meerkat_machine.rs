@@ -26752,6 +26752,13 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
             guard "session_registered" { self.session_id != None }
             guard "recycle_requires_registered_epoch" { self.active_runtime_epoch_id != None }
+            // A recycle's recovery rebuilds the driver from its ledger and
+            // names no resumable run: the marked run's bound inputs would go
+            // back to the queue while the mark still stood, so the run could
+            // no longer begin and no other run could start beside it. A
+            // recycle is refused until the marked run has resumed, or was
+            // released or settled.
+            guard "no_run_marked_resumable" { self.resumable_run_id == None }
             update {
                 self.active_runtime_id = None;
                 self.active_fence_token = None;
@@ -26772,6 +26779,8 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard { self.lifecycle_phase == Phase::Attached }
             guard "session_registered" { self.session_id != None }
             guard "recycle_requires_registered_epoch" { self.active_runtime_epoch_id != None }
+            // As for RecycleFromIdleOrRetired.
+            guard "no_run_marked_resumable" { self.resumable_run_id == None }
             update {
                 self.active_runtime_id = None;
                 self.active_fence_token = None;

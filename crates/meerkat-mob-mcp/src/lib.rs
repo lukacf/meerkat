@@ -15856,11 +15856,12 @@ impl MobMcpState {
     }
 
     /// The sessions the mob `handle` serves holds, in its own records, for
-    /// `identity`: every session a seat or a retirement of that identity
-    /// names in the mob's member lifecycle journal, in journal order, each
-    /// once. The session a member is seated on now is one of them (its
-    /// seat's row names it), and so is the session of an incarnation that
-    /// was retired since. A member bound to no session of its own names
+    /// `identity`: every session a spawn row or a retirement of that
+    /// identity names in the mob's member lifecycle journal, in journal
+    /// order, each once. The session a member is seated on now is one of
+    /// them (the row that seated it names it), and so is the session of an
+    /// incarnation that was retired since. A member bound to no session of
+    /// its own names
     /// none. A mob reset ends the list: no member before it is a member
     /// after it, so the sessions of the members before it are not answered.
     ///

@@ -5254,6 +5254,139 @@ mod job_end_wakes_starter_rows {
         assert_eq!(record[0].status, JobEndStatus::Cancelled);
     }
 
+    /// The archive of a session asks the jobs it left running to end, by
+    /// the request a host's cancel makes. For a live session that request,
+    /// once the job's own attempt commits it, gives the agent that started
+    /// the job one turn (the row above). An archived session must get none.
+    /// Three scenes on one session, each watched for a run and for a model
+    /// request:
+    ///
+    /// - the job the agent started is running under its own attempt when the
+    ///   session is archived: the archive records the request and the
+    ///   attempt commits the cancellation on a later lease heartbeat;
+    /// - a job of the same session that no worker runs (submitted to the
+    ///   store and never claimed, so no registry holds a starter fact for
+    ///   it) is cancelled at once inside the archive call;
+    /// - the session is archived a second time, which finds it archived and
+    ///   every job ended.
+    ///
+    /// The archive does not unregister a registration its caller holds (the
+    /// caller does, afterwards), so the row prints, and does not assert,
+    /// whether the registration was still loaded when each end landed. What
+    /// decides is the model requests: every session of the row is answered
+    /// by the row's one stand-in, so a turn for anyone would show there. The
+    /// session's event channel ends with the archive, so the count of runs
+    /// started can only fail for a run before that.
+    #[tokio::test]
+    async fn an_archive_that_cancels_the_agents_own_job_starts_no_run() {
+        let host = Host::open("R13").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let from = host.now();
+        let job_id = agent.start_job("r13_start", "sleep 300").await;
+        let unclaimed = host
+            .jobs
+            .submit(
+                meerkat::JobSpec::new(
+                    REALM,
+                    agent.session_id.clone(),
+                    meerkat::ExecutionIntentId::new(),
+                    meerkat::InteractionLineageId::new(),
+                    meerkat::ToolIdentity::new("shell", "v1").expect("tool"),
+                    meerkat::RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+                    meerkat::RestartClass::NonResumable,
+                    meerkat::CanonicalArgumentsHash::new("sha256:unclaimed").expect("hash"),
+                    meerkat::JobSubmissionKey::new("r13-unclaimed").expect("submission key"),
+                )
+                .with_terminal_application(meerkat::JobTerminalApplication::Producer),
+            )
+            .await
+            .expect("submit the unclaimed job")
+            .job_id
+            .to_string();
+        let requests_idle = host.stand_in.calls();
+        let runs_idle = agent.events_named("run_started", from);
+        let archive = || async {
+            host.service
+                .archive_with_machine_protocol(
+                    &agent.session_id,
+                    meerkat::MachineSessionArchiveProtocol::from_machine(host.adapter.as_ref()),
+                )
+                .await
+        };
+
+        // The first archive.
+        let archived = archive().await;
+        let loaded_at_return = host.adapter.contains_session(&agent.session_id).await;
+        let (running_at_return, running_snapshot) = host.durable(&job_id).await;
+        let (unclaimed_at_return, unclaimed_snapshot) = host.durable(&unclaimed).await;
+        println!(
+            "OBS {row} the archive answered {:?} at +{} ms; the registration is still loaded: {loaded_at_return}; the agent's job: {running_at_return}; the unclaimed job: {unclaimed_at_return}",
+            archived.as_ref().map(|_| "ok"),
+            host.now()
+        );
+        let committed = host.durable_terminal_within(&job_id, CANCEL_BOUND).await;
+        let loaded_at_commit = host.adapter.contains_session(&agent.session_id).await;
+        let unasked = host.requests_in_quiet_window(requests_idle).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from) - runs_idle;
+        let (after_commit, _) = host.durable(&job_id).await;
+        println!(
+            "OBS {row} the agent's job after its attempt read the request: terminal {committed:?} at about +{} ms; the registration is still loaded: {loaded_at_commit}; model requests since the archive {unasked}; runs started since the archive {runs}; the record: {after_commit}",
+            host.now()
+        );
+
+        assert!(archived.is_ok(), "the archive failed: {archived:?}");
+        assert_eq!(
+            unclaimed_snapshot.and_then(|snapshot| snapshot.terminal_result),
+            Some(meerkat::JobTerminalResult::Cancelled),
+            "the job no worker ran was not cancelled inside the archive call"
+        );
+        assert!(
+            running_snapshot.is_some_and(|snapshot| snapshot.cancel_requested),
+            "the archive did not ask the agent's running job to end"
+        );
+        assert_eq!(
+            committed,
+            Some(meerkat::JobTerminalResult::Cancelled),
+            "the agent's job did not end as cancelled: the row shows nothing"
+        );
+        assert_eq!(
+            unasked, 0,
+            "a job the archive cancelled asked the model for the archived session"
+        );
+        assert_eq!(
+            runs, 0,
+            "a job the archive cancelled started a run for the archived session"
+        );
+
+        // The archive again: it finds the session archived and no job left
+        // to ask.
+        let again = archive().await;
+        let unasked_again = host.requests_in_quiet_window(requests_idle).await;
+        let runs_again = agent.events_named("run_started", from) - runs_idle;
+        let (after_again, _) = host.durable(&job_id).await;
+        let (unclaimed_after_again, _) = host.durable(&unclaimed).await;
+        println!(
+            "OBS {row} the second archive answered {:?}; model requests since the first archive {unasked_again}; runs started {runs_again}; the agent's job: {after_again}; the unclaimed job: {unclaimed_after_again}",
+            again.as_ref().map(|_| "ok").map_err(ToString::to_string)
+        );
+        assert!(
+            again.is_err(),
+            "a second archive of an archived session answered ok"
+        );
+        assert_eq!(
+            (unasked_again, runs_again),
+            (0, 0),
+            "the repeated archive asked the model or started a run"
+        );
+        assert_eq!(
+            (after_again, unclaimed_after_again),
+            (after_commit, unclaimed_at_return),
+            "the repeated archive changed the record of a job that had ended"
+        );
+    }
+
     /// The live row: R1's rig with a provider's model in the stand-in's
     /// seat. Nothing is scripted: the model is given one instruction, starts
     /// the background job by its own call, ends its turn, and is woken by the

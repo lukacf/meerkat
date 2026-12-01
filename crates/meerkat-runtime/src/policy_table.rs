@@ -994,4 +994,68 @@ mod tests {
             }
         }
     }
+
+    /// An empty resume of a session-owned registration with nothing queued
+    /// retires it. While a job of the session's own agent is still owed its
+    /// end's turn the runtime asks the other question,
+    /// `KeepEmptyResumeForStarterJob`, whose one answer keeps the
+    /// registration serving. Exactly one of the two is asked per verdict
+    /// and neither changes the chain of job-end turns or the phase, so no
+    /// reader can see a state between them. The released input keeps its
+    /// one member.
+    #[test]
+    fn an_empty_resume_keeps_serving_while_a_job_of_the_agent_is_owed_its_end() {
+        use mm_dsl::EmptyResumeRetirementVerdict as Verdict;
+        fn verdict(
+            authority: &mut mm_dsl::MeerkatMachineAuthority,
+            input: mm_dsl::MeerkatMachineInput,
+        ) -> Verdict {
+            mm_dsl::MeerkatMachineMutator::apply(authority, input)
+                .unwrap_or_else(|error| panic!("the verdict was refused: {error:?}"))
+                .into_effects()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    mm_dsl::MeerkatMachineEffect::EmptyResumeRetirementResolved { verdict } => {
+                        Some(verdict)
+                    }
+                    _ => None,
+                })
+                .expect("the empty-resume verdict is emitted")
+        }
+        for runtime_idle in [true, false] {
+            let mut authority = projection_authority(runtime_idle).expect("authority");
+            let phase = authority.state().lifecycle_phase;
+            let chain = authority.state().starter_continuation_chain;
+            assert_eq!(
+                verdict(
+                    &mut authority,
+                    mm_dsl::MeerkatMachineInput::ResolveEmptyResumeRetirement {
+                        queued_input_present: false,
+                    },
+                ),
+                Verdict::Retire,
+                "nothing queued, session-owned: the released input retires (idle {runtime_idle})"
+            );
+            assert_eq!(
+                verdict(
+                    &mut authority,
+                    mm_dsl::MeerkatMachineInput::KeepEmptyResumeForStarterJob,
+                ),
+                Verdict::KeepServing,
+                "a job owed its end keeps the registration serving (idle {runtime_idle})"
+            );
+            assert_eq!(
+                verdict(
+                    &mut authority,
+                    mm_dsl::MeerkatMachineInput::ResolveEmptyResumeRetirement {
+                        queued_input_present: false,
+                    },
+                ),
+                Verdict::Retire,
+                "the question about the job left nothing behind: the released input answers as before"
+            );
+            assert_eq!(authority.state().lifecycle_phase, phase);
+            assert_eq!(authority.state().starter_continuation_chain, chain);
+        }
+    }
 }

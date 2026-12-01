@@ -6334,18 +6334,25 @@ async fn a_successful_wake_clears_the_refused_restore_progress_with_the_cause() 
     assert!(status.ready, "{status:?}");
 }
 
-/// A roster pass over `identity`, which this runtime has registered and the
-/// pass declares nothing for (its record is its row in the mob's identity
-/// store): the pass's flow holds no outcome of it, so its snapshot is
-/// settled from Core's reads alone.
-async fn install_a_pass_that_declares_nothing_for(
+/// A roster pass over `identity`, which this runtime has registered. With
+/// no `refused`, the pass declares nothing for it (its record is its row in
+/// the mob's identity store): the pass's flow holds no outcome of it, so its
+/// snapshot is settled from Core's reads alone. With one, the pass's wake of
+/// the identity was refused with it.
+async fn install_a_pass_over(
     runtime: &Arc<IdentityRuntime>,
     identity: &AgentIdentity,
+    refused: Option<IdentityRuntimeError>,
 ) {
+    use crate::identity_first::orchestrator::{RestoreFlowResult, RestoreOutcome};
+
     let mode = super::IdentityBootstrapMode::EagerMaterialize;
     let generation = runtime.begin_identity_bootstrap_pending(mode.clone());
-    let result = crate::identity_first::orchestrator::RestoreFlowResult {
-        outcomes: std::collections::BTreeMap::new(),
+    let result = RestoreFlowResult {
+        outcomes: refused
+            .map(|error| (identity.clone(), RestoreOutcome::Refused(Arc::new(error))))
+            .into_iter()
+            .collect(),
         managed_edges: Vec::new(),
         unlisted: std::collections::BTreeMap::new(),
         roster_listings_superseded: std::collections::BTreeSet::new(),
@@ -6384,14 +6391,13 @@ async fn core_s_own_seat_raises_the_entry_a_pass_left_broken(
     core.core.keep_journal();
     let runtime = runtime_over(None, &core);
     runtime.bind_lifecycle_projection(None);
-    runtime
-        .register(spec(&alice))
-        .await
-        .expect("the identity registers");
+    // Registered as a pass registers an identity whose record is its row:
+    // nothing is declared to Core, which holds no member of it.
+    runtime.register_locked(spec(&alice)).await;
     lock(&core.unseated).insert(alice.clone(), cause);
     runtime.settle_lifecycle_projection().await;
 
-    install_a_pass_that_declares_nothing_for(&runtime, &alice).await;
+    install_a_pass_over(&runtime, &alice, None).await;
     let (state, error) = bootstrap_entry_of(&runtime, &alice);
     assert_eq!(
         state,
@@ -6448,14 +6454,65 @@ async fn a_seat_core_owed_an_identity_reads_the_broken_entry_active_once_made() 
     .await;
 }
 
-/// A seat is not a live member Core vouches for: a pass settles an identity
-/// broken because Core holds its member Broken, with Core's reason, and the
-/// lifecycle projection reaches that member's seat in Core's journal only
-/// afterwards (the journal did not read before). The entry keeps the pass's
-/// broken state and Core's reason.
+/// A seat is not a member Core vouches for. After a pass settled an
+/// identity broken because it awaited its preparation, Core seats its
+/// member and holds that member Broken (its restore failed). The lifecycle
+/// projection reaches the seat, and the entry keeps the broken state the
+/// pass gave it.
 #[tokio::test]
 async fn a_seat_of_a_member_core_holds_broken_keeps_the_pass_s_broken_entry() {
-    const REASON: &str = "the member's restore failed";
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    core.core.keep_journal();
+    let runtime = runtime_over(None, &core);
+    runtime.bind_lifecycle_projection(None);
+    // Registered as a pass registers an identity whose record is its row:
+    // nothing is declared to Core, which holds no member of it.
+    runtime.register_locked(spec(&alice)).await;
+    lock(&core.unseated).insert(
+        alice.clone(),
+        meerkat_mob::UnseatedEntryCause::PreparationPending,
+    );
+    runtime.settle_lifecycle_projection().await;
+    install_a_pass_over(&runtime, &alice, None).await;
+    let settled = bootstrap_entry_of(&runtime, &alice);
+    assert_eq!(
+        settled.0,
+        super::IdentityBootstrapState::Broken,
+        "the pass settles the unseated identity broken: {settled:?}"
+    );
+
+    lock(&core.unseated).remove(&alice);
+    bind_live(
+        &core.core,
+        &alice,
+        &spec(&alice).profile,
+        0,
+        Some(SessionId::new()),
+    )
+    .expect("Core seats the identity's member");
+    core.core.mark_broken(
+        &alice,
+        crate::identity_first::bridge::CoreBrokenMember::new("the member's restore failed"),
+    );
+    runtime.settle_lifecycle_projection().await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (bootstrap_entry_of(&runtime, &alice), status.ready),
+        (settled, false),
+        "the seat of a member Core holds Broken raised the entry: {status:?}"
+    );
+}
+
+/// A seat Core journaled before a pass read Core tells that pass nothing
+/// new. Core holds an identity's member seated; the pass's wake of it is
+/// refused for good, so the pass settles it broken with that refusal. The
+/// lifecycle projection reaches the member's seat only afterwards (the
+/// journal did not read before). The entry keeps the pass's broken state
+/// and its cause: only a seat Core makes after the pass's reads raises it.
+#[tokio::test]
+async fn a_seat_journaled_before_a_pass_and_reached_after_it_keeps_the_pass_s_broken_entry() {
     let alice = identity("personal:alice");
     let core = Arc::new(SeatCore::default());
     core.core.keep_journal();
@@ -6470,18 +6527,16 @@ async fn a_seat_of_a_member_core_holds_broken_keeps_the_pass_s_broken_entry() {
     register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
         .await
         .expect("registered live");
-    core.core.mark_broken(
-        &alice,
-        crate::identity_first::bridge::CoreBrokenMember::new(REASON),
+    let refusal = IdentityRuntimeError::Internal("the host's build of the member failed".into());
+    let settled = (
+        super::IdentityBootstrapState::Broken,
+        Some(refusal.to_string()),
     );
-    install_a_pass_that_declares_nothing_for(&runtime, &alice).await;
+    install_a_pass_over(&runtime, &alice, Some(refusal)).await;
     assert_eq!(
         bootstrap_entry_of(&runtime, &alice),
-        (
-            super::IdentityBootstrapState::Broken,
-            Some(REASON.to_string())
-        ),
-        "the pass settles the identity broken with Core's reason"
+        settled,
+        "the pass settles the identity broken with its wake's refusal"
     );
 
     core.journal_pages_fail_before.store(0, Ordering::SeqCst);
@@ -6490,14 +6545,8 @@ async fn a_seat_of_a_member_core_holds_broken_keeps_the_pass_s_broken_entry() {
     let status = runtime.identity_bootstrap_status();
     assert_eq!(
         (bootstrap_entry_of(&runtime, &alice), status.ready),
-        (
-            (
-                super::IdentityBootstrapState::Broken,
-                Some(REASON.to_string())
-            ),
-            false
-        ),
-        "the seat of a member Core holds Broken raised the entry: {status:?}"
+        (settled, false),
+        "a seat Core journaled before the pass raised the entry the pass settled: {status:?}"
     );
 }
 
@@ -6515,10 +6564,9 @@ async fn a_pass_that_read_core_before_a_seat_and_published_after_it_reads_the_en
     core.core.keep_journal();
     let runtime = runtime_over(None, &core);
     runtime.bind_lifecycle_projection(None);
-    runtime
-        .register(spec(&alice))
-        .await
-        .expect("the identity registers");
+    // Registered as a pass registers an identity whose record is its row:
+    // nothing is declared to Core, which holds no member of it.
+    runtime.register_locked(spec(&alice)).await;
     lock(&core.unseated).insert(
         alice.clone(),
         meerkat_mob::UnseatedEntryCause::PreparationPending,
@@ -6531,7 +6579,7 @@ async fn a_pass_that_read_core_before_a_seat_and_published_after_it_reads_the_en
     let (reached_tx, reached_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
     *lock(&core.entry_gate) = Some((1, reached_tx, release_rx));
-    let pass = install_a_pass_that_declares_nothing_for(&runtime, &alice);
+    let pass = install_a_pass_over(&runtime, &alice, None);
     let seat = async {
         tokio::time::timeout(Duration::from_secs(10), reached_rx)
             .await

@@ -3286,10 +3286,17 @@ async fn sqlite_a_resume_overtaken_by_a_rename_is_a_conflict() -> TestResult {
     .await
 }
 
-/// The conflict names the revision the schedule is at, which the door reads
-/// after the store's refusal. When that read fails, its error is the
-/// answer (here a store that is unavailable), and nothing of the update is
-/// written.
+/// After the store refuses an overtaken update the schedule is read again:
+/// first by the schedule service, which reads what the update was applied
+/// to before it applies it again, and, once the service answers the
+/// store's refusal of its last attempt, by the door, for the revision its
+/// conflict names. Here the first read after the other writer's commit
+/// fails. That read is the service's: its error is the answer (here a
+/// store that is unavailable), and nothing of the update is written. The
+/// door's own read is not reached by this row. A failure of that read
+/// answers the read's error too, by the door's own arm, and no row runs
+/// it: the two answers are the same, so a row would have to tell the reads
+/// apart by their count.
 #[tokio::test]
 async fn an_overtaken_update_whose_read_again_fails_answers_that_reads_error() -> TestResult {
     let (inner, _dir) = memory_store();

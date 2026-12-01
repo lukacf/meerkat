@@ -618,8 +618,12 @@ fn with_record_id(mut answer: Value, record_id: Option<&str>) -> Value {
 
 /// Each of `answers` with the `record_id` of the revision its `member`
 /// names.
+///
+/// The identity runtime is named `identity_runtime` in this file, as in the
+/// other handler files: the handlers' source guard reads a value named
+/// `runtime` as the runtime that serves mobs.
 async fn with_record_ids(
-    runtime: &crate::identity_first::IdentityRuntime,
+    identity_runtime: &crate::identity_first::IdentityRuntime,
     realm: &str,
     answers: Vec<Value>,
     member: &str,
@@ -631,7 +635,9 @@ async fn with_record_ids(
     // An answer without the member cannot be matched with its record id:
     // then none is named.
     let record_ids = if revisions.len() == answers.len() {
-        runtime.agent_memory_record_ids(realm, &revisions).await
+        identity_runtime
+            .agent_memory_record_ids(realm, &revisions)
+            .await
     } else {
         None
     };
@@ -647,12 +653,12 @@ async fn with_record_ids(
 
 /// The answer of `meta/agent_memory/remember`: the record as written.
 pub(crate) async fn agent_memory_remember_answer(
-    runtime: &crate::identity_first::IdentityRuntime,
+    identity_runtime: &crate::identity_first::IdentityRuntime,
     realm: &str,
     record: &crate::identity_first::AgentMemoryRecord,
 ) -> Value {
     let answer = serde_json::to_value(record).unwrap_or(Value::Null);
-    with_record_ids(runtime, realm, vec![answer], "memory_id")
+    with_record_ids(identity_runtime, realm, vec![answer], "memory_id")
         .await
         .pop()
         .unwrap_or(Value::Null)
@@ -661,29 +667,29 @@ pub(crate) async fn agent_memory_remember_answer(
 /// The answer of `meta/agent_memory/recall`: the records the request
 /// selects, or the one record its `record_id` names.
 pub(crate) async fn agent_memory_recall_answer(
-    runtime: &crate::identity_first::IdentityRuntime,
+    identity_runtime: &crate::identity_first::IdentityRuntime,
     recall: AgentMemoryRecallRpcRequest,
 ) -> Result<Value, crate::identity_first::AgentMemoryError> {
     let realm = recall.request.realm.clone();
     let records = match &recall.record_id {
-        Some(record_id) => runtime
+        Some(record_id) => identity_runtime
             .recall_agent_memory_record(&realm, &recall.request.identity, record_id)
             .await?
             .into_iter()
             .collect(),
-        None => runtime.recall_agent_memory(recall.request).await?,
+        None => identity_runtime.recall_agent_memory(recall.request).await?,
     };
     let answers = records
         .iter()
         .map(|record| serde_json::to_value(record).unwrap_or(Value::Null))
         .collect();
-    let records = with_record_ids(runtime, &realm, answers, "memory_id").await;
+    let records = with_record_ids(identity_runtime, &realm, answers, "memory_id").await;
     Ok(serde_json::json!({ "records": records }))
 }
 
 /// The answer of `meta/agent_memory/manifest`: the metadata rows.
 pub(crate) async fn agent_memory_manifest_answer(
-    runtime: &crate::identity_first::IdentityRuntime,
+    identity_runtime: &crate::identity_first::IdentityRuntime,
     realm: &str,
     rows: &[crate::memory::records::RecordMeta],
 ) -> Value {
@@ -691,7 +697,7 @@ pub(crate) async fn agent_memory_manifest_answer(
         .iter()
         .map(|row| serde_json::to_value(row).unwrap_or(Value::Null))
         .collect();
-    let records = with_record_ids(runtime, realm, answers, "id").await;
+    let records = with_record_ids(identity_runtime, realm, answers, "id").await;
     serde_json::json!({ "records": records })
 }
 

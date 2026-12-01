@@ -2,14 +2,18 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { eventually } = require("./acceptance-runtime.cjs");
-const { assertScopeCancellation, heldReadsBeforeSwitch, heldReadsOfLastStart } = require("./recovery-scope-oracle.cjs");
+const { assertScopeCancellation, heldReadsBeforeSwitch, heldReadsOfLastStart, liveHeldReads } = require("./recovery-scope-oracle.cjs");
 
 function validEvidence() {
+  const held = [{ scope: "scope-a", status: 200, heldAt: 20, abortedAt: 31, releasedAt: 40,
+    response: JSON.stringify({ result: { frames: [{ id: "old:frame", payload: { text: "Private old owner record" } }], latest_cursor: "old:cursor" } }) }];
   return {
     phase: "repair", host: "shared", oldScope: "scope-a", replacementScope: "scope-b", switchedAt: 30,
     oldMarker: "Private old owner record", replacementMarker: "Replacement owner record",
-    held: [{ scope: "scope-a", status: 200, heldAt: 20, abortedAt: 31, releasedAt: 40,
-      response: JSON.stringify({ result: { frames: [{ id: "old:frame", payload: { text: "Private old owner record" } }], latest_cursor: "old:cursor" } }) }],
+    held,
+    // The proxy's whole held list: a read the console cancelled itself before
+    // the switch, then the one the switch cancels.
+    everyHeld: [{ scope: "scope-a", status: 200, heldAt: 12, abortedAt: 18, releasedAt: 40 }, ...held],
     observations: [
       { scope: "scope-a", path: "/console/timeline/stream", status: 409, startedAt: 15 },
       { scope: "scope-b", path: "/console/rpc", method: "POST", startedAt: 32, endedAt: 33, status: 200,
@@ -45,6 +49,11 @@ for (const [name, corrupt] of [
   ["replacement did not resume", value => { value.phaseAfter = "retrying"; }],
   ["repair was not caused by real expired replay", value => { value.observations[0].status = 200; }],
   ["duplicate replacement rows", value => { value.rows.push(value.rows[0]); }],
+  // A read of the old scope that came to be held after the scenario took its
+  // list, and that the switch left live: it is in the proxy's whole list only.
+  ["an old read held after the list was taken and left live by the switch", value => { value.everyHeld.push({ scope: "scope-a", status: 200, heldAt: 29, releasedAt: 40 }); }],
+  ["an old read held after the switch and never cancelled", value => { value.everyHeld.push({ scope: "scope-a", status: 200, heldAt: 33, releasedAt: 40 }); }],
+  ["no record of the proxy's whole held list", value => { delete value.everyHeld; }],
 ]) {
   test(`rejects ${name}`, () => {
     const evidence = validEvidence(); corrupt(evidence);
@@ -211,4 +220,24 @@ test("a console that cancels its held read and holds no other fails before the s
   await assert.rejects(
     heldReadsBeforeSwitch({ held: [], phase: "repair", wait, settle: async () => {} }),
     /real repair response held before authority switch/);
+});
+
+test("the old reads still live are the ones of that scope no one has cancelled", () => {
+  const cancelled = heldItem(7, 8, { abortedAt: 9 }), live = heldItem(10, 11), late = heldItem(12, 14);
+  const other = { observation: { scope: "scope-b", path: "/console/rpc", method: "POST", status: 200, startedAt: 13, heldAt: 15 } };
+  assert.deepEqual(liveHeldReads({ held: [cancelled, live, other, late], scope: "scope-a" }), [live, late]);
+  live.observation.abortedAt = 16; late.observation.abortedAt = 17;
+  assert.deepEqual(liveHeldReads({ held: [cancelled, live, other, late], scope: "scope-a" }), []);
+});
+
+test("an old read that the console cancelled itself before the switch is no leak", () => {
+  const evidence = validEvidence();
+  evidence.everyHeld.unshift({ scope: "scope-a", status: 200, heldAt: 5, abortedAt: 6, releasedAt: 40 });
+  assert.doesNotThrow(() => assertScopeCancellation(evidence));
+});
+
+test("an old read held late and left live fails with its own sentence", () => {
+  const evidence = validEvidence();
+  evidence.everyHeld.push({ scope: "scope-a", status: 200, heldAt: 29, releasedAt: 40 });
+  assert.throws(() => assertScopeCancellation(evidence), /every held read of the old authority has a recorded cancellation/);
 });

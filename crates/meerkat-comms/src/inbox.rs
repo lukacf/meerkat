@@ -148,6 +148,10 @@ pub(crate) struct ClassifiedInboxEntry {
     /// The governed work the item was sent under, when an in-process sender
     /// carried one.
     pub(crate) governed_send_origin: Option<meerkat_core::GovernedSendOrigin>,
+    /// The delivery marks an authenticated sender put on its peer message;
+    /// empty for an item of any other sender. Read only where the queue
+    /// claim is built.
+    pub(crate) message_marks: meerkat_core::comms::PeerMessageMarks,
     /// Wall-clock time at which the queue admitted the item.
     pub(crate) enqueued_at: meerkat_core::time_compat::SystemTime,
 }
@@ -503,6 +507,13 @@ impl ClassifiedInboxQueue {
             text_projection: prepared.text_projection,
             sender_authentication: prepared.sender_authentication,
             governed_send_origin: prepared.governed_send_origin,
+            // A mark is a claim on its sender's own topic: the entry keeps
+            // marks only for a sender the transport established.
+            message_marks: if prepared.sender_authentication.is_established() {
+                prepared.message_marks
+            } else {
+                meerkat_core::comms::PeerMessageMarks::default()
+            },
             enqueued_at: meerkat_core::time_compat::SystemTime::now(),
         };
         let is_actionable = entry.actionable;
@@ -1205,11 +1216,13 @@ impl InboxSender {
         &self,
         envelope: Envelope,
         require_peer_auth: bool,
+        message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> IngressDeliveryOutcome {
         self.send_classified_for_delivery(
             InboxItem::External { envelope },
             None,
             listener_sender_authentication(require_peer_auth),
+            message_marks,
         )
         .await
     }
@@ -1226,12 +1239,14 @@ impl InboxSender {
         envelope: Envelope,
         require_peer_auth: bool,
         observed_source: SocketAddr,
+        message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> IngressDeliveryOutcome {
         let observed_source = require_peer_auth.then_some(observed_source);
         self.send_classified_for_delivery(
             InboxItem::External { envelope },
             observed_source,
             listener_sender_authentication(require_peer_auth),
+            message_marks,
         )
         .await
     }
@@ -1343,7 +1358,7 @@ impl InboxSender {
         self.send_wait_with_sender_authentication(
             item,
             meerkat_core::PeerIngressSenderAuthentication::Unverified,
-            None,
+            crate::signed_extras::BesideEnvelope::default(),
         )
         .await
     }
@@ -1352,16 +1367,17 @@ impl InboxSender {
     /// awaiting queue capacity instead of reporting `InboxFull`, for an
     /// in-process delivery: the sending runtime built the envelope from its
     /// own keypair in this process, so its sender is established. The item
-    /// keeps the governed origin its sender carried, if any.
+    /// keeps what its sender carried beside the envelope: the governed
+    /// origin, if any, and the delivery marks.
     pub(crate) async fn send_wait_in_process(
         &self,
         item: InboxItem,
-        governed_send_origin: Option<meerkat_core::GovernedSendOrigin>,
+        beside: crate::signed_extras::BesideEnvelope,
     ) -> AdmissionOutcome {
         self.send_wait_with_sender_authentication(
             item,
             meerkat_core::PeerIngressSenderAuthentication::InProcess,
-            governed_send_origin,
+            beside,
         )
         .await
     }
@@ -1370,11 +1386,11 @@ impl InboxSender {
         &self,
         item: InboxItem,
         sender_authentication: meerkat_core::PeerIngressSenderAuthentication,
-        governed_send_origin: Option<meerkat_core::GovernedSendOrigin>,
+        beside: crate::signed_extras::BesideEnvelope,
     ) -> AdmissionOutcome {
         if self.classification_context.is_some() {
             return self
-                .send_classified_wait(item, sender_authentication, governed_send_origin)
+                .send_classified_wait(item, sender_authentication, beside)
                 .await;
         }
         let _ = item;
@@ -1403,7 +1419,7 @@ impl InboxSender {
         &self,
         item: InboxItem,
         park_bound: std::time::Duration,
-        governed_send_origin: Option<meerkat_core::GovernedSendOrigin>,
+        beside: crate::signed_extras::BesideEnvelope,
     ) -> BoundedIngressDelivery {
         let (Some(ctx), Some(classified_queue)) =
             (&self.classification_context, &self.classified_queue)
@@ -1421,7 +1437,8 @@ impl InboxSender {
         // own keypair in this process, and the item keeps the governed origin
         // that sender carried.
         prepared.sender_authentication = meerkat_core::PeerIngressSenderAuthentication::InProcess;
-        prepared.governed_send_origin = governed_send_origin;
+        prepared.governed_send_origin = beside.governed_origin;
+        prepared.message_marks = beside.marks;
         // ONE budget across both parks, tracked as remaining time rather than
         // as a `tokio::time::Instant` deadline: the wasm glue behind
         // `crate::tokio` exposes neither `Instant` nor `timeout_at`, and this
@@ -1498,7 +1515,7 @@ impl InboxSender {
         &self,
         item: InboxItem,
         sender_authentication: meerkat_core::PeerIngressSenderAuthentication,
-        governed_send_origin: Option<meerkat_core::GovernedSendOrigin>,
+        beside: crate::signed_extras::BesideEnvelope,
     ) -> AdmissionOutcome {
         let (Some(ctx), Some(classified_queue)) =
             (&self.classification_context, &self.classified_queue)
@@ -1522,7 +1539,8 @@ impl InboxSender {
         };
         let mut result = result;
         result.sender_authentication = sender_authentication;
-        result.governed_send_origin = governed_send_origin;
+        result.governed_send_origin = beside.governed_origin;
+        result.message_marks = beside.marks;
         let kind = result.kind;
         let mut prepared = Some(result);
         let capacity_notify = classified_queue.lock().capacity_notifier();
@@ -1588,6 +1606,7 @@ impl InboxSender {
         item: InboxItem,
         observed_tcp_source: Option<SocketAddr>,
         sender_authentication: meerkat_core::PeerIngressSenderAuthentication,
+        message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> IngressDeliveryOutcome {
         let (Some(ctx), Some(classified_queue)) =
             (&self.classification_context, &self.classified_queue)
@@ -1603,6 +1622,7 @@ impl InboxSender {
             };
         };
         prepared.sender_authentication = sender_authentication;
+        prepared.message_marks = message_marks;
         let (completion, receipt) = IngressCompletion::new();
         let decision = classified_queue
             .lock()

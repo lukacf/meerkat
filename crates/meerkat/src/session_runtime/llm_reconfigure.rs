@@ -846,10 +846,11 @@ impl SessionRuntimeLlmReconfigureHostBlueprint {
     /// process that composes a second service over the bundle of its first),
     /// the hosts of both are kept: each service holds its own live session
     /// actors, and a session's reconfiguration is carried out by the host
-    /// whose service holds the session. A host is kept only while its
-    /// service lives. The services composed over one machine must stand on
-    /// one persistence bundle, and a session is taken to be live in one of
-    /// them at a time.
+    /// whose service holds the session. A host these installs add is kept
+    /// only while its service lives; the host that stood on the machine
+    /// first leaves when a call finds its service gone. The services
+    /// composed over one machine must stand on one persistence bundle, and
+    /// a session is taken to be live in one of them at a time.
     ///
     /// These installs wait for one another, so two on one machine lose
     /// neither host. A host set on the machine directly
@@ -1732,8 +1733,8 @@ impl SessionLlmReconfigureHost for SessionRuntimeLlmReconfigureHost {
 /// A host is kept only while its service lives. Every install and every
 /// call drops the canonical hosts whose service is gone, so a process that
 /// composes a service for each piece of work, and drops it after, keeps the
-/// hosts of the services that live. When no service is left, the newest host
-/// stays and answers `Destroyed`.
+/// hosts of the services that live. When no service is left, one host stays
+/// and answers `Destroyed`.
 ///
 /// The host that stood on the machine before the first of these installs is
 /// kept as the oldest. This module cannot read its type (it is the first

@@ -11392,7 +11392,11 @@ impl MobBuilder {
             operator_instruction_journal: Some(epoch_events),
             operator_instruction_member_rows: None,
         };
-        restore_resumed_members(
+        let restored_members = restore_set
+            .iter()
+            .map(|candidate| candidate.entry.agent_identity.clone())
+            .collect::<Vec<_>>();
+        let restored = restore_resumed_members(
             &restore_context,
             restore_set,
             restore_concurrency,
@@ -11411,7 +11415,13 @@ impl MobBuilder {
                 recovered_without_endpoint: &mut new_recovered_session_bindings_without_endpoint,
             },
         )
-        .await?;
+        .await;
+        // The restored sessions were built with the accept of their comms
+        // listeners held. They are released once the trust batch below has
+        // run, and on every earlier way out of this start.
+        let held_member_listeners =
+            RestoredMemberListeners::of(provisioner, roster, &restored_members).await;
+        restored?;
         // `on_demand_verified`: one read-only durable verdict for each member
         // the plan leaves Dormant, before the mob reports ready. A member whose
         // durable session cannot be resumed is Broken through the machine, as
@@ -11734,6 +11744,9 @@ impl MobBuilder {
             &tool_handle.restore_diagnostics,
         )
         .await?;
+        // The trust batch restored the rows of the edges MobMachine holds:
+        // the restored members' listeners begin to accept.
+        drop(held_member_listeners);
         // The boot set settled (each member is bound or Broken) and every
         // legacy member's endpoint is recovered: seal the plan. From here on
         // every Dormant or Waking member has a durable endpoint or owes one,
@@ -13444,6 +13457,48 @@ fn member_restore_reapplied<T>(
             entry.agent_identity
         ))
     })
+}
+
+/// The comms runtimes of the members a cold resume restored. Their sessions
+/// were built with the accept of their comms listeners held
+/// (`RuntimeRevivalIntent::ColdRestore`), because the resume restores their
+/// trust rows afterwards, in its trust batch. Dropping this releases them
+/// (`CommsRuntime::release_held_listeners`): the resume drops it once the
+/// trust batch has run, and a resume that fails before that drops it on its
+/// way out, so no restored member is left with listeners that are bound and
+/// never accept. A runtime with no held listener is left as it is.
+#[cfg(feature = "runtime-adapter")]
+struct RestoredMemberListeners(Vec<Arc<dyn meerkat_core::agent::CommsRuntime>>);
+
+#[cfg(feature = "runtime-adapter")]
+impl RestoredMemberListeners {
+    /// The comms runtimes `members` hold now, read from their roster entries
+    /// after the restore (a restore may have repointed a member's session).
+    async fn of(
+        provisioner: &dyn MobProvisioner,
+        roster: &Roster,
+        members: &[AgentIdentity],
+    ) -> Self {
+        let mut runtimes = Vec::new();
+        for member in members {
+            let Some(entry) = roster.get(member) else {
+                continue;
+            };
+            if let Some(comms) = provisioner.comms_runtime(&entry.member_ref).await {
+                runtimes.push(comms);
+            }
+        }
+        Self(runtimes)
+    }
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl Drop for RestoredMemberListeners {
+    fn drop(&mut self) {
+        for comms in &self.0 {
+            comms.release_held_listeners();
+        }
+    }
 }
 
 /// Restore `restore_set` (see [`resume_restore_set`]) in a cold resume.

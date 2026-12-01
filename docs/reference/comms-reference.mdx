@@ -219,6 +219,22 @@ woken (from inside its own build) to a member that is not live is refused
 `sender_waking` instead of waiting, so two builds that message each other
 cannot wait on each other.
 
+A member whose session has a socket listener of its own (`comms.mode` `tcp`
+or `uds`) is reached by a wired peer in another process over that listener.
+When its mob restores the member (a start that resumes the mob, or a wake),
+the session is built first and the trust rows of the member's edges are
+restored after it. The build binds the listener, so the member's address is
+there, and the listener accepts only once the rows are restored. A connection
+a wired peer makes in between waits in the listener's queue and is served
+then: its envelope is taken and acknowledged. If the restore outlasts the
+sender's `ack_timeout_secs`, the sender reads the ordinary ambiguous delivery
+and the envelope can still be taken when the listener begins to accept, so
+reconcile before retrying, as above. A restore that fails or is stopped
+closes the listener with the session: the waiting connection is closed with
+nothing written and nothing was taken. A sender the member is not wired to
+gets the answer it always got, once its connection is served: the connection
+is closed without an acknowledgement.
+
 External events use `session/external_event`, stdin, REST webhook, or an
 explicit plain TCP/UDS event listener. Plain listeners are separate from the
 signed peer listener and require an explicit open-auth posture. Do not expose

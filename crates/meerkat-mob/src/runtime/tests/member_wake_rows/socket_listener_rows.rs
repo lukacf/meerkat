@@ -6,14 +6,16 @@
 //! over an external edge: each side holds the other's trust row. A wake
 //! builds the member's session, and with it its comms runtime, with no trust
 //! rows; the mob restores the rows of the edges MobMachine holds at the
-//! wake's topology step, after its readiness. The rows hold a wake in that
-//! span with the readiness hold and pin what a wired outside peer's message
-//! gets there.
+//! wake's topology step, after its readiness. The session's listeners are
+//! bound by the build and accept only once that step has run. The rows hold
+//! a wake before its readiness with the readiness hold and pin what an
+//! outside peer's message gets there.
 //!
 //! The outside peer is a comms runtime of its own that reaches the member
 //! only over the member's socket. Its envelopes pass a relay in front of that
 //! socket, which says when one whole envelope has been handed to the
-//! member's listener, so a row acts on a fact and never on elapsed time.
+//! member's listener and what the member wrote back, so a row acts on a fact
+//! and never on elapsed time.
 
 use super::*;
 use std::path::{Path, PathBuf};
@@ -43,18 +45,35 @@ async fn socket_member_fixture(label: &str) -> (WakeFixture, tempfile::TempDir) 
     (fixture, sockets)
 }
 
+/// Dial the member's socket until a listener is bound there: a row may send
+/// before the member's session is built.
+async fn dial_member(member_socket: &Path) -> Option<tokio::net::UnixStream> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let Ok(stream) = tokio::net::UnixStream::connect(member_socket).await {
+                return stream;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .ok()
+}
+
 /// Carry the envelopes of the outside peer to the member's socket: for each
 /// connection, read one whole length-prefixed envelope, hand it to the
-/// member's listener, report it on `handed`, then carry bytes both ways until
-/// either side closes.
+/// member's listener and report it on `handed`; then carry what the member
+/// writes back until it closes, and report those bytes on `answers`.
 async fn relay_envelopes(
     front: tokio::net::UnixListener,
     member_socket: PathBuf,
     handed: tokio::sync::mpsc::UnboundedSender<()>,
+    answers: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
 ) {
     while let Ok((mut peer_side, _)) = front.accept().await {
         let member_socket = member_socket.clone();
         let handed = handed.clone();
+        let answers = answers.clone();
         tokio::spawn(async move {
             let mut prefix = [0_u8; 4];
             if peer_side.read_exact(&mut prefix).await.is_err() {
@@ -64,7 +83,7 @@ async fn relay_envelopes(
             if peer_side.read_exact(&mut envelope).await.is_err() {
                 return;
             }
-            let Ok(mut member_side) = tokio::net::UnixStream::connect(&member_socket).await else {
+            let Some(mut member_side) = dial_member(&member_socket).await else {
                 return;
             };
             if member_side.write_all(&prefix).await.is_err()
@@ -73,18 +92,31 @@ async fn relay_envelopes(
                 return;
             }
             let _ = handed.send(());
-            let _ = tokio::io::copy_bidirectional(&mut peer_side, &mut member_side).await;
+            let mut answer = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            while let Ok(read) = member_side.read(&mut buffer).await {
+                if read == 0 {
+                    break;
+                }
+                answer.extend_from_slice(&buffer[..read]);
+                if peer_side.write_all(&buffer[..read]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = answers.send(answer);
         });
     }
 }
 
-/// A peer outside the mob, wired with one member on both sides.
+/// A peer outside the mob that trusts one member's key at a relay in front
+/// of the member's socket.
 struct OutsidePeer {
     name: String,
     runtime: Arc<meerkat_comms::CommsRuntime>,
     _finalizer: meerkat_runtime::TestPeerIngressRuntimeFinalizer,
     member_route: PeerRoute,
     handed: tokio::sync::mpsc::UnboundedReceiver<()>,
+    answers: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     relay: tokio::task::JoinHandle<()>,
 }
 
@@ -95,10 +127,9 @@ impl Drop for OutsidePeer {
 }
 
 impl OutsidePeer {
-    /// An outside peer wired with the Live `member`: the peer trusts the
-    /// member's key at the relay's address, and the mob wires the member to
-    /// the peer as an external edge.
-    async fn wired_with(fixture: &WakeFixture, member: &AgentIdentity, sockets: &Path) -> Self {
+    /// An outside peer that trusts the Live `member` and that the member
+    /// does not trust: not linked.
+    async fn not_linked(fixture: &WakeFixture, member: &AgentIdentity, sockets: &Path) -> Self {
         let name = format!("outside-peer-{}", Uuid::new_v4().simple());
         let runtime = Arc::new(
             meerkat_comms::CommsRuntime::inproc_only(&name).expect("outside peer runtime"),
@@ -115,10 +146,16 @@ impl OutsidePeer {
             ),
         );
 
-        let relay_socket = sockets.join("relay.sock");
+        let relay_socket = sockets.join(format!("relay-{}.sock", Uuid::new_v4().simple()));
         let front = tokio::net::UnixListener::bind(&relay_socket).expect("bind the relay's socket");
         let (handed_tx, handed) = tokio::sync::mpsc::unbounded_channel();
-        let relay = tokio::spawn(relay_envelopes(front, member_socket(sockets), handed_tx));
+        let (answers_tx, answers) = tokio::sync::mpsc::unbounded_channel();
+        let relay = tokio::spawn(relay_envelopes(
+            front,
+            member_socket(sockets),
+            handed_tx,
+            answers_tx,
+        ));
 
         let member_comms = fixture.comms(member).await;
         let member_name = fixture.comms_name(member);
@@ -143,11 +180,27 @@ impl OutsidePeer {
         .await;
         let member_route = test_trusted_peer_route(&runtime, &member_name);
 
+        Self {
+            name,
+            runtime,
+            _finalizer: finalizer,
+            member_route,
+            handed,
+            answers,
+            relay,
+        }
+    }
+
+    /// An outside peer wired with the Live `member` on both sides: the peer
+    /// trusts the member, and the mob wires the member to the peer as an
+    /// external edge.
+    async fn wired_with(fixture: &WakeFixture, member: &AgentIdentity, sockets: &Path) -> Self {
+        let peer = Self::not_linked(fixture, member, sockets).await;
         let peer_descriptor = TrustedPeerDescriptor::unsigned_with_pubkey(
-            name.as_str(),
-            runtime.public_key().to_peer_id().to_string(),
-            *runtime.public_key().as_bytes(),
-            runtime.advertised_address(),
+            peer.name.as_str(),
+            peer.runtime.public_key().to_peer_id().to_string(),
+            *peer.runtime.public_key().as_bytes(),
+            peer.runtime.advertised_address(),
         )
         .expect("the outside peer's descriptor");
         tokio::time::timeout(
@@ -159,15 +212,7 @@ impl OutsidePeer {
         .await
         .expect("the external wire answers")
         .expect("the member is wired to the outside peer");
-
-        Self {
-            name,
-            runtime,
-            _finalizer: finalizer,
-            member_route,
-            handed,
-            relay,
-        }
+        peer
     }
 
     /// Send `body` to the member, on a task of its own.
@@ -200,6 +245,14 @@ impl OutsidePeer {
             .expect("the relay hands the envelope to the member's socket")
             .expect("the relay runs");
     }
+
+    /// The bytes the member wrote back on the next connection it closed.
+    async fn member_answer(&mut self) -> Vec<u8> {
+        tokio::time::timeout(WAIT, self.answers.recv())
+            .await
+            .expect("the member closes the connection")
+            .expect("the relay runs")
+    }
 }
 
 /// Whether `member`'s comms runtime holds a trust row named `peer`.
@@ -220,6 +273,59 @@ async fn answer(
         .await
         .expect("the send answers")
         .expect("the send task joins")
+}
+
+/// What a sender reads when nothing was acknowledged, without the envelope
+/// id (every send has its own).
+fn unacknowledged(answer: &Result<SendReceipt, SendError>) -> String {
+    match answer {
+        Err(SendError::AmbiguousDelivery { detail, .. }) => {
+            format!("ambiguous delivery: {detail}")
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// Start a wake of the released `member` that holds before its readiness,
+/// and wait until its plan is applied: the member's session and comms
+/// runtime are built, its trust rows are not restored.
+async fn wake_held_before_readiness(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+) -> (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<Result<(), MobError>>,
+) {
+    let readiness = crate::runtime::actor::member_wake_turn::hold_wake_readiness_for_test(member);
+    let wake = {
+        let handle = fixture.handle.clone();
+        let woken = member.clone();
+        tokio::spawn(async move { handle.ensure_member_live(&woken).await })
+    };
+    wait_wake_bound(fixture, member).await;
+    (readiness, wake)
+}
+
+async fn woken(wake: tokio::task::JoinHandle<Result<(), MobError>>) -> Result<(), MobError> {
+    tokio::time::timeout(WAIT, wake)
+        .await
+        .expect("the wake answers")
+        .expect("the wake task joins")
+}
+
+/// Wait until no listener holds the member's socket, and answer how a
+/// connection to it is refused.
+async fn refusal(socket: &Path) -> std::io::ErrorKind {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match tokio::net::UnixStream::connect(socket).await {
+                Err(error) => return error.kind(),
+                Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("no listener is left on the member's socket")
 }
 
 /// A wired outside peer's message that is in a waking member's socket before
@@ -253,16 +359,8 @@ async fn a_wired_outside_peers_message_to_a_waking_socket_member_is_taken() {
         .expect("the Live member takes the outside peer's message");
     assert_eq!(fixture.delivered_count(&member, &live).await, 1);
 
-    // A wake held between its applied plan and its readiness: the member's
-    // session and comms runtime are built, its trust rows are not restored.
     fixture.release(&member).await;
-    let readiness = crate::runtime::actor::member_wake_turn::hold_wake_readiness_for_test(&member);
-    let wake = {
-        let handle = fixture.handle.clone();
-        let woken = member.clone();
-        tokio::spawn(async move { handle.ensure_member_live(&woken).await })
-    };
-    wait_wake_bound(&fixture, &member).await;
+    let (readiness, wake) = wake_held_before_readiness(&fixture, &member).await;
     assert!(
         !trusts(&fixture, &member, &peer.name).await,
         "the held wake has not restored the member's trust row for the outside peer"
@@ -273,22 +371,17 @@ async fn a_wired_outside_peers_message_to_a_waking_socket_member_is_taken() {
     let sent = peer.send(&held);
     peer.envelope_handed().await;
 
-    // RED FORM: the sender's answer is awaited here, inside the hold, so the
-    // envelope is judged before the wake restores any trust row.
-    let taken = answer(sent).await;
-
     readiness
         .send(true)
         .expect("the held wake waits for its readiness");
-    tokio::time::timeout(WAIT, wake)
-        .await
-        .expect("the wake answers")
-        .expect("the wake task joins")
-        .expect("the member wakes");
+    woken(wake).await.expect("the member wakes");
     assert!(
         trusts(&fixture, &member, &peer.name).await,
         "the wake restored the member's trust row for the outside peer"
     );
+    // STANDING FORM: the sender's answer is awaited after the wake. (The red
+    // form awaits it before the hold is released.)
+    let taken = answer(sent).await;
     assert!(
         taken.is_ok(),
         "a wired outside peer's message that reached a waking member's socket before the wake \
@@ -296,4 +389,313 @@ async fn a_wired_outside_peers_message_to_a_waking_socket_member_is_taken() {
     );
     assert_eq!(fixture.delivered_count(&member, &held).await, 1);
     fixture.finish().await;
+}
+
+/// A wired outside peer's message dialed from before the wake is asked is
+/// taken: the relay hands the envelope to the member's socket as soon as the
+/// build binds it, before the build has installed the session's receive
+/// authority on the comms runtime and long before any trust row.
+///
+/// RED: let the member's listeners serve from the session build. The
+/// envelope is judged inside the build, with no receive authority or with no
+/// trust row, and dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_dialed_before_a_socket_members_wake_builds_it_is_taken() {
+    let (fixture, sockets) = socket_member_fixture("wake-socket-early").await;
+    let member = fixture.spawn("socket-early-member").await;
+    let mut peer = OutsidePeer::wired_with(&fixture, &member, sockets.path()).await;
+    fixture.release(&member).await;
+
+    // The relay holds the envelope and dials the member's socket, which no
+    // listener holds while the member is Dormant.
+    let early = token("socket-early");
+    let sent = peer.send(&early);
+
+    let (readiness, wake) = wake_held_before_readiness(&fixture, &member).await;
+    peer.envelope_handed().await;
+    readiness
+        .send(true)
+        .expect("the held wake waits for its readiness");
+    woken(wake).await.expect("the member wakes");
+    let taken = answer(sent).await;
+    assert!(
+        taken.is_ok(),
+        "a wired outside peer's message that was in the member's socket from the wake's build \
+         on was not taken: {taken:?}"
+    );
+    assert_eq!(fixture.delivered_count(&member, &early).await, 1);
+    fixture.finish().await;
+}
+
+/// A session built by a path that restores no trust rows afterwards accepts
+/// at once: a spawned socket member takes a wired outside peer's message
+/// with no release.
+///
+/// RED: hold the accept of every session's listeners. Nothing releases a
+/// spawned member's, and the peer's message is never answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spawned_socket_member_accepts_at_once() {
+    let (fixture, sockets) = socket_member_fixture("spawn-socket-listener").await;
+    let member = fixture.spawn("socket-spawned-member").await;
+    let mut peer = OutsidePeer::wired_with(&fixture, &member, sockets.path()).await;
+
+    let body = token("socket-spawned");
+    let sent = peer.send(&body);
+    peer.envelope_handed().await;
+    answer(sent)
+        .await
+        .expect("the spawned member takes the outside peer's message");
+    assert!(
+        !peer.member_answer().await.is_empty(),
+        "the member acknowledged the message"
+    );
+    assert_eq!(fixture.delivered_count(&member, &body).await, 1);
+    fixture.finish().await;
+}
+
+/// A wake that ends inside the hold ends the member's listeners with its
+/// session: the stop rolls the wake's provision back, the connection a
+/// wired peer made meanwhile is closed with nothing written, its message is
+/// in no transcript, and the member's socket refuses a connection as it did
+/// while the member was Dormant.
+///
+/// RED: let the held listener outlive its session (keep the task that waits
+/// for the release apart from the runtime's listener handles). The socket
+/// stays bound with nobody accepting, and the peer's connection is never
+/// closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_stopped_inside_the_hold_ends_the_members_listeners_with_its_session() {
+    let (fixture, sockets) = socket_member_fixture("wake-socket-stopped").await;
+    let member = fixture.spawn("socket-stopped-member").await;
+    let session = fixture.session(&member).await;
+    let mut peer = OutsidePeer::wired_with(&fixture, &member, sockets.path()).await;
+    fixture.release(&member).await;
+    let socket = member_socket(sockets.path());
+    let dormant = refusal(&socket).await;
+
+    let (readiness, wake) = wake_held_before_readiness(&fixture, &member).await;
+    let held = token("socket-stopped");
+    let sent = peer.send(&held);
+    peer.envelope_handed().await;
+
+    let stop = {
+        let handle = fixture.handle.clone();
+        tokio::spawn(async move { handle.stop().await })
+    };
+    tokio::time::timeout(STEP, async {
+        while !matches!(fixture.handle.status().await, Ok(MobState::Stopped)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the stop lands while the wake's readiness is held");
+    let _ = readiness.send(true);
+    let ended = woken(wake).await;
+    assert!(
+        matches!(
+            ended,
+            Err(MobError::MemberWakeRefused {
+                refusal: crate::MemberWakeRefusal::MobNotRunning,
+                ..
+            })
+        ),
+        "the stop ended the wake: {ended:?}"
+    );
+    tokio::time::timeout(WAIT, stop)
+        .await
+        .expect("the stop answers")
+        .expect("the stop task joins")
+        .expect("the stop succeeds");
+
+    // The connection the peer made in the hold is closed, nothing written.
+    assert!(
+        peer.member_answer().await.is_empty(),
+        "the ended wake's listener wrote nothing back"
+    );
+    let unanswered = answer(sent).await;
+    assert!(
+        unanswered.is_err(),
+        "a message to a member whose wake ended was acknowledged: {unanswered:?}"
+    );
+    assert!(
+        !fixture.transcript(&session).await.contains(&held),
+        "a message to a member whose wake ended is in its transcript"
+    );
+    // No listener is left on the member's socket.
+    assert_eq!(
+        refusal(&socket).await,
+        dormant,
+        "the member's socket answers as it did while the member was Dormant"
+    );
+    fixture.finish().await;
+}
+
+/// An outside peer the member is not wired to gets one answer whenever its
+/// envelope reaches the member's socket: the connection is closed with
+/// nothing written and the sender reads an unacknowledged delivery, the same
+/// for a Live member, for a waking member whose listeners accept only after
+/// the wake's topology step, and for the woken member afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_not_linked_peer_reads_one_answer_before_and_after_a_waking_members_listeners_accept() {
+    let (fixture, sockets) = socket_member_fixture("wake-socket-not-linked").await;
+    let member = fixture.spawn("socket-unlinked-member").await;
+    // A wired peer, so the wake has a trust row to restore.
+    let _wired = OutsidePeer::wired_with(&fixture, &member, sockets.path()).await;
+    let mut stranger = OutsidePeer::not_linked(&fixture, &member, sockets.path()).await;
+
+    let sent = stranger.send(&token("unlinked-live"));
+    stranger.envelope_handed().await;
+    let live_bytes = stranger.member_answer().await;
+    let live = unacknowledged(&answer(sent).await);
+
+    fixture.release(&member).await;
+    let (readiness, wake) = wake_held_before_readiness(&fixture, &member).await;
+    let sent = stranger.send(&token("unlinked-held"));
+    stranger.envelope_handed().await;
+    readiness
+        .send(true)
+        .expect("the held wake waits for its readiness");
+    woken(wake).await.expect("the member wakes");
+    let held_bytes = stranger.member_answer().await;
+    let held = unacknowledged(&answer(sent).await);
+
+    let sent = stranger.send(&token("unlinked-woken"));
+    stranger.envelope_handed().await;
+    let woken_bytes = stranger.member_answer().await;
+    let woken_answer = unacknowledged(&answer(sent).await);
+
+    assert!(
+        live_bytes.is_empty(),
+        "a Live member writes nothing back to a peer it is not wired to"
+    );
+    assert_eq!(
+        held_bytes, live_bytes,
+        "the bytes a not linked peer reads from a waking member"
+    );
+    assert_eq!(
+        woken_bytes, live_bytes,
+        "the bytes a not linked peer reads from the woken member"
+    );
+    assert!(
+        live.starts_with("ambiguous delivery: "),
+        "a not linked peer reads an unacknowledged delivery: {live}"
+    );
+    assert_eq!(
+        held, live,
+        "what a not linked peer reads from a waking member"
+    );
+    assert_eq!(
+        woken_answer, live,
+        "what a not linked peer reads from the woken member"
+    );
+    assert!(
+        !trusts(&fixture, &member, &stranger.name).await,
+        "the member holds no trust row for the peer it is not wired to"
+    );
+    fixture.finish().await;
+}
+
+/// The listeners of a restored member are released by the two steps that
+/// restore its trust rows and by nothing else: the wake's topology step,
+/// before it resolves the member Live, and the cold resume once its trust
+/// batch has run (or on its way out). The request to hold them is made in one
+/// place, for a cold restore only.
+#[test]
+fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_rows() {
+    use super::super::fail_stop_cause::{function_body, shipped_code};
+
+    const RELEASE: &str = ".release_held_listeners()";
+    const REQUEST: &str = ".request_peer_listener_hold()";
+    let runtime = std::path::PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set for test processes"),
+    )
+    .join("src")
+    .join("runtime");
+    let shipped = |file: &str| {
+        let source = std::fs::read_to_string(runtime.join(file))
+            .unwrap_or_else(|error| panic!("read {file}: {error}"));
+        shipped_code(&source)
+    };
+    fn sources(dir: &Path, root: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("read the runtime sources") {
+            let path = entry.expect("a runtime source entry").path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|name| name != "tests") {
+                    sources(&path, root, found);
+                }
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                found.push(
+                    path.strip_prefix(root)
+                        .expect("a path under the runtime sources")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    let mut files = Vec::new();
+    sources(&runtime, &runtime, &mut files);
+    files.sort();
+    let calls = |needle: &str| {
+        files
+            .iter()
+            .filter_map(|file| {
+                let count = shipped(file).matches(needle).count();
+                (count > 0).then(|| (file.clone(), count))
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        calls(RELEASE),
+        vec![
+            ("actor/member_wake_turn.rs".to_string(), 1),
+            ("builder.rs".to_string(), 1),
+        ],
+        "the shipped calls of {RELEASE}"
+    );
+    assert_eq!(
+        calls(REQUEST),
+        vec![("provisioner.rs".to_string(), 1)],
+        "the shipped calls of {REQUEST}"
+    );
+
+    let wake = shipped("actor/member_wake_turn.rs");
+    let releaser = "async fn release_restored_member_listeners(";
+    let body = function_body(&wake, releaser).expect("the wake's listener release");
+    assert!(
+        wake[body].contains(RELEASE),
+        "{releaser} releases the member's listeners"
+    );
+    let call = "self.release_restored_member_listeners(";
+    assert_eq!(wake.matches(call).count(), 1, "the wake releases once");
+    let topology = function_body(&wake, "async fn advance_member_wake_topology(")
+        .expect("the wake's topology step");
+    let step = &wake[topology];
+    let released = step
+        .find(call)
+        .expect("the topology step releases the member's listeners");
+    let live = step
+        .find("self.resolve_member_wake_ready(")
+        .expect("the topology step resolves the member Live");
+    assert!(
+        released < live,
+        "the listeners are released before the member is resolved Live"
+    );
+
+    let builder = shipped("builder.rs");
+    assert!(
+        builder.contains("impl Drop for RestoredMemberListeners"),
+        "the cold resume's guard releases the restored members' listeners when it goes"
+    );
+    let made = builder
+        .find("RestoredMemberListeners::of(")
+        .expect("the cold resume takes the restored members' listeners");
+    let dropped = builder
+        .find("drop(held_member_listeners);")
+        .expect("the cold resume releases the restored members' listeners");
+    assert!(
+        made < dropped && builder[made..dropped].contains("reconcile_resume_topology("),
+        "the cold resume releases the listeners after its trust batch"
+    );
 }

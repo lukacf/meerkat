@@ -809,6 +809,13 @@ impl CoreCommsRuntime for CommsRuntime {
         ))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn release_held_listeners(&self) {
+        // Idempotent: the value stays `true`, and a runtime whose listeners
+        // were never held starts at `true`.
+        self.listener_accept_released.send_replace(true);
+    }
+
     fn advertised_address(&self) -> Option<String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1912,6 +1919,14 @@ pub struct CommsRuntime {
     listener_handles: Mutex<Vec<ListenerHandle>>,
     #[cfg(not(target_arch = "wasm32"))]
     listeners_started: bool,
+    /// Whether this runtime's listeners may accept. `true` from creation; a
+    /// host that restores the runtime's trust rows after it is built sets it
+    /// `false` before the listeners start
+    /// ([`Self::hold_listener_accept_for_unstarted_runtime`]) and `true` again
+    /// once the rows are in ([`Self::release_held_listeners`]). Every accept
+    /// loop waits for `true` before its first accept.
+    #[cfg(not(target_arch = "wasm32"))]
+    listener_accept_released: tokio::sync::watch::Sender<bool>,
     #[cfg(not(target_arch = "wasm32"))]
     _session_identity_claim: Option<SessionClaim>,
     keypair: Arc<Keypair>,
@@ -2156,6 +2171,7 @@ impl CommsRuntime {
             config: config.clone(),
             listener_handles: Mutex::new(Vec::new()),
             listeners_started: false,
+            listener_accept_released: tokio::sync::watch::Sender::new(true),
             _session_identity_claim: None,
             bridge_bootstrap_token: Self::derive_bridge_bootstrap_token(&keypair),
             keypair: Arc::new(keypair),
@@ -2340,6 +2356,8 @@ impl CommsRuntime {
             #[cfg(not(target_arch = "wasm32"))]
             listeners_started: false,
             #[cfg(not(target_arch = "wasm32"))]
+            listener_accept_released: tokio::sync::watch::Sender::new(true),
+            #[cfg(not(target_arch = "wasm32"))]
             _session_identity_claim: None,
             bridge_bootstrap_token: Self::derive_bridge_bootstrap_token(&keypair),
             keypair: Arc::new(keypair),
@@ -2380,6 +2398,28 @@ impl CommsRuntime {
             return Err(CommsRuntimeError::AlreadyStarted);
         }
         self.config.advertise_address = Some(advertise_address);
+        Ok(())
+    }
+
+    /// Bind this runtime's listeners without accepting: `start_listeners`
+    /// binds every configured listener as usual (the address is the
+    /// runtime's, and a bind failure is still a start failure), and each
+    /// accept loop waits for
+    /// [`release_held_listeners`](meerkat_core::agent::CommsRuntime::release_held_listeners)
+    /// before its first accept. A connection made meanwhile waits in the
+    /// listener's queue and is served after the release.
+    ///
+    /// For a host that restores the runtime's trust rows after it is built:
+    /// an envelope served before the rows are in would be judged against an
+    /// empty trust store and dropped. Held listeners end with the runtime: a
+    /// runtime dropped before the release closes them, and nothing was
+    /// accepted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hold_listener_accept_for_unstarted_runtime(&mut self) -> Result<(), CommsRuntimeError> {
+        if self.listeners_started {
+            return Err(CommsRuntimeError::AlreadyStarted);
+        }
+        self.listener_accept_released.send_replace(false);
         Ok(())
     }
 
@@ -2453,6 +2493,7 @@ impl CommsRuntime {
             config,
             listener_handles: Mutex::new(Vec::new()),
             listeners_started: false,
+            listener_accept_released: tokio::sync::watch::Sender::new(true),
             _session_identity_claim: Some(claim),
             bridge_bootstrap_token: Self::derive_bridge_bootstrap_token(&keypair),
             keypair: Arc::new(keypair),
@@ -2897,6 +2938,7 @@ impl CommsRuntime {
         let inbox_sender = self.router.inbox_sender().clone();
         let router = self.router.clone();
         let max_line_length = self.config.comms_config.max_message_bytes as usize;
+        let accept_released = self.listener_accept_released.subscribe();
         let mut staged = StagedListenerHandles::new();
         let mut resolved_listen_tcp = self.config.listen_tcp;
 
@@ -2908,6 +2950,7 @@ impl CommsRuntime {
                 self.keypair.clone(),
                 self.require_peer_auth,
                 inbox_sender.clone(),
+                &accept_released,
             )
             .await
             {
@@ -2933,6 +2976,7 @@ impl CommsRuntime {
                 trusted_peers_path: self.config.trusted_peers_path.clone(),
                 participant_name: self.config.name.clone(),
                 bridge_bootstrap_token: self.bridge_bootstrap_token.clone(),
+                accept_released: accept_released.clone(),
             })
             .await
             {
@@ -2970,6 +3014,7 @@ impl CommsRuntime {
                     &addr.to_string(),
                     inbox_sender.clone(),
                     max_line_length,
+                    &accept_released,
                 )
                 .await
                 {
@@ -2984,16 +3029,20 @@ impl CommsRuntime {
 
             #[cfg(unix)]
             if let Some(ref path) = self.config.event_listen_uds {
-                let handle =
-                    match spawn_plain_uds_listener(path, inbox_sender.clone(), max_line_length)
-                        .await
-                    {
-                        Ok(handle) => handle,
-                        Err(error) => {
-                            staged.abort_and_wait().await;
-                            return Err(error.into());
-                        }
-                    };
+                let handle = match spawn_plain_uds_listener(
+                    path,
+                    inbox_sender.clone(),
+                    max_line_length,
+                    &accept_released,
+                )
+                .await
+                {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        staged.abort_and_wait().await;
+                        return Err(error.into());
+                    }
+                };
                 staged.push(handle);
             }
         }
@@ -4350,15 +4399,29 @@ async fn bind_socket_listener(
     crate::transport::uds::BoundSocketListener::bind(path).await
 }
 
+/// Wait until the runtime lets its listeners accept
+/// ([`CommsRuntime::hold_listener_accept_for_unstarted_runtime`]). `false`
+/// when the runtime ended while they were held: the accept loop then ends
+/// without an accept and its listener closes.
+#[cfg(not(target_arch = "wasm32"))]
+async fn listener_accept_released(mut released: tokio::sync::watch::Receiver<bool>) -> bool {
+    released.wait_for(|released| *released).await.is_ok()
+}
+
 #[cfg(unix)]
 async fn spawn_uds_listener(
     path: &Path,
     keypair: Arc<Keypair>,
     require_peer_auth: bool,
     inbox_sender: InboxSender,
+    accept_released: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<ListenerHandle, std::io::Error> {
     let listener = bind_socket_listener(path).await?;
+    let accept_released = accept_released.clone();
     let handle = tokio::spawn(async move {
+        if !listener_accept_released(accept_released).await {
+            return;
+        }
         while let Ok(stream) = listener.accept().await {
             let (keypair, inbox_sender) = (keypair.clone(), inbox_sender.clone());
             tokio::spawn(async move {
@@ -4385,6 +4448,7 @@ struct TcpListenerConfig {
     trusted_peers_path: std::path::PathBuf,
     participant_name: String,
     bridge_bootstrap_token: String,
+    accept_released: tokio::sync::watch::Receiver<bool>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4401,6 +4465,7 @@ async fn spawn_tcp_listener(config: TcpListenerConfig) -> Result<ListenerHandle,
         trusted_peers_path,
         participant_name,
         bridge_bootstrap_token,
+        accept_released,
     } = config;
     if let Some(secret) = pairing_password.as_deref() {
         validate_pairing_secret(secret)?;
@@ -4425,6 +4490,9 @@ async fn spawn_tcp_listener(config: TcpListenerConfig) -> Result<ListenerHandle,
         format!("tcp://{local_addr}")
     };
     let handle = tokio::spawn(async move {
+        if !listener_accept_released(accept_released).await {
+            return;
+        }
         while let Ok((stream, source)) = listener.accept().await {
             let (keypair, router, trusted, inbox_sender) = (
                 keypair.clone(),
@@ -4758,13 +4826,18 @@ async fn spawn_plain_tcp_listener(
     addr: &str,
     inbox_sender: InboxSender,
     max_line_length: usize,
+    accept_released: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<ListenerHandle, std::io::Error> {
     let listener = TcpListener::bind(addr).await?;
     let semaphore = Arc::new(tokio::sync::Semaphore::new(PLAIN_LISTENER_MAX_CONCURRENT));
     // Shared typed ingress-fault counters across all connection tasks for this
     // listener (codec overflow / inbox-full backpressure).
     let faults = Arc::new(crate::plain_listener::PlainIngressFaults::default());
+    let accept_released = accept_released.clone();
     let handle = tokio::spawn(async move {
+        if !listener_accept_released(accept_released).await {
+            return;
+        }
         while let Ok((stream, _peer)) = listener.accept().await {
             let sender = inbox_sender.clone();
             let sem = semaphore.clone();
@@ -4796,13 +4869,18 @@ async fn spawn_plain_uds_listener(
     path: &std::path::Path,
     inbox_sender: InboxSender,
     max_line_length: usize,
+    accept_released: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<ListenerHandle, std::io::Error> {
     let listener = bind_socket_listener(path).await?;
     let semaphore = Arc::new(tokio::sync::Semaphore::new(PLAIN_LISTENER_MAX_CONCURRENT));
     // Shared typed ingress-fault counters across all connection tasks for this
     // listener (codec overflow / inbox-full backpressure).
     let faults = Arc::new(crate::plain_listener::PlainIngressFaults::default());
+    let accept_released = accept_released.clone();
     let handle = tokio::spawn(async move {
+        if !listener_accept_released(accept_released).await {
+            return;
+        }
         while let Ok(stream) = listener.accept().await {
             let sender = inbox_sender.clone();
             let sem = semaphore.clone();
@@ -6595,6 +6673,147 @@ mod tests {
             }
             other => panic!("the listener start must be refused: {other:?}"),
         }
+    }
+
+    /// Dial `path` and write one frame that is no envelope: a listener that
+    /// serves the connection reads it, refuses it and closes.
+    #[cfg(unix)]
+    async fn dial_with_no_envelope(path: &Path) -> tokio::net::UnixStream {
+        let mut dial = tokio::net::UnixStream::connect(path)
+            .await
+            .expect("dial the socket path");
+        dial.write_all(&[0, 0, 0, 1, 0xff])
+            .await
+            .expect("write to the dialled socket");
+        dial
+    }
+
+    /// Wait until the listener closed `dial`: it served the connection.
+    #[cfg(unix)]
+    async fn closed_by_its_listener(dial: &mut tokio::net::UnixStream) {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut byte = [0_u8; 1];
+        while matches!(dial.read(&mut byte).await, Ok(read) if read > 0) {}
+    }
+
+    #[cfg(unix)]
+    async fn socket_runtime(name: &str, tmp: &tempfile::TempDir, path: &Path) -> CommsRuntime {
+        let mut config = test_runtime_config(name, tmp);
+        config.listen_uds = Some(path.to_path_buf());
+        CommsRuntime::new_with_silent_intents(config, Arc::new(HashSet::new()))
+            .await
+            .unwrap()
+    }
+
+    /// A runtime nobody asked to hold serves a connection as soon as its
+    /// listeners start.
+    ///
+    /// RED: hold the accept of every runtime's listeners. Nothing releases
+    /// this one, and the connection is never closed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn listeners_nobody_held_serve_from_their_start() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("open.sock");
+        let mut runtime = socket_runtime("listener-not-held", &tmp, &path).await;
+        runtime.start_listeners().await.unwrap();
+
+        let mut dial = dial_with_no_envelope(&path).await;
+        timeout(Duration::from_secs(10), closed_by_its_listener(&mut dial))
+            .await
+            .expect("a listener nobody held serves the connection");
+        // A release of listeners that were never held changes nothing.
+        CoreCommsRuntime::release_held_listeners(&runtime);
+        let mut dial = dial_with_no_envelope(&path).await;
+        timeout(Duration::from_secs(10), closed_by_its_listener(&mut dial))
+            .await
+            .expect("the listener still serves after a release nobody owed");
+    }
+
+    /// Listeners whose accept is held are bound by the start (a connection is
+    /// made and waits) and serve nothing until the release; then they serve
+    /// the connection that waited. A second release does nothing, and the
+    /// accept cannot be held once the listeners started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn held_listeners_serve_only_after_the_release_and_a_second_release_does_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("held.sock");
+        let mut runtime = socket_runtime("listener-held", &tmp, &path).await;
+        runtime
+            .hold_listener_accept_for_unstarted_runtime()
+            .unwrap();
+        runtime.start_listeners().await.unwrap();
+
+        let mut waiting = dial_with_no_envelope(&path).await;
+        assert!(
+            timeout(
+                Duration::from_millis(200),
+                closed_by_its_listener(&mut waiting)
+            )
+            .await
+            .is_err(),
+            "a held listener served a connection before its release"
+        );
+
+        CoreCommsRuntime::release_held_listeners(&runtime);
+        timeout(
+            Duration::from_secs(10),
+            closed_by_its_listener(&mut waiting),
+        )
+        .await
+        .expect("the released listener serves the connection that waited");
+
+        CoreCommsRuntime::release_held_listeners(&runtime);
+        let mut later = dial_with_no_envelope(&path).await;
+        timeout(Duration::from_secs(10), closed_by_its_listener(&mut later))
+            .await
+            .expect("the listener serves after a second release");
+        assert!(
+            matches!(
+                runtime.hold_listener_accept_for_unstarted_runtime(),
+                Err(CommsRuntimeError::AlreadyStarted)
+            ),
+            "the accept of started listeners cannot be held"
+        );
+    }
+
+    /// Held listeners end with their runtime: dropping it before the release
+    /// closes the connection that waited, with nothing written, and nothing
+    /// is left listening on the path.
+    ///
+    /// RED: let the task that waits for the release own its listener apart
+    /// from the runtime's listener handles and outlive the runtime's release
+    /// signal. The path stays bound and the waiting connection is never
+    /// closed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn held_listeners_end_with_a_runtime_dropped_before_the_release() {
+        use tokio::io::AsyncReadExt as _;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("dropped.sock");
+        let mut runtime = socket_runtime("listener-held-dropped", &tmp, &path).await;
+        runtime
+            .hold_listener_accept_for_unstarted_runtime()
+            .unwrap();
+        runtime.start_listeners().await.unwrap();
+        let mut waiting = dial_with_no_envelope(&path).await;
+
+        drop(runtime);
+        let mut written = Vec::new();
+        let _ = timeout(Duration::from_secs(10), waiting.read_to_end(&mut written))
+            .await
+            .expect("the dropped runtime's listener closes the connection that waited");
+        assert!(written.is_empty(), "nothing was written back: {written:?}");
+        timeout(Duration::from_secs(10), async {
+            while tokio::net::UnixStream::connect(&path).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("nothing listens on the dropped runtime's path");
     }
 
     /// The signed listener does not take a socket path from a live listener:

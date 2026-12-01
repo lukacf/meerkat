@@ -1673,7 +1673,24 @@ impl MobActor {
             .await;
             return;
         }
+        self.release_restored_member_listeners(&run.identity).await;
         self.resolve_member_wake_ready(run, rollback).await;
+    }
+
+    /// The topology step restored the woken member's trust rows: the
+    /// listeners its session was built with, bound and with their accept
+    /// held, begin to accept. An envelope a wired peer in another process
+    /// sent since the build waited in the listener's queue and is judged now,
+    /// against the restored rows. A member with no held listener (an
+    /// in-process comms runtime, or none) is left as it is, and so is one
+    /// released before.
+    async fn release_restored_member_listeners(&self, identity: &AgentIdentity) {
+        let Some(entry) = self.roster.read().await.get(identity).cloned() else {
+            return;
+        };
+        if let Some(comms) = self.provisioner.comms_runtime(&entry.member_ref).await {
+            comms.release_held_listeners();
+        }
     }
 
     /// Waking -> Live, after readiness and topology settled (Live means

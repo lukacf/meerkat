@@ -9982,18 +9982,30 @@ impl MobMcpState {
     /// restored.
     #[cfg(not(target_arch = "wasm32"))]
     async fn open_dormant_store_judged(&self, path: &Path) -> Option<MobStorage> {
+        self.open_dormant_store_read(path).await.ok().flatten()
+    }
+
+    /// [`Self::open_dormant_store_judged`], telling a store that may not
+    /// be read from one that COULD not be read. `Ok(None)`: the store is
+    /// not dormant any more, or its file holds another mob than the one it
+    /// is filed under (nothing of such a store says anything of the mob it
+    /// is filed under). `Err`: the store could not be opened, or its
+    /// journal could not be read for its definition: a caller must not
+    /// take that for a mob that has no store.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn open_dormant_store_read(&self, path: &Path) -> Result<Option<MobStorage>, MobError> {
         if !self.hosted.read().await.is_dormant_at(path) {
-            return None;
+            return Ok(None);
         }
-        let storage = self.bind_realm_profile_store(self.open_mob_store(path).ok()?);
-        let definition = storage.created_definition().await.ok()?;
+        let storage = self.bind_realm_profile_store(self.open_mob_store(path)?);
+        let definition = storage.created_definition().await?;
         if let Some(definition) = &definition
             && !self.hosted.is_default_store(path)
             && Self::judge_store_name(path, &definition.id).await.is_err()
         {
-            return None;
+            return Ok(None);
         }
-        Some(storage)
+        Ok(Some(storage))
     }
 
     /// What the store of the mob `mob_id`, a mob this state knows and that
@@ -10056,30 +10068,39 @@ impl MobMcpState {
     }
 
     /// The members of the mob `mob_id`, a mob this state knows and that is
-    /// not loaded (its store is dormant), as the mob's journal holds them
+    /// not loaded (its store is dormant), as a start of the mob would read
+    /// them on its roster from the store alone
     /// ([`meerkat_mob::StoredRosterMember`]): read without loading the mob,
-    /// by one open of that one store (`open_dormant_store_judged`, the open
+    /// by one open of that one store (`open_dormant_store_read`, the open
     /// [`Self::unloaded_mob_member`] makes). No actor is built, no member
-    /// is restored, no other store is opened, the mob stays not loaded, and
-    /// nothing is kept of the read.
+    /// is restored, no session is woken, no other store is opened, the mob
+    /// stays not loaded, and nothing is kept of the read. The open is the
+    /// store's ordinary open, which migrates a store an older release
+    /// wrote; the read itself writes nothing.
     ///
     /// The rows are COLD: each holds the identity, generation, spawn role,
-    /// labels, spawner, fork source and session its seat rows recorded, as
-    /// of the journal's last committed event, and none holds what only a
-    /// running mob knows (a member's status, whether it is materialized,
-    /// the role its session was last built under after a role migration).
-    /// The labels are the ones a loaded roster's entries carry, and nothing
-    /// more. For a host that judges, for a mob it does not load, which of
-    /// the mob's members one of its callers is shown.
+    /// labels, spawner, fork source and session a start would read for the
+    /// member, as of the journal's last committed event and the identity
+    /// rows at the read, and none holds what only a running mob knows (a
+    /// member's status, whether it is materialized, the role its session
+    /// was last built under after a role migration, whether its session
+    /// can be restored). The labels are the ones a loaded roster's entry
+    /// reads, the identity row's where a start puts those on the entry.
+    /// For a host that judges, for a mob it does not load, which of the
+    /// mob's members one of its callers is shown.
     ///
-    /// `None` when nothing may be read for it, as for
-    /// [`Self::unloaded_mob_member`]: no dormant store is known under the
-    /// id (a managed mob answers through its handle; a mob whose idle
-    /// unload is admitted and not answered yet, a quarantined store, one
-    /// whose load is in flight and the declared default store are not
-    /// read), or the store cannot be opened or holds another mob than its
-    /// file is filed under. A journal that cannot be read is an error,
-    /// never an empty roster.
+    /// The answer is as of the read: the mob may be loaded by the time it
+    /// returns.
+    ///
+    /// `None` when nothing may be read for the id: no dormant store is
+    /// known under it (a managed mob answers through its handle; a mob
+    /// whose idle unload is admitted and not answered yet, a quarantined
+    /// store, one whose load is in flight and the declared default store
+    /// are not read; an id this state has no mob of), or the store's file
+    /// holds another mob than the one it is filed under. `Err` when the
+    /// store COULD not be read: it cannot be opened, or its journal or its
+    /// identity rows cannot be read. A store that could not be read never
+    /// answers `None`, and never an empty or a shorter roster.
     ///
     /// Needs the console owner (`List`), as [`Self::unloaded_mob_member`]
     /// does.
@@ -10100,10 +10121,10 @@ impl MobMcpState {
                 return Ok(None);
             };
             let _admission = self.admit("stored members read")?;
-            let Some(storage) = self.open_dormant_store_judged(&path).await else {
+            let Some(storage) = self.open_dormant_store_read(&path).await? else {
                 return Ok(None);
             };
-            storage.stored_roster().await.map(Some)
+            storage.stored_roster(mob_id).await.map(Some)
         }
     }
 

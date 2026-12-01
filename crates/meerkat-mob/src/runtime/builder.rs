@@ -5940,19 +5940,11 @@ fn recover_pending_member_retirements(
     let ledger = respawn_topology_ledger(events)?;
     let mut ended = Vec::new();
 
-    let completed = events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            MobEventKind::MemberRetired {
-                agent_identity,
-                generation,
-                ..
-            } => Some((agent_identity.as_str().to_string(), generation.get())),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    let mut recovered_starts = BTreeSet::new();
-    for event in events {
+    // The pairing of started and ended retirements is the roster module's:
+    // a cold read of the stored roster marks the same retirements.
+    let completed = crate::roster::completed_retirements(events);
+    let pending_starts = crate::roster::pending_retirement_starts(events);
+    for (at, event) in events.iter().enumerate() {
         match &event.kind {
             MobEventKind::MemberRetirementStarted {
                 agent_identity,
@@ -5964,8 +5956,7 @@ fn recover_pending_member_retirements(
                 preserve_machine_topology,
                 ..
             } => {
-                let key = (agent_identity.as_str().to_string(), generation.get());
-                if completed.contains(&key) || !recovered_starts.insert(key) {
+                if !pending_starts.contains(&at) {
                     continue;
                 }
                 apply_seeded_mob_signal(
@@ -10109,10 +10100,7 @@ impl MobBuilder {
                 &mut mob_events,
             )
             .await?;
-            let repaired_epoch_start = mob_events
-                .iter()
-                .rposition(|event| matches!(event.kind, MobEventKind::MobReset))
-                .map_or(0, |pos| pos + 1);
+            let repaired_epoch_start = crate::roster::last_epoch_start(&mob_events);
             // The identities the replayed respawn abandonments ended: their
             // grants end once the preview handle below exists.
             let recovered_ends = if matches!(
@@ -10163,16 +10151,18 @@ impl MobBuilder {
             // created also takes its descriptive inputs from the row: an
             // update after the seat applies at the first build.
             for (identity, spec) in &recovered_created_rows.specs {
-                if recovered_created_rows
-                    .label_restamps_owed
-                    .contains(identity)
-                    || (recovered_created_rows
-                        .adopted_from_roster
-                        .contains(identity)
-                        && roster.seat_is_as_adopted(identity))
-                {
-                    roster.set_store_owned_seat_labels(identity, &spec.labels);
-                }
+                roster.follow_identity_row_labels(
+                    identity,
+                    &crate::identity::SeatLabelRow {
+                        labels: &spec.labels,
+                        label_restamp_owed: recovered_created_rows
+                            .label_restamps_owed
+                            .contains(identity),
+                        adopted_from_roster: recovered_created_rows
+                            .adopted_from_roster
+                            .contains(identity),
+                    },
+                );
                 if super::boot_plan::domain_member_seat_session_unborn(
                     initial_dsl_authority.state(),
                     identity,

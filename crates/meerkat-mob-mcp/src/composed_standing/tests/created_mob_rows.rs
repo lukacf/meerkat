@@ -743,12 +743,36 @@ async fn the_stored_roster_of_a_mob_that_is_not_loaded_is_read_without_loading_i
     );
 
     unload(&state, &[&launch, &helper]).await;
+    let planner_session = loaded
+        .first()
+        .and_then(|facts| facts.6.clone())
+        .expect("the planner's session");
+    let live_before = state
+        .session_service
+        .comms_runtime(&planner_session)
+        .await
+        .is_some();
+    let opens_before = state.store_opens_for_test();
     let stored = state
         .stored_members(&launch)
         .await
         .expect("the read is the console owner's")
         .expect("the stored roster of a mob that is not loaded");
     println!("ROW the stored roster of a mob that is not loaded: {stored:?}");
+    assert_eq!(
+        state.store_opens_for_test() - opens_before,
+        1,
+        "one open of that one store, and no other store opened"
+    );
+    let live_after = state
+        .session_service
+        .comms_runtime(&planner_session)
+        .await
+        .is_some();
+    assert!(
+        live_before || !live_after,
+        "reading the stored roster woke the planner's session"
+    );
     let cold: Vec<RosterFacts> = stored
         .iter()
         .map(|member| {
@@ -793,4 +817,56 @@ async fn the_stored_roster_of_a_mob_that_is_not_loaded_is_read_without_loading_i
         None
     );
     destroy_all(&state).await;
+}
+
+/// A STORE THAT COULD NOT BE READ IS AN ERROR, NOT "NO STORE". The mob is
+/// not loaded and its stored roster reads. Then its store file no longer
+/// holds a store. The read answers an error: a caller is not told what it
+/// is told for an id the host has no mob of, or for a loaded mob (`None`),
+/// and never an empty roster. An id the host does not know still answers
+/// `None`, and nothing was loaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_roster_whose_store_cannot_be_read_is_an_error() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let (launch, helper) = planner_owning_a_quiet_helper(
+        &state,
+        "stored-roster-unreadable",
+        "stored-roster-unreadable-helper",
+    )
+    .await;
+    unload(&state, &[&launch, &helper]).await;
+    assert!(
+        state
+            .stored_members(&launch)
+            .await
+            .expect("the read is the console owner's")
+            .is_some(),
+        "the control: the store reads"
+    );
+
+    let mob_root = MobMcpState::persistent_mob_root(&root.path().join("mob-stores"));
+    let store = MobMcpState::persistent_storage_path(&mob_root, &launch);
+    std::fs::write(&store, b"not a sqlite database").expect("overwrite the mob's store");
+    for sidecar in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{sidecar}", store.display()));
+    }
+
+    let answered = state.stored_members(&launch).await;
+    println!("ROW the stored roster of a store that cannot be read: {answered:?}");
+    assert!(
+        answered.is_err(),
+        "a store that could not be read answered {answered:?}"
+    );
+    assert_eq!(
+        state
+            .stored_members(&MobId::from("stored-roster-unreadable-no-such-mob"))
+            .await
+            .expect("the read is the console owner's"),
+        None
+    );
+    assert!(
+        not_loaded(&state, &launch).await,
+        "reading the stored roster loaded the mob"
+    );
 }

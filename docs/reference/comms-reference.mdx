@@ -106,8 +106,10 @@ replaced, by typed ids and without reading content:
 `SessionServiceRuntimeExt::session_input_cause(session, input)` (Rust) answers
 the delivery a message says it answers (`in_reply_to`), the inputs that ended
 superseded by it, and the input that took its own place.
-`SessionInputsRead::cause_of` gives the same answer over the rows of one read
-and names no row outside it. No tool and no RPC method exposes it yet.
+`SessionInputsRead::cause_of` gives the same answer over the rows of one
+read: what the input replaced is named only among the rows of that read, and
+what took its place is the input's own recorded outcome, which its row
+already carries. No tool and no RPC method exposes it yet.
 
 ## Peer Identity And Naming
 

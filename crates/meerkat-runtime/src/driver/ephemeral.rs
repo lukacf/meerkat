@@ -3669,6 +3669,11 @@ impl EphemeralRuntimeDriver {
                 InputLifecycleState::Superseded,
                 "Supersede",
             )?;
+            // The accept step recorded the earlier input's terminal and
+            // emits no lifecycle effect for it, so its end is published
+            // here: a waiter for that input's next step is told now, not at
+            // the end of its settle bound.
+            self.publish_input_transition();
         }
         if let Some(action) = existing_action {
             match action {

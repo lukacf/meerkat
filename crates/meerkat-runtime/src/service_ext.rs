@@ -255,7 +255,10 @@ pub trait SessionServiceRuntimeExt: Send + Sync {
     /// message, and changes nothing. Whether the caller may see the
     /// session's inputs is the surface's decision; a surface that shows a
     /// caller only some rows computes the cause over those rows
-    /// ([`SessionInputsRead::cause_of`](crate::session_inputs::SessionInputsRead::cause_of)).
+    /// ([`SessionInputsRead::cause_of`](crate::session_inputs::SessionInputsRead::cause_of)):
+    /// what the input replaced is then named only among those rows, and
+    /// what took its place is the input's own recorded outcome, which its
+    /// row already carries.
     async fn session_input_cause(
         &self,
         session_id: &SessionId,

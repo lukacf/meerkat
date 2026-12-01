@@ -34,6 +34,11 @@
 # fills it) and TLC must reach it waiting for that refused join; under two
 # it must join. Every such run keeps the audited run within the bound.
 #
+# With --part safety the script makes the safety run and the join run of
+# each content kind and nothing else; with --part capacity it makes the
+# three contributor bound runs and nothing else; without --part it makes all
+# of them. The lane runs the two parts in shards of their own.
+#
 # With --recovery-scene the script runs the recovery scene instead
 # (AuditRecoverySpec in the audit module; the runs are in
 # durable_in_turn_steer_recovery_scene.sh), so the lane can run the two as
@@ -47,11 +52,15 @@
 # each.
 set -euo pipefail
 
-usage="usage: durable_in_turn_steer_audit.sh <max-steps> [--recovery-scene [--mutants]] [extra tlc args...]"
+usage="usage: durable_in_turn_steer_audit.sh <max-steps> [--part safety|capacity | --recovery-scene [--mutants]] [extra tlc args...]"
 max_steps="${1:?${usage}}"
 shift
 recovery_scene=false
 run_mutants=false
+# The part of the audit to run: all of it, the safety run with the join run
+# of each content kind, or the contributor bound runs. The parts share the
+# checks made before TLC and nothing else, so the lane can run them apart.
+part=all
 if [[ "${1:-}" == "--recovery-scene" ]]; then
   recovery_scene=true
   shift
@@ -59,6 +68,14 @@ if [[ "${1:-}" == "--recovery-scene" ]]; then
     run_mutants=true
     shift
   fi
+elif [[ "${1:-}" == "--part" ]]; then
+  part="${2:-}"
+  if [[ "${part}" != "safety" && "${part}" != "capacity" ]]; then
+    echo "error: unknown part '${part}'" >&2
+    echo "${usage}" >&2
+    exit 2
+  fi
+  shift 2
 fi
 if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 9 )); then
   echo "error: max-steps must be an integer >= 9 (the deterministic prefix is 8 steps)" >&2
@@ -219,6 +236,7 @@ if [[ "${recovery_scene}" == "true" ]]; then
   exit 0
 fi
 
+if [[ "${part}" != "capacity" ]]; then
 run_tlc safety "${audit_cfg}"
 if [[ "${tlc_status}" != "0" ]] \
   || ! grep -q "Model checking completed. No error has been found." "${work_dir}/safety.log"; then
@@ -246,6 +264,11 @@ for kind in "${content_kinds[@]}"; do
     exit 1
   fi
 done
+fi
+if [[ "${part}" == "safety" ]]; then
+  echo "durable in-turn steer audit part safety passed at model_step_count <= ${max_steps} (safety kinds {${safety_kinds}}; ${#content_kinds[@]} content kinds join)"
+  exit 0
+fi
 # Run contributor bound. The generated guard caps a run's staged
 # contributors at meerkat_machine_run_contributor_limit (256), which no bounded
 # run reaches, so these runs substitute a small bound for it: under a bound of
@@ -289,4 +312,8 @@ if ! grep -q "AuditLateNeverJoins is violated" "${work_dir}/capacity-two-join.lo
   exit 1
 fi
 
+if [[ "${part}" == "capacity" ]]; then
+  echo "durable in-turn steer audit part capacity passed at model_step_count <= ${max_steps} (late kinds {${safety_kinds}}; a contributor bound of one refuses the join, two takes it)"
+  exit 0
+fi
 echo "durable in-turn steer audit passed at model_step_count <= ${max_steps} (safety kinds {${safety_kinds}}; ${#content_kinds[@]} content kinds join; a contributor bound of one refuses the join, two takes it)"

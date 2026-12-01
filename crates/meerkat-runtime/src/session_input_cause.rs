@@ -8,11 +8,13 @@
 //! input, from the rows the session's inputs read already gives
 //! ([`SessionInputsRead`]): no content is read and nothing is parsed.
 //!
-//! The read changes nothing and decides nothing. Every input it names is a
-//! row of the read it was computed from, so a surface that shows a caller
-//! only some of a session's rows computes the cause over those rows and
-//! names no other. Whether a caller may see a session's inputs is the
-//! surface's decision, as for the rows themselves.
+//! The read changes nothing and decides nothing. It is computed from the
+//! rows of the read it is given: `replaces` names only rows of that read,
+//! and `replaced_by` is the asked row's own recorded outcome, which that
+//! row already carries. So a surface that shows a caller only some of a
+//! session's rows computes the cause over those rows and tells the caller
+//! nothing the rows it was shown do not hold. Whether a caller may see a
+//! session's inputs is the surface's decision, as for the rows themselves.
 
 use meerkat_core::interaction::InteractionId;
 use meerkat_core::lifecycle::InputId;
@@ -35,7 +37,9 @@ pub struct SessionInputCause {
     /// The inputs that ended superseded by this one, oldest end first, as
     /// far as the read holds their rows.
     pub replaces: Vec<InputId>,
-    /// The input that took this one's place, when this one ended superseded.
+    /// The input that took this one's place, when this one ended superseded:
+    /// the asked row's own recorded outcome, named whether or not the read
+    /// holds a row of that input.
     pub replaced_by: Option<InputId>,
     /// Whether `replaces` is the whole answer: `false` when the ledger holds
     /// ended inputs beyond the rows of the read, among which an input this

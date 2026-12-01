@@ -4282,6 +4282,23 @@ async fn prepare_placed_spawn_recovery(
     classify_placed_spawn_recovery(mob_id, &mob_events[epoch_start..], &carriers)
 }
 
+/// How many seat rows a start of the mob would first write into its journal
+/// from the placed-spawn carriers (a committed placed member whose seat row
+/// a crash lost): the start's own classification
+/// ([`prepare_placed_spawn_recovery`]), read and not applied. An error is
+/// the one a start would stop on. A cold read of the stored roster asks
+/// this, so that it never answers the journal's shorter roster as the
+/// mob's.
+#[cfg(feature = "runtime-adapter")]
+pub(crate) async fn placed_seat_rows_a_start_would_repair(
+    runtime_metadata: &Arc<dyn crate::store::MobRuntimeMetadataStore>,
+    mob_id: &MobId,
+    mob_events: &[crate::event::MobEvent],
+) -> Result<usize, MobError> {
+    let (_, repairs) = prepare_placed_spawn_recovery(runtime_metadata, mob_id, mob_events).await?;
+    Ok(repairs.len())
+}
+
 #[cfg(feature = "runtime-adapter")]
 fn validate_repaired_placed_spawn_machine_authority(
     authority: &crate::machines::mob_machine::MobMachineAuthority,
@@ -19230,6 +19247,179 @@ mod tests {
             .expect("historical terminal event may outlive its deleted carrier");
         assert!(plan.entries.is_empty());
         assert!(repairs.is_empty());
+    }
+
+    /// A metadata store written by hand for one row: it lists the
+    /// placed-spawn carriers it was given and holds nothing else.
+    struct CarrierListingStore(Vec<crate::store::MobPlacedSpawnCarrierRecord>);
+
+    #[async_trait::async_trait]
+    impl crate::store::MobRuntimeMetadataStore for CarrierListingStore {
+        async fn load_supervisor_authority(
+            &self,
+            _mob_id: &MobId,
+        ) -> Result<Option<crate::store::SupervisorAuthorityRecord>, crate::store::MobStoreError>
+        {
+            Ok(None)
+        }
+
+        async fn put_supervisor_authority(
+            &self,
+            _mob_id: &MobId,
+            _record: &crate::store::SupervisorAuthorityRecord,
+            _authority: &crate::store::SupervisorAuthorityPersistenceAuthority,
+        ) -> Result<(), crate::store::MobStoreError> {
+            Ok(())
+        }
+
+        async fn compare_and_put_supervisor_authority(
+            &self,
+            _mob_id: &MobId,
+            _expected: &crate::store::SupervisorAuthorityRecord,
+            _record: &crate::store::SupervisorAuthorityRecord,
+            _authority: &crate::store::SupervisorAuthorityPersistenceAuthority,
+        ) -> Result<bool, crate::store::MobStoreError> {
+            Ok(false)
+        }
+
+        async fn put_supervisor_authority_if_absent(
+            &self,
+            _mob_id: &MobId,
+            _record: &crate::store::SupervisorAuthorityRecord,
+            _authority: &crate::store::SupervisorAuthorityPersistenceAuthority,
+        ) -> Result<bool, crate::store::MobStoreError> {
+            Ok(false)
+        }
+
+        async fn delete_supervisor_authority(
+            &self,
+            _mob_id: &MobId,
+            _expected: &crate::store::SupervisorAuthorityRecord,
+            _authority: &crate::store::SupervisorAuthorityDeletionAuthority,
+        ) -> Result<bool, crate::store::MobStoreError> {
+            Ok(false)
+        }
+
+        async fn list_external_binding_overlays(
+            &self,
+            _mob_id: &MobId,
+        ) -> Result<Vec<crate::store::ExternalBindingOverlayRecord>, crate::store::MobStoreError>
+        {
+            Ok(Vec::new())
+        }
+
+        async fn put_external_binding_overlay_if_absent(
+            &self,
+            _mob_id: &MobId,
+            _record: &crate::store::ExternalBindingOverlayRecord,
+        ) -> Result<bool, crate::store::MobStoreError> {
+            Ok(false)
+        }
+
+        async fn upsert_external_binding_overlay(
+            &self,
+            _mob_id: &MobId,
+            _record: &crate::store::ExternalBindingOverlayRecord,
+        ) -> Result<(), crate::store::MobStoreError> {
+            Ok(())
+        }
+
+        async fn delete_external_binding_overlay(
+            &self,
+            _mob_id: &MobId,
+            _agent_identity: &AgentIdentity,
+            _generation: Generation,
+        ) -> Result<(), crate::store::MobStoreError> {
+            Ok(())
+        }
+
+        async fn delete_external_binding_overlays(
+            &self,
+            _mob_id: &MobId,
+        ) -> Result<(), crate::store::MobStoreError> {
+            Ok(())
+        }
+
+        async fn list_placed_spawns(
+            &self,
+            _mob_id: &MobId,
+        ) -> Result<Vec<crate::store::MobPlacedSpawnCarrierRecord>, crate::store::MobStoreError>
+        {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// THE COLD READ OF A STORED ROSTER NEVER ANSWERS A SHORTER ROSTER THAN
+    /// THE MOB'S. A start first writes the seat row of a committed placed
+    /// member whose row a crash lost, from the member's carrier. The cold
+    /// read (`MobStorage::stored_roster`) asks the start's own
+    /// classification of the carriers and writes nothing:
+    ///
+    /// - no carrier: the journal's roster is answered (here, empty);
+    /// - a committed carrier and no seat row: an error that says a seat
+    ///   row is owed, where the journal alone would answer no member;
+    /// - the seat row a start writes is in the journal: the member is
+    ///   answered.
+    #[tokio::test]
+    async fn a_stored_roster_refuses_a_journal_that_owes_a_placed_members_seat_row() {
+        let definition = MobDefinition::explicit("stored-roster-placed-repair");
+        let identity = AgentIdentity::from("placed-worker");
+        let record = test_placed_carrier(
+            &definition.id,
+            &identity,
+            Generation::INITIAL,
+            FenceToken::new(41),
+            crate::ids::PlacedSpawnId::new(),
+            true,
+        );
+        let events = Arc::new(InMemoryMobEventStore::new());
+        let storage = |carriers: Vec<crate::store::MobPlacedSpawnCarrierRecord>| {
+            crate::MobStorage::custom_with_runtime_metadata(
+                events.clone(),
+                Arc::new(crate::store::InMemoryMobRunStore::new()),
+                Arc::new(crate::store::InMemoryMobSpecStore::new()),
+                Arc::new(CarrierListingStore(carriers)),
+                Arc::new(crate::store::InMemoryMobIdentityStore::new()),
+                Arc::new(crate::store::InMemoryMobIdentityStatusStore::new()),
+            )
+        };
+
+        let no_carrier = storage(Vec::new())
+            .stored_roster(&definition.id)
+            .await
+            .expect("a journal with no carrier is read");
+        assert!(no_carrier.is_empty(), "{no_carrier:?}");
+
+        let owed = storage(vec![record.clone()])
+            .stored_roster(&definition.id)
+            .await;
+        println!("ROW a committed carrier with no seat row: {owed:?}");
+        let refused = owed.expect_err("a journal that owes a seat row is not a roster");
+        assert!(
+            refused
+                .to_string()
+                .contains("lacks the seat row of 1 placed member"),
+            "{refused}"
+        );
+
+        let seat_row = repaired_placed_spawn_event(&definition.id, &record)
+            .expect("the seat row a start writes from the carrier");
+        events
+            .append(seat_row)
+            .await
+            .expect("the seat row is appended");
+        let repaired = storage(vec![record])
+            .stored_roster(&definition.id)
+            .await
+            .expect("the repaired journal is read");
+        println!("ROW the seat row is in the journal: {repaired:?}");
+        assert_eq!(
+            repaired
+                .iter()
+                .map(|member| member.agent_identity.clone())
+                .collect::<Vec<_>>(),
+            vec![identity]
+        );
     }
 
     #[test]

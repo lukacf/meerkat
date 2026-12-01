@@ -55,6 +55,8 @@ pub(crate) const FLOW_SYSTEM_MEMBER_ID_PREFIX: &str = "__flow_system_";
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use actor::IdentityStatusProjectionOrder;
+#[cfg(feature = "runtime-adapter")]
+pub(crate) use builder::placed_seat_rows_a_start_would_repair;
 pub(crate) use builder::recover_definition_epoch_authority;
 pub(crate) use builder::recovered_public_phase_from_events;
 

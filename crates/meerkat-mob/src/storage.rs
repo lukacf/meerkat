@@ -833,11 +833,12 @@ impl MobStorage {
     /// identity, a row with no spec) takes no part in the labels, as a
     /// start leaves it: its member keeps the journal's labels.
     ///
-    /// LIMIT: a start first repairs the journal from the placed-spawn
-    /// carriers, so a committed placed member whose seat row a crash lost
-    /// gets its row at the mob's next start. This read does not read the
-    /// carriers: until that start, such a member is missing from its
-    /// answer, and nothing in the answer says so.
+    /// A start first repairs the journal from the placed-spawn carriers: a
+    /// committed placed member whose seat row a crash lost gets its row at
+    /// the mob's next start. This read asks the start's own classification
+    /// of the carriers and writes nothing: where a seat row is still owed,
+    /// or the classification is one a start would stop on, it answers an
+    /// error, never the journal's shorter roster.
     ///
     /// LIMIT: the read projects the journal and pairs its retirement rows
     /// as a start does; it does not replay the journal through the mob's
@@ -849,6 +850,23 @@ impl MobStorage {
         mob_id: &crate::MobId,
     ) -> Result<Vec<StoredRosterMember>, MobError> {
         let events = self.events.replay_all().await?;
+        // A start first repairs the journal from the placed-spawn carriers.
+        // A journal that still owes such a seat row holds a shorter roster
+        // than the mob's: an error here, never an answer.
+        #[cfg(feature = "runtime-adapter")]
+        {
+            let owed = crate::runtime::placed_seat_rows_a_start_would_repair(
+                &self.runtime_metadata,
+                mob_id,
+                &events,
+            )
+            .await?;
+            if owed > 0 {
+                return Err(MobError::Internal(format!(
+                    "the stored roster of mob '{mob_id}' cannot be read: its journal lacks the seat row of {owed} placed member(s), which the mob's next start writes"
+                )));
+            }
+        }
         // The store-owned rows, page by page, as a start scans them.
         let mut rows = Vec::new();
         let mut after = None;

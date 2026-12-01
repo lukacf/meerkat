@@ -19742,10 +19742,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     /// ([`SessionAgentBuilder::archived_session_background_work_not_ended`]):
     /// each a name its own read takes (a background shell job's job id).
     ///
-    /// `None` says nothing is known: the store holds no such session, or its
+    /// `None` says nothing is known: the store holds no such session, its
     /// own authority does not say the session is archived (a session that is
-    /// not archived keeps its work, and none of it was asked to end).
-    /// `Some` of an empty list says the session is archived and none of its
+    /// not archived keeps its work, and none of it was asked to end), or
+    /// the builder did not look (its default, and the answer of a wrapping
+    /// builder that does not forward the call). `Some` of an empty list
+    /// says the session is archived, the builder looked, and none of its
     /// work is left. It reads and ends nothing, and work it names may end a
     /// moment later.
     ///
@@ -19766,7 +19768,6 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         self.inner
             .archived_session_background_work_not_ended(&session)
             .await
-            .map(Some)
     }
 
     /// Apply a live hard cancel from a `MeerkatMachine` executor handle.
@@ -50564,6 +50565,34 @@ mod tests {
             asked_sessions(&asked),
             vec![id.clone(), id],
             "the archive that finds the session archived asks again"
+        );
+    }
+
+    /// A builder that does not say what an archived session's background
+    /// work left (the trait's default, which is also what a wrapping builder
+    /// that does not forward the call answers) makes the service say "not
+    /// known" for the archived session, never "none is left".
+    ///
+    /// RED (while the builder's answer was a plain list with an empty
+    /// default): the service answers `Some` of an empty list.
+    #[tokio::test]
+    async fn a_builder_that_does_not_say_what_is_left_makes_the_service_say_not_known() {
+        let (service, machine, id, _asked) =
+            a_session_whose_archive_asks_for_its_background_work(BackgroundWorkAnswer::Ends).await;
+        service
+            .archive_with_machine_protocol(
+                &id,
+                MachineSessionArchiveProtocol::from_machine(&machine),
+            )
+            .await
+            .expect("archive the session");
+        assert_eq!(
+            service
+                .archived_session_background_work_not_ended(&id)
+                .await
+                .expect("the service answers"),
+            None,
+            "an archived session whose builder did not look is not known, never an empty list"
         );
     }
 

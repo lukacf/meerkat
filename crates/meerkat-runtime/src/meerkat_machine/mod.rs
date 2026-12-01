@@ -9599,6 +9599,44 @@ impl MeerkatMachine {
         crate::handles::RuntimePeerCommsHandle::install_generated_on(handle, runtime)
     }
 
+    /// The run the machine refuses a recycle for, asked of the machine itself
+    /// on forks of `authority`, which stays as it is.
+    ///
+    /// `Some(run)` only when the machine refuses the recycle as the authority
+    /// stands with exactly `refusal` as its text, and takes it once the run
+    /// it marks resumable is released: the mark is then what the recycle is
+    /// refused for. `None` for every other failure: a refusal that is not the
+    /// machine's own (its text differs), no marked run, or a recycle the
+    /// machine refuses with or without the mark (its phase takes none).
+    fn recycle_refused_for_marked_run(
+        authority: &std::sync::Mutex<dsl::MeerkatMachineAuthority>,
+        refusal: &str,
+    ) -> Option<RunId> {
+        let (as_it_stands, mut released) = {
+            let authority = authority.lock().ok()?;
+            (authority.fork(), authority.fork())
+        };
+        let marked = released.state().resumable_run_id.clone()?;
+        let run_id = dsl_authority::current_run_id_from_dsl(&marked)?;
+        let machine_refusal = Self::preview_dsl_input_on_authority(
+            as_it_stands,
+            dsl::MeerkatMachineInput::Recycle,
+            "Recycle",
+        )
+        .err()?;
+        if machine_refusal != refusal {
+            return None;
+        }
+        dsl::MeerkatMachineMutator::apply(
+            &mut released,
+            dsl::MeerkatMachineInput::ReleaseResumableRun { run_id: marked },
+        )
+        .ok()?;
+        Self::preview_dsl_input_on_authority(released, dsl::MeerkatMachineInput::Recycle, "Recycle")
+            .ok()
+            .map(|_| run_id)
+    }
+
     fn preview_dsl_input_on_authority(
         mut preview: dsl::MeerkatMachineAuthority,
         input: dsl::MeerkatMachineInput,

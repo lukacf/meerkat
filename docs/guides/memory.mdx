@@ -474,8 +474,10 @@ a compaction check that does not compact, when a measure the trigger reads
 projected input, or the request's bytes) has reached three quarters of its
 line, the model gets one system notice that names `memory_handover`. No second
 notice follows until a compaction has run; after it, the next turn that is
-close again is told again. An agent without the tool is told nothing, and a
-compaction a host asks for directly comes without the notice.
+close again is told again. The notice is given only to a session that is
+offered the tool: where a tool filter hides `memory_handover` or the session
+has no such tool, the model is told nothing. A compaction a host asks for
+directly comes without the notice.
 
 The notice is a `Generic` system notice holding a runtime-notice block of
 category `compaction_near`. Its payload, which is stored and not sent to the

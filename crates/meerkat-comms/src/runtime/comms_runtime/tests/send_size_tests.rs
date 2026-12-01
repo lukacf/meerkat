@@ -10,7 +10,7 @@ use crate::mcp::tools::{RuntimeCommsCommandHandle, ToolContext, handle_tools_cal
 use serde_json::json;
 
 /// The stream transport's frame limit, in bytes.
-const LIMIT: usize = crate::transport::MAX_PAYLOAD_SIZE as usize;
+pub(super) const LIMIT: usize = crate::transport::MAX_PAYLOAD_SIZE as usize;
 
 /// A blob id the rows store their image under.
 const IMAGE_BLOB_ID: &str = "sha256:send-size-image";
@@ -38,12 +38,12 @@ fn blob_store_holding(data: String) -> Arc<dyn BlobStore> {
 
 /// A sender, the tool context an agent of it calls `send_message` with, and
 /// a receiver the two trust each other with.
-struct Pair {
-    context: ToolContext,
+pub(super) struct Pair {
+    pub(super) context: ToolContext,
     sender: Arc<CommsRuntime>,
-    receiver: Arc<CommsRuntime>,
-    receiver_name: String,
-    finalizer: Arc<meerkat_runtime::TestPeerIngressRuntimeFinalizer>,
+    pub(super) receiver: Arc<CommsRuntime>,
+    pub(super) receiver_name: String,
+    pub(super) finalizer: Arc<meerkat_runtime::TestPeerIngressRuntimeFinalizer>,
 }
 
 impl Pair {
@@ -85,12 +85,12 @@ impl Pair {
         }
     }
 
-    fn receiver_peer_id(&self) -> String {
+    pub(super) fn receiver_peer_id(&self) -> String {
         crate::router::peer_id_from_pubkey(&self.receiver.public_key()).to_string()
     }
 
     /// How many entries the receiver's ingress queue holds.
-    async fn receiver_queue_depth(&self) -> usize {
+    pub(super) async fn receiver_queue_depth(&self) -> usize {
         CoreCommsRuntime::peer_ingress_queue_snapshot(self.receiver.as_ref())
             .await
             .expect("the receiver's queue snapshot")
@@ -181,7 +181,7 @@ fn runtimes(blob_store: Option<Arc<dyn BlobStore>>) -> (CommsRuntime, CommsRunti
 
 /// A sender whose peer listens on a loopback TCP socket of its own: the
 /// message crosses the stream transport, and the peer is there to take it.
-async fn sender_and_listening_receiver(blob_store: Option<Arc<dyn BlobStore>>) -> Pair {
+pub(super) async fn sender_and_listening_receiver(blob_store: Option<Arc<dyn BlobStore>>) -> Pair {
     let (sender, mut receiver) = runtimes(blob_store);
     receiver
         .set_listen_tcp_for_unstarted_runtime(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -197,7 +197,9 @@ async fn sender_and_listening_receiver(blob_store: Option<Arc<dyn BlobStore>>) -
 }
 
 /// A sender whose peer is in its own process.
-async fn sender_and_receiver_of_one_process(blob_store: Option<Arc<dyn BlobStore>>) -> Pair {
+pub(super) async fn sender_and_receiver_of_one_process(
+    blob_store: Option<Arc<dyn BlobStore>>,
+) -> Pair {
     let (sender, receiver) = runtimes(blob_store);
     let address = format!("inproc://{}", receiver.participant_name());
     Pair::trusting(sender, receiver, &address).await
@@ -206,7 +208,7 @@ async fn sender_and_receiver_of_one_process(blob_store: Option<Arc<dyn BlobStore
 /// The refusal a send over the limit answers: its own code, the limit, and
 /// that nothing was sent. Never the answer of an uncertain delivery or of an
 /// unreachable peer, which tell the sender something else happened.
-fn assert_answered_as_too_large(answer: Result<serde_json::Value, String>) -> String {
+pub(super) fn assert_answered_as_too_large(answer: Result<serde_json::Value, String>) -> String {
     let refusal = answer.expect_err("a message over the limit is refused");
     assert!(
         refusal.starts_with("message_too_large:"),

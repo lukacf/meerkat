@@ -5026,6 +5026,11 @@ mod tests {
     #[path = "marks_receipt_rows.rs"]
     mod marks_receipt_rows;
 
+    // What a message attaches, through the agent's own send tools.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "send_attachment_tests.rs"]
+    mod send_attachment_tests;
+
     async fn snapshot_runtime_candidates(
         runtime: &CommsRuntime,
     ) -> Vec<meerkat_core::interaction::PeerInputCandidate> {

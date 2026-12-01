@@ -9514,6 +9514,217 @@ mod tests {
         Ok(())
     }
 
+    /// A store as a released build leaves it: a record was updated twice,
+    /// and then the id of its first revision, and later of its second, was
+    /// forgotten through the call that takes a revision's id. Each of those
+    /// withdrew that revision alone and the record stays recalled. The
+    /// record is shown under the id of its first revision, so that id, and
+    /// every other id it has had, still reads it, edits it and forgets it.
+    #[tokio::test]
+    async fn a_record_whose_earlier_revisions_were_withdrawn_is_still_named_by_its_ids()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let title = "Reading pace";
+        let record_id = store
+            .remember(
+                REVIEW_REALM,
+                &lead_identity()?,
+                new_memory(title, "One book a month."),
+            )
+            .await?
+            .memory_id;
+        let second = store
+            .supersede(
+                &lead_scope(),
+                &record_id,
+                payload(title, "Two books a month."),
+            )
+            .await?;
+        let third = store
+            .supersede(&lead_scope(), &second, payload(title, "A book a week."))
+            .await?;
+        for withdrawn in [&record_id, &second] {
+            let forgotten = store
+                .forget(REVIEW_REALM, &lead_identity()?, withdrawn)
+                .await?;
+            assert!(forgotten.deleted, "{withdrawn}");
+            let revision = store
+                .record_by_id(REVIEW_REALM, withdrawn)
+                .await?
+                .ok_or("a withdrawn revision stays stored")?;
+            assert_eq!(revision.status, RecordStatus::Tombstoned, "{withdrawn}");
+        }
+
+        // The record is recalled, under the id of its first revision.
+        let recalled = store
+            .recall_whole(&lead_scope(), recall_all(lead_identity()?, REVIEW_REALM))
+            .await?;
+        assert_eq!(recalled.len(), 1);
+        assert_eq!(recalled[0].record_id, record_id);
+        assert_eq!(recalled[0].record.id, third);
+
+        // Every id the record has had reads it.
+        for id in [&record_id, &second, &third] {
+            let named = store
+                .read_whole(&lead_scope(), id)
+                .await?
+                .ok_or_else(|| format!("the id {id} of a recalled record reads it"))?;
+            assert_eq!(named.record_id, record_id, "{id}");
+            assert_eq!(named.record.id, third, "{id}");
+        }
+
+        // The id it is shown under edits it.
+        let edited = store
+            .edit_authored(
+                &lead_scope(),
+                &record_id,
+                MemoryRecordEdit {
+                    tags: Some(vec!["reading".to_string()]),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        assert_eq!(edited.memory_id, record_id);
+        assert_eq!(edited.status, RecordStatus::Active);
+        let after_edit = store
+            .read_whole(&lead_scope(), &second)
+            .await?
+            .ok_or("an earlier id reads the edited record")?;
+        assert_eq!(after_edit.record_id, record_id);
+        assert_eq!(after_edit.record.body, "A book a week.");
+        assert!(after_edit.record.tags.iter().any(|tag| tag == "reading"));
+
+        // And it forgets it: the record is recalled no more, and none of its
+        // ids reads it.
+        let forgotten = store
+            .forget_record_authored(&lead_scope(), &record_id, lead_author())
+            .await?;
+        assert!(forgotten.deleted);
+        assert_eq!(forgotten.memory_id, record_id);
+        assert!(
+            store
+                .recall_whole(&lead_scope(), recall_all(lead_identity()?, REVIEW_REALM))
+                .await?
+                .is_empty(),
+            "a forgotten record is not recalled"
+        );
+        for id in [&record_id, &second, &third, &after_edit.record.id] {
+            assert!(
+                store.read_whole(&lead_scope(), id).await?.is_none(),
+                "the id {id} of a forgotten record reads nothing"
+            );
+        }
+        let again = store
+            .forget_record_authored(&lead_scope(), &record_id, lead_author())
+            .await?;
+        assert!(!again.deleted, "a second forget withdraws nothing");
+        Ok(())
+    }
+
+    /// An edit that keeps a body its editor did not write does not raise
+    /// the trust that body was stored with: the new revision holds the lower
+    /// of the active revision's trust and the tier an agent's own write
+    /// gets. An edit that writes a new body is the agent's own write.
+    #[tokio::test]
+    async fn an_edit_that_keeps_the_body_does_not_raise_its_trust() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let seed = store
+            .stage(StagedMutationBatch {
+                kind: StagedBatchKind::FreshWrite,
+                realm: REVIEW_REALM.to_string(),
+                author: MemoryAuthor::Steward {
+                    run_id: "dream-1".to_string(),
+                },
+                ops: vec![StagedOp::Create {
+                    id: Some("mem-web-claim".to_string()),
+                    scope: lead_scope(),
+                    record: payload("Web claim", "A page said the library closes at six."),
+                    trust: TrustTier::Untrusted,
+                    derived_from: Vec::new(),
+                    rationale: None,
+                    created_at_ms: None,
+                    updated_at_ms: None,
+                }],
+            })
+            .await?;
+        store.commit(seed).await?;
+        let trust_of = |id: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .read_whole(&lead_scope(), id)
+                    .await?
+                    .map(|whole| whole.record.trust)
+                    .ok_or_else(|| AgentMemoryError::Io(format!("the record {id} reads")))
+            }
+        };
+        assert_eq!(trust_of("mem-web-claim").await?, TrustTier::Untrusted);
+
+        // A tag alone: the body is the one that was stored untrusted.
+        let tagged = store
+            .edit_authored(
+                &lead_scope(),
+                "mem-web-claim",
+                MemoryRecordEdit {
+                    tags: Some(vec!["library".to_string()]),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        assert_eq!(tagged.status, RecordStatus::Active);
+        assert_eq!(
+            trust_of("mem-web-claim").await?,
+            TrustTier::Untrusted,
+            "an edit that keeps an untrusted body keeps its trust"
+        );
+
+        // A new body is what the agent itself says.
+        store
+            .edit_authored(
+                &lead_scope(),
+                "mem-web-claim",
+                MemoryRecordEdit {
+                    body: Some("I checked: the library closes at eight.".to_string()),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        assert_eq!(trust_of("mem-web-claim").await?, TrustTier::AgentObserved);
+
+        // A body an application wrote, kept by an agent's edit: the agent's
+        // tier, as before; an agent's write never holds a higher one.
+        let application = store
+            .remember(
+                REVIEW_REALM,
+                &lead_identity()?,
+                new_memory("Reading pace", "One book a month."),
+            )
+            .await?
+            .memory_id;
+        store
+            .edit_authored(
+                &lead_scope(),
+                &application,
+                MemoryRecordEdit {
+                    tags: Some(vec!["reading".to_string()]),
+                    ..MemoryRecordEdit::default()
+                },
+                lead_author(),
+            )
+            .await?;
+        let kept = store
+            .read_whole(&lead_scope(), &application)
+            .await?
+            .ok_or("the application's record reads")?;
+        assert_eq!(kept.record.trust, TrustTier::AgentObserved);
+        Ok(())
+    }
+
     /// A quarantined update whose prior is gone (absent, tombstoned or
     /// superseded) is refused as stale: nothing resurrects or forks, no
     /// verdict is emitted, and tombstone remains the exit.

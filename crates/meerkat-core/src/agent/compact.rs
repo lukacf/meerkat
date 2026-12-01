@@ -4728,6 +4728,81 @@ mod tests {
         );
     }
 
+    /// A handover this version reads only in part is carried whole. A later
+    /// version may add a member to an id, or write a member this version
+    /// knows in a shape it does not read: the fold carries each as it was
+    /// read, and a call folded with them replaces the members it names and
+    /// no other.
+    #[test]
+    fn a_handover_this_version_reads_in_part_is_carried_as_it_was_read() {
+        let run = crate::lifecycle::RunId::new();
+        let later_version = serde_json::json!({
+            "obligations": ["Answer the release owner."],
+            "ids": [{"label": "work item", "id": "work_1", "url": "https://example.test/work_1"}],
+            "next_actions": [{"do": "Run the legs.", "after": "work_1"}],
+            "risks": ["a member of a later version"],
+        });
+        let block =
+            crate::types::ContentBlock::structured(&serde_json::json!({"handover": later_version}))
+                .unwrap();
+        let Message::User(mut summary) = summary_row("the summary") else {
+            panic!("a summary row is a user row");
+        };
+        summary.content.push(block);
+        let summary = Message::User(summary);
+
+        // No call to fold: the handover is on the next summary row as it
+        // was read.
+        let untouched = carried_handover(
+            std::slice::from_ref(&summary),
+            &discard_all_but(std::slice::from_ref(&summary), &[]),
+        )
+        .expect("the summary row's handover is carried");
+        assert_eq!(handover_json(&untouched), later_version);
+        assert_eq!(
+            untouched
+                .summary_block()
+                .unwrap()
+                .structured_data()
+                .map(|data| serde_json::from_str::<serde_json::Value>(data.get()).unwrap()),
+            Some(serde_json::json!({"handover": later_version}))
+        );
+
+        // A call replaces the members it names, whatever shape they had, and
+        // leaves the others as they were read. The second receipt is a later
+        // version's: it names a member this version does not know.
+        let messages = vec![
+            summary,
+            user("a decision was made"),
+            handover_call_row(&run, "h1"),
+            handover_receipt_row(
+                "h1",
+                serde_json::json!({
+                    "decisions": ["Ship it."],
+                    "next_actions": ["Read the red leg."],
+                }),
+            ),
+            answer_row(Some(&run), "noted"),
+            handover_call_row(&run, "h2"),
+            handover_receipt_row(
+                "h2",
+                serde_json::json!({"risks": ["the tag run is slow"], "obligations": []}),
+            ),
+            answer_row(Some(&run), "noted"),
+        ];
+        let carried = carried_handover(&messages, &discard_all_but(&messages, &[]))
+            .expect("the fold carries the handover on");
+        assert_eq!(
+            handover_json(&carried),
+            serde_json::json!({
+                "decisions": ["Ship it."],
+                "ids": [{"label": "work item", "id": "work_1", "url": "https://example.test/work_1"}],
+                "next_actions": ["Read the red leg."],
+                "risks": ["the tag run is slow"],
+            })
+        );
+    }
+
     /// The summary row of a rebuild holds its text alone when the fold
     /// carries no handover, and its text followed by exactly the handover's
     /// block when it does. The rebuild's summary and its row in the rebuilt

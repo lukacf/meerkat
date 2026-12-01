@@ -2774,10 +2774,15 @@ mod tests {
     /// A reconfigure service that holds the live session actors of `held`
     /// and writes its `name` into `asked` at every call a host makes to it
     /// for a session, except the read that says whether it holds the session.
+    /// It keeps the values a host handed it.
     struct RoutingRowService {
         name: &'static str,
         held: Vec<SessionId>,
         asked: AskedCalls,
+        visibility_states: std::sync::Mutex<Vec<Option<SessionToolVisibilityState>>>,
+        routing_records: std::sync::Mutex<
+            Vec<meerkat_core::session::model_routing_control::SessionModelRoutingControlRecord>,
+        >,
     }
 
     impl RoutingRowService {
@@ -2875,9 +2880,14 @@ mod tests {
         async fn apply_live_tool_visibility_state_under_runtime_turn_boundary(
             &self,
             _session_id: &SessionId,
-            _state: Option<SessionToolVisibilityState>,
+            state: Option<SessionToolVisibilityState>,
         ) -> Result<(), SessionError> {
-            unreachable!("the routing rows do not apply tool visibility")
+            self.note("visibility");
+            self.visibility_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(state);
+            Ok(())
         }
 
         async fn persist_live_under_runtime_turn_boundary(
@@ -2910,17 +2920,28 @@ mod tests {
         async fn commit_model_routing_control_record_durable_first(
             self: Arc<Self>,
             _session_id: &SessionId,
-            _record: meerkat_core::session::model_routing_control::SessionModelRoutingControlRecord,
+            record: meerkat_core::session::model_routing_control::SessionModelRoutingControlRecord,
         ) -> Result<(), SessionError> {
-            unreachable!("the routing rows do not commit handoff resolutions")
+            self.note("commit");
+            self.routing_records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(record);
+            Ok(())
         }
     }
+
+    /// The default client slot a blueprint is made with, which the host it
+    /// installs holds.
+    type ClientSlot = Arc<std::sync::RwLock<Option<Arc<dyn LlmClient>>>>;
 
     /// One machine, the canonical hosts installed on it one after another,
     /// and the calls their services were asked.
     struct RoutingRows {
         machine: Arc<meerkat_runtime::MeerkatMachine>,
         asked: AskedCalls,
+        /// The client slot of every install, in order.
+        slots: std::sync::Mutex<Vec<ClientSlot>>,
         directory: tempfile::TempDir,
     }
 
@@ -2929,6 +2950,7 @@ mod tests {
             Self {
                 machine: Arc::new(meerkat_runtime::MeerkatMachine::ephemeral()),
                 asked: Arc::default(),
+                slots: std::sync::Mutex::default(),
                 directory: tempfile::tempdir().expect("temporary config-runtime state root"),
             }
         }
@@ -2944,18 +2966,37 @@ mod tests {
                     .map(|session_id| (*session_id).clone())
                     .collect(),
                 asked: Arc::clone(&self.asked),
+                visibility_states: std::sync::Mutex::default(),
+                routing_records: std::sync::Mutex::default(),
             });
+            let slot = ClientSlot::default();
+            self.slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(Arc::clone(&slot));
             let builder = FactoryAgentBuilder::new(AgentFactory::minimal(), Config::default());
             SessionRuntimeLlmReconfigureHostBlueprint::new(
                 &builder,
                 self.directory.path().join(format!("{name}.json")),
-                Arc::new(std::sync::RwLock::new(None)),
+                slot,
             )
             .install(
                 &self.machine,
                 Arc::clone(&service) as Arc<dyn SessionRuntimeLlmReconfigureService>,
             );
             service
+        }
+
+        /// How many of the installed hosts the machine still keeps: each
+        /// host holds the client slot of its install, and these rows hold
+        /// the only other reference to it.
+        fn kept_hosts(&self) -> usize {
+            self.slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|slot| Arc::strong_count(slot) > 1)
+                .count()
         }
 
         /// The host the machine asks.
@@ -3091,6 +3132,114 @@ mod tests {
             .await
             .expect("the oldest live host reads the handoff log");
         assert_eq!(rows.take_asked(), vec![("second", "history")]);
+    }
+
+    /// A call that hands its value over reaches the later host's service
+    /// with that value when the earlier service is gone: the earlier host
+    /// was asked first and took nothing.
+    #[tokio::test]
+    async fn a_call_with_a_value_reaches_the_later_service_whole_when_the_earlier_is_gone() {
+        use meerkat_core::image_generation::{
+            SwitchTurnDuration, SwitchTurnIntent, SwitchTurnOrigin,
+            SwitchTurnReasonTextDisposition, SwitchTurnRequestId,
+        };
+        use meerkat_core::session::model_routing_control::SessionModelRoutingControlRecord;
+
+        let rows = RoutingRows::new();
+        let unheld = SessionId::new();
+        let first = rows.install("first", &[]);
+        let second = rows.install("second", &[]);
+        drop(first);
+        let host = rows.host();
+
+        let visibility = SessionToolVisibilityState {
+            active_revision: 7,
+            ..Default::default()
+        };
+        let record = SessionModelRoutingControlRecord::request(
+            SwitchTurnRequestId::new(uuid::Uuid::from_u128(7)),
+            meerkat_core::lifecycle::RunId::new(),
+            SwitchTurnIntent {
+                target_model: meerkat_core::lifecycle::run_primitive::ModelId::new("gpt-5.5"),
+                duration: SwitchTurnDuration::UntilChanged,
+                origin: SwitchTurnOrigin::Model {
+                    reason: SwitchTurnReasonTextDisposition::NotProvided,
+                },
+            },
+        )
+        .expect("the request record of a committed model change");
+
+        host.apply_live_session_tool_visibility_state(&unheld, Some(visibility.clone()))
+            .await
+            .expect("the later host applies the visibility state itself");
+        host.commit_session_model_routing_control_record_durable_first(&unheld, record.clone())
+            .await
+            .expect("the later host commits the record itself");
+
+        assert_eq!(
+            rows.take_asked(),
+            vec![("second", "visibility"), ("second", "commit")]
+        );
+        assert_eq!(
+            *second
+                .visibility_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![Some(visibility)]
+        );
+        assert_eq!(
+            *second
+                .routing_records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![record]
+        );
+    }
+
+    /// A host is kept only while its service lives. A process that composes
+    /// a service for each piece of work over the machine of a longer-lived
+    /// one, and drops it when the work ends, keeps the base service's host
+    /// and the hosts of the work still running, however many came and went:
+    /// the next call finds the session's holder among those. When no service
+    /// is left, one host stays to answer that its service is gone.
+    #[tokio::test]
+    async fn a_host_is_kept_only_while_its_service_lives() {
+        let rows = RoutingRows::new();
+        let held = SessionId::new();
+        let base = rows.install("base", &[&held]);
+        for _ in 0..8 {
+            drop(rows.install("ended work", &[]));
+        }
+        let running = rows.install("running work", &[]);
+        let host = rows.host();
+
+        host.persist_live_session(&held)
+            .await
+            .expect("the base service persists its session");
+        assert_eq!(rows.take_asked(), vec![("base", "persist")]);
+        assert_eq!(
+            rows.kept_hosts(),
+            2,
+            "the hosts of the eight ended services are not kept"
+        );
+
+        drop(running);
+        host.persist_live_session(&held)
+            .await
+            .expect("the base service persists its session");
+        assert_eq!(rows.take_asked(), vec![("base", "persist")]);
+        assert_eq!(rows.kept_hosts(), 1, "only the base service's host is kept");
+
+        drop(base);
+        assert!(matches!(
+            host.persist_live_session(&held).await,
+            Err(RuntimeDriverError::Destroyed)
+        ));
+        assert_eq!(
+            rows.kept_hosts(),
+            1,
+            "one host stays to answer that its service is gone"
+        );
     }
 
     #[tokio::test]

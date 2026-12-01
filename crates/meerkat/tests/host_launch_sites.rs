@@ -2195,6 +2195,17 @@ const ROUTED_RECONFIGURE_HOST: (&str, &str) = (
     "SessionRoutedLlmReconfigureHost",
 );
 
+/// What a method of the routed host calls to hand its call to the host whose
+/// service holds the session.
+const ROUTED_HOST_ASKS_HOLDER: &str = "ask_holder!(";
+
+/// The methods of the reconfigure host trait that name no session, so the
+/// routed host cannot hand them to a holder: it forwards them without
+/// `ROUTED_HOST_ASKS_HOLDER`. Every other method asks the holder. Never add a
+/// method that names a session: one forwarded past the holder reaches a host
+/// whose service does not hold the session.
+const ROUTED_HOST_SESSIONLESS: &[&str] = &["resolve_target_session_llm_identity"];
+
 /// The methods a trait or impl body (comments and literals blanked) defines
 /// itself, in order: each name with its own body, `None` for a declaration
 /// without one. A function nested in a method's body is not one of them.
@@ -2232,15 +2243,20 @@ fn methods_of(body: &str) -> Vec<(&str, Option<&str>)> {
 }
 
 /// What keeps `impl <trait_name> for <impl_type>` in `impl_code` from
-/// forwarding every method of `trait <trait_name>` in `trait_code` (both with
-/// comments and literals blanked): a method of the trait the impl does not
-/// define, or defines with a body that does not call the method of the same
-/// name on another value. `Err` says the trait or the impl was not found.
+/// forwarding every method of `trait <trait_name>` in `trait_code` to the
+/// holder (both with comments and literals blanked): a method of the trait
+/// the impl does not define; one whose body does not call the method of the
+/// same name on another value; one whose body calls it without `asks_holder`,
+/// unless `sessionless` names the method. An entry of `sessionless` that is
+/// no method of the trait is a gap too. `Err` says the trait or the impl was
+/// not found.
 fn forwarding_gaps(
     trait_code: &str,
     trait_name: &str,
     impl_code: &str,
     impl_type: &str,
+    asks_holder: &str,
+    sessionless: &[&str],
 ) -> Result<Vec<String>, String> {
     let header = |code: &str, text: &str| {
         code.match_indices(text).map(|(at, _)| at).find(|&at| {
@@ -2263,28 +2279,41 @@ fn forwarding_gaps(
         ));
     }
     let defined: BTreeMap<&str, Option<&str>> = methods_of(defined).into_iter().collect();
-    Ok(declared
-        .into_iter()
-        .filter_map(|(name, _)| match defined.get(name) {
-            None => Some(format!(
+    let mut gaps: Vec<String> = sessionless
+        .iter()
+        .filter(|listed| !declared.iter().any(|(name, _)| *name == **listed))
+        .map(|listed| format!("{listed}: listed as naming no session, but no method of the trait"))
+        .collect();
+    gaps.extend(declared.into_iter().filter_map(|(name, _)| {
+        let Some(body) = defined.get(name) else {
+            return Some(format!(
                 "{name}: not defined, so it takes the trait default"
-            )),
-            Some(body) => {
-                let call = format!(".{name}(");
-                let forwards = body.is_some_and(|body| compact(body).contains(&call));
-                (!forwards).then(|| format!("{name}: defined, but its body calls no `{call}`"))
-            }
+            ));
+        };
+        let body = body.map(compact).unwrap_or_default();
+        let call = format!(".{name}(");
+        if !body.contains(&call) {
+            return Some(format!("{name}: defined, but its body calls no `{call}`"));
+        }
+        (!sessionless.contains(&name) && !body.contains(asks_holder)).then(|| {
+            format!(
+                "{name}: calls `{call}` without `{asks_holder}`, so not on the session's holder"
+            )
         })
-        .collect())
+    }));
+    Ok(gaps)
 }
 
-/// The facade's routed reconfigure host forwards every method of
-/// meerkat-runtime's `SessionLlmReconfigureHost`, the provided ones too. It
-/// stands in the machine's one host slot in front of the host of each
-/// service composed over that machine. A provided method it does not define
-/// compiles and takes the trait default, which passes by what the host it
-/// routes to implements for that method. So a method added to the trait is
-/// forwarded there, or this fails.
+/// The facade's routed reconfigure host hands every method of
+/// meerkat-runtime's `SessionLlmReconfigureHost` to the host whose service
+/// holds the session, the provided ones too. It stands in the machine's one
+/// host slot in front of the host of each service composed over that
+/// machine. A provided method it does not define compiles and takes the
+/// trait default, which passes by what the host it routes to implements for
+/// that method; a method it forwards without asking for the holder reaches a
+/// host whose service may not hold the session. So a method added to the
+/// trait is handed to the holder there, or this fails. The one method that
+/// names no session is listed in `ROUTED_HOST_SESSIONLESS`.
 #[test]
 fn the_routed_reconfigure_host_forwards_every_method_of_the_host_trait() {
     let root = repo_root();
@@ -2296,64 +2325,95 @@ fn the_routed_reconfigure_host_forwards_every_method_of_the_host_trait() {
     };
     let (trait_file, trait_name) = RECONFIGURE_HOST_TRAIT;
     let (impl_file, impl_type) = ROUTED_RECONFIGURE_HOST;
-    let gaps = forwarding_gaps(&read(trait_file), trait_name, &read(impl_file), impl_type)
-        .unwrap_or_else(|missing| {
-            panic!("{missing}: the trait is read from {trait_file}, its impl from {impl_file}")
-        });
+    let gaps = forwarding_gaps(
+        &read(trait_file),
+        trait_name,
+        &read(impl_file),
+        impl_type,
+        ROUTED_HOST_ASKS_HOLDER,
+        ROUTED_HOST_SESSIONLESS,
+    )
+    .unwrap_or_else(|missing| {
+        panic!("{missing}: the trait is read from {trait_file}, its impl from {impl_file}")
+    });
     assert!(
         gaps.is_empty(),
-        "{impl_type} ({impl_file}) does not forward every method of {trait_name} \
-         ({trait_file}): {gaps:#?}. Define each there and hand it to the host whose service \
-         holds the session"
+        "{impl_type} ({impl_file}) does not hand every method of {trait_name} ({trait_file}) \
+         to the session's holder: {gaps:#?}. Define each there with \
+         `{ROUTED_HOST_ASKS_HOLDER}..)`"
     );
 }
 
 /// The forwarding scan reads required and provided methods, skips a
 /// function nested in a method's body, and reports a method left to the
-/// trait default and one whose body forwards nothing.
+/// trait default, one whose body forwards nothing, one forwarded without
+/// asking for the holder, and a listed exception the trait does not have.
 #[test]
 fn the_forwarding_scan_sees_a_method_left_to_its_default() {
-    let source = r#"
+    let source = r"
 pub trait Host: Send + Sync {
     async fn required(&self, id: &Id) -> Result<(), Error>;
     // async fn in_a_comment(&self);
-    async fn provided(&self) -> u8 { fn nested() {} 1 }
-    async fn answered_locally(&self) -> u8 { 2 }
-    async fn added_later(&self) -> u8 { 3 }
+    async fn provided(&self, id: &Id) -> u8 { fn nested() {} 1 }
+    async fn names_no_session(&self) -> u8 { 2 }
+    async fn answered_locally(&self) -> u8 { 3 }
+    async fn added_later(&self) -> u8 { 4 }
 }
 struct Routed;
 impl Host for Routed {
     async fn required(&self, id: &Id) -> Result<(), Error> {
-        ask_holder!(self, id, |host| host.required(id))
+        ask_holder!(self, id, |host| host
+            .required(id))
     }
-    async fn provided(&self) -> u8 { self.own . provided().await }
-    async fn answered_locally(&self) -> u8 { 2 }
+    async fn provided(&self, id: &Id) -> u8 { self.own . provided(id).await }
+    async fn names_no_session(&self) -> u8 { self.own.names_no_session().await }
+    async fn answered_locally(&self) -> u8 { 3 }
 }
 impl Host for Other {}
-"#;
+";
     let code = shipped_code(source);
+    let gaps = |impl_type: &str, sessionless: &[&str]| {
+        forwarding_gaps(&code, "Host", &code, impl_type, "ask_holder!(", sessionless)
+    };
     assert_eq!(
-        forwarding_gaps(&code, "Host", &code, "Routed"),
+        gaps("Routed", &["names_no_session"]),
         Ok(vec![
+            "provided: calls `.provided(` without `ask_holder!(`, so not on the session's holder"
+                .to_string(),
             "answered_locally: defined, but its body calls no `.answered_locally(`".to_string(),
             "added_later: not defined, so it takes the trait default".to_string(),
         ])
     );
     assert_eq!(
-        forwarding_gaps(&code, "Host", &code, "Other"),
+        gaps("Routed", &["gone_from_the_trait"]),
+        Ok(vec![
+            "gone_from_the_trait: listed as naming no session, but no method of the trait"
+                .to_string(),
+            "provided: calls `.provided(` without `ask_holder!(`, so not on the session's holder"
+                .to_string(),
+            "names_no_session: calls `.names_no_session(` without `ask_holder!(`, so not on \
+             the session's holder"
+                .to_string(),
+            "answered_locally: defined, but its body calls no `.answered_locally(`".to_string(),
+            "added_later: not defined, so it takes the trait default".to_string(),
+        ])
+    );
+    assert_eq!(
+        gaps("Other", &[]),
         Ok(vec![
             "required: not defined, so it takes the trait default".to_string(),
             "provided: not defined, so it takes the trait default".to_string(),
+            "names_no_session: not defined, so it takes the trait default".to_string(),
             "answered_locally: not defined, so it takes the trait default".to_string(),
             "added_later: not defined, so it takes the trait default".to_string(),
         ])
     );
     assert_eq!(
-        forwarding_gaps(&code, "Host", &code, "Missing"),
+        gaps("Missing", &[]),
         Err("no `impl Host for Missing` with a body".to_string())
     );
     assert_eq!(
-        forwarding_gaps(&code, "Absent", &code, "Routed"),
+        forwarding_gaps(&code, "Absent", &code, "Routed", "ask_holder!(", &[]),
         Err("no `trait Absent` with a body".to_string())
     );
 }

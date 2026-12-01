@@ -17206,7 +17206,7 @@ mod tests {
     #[cfg(feature = "mob")]
     #[tokio::test]
     async fn mob_member_status_counts_the_members_jobs_under_its_mobs_realm_tag() {
-        let (router, session_id, mob_realm) =
+        let (router, _notif_rx, session_id, mob_realm) =
             a_member_whose_status_counts_its_jobs("mob-member-status-jobs-realm", Some("realm-a"))
                 .await;
         let service = router.runtime.detached_job_service();
@@ -17260,7 +17260,7 @@ mod tests {
     #[cfg(feature = "mob")]
     #[tokio::test]
     async fn mob_member_status_counts_the_members_jobs_on_a_host_without_a_realm() {
-        let (router, session_id, mob_realm) =
+        let (router, _notif_rx, session_id, mob_realm) =
             a_member_whose_status_counts_its_jobs("mob-member-status-jobs-no-host-realm", None)
                 .await;
         assert_eq!(
@@ -17329,10 +17329,13 @@ mod tests {
         host_realm: Option<&str>,
     ) -> (
         MethodRouter,
+        mpsc::Receiver<RpcNotification>,
         meerkat_core::SessionId,
         meerkat_core::connection::RealmId,
     ) {
-        let (router, _notif_rx) = test_router().await;
+        // The receiver goes back to the row, which holds it for its length:
+        // a router whose notifications nobody receives is another host.
+        let (router, notif_rx) = test_router().await;
         if let Some(host_realm) = host_realm {
             router.runtime.set_realm_context(
                 Some(meerkat_core::connection::RealmId::parse(host_realm).unwrap()),
@@ -17382,7 +17385,7 @@ mod tests {
         )
         .unwrap();
         let mob_realm = meerkat_core::mob_realm_id(mob_id).unwrap();
-        (router, session_id, mob_realm)
+        (router, notif_rx, session_id, mob_realm)
     }
 
     #[cfg(feature = "mob")]

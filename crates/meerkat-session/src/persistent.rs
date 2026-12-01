@@ -55624,24 +55624,44 @@ mod tests {
         );
     }
 
-    /// An archive that starts from a runtime an earlier stop already retired,
-    /// with that stop's terminal still unpublished, converges the terminal,
-    /// answers not found (the duplicate-archive contract) and still asks the
-    /// builder to end the session's background work, once. A first attempt
-    /// that cannot publish the terminal archives nothing and asks nothing.
-    /// The rig is the one of the row above (a retired runtime with a pending
-    /// directed terminal and no live session), with a builder that records
-    /// what it is asked.
+    /// An archive that starts from a runtime an earlier stop left with its
+    /// directed terminal unpublished. The first attempt cannot publish the
+    /// terminal: it fails with the retirement in progress, archives nothing
+    /// and asks nothing, and it leaves the store saying the runtime is
+    /// retired. The retry, here in the SAME process, finds no registration
+    /// (the failed attempt kept none), recovers one from the store's retired
+    /// lifecycle, goes through the archive's ordinary end, which turns its
+    /// answer into not found (the duplicate-archive contract), and asks the
+    /// builder to end the session's background work, once.
     ///
-    /// What it does NOT show: either of the archive's two early returns
-    /// ("found committed before"). With the step taken out of both, this
-    /// row stays green: the attempt here goes through the archive's ordinary
-    /// end, which turns its answer into not found. No row reaches those two
-    /// returns; that the step is called there is by reading only. Nor does
-    /// it show what a real job of the session does (the builder records and
-    /// ends nothing).
+    /// It shows neither of the archive's two early returns ("found committed
+    /// before"): with the step taken out of both, this row and the next stay
+    /// green. Those returns need the recovered lease to hold a committed
+    /// terminal carrier of a recovery (not this stop's own terminal batch),
+    /// which this rig does not produce. That the step is called on them is
+    /// by reading only.
     #[tokio::test]
     async fn an_archive_of_a_runtime_retired_before_it_asks_for_the_background_work() {
+        an_archive_of_a_runtime_retired_before_asks_once(false).await;
+    }
+
+    /// The same retry in a NEW process (a fresh runtime authority over the
+    /// same store): it too recovers a registration from the store's retired
+    /// lifecycle, answers not found through the ordinary end and asks once.
+    /// An earlier attempt that left the runtime retired and stopped before
+    /// it asked is healed by a retry after a restart. Like the row above it
+    /// reaches neither early return.
+    #[tokio::test]
+    async fn an_archive_that_finds_a_retired_runtime_in_a_new_process_asks_for_the_background_work()
+    {
+        an_archive_of_a_runtime_retired_before_asks_once(true).await;
+    }
+
+    /// The rig of the row above (a runtime stopped with its directed
+    /// terminal unpublished, no live session), with a builder that records
+    /// what it is asked: a first archive attempt that cannot publish the
+    /// terminal, then the retry, in the same process or in a new one.
+    async fn an_archive_of_a_runtime_retired_before_asks_once(retry_in_a_new_process: bool) {
         struct InvalidReceiptArchiveTerminalPublisher;
 
         #[async_trait::async_trait]
@@ -55779,6 +55799,10 @@ mod tests {
             "staging: nothing asked for the session's background work yet"
         );
 
+        let lifecycle_after_the_stop =
+            meerkat_runtime::store::load_runtime_state(runtime_store.as_ref(), &runtime_id)
+                .await
+                .expect("load the lifecycle the stop left");
         let after_restart = meerkat_runtime::MeerkatMachine::persistent(
             Arc::clone(&runtime_store) as Arc<dyn RuntimeStore>,
             memory_blob_store(),
@@ -55799,12 +55823,35 @@ mod tests {
             asked_sessions(&asked).is_empty(),
             "an attempt that archived nothing asks for no background work"
         );
+        let lifecycle_after_the_first_attempt =
+            meerkat_runtime::store::load_runtime_state(runtime_store.as_ref(), &runtime_id)
+                .await
+                .expect("load the lifecycle the first attempt left");
+        assert_eq!(
+            lifecycle_after_the_first_attempt,
+            Some(RuntimeState::Retired),
+            "staging: the store says the runtime is retired while its terminal is unpublished \
+             (after the stop alone it said {lifecycle_after_the_stop:?})"
+        );
 
         recording_event_store.allow_appends();
+        // The retry, with the same runtime authority or with a fresh one (a
+        // new process). Either way no registration is left for the session,
+        // and the archive recovers one from the store's retired lifecycle.
+        let retry_machine = if retry_in_a_new_process {
+            drop(after_restart);
+            meerkat_runtime::MeerkatMachine::persistent(
+                Arc::clone(&runtime_store) as Arc<dyn RuntimeStore>,
+                memory_blob_store(),
+            )
+            .expect("construct runtime authority")
+        } else {
+            after_restart
+        };
         let converged = service
             .archive_with_machine_protocol(
                 &id,
-                MachineSessionArchiveProtocol::from_machine(&after_restart),
+                MachineSessionArchiveProtocol::from_machine(&retry_machine),
             )
             .await;
         assert!(
@@ -55814,7 +55861,9 @@ mod tests {
         assert_eq!(
             asked_sessions(&asked),
             vec![id],
-            "the archive of the already retired runtime asks for the session's background work, once"
+            "the archive of the already retired runtime asks for the session's background work, \
+             once (retry in a new process: {retry_in_a_new_process}; the lifecycle after the stop \
+             alone was {lifecycle_after_the_stop:?})"
         );
     }
 

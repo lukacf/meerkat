@@ -89,6 +89,17 @@ pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30)
 #[cfg(test)]
 pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a retirement waits, out of its budget
+/// ([`MEMBER_RETIRE_TOTAL_TIMEOUT`]), for the sends of the answers the
+/// member's session owes for ended peer inputs, before it detaches the
+/// member and removes it from its peers' trust. A third of the budget: the
+/// later stages keep the rest.
+#[cfg(not(test))]
+pub(super) const MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT: Duration = Duration::from_secs(10);
+
+#[cfg(test)]
+pub(super) const MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT: Duration = Duration::from_secs(3);
+
 #[cfg(not(test))]
 pub(super) const EXPLICIT_RESUME_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -4684,46 +4695,42 @@ impl MemberSessionDisposalArc {
         }
     }
 
-    /// End what the member's runtime holds before the retirement goes on:
-    /// its queued inputs by the exact cancel of each and its active turn,
-    /// and then wait, inside the same budget, until no answer the session
-    /// owes for an ended peer input has its send in flight.
+    /// Wait, after the retirement has quiesced the member's runtime and
+    /// before it detaches the member and removes it from its peers' trust,
+    /// until no answer the session owes for an ended peer input has its send
+    /// in flight, for at most [`MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT`] and
+    /// never past `deadline`. Then the retirement goes on.
     ///
     /// The runtime sends such an answer in work it owns and goes on once
     /// the bound of a pass has passed while a claimed answer's send may
-    /// still wait for its transport. The retirement detaches the member
-    /// and removes it from its peers' trust after this step, and a peer
-    /// drops a frame from a sender it no longer trusts: the wait keeps the
-    /// wire standing until the send has ended. On the budget the retirement
-    /// answers that it is in progress and removes nothing; the send goes
-    /// on, and the next retire waits for it again.
-    pub(super) async fn cancel_active_runtime_turn_before_retire_with_adapter_until(
+    /// still be with its transport; a peer drops a frame from a sender it
+    /// no longer trusts. The wait keeps the wire standing until the send
+    /// has ended. A response handed to an in-process peer whose queue is
+    /// full has no bound of its own, so the wait has one: when it passes,
+    /// the retirement goes on with the rest of its budget, and a send still
+    /// in flight then may meet a peer that drops it.
+    pub(super) async fn wait_for_owed_peer_end_answer_sends_before_detach(
         runtime_adapter: Option<&Arc<MeerkatMachine>>,
-        ops_adapter: Option<&Arc<super::ops_adapter::MobOpsAdapter>>,
         session_id: &SessionId,
         deadline: Instant,
-    ) -> Result<(), SessionError> {
-        Self::cancel_runtime_work_before_retire_with_adapter_until(
-            runtime_adapter,
-            ops_adapter,
-            session_id,
-            deadline,
-        )
-        .await?;
+    ) {
         let Some(adapter) = runtime_adapter else {
-            return Ok(());
+            return;
         };
-        // With nothing in flight the wait answers at once, also on a spent
-        // budget: a quiesce that used its whole budget is not refused here.
-        tokio::time::timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            adapter.wait_owed_peer_end_answer_sends(session_id),
-        )
-        .await
-        .map_err(|_| Self::runtime_retirement_in_progress(session_id, "peer_end_answer_send"))
+        let bound = MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT
+            .min(deadline.saturating_duration_since(Instant::now()));
+        if tokio::time::timeout(bound, adapter.wait_owed_peer_end_answer_sends(session_id))
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                %session_id,
+                "the retirement went on while an answer for an ended peer input still had its send in flight; it may meet a peer that no longer trusts the member"
+            );
+        }
     }
 
-    async fn cancel_runtime_work_before_retire_with_adapter_until(
+    pub(super) async fn cancel_active_runtime_turn_before_retire_with_adapter_until(
         runtime_adapter: Option<&Arc<MeerkatMachine>>,
         ops_adapter: Option<&Arc<super::ops_adapter::MobOpsAdapter>>,
         session_id: &SessionId,

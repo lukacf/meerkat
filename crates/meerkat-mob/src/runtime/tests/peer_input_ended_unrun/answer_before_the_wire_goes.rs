@@ -22,16 +22,22 @@
 //!
 //! The answer's send runs in work the runtime owns and is not cut at the
 //! bound of a pass, and the retirement waits for the session's sends in
-//! flight before it detaches the member. Two rows hold the claim for longer
-//! than that bound, at a retirement and at a plain cancel on a session that
-//! lives on. They pass with and without the uncut send: a blocked claiming
-//! thread cannot be cut by a pass's timer, so the cut itself shows only
-//! where the transport is parked (the runtime's rows). The retirement row
-//! holds the retirement's wait: with that wait taken out it fails, the
-//! retirement returns with the answer claimed and unsent and the sender is
-//! shown nothing. A last row lets three queued messages outlast the
-//! retirement's budget: the first retire answers that it is in progress,
-//! the second finishes, and no answer is lost.
+//! flight, for a bounded part of its budget, before it detaches the member.
+//! Two rows hold the claim for longer than the bound of a pass. At a
+//! retirement the retirement waits and the answer arrives; with that wait
+//! taken out the row fails, the retirement returns with the answer claimed
+//! and unsent and the sender is shown nothing. At a plain cancel on a
+//! session that lives on, the cancel answers at the bound of its pass while
+//! the claim is still held, and the answer arrives. The cut of a send
+//! itself shows only where the transport is parked, not the claiming
+//! thread: those rows are the runtime's.
+//!
+//! One row holds the claim for longer than the retirement's whole budget, as
+//! an in-process peer whose queue is full and never drained holds a
+//! response: the retirement completes at its first try, and the answer,
+//! no longer owed, meets a peer that drops it. A last row lets three queued
+//! messages outlast the retirement's budget: the first retire answers that
+//! it is in progress, a later one finishes, and no answer is lost.
 
 use super::*;
 
@@ -252,6 +258,9 @@ async fn an_exact_cancel_does_not_cut_a_claimed_answer_at_the_bound_of_a_pass() 
         .await
         .expect("the cancel's end of the queued message has its answer claimed");
     tokio::time::sleep(HELD_PAST_THE_PASS_BOUND).await;
+    // The cancel answered its caller at the bound of its pass, while the
+    // claimed answer was still held: its send is not the cancel's to end.
+    let answered_while_held = cancelling.is_finished();
     held.release();
     let cancelled = tokio::time::timeout(Duration::from_mins(1), cancelling)
         .await
@@ -267,18 +276,46 @@ async fn an_exact_cancel_does_not_cut_a_claimed_answer_at_the_bound_of_a_pass() 
         .filter(|text| mentions_the_outcome(text))
         .collect();
     assert_eq!(
-        (cancelled, shown),
+        (answered_while_held, cancelled, shown),
         // The notice is its run's provider-visible prompt and that run's one
         // runtime-authored append: the same text, each once.
-        (Ok(true), vec![notice.clone(), notice]),
-        "(the cancel's answer, what the sender was shown about the message)"
+        (true, Ok(true), vec![notice.clone(), notice]),
+        "(the cancel had answered while its claimed answer was still held, the cancel's answer, \
+         what the sender was shown about the message)"
     );
 }
 
-/// How long the row below holds each claimed answer: under the bound of a
-/// pass, and long enough that three in a row outlast a retirement's budget
-/// (10 seconds in this build).
+/// How long the last row of this file holds each claimed answer: under the
+/// bound of a pass, and long enough that three in a row outlast a
+/// retirement's budget (10 seconds in this build).
 const HELD_UNDER_THE_PASS_BOUND: Duration = Duration::from_millis(4_500);
+
+/// Longer than a retirement's whole budget (10 seconds in this build).
+const HELD_PAST_THE_RETIREMENT_BUDGET: Duration = Duration::from_secs(12);
+
+/// A RETIREMENT WHOSE CLAIMED ANSWER'S SEND NEVER ENDS IN ITS BUDGET. The
+/// answer is held between its claim and its send for longer than the
+/// retirement's whole budget, as a response is held by an in-process peer
+/// whose queue is full and never drained.
+///
+/// - The retirement completes at its first try: it waits for the send in
+///   flight for a bounded part of its budget and then goes on.
+/// - The claimed answer is no longer owed, and nothing sends it again.
+/// - The retirement removed the receiver from the sender's trust under the
+///   send: the answer met a peer that drops it, and the sender is shown
+///   nothing. This is the case that is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retirement_completes_when_a_claimed_answers_send_outlasts_its_budget() {
+    let _serial = lock_real_comms_tests();
+    assert_eq!(
+        retirement_with_the_answer_held_for(Retirement::Retire, HELD_PAST_THE_RETIREMENT_BUDGET)
+            .await,
+        (true, false, Ok(()), Vec::new()),
+        "(the retirement returned while the answer stood claimed and unsent, the answer still \
+         read as owed once claimed, the retirement's answer, what the sender was shown about \
+         the message)"
+    );
+}
 
 /// A RETIREMENT THAT RUNS OUT OF ITS BUDGET OVER SEVERAL QUEUED MESSAGES.
 /// Three plain messages are queued at a peer whose run starts are held; the
@@ -326,11 +363,31 @@ async fn a_retirement_past_its_budget_over_several_queued_messages_loses_no_answ
             .expect("each claimed answer is let go")
             .expect("the task that lets it go is not dropped");
     }
-    let second = trio
-        .handle
-        .retire(AgentIdentity::from(RECEIVER))
-        .await
-        .map_err(|error| error.to_string());
+    // A retirement that answered "in progress" is finished by a later
+    // retire. How soon the next one is taken up is the mob's own matter:
+    // the row asks again until one finishes, inside a bound.
+    let mut later = Vec::new();
+    let finished = tokio::time::timeout(Duration::from_mins(1), async {
+        loop {
+            let answer = trio
+                .handle
+                .retire(AgentIdentity::from(RECEIVER))
+                .await
+                .map_err(|error| error.to_string());
+            let done = answer.is_ok();
+            later.push(answer);
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let second = later
+        .last()
+        .cloned()
+        .unwrap_or(Err("no later retire was made".to_string()));
 
     let notice = message_notice();
     let _ = the_sender_is_shown(&trio, sender_baseline, &notice).await;
@@ -345,15 +402,17 @@ async fn a_retirement_past_its_budget_over_several_queued_messages_loses_no_answ
             first
                 .as_ref()
                 .is_err_and(|error| error.contains("in progress")),
+            finished,
             second,
             shown.len(),
             shown.iter().all(|text| *text == notice),
         ),
         // Each notice is its run's provider-visible prompt and that run's one
         // runtime-authored append: the same text, twice for each message.
-        (true, Ok(()), 6, true),
-        "(the first retire answered that the retirement is in progress: {first:?}, the second \
-         retire's answer, how many texts about the three messages the sender was shown, each is \
-         the notice)"
+        (true, true, Ok(()), 6, true),
+        "(the first retire answered that the retirement is in progress: {first:?}, a later \
+         retire finished inside the row's bound, the last \
+         one's answer, how many texts about the three messages the sender was shown, each is \
+         the notice); the later retires answered: {later:?}"
     );
 }

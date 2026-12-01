@@ -310,15 +310,19 @@ pub enum InboundIdClaim {
 /// it answers. Both send in work the runtime owns, and their sends are not
 /// cut: a pass waits for its sends for its bound and starts no further send
 /// after that, so an answer it had not claimed stays owed, while a send it
-/// has started stays with its transport until the transport answers, at
-/// the latest at the transport's own bound. A retire answers only once no
-/// such send of its session is in flight. The exact cancel answers its
-/// caller at the bound of its pass, and a caller that is about to take the
-/// wire to the session's peers away waits for the session's sends in flight
-/// first: a mob's retirement of a member cancels the member's queued inputs
-/// this way, waits, and only then detaches the member and removes it from
-/// its peers' trust, so an answer is handed to its transport while its
-/// sender still accepts the member's frames. The observer of an input's own
+/// has started stays with its transport until the transport answers: a
+/// send to a peer on a socket ends at the send budget of its route, and a
+/// response handed to a peer in the same process waits for room in that
+/// peer's queue without a bound of its own. The exact cancel and the retire
+/// answer their callers at the bound of their pass, and a caller that is
+/// about to take the wire to the session's peers away waits for the
+/// session's sends in flight first, under a bound of its own: a mob's
+/// retirement of a member cancels the member's queued inputs this way,
+/// waits for a bounded part of its budget, and then detaches the member and
+/// removes it from its peers' trust. So an answer is handed to its
+/// transport while its sender still accepts the member's frames, unless its
+/// send outlasts that wait: it may then meet a peer that drops it, and it
+/// is not sent again. The observer of an input's own
 /// end is a task nothing waits for, and it claims before it sends. Where it
 /// is the first to claim and the wire to the sender is taken away before
 /// its send, the claimed answer reaches nobody and is not sent again. Two

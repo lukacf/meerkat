@@ -3085,13 +3085,12 @@ impl MeerkatMachine {
         // for it.
         self.send_owed_peer_end_answers_through_drain_runtime(&session_id)
             .await;
-        // The pass goes on at its bound while a claimed answer's send may
-        // still wait for its transport. The retire answers only once no
-        // such send of the session is in flight: its caller may take the
-        // wire away next (a mob's retirement removes the member from its
-        // peers' trust after this call), and a send ends at the latest at
-        // its transport's own bound. No gate is held here.
-        self.wait_owed_peer_end_answer_sends(&session_id).await;
+        // The pass went on at its bound and nothing was cut: a claimed
+        // answer's send may still be with its transport, in work the
+        // runtime owns. The retire does not wait for it: a retire always
+        // answers. A caller that takes the wire to the session's peers away
+        // next waits for the session's sends in flight first, with a bound
+        // of its own (`wait_owed_peer_end_answer_sends`).
         if let Some(error) = first_error {
             return Err(error);
         }

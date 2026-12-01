@@ -5079,6 +5079,14 @@ impl MobActor {
                     ).await.map_err(|error| {
                         super::super::provisioner::MemberSessionDisposalArc::map_runtime_retirement_error(session, error)
                     })?;
+                    // The quiesce's cancels sent what they made owed in work
+                    // the runtime owns. The stages after this one detach the
+                    // member and remove it from its peers' trust: wait, for
+                    // a bounded part of the budget, until none of those
+                    // sends is in flight.
+                    super::super::provisioner::MemberSessionDisposalArc::wait_for_owed_peer_end_answer_sends_before_detach(
+                        adapter.as_ref(), session, deadline,
+                    ).await;
                 }
                 #[cfg(not(feature = "runtime-adapter"))]
                 let _ = (session, deadline);

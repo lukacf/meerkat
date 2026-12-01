@@ -796,29 +796,31 @@ learned nothing about its input.
   it answers. Both send in work the runtime owns, and their sends are not
   cut: a pass waits for its sends for 5 seconds and starts no further send
   after that, so an answer it had not claimed stays owed, while a send it
-  has started stays with its transport until the transport answers. The
-  transport's own bound ends it: the answer is a response, which waits for
-  no acknowledgement, so on the in-process lane its send ends when the
-  peer's queue has taken the frame, and on a trusted socket route its dial
-  and its frame write run under the configured acknowledgement timeout (30
-  seconds by default; configured as zero they have no bound). A retire
-  answers only once no such send
-  of its session is in flight. The exact cancel answers its caller at the
-  bound of its pass; a caller that is about to take the wire away waits for
-  the session's sends in flight first
+  has started stays with its transport until the transport answers. A send
+  to a peer on a socket ends at the send budget of its route (the configured
+  acknowledgement timeout, 30 seconds by default). A response handed to a
+  peer in the same process waits for room in that peer's queue and has no
+  bound of its own. The exact cancel and the retire answer their callers at
+  the bound of their pass, whatever is still in flight: a retire always
+  answers. A caller that is about to take the wire away waits for the
+  session's sends in flight first, under a bound of its own
   (`MeerkatMachine::wait_owed_peer_end_answer_sends`).
 - A mob's retirement of a member does that: it cancels the member's queued
-  inputs by the exact cancel of each, then waits until none of the session's
-  owed answers has its send in flight, and only then detaches the member and
-  removes it from its peers' trust, so an answer is handed to its transport
-  while its sender still accepts the member's frames. All of it counts
-  against the retirement's one budget (30 seconds): the cancels run one
-  after another, each can take up to the bound of its pass on a slow
-  transport, and a retirement that reaches its budget answers that it is in
-  progress and has removed nothing; the sends go on, and the next retire
-  finishes. The observer of an input's own end is a task nothing waits for,
-  and it claims before it sends. Where it is the first to claim and the wire
-  to the sender is taken away before its send, the claimed answer reaches
+  inputs by the exact cancel of each and its active turn, then waits until
+  none of the session's owed answers has its send in flight, for at most 10
+  seconds of its budget, and then detaches the member and removes it from
+  its peers' trust. So an answer is handed to its transport while its
+  sender still accepts the member's frames, unless its send outlasts that
+  wait: the retirement goes on, the answer is no longer owed, and it may
+  meet a peer that no longer trusts the member and drops it. A requester
+  whose own queue is full and never drained for that whole wait gets no
+  answer from a retiring member. All of it counts against the retirement's
+  one budget (30 seconds): the cancels run one after another, each can take
+  up to the bound of its pass, and a retirement that reaches its budget
+  answers that it is in progress and has removed nothing; the sends go on.
+  The observer of an input's own end is a task nothing waits for, and it
+  claims before it sends. Where it is the first to claim and the wire to
+  the sender is taken away before its send, the claimed answer reaches
   nobody and is not sent again. Two ends are still claimed by that observer
   first: an input that a run had only staged when a retirement cancelled the
   run, and an input recalled just before a retirement.

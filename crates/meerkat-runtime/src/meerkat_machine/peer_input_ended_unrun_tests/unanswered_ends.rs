@@ -389,20 +389,22 @@ impl meerkat_core::agent::CommsRuntime for StallingTransport {
     }
 }
 
-/// THE BOUND OF A RETIRE'S PASS. Two queued peer messages end without a run
-/// at a retire, and the transport of the runtime the session's drain serves
-/// does not return. The retire's pass takes one answer, claims it and hands
-/// it to the transport, in work the runtime owns.
+/// THE BOUNDS OF A RETIRE. Two queued peer messages end without a run at a
+/// retire, and the transport of the runtime the session's drain serves does
+/// not return: an in-process peer whose queue is full and never drained
+/// holds a response's hand-over in the same way, without a bound of its own.
+/// The retire's pass takes one answer, claims it and hands it to the
+/// transport, in work the runtime owns.
 ///
 /// - The answer that is in flight is no longer owed: it was claimed before
 ///   the transport was tried. Its send is not cut at the bound of the pass:
-///   it stays with its transport, and the retire does not answer while it
-///   is in flight, so a caller that takes the wire away after the retire
-///   does so after the send has ended. No later pass sends it again, at
-///   this registration's next end or ever. This row's stand-in transport
-///   never returns, where a real one ends at its own bound, so here the
-///   retire is still waiting when the row stops reading it and nothing is
-///   recorded as sent.
+///   it stays with its transport, still counted for the session, and no
+///   later pass sends it again, at this registration's next end or ever.
+/// - The retire answers at the bound of its pass, with the send still in
+///   flight: a retire always answers. Whether that answer reaches its peer
+///   the runtime does not learn; a caller that takes the wire away after
+///   the retire waits for the session's sends in flight first, with a bound
+///   of its own, or does so under it.
 /// - The pass starts no further send once its bound has passed, so the
 ///   answer it had not reached stays owed, in memory. No later attempt is
 ///   scheduled for it. The destroy that follows is the next end of the same
@@ -437,23 +439,37 @@ async fn an_answer_in_flight_at_the_bound_is_no_longer_owed_and_one_not_reached_
     }
 
     let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
-    // Longer than the bound of a pass (5 seconds): the pass has gone on by
-    // then, and the retire waits for the send that is in flight.
-    let retire_answered = tokio::time::timeout(
+    // A little longer than the bound of a pass (5 seconds): the retire
+    // answers at that bound, with its claimed send still in flight.
+    let retired = tokio::time::timeout(
         Duration::from_millis(6_500),
         crate::traits::RuntimeControlPlane::retire(machine.as_ref(), &runtime_id),
     )
     .await
-    .is_ok();
+    .expect("the retire answers at the bound of its pass")
+    .map(|report| report.inputs_abandoned)
+    .map_err(|error| error.to_string());
+    // The send was not cut: it is still counted for the session.
+    let send_still_in_flight = tokio::time::timeout(
+        Duration::from_millis(300),
+        machine.wait_owed_peer_end_answer_sends(&session_id),
+    )
+    .await
+    .is_err();
     // Which of the two the pass took first is the machine's own order.
     let still_owed: Vec<PeerCorrelationId> = interactions
         .into_iter()
         .filter(|interaction| handle.end_answer_owed(*interaction).is_some())
         .collect();
     assert_eq!(
-        (retire_answered, runtime.sent(), still_owed.len()),
-        (false, Vec::new(), 1),
-        "at the retire whose transport stalled: (the retire answered while its claimed send was \
+        (
+            retired,
+            send_still_in_flight,
+            runtime.sent(),
+            still_owed.len()
+        ),
+        (Ok(2), true, Vec::new(), 1),
+        "at the retire whose transport stalled: (inputs it abandoned, the claimed send is still \
          in flight, answers sent, answers still owed): one was claimed and is in flight, the \
          other was not reached"
     );

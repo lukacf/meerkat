@@ -195,7 +195,11 @@ async fn retire_with_the_transport_parked_past_the_bound(
                 .expect("the retire answers once the transport has answered"),
         ),
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The send ends once the transport has answered it, in work the runtime
+    // owns: wait for it, as a caller that takes the wire away next would.
+    tokio::time::timeout(BOUND, machine.wait_owed_peer_end_answer_sends(&session_id))
+        .await
+        .expect("the send in flight ends once its transport has answered");
     (
         (
             returned_in_flight,
@@ -213,19 +217,18 @@ async fn retire_with_the_transport_parked_past_the_bound(
 /// a marked message's answer owed and its pass claims it; the transport
 /// answers only after more than the bound.
 ///
-/// - The retire does not answer while the claimed answer's send is in
-///   flight: a caller that takes the wire away after the retire does so
-///   after the send has ended.
+/// - The retire answers at the bound of its pass, while the claimed
+///   answer's send is still in flight: a retire always answers.
 /// - The send is not cut at the bound: once the transport answers, the
 ///   answer is sent, once.
 #[tokio::test]
-async fn a_retire_answers_after_its_pass_send_that_outlasts_the_bound_of_a_pass() {
+async fn a_retire_answers_at_the_bound_of_its_pass_and_its_send_is_not_cut() {
     let (retired, interaction, sender) =
         retire_with_the_transport_parked_past_the_bound(false).await;
     assert_eq!(
         retired,
         (
-            false,
+            true,
             1,
             Ok(()),
             vec![(interaction, sender, PeerInputEndOutcome::EndedUnfinished)],
@@ -236,26 +239,25 @@ async fn a_retire_answers_after_its_pass_send_that_outlasts_the_bound_of_a_pass(
     );
 }
 
-/// THE TRANSPORT REFUSES AT ITS OWN BOUND. The same retire; the transport
-/// answers the claimed send with its refusal, after more than the bound of
-/// a pass.
+/// THE TRANSPORT REFUSES AFTER THE RETIRE HAS ANSWERED. The same retire; the
+/// transport answers the claimed send with its refusal, after more than the
+/// bound of a pass.
 ///
-/// - The send ends with the transport's own outcome, and the retire then
-///   answers: its caller goes on.
-/// - The claimed answer is not owed again and nothing is sent later, as for
-///   every send a transport refuses.
+/// - The retire has answered by then, at the bound of its pass.
+/// - The send ends with the transport's own outcome. The claimed answer is
+///   not owed again and nothing is sent later, as for every send a
+///   transport refuses.
 #[tokio::test]
-async fn a_retire_goes_on_when_the_transport_refuses_its_pass_send_at_its_own_bound() {
+async fn a_send_the_transport_refuses_after_the_retire_answered_is_not_sent_again() {
     let (retired, _interaction, _sender) =
         retire_with_the_transport_parked_past_the_bound(true).await;
     assert_eq!(
         retired,
-        (false, 1, Ok(()), Vec::new(), false),
+        (true, 1, Ok(()), Vec::new(), false),
         "(the retire returned while the send was in flight, answers claimed by then, the \
          retire's answer, answers sent once the transport had answered, the answer still owed)"
     );
 }
-
 /// A REGISTRATION REMOVED WHILE A SEND IS IN FLIGHT. The exact cancel of a
 /// queued peer message claims its answer and goes on at the bound of its
 /// pass while the transport has not answered; the session is then

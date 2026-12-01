@@ -59,11 +59,19 @@ at journal finish and is never a fixture.
 OPENAI_API_KEY=... scripts/gpt-live-recapture-replay-fixture S104   # any of S97 to S107
 ```
 
-It builds the live e2e binary, runs the scenario once against gpt-live-1, and
+It builds the live e2e binary, runs the scenario once against the model the
+public Live path opens (`gpt-live-1.1`), and
 only when the run's journal ends `passed` scrubs the recording into
 `<scenario>.provider-stream.jsonl` here. A failed, timed-out or
 provider-degraded run writes nothing. Run it on an unloaded host (browser
 audio garbles under heavy load), then review the diff and commit.
+
+The committed fixtures were recorded against `gpt-live-1`, and the replay
+plays them into a host that pins that model (`RECORDED_LIVE_MODEL` in
+`tests/integration/tests/gpt_live_replay.rs`). A re-capture records
+`gpt-live-1.1`: when one is committed, set `RECORDED_LIVE_MODEL` to the model
+of the committed fixtures, and re-capture both together so one constant
+describes them.
 
 ## Scrubbing and the secret check
 

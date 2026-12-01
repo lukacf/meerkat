@@ -415,6 +415,81 @@ impl MemberMcpApplication for ApplicationInputs {
     }
 }
 
+tokio::task_local! {
+    /// For the host a row opens inside this scope: the native tools its
+    /// runtime builds every member with, as a host does whose runtime
+    /// mounted fewer native tools than this one ([`OlderRuntime`]). A host
+    /// opened outside the scope, a reopen included, is a host of this
+    /// runtime.
+    static OLDER_RUNTIME_KEEPS: meerkat_core::ToolNameSet;
+    /// For the host a row opens inside this scope: the class profile mounts
+    /// the mob tools. A reopen keeps the definition the first host stored.
+    static CLASS_PROFILE_MOUNTS_MOB_TOOLS: bool;
+}
+
+/// Stands in for a host whose runtime mounted fewer native tools than this
+/// one: every member is built with the native tools it names and no other.
+/// Everything else is the installed registration's own answer, so the
+/// surface an admission records under it is the one such a host recorded.
+struct OlderRuntime {
+    installed: Arc<dyn meerkat_mob::MemberRuntimeRegistrationHook>,
+    keeps: meerkat_core::ToolNameSet,
+}
+
+#[async_trait]
+impl meerkat_mob::MemberRuntimeRegistrationHook for OlderRuntime {
+    async fn select_destination(
+        &self,
+        identity: &meerkat_mob::MemberRuntimeBuildIdentity,
+    ) -> Result<meerkat_mob::MemberDestinationSelection, meerkat_mob::MobError> {
+        self.installed.select_destination(identity).await
+    }
+    async fn expected_destination(
+        &self,
+        identity: &meerkat_mob::MemberRuntimeBuildIdentity,
+    ) -> Result<meerkat_mob::MemberDestinationSelection, meerkat_mob::MobError> {
+        self.installed.expected_destination(identity).await
+    }
+    async fn select_agent_mandate(
+        &self,
+        identity: &meerkat_mob::MemberRuntimeBuildIdentity,
+    ) -> Result<Option<meerkat_runtime::meerkat_machine::SessionAgentMandate>, meerkat_mob::MobError>
+    {
+        self.installed.select_agent_mandate(identity).await
+    }
+    async fn expected_agent_mandate(
+        &self,
+        identity: &meerkat_mob::MemberRuntimeBuildIdentity,
+    ) -> Result<Option<meerkat_runtime::meerkat_machine::SessionAgentMandate>, meerkat_mob::MobError>
+    {
+        self.installed.expected_agent_mandate(identity).await
+    }
+    async fn prepare_member_surface(
+        &self,
+        identity: &meerkat_mob::MemberRuntimeBuildIdentity,
+        surface: &meerkat_core::PreparedToolSurface,
+    ) -> Result<meerkat_core::ToolSurfaceSelection, meerkat_mob::MobError> {
+        self.installed
+            .prepare_member_surface(identity, surface)
+            .await
+    }
+    async fn verify_member_surface(
+        &self,
+        identity: &meerkat_mob::MemberRuntimeBuildIdentity,
+        surface: &[meerkat_core::ToolDef],
+    ) -> Result<(), meerkat_mob::MobError> {
+        self.installed
+            .verify_member_surface(identity, surface)
+            .await
+    }
+    async fn select_member_native_tools(
+        &self,
+        _: &meerkat_mob::MemberRuntimeBuildIdentity,
+    ) -> Result<Option<meerkat_core::ToolNameSet>, meerkat_mob::MobError> {
+        Ok(Some(self.keeps.clone()))
+    }
+}
+
 struct Fixture {
     _directory: Arc<tempfile::TempDir>,
     selection: meerkat_toolkit::host_lifetime::control::HostBootstrapSelection,
@@ -710,6 +785,19 @@ impl Fixture {
             };
             profile.tools.memory = true;
         }
+        if CLASS_PROFILE_MOUNTS_MOB_TOOLS
+            .try_with(|mounts| *mounts)
+            .unwrap_or(false)
+        {
+            let ProfileBinding::Inline(profile) = definition
+                .profiles
+                .get_mut(&ProfileName::from(class().profile))
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            profile.tools.mob = true;
+        }
         if let Some(retained) = &retained {
             definition = retained.definition.clone();
         }
@@ -727,10 +815,18 @@ impl Fixture {
         // alone cannot reconstruct class callbacks or Recorder after close.
         let customizer_tools =
             durable.then(meerkat_mobkit::identity_first::CustomizerToolRegistry::new);
+        let registration: Arc<dyn meerkat_mob::MemberRuntimeRegistrationHook> =
+            match OLDER_RUNTIME_KEEPS.try_with(Clone::clone) {
+                Ok(keeps) => Arc::new(OlderRuntime {
+                    installed: host.registration.clone(),
+                    keeps,
+                }),
+                Err(_) => host.registration.clone(),
+            };
         let bootstrap = MobBootstrapSpec::new(definition, mob_store, service.clone())
             .with_session_runtime_adapter(machine.clone())
             .unwrap()
-            .with_member_runtime_registration_hook(host.registration.clone())
+            .with_member_runtime_registration_hook(registration)
             .with_tool_consequence_policy_registry(host.tool_policy_registry);
         let bootstrap = match &customizer_tools {
             Some(registry) => bootstrap.with_spawn_member_customizer(Arc::new(

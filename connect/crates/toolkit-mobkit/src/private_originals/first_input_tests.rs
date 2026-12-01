@@ -977,30 +977,8 @@ impl<S> FirstFixture<S> {
     }
 }
 
-/// The installed member's recorded surface names four of the five comms
-/// tools this runtime mounts, as the record of a host does whose bundle was
-/// completed on a runtime that mounted fewer. The completed bundle starts,
-/// the member is built through the installed registration, and the comms
-/// tools it holds are exactly the recorded four.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_surface_recorded_without_one_native_tool_starts_its_member_without_it() {
-    const RECORDED: &[&str] = &[
-        "send_message",
-        "reply_to_peer",
-        "send_request",
-        "send_response",
-    ];
-    let fixture =
-        crate::installed_host::controller_first_input_fixture::RECORDED_COMMS_TOOLS_OF_THIS_HOST
-            .scope(RECORDED, FirstFixture::new(true))
-            .await;
-    let visible = fixture
-        .service
-        .live_visible_tool_defs(&fixture.session)
-        .await;
-    let cleanup = fixture.shutdown().await;
-    assert!(cleanup.is_ok(), "{cleanup:?}");
-    let visible = visible.expect("the member's session is live");
+/// The comms tools among `visible`, by name, sorted.
+fn comms_names(visible: &[meerkat_core::ToolDef]) -> Vec<&str> {
     let mut comms: Vec<&str> = visible
         .iter()
         .filter(|tool| {
@@ -1011,9 +989,94 @@ async fn a_surface_recorded_without_one_native_tool_starts_its_member_without_it
         .map(|tool| tool.name.as_str())
         .collect();
     comms.sort_unstable();
-    let mut recorded = RECORDED.to_vec();
-    recorded.sort_unstable();
-    assert_eq!(comms, recorded);
+    comms
+}
+
+/// The installed member's recorded surface names four of the five comms
+/// tools this runtime mounts, as the record of a host does whose bundle was
+/// completed on a runtime that mounted fewer. The completed bundle starts,
+/// the member is built through the installed registration, and the comms
+/// tools it holds are exactly the recorded four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surface_recorded_without_one_native_tool_starts_its_member_without_it() {
+    use crate::installed_host::controller_first_input_fixture::{
+        RECORDED_NATIVE_TOOLS_OF_THIS_HOST, recorded_comms_tool,
+    };
+    const RECORDED: [&str; 4] = [
+        "reply_to_peer",
+        "send_message",
+        "send_request",
+        "send_response",
+    ];
+    let fixture = RECORDED_NATIVE_TOOLS_OF_THIS_HOST
+        .scope(
+            RECORDED.into_iter().map(recorded_comms_tool).collect(),
+            FirstFixture::new(true),
+        )
+        .await;
+    let visible = fixture
+        .service
+        .live_visible_tool_defs(&fixture.session)
+        .await;
+    let cleanup = fixture.shutdown().await;
+    assert!(cleanup.is_ok(), "{cleanup:?}");
+    let visible = visible.expect("the member's session is live");
+    assert_eq!(comms_names(&visible), RECORDED);
+}
+
+/// The host's record is judged by name where the member is composed and by
+/// identity where the host checks it. A record that holds the name of a
+/// native tool for a tool of another kind keeps the native tool composed,
+/// and the installed host refuses the member as it always did: the record
+/// does not name that native tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surface_that_records_a_native_tools_name_for_another_kind_is_still_refused() {
+    use crate::installed_host::controller_first_input_fixture::{
+        RECORDED_NATIVE_TOOLS_OF_THIS_HOST, recorded_comms_tool,
+    };
+    let mut recorded: Vec<meerkat_core::ToolIdentity> = [
+        "reply_to_peer",
+        "send_message",
+        "send_request",
+        "send_response",
+    ]
+    .into_iter()
+    .map(recorded_comms_tool)
+    .collect();
+    recorded.push(meerkat_core::ToolIdentity {
+        name: "peers".into(),
+        provenance: Some(meerkat_core::ToolProvenance {
+            kind: meerkat_core::ToolSourceKind::Callback,
+            source_id: "host".into(),
+            artifact: None,
+        }),
+    });
+    let refused = std::panic::AssertUnwindSafe(
+        RECORDED_NATIVE_TOOLS_OF_THIS_HOST.scope(recorded, FirstFixture::new(true)),
+    )
+    .catch_unwind()
+    .await;
+    let payload = match refused {
+        Ok(fixture) => {
+            let cleanup = fixture.shutdown().await;
+            assert!(cleanup.is_ok(), "{cleanup:?}");
+            panic!("a member whose record names `peers` for another kind was built");
+        }
+        Err(payload) => payload,
+    };
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_string())
+        })
+        .unwrap_or_default();
+    assert!(
+        message.contains("no selected installed-artifact association"),
+        "the installed host's own refusal: {message}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

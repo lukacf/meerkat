@@ -133,6 +133,7 @@ pub mod model_profile;
 pub mod model_registry;
 pub mod no_action;
 pub mod oauth_identity;
+pub mod observed;
 pub mod operation_account;
 pub mod ops;
 pub mod ops_lifecycle;
@@ -415,6 +416,12 @@ pub use interaction::{
     format_peer_request_projection, format_peer_response_projection,
     render_peer_ingress_admitted_text,
 };
+pub use interaction::{
+    PEER_INGRESS_RECENT_DELIVERED_CAPACITY, PEER_INGRESS_RECENT_DELIVERED_PER_SENDER,
+    PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED, PeerIngressDeliveredOutcome,
+    PeerIngressDeliveredSnapshot, PeerIngressInboxSnapshot, PeerIngressQueuedAt,
+    PeerIngressSenderDelivered,
+};
 pub use lifecycle::run_primitive::{
     ProviderParamsCarrier, ProviderParamsMergeError, ProviderParamsOverride, ProviderTag,
     ToolChoice,
@@ -488,6 +495,7 @@ pub use no_action::{
     NoActionRefusal,
 };
 pub use oauth_identity::OAuthProviderIdentity;
+pub use observed::Observed;
 pub use operation_account::{
     InvalidQualifiedAccount, MAX_QUALIFIED_ACCOUNT_PART_BYTES, OperationAccount, QualifiedAccount,
 };

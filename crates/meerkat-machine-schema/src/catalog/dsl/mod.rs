@@ -1557,7 +1557,7 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
             ),
             NamedTypeBinding::string_enum(
                 "LiveContextDeliveryReadiness",
-                &["Ready", "Pending", "Revoked"],
+                &["Ready", "Pending", "Failed", "Revoked"],
             ),
             NamedTypeBinding::string_enum(
                 "LiveConversationStartCause",

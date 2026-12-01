@@ -2984,6 +2984,78 @@ mod shell_family_monitor {
         );
     }
 
+    /// The read a member's retirement makes of its archived session: the
+    /// session's shell jobs that have not ended, by job id, through the
+    /// persistent service, this builder and the job store. A session that is
+    /// not archived names nothing (its jobs were not asked to end). Once it
+    /// is archived, the job that is asked and not ended is named (its worker
+    /// is gone while its lease holds, so it stays so); the session's own job
+    /// that had ended and a job the archive cancelled at once are not.
+    #[tokio::test]
+    async fn the_work_an_archived_session_left_not_ended_is_read_by_job_id() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (lifetime, session_id, recorded) = a_session_whose_own_job_ended(temp.path()).await;
+
+        let held =
+            an_unclaimed_copy_of(&lifetime, &recorded, &session_id, "held-lease", None).await;
+        let now_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock is past the epoch")
+                .as_millis(),
+        )
+        .expect("the time in milliseconds fits");
+        DetachedJobService::new(lifetime.job_store.clone())
+            .claim_attempt(
+                &held,
+                meerkat::AttemptClaim::new(
+                    meerkat::WorkerId::new("shell-worker:stopped").expect("worker"),
+                    now_ms,
+                    now_ms + 3_600_000,
+                    meerkat::RunnerHandleRef::new("inproc-shell:stopped").expect("handle"),
+                ),
+            )
+            .await
+            .expect("the stopped worker's claim");
+        let unclaimed =
+            an_unclaimed_copy_of(&lifetime, &recorded, &session_id, "unclaimed", None).await;
+
+        assert_eq!(
+            lifetime
+                .service
+                .archived_session_background_work_not_ended(&session_id)
+                .await
+                .expect("read before the archive"),
+            None,
+            "a session that is not archived names nothing"
+        );
+
+        lifetime
+            .service
+            .archive_with_machine_protocol(
+                &session_id,
+                meerkat::MachineSessionArchiveProtocol::from_machine(lifetime.adapter.as_ref()),
+            )
+            .await
+            .expect("archive the session through machine authority");
+
+        let cancelled = ended(&lifetime.job_store, &unclaimed, std::time::Duration::ZERO).await;
+        assert_eq!(
+            cancelled.terminal_result,
+            Some(JobTerminalResult::Cancelled),
+            "staging: the archive cancelled the unclaimed job at once"
+        );
+        assert_eq!(
+            lifetime
+                .service
+                .archived_session_background_work_not_ended(&session_id)
+                .await
+                .expect("read after the archive"),
+            Some(vec![held.to_string()]),
+            "the job that is asked and not ended is named, and no ended job is"
+        );
+    }
+
     /// A copy of the recorded job `recorded` that no worker has claimed,
     /// under an identity of its own (`tag`) and with `origin` as the session
     /// that started it; with `runner`, a job of that runner and not a shell

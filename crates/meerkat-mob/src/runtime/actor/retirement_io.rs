@@ -4354,6 +4354,13 @@ impl MobActor {
         // The ingress is detached: quiesce the runtime once more, for what
         // the member accepted between the first quiesce and the detach, and
         // wait there for the sends of owed answers before the wire goes.
+        // A spawn that is being undone enters the stages at the detach, with
+        // no quiesce before it: its fresh disposal goes on to the route
+        // observation as it always did, with no cancel and no wait.
+        if continuation.rollback.is_some() {
+            self.retirement_observe_route(continuation);
+            return;
+        }
         self.retirement_runtime_quiesce(continuation, RetirementQuiesce::AfterDetach);
     }
 

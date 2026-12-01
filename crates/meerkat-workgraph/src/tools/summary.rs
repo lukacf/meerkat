@@ -3,20 +3,22 @@
 //! `workgraph_list` and `workgraph_ready` can answer each item as one short
 //! row, as `rows` in place of `items`: what a reader of a list needs to
 //! choose an item (its id, title, status, priority, owner, revision, due
-//! time, labels, evidence count and its two times) and never the
-//! description or a reference. The page's own members (the total, the cut,
-//! the cursor) are the read's, unchanged. The `answer` argument names which
-//! a list answers, `summary` or `full`; a call that names none gets the
-//! surface's own, rows on an agent's tool dispatch and the whole items on
-//! the unscoped call a host serves. No domain request or stored object gains
-//! the option.
+//! time, finish-by target, labels, evidence count and its two times) and
+//! never the description or a reference. The page's own members (the total,
+//! the cut, the cursor) are the read's, unchanged. The `answer` argument
+//! names which a list answers, `summary` or `full`; a call that names none
+//! gets the surface's own, rows on an agent's tool dispatch and the whole
+//! items on the unscoped call a host serves. The whole items are answered
+//! as a read answers them, with their targets. No domain request or stored
+//! object gains the option.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::types::{WorkGraphItemsResponse, WorkPriority, WorkStatus};
-use crate::{WorkItem, WorkItemId};
+use crate::WorkItemId;
+use crate::targets::{WorkGraphItemViewsResponse, WorkItemView};
+use crate::types::{WorkPriority, WorkStatus};
 
 use super::receipt::{OwnerHead, head};
 use super::{MutationAnswer, WorkGraphToolError, WorkGraphToolErrorCode};
@@ -71,6 +73,9 @@ struct Row<'a> {
     revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     due_at: Option<DateTime<Utc>>,
+    /// The item's finish-by target, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finish_by: Option<DateTime<Utc>>,
     /// The item's first labels, each cut to a head.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     labels: Vec<String>,
@@ -84,7 +89,8 @@ struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    fn of(item: &'a WorkItem) -> Self {
+    fn of(view: &'a WorkItemView) -> Self {
+        let item = &view.item;
         Self {
             id: &item.id,
             title: head(&item.title),
@@ -93,6 +99,7 @@ impl<'a> Row<'a> {
             owner: item.owner.as_ref().map(OwnerHead::of),
             revision: item.revision,
             due_at: item.due_at,
+            finish_by: view.targets.finish_by,
             labels: item
                 .labels
                 .iter()
@@ -115,10 +122,11 @@ fn not_encodable(what: &str, error: impl std::fmt::Display) -> WorkGraphToolErro
 }
 
 /// The answer of a list read whose page is `page`: the page as the read
-/// returned it, or the same page with `rows` in place of `items`.
+/// returned it, each item with its targets, or the same page with `rows`
+/// in place of `items`.
 pub(super) fn answer(
     answer: ListAnswer,
-    page: &WorkGraphItemsResponse,
+    page: &WorkGraphItemViewsResponse,
 ) -> Result<Value, WorkGraphToolError> {
     let mut value = serde_json::to_value(page).map_err(|error| not_encodable("page", error))?;
     if answer == ListAnswer::Full {

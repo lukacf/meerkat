@@ -1299,7 +1299,9 @@ trusts is never kept, and a kept connection counts against
 `[mob_host].max_connections`. Only a refusal that judged the address or the
 sender's trust row is followed by a second admission once the row is in; any
 other refusal stands as first judged. A sender that closes its connection
-while it is kept gets nothing taken afterwards.
+while it is kept gets nothing taken once the host has seen the close; a close
+that arrives just as the row lands can go unseen, and the envelope is then
+taken.
 
 A trust row that lands later than that bound still reads as an offline peer.
 After a host restart the controller installs a host's routes again once a

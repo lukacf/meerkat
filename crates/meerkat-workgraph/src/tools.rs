@@ -5,12 +5,13 @@ use strum::IntoEnumIterator;
 
 use crate::service::ClaimWrite;
 use crate::store::WorkGraphEventFilter;
+use crate::targets::{CreateWorkItemWithTargets, UpdateWorkItemWithTargets};
 use crate::types::{
     AddEvidenceRequest, AttentionReassignRequest, ClaimWorkItemRequest, CloseWorkItemRequest,
     LinkWorkItemsRequest, PolicyEscalateRequest, ReadyWorkFilter, ReleaseWorkItemRequest,
-    UpdateWorkItemRequest, WorkGraphSnapshotFilter, WorkItemFilter, WorkItemId, WorkNamespace,
+    WorkGraphSnapshotFilter, WorkItemFilter, WorkItemId, WorkNamespace,
 };
-use crate::{CreateWorkItemRequest, WorkGraphError, WorkGraphFeedFilter, WorkGraphService};
+use crate::{WorkGraphError, WorkGraphFeedFilter, WorkGraphService};
 
 mod evidence_page;
 mod links;
@@ -18,6 +19,7 @@ mod receipt;
 mod summary;
 
 pub(crate) use links::LinkScope;
+use receipt::view_mutation_answer;
 pub(crate) use receipt::{Change, MutationAnswer, mutation_answer};
 
 /// Typed tool-facing error class for WorkGraph operations.
@@ -141,10 +143,10 @@ impl WorkGraphToolContract {
                 "Read one WorkGraph item in full. An explicit evidence_limit instead returns a page of its newest evidence, or with evidence_order \"oldest_first\" a page from its first evidence on; pass evidence_page.next_cursor as evidence_cursor with evidence_limit (and the same evidence_order) to continue. include_links: true adds the item's links with each linked item's status, owner, due time, evidence count and readiness (for a parent, its checklist)."
             }
             Self::List => {
-                "List WorkGraph items, most recently updated first. A result that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`. Answers one short row for each item, as `rows` (id, title, status, priority, owner, revision, due_at, labels, evidence_count, created_at, updated_at) or, with answer: \"full\", the whole items as `items`. A call that names no answer gets the rows from an agent's tool call and the whole items from a host's direct call. Read one item whole with workgraph_get."
+                "List WorkGraph items, most recently updated first. A result that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`. Answers one short row for each item, as `rows` (id, title, status, priority, owner, revision, due_at, finish_by, labels, evidence_count, created_at, updated_at) or, with answer: \"full\", the whole items as `items`. A call that names no answer gets the rows from an agent's tool call and the whole items from a host's direct call. Read one item whole with workgraph_get."
             }
             Self::Ready => {
-                "List ready, claimable WorkGraph items by priority (highest first), then age (oldest first). A result that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`. Answers one short row for each item, as `rows` (id, title, status, priority, owner, revision, due_at, labels, evidence_count, created_at, updated_at) or, with answer: \"full\", the whole items as `items`. A call that names no answer gets the rows from an agent's tool call and the whole items from a host's direct call. Read one item whole with workgraph_get."
+                "List ready, claimable WorkGraph items by priority (highest first), then age (oldest first). A result that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`. Answers one short row for each item, as `rows` (id, title, status, priority, owner, revision, due_at, finish_by, labels, evidence_count, created_at, updated_at) or, with answer: \"full\", the whole items as `items`. A call that names no answer gets the rows from an agent's tool call and the whole items from a host's direct call. Read one item whole with workgraph_get."
             }
             Self::Snapshot => {
                 "Read a WorkGraph observability snapshot, most recently updated items first. A snapshot that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`."
@@ -350,29 +352,34 @@ pub(crate) async fn run_workgraph_tools_call(
     match WorkGraphToolContract::parse(name)? {
         WorkGraphToolContract::Create => {
             let answer = MutationAnswer::of(arguments, unnamed)?;
-            let request: CreateWorkItemRequest = parse(arguments)?;
-            let item = service.create(request).await.map_err(map_error)?;
-            let changed = Change::created(&item);
-            mutation_answer(service, answer, item, changed).await
+            // The released request and, beside it in the same arguments, the
+            // targets the new item starts with.
+            let create: CreateWorkItemWithTargets = parse(arguments)?;
+            let view = service
+                .create_with_targets(create.request, create.targets)
+                .await
+                .map_err(map_error)?;
+            let changed = Change::created(&view);
+            view_mutation_answer(service, answer, view, changed).await
         }
         WorkGraphToolContract::Get => {
             let request: IdParams = parse(arguments)?;
             // Preserve the existing read and its scope refusal before parsing
             // presentation options. A cursor never supplies read authority.
-            let item = service
-                .get(request.realm_id, request.namespace, request.id)
+            let view = service
+                .get_view(request.realm_id, request.namespace, request.id)
                 .await
                 .map_err(map_error)?;
             // The links are asked of the item this read was given, by its
             // own scope and id, after the read itself.
             let linked = links::asked(arguments)?.then(|| {
                 (
-                    item.realm_id.clone(),
-                    item.namespace.clone(),
-                    item.id.clone(),
+                    view.item.realm_id.clone(),
+                    view.item.namespace.clone(),
+                    view.item.id.clone(),
                 )
             });
-            let mut answer = evidence_page::project(item, arguments)?;
+            let mut answer = evidence_page::project(view, arguments)?;
             if let Some((realm_id, namespace, id)) = linked {
                 links::add_to(service, &realm_id, &namespace, &id, links, &mut answer).await?;
             }
@@ -381,19 +388,19 @@ pub(crate) async fn run_workgraph_tools_call(
         WorkGraphToolContract::List => {
             let answer = summary::ListAnswer::of(arguments, unnamed)?;
             let filter: WorkItemFilter = parse(arguments)?;
-            let page = service.list_page(filter).await.map_err(map_error)?;
+            let page = service.list_page_views(filter).await.map_err(map_error)?;
             summary::answer(answer, &page)
         }
         WorkGraphToolContract::Ready => {
             let answer = summary::ListAnswer::of(arguments, unnamed)?;
             let filter: ReadyWorkFilter = parse(arguments)?;
-            let page = service.ready_page(filter).await.map_err(map_error)?;
+            let page = service.ready_page_views(filter).await.map_err(map_error)?;
             summary::answer(answer, &page)
         }
         WorkGraphToolContract::Snapshot => {
             let filter: WorkGraphSnapshotFilter = parse(arguments)?;
             service
-                .snapshot(filter)
+                .snapshot_views(filter)
                 .await
                 .map(|snapshot| json!({ "snapshot": snapshot }))
                 .map_err(map_error)
@@ -419,10 +426,15 @@ pub(crate) async fn run_workgraph_tools_call(
         }
         WorkGraphToolContract::Update => {
             let answer = MutationAnswer::of(arguments, unnamed)?;
-            let request: UpdateWorkItemRequest = parse(arguments)?;
-            let item = service.update(request.clone()).await.map_err(map_error)?;
-            let changed = Change::updated(&request, &item);
-            mutation_answer(service, answer, item, changed).await
+            // The released request and, beside it in the same arguments, what
+            // the update does to the item's targets.
+            let update: UpdateWorkItemWithTargets = parse(arguments)?;
+            let view = service
+                .update_with_targets(update.request.clone(), update.targets.clone())
+                .await
+                .map_err(map_error)?;
+            let changed = Change::updated(&update.request, &update.targets, &view);
+            view_mutation_answer(service, answer, view, changed).await
         }
         WorkGraphToolContract::PolicyEscalate => {
             let answer = MutationAnswer::of(arguments, unnamed)?;
@@ -805,6 +817,10 @@ fn create_schema() -> Value {
             json!({ "type": "string", "format": "date-time" }),
         ),
         (
+            "finish_by".to_string(),
+            json!({ "type": ["string", "null"], "format": "date-time", "description": "Nonoperative finish-by target." }),
+        ),
+        (
             "not_before".to_string(),
             json!({ "type": "string", "format": "date-time" }),
         ),
@@ -835,7 +851,7 @@ fn list_answer_property() -> (String, Value) {
         json!({
             "type": "string",
             "enum": ["summary", "full"],
-            "description": "What the list answers. `summary`: one short row for each item, as `rows` (id, title, status, priority, owner, revision, due_at, the first eight labels, evidence_count, created_at, updated_at), without descriptions or references. `full`: the whole items, as `items`. A call that names none gets `summary` from an agent's tool call and `full` from a host's direct call (the MCP server)."
+            "description": "What the list answers. `summary`: one short row for each item, as `rows` (id, title, status, priority, owner, revision, due_at, finish_by, the first eight labels, evidence_count, created_at, updated_at), without descriptions or references. `full`: the whole items, as `items`. A call that names none gets `summary` from an agent's tool call and `full` from a host's direct call (the MCP server)."
         }),
     )
 }
@@ -990,6 +1006,14 @@ fn update_schema() -> Value {
         (
             "due_at".to_string(),
             json!({ "type": "string", "format": "date-time" }),
+        ),
+        (
+            "finish_by".to_string(),
+            json!({"description":"Absent or null keeps the target; explicitly set or clear it.", "oneOf":[
+                {"type":"null"},
+                {"type":"object","required":["op","value"],"additionalProperties":false,"properties":{"op":{"const":"set"},"value":{"type":"string","format":"date-time"}}},
+                {"type":"object","required":["op"],"additionalProperties":false,"properties":{"op":{"const":"clear"}}}
+            ]}),
         ),
         (
             "not_before".to_string(),
@@ -1647,5 +1671,501 @@ mod tests {
                 .await
                 .expect("read back");
         assert_eq!(read["item"], item, "a refused withdrawal writes nothing");
+    }
+
+    // --- a write's answer and an item's targets ---
+
+    const FINISH_BY: &str = "2031-05-06T07:08:09Z";
+    const LATER_FINISH_BY: &str = "2032-01-02T03:04:05Z";
+
+    /// A service over each bundled store. The directory is the SQLite
+    /// store's and lives as long as the row holds it.
+    fn both_stores() -> Vec<(&'static str, WorkGraphService, Option<tempfile::TempDir>)> {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let sqlite =
+            crate::SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite")).expect("open");
+        vec![
+            (
+                "memory",
+                WorkGraphService::with_scope(
+                    Arc::new(MemoryWorkGraphStore::new()),
+                    "realm",
+                    WorkNamespace::default(),
+                ),
+                None,
+            ),
+            (
+                "sqlite",
+                WorkGraphService::with_scope(Arc::new(sqlite), "realm", WorkNamespace::default()),
+                Some(dir),
+            ),
+        ]
+    }
+
+    /// One tool call as an agent's dispatch makes it: a write that names no
+    /// answer answers its receipt, a list its rows.
+    async fn agent_call(service: &WorkGraphService, name: &str, arguments: Value) -> Value {
+        run_workgraph_tools_call(
+            service,
+            name,
+            &arguments,
+            MutationAnswer::Receipt,
+            &LinkScope::Whole,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{name}: {} ({})", error.message, error.code))
+    }
+
+    /// A RECEIPT NAMES A CHANGE OF THE FINISH-BY TARGET. A create that
+    /// gives the item a target names it in what it changed. An update that
+    /// sets the target names the field and the new target; one that clears
+    /// it names the field and no target, and the item then holds none. A
+    /// write that leaves the target alone says nothing of it.
+    #[tokio::test]
+    async fn a_write_that_changes_the_finish_by_target_answers_a_receipt_that_names_it() {
+        for (store, service, _dir) in both_stores() {
+            let created = agent_call(
+                &service,
+                "workgraph_create",
+                json!({ "title": "with a target", "finish_by": FINISH_BY }),
+            )
+            .await;
+            let receipt = &created["receipt"];
+            assert_eq!(receipt["changed"]["kind"], "created", "{store}: {created}");
+            assert_eq!(
+                receipt["changed"]["finish_by"], FINISH_BY,
+                "{store}: a create that gives a target names it: {created}"
+            );
+            let id = receipt["id"].clone();
+
+            let set = agent_call(
+                &service,
+                "workgraph_update",
+                json!({
+                    "id": id,
+                    "expected_revision": receipt["revision"],
+                    "finish_by": { "op": "set", "value": LATER_FINISH_BY },
+                }),
+            )
+            .await;
+            let changed = &set["receipt"]["changed"];
+            assert_eq!(changed["kind"], "updated", "{store}: {set}");
+            assert_eq!(changed["fields"], json!(["finish_by"]), "{store}: {set}");
+            assert_eq!(changed["finish_by"], LATER_FINISH_BY, "{store}: {set}");
+
+            let renamed = agent_call(
+                &service,
+                "workgraph_update",
+                json!({
+                    "id": id,
+                    "expected_revision": set["receipt"]["revision"],
+                    "title": "renamed, the target left alone",
+                }),
+            )
+            .await;
+            let changed = &renamed["receipt"]["changed"];
+            assert_eq!(changed["fields"], json!(["title"]), "{store}: {renamed}");
+            assert!(
+                changed.get("finish_by").is_none(),
+                "{store}: an update that leaves the target alone names none: {renamed}"
+            );
+
+            let cleared = agent_call(
+                &service,
+                "workgraph_update",
+                json!({
+                    "id": id,
+                    "expected_revision": renamed["receipt"]["revision"],
+                    "title": "renamed again",
+                    "finish_by": { "op": "clear" },
+                }),
+            )
+            .await;
+            let changed = &cleared["receipt"]["changed"];
+            assert_eq!(
+                changed["fields"],
+                json!(["title", "finish_by"]),
+                "{store}: {cleared}"
+            );
+            assert!(
+                changed.get("finish_by").is_none(),
+                "{store}: a cleared target is named as a field and has no value: {cleared}"
+            );
+            let read = agent_call(&service, "workgraph_get", json!({ "id": id })).await;
+            assert!(
+                read["item"].get("finish_by").is_none(),
+                "{store}: the item holds no target after the clear: {read}"
+            );
+
+            let plain = agent_call(
+                &service,
+                "workgraph_create",
+                json!({ "title": "no target" }),
+            )
+            .await;
+            assert!(
+                plain["receipt"]["changed"].get("finish_by").is_none(),
+                "{store}: a create without a target names none: {plain}"
+            );
+        }
+    }
+
+    /// A WHOLE ANSWER IS THE ITEM WITH ITS TARGET. Every write that is asked
+    /// for the whole item answers it as a read does: the released members
+    /// and, beside them, the finish-by target the item holds.
+    #[tokio::test]
+    async fn a_whole_answer_of_a_write_is_the_item_with_its_target() {
+        for (store, service, _dir) in both_stores() {
+            let created = agent_call(
+                &service,
+                "workgraph_create",
+                json!({ "title": "with a target", "finish_by": FINISH_BY, "answer": "full" }),
+            )
+            .await;
+            let mut item = created["item"].clone();
+            assert_eq!(item["finish_by"], FINISH_BY, "{store}: create: {created}");
+            let id = item["id"].clone();
+            for (name, arguments) in [
+                (
+                    "workgraph_add_evidence",
+                    json!({ "evidence": { "kind": "finding", "id": "e1" } }),
+                ),
+                (
+                    "workgraph_claim",
+                    json!({ "owner": { "key": { "kind": "agent", "id": "a-worker" } } }),
+                ),
+                ("workgraph_update", json!({ "title": "renamed" })),
+                ("workgraph_release", json!({})),
+                ("workgraph_block", json!({})),
+                ("workgraph_close", json!({ "status": "cancelled" })),
+            ] {
+                let mut arguments = arguments;
+                arguments["id"] = id.clone();
+                arguments["expected_revision"] = item["revision"].clone();
+                arguments["answer"] = json!("full");
+                let answered = agent_call(&service, name, arguments).await;
+                assert!(
+                    answered.get("receipt").is_none(),
+                    "{store}: {name} asked whole answers no receipt: {answered}"
+                );
+                assert_eq!(
+                    answered["item"]["finish_by"], FINISH_BY,
+                    "{store}: {name} answers the item with its target: {answered}"
+                );
+                assert_eq!(answered["item"]["id"], id, "{store}: {name}");
+                assert!(
+                    answered["item"]["revision"].as_u64() > item["revision"].as_u64(),
+                    "{store}: {name} moved the item: {answered}"
+                );
+                item = answered["item"].clone();
+            }
+        }
+    }
+
+    /// A LIST NAMES THE TARGET IN BOTH ITS FORMS. A row of `workgraph_list`
+    /// and of `workgraph_ready` names the finish-by target of an item that
+    /// has one and nothing for an item that has none; the same lists asked
+    /// whole answer each item with its target.
+    #[tokio::test]
+    async fn a_list_names_the_finish_by_target_in_its_rows_and_in_its_whole_items() {
+        for (store, service, _dir) in both_stores() {
+            let with = agent_call(
+                &service,
+                "workgraph_create",
+                json!({ "title": "with a target", "finish_by": FINISH_BY }),
+            )
+            .await["receipt"]["id"]
+                .clone();
+            let without = agent_call(&service, "workgraph_create", json!({ "title": "none" }))
+                .await["receipt"]["id"]
+                .clone();
+            for name in ["workgraph_list", "workgraph_ready"] {
+                let rows = agent_call(&service, name, json!({})).await;
+                let row = |id: &Value| {
+                    rows["rows"]
+                        .as_array()
+                        .and_then(|rows| rows.iter().find(|row| &row["id"] == id))
+                        .unwrap_or_else(|| panic!("{store}: {name}: no row of {id}: {rows}"))
+                        .clone()
+                };
+                assert_eq!(
+                    row(&with)["finish_by"],
+                    FINISH_BY,
+                    "{store}: {name}: {rows}"
+                );
+                assert!(
+                    row(&without).get("finish_by").is_none(),
+                    "{store}: {name}: an item without a target has none in its row: {rows}"
+                );
+
+                let whole = agent_call(&service, name, json!({ "answer": "full" })).await;
+                let item = |id: &Value| {
+                    whole["items"]
+                        .as_array()
+                        .and_then(|items| items.iter().find(|item| &item["id"] == id))
+                        .unwrap_or_else(|| panic!("{store}: {name}: no item of {id}: {whole}"))
+                        .clone()
+                };
+                assert_eq!(
+                    item(&with)["finish_by"],
+                    FINISH_BY,
+                    "{store}: {name}: {whole}"
+                );
+                assert!(
+                    item(&without).get("finish_by").is_none(),
+                    "{store}: {name}: {whole}"
+                );
+            }
+        }
+    }
+
+    /// A ROW SAYS NOTHING OF A TARGET THE ITEM DOES NOT HAVE, AND STAYS
+    /// SHORT WITH ONE. The row of an item without a finish-by target is the
+    /// row a list answered before items had targets: the same members with
+    /// the item's own values, and no other. Once the item has a target its
+    /// row is that row and `finish_by`; once the target is cleared the row
+    /// is the earlier one again. A page whose every row names a target
+    /// stays within the bound a row had, and so does its fullest row (a
+    /// holder, a due time, a target and more labels than a row repeats).
+    #[tokio::test]
+    async fn a_row_names_a_target_only_where_the_item_has_one_and_stays_within_its_bound() {
+        /// The most bytes one row takes in a page, with or without a target.
+        const ROW_BYTES: usize = 600;
+        const DUE_AT: &str = "2030-03-04T05:06:07Z";
+        const PAST_DUE_AT: &str = "2020-03-04T05:06:07Z";
+
+        /// The item as a read answers it, and its row in the list.
+        async fn item_and_row(service: &WorkGraphService, id: &Value) -> (Value, Value) {
+            let item =
+                agent_call(service, "workgraph_get", json!({ "id": id })).await["item"].clone();
+            let rows = agent_call(service, "workgraph_list", json!({})).await;
+            let row = rows["rows"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| &row["id"] == id))
+                .unwrap_or_else(|| panic!("no row of {id}: {rows}"))
+                .clone();
+            (item, row)
+        }
+
+        /// The row of `item` as a list answered it before items had
+        /// targets: these members, and no other.
+        fn row_without_a_target(item: &Value) -> Value {
+            json!({
+                "id": item["id"],
+                "title": item["title"],
+                "status": item["status"],
+                "priority": item["priority"],
+                "revision": item["revision"],
+                "due_at": item["due_at"],
+                "labels": item["labels"],
+                "evidence_count": 0,
+                "created_at": item["created_at"],
+                "updated_at": item["updated_at"],
+            })
+        }
+
+        for (store, service, _dir) in both_stores() {
+            let description = "a long description of the work. ".repeat(120);
+            let created = agent_call(
+                &service,
+                "workgraph_create",
+                json!({
+                    "title": "first without a target",
+                    "description": description,
+                    "priority": "high",
+                    "labels": ["notes", "release"],
+                    "due_at": DUE_AT,
+                }),
+            )
+            .await;
+            let id = created["receipt"]["id"].clone();
+
+            let (item, row) = item_and_row(&service, &id).await;
+            assert!(item.get("finish_by").is_none(), "{store}: {item}");
+            assert_eq!(
+                row,
+                row_without_a_target(&item),
+                "{store}: the row of an item without a target is the row as it was"
+            );
+
+            let set = agent_call(
+                &service,
+                "workgraph_update",
+                json!({
+                    "id": id,
+                    "expected_revision": item["revision"],
+                    "finish_by": { "op": "set", "value": FINISH_BY },
+                }),
+            )
+            .await;
+            let (item, row) = item_and_row(&service, &id).await;
+            assert_eq!(item["revision"], set["receipt"]["revision"], "{store}");
+            let mut with_the_target = row_without_a_target(&item);
+            with_the_target["finish_by"] = json!(FINISH_BY);
+            assert_eq!(
+                row, with_the_target,
+                "{store}: with a target the row is the same row and the target"
+            );
+
+            agent_call(
+                &service,
+                "workgraph_update",
+                json!({
+                    "id": id,
+                    "expected_revision": item["revision"],
+                    "finish_by": { "op": "clear" },
+                }),
+            )
+            .await;
+            let (item, row) = item_and_row(&service, &id).await;
+            assert_eq!(
+                row,
+                row_without_a_target(&item),
+                "{store}: after the clear the row names no target again"
+            );
+            agent_call(
+                &service,
+                "workgraph_update",
+                json!({
+                    "id": id,
+                    "expected_revision": item["revision"],
+                    "finish_by": { "op": "set", "value": LATER_FINISH_BY },
+                }),
+            )
+            .await;
+
+            // A page whose every row names a target.
+            let many_labels = (0..12).map(|n| format!("label-{n:02}")).collect::<Vec<_>>();
+            let held = agent_call(
+                &service,
+                "workgraph_create",
+                json!({
+                    "title": "held by a worker",
+                    "description": description,
+                    "priority": "high",
+                    "labels": ["notes", "release"],
+                    "finish_by": FINISH_BY,
+                }),
+            )
+            .await;
+            agent_call(
+                &service,
+                "workgraph_claim",
+                json!({
+                    "id": held["receipt"]["id"],
+                    "expected_revision": held["receipt"]["revision"],
+                    "owner": {
+                        "key": { "kind": "agent", "id": "notes-writer" },
+                        "display_name": "Notes writer"
+                    },
+                }),
+            )
+            .await;
+            let evidenced = agent_call(
+                &service,
+                "workgraph_create",
+                json!({
+                    "title": "with five references",
+                    "description": description,
+                    "priority": "high",
+                    "labels": ["release"],
+                    "finish_by": FINISH_BY,
+                }),
+            )
+            .await;
+            let mut revision = evidenced["receipt"]["revision"].clone();
+            for n in 0..5 {
+                let added = agent_call(
+                    &service,
+                    "workgraph_add_evidence",
+                    json!({
+                        "id": evidenced["receipt"]["id"],
+                        "expected_revision": revision,
+                        "evidence": {
+                            "kind": "finding",
+                            "id": format!("e{n}"),
+                            "summary": "what was found. ".repeat(20),
+                        },
+                    }),
+                )
+                .await;
+                revision = added["receipt"]["revision"].clone();
+            }
+            // The fullest row: an owner, a due time (past, so the item can
+            // be held), a target, more labels than a row repeats.
+            let fullest = agent_call(
+                &service,
+                "workgraph_create",
+                json!({
+                    "title": "with twelve labels, a due time and a holder",
+                    "description": description,
+                    "priority": "high",
+                    "labels": many_labels,
+                    "due_at": PAST_DUE_AT,
+                    "finish_by": FINISH_BY,
+                }),
+            )
+            .await;
+            agent_call(
+                &service,
+                "workgraph_claim",
+                json!({
+                    "id": fullest["receipt"]["id"],
+                    "expected_revision": fullest["receipt"]["revision"],
+                    "owner": {
+                        "key": { "kind": "agent", "id": "release-reviewer" },
+                        "display_name": "Release reviewer"
+                    },
+                }),
+            )
+            .await;
+
+            let page = agent_call(&service, "workgraph_list", json!({})).await;
+            let rows = page["rows"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{store}: no rows: {page}"));
+            assert_eq!(rows.len(), 4, "{store}: {page}");
+            for row in rows {
+                assert!(
+                    row["finish_by"].is_string(),
+                    "{store}: every row of this page names a target: {row}"
+                );
+            }
+            let fullest_row = rows
+                .iter()
+                .find(|row| row["id"] == fullest["receipt"]["id"])
+                .unwrap_or_else(|| panic!("{store}: no row of the fullest item: {page}"));
+            assert_eq!(fullest_row["owner"]["id"], "release-reviewer", "{store}");
+            assert_eq!(fullest_row["due_at"], PAST_DUE_AT, "{store}");
+            assert_eq!(fullest_row["finish_by"], FINISH_BY, "{store}");
+            assert_eq!(
+                fullest_row["labels"].as_array().map(Vec::len),
+                Some(8),
+                "{store}"
+            );
+            assert_eq!(fullest_row["labels_total"], 12, "{store}");
+            let bytes = page.to_string().len();
+            let fullest_bytes = fullest_row.to_string().len();
+            let longest = rows
+                .iter()
+                .map(|row| row.to_string().len())
+                .max()
+                .unwrap_or(0);
+            println!(
+                "{store}: a page of {} rows that each name a target takes {bytes} bytes (bound {}); its fullest row takes {fullest_bytes} bytes and its longest {longest} (bound {ROW_BYTES})",
+                rows.len(),
+                rows.len() * ROW_BYTES,
+            );
+            assert_eq!(
+                fullest_bytes, longest,
+                "{store}: the fullest row is the longest"
+            );
+            assert!(
+                bytes <= rows.len() * ROW_BYTES,
+                "{store}: {bytes} bytes for {} rows",
+                rows.len()
+            );
+            assert!(longest <= ROW_BYTES, "{store}: a row of {longest} bytes");
+        }
     }
 }

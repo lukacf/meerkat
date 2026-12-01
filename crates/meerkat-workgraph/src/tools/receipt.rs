@@ -14,12 +14,13 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::targets::{WorkItemTargetsUpdate, WorkItemView};
 use crate::types::{
     UpdateWorkItemRequest, WorkEvidenceRef, WorkOwner, WorkOwnerKind, WorkPriority, WorkStatus,
 };
 use crate::{WorkGraphService, WorkItem, WorkItemId};
 
-use super::{WorkGraphToolError, WorkGraphToolErrorCode};
+use super::{WorkGraphToolError, WorkGraphToolErrorCode, map_error};
 
 /// The most characters of a title, an owner id, an evidence id or an
 /// evidence kind a receipt repeats. A receipt names what changed; the text
@@ -40,7 +41,8 @@ pub(super) fn head(text: &str) -> String {
 pub(crate) enum MutationAnswer {
     /// The receipt of the write.
     Receipt,
-    /// The whole item as the write left it, as `workgraph_get` reads it.
+    /// The whole item as the write left it, as `workgraph_get` reads it:
+    /// with its targets beside its released members.
     Full,
 }
 
@@ -92,6 +94,9 @@ pub(crate) enum Change {
         priority: WorkPriority,
         #[serde(skip_serializing_if = "Option::is_none")]
         due_at: Option<DateTime<Utc>>,
+        /// The finish-by target the new item starts with.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        finish_by: Option<DateTime<Utc>>,
     },
     Claimed {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,7 +104,8 @@ pub(crate) enum Change {
     },
     Released,
     Updated {
-        /// The fields the update set, by their argument names.
+        /// The fields the update set, by their argument names. An update
+        /// that set or cleared the finish-by target names `finish_by`.
         fields: Vec<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<String>,
@@ -107,6 +113,10 @@ pub(crate) enum Change {
         priority: Option<WorkPriority>,
         #[serde(skip_serializing_if = "Option::is_none")]
         due_at: Option<DateTime<Utc>>,
+        /// The finish-by target after an update that set it. An update
+        /// that cleared it names the field and answers no target.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        finish_by: Option<DateTime<Utc>>,
     },
     PolicyEscalated,
     Blocked,
@@ -120,11 +130,14 @@ pub(crate) enum Change {
 }
 
 impl Change {
-    pub(super) fn created(item: &WorkItem) -> Self {
+    /// A create, with the short values the new item starts with and the
+    /// finish-by target it was given.
+    pub(super) fn created(view: &WorkItemView) -> Self {
         Self::Created {
-            title: head(&item.title),
-            priority: item.priority,
-            due_at: item.due_at,
+            title: head(&view.item.title),
+            priority: view.item.priority,
+            due_at: view.item.due_at,
+            finish_by: view.targets.finish_by,
         }
     }
 
@@ -136,9 +149,15 @@ impl Change {
         }
     }
 
-    /// The fields `request` set. The title, the priority and the due time
-    /// are short and are repeated as the item holds them after the write.
-    pub(super) fn updated(request: &UpdateWorkItemRequest, item: &WorkItem) -> Self {
+    /// The fields `request` set and what `targets` did to the item's
+    /// targets. The title, the priority, the due time and the finish-by
+    /// target are short and are repeated as the item holds them after the
+    /// write.
+    pub(super) fn updated(
+        request: &UpdateWorkItemRequest,
+        targets: &WorkItemTargetsUpdate,
+        view: &WorkItemView,
+    ) -> Self {
         let UpdateWorkItemRequest {
             id: _,
             realm_id: _,
@@ -154,6 +173,8 @@ impl Change {
             snoozed_until,
             external_refs,
         } = request;
+        let WorkItemTargetsUpdate { finish_by } = targets;
+        let item = &view.item;
         let set = [
             ("title", title.is_some()),
             ("description", description.is_some()),
@@ -164,6 +185,7 @@ impl Change {
             ("not_before", not_before.is_some()),
             ("snoozed_until", snoozed_until.is_some()),
             ("external_refs", !external_refs.is_empty()),
+            ("finish_by", finish_by.is_some()),
         ];
         Self::Updated {
             fields: set
@@ -173,6 +195,7 @@ impl Change {
             title: title.as_ref().map(|_| head(&item.title)),
             priority: priority.as_ref().map(|_| item.priority),
             due_at: due_at.as_ref().and(item.due_at),
+            finish_by: finish_by.as_ref().and(view.targets.finish_by),
         }
     }
 
@@ -209,7 +232,9 @@ struct Receipt<'a> {
 }
 
 /// The answer of a mutation tool whose write left `item`: its receipt, or
-/// the whole item when the call asked for it.
+/// the whole item when the call asked for it. The whole item is answered
+/// as a read answers it, with its targets beside its released members;
+/// they are read only for that answer, so a receipt costs no read of them.
 ///
 /// The write is committed when this is called, so a store that cannot say
 /// which event it appended does not fail the call: the receipt is answered
@@ -221,38 +246,62 @@ pub(crate) async fn mutation_answer(
     changed: Change,
 ) -> Result<Value, WorkGraphToolError> {
     match answer {
-        MutationAnswer::Full => Ok(json!({ "item": item })),
-        MutationAnswer::Receipt => {
-            let seq = match service.item_write_event_seq(&item).await {
-                Ok(seq) => seq,
-                Err(error) => {
-                    tracing::warn!(
-                        item_id = %item.id,
-                        revision = item.revision,
-                        %error,
-                        "the event of a committed WorkGraph write could not be read; its receipt carries no sequence"
-                    );
-                    None
-                }
-            };
-            let receipt = serde_json::to_value(Receipt {
-                id: &item.id,
-                revision: item.revision,
-                status: item.status,
-                owner: item.owner.as_ref().map(OwnerHead::of),
-                updated_at: item.updated_at,
-                changed,
-                seq,
-            })
-            .map_err(|error| {
-                WorkGraphToolError::new(
-                    WorkGraphToolErrorCode::InternalError,
-                    format!("WorkGraph receipt is not encodable: {error}"),
-                )
-            })?;
-            Ok(json!({ "receipt": receipt }))
+        MutationAnswer::Full => {
+            let view = service.item_view(item).await.map_err(map_error)?;
+            Ok(json!({ "item": view }))
         }
+        MutationAnswer::Receipt => receipt_of(service, &item, changed).await,
     }
+}
+
+/// [`mutation_answer`] for a write that already answered the item with
+/// its targets (a create, an update): the whole answer is that view.
+pub(super) async fn view_mutation_answer(
+    service: &WorkGraphService,
+    answer: MutationAnswer,
+    view: WorkItemView,
+    changed: Change,
+) -> Result<Value, WorkGraphToolError> {
+    match answer {
+        MutationAnswer::Full => Ok(json!({ "item": view })),
+        MutationAnswer::Receipt => receipt_of(service, &view.item, changed).await,
+    }
+}
+
+/// The receipt of the write that left `item`, with what it changed.
+async fn receipt_of(
+    service: &WorkGraphService,
+    item: &WorkItem,
+    changed: Change,
+) -> Result<Value, WorkGraphToolError> {
+    let seq = match service.item_write_event_seq(item).await {
+        Ok(seq) => seq,
+        Err(error) => {
+            tracing::warn!(
+                item_id = %item.id,
+                revision = item.revision,
+                %error,
+                "the event of a committed WorkGraph write could not be read; its receipt carries no sequence"
+            );
+            None
+        }
+    };
+    let receipt = serde_json::to_value(Receipt {
+        id: &item.id,
+        revision: item.revision,
+        status: item.status,
+        owner: item.owner.as_ref().map(OwnerHead::of),
+        updated_at: item.updated_at,
+        changed,
+        seq,
+    })
+    .map_err(|error| {
+        WorkGraphToolError::new(
+            WorkGraphToolErrorCode::InternalError,
+            format!("WorkGraph receipt is not encodable: {error}"),
+        )
+    })?;
+    Ok(json!({ "receipt": receipt }))
 }
 
 #[cfg(test)]
@@ -295,6 +344,7 @@ mod tests {
                     title: head(&long),
                     priority: WorkPriority::Medium,
                     due_at: Some(at),
+                    finish_by: Some(at),
                 },
             ),
             (
@@ -316,10 +366,12 @@ mod tests {
                         "not_before",
                         "snoozed_until",
                         "external_refs",
+                        "finish_by",
                     ],
                     title: Some(head(&long)),
                     priority: Some(WorkPriority::Medium),
                     due_at: Some(at),
+                    finish_by: Some(at),
                 },
             ),
             (

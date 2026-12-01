@@ -43,7 +43,8 @@ scratch space and not semantic memory.
   claim, release, update, policy escalate, block, close, add evidence) answers
   a short receipt, not the item: the item's `id`, its `revision`, `status` and
   `owner` after the write, what `changed`, and `seq`, the write's place in the
-  event history.
+  event history. A create or an update that changes the item's `finish_by`
+  target names it in `changed`.
   Use the receipt's `revision`, not an older cached one, as the next write's
   `expected_revision`. Read the item with `workgraph_get` when you need its
   description, labels or evidence; pass `answer: "full"` on a write only when
@@ -94,7 +95,8 @@ scratch space and not semantic memory.
   the previous page's `next_after_seq`.
 - `workgraph_list` and `workgraph_ready` answer one short row for each item,
   as `rows`: its `id`, `title`, `status`, `priority`, `owner`, `revision`,
-  `due_at`, labels, `evidence_count` and its two times. That is enough to
+  `due_at`, `finish_by` (when it has that target), labels, `evidence_count`
+  and its two times. That is enough to
   choose an item and to claim it with the row's `revision`. Read the item
   with `workgraph_get` for its description and evidence (`include_links:
   true` adds what it is part of and what blocks it); pass `answer: "full"`

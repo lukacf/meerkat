@@ -1743,7 +1743,21 @@ class ContractMismatchError(MetaError):
     while reading a gateway answer, the request was sent. It can also
     reject a stored value with an unknown contract version without sending
     a request.
+
+    A finish-by mutation may already have committed. When the response has
+    a valid item identity and revision, read ``returned_item_id`` with
+    ``workgraph_get`` before deciding what to do next; do not repeat create.
     """
+
+    def __init__(
+        self,
+        *args: object,
+        returned_item_id: str | None = None,
+        returned_item_revision: int | None = None,
+    ) -> None:
+        super().__init__(*args)
+        self.returned_item_id = returned_item_id
+        self.returned_item_revision = returned_item_revision
 
 
 class NotConnectedError(MetaError):

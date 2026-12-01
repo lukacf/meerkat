@@ -1976,10 +1976,11 @@ mod tests {
     }
 
     /// The members a summary row may carry, and no other.
-    const ROW_MEMBERS: [&str; 12] = [
+    const ROW_MEMBERS: [&str; 13] = [
         "created_at",
         "due_at",
         "evidence_count",
+        "finish_by",
         "id",
         "labels",
         "labels_total",
@@ -1994,8 +1995,9 @@ mod tests {
     /// A LIST ANSWERS SHORT ROWS, NOT THE ITEMS. Through the tool surface an
     /// agent calls, `workgraph_list` and `workgraph_ready` answer one short
     /// row for each item, as `rows`, and no `items`: the item's id, title,
-    /// status, priority, owner, revision, due time, labels (the first
-    /// eight), evidence count and its two times. A row never carries the
+    /// status, priority, owner, revision, due time, finish-by target (for
+    /// an item that has one), labels (the first eight), evidence count and
+    /// its two times. A row never carries the
     /// description or a reference, so a page of items with long
     /// descriptions and many references stays small. The page's own members
     /// (the total, the cut, the cursor) are what they were. Asked with
@@ -2004,23 +2006,32 @@ mod tests {
     async fn workgraph_list_and_ready_answer_short_rows_and_not_the_items() {
         /// The most bytes one row takes in these pages.
         const ROW_BYTES: usize = 600;
+        /// A due time that has passed, so the item can still be held.
+        const DUE_AT: &str = "2020-03-04T05:06:07Z";
+        const FINISH_BY: &str = "2031-05-06T07:08:09Z";
 
         let surface =
             WorkGraphToolSurface::new(WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new())));
         let description = "a long description of the work. ".repeat(120);
         let many_labels = (0..12).map(|n| format!("label-{n:02}")).collect::<Vec<_>>();
         let mut ids = Vec::new();
-        for (title, labels) in [
-            ("held by a worker", json!(["notes", "release"])),
-            ("with five references", json!(["release"])),
-            ("with twelve labels", json!(many_labels)),
+        // The held item has a due time and a finish-by target; the others
+        // have neither.
+        for (title, labels, times) in [
+            (
+                "held by a worker",
+                json!(["notes", "release"]),
+                Some((DUE_AT, FINISH_BY)),
+            ),
+            ("with five references", json!(["release"]), None),
+            ("with twelve labels", json!(many_labels), None),
         ] {
-            let (created, _) = surface_call(
-                &surface,
-                "workgraph_create",
-                json!({ "title": title, "description": description, "labels": labels, "priority": "high" }),
-            )
-            .await;
+            let mut arguments = json!({ "title": title, "description": description, "labels": labels, "priority": "high" });
+            if let Some((due_at, finish_by)) = times {
+                arguments["due_at"] = json!(due_at);
+                arguments["finish_by"] = json!(finish_by);
+            }
+            let (created, _) = surface_call(&surface, "workgraph_create", arguments).await;
             ids.push(written(&created).0);
         }
         let (held, evidenced, labelled) = (&ids[0], &ids[1], &ids[2]);
@@ -2074,6 +2085,11 @@ mod tests {
                 "{name}: the page's own members stay"
             );
             assert_eq!(answer["truncated"], false, "{name}: {answer}");
+            println!(
+                "{name}: {} rows take {bytes} bytes (bound {}, {ROW_BYTES} a row)",
+                rows.len(),
+                rows.len() * ROW_BYTES
+            );
             assert!(
                 bytes <= rows.len() * ROW_BYTES,
                 "{name}: {bytes} bytes for {} rows",
@@ -2107,6 +2123,11 @@ mod tests {
                 ] {
                     assert_eq!(row[same], item[same], "{name}: a row's {same}");
                 }
+                // A due time and a target are the item's own, and the row
+                // of an item that has none carries none.
+                for same in ["due_at", "finish_by"] {
+                    assert_eq!(row.get(same), item.get(same), "{name}: a row's {same}");
+                }
                 assert_eq!(
                     row["evidence_count"].as_u64(),
                     Some(item["evidence_refs"].as_array().map_or(0, Vec::len) as u64),
@@ -2135,9 +2156,22 @@ mod tests {
         assert_eq!(held_row["owner"]["display_name"], "Notes writer");
         assert_eq!(held_row["labels"], json!(["notes", "release"]));
         assert!(held_row.get("labels_total").is_none(), "{held_row}");
+        // The held row is the fullest of the page: a holder, a due time
+        // and a finish-by target. It stays within a row's bound.
+        assert_eq!(held_row["due_at"], DUE_AT);
+        assert_eq!(held_row["finish_by"], FINISH_BY);
+        let held_bytes = held_row.to_string().len();
+        println!(
+            "the row with a holder, a due time and a target takes {held_bytes} bytes (bound {ROW_BYTES})"
+        );
+        assert!(held_bytes <= ROW_BYTES, "{held_bytes} bytes: {held_row}");
         let evidenced_row = row(evidenced);
         assert_eq!(evidenced_row["evidence_count"], 5);
         assert!(evidenced_row.get("owner").is_none(), "{evidenced_row}");
+        assert!(
+            evidenced_row.get("finish_by").is_none() && evidenced_row.get("due_at").is_none(),
+            "an item without a target or a due time has neither in its row: {evidenced_row}"
+        );
         let labelled_row = row(labelled);
         assert_eq!(
             labelled_row["labels"],

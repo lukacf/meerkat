@@ -997,6 +997,8 @@ Schedule tools are the agent-facing scheduler surface. They are distinct from th
 
 These tools are provided by `ScheduleToolDispatcher` in `meerkat-schedule` and are gated by the scheduler capability.
 
+An update, a pause, a resume or a delete that another writer of the same store overtakes is applied again by the schedule service, up to four times in all, so one lost race is not an error (an update that names an `expected_revision` the other writer moved answers the revision mismatch instead). A call overtaken at every one of the four attempts answers the tools' internal error (code `-32000`) with the store's text (`concurrency error: ...`): the tools have no conflict code. Nothing was written, and the call can be made again. A write the store refuses although no other writer changed the schedule answers the same code with other words (`internal error: the schedule store refused the write ... although no other writer changed the schedule ...`); a repeat does not cure that one. See "Schedule lifecycle" in the [scheduling guide](/guides/scheduling).
+
 A tool that writes a schedule (create, update, pause, resume, delete) takes `answer`: `receipt` answers a short flat receipt (`schedule_id`, `phase`, `revision`, `next_occurrence_ordinal` as the schedule holds them after the write, and `changed`, whose `kind` is `created`, `updated` with the `fields` it set, `paused`, `resumed` or `deleted`; a create, and an update that sets the target, also answer `target`, the kind and ids of the stored target as the schedule's row in `meerkat_schedule_list` carries them, without its action), `full` the whole schedule as `meerkat_schedule_get` returns it. A call that names none gets the receipt from an agent's own tool call and the whole schedule from a host's direct call (`schedule/call`, `POST /schedule/call`, the MCP server).
 </Accordion>
 
@@ -1039,7 +1041,8 @@ A tool that writes an item (create, claim, release, update, policy_escalate,
 block, close, add_evidence) takes `answer`: `receipt` answers a short receipt
 (`{"receipt": {"id", "revision", "status", "owner", "updated_at", "changed",
 "seq"}}`: `revision` is the next write's `expected_revision`, `changed` says
-what the write did, and `seq` is the sequence of the write's event), `full`
+what the write did, a change of the finish-by target included, and `seq` is
+the sequence of the write's event), `full`
 the whole item as `workgraph_get` returns it. A call that names none gets the
 receipt from an agent's own tool call and the whole item from a host's direct
 call through the MCP server. See
@@ -1047,7 +1050,8 @@ call through the MCP server. See
 
 `workgraph_list` and `workgraph_ready` take `answer` too: `summary` answers
 one short row for each item as `rows` (id, title, status, priority, owner,
-revision, due time, labels, evidence count and the two times), `full` the
+revision, due time, finish-by target, labels, evidence count and the two
+times), `full` the
 whole items as `items`. A call that names none gets the rows from an agent's
 own tool call and the whole items from a host's direct call through the MCP
 server. `workgraph_snapshot` answers whole items as before. See

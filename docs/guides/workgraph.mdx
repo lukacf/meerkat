@@ -80,7 +80,8 @@ The receipt is enough to go on: `id` names the item, `revision` is the next
 write's `expected_revision`, `status` and `owner` say where the item stands,
 `changed` says what the write did, and `seq` is the write's place in the event
 history (`workgraph_events` with `after_seq` set to it reads what happened
-since). It never repeats the description, the labels or the evidence, so
+since). A create or an update that changes the item's finish-by target names
+it in `changed.finish_by`. It never repeats the description, the labels or the evidence, so
 writing to an item with a long history costs no more than writing to a new
 one. Read the whole item with `workgraph_get` when you need it, or pass
 `"answer": "full"` on a write to get the whole item as its answer. A host that
@@ -165,7 +166,7 @@ ask `workgraph_ready`.
 
 To an agent, `workgraph_ready` and `workgraph_list` answer one short row for
 each item (`rows`): its id, title, status, priority, owner, revision, due
-time, labels and evidence count. Claim with the row's `revision`; read the
+time, finish-by target, labels and evidence count. Claim with the row's `revision`; read the
 item with `workgraph_get` when you need its description or evidence, or pass
 `"answer": "full"` for the whole items.
 

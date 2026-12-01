@@ -614,3 +614,146 @@ describe("a work card folds a list's summary rows", () => {
     });
   });
 });
+
+// An item can carry a finish-by target. A receipt names it when the write
+// changed it, and a summary row names the target the item holds.
+
+const FINISH = "2027-01-15T17:00:00Z";
+const LATER_FINISH = "2027-02-01T17:00:00Z";
+
+describe("a work card follows the finish-by target through receipts and rows", () => {
+  test("a create's receipt that names a target sets it on the row", () => {
+    const row = rowAfter([
+      write("workgraph_create", 1, "open", { kind: "created", title: "Review the rollout", priority: "high", finish_by: FINISH }),
+    ]);
+    expect(row.finishBy).toBe(FINISH);
+  });
+
+  test("a create's receipt without a target leaves the row without one", () => {
+    expect(rowAfter([CREATE]).finishBy).toBeNull();
+  });
+
+  test("an update's receipt that sets the target moves it on the row and owes no read", () => {
+    const row = rowAfter([
+      readAt(1, { finish_by: FINISH }),
+      write("workgraph_update", 2, "open", { kind: "updated", fields: ["finish_by"], finish_by: LATER_FINISH }),
+    ]);
+    expect(row.finishBy).toBe(LATER_FINISH);
+    expect(row.description).toBe("The description a read of the item carried.");
+    expect(row.detailOwed).toBeUndefined();
+  });
+
+  test("an update's receipt that names the target and carries none clears it on the row", () => {
+    const row = rowAfter([
+      readAt(1, { finish_by: FINISH }),
+      write("workgraph_update", 2, "open", { kind: "updated", fields: ["finish_by"] }),
+    ]);
+    expect(row.finishBy).toBeNull();
+    expect(row.detailOwed).toBeUndefined();
+  });
+
+  test("a receipt one revision past a read keeps the read's target", () => {
+    const row = rowAfter([
+      readAt(1, { finish_by: FINISH }),
+      write("workgraph_claim", 2, "in_progress", { kind: "claimed" }, OWNER),
+    ]);
+    expect(row.finishBy).toBe(FINISH);
+  });
+
+  test("a receipt past revisions the card did not follow drops the target", () => {
+    const row = rowAfter([
+      readAt(1, { finish_by: FINISH }),
+      write("workgraph_claim", 5, "in_progress", { kind: "claimed" }, OWNER),
+    ]);
+    // The target is the row's at revision 1 and the receipt does not name
+    // it: it is not shown as revision 5's.
+    expect(row.finishBy).toBeNull();
+    expect(row.detailOwed).toBe(true);
+  });
+
+  test("a later summary row names the target the item holds", () => {
+    const row = rowAfter([CREATE, listed([summaryRow(4, { finish_by: FINISH })])]);
+    expect(row).toMatchObject({ revision: 4, finishBy: FINISH });
+  });
+
+  test("a later summary row without a target takes the row's target away", () => {
+    const row = rowAfter([readAt(1, { finish_by: FINISH }), listed([summaryRow(3, { evidence_count: 1 })])]);
+    expect(row).toMatchObject({ revision: 3, finishBy: null });
+  });
+
+  test("a row of the revision a receipt left fills a target the row lacks", () => {
+    // The card never read the item: the claim's receipt left a row by its id.
+    const row = rowAfter([CLAIM, listed([summaryRow(2, { status: "in_progress", owner: OWNER, finish_by: FINISH })])]);
+    expect(row).toMatchObject({ revision: 2, finishBy: FINISH });
+  });
+});
+
+// A later release may say more in a receipt than this card knows. Which is
+// which:
+// - Another member of `changed` or another name in `fields`, beside a kind
+//   of change the card knows: read past. The card knows what that kind
+//   changes, so the row keeps what a read left and owes nothing.
+// - Another kind of change, or none named: the card cannot know what the
+//   write changed, so its copy of the item may no longer be true. The row
+//   moves to the receipt's status, owner and revision, drops what the
+//   receipt does not carry and owes a read of the whole item.
+
+describe("a work card and a receipt that says more than it knows", () => {
+  test("a member of `changed` and a field name the card does not know change nothing it shows", () => {
+    const row = rowAfter([
+      readAt(1, { finish_by: FINISH }),
+      write("workgraph_update", 2, "open", {
+        kind: "updated",
+        fields: ["priority", "a_later_field"],
+        priority: "low",
+        a_later_field: { any: ["shape", 1] },
+        a_later_member: "said beside the fields",
+      }),
+    ]);
+    expect(row).toMatchObject({
+      title: "Review the rollout",
+      status: "open",
+      priority: "low",
+      dueAt: DUE,
+      finishBy: FINISH,
+      description: "The description a read of the item carried.",
+      revision: 2,
+    });
+    expect(row.detailOwed).toBeUndefined();
+  });
+
+  test("a kind of change the card does not know moves the short facts, drops what the receipt does not carry and owes a whole read", () => {
+    const row = rowAfter([
+      readAt(1, { finish_by: FINISH }),
+      write("workgraph_update", 2, "in_progress", { kind: "a_later_kind", a_later_member: 7 }, OWNER),
+    ]);
+    expect(row).toMatchObject({
+      title: "Review the rollout",
+      status: "in_progress",
+      ownerLabel: "Review worker",
+      revision: 2,
+      // The card cannot know what such a write changed: the text, the
+      // priority, the due time and the target a read left are not shown as
+      // this revision's.
+      description: null,
+      priority: null,
+      dueAt: null,
+      finishBy: null,
+      detailOwed: true,
+    });
+    expect(row.labels).toBeUndefined();
+    expect(row.evidence).toBeUndefined();
+  });
+
+  test("a receipt that names no kind of change is folded the same way", () => {
+    const row = rowAfter([readAt(1, { finish_by: FINISH }), write("workgraph_update", 2, "open", {})]);
+    expect(row).toMatchObject({
+      title: "Review the rollout",
+      status: "open",
+      revision: 2,
+      description: null,
+      finishBy: null,
+      detailOwed: true,
+    });
+  });
+});

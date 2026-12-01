@@ -10261,6 +10261,18 @@ impl AgentFactory {
             build_config.session_comms_runtime_override.take(),
             build_config.comms_name.as_deref(),
         )?;
+        // A host that restores the session's trust rows after this build asks,
+        // on the build's runtime bindings, for the session's listeners to be
+        // bound with their accept held. The request is taken here, by this
+        // build, whether or not it makes a runtime with listeners: a later
+        // build from the same bindings accepts at once.
+        #[cfg(all(feature = "comms", not(target_arch = "wasm32")))]
+        let hold_listener_accept = match &build_config.runtime_build_mode {
+            meerkat_core::RuntimeBuildMode::SessionOwned(bindings) => {
+                bindings.take_peer_listener_hold_request()
+            }
+            meerkat_core::RuntimeBuildMode::StandaloneEphemeral => false,
+        };
         // If the factory has a pre-built runtime (surface with stable identity),
         // use it directly. Otherwise create a per-session runtime from config.
         #[cfg(all(feature = "comms", not(target_arch = "wasm32")))]
@@ -10317,6 +10329,7 @@ impl AgentFactory {
                     session.id(),
                     silent_intents,
                     session_claim_handle,
+                    hold_listener_accept,
                 )
                 .await
                 ?;

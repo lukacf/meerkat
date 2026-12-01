@@ -27,7 +27,10 @@
 //! The rows wait on facts and bound each wait: a running job reads the
 //! request to end it at its next lease heartbeat, ten seconds apart. Only
 //! the last fact is a watch of a fixed length, since it states that
-//! nothing arrives.
+//! nothing arrives. On this tree nothing starts a run of a session at the
+//! end of its background shell job, so that last fact pins a cause that is
+//! not there yet: it is what must hold once a job's end does start a run
+//! of its origin session.
 
 #![cfg(unix)]
 #![allow(
@@ -59,8 +62,9 @@ const WORKER: &str = "scratch-worker";
 const JOB_TURN: &str = "job";
 /// The turn a row sends the member after its life was renewed.
 const LATER_TURN: &str = "later";
-/// How long the job's command would run when nothing ends it.
-const COMMAND_SECS: u32 = 300;
+/// How long the job's command would run when nothing ends it: longer than
+/// every wait a row allows between the job's start and its last look at it.
+const COMMAND_SECS: u32 = 1800;
 /// The bound of every wait on a fact. A running job reads the request to
 /// end it at its next lease heartbeat, ten seconds apart.
 const SETTLE: Duration = Duration::from_mins(2);
@@ -113,13 +117,32 @@ fn group_alive(group: Pid) -> bool {
     rustix::process::test_kill_process_group(group).is_ok()
 }
 
+/// The process group of the process the command recorded in `marker`, once
+/// the command has written it and while that process is alive.
+fn recorded_group(marker: &Path) -> Option<Pid> {
+    let recorded = std::fs::read_to_string(marker).ok()?;
+    let process = Pid::from_raw(recorded.lines().next()?.trim().parse::<i32>().ok()?)?;
+    rustix::process::getpgid(Some(process)).ok()
+}
+
 /// Ends the job's process group when the row is over, so that a row that
-/// fails leaves no command running.
-struct GroupGuard(Option<Pid>);
+/// fails leaves no command running. It is armed from the row's start: a
+/// row that fails before it read the group has it read from the command's
+/// own record. It never signals the row's own group, and is disarmed once
+/// the row saw the group gone, so that a reused id is never signalled.
+struct GroupGuard {
+    marker: PathBuf,
+    group: Option<Pid>,
+    seen_gone: bool,
+}
 
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        if let Some(group) = self.0
+        if self.seen_gone {
+            return;
+        }
+        if let Some(group) = self.group.or_else(|| recorded_group(&self.marker))
+            && group != rustix::process::getpgrp()
             && group_alive(group)
         {
             let _ = rustix::process::kill_process_group(group, Signal::KILL);
@@ -658,6 +681,26 @@ impl StdioGateway {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
+
+    /// The session the mob member [`WORKER`] is on, by the mob's own
+    /// status read.
+    fn worker_session(&mut self) -> String {
+        let status = self.done("meta/member_status", json!({ "member_id": WORKER }));
+        status["current_session_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{WORKER} is on a session: {status}"))
+            .to_owned()
+    }
+
+    /// The session the long-term agent [`MEMBER`] is on, by its status
+    /// read.
+    fn agent_session(&mut self) -> String {
+        let status = self.done("meta/status_identity", json!({ "identity": MEMBER }));
+        status["session_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{MEMBER} is on a session: {status}"))
+            .to_owned()
+    }
 }
 
 impl Drop for StdioGateway {
@@ -688,12 +731,15 @@ struct Running {
 /// A gateway with the member [`MEMBER`], the loopback model and the file
 /// the job's command records its process in.
 struct Scene {
-    // Dropped first: the job's command, then the gateway.
+    // Dropped first: the job's command, then the gateway. The scratch
+    // directory, which holds the command's record, is dropped last.
     guard: GroupGuard,
     gateway: StdioGateway,
     model: Model,
     state: PathBuf,
     marker: PathBuf,
+    /// The gateway's job store, opened once the row first reads it.
+    jobs: std::cell::OnceCell<Arc<dyn meerkat::DetachedJobStore>>,
     _scratch: TempDir,
 }
 
@@ -705,6 +751,11 @@ impl Scene {
         std::fs::create_dir_all(&app).expect("create the app directory");
         std::fs::create_dir_all(&outside).expect("create the outside directory");
         let marker = outside.join("job-process");
+        let guard = GroupGuard {
+            marker: marker.clone(),
+            group: None,
+            seen_gone: false,
+        };
         let model = Model::start(a_command_that_stays_alive(&marker));
         let named = outside.join("gateway-config.toml");
         write_file(&named, &model_tables(mob_id, &model.base_url));
@@ -719,24 +770,29 @@ impl Scene {
             }),
         );
         Self {
-            guard: GroupGuard(None),
+            guard,
             gateway,
             model,
             state,
             marker,
+            jobs: std::cell::OnceCell::new(),
             _scratch: scratch,
         }
     }
 
     /// The gateway's job store, opened on its file beside the gateway.
     fn job_store(&self) -> Arc<dyn meerkat::DetachedJobStore> {
-        let files = files_named(&self.state, "jobs.sqlite3");
-        assert_eq!(
-            files.len(),
-            1,
-            "the gateway keeps one job store file under its state directory: {files:?}"
-        );
-        Arc::new(meerkat::SqliteDetachedJobStore::open(files[0].clone()).expect("open the store"))
+        Arc::clone(self.jobs.get_or_init(|| {
+            let files = files_named(&self.state, "jobs.sqlite3");
+            assert_eq!(
+                files.len(),
+                1,
+                "the gateway keeps one job store file under its state directory: {files:?}"
+            );
+            Arc::new(
+                meerkat::SqliteDetachedJobStore::open(files[0].clone()).expect("open the store"),
+            )
+        }))
     }
 
     /// The job's record: its terminal result and whether it holds a request
@@ -757,15 +813,13 @@ impl Scene {
     }
 
     /// [`Self::a_member_with_a_running_background_job`], for the member
-    /// [`WORKER`] of the mob's own plane, which the row adds first.
+    /// [`WORKER`] of the mob's own plane, which the row adds first: a name
+    /// the roster does not hold, so no long-term agent backs it. The
+    /// gateway's answers to the row's retire and respawn of it say so.
     fn a_mob_member_with_a_running_background_job(&mut self) -> Running {
-        let added = self.gateway.done(
+        self.gateway.done(
             "meta/ensure_member",
-            json!({ "role": "worker", "agent_identity": WORKER, "plane": "worker" }),
-        );
-        assert!(
-            added.get("identity_first").is_none(),
-            "staging: {WORKER} is a member of the mob's own plane and no long-term agent: {added}"
+            json!({ "role": "worker", "agent_identity": WORKER }),
         );
         self.gateway.worker_turn(JOB_TURN);
         self.the_running_job()
@@ -795,17 +849,20 @@ impl Scene {
 
         let mut recorded = None;
         let started = eventually(SETTLE, || {
-            recorded = std::fs::read_to_string(&self.marker)
-                .ok()
-                .and_then(|text| text.lines().next().map(str::to_owned))
-                .and_then(|line| line.trim().parse::<i32>().ok());
+            recorded = recorded_group(&self.marker);
             recorded.is_some()
         });
-        assert!(started, "staging: the job's command never started");
-        let process = Pid::from_raw(recorded.expect("a process id")).expect("a process id");
-        let group = rustix::process::getpgid(Some(process))
-            .expect("staging: the job's process is alive and has a process group");
-        self.guard.0 = Some(group);
+        assert!(
+            started,
+            "staging: the job's command started and its process has a process group"
+        );
+        let group = recorded.expect("a process group");
+        assert_ne!(
+            group,
+            rustix::process::getpgrp(),
+            "staging: the job's command runs in a process group of its own, not the row's"
+        );
+        self.guard.group = Some(group);
         assert!(
             group_alive(group),
             "staging: the job's process group {group:?} is alive"
@@ -831,7 +888,7 @@ impl Scene {
     /// its own signal check and not by the record's word. No job of the
     /// member's session is left without a terminal result. `after` says
     /// what the row did to the member.
-    fn the_job_is_ended(&self, running: &Running, after: &str) {
+    fn the_job_is_ended(&mut self, running: &Running, after: &str) {
         let mut record = self.job(&running.job);
         eventually(SETTLE, || {
             record = self.job(&running.job);
@@ -853,6 +910,7 @@ impl Scene {
             "{after}: the job is ended and its process group {:?} is still alive",
             running.group
         );
+        self.guard.seen_gone = true;
         let left: Vec<String> = store_read(self.job_store().list_all(16))
             .expect("list the jobs")
             .into_iter()
@@ -891,26 +949,27 @@ impl Scene {
     }
 
     /// Once the job's end is recorded, the model receives no request for
-    /// the session the job started in: every request it answered since the
-    /// job was staged belongs to one of `later_turns`, the turns the row
-    /// itself sent the member afterwards. The row watches for [`WATCH`]
-    /// after the end before it reads the list.
-    fn no_model_request_follows(&self, running: &Running, later_turns: &[&str], after: &str) {
+    /// the session the job started in: the requests it answered since the
+    /// job was staged are exactly `later_turns`, one request for each turn
+    /// the row itself sent the member afterwards, and nothing else. A
+    /// request for the old session would keep the job's turn as its tag,
+    /// and one without a turn of the row's is listed too. The row watches
+    /// for [`WATCH`] after the end before it reads the list.
+    ///
+    /// On this tree nothing starts a run of a session at the end of its
+    /// background shell job, so no change of the archive step turns this
+    /// check red here. It pins what must hold once a job's end does start
+    /// a run of its origin session: an archived session gets none.
+    fn the_model_received_only(&self, running: &Running, later_turns: &[&str], after: &str) {
         std::thread::sleep(WATCH);
-        let unexpected: Vec<(Option<String>, String)> = self
-            .model
-            .requests_after(running.answered)
-            .into_iter()
-            .filter(|(turn, _)| {
-                !turn
-                    .as_deref()
-                    .is_some_and(|turn| later_turns.contains(&turn))
-            })
-            .collect();
-        assert!(
-            unexpected.is_empty(),
+        let received = self.model.requests_after(running.answered);
+        let turns: Vec<Option<&str>> = received.iter().map(|(turn, _)| turn.as_deref()).collect();
+        let stated: Vec<Option<&str>> = later_turns.iter().copied().map(Some).collect();
+        assert_eq!(
+            turns,
+            stated,
             "{after}: no model request follows for the session {} its job started in; the \
-             model answered (turn, role of the last message): {unexpected:?}\n{}",
+             model answered (turn, role of the last message): {received:?}\n{}",
             running.session,
             stderr_tail(&self.gateway.stderr)
         );
@@ -933,10 +992,14 @@ fn a_retired_members_background_shell_job_is_ended() {
     let retired = scene
         .gateway
         .done("meta/retire_member", json!({ "member_id": WORKER }));
+    assert!(
+        retired.get("identity_first").is_none(),
+        "the gateway retired a member of the mob's own plane, no long-term agent: {retired}"
+    );
 
     let after = format!("the member is retired ({retired})");
     scene.the_job_is_ended(&running, &after);
-    scene.no_model_request_follows(&running, &[], &after);
+    scene.the_model_received_only(&running, &[], &after);
 }
 
 /// The other side of a retirement: `meta/retire` of a long-term agent
@@ -953,13 +1016,10 @@ fn a_released_long_term_agent_keeps_its_session_and_its_background_shell_job() {
         .gateway
         .done("meta/retire", json!({ "identity": MEMBER }));
     scene.gateway.turn(LATER_TURN);
-    let status = scene
-        .gateway
-        .done("meta/status_identity", json!({ "identity": MEMBER }));
     assert_eq!(
-        status["session_id"],
-        json!(running.session),
-        "the released agent took its next turn on its own session: {status}"
+        scene.gateway.agent_session(),
+        running.session,
+        "the released agent took its next turn on its own session"
     );
 
     let after = format!("the long-term agent is released ({released})");
@@ -980,16 +1040,20 @@ fn a_member_respawned_onto_a_new_session_has_its_background_shell_job_ended() {
     let respawned = scene
         .gateway
         .done("meta/respawn_member", json!({ "member_id": WORKER }));
-    assert_ne!(
-        respawned["session_id"],
-        json!(running.session),
-        "the respawn starts the member on a new session: {respawned}"
+    assert!(
+        respawned.get("identity_first").is_none(),
+        "the gateway respawned a member of the mob's own plane, no long-term agent: {respawned}"
     );
 
     let after = format!("the member is respawned onto a new session ({respawned})");
     scene.the_job_is_ended(&running, &after);
     scene.gateway.worker_turn(LATER_TURN);
-    scene.no_model_request_follows(&running, &[LATER_TURN], &after);
+    assert_ne!(
+        scene.gateway.worker_session(),
+        running.session,
+        "the respawned member took its next turn on a new session"
+    );
+    scene.the_model_received_only(&running, &[LATER_TURN], &after);
 }
 
 /// The other side, so that the rows beside this one are not read as "every
@@ -1028,14 +1092,14 @@ fn a_reset_members_background_shell_job_is_ended() {
     let reset = scene
         .gateway
         .done("meta/reset", json!({ "identity": MEMBER }));
-    assert_ne!(
-        reset["session_id"],
-        json!(running.session),
-        "a reset starts the member on a new session: {reset}"
-    );
 
     let after = format!("the member is reset ({reset})");
     scene.the_job_is_ended(&running, &after);
     scene.gateway.turn(LATER_TURN);
-    scene.no_model_request_follows(&running, &[LATER_TURN], &after);
+    assert_ne!(
+        scene.gateway.agent_session(),
+        running.session,
+        "the reset member took its next turn on a new session"
+    );
+    scene.the_model_received_only(&running, &[LATER_TURN], &after);
 }

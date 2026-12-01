@@ -4,7 +4,7 @@ description: "JSON-RPC 2.0 protocol for Meta runtime operations: gating, memory,
 icon: "plug"
 ---
 
-*Mirrored from Meerkat Meta main at [0c705d060915](https://github.com/lukacf/meerkat/commit/0c705d0609159b4a4c20a9e5ed124a7605dde97a) on 2026-11-30; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [65053f15f451](https://github.com/lukacf/meerkat/commit/65053f15f4513aa8b4b432c03ba831506f2d4e36) on 2026-12-01; Meta version 0.9.19 at that commit.*
 
 Meta exposes its operational API over JSON-RPC 2.0. SDK gateways use JSON lines over stdio, while the embedded console uses `POST /console/rpc` for console-specific methods and explicitly implemented runtime operations. The HTTP dispatcher is not a general stdio passthrough; check `meta/capabilities` on the surface you use.
 
@@ -2183,12 +2183,12 @@ first limit. Four limits:
   owner is not read.
 - The refusal is this family's. A Rust host that calls Core's
   `archive_identity` or `remove_identity` itself is not refused, and there
-  the mobs the agent created are lost. When the agent is archived or
-  removed at the host's next start, each of those mobs is removed with its
-  store, and unarchiving the agent does not bring them back. When an
-  archived agent is unarchived and runs before that start, the mobs stay
-  hosted and the agent no longer manages them: it lists none of them, and
-  its calls on them are refused.
+  the mobs the agent created are lost. Once the agent is archived or
+  removed, each of those mobs is removed with its store at its next load,
+  at the latest the host's next start, and unarchiving the agent does not
+  bring them back. When an archived agent is unarchived and runs before
+  those loads, the mobs stay hosted and the agent no longer manages them:
+  it lists none of them, and its calls on them are refused.
 - The refusal answers an archive and a removal asked of this family, and a
   configured agent leaves another way. When the gateway applies a
   configuration that no longer lists the agent, at its start or at a
@@ -3545,6 +3545,20 @@ by the next list on that connection. Register the notice handler before the
 first list on a connection: with the released SDKs a `held` notice that
 arrives while no handler is set is not sent again on that connection; a list
 on a new connection notices the decision again.
+
+**Meta 0.9.19:** further facts of a list's notices. A notice whose write
+fails ends the notices of that list: the open decisions after it on the page
+get no notice in that list, and nothing is marked for them or for the
+decision whose notice was not written, so they are noticed again, by a later
+list if the connection still serves, otherwise on a new connection. Treat a
+second notice for a `decision_id` you have seen as the same decision,
+whether it is `held` or `presented`: a notice is written again after a write
+that failed, after a presentation that could not be recorded, and on a new
+connection, each time with a new `notice_id`. A `presented` notice whose
+presentation was recorded is not written again on that connection either:
+with the released SDKs one that arrives while no handler is set is not sent
+again there. On a candidate launch nothing is presented: a decision the
+stdio operator could otherwise decide is noticed `held`.
 
 **Development version:** the gateway also tells the stdio host of an open decision with a
 `meta/decisions/notice` notification, without being asked: when a decision
@@ -6679,6 +6693,40 @@ plain announcement, it is `on_unhandled` in
   [Mob announcement health](#mob-announcement-health)).
 - `report` is the default for plain announcements, as in 0.9.4. It only
   records and counts the outcome.
+
+An input bound by a run that resumed from its committed rounds after a
+restart is stored abandoned with the reason `resumed_run_failed` when the
+resumed run then fails in one of these ways: its dispatch was refused
+before the session's turn started, the executor answered an ordinary apply
+failure, the request was refused with nothing applied, or the runtime could
+not prepare its turn.
+Its receipt is the failed run's own (`abandoned_with_error`, with the run's
+failure). The public status of such
+an input reads `abandoned` and carries neither the reason nor the failure.
+The gateway that serves the member reads the stored reason and the receipt
+in its own process; for a member behind a peer gateway, that gateway
+answers them to the delivering gateway, which classifies the reading. A
+cancelled resumed run does not get this reason (its inputs end
+`cancelled`); neither does one whose failure the session service answers
+with a stop, nor one whose failure requires the runtime's teardown (the
+last two read from the source, not run). An item whose input carries the
+reason is held under `redeliver` and under `hold`, also with the receipt
+present. `cause` is then the receipt's completion type
+(`abandoned_with_error`), and `handling` does not name the reason; should
+the input have no receipt, `cause` is `resumed_run_failed`. The reason does
+not say that the turn did not run: the run had committed at least one round
+with the input before it failed, and what those rounds did is in the
+session's history. Under `report` the item is recorded and counted only.
+What the runtime does here is stated from the runtime's own tests and
+source; it has not been run end to end through a gateway.
+
+An input abandoned for a reason this Meta does not know, or ended with an
+outcome type it does not know, reads `unknown` whatever its receipt says of
+how the turn ended (completed or failed), and without a receipt: nothing of
+it is redelivered or held, and it never counts as handled. While its
+receipt waits on a callback, it reads `pending`. A receipt that says the
+outcome is unknown holds the item, whatever reason or outcome type stands
+beside it.
 
 An operator has two remedies for what a batch holds:
 

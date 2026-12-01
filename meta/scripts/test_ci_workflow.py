@@ -2504,6 +2504,96 @@ class CiWorkflowTests(unittest.TestCase):
             result = self.run_step(before["run"], env, empty)
         self.assertEqual((result.returncode, result.stdout), (0, ""))
 
+    def test_the_warm_cache_job_prints_the_cache_counters_after_its_compile(self):
+        """warm-cache compiles under a limit of its own, below the job's: a
+        step cut at the job's limit ends the job with no later step run. Its
+        last step then prints the compiler cache's counters, so a slow or cut
+        run says whether the cache served it. That step exists, it runs after
+        a failed or cut compile too, and it cannot fail the job: it carries
+        continue-on-error and its script exits 0 whatever it reads. The
+        counters are read once, as JSON into a file, never zeroed and never
+        in the text form, and no printed line holds the cache's location."""
+        job = load(CI_WORKFLOW)["jobs"]["warm-cache"]
+        steps = steps_of(job)
+        compile_name = "Compile Meta's production binaries and its no-default-features check"
+        counters_name = "Compiler cache counters, after the compile"
+        self.assertEqual([step.get("name") for step in steps][-2:], [compile_name, counters_name])
+        compile_step, counters = steps[-2], steps[-1]
+        # The compile keeps its two commands and its own exit, under a limit
+        # below the job's.
+        self.assertEqual(compile_step["run"].splitlines(), [
+            "./scripts/repo-cargo build -p meerkat-meta --bin meta_flow_editor --bin rpc_gateway",
+            "./scripts/repo-cargo check -p meerkat-meta --no-default-features",
+        ])
+        for key in ("continue-on-error", "if", "shell"):
+            self.assertNotIn(key, compile_step)
+        self.assertEqual((job["timeout-minutes"], compile_step["timeout-minutes"]), (90, 85))
+        self.assertLess(compile_step["timeout-minutes"], job["timeout-minutes"])
+        # After a failed or cut compile too, and never the job's failure.
+        self.assertEqual(counters["if"], "${{ always() }}")
+        self.assertIs(counters["continue-on-error"], True)
+        self.assertEqual(counters["shell"], "bash")
+        for key in ("uses", "env", "timeout-minutes"):
+            self.assertNotIn(key, counters)
+        script = counters["run"]
+        self.assertEqual(
+            script.splitlines()[0],
+            'sccache --show-stats --stats-format json > "${RUNNER_TEMP}/warm-cache-sccache-after.json" 2>/dev/null || true',
+        )
+        self.assertEqual(len(re.findall(r"\bsccache --", script)), 1)
+        for word in ("--zero-stats", "show-adv-stats", "cache_location", "Cache location", "basedirs"):
+            self.assertNotIn(word, script)
+
+        def scene(root: Path, answer: str | None, python: bool = True) -> tuple[dict, Path]:
+            temp, tools_dir = root / "temp", root / "bin"
+            for folder in (temp, tools_dir):
+                folder.mkdir()
+            if python:
+                (tools_dir / "python3").symlink_to(os.path.realpath(sys.executable))
+            if answer is not None:
+                reading = root / "sccache-answer.json"
+                reading.write_text(answer)
+                tool = tools_dir / "sccache"
+                tool.write_text(f'#!{shutil.which("bash")}\nprintf "%s\\n" "$(<"{reading}")"\n')
+                tool.chmod(0o755)
+            return {"RUNNER_TEMP": str(temp)}, tools_dir
+
+        unread = "warm-cache: compiler cache counters: unknown (the reading after the compile is missing or unreadable)\n"
+        cases = (
+            # A reading: the two lines of named counters, and the cache's
+            # location (which the reading holds) on neither.
+            (self.sccache_reading(410, 399, 5, 75.5, 41.5, {"crate-type": 3, "incremental": 1}, 6), True,
+             "warm-cache: compiler cache counters since its server started in this job: compile_requests=410 "
+             "requests_executed=404 cache_hits=399 cache_misses=5 cache_errors=0 cache_timeouts=0 "
+             "cache_read_errors=0 forced_recaches=0 cache_writes=0 cache_write_errors=0 compilations=5 "
+             "compile_fails=0 non_cacheable_compilations=0 requests_not_cacheable=4\n"
+             "warm-cache: compiler cache seconds: compiling=75.5 (5 compilations sccache ran) "
+             "cache_read_hits=41.5 (399 hits) cache_writes=0.0 (0 writes)\n"),
+            # No sccache on PATH, a reading that is no JSON, statistics that
+            # are no object: one line that says so.
+            (None, True, unread),
+            ("sccache: error: the server did not answer", True, unread),
+            (json.dumps({"stats": [1, 2]}), True, unread),
+            # Counters the reading does not hold are "unknown", each by name.
+            (json.dumps({"stats": {"cache_hits": {"counts": {"Rust": 3}}}}), True,
+             "warm-cache: compiler cache counters since its server started in this job: compile_requests=unknown "
+             "requests_executed=unknown cache_hits=3 cache_misses=unknown cache_errors=unknown "
+             "cache_timeouts=unknown cache_read_errors=unknown forced_recaches=unknown cache_writes=unknown "
+             "cache_write_errors=unknown compilations=unknown compile_fails=unknown "
+             "non_cacheable_compilations=unknown requests_not_cacheable=unknown\n"
+             "warm-cache: compiler cache seconds: compiling=unknown (unknown compilations sccache ran) "
+             "cache_read_hits=unknown (3 hits) cache_writes=unknown (unknown writes)\n"),
+            # No Python either: one line.
+            (None, False, "warm-cache: compiler cache counters: unknown (the report script did not run)\n"),
+        )
+        for answer, python, expected in cases:
+            with self.subTest(expected=expected[:80]), tempfile.TemporaryDirectory() as root:
+                env, tools_dir = scene(Path(root), answer, python)
+                result = self.run_step(script, env, tools_dir)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, expected)
+                self.assertNotIn(FIXTURE_LOCATION_NAME, result.stdout + result.stderr)
+
     def test_gate_requires_every_job_it_lists(self):
         """A job absent from `gate` can fail without failing the check suite.
 

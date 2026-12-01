@@ -25,8 +25,8 @@ pub enum LiveDurableSourceObservation {
     /// row.
     ///
     /// A retired mob member's session reads as archived too: its retirement
-    /// archives its session. The mobs an archived session owns end with it, at
-    /// the next start of the host.
+    /// archives its session. The mobs that session owns end with it: each at
+    /// its next load, at the latest the next start of the host.
     Archived,
     /// No current durable session authority exists for the session.
     Absent,

@@ -370,7 +370,12 @@ pub trait WorkGraphStore: Send + Sync {
     ///   machine has an arm for it, a started one included, and is never
     ///   moved forward: a turn is owed for it. Two writers of one item may
     ///   so owe each other a turn after each one's write. What the store
-    ///   cannot prove stays owed.
+    ///   cannot prove stays owed. A pause stops starts and nothing else:
+    ///   on a paused binding the mark is still taken wherever a stored
+    ///   mark is what owes the turn (a started record, a record whose
+    ///   start ended incomplete, a record that stands at a revision while
+    ///   an incomplete end stands unacknowledged), and the turn starts
+    ///   after the resume.
     ///
     /// A mark records that another wrote. It gives nobody a right to act
     /// and proves nothing about who is entitled when a turn is later

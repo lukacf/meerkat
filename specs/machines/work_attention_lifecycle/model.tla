@@ -2301,6 +2301,59 @@ TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped(item_revision, offered_s
     /\ UnchangedFrame_9398de72123106c1
 
 
+MarkAnothersWriteWhileStartedPaused(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target) ==
+    /\ phase = "Paused"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= item_revision)
+    /\ (revision = expected_revision)
+    /\ (weighing_record = "Started")
+    /\ (written_by = "AnotherThanAPursuer")
+    /\ (writer_is_the_bindings_target = FALSE)
+    /\ (item_revision > weighed_item_revision)
+    /\ (item_revision > marked_item_revision)
+    /\ (item_revision > own_writes_through_item_revision)
+    /\ phase' = "Paused"
+    /\ model_step_count' = model_step_count + 1
+    /\ marked_item_revision' = item_revision
+    /\ UnchangedFrame_e4a2eb892e3fa49b
+
+
+MarkAnothersWriteAfterIncompleteEndPaused(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target) ==
+    /\ phase = "Paused"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= item_revision)
+    /\ (revision = expected_revision)
+    /\ (weighing_record = "EndedIncomplete")
+    /\ (written_by = "AnotherThanAPursuer")
+    /\ (writer_is_the_bindings_target = FALSE)
+    /\ (item_revision > weighed_item_revision)
+    /\ (item_revision > marked_item_revision)
+    /\ phase' = "Paused"
+    /\ model_step_count' = model_step_count + 1
+    /\ marked_item_revision' = item_revision
+    /\ UnchangedFrame_e4a2eb892e3fa49b
+
+
+MarkAnothersWriteWhileTheMarkerStandsPaused(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target) ==
+    /\ phase = "Paused"
+    /\ (record_epoch = ledger_epoch)
+    /\ (record_names_binding = TRUE)
+    /\ (weighed_item_revision <= item_revision)
+    /\ (revision = expected_revision)
+    /\ (IF (weighing_record = "Baselined") THEN TRUE ELSE (weighing_record = "Weighed"))
+    /\ (incomplete_end_starts # 0)
+    /\ (written_by = "AnotherThanAPursuer")
+    /\ (writer_is_the_bindings_target = FALSE)
+    /\ (item_revision > weighed_item_revision)
+    /\ (item_revision > marked_item_revision)
+    /\ phase' = "Paused"
+    /\ model_step_count' = model_step_count + 1
+    /\ marked_item_revision' = item_revision
+    /\ UnchangedFrame_e4a2eb892e3fa49b
+
+
 Next ==
     \/ (phase = "Active") /\ \E expected_revision \in {revision} : \E until_utc_ms \in OptionU64Values : PauseActive(expected_revision, until_utc_ms)
     \/ (phase = "Paused") /\ \E expected_revision \in {revision} : \E until_utc_ms \in OptionU64Values : PausePaused(expected_revision, until_utc_ms)
@@ -2433,6 +2486,9 @@ Next ==
     \/ (phase = "Paused") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E weighed_through_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, TRUE, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Superseded") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E weighed_through_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, TRUE, record_epoch, ledger_epoch, TRUE)
     \/ (phase = "Stopped") /\ \E item_revision \in 0..2 : \E offered_starts \in 0..2 : \E observed_item_revision \in 0..2 : \E weighed_through_item_revision \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped(item_revision, offered_starts, observed_item_revision, weighed_through_item_revision, TRUE, record_epoch, ledger_epoch, TRUE)
+    \/ (phase = "Paused") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E written_by \in AttentionWriteAttributionValues : MarkAnothersWriteWhileStartedPaused(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, TRUE, written_by, FALSE)
+    \/ (phase = "Paused") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E written_by \in AttentionWriteAttributionValues : MarkAnothersWriteAfterIncompleteEndPaused(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, TRUE, written_by, FALSE)
+    \/ (phase = "Paused") /\ \E expected_revision \in {revision} : \E item_revision \in 0..2 : \E claimed_at_utc_ms \in 0..2 : \E lease_expires_at_utc_ms \in 0..2 : \E now_utc_ms \in 0..2 : \E record_epoch \in 0..2 : \E ledger_epoch \in 0..2 : \E written_by \in AttentionWriteAttributionValues : MarkAnothersWriteWhileTheMarkerStandsPaused(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, TRUE, written_by, FALSE)
     \/ TerminalStutter
 
 live_has_no_terminal_time == (IF ((phase # "Active") /\ (phase # "Paused")) THEN TRUE ELSE (terminal_at_utc_ms = None))

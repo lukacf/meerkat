@@ -409,6 +409,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `MarkAnothersWriteWhileStartedPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `MarkAnothersWriteAfterIncompleteEndPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `MarkAnothersWriteWhileTheMarkerStandsPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 
 ### Effects
 - `AttentionPaused`

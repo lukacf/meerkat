@@ -4144,7 +4144,7 @@ machine! {
             to Active
             emit AttentionWeighingRecorded {
                 record: AttentionWeighingRecord::Started,
-                item_revision: written_item_revision
+                item_revision: self.weighed_item_revision
             }
         }
 
@@ -4157,7 +4157,9 @@ machine! {
         // cleared. An item that reads behind what the store recorded (a
         // store put back to an earlier copy) completes nothing: no
         // completion leaves a record ahead of its item, and the record
-        // then waits, started, for a reconciliation.
+        // then waits, started, for a reconciliation. The effect names the
+        // revision the record is left at, as every weighing effect does:
+        // it is read after the update.
         transition TurnCompletedOverItsOwnWrites {
             per_phase [Active, Paused, Superseded, Stopped]
             on input RecordAttentionTurnCompleted {
@@ -4199,7 +4201,7 @@ machine! {
             to Active
             emit AttentionWeighingRecorded {
                 record: AttentionWeighingRecord::Weighed,
-                item_revision: item_revision
+                item_revision: self.weighed_item_revision
             }
         }
 
@@ -4247,8 +4249,149 @@ machine! {
             to Active
             emit AttentionWeighingRecorded {
                 record: AttentionWeighingRecord::Weighed,
-                item_revision: item_revision
+                item_revision: self.weighed_item_revision
             }
+        }
+
+        // --- The mark of another's write on a paused binding ---
+        //
+        // A pause stops starts; it does not make another's write unowed.
+        // Wherever a stored mark is what owes the turn (a started record,
+        // a record whose start ended incomplete, a record that stands at a
+        // revision while an incomplete end stands unacknowledged), the
+        // mark of a write by a named writer other than the binding's
+        // target is taken on a paused binding too, with the same guards as
+        // on an active one: it names its writer, the store's comparison
+        // says the writer is not the target, and it is taken only past the
+        // revision the record stands at, past the mark that stands and, on
+        // a started record, past what the store recorded of the turn's own
+        // writes. It keeps the record's state and the binding paused, and
+        // nothing starts on it: no start has an arm for a paused binding,
+        // so the mark waits for the resume. The unweighed mark is not
+        // taken on a paused binding: it stores no mark, and a record that
+        // stands at a revision owes its turn after the resume by standing
+        // behind the item.
+        transition MarkAnothersWriteWhileStartedPaused {
+            on input MarkAttentionUnweighed {
+                expected_revision,
+                item_revision,
+                claimed_at_utc_ms,
+                lease_expires_at_utc_ms,
+                now_utc_ms,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding,
+                written_by,
+                writer_is_the_bindings_target
+            }
+            guard "paused" { self.lifecycle_phase == Phase::Paused }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "started" { self.weighing_record == AttentionWeighingRecord::Started }
+            guard "the_write_is_positively_anothers" {
+                written_by == AttentionWriteAttribution::AnotherThanAPursuer
+            }
+            guard "the_writer_is_not_the_bindings_target" {
+                writer_is_the_bindings_target == false
+            }
+            guard "the_write_is_past_the_started_revision" {
+                item_revision > self.weighed_item_revision
+            }
+            guard "the_mark_is_never_lowered" { item_revision > self.marked_item_revision }
+            guard "the_write_is_past_the_turns_own_recorded_writes" {
+                item_revision > self.own_writes_through_item_revision
+            }
+            update {
+                self.marked_item_revision = item_revision;
+            }
+            to Paused
+            emit AttentionAnothersWriteMarked { item_revision: item_revision }
+        }
+
+        transition MarkAnothersWriteAfterIncompleteEndPaused {
+            on input MarkAttentionUnweighed {
+                expected_revision,
+                item_revision,
+                claimed_at_utc_ms,
+                lease_expires_at_utc_ms,
+                now_utc_ms,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding,
+                written_by,
+                writer_is_the_bindings_target
+            }
+            guard "paused" { self.lifecycle_phase == Phase::Paused }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "ended_incomplete" {
+                self.weighing_record == AttentionWeighingRecord::EndedIncomplete
+            }
+            guard "the_write_is_positively_anothers" {
+                written_by == AttentionWriteAttribution::AnotherThanAPursuer
+            }
+            guard "the_writer_is_not_the_bindings_target" {
+                writer_is_the_bindings_target == false
+            }
+            guard "the_write_is_past_the_started_revision" {
+                item_revision > self.weighed_item_revision
+            }
+            guard "the_mark_is_never_lowered" { item_revision > self.marked_item_revision }
+            update {
+                self.marked_item_revision = item_revision;
+            }
+            to Paused
+            emit AttentionAnothersWriteMarked { item_revision: item_revision }
+        }
+
+        transition MarkAnothersWriteWhileTheMarkerStandsPaused {
+            on input MarkAttentionUnweighed {
+                expected_revision,
+                item_revision,
+                claimed_at_utc_ms,
+                lease_expires_at_utc_ms,
+                now_utc_ms,
+                record_epoch,
+                ledger_epoch,
+                record_names_binding,
+                written_by,
+                writer_is_the_bindings_target
+            }
+            guard "paused" { self.lifecycle_phase == Phase::Paused }
+            guard "record_epoch_current" { record_epoch == ledger_epoch }
+            guard "record_names_this_binding" { record_names_binding == true }
+            guard "record_not_ahead_of_the_item" {
+                self.weighed_item_revision <= item_revision
+            }
+            guard "revision_current" { self.revision == expected_revision }
+            guard "stands_at_a_revision" {
+                self.weighing_record == AttentionWeighingRecord::Baselined
+                    || self.weighing_record == AttentionWeighingRecord::Weighed
+            }
+            guard "an_incomplete_end_stands_unacknowledged" { self.incomplete_end_starts != 0 }
+            guard "the_write_is_positively_anothers" {
+                written_by == AttentionWriteAttribution::AnotherThanAPursuer
+            }
+            guard "the_writer_is_not_the_bindings_target" {
+                writer_is_the_bindings_target == false
+            }
+            guard "the_write_is_past_the_revision_the_record_stands_at" {
+                item_revision > self.weighed_item_revision
+            }
+            guard "the_mark_is_never_lowered" { item_revision > self.marked_item_revision }
+            update {
+                self.marked_item_revision = item_revision;
+            }
+            to Paused
+            emit AttentionAnothersWriteMarked { item_revision: item_revision }
         }
     }
 }

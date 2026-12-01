@@ -3840,6 +3840,9 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused",
                             "TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded",
                             "TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped",
+                            "MarkAnothersWriteWhileStartedPaused",
+                            "MarkAnothersWriteAfterIncompleteEndPaused",
+                            "MarkAnothersWriteWhileTheMarkerStandsPaused",
                         ])
                         .effects(&[
                             "AttentionWeighingClassified",
@@ -4010,6 +4013,9 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused",
                             "TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded",
                             "TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped",
+                            "MarkAnothersWriteWhileStartedPaused",
+                            "MarkAnothersWriteAfterIncompleteEndPaused",
+                            "MarkAnothersWriteWhileTheMarkerStandsPaused",
                         ])
                         .effects(&[
                             "AttentionWeighingClassified",

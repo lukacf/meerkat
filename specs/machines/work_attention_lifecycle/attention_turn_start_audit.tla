@@ -297,7 +297,8 @@
 \*     the marker; with no mark it settles the record at the item's
 \*     revision; with a mark it keeps the mark and leaves the record behind
 \*     it, so that write still owes its one turn.
-\*   AuditAMarkOfAnothersWriteKeepsTheRecord: such a mark is taken on a
+\*   AuditAMarkOfAnothersWriteKeepsTheRecord: such a mark is taken, in an
+\*     Active or a Paused binding that stays in its phase, on a
 \*     trusted record at Started or ended incomplete, or under the marker
 \*     on a record that stands at a revision; at the item's revision, past
 \*     the record's, past the mark that stands and past the own writes the
@@ -660,6 +661,12 @@ AuditMark ==
                \/ MarkAnothersWriteAfterIncompleteEnd(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
                  audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
                \/ MarkAnothersWriteWhileTheMarkerStands(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+                 audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
+               \/ MarkAnothersWriteWhileStartedPaused(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+                 audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
+               \/ MarkAnothersWriteAfterIncompleteEndPaused(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+                 audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
+               \/ MarkAnothersWriteWhileTheMarkerStandsPaused(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
                  audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
             \* The audit keeps a mark only when it names a writer that is
             \* not the binding's target.
@@ -1632,8 +1639,11 @@ AuditMarkerChangesOnlyByItsEndOrItsAcknowledgment ==
 \* A mark of another's write is taken only on a trusted record at "started"
 \* or "ended incomplete", or on a record that stands at a revision while an
 \* incomplete end stands unacknowledged; at the item's revision, past the
-\* revision the record stands at and past the mark that stands; and it
-\* changes nothing else of the record. It is cleared only by an ordinary
+\* revision the record stands at, past the mark that stands and past the
+\* own writes the store recorded for a started turn; and it
+\* changes nothing else of the record. It is taken in an Active binding and
+\* in a Paused one (a pause stops starts, not what another's write owes),
+\* and in no other. It is cleared only by an ordinary
 \* start, by the end of a start (its completion, its withdrawal, an end),
 \* by a reconciliation or by the unweighed mark.
 AuditAMarkOfAnothersWriteKeepsTheRecord ==
@@ -1648,6 +1658,8 @@ AuditAMarkOfAnothersWriteKeepsTheRecord ==
          \/ /\ \/ weighing_record \in {"Started", "EndedIncomplete"}
                \/ (AuditUnderTheMarker /\ weighing_record \in {"Baselined", "Weighed"})
             /\ AuditRecordTrusted
+            /\ phase \in {"Active", "Paused"}
+            /\ phase' = phase
             /\ marked_item_revision' = audit_item_revision
             /\ marked_item_revision' > marked_item_revision
             /\ marked_item_revision' > weighed_item_revision
@@ -2282,6 +2294,38 @@ AuditWitnessACompletionOverItsOwnWritesKeepsAnothersMark ==
 
 NotAuditWitnessPursuerWriteMovesOneRevisionAtATime ==
     ~AuditWitnessPursuerWriteMovesOneRevisionAtATime
+\* A pause stops starts, not what another's write owes: on a paused binding
+\* the mark of a named writer other than the target is enabled on a started
+\* record, on a record whose start ended incomplete, and on a record that
+\* stands at a revision under the marker, and no start is enabled there.
+\* The witnesses are the arms' enabledness: the state a mark leaves is also
+\* the state of a mark taken before the pause.
+AuditMarkOfAnotherEnabledWhilePaused ==
+    \/ ENABLED MarkAnothersWriteWhileStartedPaused(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, "AnotherThanAPursuer", FALSE)
+    \/ ENABLED MarkAnothersWriteAfterIncompleteEndPaused(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, "AnotherThanAPursuer", FALSE)
+    \/ ENABLED MarkAnothersWriteWhileTheMarkerStandsPaused(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, "AnotherThanAPursuer", FALSE)
+AuditWitnessPausedStartedRecordTakesAnothersMark ==
+    /\ phase = "Paused"
+    /\ weighing_record = "Started"
+    /\ AuditMarkOfAnotherEnabledWhilePaused
+    /\ \A continuity \in AuditContinuities : ~AuditSomeStartEnabledWith(continuity)
+AuditWitnessPausedEndedRecordTakesAnothersMark ==
+    /\ phase = "Paused"
+    /\ weighing_record = "EndedIncomplete"
+    /\ AuditMarkOfAnotherEnabledWhilePaused
+    /\ \A continuity \in AuditContinuities : ~AuditSomeStartEnabledWith(continuity)
+AuditWitnessPausedRecordUnderTheMarkerTakesAnothersMark ==
+    /\ phase = "Paused"
+    /\ weighing_record \in {"Baselined", "Weighed"}
+    /\ AuditUnderTheMarker
+    /\ AuditMarkOfAnotherEnabledWhilePaused
+    /\ \A continuity \in AuditContinuities : ~AuditSomeStartEnabledWith(continuity)
+NotAuditWitnessPausedStartedRecordTakesAnothersMark ==
+    ~AuditWitnessPausedStartedRecordTakesAnothersMark
+NotAuditWitnessPausedEndedRecordTakesAnothersMark ==
+    ~AuditWitnessPausedEndedRecordTakesAnothersMark
+NotAuditWitnessPausedRecordUnderTheMarkerTakesAnothersMark ==
+    ~AuditWitnessPausedRecordUnderTheMarkerTakesAnothersMark
 NotAuditWitnessStartedRecordTakesItsOwnWriteOnlyInAChain ==
     ~AuditWitnessStartedRecordTakesItsOwnWriteOnlyInAChain
 NotAuditWitnessStartedRecordTakesNoOwnWritePastAnothersMark ==

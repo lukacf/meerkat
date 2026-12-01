@@ -66,7 +66,7 @@ them.
     `AttentionAttemptClassified`, `AttentionContinuityObserved`,
     `AttentionAnothersWriteMarked`, `AttentionIncompleteEndAcknowledged` and
     `AttentionIncompleteEndAcknowledgmentDeferred`.
-  - `meerkat-machine-kernels` adds 115 variants to
+  - `meerkat-machine-kernels` adds 118 variants to
     `generated::work_attention_lifecycle::TransitionId`:
     `ClassifyWeighingOptedOut`, `ClassifyWeighingContinuityNotCarried`,
     `ClassifyWeighingNoRecord`, `ClassifyWeighingUntrusted`,
@@ -141,8 +141,11 @@ them.
     `TurnCompletedOverItsOwnWritesStopped`,
     `TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive`,
     `TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused`,
-    `TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded` and
-    `TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped`.
+    `TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded`,
+    `TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped`,
+    `MarkAnothersWriteWhileStartedPaused`,
+    `MarkAnothersWriteAfterIncompleteEndPaused` and
+    `MarkAnothersWriteWhileTheMarkerStandsPaused`.
   - `meerkat-machine-schema`: in `catalog::dsl::work_attention_lifecycle`,
     `WorkAttentionLifecycleMachineState` gains the same ten fields,
     `WorkAttentionLifecycleInput` and `WorkAttentionLifecycleInputVariant` the
@@ -234,7 +237,10 @@ them.
   member with no binding of the item, the host's operator), so another
   binding's record takes the mark of another's write, a started one
   included, and a turn is owed for it; two writers of one item may so owe
-  each other a turn after each one's write. A mark records that another
+  each other a turn after each one's write. A pause stops turn starts and
+  nothing else: on a paused binding another's named write is still marked
+  wherever a stored mark is what owes the turn, and the turn starts after
+  the resume. A mark records that another
   wrote: it gives no binding a right to act and proves nothing about who
   is entitled when a turn is later asked for. The error has three
   variants: `Write(WorkGraphError)`, the write's own refusal or a storage

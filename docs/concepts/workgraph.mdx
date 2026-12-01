@@ -271,7 +271,11 @@ A write that names its writer does three things to the records of the item:
   another's write, a started one included, and is never moved forward: a
   turn is owed for it. Two writers of one item may so owe each other a
   turn after each one's write. Whatever the store cannot prove stays "one
-  more turn is owed".
+  more turn is owed". A pause stops turn starts and nothing else: while a
+  binding is paused, another's named write is still marked on its record
+  wherever a stored mark is what owes the turn (a started record, a record
+  whose turn ended incomplete, a record under an unacknowledged incomplete
+  end), and the turn starts after the resume.
 
 A mark records that another wrote, and nothing more. It gives no binding
 a right to act, and it is no proof that a pursuer is still entitled when

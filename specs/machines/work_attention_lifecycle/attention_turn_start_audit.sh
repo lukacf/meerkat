@@ -115,7 +115,7 @@ deep_witnesses=" StartWithdrawnWhilePausedIsPutBackWithoutItsMark "
 # defect refused under it are found and refused in the whole space; with
 # one worker and without it the deepest of these runs took longer than the
 # per-run cap.
-narrow_runs=" witness-StartOverABaselineUnderTheMarker witness-WithdrawnStartIsPutBackWithItsMark witness-WithdrawnStartIsPutBackWithoutItsMark witness-NeverStagedEndIsPutBackWithItsMark witness-SecondIncompleteEndClearsItsOwnMark witness-KeptMarkOwesOneTurn witness-AcknowledgmentDeferredBesideALaterStart witness-NamedWriteDuringTheLaterStartIsKeptByItsCompletion witness-StartWithdrawnWhilePausedIsPutBackWithoutItsMark mutant-start_under_the_marker_clears_its_mark mutant-kept_mark_owes_a_second_turn mutant-acknowledgment_beside_an_outstanding_start mutant-withdrawal_without_its_claim_keeps_the_mark mutant-never_staged_end_without_its_claim_keeps_the_mark mutant-withdrawal_puts_the_mark_back_without_asking_the_claim mutant-withdrawal_under_the_marker_leaves_never_weighed mutant-second_incomplete_end_keeps_its_own_mark "
+narrow_runs=" witness-StartOverABaselineUnderTheMarker witness-WithdrawnStartIsPutBackWithItsMark witness-WithdrawnStartIsPutBackWithoutItsMark witness-NeverStagedEndIsPutBackWithItsMark witness-SecondIncompleteEndClearsItsOwnMark witness-KeptMarkOwesOneTurn witness-AcknowledgmentDeferredBesideALaterStart witness-NamedWriteDuringTheLaterStartIsKeptByItsCompletion witness-StartWithdrawnWhilePausedIsPutBackWithoutItsMark mutant-start_under_the_marker_clears_its_mark mutant-kept_mark_owes_a_second_turn mutant-acknowledgment_beside_an_outstanding_start mutant-withdrawal_without_its_claim_keeps_the_mark mutant-never_staged_end_without_its_claim_keeps_the_mark mutant-withdrawal_puts_the_mark_back_without_asking_the_claim mutant-withdrawal_under_the_marker_leaves_never_weighed mutant-second_incomplete_end_keeps_its_own_mark witness-PausedEndedRecordTakesAnothersMark witness-PausedRecordUnderTheMarkerTakesAnothersMark mutant-unnamed_mark_on_a_paused_ended_record mutant-mark_naming_the_target_on_a_paused_ended_record mutant-unnamed_mark_on_a_paused_record_under_the_marker mutant-mark_naming_the_target_on_a_paused_record_under_the_marker "
 # usage: narrow_cfg <run name> <cfg>; adds the quiet world to the
 # constraints of a run listed in narrow_runs
 narrow_cfg() {
@@ -219,6 +219,8 @@ arms = [
     "TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused",
     "TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded",
     "TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped",
+    "MarkAnothersWriteWhileStartedPaused", "MarkAnothersWriteAfterIncompleteEndPaused",
+    "MarkAnothersWriteWhileTheMarkerStandsPaused",
 ]
 for arm in arms:
     count = text.count("\n" + arm + "(")
@@ -478,6 +480,8 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   PursuerWriteMovesOneRevisionAtATime StartedRecordTakesItsOwnWriteOnlyInAChain \
   StartedRecordTakesNoOwnWritePastAnothersMark \
   ACompletionKeepsAnothersMarkWithNoMarker ACompletionOverItsOwnWritesKeepsAnothersMark \
+  PausedStartedRecordTakesAnothersMark PausedEndedRecordTakesAnothersMark \
+  PausedRecordUnderTheMarkerTakesAnothersMark \
   CreationByAnotherStartsWithNoSecondWrite \
   ReplacementOfABindingBehindItsItemByWhoMadeIt \
   EndedIncompleteStartsNothing EndThatStagedNothingIsOwedAgain \
@@ -675,6 +679,24 @@ replace_arm_line(
     whole_line=True,
 )
 PY
+  # The completions that keep another's mark, clearing it all the same.
+  for pair in keeping_completion:TurnCompletedKeepingAnothersMarkActive \
+    keeping_completion_over_own_writes:TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive; do
+    export AUDIT_DEFECT_ARM="${pair##*:}"
+    mutate "${pair%%:*}_clears_the_mark" AuditACompletionKeepsAMarkPastItsStart \
+      "Action property AuditACompletionKeepsAMarkPastItsStart" <<'PY'
+arm = os.environ["AUDIT_DEFECT_ARM"]
+frame, variables = frame_variables(arm)
+assert "marked_item_revision" in variables, f"the arm's frame does not hold the mark: {variables}"
+kept = ", ".join(variable for variable in variables if variable != "marked_item_revision")
+replace_arm_line(
+    arm,
+    frame,
+    "    /\\ marked_item_revision' = 0\n    /\\ UNCHANGED << " + kept + " >>",
+    whole_line=True,
+)
+PY
+  done
 
   # The write of the binding's own target on a record that stands at a
   # revision: one that passes over a revision, one that weighs past the
@@ -1481,6 +1503,33 @@ replace_arm_line(
     whole_line=True,
 )
 PY
+
+  # The same two defects on each arm that takes the mark on a PAUSED
+  # binding: a mark that names nobody, and a mark that names the binding's
+  # own target, stored all the same.
+  for pair in started_record:MarkAnothersWriteWhileStartedPaused \
+    ended_record:MarkAnothersWriteAfterIncompleteEndPaused \
+    record_under_the_marker:MarkAnothersWriteWhileTheMarkerStandsPaused; do
+    export AUDIT_DEFECT_ARM="${pair##*:}"
+    mutate "unnamed_mark_on_a_paused_${pair%%:*}" AuditAStandingMarkIsANamedOne \
+      "Invariant AuditAStandingMarkIsANamedOne" <<'PY'
+replace_arm_line(
+    os.environ["AUDIT_DEFECT_ARM"],
+    '    /\\ (written_by = "AnotherThanAPursuer")',
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+    mutate "mark_naming_the_target_on_a_paused_${pair%%:*}" AuditAStandingMarkIsANamedOne \
+      "Invariant AuditAStandingMarkIsANamedOne" <<'PY'
+replace_arm_line(
+    os.environ["AUDIT_DEFECT_ARM"],
+    "    /\\ (writer_is_the_bindings_target = FALSE)",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+  done
 
   # The ordinary verdict, the first start, the unweighed mark and a
   # pursuer's write taken under the marker.

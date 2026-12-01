@@ -11532,7 +11532,7 @@ attention_WeighPursuerWriteStartedActive(arg_expected_revision, arg_item_revisio
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> packet.payload.written_item_revision, record |-> "Started"], effect_id |-> (model_step_count + 1), source_transition |-> "WeighPursuerWriteStartedActive"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> attention_weighed_item_revision, record |-> "Started"], effect_id |-> (model_step_count + 1), source_transition |-> "WeighPursuerWriteStartedActive"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "WeighPursuerWriteStartedActive", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11563,7 +11563,7 @@ attention_WeighPursuerWriteStartedPaused(arg_expected_revision, arg_item_revisio
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> packet.payload.written_item_revision, record |-> "Started"], effect_id |-> (model_step_count + 1), source_transition |-> "WeighPursuerWriteStartedPaused"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> attention_weighed_item_revision, record |-> "Started"], effect_id |-> (model_step_count + 1), source_transition |-> "WeighPursuerWriteStartedPaused"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "WeighPursuerWriteStartedPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11604,7 +11604,7 @@ attention_TurnCompletedOverItsOwnWritesActive(arg_item_revision, arg_offered_sta
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> packet.payload.item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesActive"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> attention_own_writes_through_item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesActive"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "TurnCompletedOverItsOwnWritesActive", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11645,7 +11645,7 @@ attention_TurnCompletedOverItsOwnWritesPaused(arg_item_revision, arg_offered_sta
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> packet.payload.item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesPaused"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> attention_own_writes_through_item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesPaused"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "TurnCompletedOverItsOwnWritesPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11686,7 +11686,7 @@ attention_TurnCompletedOverItsOwnWritesSuperseded(arg_item_revision, arg_offered
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> packet.payload.item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesSuperseded"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> attention_own_writes_through_item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesSuperseded"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "TurnCompletedOverItsOwnWritesSuperseded", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Superseded"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11727,7 +11727,7 @@ attention_TurnCompletedOverItsOwnWritesStopped(arg_item_revision, arg_offered_st
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> packet.payload.item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesStopped"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> attention_own_writes_through_item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesStopped"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "TurnCompletedOverItsOwnWritesStopped", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Stopped"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11767,7 +11767,7 @@ attention_TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive(arg_item_revisi
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> packet.payload.item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> attention_own_writes_through_item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Active"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11807,7 +11807,7 @@ attention_TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused(arg_item_revisi
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> packet.payload.item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> attention_own_writes_through_item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11847,7 +11847,7 @@ attention_TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded(arg_item_re
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> packet.payload.item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> attention_own_writes_through_item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Superseded"]}
        /\ model_step_count' = model_step_count + 1
 
@@ -11887,8 +11887,121 @@ attention_TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped(arg_item_revis
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> packet.payload.item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionWeighingRecorded", payload |-> [item_revision |-> attention_own_writes_through_item_revision, record |-> "Weighed"], effect_id |-> (model_step_count + 1), source_transition |-> "TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Stopped"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_MarkAnothersWriteWhileStartedPaused(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding, arg_written_by, arg_writer_is_the_bindings_target) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "MarkAttentionUnweighed"
+       /\ packet.payload.expected_revision = arg_expected_revision
+       /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.record_epoch = arg_record_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.record_names_binding = arg_record_names_binding
+       /\ packet.payload.written_by = arg_written_by
+       /\ packet.payload.writer_is_the_bindings_target = arg_writer_is_the_bindings_target
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Paused"
+       /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
+       /\ (packet.payload.record_names_binding = TRUE)
+       /\ (attention_weighed_item_revision <= packet.payload.item_revision)
+       /\ (attention_revision = packet.payload.expected_revision)
+       /\ (attention_weighing_record = "Started")
+       /\ (packet.payload.written_by = "AnotherThanAPursuer")
+       /\ (packet.payload.writer_is_the_bindings_target = FALSE)
+       /\ (packet.payload.item_revision > attention_weighed_item_revision)
+       /\ (packet.payload.item_revision > attention_marked_item_revision)
+       /\ (packet.payload.item_revision > attention_own_writes_through_item_revision)
+       /\ attention_phase' = "Paused"
+       /\ attention_marked_item_revision' = packet.payload.item_revision
+       /\ UnchangedFrame_92e0e9177f1db952
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionAnothersWriteMarked", payload |-> [item_revision |-> packet.payload.item_revision], effect_id |-> (model_step_count + 1), source_transition |-> "MarkAnothersWriteWhileStartedPaused"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "MarkAnothersWriteWhileStartedPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_MarkAnothersWriteAfterIncompleteEndPaused(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding, arg_written_by, arg_writer_is_the_bindings_target) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "MarkAttentionUnweighed"
+       /\ packet.payload.expected_revision = arg_expected_revision
+       /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.record_epoch = arg_record_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.record_names_binding = arg_record_names_binding
+       /\ packet.payload.written_by = arg_written_by
+       /\ packet.payload.writer_is_the_bindings_target = arg_writer_is_the_bindings_target
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Paused"
+       /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
+       /\ (packet.payload.record_names_binding = TRUE)
+       /\ (attention_weighed_item_revision <= packet.payload.item_revision)
+       /\ (attention_revision = packet.payload.expected_revision)
+       /\ (attention_weighing_record = "EndedIncomplete")
+       /\ (packet.payload.written_by = "AnotherThanAPursuer")
+       /\ (packet.payload.writer_is_the_bindings_target = FALSE)
+       /\ (packet.payload.item_revision > attention_weighed_item_revision)
+       /\ (packet.payload.item_revision > attention_marked_item_revision)
+       /\ attention_phase' = "Paused"
+       /\ attention_marked_item_revision' = packet.payload.item_revision
+       /\ UnchangedFrame_92e0e9177f1db952
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionAnothersWriteMarked", payload |-> [item_revision |-> packet.payload.item_revision], effect_id |-> (model_step_count + 1), source_transition |-> "MarkAnothersWriteAfterIncompleteEndPaused"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "MarkAnothersWriteAfterIncompleteEndPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+attention_MarkAnothersWriteWhileTheMarkerStandsPaused(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_record_epoch, arg_ledger_epoch, arg_record_names_binding, arg_written_by, arg_writer_is_the_bindings_target) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "attention"
+       /\ packet.variant = "MarkAttentionUnweighed"
+       /\ packet.payload.expected_revision = arg_expected_revision
+       /\ packet.payload.item_revision = arg_item_revision
+       /\ packet.payload.claimed_at_utc_ms = arg_claimed_at_utc_ms
+       /\ packet.payload.lease_expires_at_utc_ms = arg_lease_expires_at_utc_ms
+       /\ packet.payload.now_utc_ms = arg_now_utc_ms
+       /\ packet.payload.record_epoch = arg_record_epoch
+       /\ packet.payload.ledger_epoch = arg_ledger_epoch
+       /\ packet.payload.record_names_binding = arg_record_names_binding
+       /\ packet.payload.written_by = arg_written_by
+       /\ packet.payload.writer_is_the_bindings_target = arg_writer_is_the_bindings_target
+       /\ ~HigherPriorityReady("attention_authority")
+       /\ attention_phase = "Paused"
+       /\ (packet.payload.record_epoch = packet.payload.ledger_epoch)
+       /\ (packet.payload.record_names_binding = TRUE)
+       /\ (attention_weighed_item_revision <= packet.payload.item_revision)
+       /\ (attention_revision = packet.payload.expected_revision)
+       /\ (IF (attention_weighing_record = "Baselined") THEN TRUE ELSE (attention_weighing_record = "Weighed"))
+       /\ (attention_incomplete_end_starts # 0)
+       /\ (packet.payload.written_by = "AnotherThanAPursuer")
+       /\ (packet.payload.writer_is_the_bindings_target = FALSE)
+       /\ (packet.payload.item_revision > attention_weighed_item_revision)
+       /\ (packet.payload.item_revision > attention_marked_item_revision)
+       /\ attention_phase' = "Paused"
+       /\ attention_marked_item_revision' = packet.payload.item_revision
+       /\ UnchangedFrame_92e0e9177f1db952
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "attention", variant |-> "AttentionAnothersWriteMarked", payload |-> [item_revision |-> packet.payload.item_revision], effect_id |-> (model_step_count + 1), source_transition |-> "MarkAnothersWriteWhileTheMarkerStandsPaused"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "attention", transition |-> "MarkAnothersWriteWhileTheMarkerStandsPaused", actor |-> "attention_authority", step |-> (model_step_count + 1), from_phase |-> attention_phase, to_phase |-> "Paused"]}
        /\ model_step_count' = model_step_count + 1
 
 
@@ -12617,6 +12730,9 @@ EntryPacketAdmissible_attention(packet) ==
     \/ /\ (packet.variant = "RecordAttentionTurnCompleted") /\ (attention_phase = "Paused") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1))) /\ ((attention_own_writes_through_item_revision # 0)) /\ ((attention_own_writes_through_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_marked_item_revision > attention_weighed_item_revision))
     \/ /\ (packet.variant = "RecordAttentionTurnCompleted") /\ (attention_phase = "Superseded") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1))) /\ ((attention_own_writes_through_item_revision # 0)) /\ ((attention_own_writes_through_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_marked_item_revision > attention_weighed_item_revision))
     \/ /\ (packet.variant = "RecordAttentionTurnCompleted") /\ (attention_phase = "Stopped") /\ ((packet.payload.continuity_carried = TRUE)) /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_weighing_record = "Started")) /\ ((attention_weighed_item_revision = packet.payload.item_revision)) /\ ((attention_weighing_starts = (packet.payload.offered_starts + 1))) /\ ((attention_own_writes_through_item_revision # 0)) /\ ((attention_own_writes_through_item_revision <= packet.payload.observed_item_revision)) /\ ((attention_marked_item_revision > attention_weighed_item_revision))
+    \/ /\ (packet.variant = "MarkAttentionUnweighed") /\ (attention_phase = "Paused") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record = "Started")) /\ ((packet.payload.written_by = "AnotherThanAPursuer")) /\ ((packet.payload.writer_is_the_bindings_target = FALSE)) /\ ((packet.payload.item_revision > attention_weighed_item_revision)) /\ ((packet.payload.item_revision > attention_marked_item_revision)) /\ ((packet.payload.item_revision > attention_own_writes_through_item_revision))
+    \/ /\ (packet.variant = "MarkAttentionUnweighed") /\ (attention_phase = "Paused") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((attention_weighing_record = "EndedIncomplete")) /\ ((packet.payload.written_by = "AnotherThanAPursuer")) /\ ((packet.payload.writer_is_the_bindings_target = FALSE)) /\ ((packet.payload.item_revision > attention_weighed_item_revision)) /\ ((packet.payload.item_revision > attention_marked_item_revision))
+    \/ /\ (packet.variant = "MarkAttentionUnweighed") /\ (attention_phase = "Paused") /\ ((packet.payload.record_epoch = packet.payload.ledger_epoch)) /\ ((packet.payload.record_names_binding = TRUE)) /\ ((attention_weighed_item_revision <= packet.payload.item_revision)) /\ ((attention_revision = packet.payload.expected_revision)) /\ ((IF (attention_weighing_record = "Baselined") THEN TRUE ELSE (attention_weighing_record = "Weighed"))) /\ ((attention_incomplete_end_starts # 0)) /\ ((packet.payload.written_by = "AnotherThanAPursuer")) /\ ((packet.payload.writer_is_the_bindings_target = FALSE)) /\ ((packet.payload.item_revision > attention_weighed_item_revision)) /\ ((packet.payload.item_revision > attention_marked_item_revision))
 
 EntryPacketAdmissible_admission(packet) ==
     \/ /\ (packet.variant = "Bind") /\ (admission_phase = "Absent") /\ (((packet.payload.admission_key # None) /\ (packet.payload.request_digest # None)))
@@ -13342,6 +13458,9 @@ CoreNext ==
     \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_weighed_through_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_weighed_through_item_revision, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
     \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_weighed_through_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_weighed_through_item_revision, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
     \/ \E arg_item_revision \in 0..2 : \E arg_offered_starts \in 0..2 : \E arg_observed_item_revision \in 0..2 : \E arg_weighed_through_item_revision \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : attention_TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped(arg_item_revision, arg_offered_starts, arg_observed_item_revision, arg_weighed_through_item_revision, TRUE, arg_record_epoch, arg_ledger_epoch, TRUE)
+    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_written_by \in AttentionWriteAttributionValues : attention_MarkAnothersWriteWhileStartedPaused(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_record_epoch, arg_ledger_epoch, TRUE, arg_written_by, FALSE)
+    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_written_by \in AttentionWriteAttributionValues : attention_MarkAnothersWriteAfterIncompleteEndPaused(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_record_epoch, arg_ledger_epoch, TRUE, arg_written_by, FALSE)
+    \/ \E arg_expected_revision \in {attention_revision} : \E arg_item_revision \in 0..2 : \E arg_claimed_at_utc_ms \in 0..2 : \E arg_lease_expires_at_utc_ms \in 0..2 : \E arg_now_utc_ms \in 0..2 : \E arg_record_epoch \in 0..2 : \E arg_ledger_epoch \in 0..2 : \E arg_written_by \in AttentionWriteAttributionValues : attention_MarkAnothersWriteWhileTheMarkerStandsPaused(arg_expected_revision, arg_item_revision, arg_claimed_at_utc_ms, arg_lease_expires_at_utc_ms, arg_now_utc_ms, arg_record_epoch, arg_ledger_epoch, TRUE, arg_written_by, FALSE)
     \/ \E arg_admission_key \in OptionWorkAdmissionKeyRefValues : \E arg_request_digest \in OptionWorkAdmissionDigestRefValues : admission_BindKeyed(arg_admission_key, arg_request_digest)
     \/ \E arg_admission_key \in OptionWorkAdmissionKeyRefValues : \E arg_request_digest \in OptionWorkAdmissionDigestRefValues : admission_BindUnkeyed(arg_admission_key, arg_request_digest)
     \/ \E arg_requested_admission_key \in WorkAdmissionKeyRefValues : \E arg_requested_request_digest \in WorkAdmissionDigestRefValues : admission_ClassifyAdmissionReplayExactUnkeyed(arg_requested_admission_key, arg_requested_request_digest)

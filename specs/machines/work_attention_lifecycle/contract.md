@@ -1979,6 +1979,56 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `AttentionWeighingRecorded`
 - To: `Stopped`
 
+### `MarkAnothersWriteWhileStartedPaused`
+- From: `Paused`
+- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `started`
+  - `the_write_is_positively_anothers`
+  - `the_writer_is_not_the_bindings_target`
+  - `the_write_is_past_the_started_revision`
+  - `the_mark_is_never_lowered`
+  - `the_write_is_past_the_turns_own_recorded_writes`
+- Emits: `AttentionAnothersWriteMarked`
+- To: `Paused`
+
+### `MarkAnothersWriteAfterIncompleteEndPaused`
+- From: `Paused`
+- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `ended_incomplete`
+  - `the_write_is_positively_anothers`
+  - `the_writer_is_not_the_bindings_target`
+  - `the_write_is_past_the_started_revision`
+  - `the_mark_is_never_lowered`
+- Emits: `AttentionAnothersWriteMarked`
+- To: `Paused`
+
+### `MarkAnothersWriteWhileTheMarkerStandsPaused`
+- From: `Paused`
+- On: `MarkAttentionUnweighed`(expected_revision, item_revision, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, record_epoch, ledger_epoch, record_names_binding, written_by, writer_is_the_bindings_target)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `record_not_ahead_of_the_item`
+  - `revision_current`
+  - `stands_at_a_revision`
+  - `an_incomplete_end_stands_unacknowledged`
+  - `the_write_is_positively_anothers`
+  - `the_writer_is_not_the_bindings_target`
+  - `the_write_is_past_the_revision_the_record_stands_at`
+  - `the_mark_is_never_lowered`
+- Emits: `AttentionAnothersWriteMarked`
+- To: `Paused`
+
 ## Coverage
 ### Code Anchors
 - `work_attention_lifecycle` (machine `WorkAttentionLifecycleMachine`): `crates/meerkat-workgraph/src/machine.rs` — WorkAttentionMachine domain-facing lifecycle transition seam over Pause, Resume, Stop, and Supersede; effects AttentionPaused, AttentionResumed, AttentionStopped, AttentionSuperseded; invariants live_has_no_terminal_time, paused_has_pause_state, superseded_records_successor; Paused may have no deadline; revision, timed pause eligibility, stopped state, and supersession target ownership

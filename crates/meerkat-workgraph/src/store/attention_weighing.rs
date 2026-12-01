@@ -20388,9 +20388,12 @@ pub(super) mod tests {
         assert_eq!(changed, 1);
     }
 
-    /// A PAUSED BINDING'S RECORD IS LEFT AS STORED BY ANOTHER'S WRITE AND IS
-    /// OWED ITS TURN AFTER THE RESUME. No mark arm takes a binding that is
-    /// paused, and nothing else moves another's record: one pursuer writes
+    /// A PAUSED BINDING'S RECORD THAT STANDS AT A REVISION IS LEFT AS STORED
+    /// BY ANOTHER'S WRITE AND IS OWED ITS TURN AFTER THE RESUME. With no
+    /// incomplete end on record the unweighed mark is not taken on a binding
+    /// that is paused (it stores no mark; a stored mark is taken on a paused
+    /// binding, see the row on a paused binding's marks), and nothing else
+    /// moves another's record: one pursuer writes
     /// while the other's binding is paused, the other's stored row is
     /// byte-equal, and no start is made for a paused binding. Once the
     /// binding is resumed the first offer starts one turn, by the record's
@@ -21043,7 +21046,8 @@ pub(super) mod tests {
         );
         assert_eq!(row_of(&memory, &binding).await, own);
 
-        // Another pursuer whose binding is paused: no mark arm takes it and
+        // Another pursuer whose binding is paused, its record baselined: the
+        // unweighed mark is not taken on a paused binding and
         // nothing else moves it, so its record is as it was; after the
         // resume the first offer starts one turn.
         let memory = new_memory().await;
@@ -21422,11 +21426,12 @@ pub(super) mod tests {
                 .expect("the plain write")
         }
 
-        /// A readiness observation at `gate` over a stale blocker count: the
-        /// call refreshes the item and then observes, two revisions in one
-        /// call.
-        async fn observed_over_a_stale_blocker_count(
+        /// A readiness observation or a claim at `gate` over a stale blocker
+        /// count: the call refreshes the item and then takes its own step,
+        /// two revisions in one call.
+        async fn written_over_a_stale_blocker_count(
             &self,
+            site: ItemWriteSite,
             item: &WorkItem,
             gate: DateTime<Utc>,
             mark: AttentionItemWriteMark,
@@ -21444,14 +21449,13 @@ pub(super) mod tests {
                     stored.clone()
                 }
             };
-            let written =
-                write_item_through(self.store(), ItemWriteSite::Readiness, &item, gate, mark).await;
+            let written = write_item_through(self.store(), site, &item, gate, mark).await;
             assert!(written.is_ok(), "{}: the write: {written:?}", self.name());
             let written = written.expect("the write");
             assert_eq!(
                 written.revision,
                 item.revision + 2,
-                "{}: the refresh and the observation, in one call",
+                "{}, {site:?}: the refresh and the step, in one call",
                 self.name()
             );
             written
@@ -21500,8 +21504,9 @@ pub(super) mod tests {
     /// revision the member's own write made, whatever value its caller
     /// passes (the started revision or the item's: the stored record is the
     /// same), and no second turn starts, at the next offer or after a
-    /// restart. A readiness observation that refreshes the item first is
-    /// the member's own at both revisions. Two turns in a row that each
+    /// restart. A readiness observation, and a claim, that refresh the item
+    /// first are the member's own at both revisions. Two turns in a row that
+    /// each
     /// write once are two starts, not three.
     #[tokio::test]
     async fn attention_started_turns_own_writes_are_recorded_by_the_store_and_owe_no_turn() {
@@ -21555,31 +21560,46 @@ pub(super) mod tests {
                 "{store}: the caller's value changes nothing of the stored record"
             );
 
-            // Two revisions in one call, both the member's own.
-            let (item, binding) = kept
-                .goal("its turn observes it over a stale count", Some(gate))
-                .await;
-            let started = kept.start_for_anothers_write(&binding, &item, 0).await;
-            let own = kept
-                .observed_over_a_stale_blocker_count(
-                    &started,
-                    gate,
-                    written_by(member_of(&binding)),
-                )
-                .await;
-            let weighed = kept
-                .complete(&binding, started.revision, 0, started.revision)
-                .await;
-            assert_eq!(
-                standing(&weighed),
-                (Record::Weighed, own.revision, 0, 1),
-                "{store}: both revisions of the refreshing call are the turn's own"
-            );
-            assert_eq!(
-                kept.decide(&binding, &own, 1).await,
-                AttentionTurnStartDecision::UpToDate,
-                "{store}"
-            );
+            // Two revisions in one call, both the member's own: a readiness
+            // observation, and a claim, that refresh the item first. The
+            // claim leaves the item claimed by another owner, so what a
+            // start entry answers after it is the claim's to say; the
+            // record is asserted for both.
+            for site in [ItemWriteSite::Readiness, ItemWriteSite::Claim] {
+                let (item, binding) = kept
+                    .goal("its turn writes it over a stale count", Some(gate))
+                    .await;
+                let started = kept.start_for_anothers_write(&binding, &item, 0).await;
+                let own = kept
+                    .written_over_a_stale_blocker_count(
+                        site,
+                        &started,
+                        gate,
+                        written_by(member_of(&binding)),
+                    )
+                    .await;
+                let during = kept.row(&binding).await.weighing;
+                assert_eq!(
+                    (standing(&during), during.own_writes_through_item_revision),
+                    ((Record::Started, started.revision, 0, 1), own.revision),
+                    "{store}, {site:?}: the store recorded both revisions of the call"
+                );
+                let weighed = kept
+                    .complete(&binding, started.revision, 0, started.revision)
+                    .await;
+                assert_eq!(
+                    standing(&weighed),
+                    (Record::Weighed, own.revision, 0, 1),
+                    "{store}, {site:?}: both revisions of the refreshing call are the turn's own"
+                );
+                if site == ItemWriteSite::Readiness {
+                    assert_eq!(
+                        kept.decide(&binding, &own, 1).await,
+                        AttentionTurnStartDecision::UpToDate,
+                        "{store}"
+                    );
+                }
+            }
 
             // Two turns in a row that each write once.
             let (item, binding) = kept.goal("two turns that each write once", None).await;
@@ -22110,6 +22130,18 @@ pub(super) mod tests {
         stored_ledger_row(scene, binding).expect("the stored row").5
     }
 
+    /// The stored text of one binding.
+    fn stored_binding_text(scene: &Durable, binding: &WorkAttentionBinding) -> String {
+        scene
+            .raw()
+            .query_row(
+                "SELECT attention_json FROM workgraph_attention WHERE binding_id = ?1",
+                rusqlite::params![binding.binding_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("the stored binding")
+    }
+
     /// THE MEMBER THAT HOLDS A TURN'S OWN WRITES, AND A BUILD THAT DOES NOT
     /// KNOW IT. The member is stored only while it holds something: on a
     /// started record whose turn's own write the store recorded. Such a
@@ -22120,7 +22152,10 @@ pub(super) mod tests {
     /// that does not read. Every other row is byte-equal to the nine-member
     /// form: a record that was never started, a started record before its
     /// turn wrote, and the record after the completion. A stored record
-    /// without the member reads as nothing recorded.
+    /// without the member reads as nothing recorded. The stored binding
+    /// does not carry the member: its text is the same before the turn,
+    /// after the turn's own write and after the completion. The row is of
+    /// the durable store alone: the memory store keeps no stored text.
     #[tokio::test]
     async fn attention_weighing_record_with_a_turns_own_writes_and_a_build_that_does_not_know_them()
     {
@@ -22142,6 +22177,12 @@ pub(super) mod tests {
 
         let scene = Durable::new(true);
         let (item, binding) = scene.goal("a turn that writes its own item").await;
+        let binding_text = stored_binding_text(&scene, &binding);
+        assert!(
+            !binding_text.contains("own_writes_through_item_revision")
+                && !binding_text.contains("weighing_record"),
+            "the stored binding carries nothing of the weighing record: {binding_text}"
+        );
         byte_equal_in_the_nine_member_form(
             &stored_weighing_text(&scene, &binding),
             "a baselined record",
@@ -22187,10 +22228,20 @@ pub(super) mod tests {
                 .is_err_and(|error| error.to_string().contains("unknown field")),
             "a build without the member does not read the row: {unknown:?}"
         );
+        assert_eq!(
+            stored_binding_text(&scene, &binding),
+            binding_text,
+            "the stored binding is as it was after the turn's own write"
+        );
 
         scene
             .complete(&binding, started.revision, 0)
             .expect("the completion");
+        assert_eq!(
+            stored_binding_text(&scene, &binding),
+            binding_text,
+            "and after the completion"
+        );
         byte_equal_in_the_nine_member_form(
             &stored_weighing_text(&scene, &binding),
             "the record after the completion",
@@ -22335,6 +22386,437 @@ pub(super) mod tests {
                 kept.decide(&binding, &started, 1).await,
                 AttentionTurnStartDecision::AlreadyStarted,
                 "{store}: the record stays started"
+            );
+        }
+    }
+
+    /// A PAUSE STOPS STARTS; IT DOES NOT MAKE ANOTHER'S WRITE UNOWED. While
+    /// a binding is paused, a write by a named writer other than its target
+    /// is marked on its record wherever a mark is what owes the turn: on a
+    /// started record (with and without an incomplete end on record), on a
+    /// record whose start ended incomplete, and on a record that stands at a
+    /// revision while an incomplete end stands unacknowledged. The mark
+    /// keeps its writer's name, a completion taken while paused keeps it,
+    /// nothing starts while the binding is paused, and after the resume the
+    /// target is told exactly once: one turn starts, and after it nothing
+    /// is owed.
+    #[tokio::test]
+    async fn attention_anothers_write_under_a_paused_binding_is_marked_and_told_once_after_the_resume()
+     {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        async fn paused(kept: &Kept, binding: &WorkAttentionBinding) -> WorkAttentionBinding {
+            let current = kept.binding_now(binding).await;
+            kept.service()
+                .pause_attention(AttentionPauseRequest {
+                    binding_id: current.binding_id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: current.machine_state.revision,
+                    until: None,
+                })
+                .await
+                .expect("pause");
+            kept.binding_now(binding).await
+        }
+        async fn resumed(kept: &Kept, binding: &WorkAttentionBinding) -> WorkAttentionBinding {
+            let current = kept.binding_now(binding).await;
+            kept.service()
+                .resume_attention(crate::types::AttentionResumeRequest {
+                    binding_id: current.binding_id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: current.machine_state.revision,
+                })
+                .await
+                .expect("resume");
+            kept.binding_now(binding).await
+        }
+        /// The end every case shares: nothing starts while paused; after
+        /// the resume one turn starts under `starts` and, once it
+        /// completes having written nothing, nothing more is owed.
+        async fn told_once_after_the_resume(
+            kept: &Kept,
+            binding: &WorkAttentionBinding,
+            item: &WorkItem,
+            starts: u64,
+            case: &str,
+        ) {
+            let store = kept.name();
+            assert_eq!(
+                kept.decide(binding, item, starts).await,
+                AttentionTurnStartDecision::NotActive,
+                "{store}, {case}: nothing starts while the binding is paused"
+            );
+            let binding = resumed(kept, binding).await;
+            assert_eq!(
+                kept.decide(&binding, item, starts).await,
+                AttentionTurnStartDecision::Started { starts: starts + 1 },
+                "{store}, {case}: the target is told after the resume"
+            );
+            kept.complete(&binding, item.revision, starts, item.revision)
+                .await;
+            assert_eq!(
+                kept.decide(&binding, item, starts + 1).await,
+                AttentionTurnStartDecision::UpToDate,
+                "{store}, {case}: and exactly once"
+            );
+            assert_eq!(kept.row(&binding).await.marked_by, None, "{store}, {case}");
+        }
+
+        for kept in Kept::both().await {
+            let store = kept.name();
+
+            // A started record, no incomplete end on record.
+            let case = "a started record";
+            let (item, binding) = kept.goal("another writes under a paused start", None).await;
+            let started = kept.start_for_anothers_write(&binding, &item, 0).await;
+            let binding = paused(&kept, &binding).await;
+            let foreign = kept.written(&started, written_by(operator())).await;
+            let during = kept.row(&binding).await;
+            assert_eq!(
+                standing(&during.weighing),
+                (Record::Started, started.revision, foreign.revision, 1),
+                "{store}, {case}: a paused binding's record takes the mark"
+            );
+            assert_eq!(during.marked_by, Some(operator()), "{store}, {case}");
+            let weighed = kept
+                .complete(&binding, started.revision, 0, started.revision)
+                .await;
+            assert_eq!(
+                standing(&weighed),
+                (Record::Weighed, started.revision, foreign.revision, 1),
+                "{store}, {case}: the completion keeps it"
+            );
+            told_once_after_the_resume(&kept, &binding, &foreign, 1, case).await;
+
+            // A start made under the marker of an incomplete end.
+            let case = "a later start under the marker";
+            let (item, binding) = kept
+                .goal("another writes under a paused later start", None)
+                .await;
+            let started = kept.start_for_anothers_write(&binding, &item, 0).await;
+            kept.end(&binding, &incomplete_end(started.revision, 0))
+                .await;
+            let later = kept.start_for_anothers_write(&binding, &started, 1).await;
+            let binding = paused(&kept, &binding).await;
+            let foreign = kept.written(&later, written_by(operator())).await;
+            let during = kept.row(&binding).await;
+            assert_eq!(
+                standing(&during.weighing),
+                (Record::Started, later.revision, foreign.revision, 2),
+                "{store}, {case}: a paused binding's record takes the mark"
+            );
+            assert_eq!(during.marked_by, Some(operator()), "{store}, {case}");
+            let weighed = kept
+                .complete(&binding, later.revision, 1, later.revision)
+                .await;
+            assert_eq!(
+                standing(&weighed),
+                (Record::Weighed, later.revision, foreign.revision, 2),
+                "{store}, {case}: the completion keeps it"
+            );
+            assert_eq!(weighed.incomplete_end_starts, 1, "{store}, {case}");
+            told_once_after_the_resume(&kept, &binding, &foreign, 2, case).await;
+
+            // A record whose start ended incomplete.
+            let case = "a record that ended incomplete";
+            let (item, binding) = kept
+                .goal("another writes under a paused ended record", None)
+                .await;
+            let started = kept.start_for_anothers_write(&binding, &item, 0).await;
+            kept.end(&binding, &incomplete_end(started.revision, 0))
+                .await;
+            let binding = paused(&kept, &binding).await;
+            let foreign = kept.written(&started, written_by(operator())).await;
+            let during = kept.row(&binding).await;
+            assert_eq!(
+                standing(&during.weighing),
+                (
+                    Record::EndedIncomplete,
+                    started.revision,
+                    foreign.revision,
+                    1
+                ),
+                "{store}, {case}: a paused binding's record takes the mark"
+            );
+            assert_eq!(during.marked_by, Some(operator()), "{store}, {case}");
+            told_once_after_the_resume(&kept, &binding, &foreign, 1, case).await;
+
+            // A record that stands at a revision while the marker stands.
+            let case = "a weighed record under the marker";
+            let (item, binding) = kept
+                .goal("another writes under a paused weighed record", None)
+                .await;
+            let started = kept.start_for_anothers_write(&binding, &item, 0).await;
+            kept.end(&binding, &incomplete_end(started.revision, 0))
+                .await;
+            let later = kept.start_for_anothers_write(&binding, &started, 1).await;
+            let weighed = kept
+                .complete(&binding, later.revision, 1, later.revision)
+                .await;
+            assert_eq!(
+                standing(&weighed),
+                (Record::Weighed, later.revision, 0, 2),
+                "{store}, {case}"
+            );
+            assert_eq!(weighed.incomplete_end_starts, 1, "{store}, {case}");
+            let binding = paused(&kept, &binding).await;
+            let foreign = kept.written(&later, written_by(operator())).await;
+            let during = kept.row(&binding).await;
+            assert_eq!(
+                standing(&during.weighing),
+                (Record::Weighed, later.revision, foreign.revision, 2),
+                "{store}, {case}: a paused binding's record takes the mark"
+            );
+            assert_eq!(during.marked_by, Some(operator()), "{store}, {case}");
+            told_once_after_the_resume(&kept, &binding, &foreign, 2, case).await;
+        }
+    }
+
+    /// A WEIGHED RECORD THAT KEEPS ANOTHER'S MARK, WITH NO INCOMPLETE END ON
+    /// RECORD, OWES EXACTLY ONE TURN WHATEVER FOLLOWS. A completion left
+    /// the record weighed with a mark past it. A second named write by
+    /// another takes the record to never weighed and the stored mark goes:
+    /// one turn is owed for both writes, not two. The target's own named
+    /// write does not move the record over the mark and changes nothing of
+    /// it: the turn is still owed. A reconciliation of the named record is
+    /// refused, since the record is neither started nor unresolved nor
+    /// ended incomplete, and writes nothing.
+    #[tokio::test]
+    async fn attention_weighed_record_that_keeps_anothers_mark_owes_one_turn_whatever_follows() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        /// A record weighed at its start with the operator's mark past it,
+        /// and the item as the operator's write left it.
+        async fn weighed_with_a_kept_mark(
+            kept: &Kept,
+            title: &str,
+        ) -> (WorkItem, WorkAttentionBinding) {
+            let (item, binding) = kept.goal(title, None).await;
+            let started = kept.start_for_anothers_write(&binding, &item, 0).await;
+            let foreign = kept.written(&started, written_by(operator())).await;
+            let weighed = kept
+                .complete(&binding, started.revision, 0, started.revision)
+                .await;
+            assert_eq!(
+                standing(&weighed),
+                (Record::Weighed, started.revision, foreign.revision, 1)
+            );
+            assert_eq!(weighed.incomplete_end_starts, 0);
+            (foreign, binding)
+        }
+        async fn one_turn_and_no_more(
+            kept: &Kept,
+            binding: &WorkAttentionBinding,
+            item: &WorkItem,
+            case: &str,
+        ) {
+            let store = kept.name();
+            assert_eq!(
+                kept.decide(binding, item, 1).await,
+                AttentionTurnStartDecision::Started { starts: 2 },
+                "{store}, {case}: one turn is owed"
+            );
+            let weighed = kept
+                .complete(binding, item.revision, 1, item.revision)
+                .await;
+            assert_eq!(
+                standing(&weighed),
+                (Record::Weighed, item.revision, 0, 2),
+                "{store}, {case}"
+            );
+            assert_eq!(
+                kept.decide(binding, item, 2).await,
+                AttentionTurnStartDecision::UpToDate,
+                "{store}, {case}: and not two"
+            );
+        }
+
+        for kept in Kept::both().await {
+            let store = kept.name();
+
+            // A second named write by another.
+            let case = "a second write by another";
+            let (item, binding) = weighed_with_a_kept_mark(&kept, case).await;
+            let second = kept.written(&item, written_by(another_member())).await;
+            let row = kept.row(&binding).await;
+            assert_eq!(
+                standing(&row.weighing),
+                (Record::NeverWeighed, 0, 0, 1),
+                "{store}, {case}: never weighed, and the stored mark goes"
+            );
+            assert_eq!(row.marked_by, None, "{store}, {case}");
+            one_turn_and_no_more(&kept, &binding, &second, case).await;
+
+            // The target's own named write.
+            let case = "the target's own write";
+            let (item, binding) = weighed_with_a_kept_mark(&kept, case).await;
+            let before = kept.row(&binding).await;
+            let own = kept.written(&item, written_by(member_of(&binding))).await;
+            assert_eq!(
+                kept.row(&binding).await,
+                before,
+                "{store}, {case}: the record is not moved over another's mark"
+            );
+            one_turn_and_no_more(&kept, &binding, &own, case).await;
+
+            // A reconciliation of the named record.
+            let case = "a reconciliation";
+            let (item, binding) = weighed_with_a_kept_mark(&kept, case).await;
+            let before = kept.row(&binding).await;
+            let act = reconciliation(&binding, &item, 1);
+            let refused = match &kept {
+                Kept::Durable(scene) => reconcile(scene, &binding, &act),
+                Kept::Memory { store, .. } => {
+                    store
+                        .reconcile_attention_weighing(
+                            &binding.work_ref.realm_id,
+                            &binding.work_ref.namespace,
+                            &binding.binding_id,
+                            &act,
+                        )
+                        .await
+                }
+            };
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(machine_refused_through_the_store),
+                "{store}, {case}: {refused:?}"
+            );
+            assert_eq!(
+                kept.row(&binding).await,
+                before,
+                "{store}, {case}: a refusal writes nothing"
+            );
+            one_turn_and_no_more(&kept, &binding, &item, case).await;
+        }
+    }
+
+    /// A CLAIM THAT MOVES UNDER A STARTED TURN SETTLES NOTHING OF ITS START.
+    /// The target holds the item's claim and its turn is started under it.
+    /// Another member releases the item and claims it in its own key: the
+    /// started record takes the mark of that member's write, a start entry
+    /// answers that the claim is lost, and the record is left exactly as it
+    /// was: the claim says only that nothing is handed over again. How the
+    /// start ends is a fact of its run and asks no claim: the end of a run
+    /// that did not complete is taken while the other member holds the
+    /// claim, the record reads "ended incomplete" with that start's marker,
+    /// and the other member's mark is kept with its name. Once the target
+    /// holds a claim again exactly one turn is owed, for the marked write.
+    #[tokio::test]
+    async fn attention_claim_that_moved_under_a_started_turn_does_not_settle_its_start() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+
+        async fn claimed_by(kept: &Kept, item: &WorkItem, owner: WorkOwner) -> WorkItem {
+            kept.service()
+                .claim(ClaimWorkItemRequest {
+                    id: item.id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: item.revision,
+                    owner,
+                    lease_seconds: Some(3600),
+                    lease_expires_at: None,
+                })
+                .await
+                .expect("claim")
+        }
+        async fn released(kept: &Kept, item: &WorkItem) -> WorkItem {
+            kept.service()
+                .release(ReleaseWorkItemRequest {
+                    id: item.id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: item.revision,
+                })
+                .await
+                .expect("release")
+        }
+
+        for kept in Kept::both().await {
+            let store = kept.name();
+            let (item, binding) = kept.goal("its claim moves under its turn", None).await;
+            let target = WorkOwner::new(binding.target.owner_key().expect("target key"));
+
+            // The target holds the claim; another's write starts its turn,
+            // bound to that claim.
+            let item = claimed_by(&kept, &item, target.clone()).await;
+            let started = kept.start_for_anothers_write(&binding, &item, 0).await;
+            assert_ne!(
+                kept.row(&binding).await.weighing.bound_claimed_at_utc_ms,
+                0,
+                "{store}: the record is bound to the target's claim"
+            );
+
+            // Another member releases the item and claims it in its own key.
+            let free = released(&kept, &started).await;
+            let moved = write_item_through(
+                kept.store(),
+                ItemWriteSite::Claim,
+                &free,
+                Utc::now(),
+                written_by(another_member()),
+            )
+            .await;
+            assert!(
+                moved.is_ok(),
+                "{store}: the other member's claim: {moved:?}"
+            );
+            let moved = moved.expect("the other member's claim");
+            let during = kept.row(&binding).await;
+            assert_eq!(
+                standing(&during.weighing),
+                (Record::Started, started.revision, moved.revision, 1),
+                "{store}: the started record takes the mark of the other member's claim"
+            );
+            assert_eq!(during.marked_by, Some(another_member()), "{store}");
+            assert_eq!(
+                kept.decide(&binding, &moved, 1).await,
+                AttentionTurnStartDecision::ClaimLost,
+                "{store}: nothing is handed over again"
+            );
+            assert_eq!(
+                kept.row(&binding).await,
+                during,
+                "{store}: and the moved claim settles nothing of the start"
+            );
+
+            // The run ended without completing after a request was staged:
+            // the end is taken while the other member holds the claim.
+            let ended = kept
+                .end(&binding, &incomplete_end(started.revision, 0))
+                .await;
+            assert_eq!(
+                standing(&ended),
+                (Record::EndedIncomplete, started.revision, moved.revision, 1),
+                "{store}: the end asks no claim, and the other member's mark is kept"
+            );
+            assert_eq!(ended.incomplete_end_starts, 1, "{store}");
+            assert_eq!(
+                kept.row(&binding).await.marked_by,
+                Some(another_member()),
+                "{store}"
+            );
+            assert_eq!(
+                kept.decide(&binding, &moved, 1).await,
+                AttentionTurnStartDecision::ClaimLost,
+                "{store}: still nothing starts while the claim is another's"
+            );
+
+            // The target holds a claim again: one turn, for the marked write.
+            let free = released(&kept, &moved).await;
+            let reclaimed = claimed_by(&kept, &free, target).await;
+            assert_eq!(
+                kept.decide(&binding, &reclaimed, 1).await,
+                AttentionTurnStartDecision::Started { starts: 2 },
+                "{store}: one turn is owed for the other member's write"
+            );
+            kept.complete(&binding, reclaimed.revision, 1, reclaimed.revision)
+                .await;
+            assert_eq!(
+                kept.decide(&binding, &reclaimed, 2).await,
+                AttentionTurnStartDecision::UpToDate,
+                "{store}: and exactly one"
             );
         }
     }

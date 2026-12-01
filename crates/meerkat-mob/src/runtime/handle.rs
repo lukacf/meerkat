@@ -11549,7 +11549,14 @@ impl MobHandle {
     /// retirements (with the session, the entry, the cause and the rotation
     /// that ended the incarnation), member resets and mob resets. Each fact
     /// is one MobMachine decided in the step that wrote its row
-    /// ([`super::MemberLifecycleEvent`]). The page's `next` is the cursor to
+    /// ([`super::MemberLifecycleEvent`]). A retirement also says what is
+    /// known of the background shell jobs its session left not ended, which
+    /// is the session service's answer recorded beside the machine's facts:
+    /// `Some` with the list when the retirement's read answered (an empty
+    /// list is that read's word that none was left), `None` when it is not
+    /// known (no session was archived, the service could not say or refused
+    /// the read, or the row is an earlier release's). `None` is never "no
+    /// job survived". The page's `next` is the cursor to
     /// read the next page after; a page that read nothing answers the cursor
     /// it was asked for.
     ///

@@ -1737,10 +1737,13 @@ pub struct MemberRetiredFacts {
     /// had not ended when its retirement recorded this row, each by its job
     /// id: jobs that were asked to end at the session's archive and whose
     /// end was not yet recorded, and jobs that archive did not reach. A job
-    /// named here may have ended since; its own read says. Empty when none
-    /// was left, when the session service could not say, and for a row
-    /// written before this fact. Stored only when not empty.
-    pub(crate) jobs_not_ended: Vec<String>,
+    /// named here may have ended since; its own read says. `Some` when the
+    /// retirement's read of the archived session answered: an empty list is
+    /// that read's word that none was left. `None` when nothing is known:
+    /// the retirement archived no session, the session service could not
+    /// say or refused the read, or the row was written before this fact.
+    /// Stored whenever it is `Some`, an empty list included.
+    pub(crate) jobs_not_ended: Option<Vec<String>>,
 }
 
 impl MemberRetiredFacts {
@@ -1757,7 +1760,7 @@ impl MemberRetiredFacts {
             unknown_identity_entry: None,
             rotation,
             identity_ended: false,
-            jobs_not_ended: Vec::new(),
+            jobs_not_ended: None,
         }
     }
 
@@ -1769,10 +1772,12 @@ impl MemberRetiredFacts {
         self
     }
 
-    /// These facts, recording the background shell jobs of the retired
-    /// session that had not ended.
+    /// These facts, recording what the retirement's read of the archived
+    /// session answered about its background shell jobs that had not ended:
+    /// `Some` with the read's list (empty when none was left), `None` when
+    /// no read answered.
     #[must_use]
-    pub(crate) fn with_jobs_not_ended(mut self, jobs_not_ended: Vec<String>) -> Self {
+    pub(crate) fn with_jobs_not_ended(mut self, jobs_not_ended: Option<Vec<String>>) -> Self {
         self.jobs_not_ended = jobs_not_ended;
         self
     }
@@ -1832,16 +1837,12 @@ impl MemberRetiredFacts {
         if self.identity_ended {
             kind.insert("retired_identity_ended".to_string(), Value::Bool(true));
         }
-        if !self.jobs_not_ended.is_empty() {
+        // Written whenever the read answered, an empty list included: the
+        // key's presence is "the read was made", its absence "not known".
+        if let Some(jobs_not_ended) = &self.jobs_not_ended {
             kind.insert(
                 "retired_jobs_not_ended".to_string(),
-                Value::Array(
-                    self.jobs_not_ended
-                        .iter()
-                        .cloned()
-                        .map(Value::String)
-                        .collect(),
-                ),
+                Value::Array(jobs_not_ended.iter().cloned().map(Value::String).collect()),
             );
         }
         Ok(())
@@ -1877,12 +1878,12 @@ impl MemberRetiredFacts {
             .and_then(|ended| ended.as_bool())
             .unwrap_or(false);
         // A list this build cannot read whole (not an array, or an element
-        // that is not a string) reads as absent: a part of it would name
-        // some jobs as if they were all.
+        // that is not a string) reads as absent, which is "not known": a
+        // part of it would name some jobs as if they were all, and an empty
+        // list would say none was left.
         let jobs_not_ended = kind
             .remove("retired_jobs_not_ended")
-            .and_then(|jobs| serde_json::from_value::<Vec<String>>(jobs).ok())
-            .unwrap_or_default();
+            .and_then(|jobs| serde_json::from_value::<Vec<String>>(jobs).ok());
         Self {
             session_id,
             cause,
@@ -4351,7 +4352,7 @@ mod tests {
                         ProfileName::from("lead"),
                     )),
                     identity_ended: true,
-                    jobs_not_ended: vec!["job-a".to_string(), "job-b".to_string()],
+                    jobs_not_ended: Some(vec!["job-a".to_string(), "job-b".to_string()]),
                 },
             },
         };
@@ -4436,24 +4437,67 @@ mod tests {
             MemberRetiredFacts::default(),
             "a row written before the facts decodes them as absent"
         );
-        assert!(
+        assert_eq!(
             decode_variant(&|kind| {
                 kind.insert(
                     "retired_jobs_not_ended".to_string(),
                     json!(["job-a", 7, "job-b"]),
                 );
             })
-            .jobs_not_ended
-            .is_empty(),
-            "a list that cannot be read whole names no job: a part of it would read as all"
+            .jobs_not_ended,
+            None,
+            "a list that cannot be read whole is not known: a part of it would read as all"
         );
-        assert!(
+        assert_eq!(
             decode_variant(&|kind| {
                 kind.insert("retired_jobs_not_ended".to_string(), json!("job-a"));
             })
-            .jobs_not_ended
-            .is_empty(),
-            "a value that is not a list names no job"
+            .jobs_not_ended,
+            None,
+            "a value that is not a list is not known"
+        );
+        assert_eq!(
+            decode_variant(&|kind| {
+                kind.insert("retired_jobs_not_ended".to_string(), json!([]));
+            })
+            .jobs_not_ended,
+            Some(Vec::new()),
+            "an empty list is the read's word that none was left, not an absent fact"
+        );
+        assert_eq!(
+            decode_variant(&|kind| {
+                kind.remove("retired_jobs_not_ended");
+            })
+            .jobs_not_ended,
+            None,
+            "an absent key is not known, never 'none left'"
+        );
+        let none_left = MobEvent {
+            kind: match event.kind.clone() {
+                MobEventKind::MemberRetired {
+                    agent_identity,
+                    generation,
+                    role,
+                    session_archived,
+                    facts,
+                } => MobEventKind::MemberRetired {
+                    agent_identity,
+                    generation,
+                    role,
+                    session_archived,
+                    facts: facts.with_jobs_not_ended(Some(Vec::new())),
+                },
+                other => panic!("a retirement row: {other:?}"),
+            },
+            ..event.clone()
+        };
+        let none_left_stored: serde_json::Value =
+            serde_json::from_slice(&encode_stored_mob_event(&none_left).expect("encode"))
+                .expect("parse");
+        assert_eq!(
+            none_left_stored["event"]["kind"]["retired_jobs_not_ended"],
+            json!([]),
+            "a read that found none left is stored as an empty list"
         );
         let later = decode_variant(&|kind| {
             kind.insert("retired_cause".to_string(), json!("a_later_cause"));

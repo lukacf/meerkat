@@ -56654,39 +56654,38 @@ impl MobActor {
         Ok(disposal)
     }
 
-    /// The background shell jobs of the session a retirement archived that
-    /// have not ended, for the retirement's journal row: read from the
-    /// session service once the archive is done.
+    /// What is known of the background shell jobs of the session a
+    /// retirement archived that have not ended, for the retirement's
+    /// journal row: read from the session service once the archive is done.
     ///
-    /// A session this retirement did not archive (kept for a successor,
-    /// released by its member host, or none) names none: its jobs were not
-    /// asked to end here. A session service that cannot say names none, and
-    /// a refused read is logged and names none: the names are a record
-    /// beside the retirement, never a condition of it.
+    /// `Some` is the read's answer, and an empty list is its word that none
+    /// was left. `None` is "not known", and is never read as "none left": a
+    /// session this retirement did not archive (kept for a successor,
+    /// released by its member host, or none: its jobs were not asked to end
+    /// here), a session service that cannot say, and a refused read, which
+    /// is logged. The fact is a record beside the retirement, never a
+    /// condition of it.
     pub(super) async fn archived_session_jobs_not_ended(
         &self,
         agent_identity: &AgentIdentity,
         session_id: Option<&SessionId>,
         session_archived: bool,
-    ) -> Vec<String> {
-        let Some(session_id) = session_id.filter(|_| session_archived) else {
-            return Vec::new();
-        };
+    ) -> Option<Vec<String>> {
+        let session_id = session_id.filter(|_| session_archived)?;
         match self
             .session_service
             .archived_session_background_work_not_ended(session_id)
             .await
         {
-            Ok(Some(jobs)) => jobs,
-            Ok(None) => Vec::new(),
+            Ok(jobs) => jobs,
             Err(error) => {
                 tracing::warn!(
                     agent_identity = %agent_identity,
                     session_id = %session_id,
                     error = %error,
-                    "the background jobs a retired member's session left not ended could not be read; its retirement names none"
+                    "the background jobs a retired member's session left not ended could not be read; its retirement records them as not known"
                 );
-                Vec::new()
+                None
             }
         }
     }

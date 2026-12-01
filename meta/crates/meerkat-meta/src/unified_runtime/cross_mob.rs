@@ -2125,6 +2125,36 @@ pub(super) async fn send_cross_mob_in(
     .await
 }
 
+/// What the send refuses `from_local_member` with as its sender, judged as
+/// the send judges it before anything of the remote member is asked: its
+/// alias under its identity runtime, and that it is current under its own
+/// lifecycle lock. `None` for a sender the send takes.
+async fn cross_mob_sender_refusal(
+    mob: &super::MobEntryRef<'_>,
+    from_local_member: &str,
+    local_identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
+) -> Option<CrossMobError> {
+    let from_local_member =
+        crate::member_comms_id::runtime_alias_str(from_local_member).into_owned();
+    let local_mob_id = mob.mob_id().to_string();
+    let sender = match member_lifecycle_target_with_authority(
+        local_identity_runtime,
+        &from_local_member,
+        &local_mob_id,
+    )
+    .await
+    {
+        Ok(sender) => sender,
+        Err(refusal) => return Some(refusal),
+    };
+    let judged: Result<(), CrossMobError> =
+        run_member_authority_transaction([sender], from_local_member, local_mob_id, || async {
+            Ok(())
+        })
+        .await;
+    judged.err()
+}
+
 /// What the raw member door of a same-process peer mob refuses `content`
 /// with, asked before a send: a member that door reaches takes an image
 /// only when its model does, judged as a direct send to the member judges
@@ -2133,12 +2163,24 @@ pub(super) async fn send_cross_mob_in(
 /// door judges the content itself), for a remote peer (its own listener
 /// judges it), and for a send that ends before the door: the send then says
 /// why.
+///
+/// The sender is judged first, as the send judges it: a request the send
+/// refuses for its sending member is answered that refusal by the send, and
+/// nothing about the remote member, so this answers `None` for it.
 pub(super) async fn raw_door_content_refusal_in(
     mob: &super::MobEntryRef<'_>,
+    from_local_member: &str,
+    local_identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
     remote_member_id: &str,
     remote_mob_id: &str,
     content: &meerkat_core::ContentInput,
 ) -> Option<crate::mob_handle_runtime::MobRuntimeError> {
+    if cross_mob_sender_refusal(mob, from_local_member, local_identity_runtime)
+        .await
+        .is_some()
+    {
+        return None;
+    }
     let host = mob.runtime();
     let entry = host.resolve_contact(remote_mob_id).ok()?;
     let LocalOrRemote::Local(authority) = host.dispatch_for(&entry).await.ok()? else {

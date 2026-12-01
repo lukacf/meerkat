@@ -2149,9 +2149,11 @@ pub(super) async fn handle_cross_mob_send(
             // A member of a same-process peer that the send reaches through
             // its raw door takes an image only when its model does, as a
             // direct send to it is judged (`meta/send_message`), and is
-            // refused in the same words.
+            // refused in the same words. The sender is judged first: a
+            // request the send refuses for its sending member gets that
+            // refusal from the send, and nothing about the remote member.
             if let Some(refusal) = local_mob
-                .raw_door_content_refusal(remote, mob, &content)
+                .raw_door_content_refusal(from, identity_runtime, remote, mob, &content)
                 .await
             {
                 return JsonRpcResponse {

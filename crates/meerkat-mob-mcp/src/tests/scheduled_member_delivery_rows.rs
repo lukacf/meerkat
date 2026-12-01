@@ -1,0 +1,579 @@
+//! A scheduled prompt to a mob member's identity, delivered by the mob
+//! schedule host (`MobMcpScheduleHost::deliver_identity_target`), for each way
+//! the member can stand when the prompt is due.
+//!
+//! Real in every row: the hosted set (`MobMcpState`), the mob's actor and
+//! MobMachine, the mob's SQLite store with its external-delivery records, and
+//! the mob schedule host. Stand-ins: the session service (`MockSessionSvc`,
+//! which counts the turns it starts and can park one session's archive or
+//! every session activation), and the occurrence, which each row plans from a
+//! schedule and hands to the host itself: no schedule driver runs, so a
+//! deferred answer is retried by the row.
+
+use super::*;
+use meerkat::surface::SurfaceScheduleMobHost as _;
+
+const PROMPT: &str = "scheduled prompt for the member";
+
+/// One host with one mob created on it.
+struct Hosted {
+    svc: Arc<MockSessionSvc>,
+    state: Arc<MobMcpState>,
+    host: MobMcpScheduleHost,
+    mob_id: MobId,
+    _root: tempfile::TempDir,
+}
+
+async fn hosted(mob: &str) -> Hosted {
+    let svc = Arc::new(MockSessionSvc::new());
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = restored_state(&svc, root.path());
+    let mut definition = explicit_definition(mob);
+    if let Some(meerkat_mob::ProfileBinding::Inline(profile)) =
+        definition.profiles.get_mut(&ProfileName::from("worker"))
+    {
+        profile.external_addressable = true;
+    }
+    let mob_id = state
+        .mob_create_definition(definition)
+        .await
+        .expect("the host creates the mob");
+    Hosted {
+        svc,
+        host: MobMcpScheduleHost::new(Arc::clone(&state)),
+        state,
+        mob_id,
+        _root: root,
+    }
+}
+
+impl Hosted {
+    /// Seat worker `name` in the mob and answer its bound session.
+    async fn seat(&self, name: &str) -> SessionId {
+        self.state
+            .mob_spawn(
+                &self.mob_id,
+                ProfileName::from("worker"),
+                AgentIdentity::from(name),
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                None,
+                None,
+            )
+            .await
+            .expect("the host seats a worker");
+        self.session_of(name).await
+    }
+
+    async fn session_of(&self, name: &str) -> SessionId {
+        self.state
+            .mob_resolve_bridge_session_id(&self.mob_id, &AgentIdentity::from(name))
+            .await
+            .expect("resolve the member's session")
+            .expect("the member has a session")
+    }
+
+    async fn handle(&self) -> MobHandle {
+        self.state
+            .handle_for(&self.mob_id)
+            .await
+            .expect("the host holds the mob")
+    }
+
+    /// Whether the mob holds an external-delivery record under `due`'s key.
+    async fn holds_record(&self, due: &Due) -> bool {
+        self.handle()
+            .await
+            .load_external_delivery(&due.identity.idempotency_key)
+            .await
+            .expect("the mob's delivery records are readable")
+            .is_some()
+    }
+
+    /// Wait until the session service started `count` turns. The bound is a
+    /// hang guard only.
+    async fn turns_reach(&self, count: u64) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.svc.start_turn_call_count() < count {
+            assert!(
+                Instant::now() < deadline,
+                "the member's session starts turn {count} (started: {})",
+                self.svc.start_turn_call_count()
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// One due occurrence of an ordinary scheduled prompt to a member's identity,
+/// with the delivery identity (the key) every attempt of it carries.
+struct Due {
+    occurrence: meerkat::Occurrence,
+    identity: meerkat::ScheduleDeliveryIdentity,
+    binding: meerkat::IdentityTargetBinding,
+}
+
+fn due_prompt(mob_id: &MobId, member: &str) -> Due {
+    let binding = meerkat::IdentityTargetBinding::resumable(
+        meerkat::surface::mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+            mob_id: mob_id.to_string(),
+            role: "worker".to_string(),
+            member: member.to_string(),
+        }),
+        meerkat::ScheduledSessionAction::Prompt {
+            prompt: meerkat_core::types::ContentInput::Text(PROMPT.to_string()),
+            system_prompt: None,
+            render_metadata: None,
+            skill_refs: Vec::new(),
+            additional_instructions: Vec::new(),
+        },
+    );
+    let schedule = meerkat::Schedule::new(meerkat::CreateScheduleRequest {
+        name: Some("scheduled-member-delivery-row".to_string()),
+        description: None,
+        trigger: meerkat::TriggerSpec::Interval(meerkat::IntervalTriggerSpec {
+            start_at_utc: chrono::Utc::now(),
+            every_seconds: 60,
+            end_at_utc: None,
+        }),
+        target: meerkat::TargetBinding::Identity(Box::new(binding.clone())),
+        misfire_policy: meerkat::MisfirePolicy::Skip,
+        overlap_policy: meerkat::OverlapPolicy::SkipIfRunning,
+        missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+        labels: Default::default(),
+        planning_horizon_days: None,
+        planning_horizon_occurrences: None,
+    })
+    .expect("the schedule is valid");
+    let mut occurrence = meerkat::Occurrence::planned_from_schedule(
+        &schedule,
+        meerkat::OccurrenceOrdinal(0),
+        chrono::Utc::now(),
+    )
+    .expect("the occurrence is planned");
+    occurrence.attempt_count = 1;
+    let identity = meerkat::ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+    Due {
+        occurrence,
+        identity,
+        binding,
+    }
+}
+
+/// What one attempt to deliver a due occurrence came to.
+#[derive(Debug)]
+enum Attempt {
+    /// `Ok(None)`: the host says the identity is not its own.
+    NotThisHosts,
+    /// The call itself answered deferred: no dispatch was handed out.
+    Deferred(String),
+    /// A dispatch was handed out, and its completion answered deferred.
+    DispatchedThenDeferred(String),
+    /// A dispatch was handed out, and its completion ended the delivery.
+    Ended {
+        phase: meerkat::OccurrencePhase,
+        failure: Option<meerkat::DeliveryFailureReason>,
+        detail: Option<String>,
+    },
+}
+
+/// Deliver `due` through the mob schedule host, once, to its end.
+async fn attempt(host: &MobMcpScheduleHost, due: &Due) -> Attempt {
+    match host
+        .deliver_identity_target(&due.occurrence, &due.identity, &due.binding)
+        .await
+    {
+        Ok(None) => Attempt::NotThisHosts,
+        Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail }) => {
+            Attempt::Deferred(detail)
+        }
+        Err(other) => panic!("the delivery answers a typed schedule answer: {other}"),
+        Ok(Some(dispatch)) => match dispatch.completion.await {
+            Ok(terminal) => Attempt::Ended {
+                phase: terminal.phase,
+                failure: terminal.delivery_failure_reason,
+                detail: terminal.detail,
+            },
+            Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail }) => {
+                Attempt::DispatchedThenDeferred(detail)
+            }
+            Err(other) => panic!("the completion answers a typed schedule answer: {other}"),
+        },
+    }
+}
+
+fn completed(attempt: &Attempt) -> bool {
+    matches!(
+        attempt,
+        Attempt::Ended {
+            phase: meerkat::OccurrencePhase::Completed,
+            ..
+        }
+    )
+}
+
+/// A seated member of a running mob receives the prompt, and a second
+/// delivery under the same key starts no second turn.
+#[tokio::test]
+async fn a_scheduled_prompt_to_a_seated_member_of_a_running_mob_is_delivered_once() {
+    let hosted = hosted("standing-seated").await;
+    let session = hosted.seat("worker-1").await;
+    let due = due_prompt(&hosted.mob_id, "worker-1");
+    let before = hosted.svc.start_turn_call_count();
+
+    let first = attempt(&hosted.host, &due).await;
+    assert!(completed(&first), "the prompt is delivered: {first:?}");
+    hosted.turns_reach(before + 1).await;
+    assert_eq!(
+        hosted.svc.last_start_turn().await,
+        Some((session, PROMPT.to_string())),
+        "the member's own session takes the prompt"
+    );
+    assert!(
+        hosted.holds_record(&due).await,
+        "the mob records the delivery under its key"
+    );
+
+    let second = attempt(&hosted.host, &due).await;
+    assert!(
+        completed(&second),
+        "the same key is answered from the mob's record: {second:?}"
+    );
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        hosted.svc.start_turn_call_count(),
+        before + 1,
+        "the same key delivered twice starts one turn"
+    );
+}
+
+/// A member of a stopped mob exists and takes no prompt now: the delivery is
+/// deferred before the mob records anything under its key, and the same key
+/// is delivered, once, after the mob is resumed.
+#[tokio::test]
+async fn a_scheduled_prompt_to_a_member_of_a_stopped_mob_is_deferred_then_delivered_once_after_resume()
+ {
+    let hosted = hosted("standing-stopped").await;
+    hosted.seat("worker-1").await;
+    hosted
+        .state
+        .mob_stop(&hosted.mob_id)
+        .await
+        .expect("the mob stops");
+    let due = due_prompt(&hosted.mob_id, "worker-1");
+    let before = hosted.svc.start_turn_call_count();
+
+    // Two attempts while the mob is stopped, as the schedule driver retries
+    // a deferred occurrence under the same key.
+    let while_stopped = attempt(&hosted.host, &due).await;
+    let retried = attempt(&hosted.host, &due).await;
+    assert!(
+        matches!(
+            (&while_stopped, &retried),
+            (Attempt::Deferred(_), Attempt::Deferred(_))
+        ),
+        "a member of a stopped mob is deferred before anything is begun, and a retry is \
+         deferred again, never refused: first {while_stopped:?}, retry {retried:?}"
+    );
+    assert!(
+        !hosted.holds_record(&due).await,
+        "no delivery record is begun for the key while the mob is stopped"
+    );
+    assert_eq!(
+        hosted.svc.start_turn_call_count(),
+        before,
+        "a stopped mob's member starts no turn"
+    );
+
+    hosted
+        .state
+        .mob_resume(&hosted.mob_id)
+        .await
+        .expect("the mob resumes");
+    let after_resume = attempt(&hosted.host, &due).await;
+    assert!(
+        completed(&after_resume),
+        "the same key is delivered once the mob runs: {after_resume:?}"
+    );
+    hosted.turns_reach(before + 1).await;
+    let (_, prompt) = hosted
+        .svc
+        .last_start_turn()
+        .await
+        .expect("the delivery started a turn");
+    assert_eq!(prompt, PROMPT);
+
+    let replay = attempt(&hosted.host, &due).await;
+    assert!(
+        completed(&replay),
+        "the same key is answered from the mob's record: {replay:?}"
+    );
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        hosted.svc.start_turn_call_count(),
+        before + 1,
+        "the key is delivered exactly once"
+    );
+}
+
+/// A member whose retirement is in flight (its session's archive is parked)
+/// takes no prompt now and may still be there: the delivery is deferred and
+/// the mob records nothing under its key.
+#[tokio::test]
+async fn a_scheduled_prompt_to_a_retiring_member_is_deferred_and_begins_no_record() {
+    let hosted = hosted("standing-retiring").await;
+    let session = hosted.seat("worker-1").await;
+    let archive = hosted.svc.hold_archive(session);
+    let retire = tokio::spawn({
+        let state = Arc::clone(&hosted.state);
+        let mob_id = hosted.mob_id.clone();
+        async move {
+            state
+                .mob_retire(&mob_id, AgentIdentity::from("worker-1"))
+                .await
+        }
+    });
+    wait_until_reached(&archive).await;
+    assert_eq!(
+        hosted
+            .handle()
+            .await
+            .member_lifecycle_status(&AgentIdentity::from("worker-1"))
+            .expect("the member's lifecycle is readable"),
+        meerkat_mob::MobMemberStatus::Retiring,
+        "the row holds the member while it is retiring"
+    );
+    let due = due_prompt(&hosted.mob_id, "worker-1");
+    let before = hosted.svc.start_turn_call_count();
+
+    let while_retiring = attempt(&hosted.host, &due).await;
+    assert!(
+        matches!(while_retiring, Attempt::Deferred(_)),
+        "a retiring member is deferred before anything is begun: {while_retiring:?}"
+    );
+    assert!(
+        !hosted.holds_record(&due).await,
+        "no delivery record is begun for a retiring member"
+    );
+    assert_eq!(hosted.svc.start_turn_call_count(), before);
+
+    archive.release.notify_one();
+    tokio::time::timeout(Duration::from_mins(1), retire)
+        .await
+        .expect("the retirement finishes")
+        .expect("the retirement task")
+        .expect("the member retires");
+}
+
+/// A member that was retired is gone from the roster and its life in the mob
+/// ended: the delivery fails terminally as a missing target, and the mob
+/// records nothing under its key.
+#[tokio::test]
+async fn a_scheduled_prompt_to_a_retired_member_fails_as_a_missing_target() {
+    let hosted = hosted("standing-retired").await;
+    hosted.seat("worker-1").await;
+    hosted
+        .state
+        .mob_retire(&hosted.mob_id, AgentIdentity::from("worker-1"))
+        .await
+        .expect("the member retires");
+    let handle = hosted.handle().await;
+    assert!(
+        handle
+            .get_member(&AgentIdentity::from("worker-1"))
+            .await
+            .expect("the roster is readable")
+            .is_none(),
+        "the retired member is gone from the roster"
+    );
+    assert!(
+        handle
+            .member_life_ended(&AgentIdentity::from("worker-1"))
+            .expect("the member's lifecycle is readable"),
+        "the mob records that the member's life ended"
+    );
+    let due = due_prompt(&hosted.mob_id, "worker-1");
+    let before = hosted.svc.start_turn_call_count();
+
+    let retired = attempt(&hosted.host, &due).await;
+    assert!(
+        matches!(
+            retired,
+            Attempt::Ended {
+                phase: meerkat::OccurrencePhase::DeliveryFailed,
+                failure: Some(meerkat::DeliveryFailureReason::TargetMissing),
+                ..
+            }
+        ),
+        "a retired member fails terminally as a missing target: {retired:?}"
+    );
+    assert!(
+        !hosted.holds_record(&due).await,
+        "no delivery record is begun for a member that is gone"
+    );
+    assert_eq!(hosted.svc.start_turn_call_count(), before);
+
+    // A name the mob never held is not a member whose life ended: nothing
+    // says it is gone for good, so it is deferred.
+    let never_held = due_prompt(&hosted.mob_id, "worker-never-seated");
+    let unknown = attempt(&hosted.host, &never_held).await;
+    assert!(
+        matches!(unknown, Attempt::Deferred(_)),
+        "a name the mob holds no record of is deferred, not failed as missing: {unknown:?}"
+    );
+}
+
+/// A worker's respawn is a retirement followed by a spawn, and the mob serves
+/// other commands between the two. The row parks the successor's session
+/// activation, so the retirement is complete (the roster holds no entry, the
+/// lifecycle reads completed) and the spawn is not. A delivery in that window
+/// is deferred, never failed as a missing target, and the respawned member
+/// then receives the same key once.
+#[tokio::test]
+async fn a_scheduled_prompt_between_the_retire_and_the_spawn_of_a_respawn_is_deferred_then_delivered_once()
+ {
+    let hosted = hosted("standing-respawn").await;
+    let original = hosted.seat("worker-1").await;
+    let worker = AgentIdentity::from("worker-1");
+    let gate = hosted.svc.hold_activations();
+    let respawn = tokio::spawn({
+        let state = Arc::clone(&hosted.state);
+        let mob_id = hosted.mob_id.clone();
+        let worker = worker.clone();
+        async move { state.mob_respawn(&mob_id, worker, None).await }
+    });
+    gate.wait_for_arrivals(1).await;
+    let handle = hosted.handle().await;
+    assert!(
+        handle
+            .get_member(&worker)
+            .await
+            .expect("the roster is readable")
+            .is_none(),
+        "the row holds the window: the roster has no entry for the member"
+    );
+    assert_eq!(
+        handle
+            .member_lifecycle_status(&worker)
+            .expect("the member's lifecycle is readable"),
+        meerkat_mob::MobMemberStatus::Completed,
+        "the row holds the window: the retired incarnation reads completed"
+    );
+    assert!(
+        !handle
+            .member_life_ended(&worker)
+            .expect("the member's lifecycle is readable"),
+        "the mob holds the respawn: the member's life did not end"
+    );
+    let due = due_prompt(&hosted.mob_id, "worker-1");
+    let before = hosted.svc.start_turn_call_count();
+
+    let in_window = attempt(&hosted.host, &due).await;
+    assert!(
+        matches!(in_window, Attempt::Deferred(_)),
+        "a delivery between the retire and the spawn is deferred: {in_window:?}"
+    );
+    assert!(
+        !hosted.holds_record(&due).await,
+        "no delivery record is begun in the respawn window"
+    );
+    assert_eq!(hosted.svc.start_turn_call_count(), before);
+
+    // Let the successor's activation, and every later one, go on.
+    *hosted
+        .svc
+        .activation_gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    gate.release_one();
+    tokio::time::timeout(Duration::from_mins(1), respawn)
+        .await
+        .expect("the respawn finishes")
+        .expect("the respawn task")
+        .expect("the member is respawned");
+    let successor = hosted.session_of("worker-1").await;
+    assert_ne!(
+        successor, original,
+        "the respawn gave the member a new session"
+    );
+    let before = hosted.svc.start_turn_call_count();
+
+    let after_respawn = attempt(&hosted.host, &due).await;
+    assert!(
+        completed(&after_respawn),
+        "the respawned member takes the same key: {after_respawn:?}"
+    );
+    hosted.turns_reach(before + 1).await;
+    assert_eq!(
+        hosted.svc.last_start_turn().await,
+        Some((successor, PROMPT.to_string())),
+        "the respawned member's session takes the prompt"
+    );
+    let replay = attempt(&hosted.host, &due).await;
+    assert!(
+        completed(&replay),
+        "the same key is answered from the mob's record: {replay:?}"
+    );
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        hosted.svc.start_turn_call_count(),
+        before + 1,
+        "the respawned member receives the key once"
+    );
+}
+
+/// An identity of a mob this host does not hold, and never destroyed, is not
+/// this host's: the answer is `Ok(None)` and nothing is begun or recorded.
+#[tokio::test]
+async fn a_scheduled_prompt_to_a_member_of_a_mob_this_host_does_not_hold_is_not_this_hosts() {
+    let hosted = hosted("standing-held").await;
+    hosted.seat("worker-1").await;
+    let elsewhere = MobId::from("standing-held-elsewhere");
+    let due = due_prompt(&elsewhere, "worker-1");
+    let before = hosted.svc.start_turn_call_count();
+
+    let answer = attempt(&hosted.host, &due).await;
+    assert!(
+        matches!(answer, Attempt::NotThisHosts),
+        "an identity of a mob this host does not hold is not this host's: {answer:?}"
+    );
+    assert!(
+        matches!(
+            hosted.state.handle_for(&elsewhere).await,
+            Err(MobError::MobNotFound(_))
+        ),
+        "the host still holds no mob of that id"
+    );
+    assert!(
+        !hosted.holds_record(&due).await,
+        "the mob this host does hold records nothing under the key"
+    );
+    assert_eq!(hosted.svc.start_turn_call_count(), before);
+}
+
+/// A mob this host destroyed ended the life of every identity in it: a
+/// scheduled prompt to one of its members fails terminally as a missing
+/// target.
+#[tokio::test]
+async fn a_scheduled_prompt_to_a_member_of_a_destroyed_mob_fails_as_a_missing_target() {
+    let hosted = hosted("standing-destroyed").await;
+    hosted.seat("worker-1").await;
+    hosted
+        .state
+        .mob_destroy(&hosted.mob_id)
+        .await
+        .expect("the host destroys the mob");
+    let due = due_prompt(&hosted.mob_id, "worker-1");
+
+    let destroyed = attempt(&hosted.host, &due).await;
+    assert!(
+        matches!(
+            destroyed,
+            Attempt::Ended {
+                phase: meerkat::OccurrencePhase::DeliveryFailed,
+                failure: Some(meerkat::DeliveryFailureReason::TargetMissing),
+                ..
+            }
+        ),
+        "a member of a destroyed mob fails terminally as a missing target: {destroyed:?}"
+    );
+}

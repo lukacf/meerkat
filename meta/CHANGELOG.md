@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **A message from another mob arrives with the receiving host's word on its source.** A member that takes a message through `meta/cross_mob/send` or a peer gateway's `inject` request got the content and nothing about where it came from. Now its model reads a host row right before the message, `Report from another mob` or `Report from an unverified source`, in the injected-context transcript role, which no sender's content takes, and every reader of the member's events gets one agent event, `cross_mob_report_received`, with `payload.source`: `{"kind": "mob"}` or `{"kind": "unknown", "cause": ...}`.
+  - The report names its source's kind, not its id. Neither the row nor the event names the sending mob or member, and both are the same bytes whichever mob sent the message.
+  - The line a member's model reads is not proof of the source. A reader of the transcript tells the host's row from a sender's text by its role; to the model the row is text before the content, and a sender's content can begin with the same words. Nothing in the product reads that line, or the content, as the source: the source is the fact the host holds, told in the event.
+  - The host establishes the source from its own facts and reads nothing a request says about it. A send between two mobs of one process is a mob's. A peer gateway's delivery is a mob's when exactly one contact of the receiving host's contact directory pins the key the caller's request verified under; otherwise the source is unknown with its cause (`caller_not_verified`, `key_not_pinned`, `key_pinned_by_many_contacts`, `contact_names_no_mob`), and the message is delivered all the same. The listener reads the directory when the delivery arrives.
+  - The sender's answer is unchanged and does not say which it was. A member that runs autonomously takes no host row: its model reads the message alone, and the event, which its readers still get, is the host's only word on the source. The event is a notice: a host that drains no events can drop it. `event_type` is an open string in both SDKs, so a client that does not know the event passes it on.
 - **The Console reads a mob's load in one request: `meta/mob_status`.** On `POST /console/rpc`, for the members of one mob (the launch mob, or the mob `mob_id` selects where the caller may address it), the answer carries each member's work in flight, the deliveries parked behind its admission and its health class, with `limits.member_admission_lane_capacity`, the bound of the parked deliveries. Until now a caller read these one member at a time (`meta/member_status`), and no read gave the bound.
   - Without `members` the answer lists the members the caller may view, by the rule of `meta/list_members`. With `members` (at most 256 names) each name is answered once: `facts`, or, for a caller who is not an access administrator, `hidden` for every name it is shown no member under, with the name and nothing else in the row. That row is the same whether the access rules refuse the caller the name, the member is private to another person, or no member holds the name. Only an access administrator, who is shown every member, reads `unknown` for a name no member holds.
   - Each fact is `{"state": "observed", "value": ...}` or `{"state": "not_observed", "cause": "never_observed"}`, so an observed zero and a fact the read does not hold never read alike. The work in flight and the health class of a running member are what the mob recorded at the member's last status read (`meta/member_status`); a running member whose status was never read has none yet. A member that is seated and not running reads observed, with no work in flight and healthy.
@@ -103,6 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   tell which those are. The background read starts with the gateway, so
   that start can run under it.
 
+- **A message from another mob no longer brings an image to a member whose model takes none.** `meta/cross_mob/send` and a peer gateway's `inject` request delivered to a member that is no durable identity without judging the content, so an image reached a model that cannot take one; a direct send to the same member (`meta/send_message`, the Console) refused it. Both doors now make the direct send's check: `meta/cross_mob/send` refuses with `-32602` and the direct send's words, and the control listener answers `inject` with the error code `mob_error` and the same words. `meta/cross_mob/send` judges the sender first: a request it refuses for its sending member is answered that refusal, and nothing about the remote member. A self-hosted model is judged with the host config the member's mob is built with. A text turn is delivered as before, and `CrossMobError` is unchanged: a Rust caller of `UnifiedRuntime::send_cross_mob` that reaches such a member checks the content itself, as for the direct member send.
 - A change of an agent that waits for a person's decision answers that
   decision when the same request is sent again under its `request_id`,
   also after the launch's identity policy, the mob's definition or the
@@ -309,6 +315,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   through the door on the in-memory store and on the SQLite store, with a
   second schedule service committing between the door's read and its
   write; not run with two gateway processes on one store.
+- `meta/cross_mob/send` to a mob on another gateway refuses a content that
+  does not fit one request of that gateway's control channel, typed and
+  before anything is sent. One such request carries at most 65,536 bytes,
+  the content together with the member and mob ids. Before, the request
+  was written whole, the other gateway's listener refused the frame without
+  an answer, and the caller read `-32000` with no data and a message that
+  the control channel's read had failed, which reads like a peer that is
+  down. Now the size is judged before anything is written, and the method
+  answers `-32602` with
+  `{"kind": "request_too_large", "limit_bytes": 65536, "actual_bytes": N}`.
+  The answer's message names the mob as the caller named it and the two
+  sizes, and not where the other gateway listens; a member the other
+  gateway does not hold is answered as one it holds.
+  Nothing was sent, nothing is cut to fit, and the same content is refused
+  again; a content that fits is carried as before (shown through two
+  gateway processes). In Rust the refusal is the new
+  `RemoteMobError::RequestTooLarge { mob_id, endpoint, bytes, limit_bytes }`
+  (the enum is `#[non_exhaustive]`), which every request of the control
+  channel answers when it does not fit. Not changed: a send to a mob of the
+  same gateway, which has no such frame; the limit itself; every other
+  answer of the method; and the gateway's request line on stdin, which has
+  no size limit. See `docs/api/rpc.mdx`.
 
 - Console schedules: a `meta/schedule/update`, or the first write of a
   `meta/schedule/resume`, that loses one race to a writer that made no new

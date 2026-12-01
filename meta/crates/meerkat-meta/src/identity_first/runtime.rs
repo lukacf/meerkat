@@ -342,6 +342,10 @@ struct SendRequest<'a> {
     /// the input's origin: checked current again under this identity's
     /// lifecycle lock, just before delivery.
     sender: Option<&'a MemberAliasLifecycleTarget>,
+    /// Where the host established a delivery from another mob to come from
+    /// (`None` for every other send): the member's model reads the host row
+    /// for it right before the content.
+    source: Option<crate::cross_mob_source::CrossMobSource>,
 }
 
 /// Budget for ONE managed-topology wiring call to the session bridge (a wire,
@@ -10792,6 +10796,7 @@ impl IdentityRuntime {
                 console_human: None,
                 expected_spec_digest: None,
                 sender: None,
+                source: None,
             },
         )
         .await
@@ -10825,6 +10830,7 @@ impl IdentityRuntime {
                 console_human: None,
                 expected_spec_digest: None,
                 sender: None,
+                source: None,
             },
         )
         .await
@@ -11201,6 +11207,7 @@ impl IdentityRuntime {
                         console_human: None,
                         expected_spec_digest: None,
                         sender: None,
+                        source: None,
                     },
                 )
                 .await?;
@@ -11263,6 +11270,7 @@ impl IdentityRuntime {
                         console_human: None,
                         expected_spec_digest: Some(&expected_spec_digest),
                         sender: None,
+                        source: None,
                     },
                 )
                 .await?;
@@ -12017,23 +12025,20 @@ impl IdentityRuntime {
     /// identity's current incarnation under its lifecycle lock. Answers the
     /// session the identity is bound to after the send, empty when none
     /// reads (as `meta/send_message` reports it).
+    ///
+    /// `source` is where the host established the delivery to come from,
+    /// for a delivery from another mob: the member's model reads the host
+    /// row for it right before the content
+    /// ([`crate::cross_mob_source::CrossMobSource::context_row`]).
     pub(crate) async fn send_through_identity_door(
         self: &Arc<Self>,
         identity: &AgentIdentity,
         member_alias: &str,
         content: &meerkat_core::ContentInput,
+        source: Option<crate::cross_mob_source::CrossMobSource>,
     ) -> Result<String, IdentityRuntimeError> {
-        let expected_alias = crate::member_comms_id::is_reserved_generated_alias(member_alias)
-            .then_some(member_alias);
-        self.send_admission_tracked(identity, expected_alias, content, HandlingMode::Queue, None)
-            .await?;
-        Ok(self
-            .status(identity)
+        self.send_through_the_door(identity, member_alias, content, None, source)
             .await
-            .ok()
-            .and_then(|status| status.session_id)
-            .map(|session_id| session_id.to_string())
-            .unwrap_or_default())
     }
 
     /// [`Self::send_through_identity_door`] for a cross-mob send whose
@@ -12046,6 +12051,20 @@ impl IdentityRuntime {
         member_alias: &str,
         content: &meerkat_core::ContentInput,
         sender: MemberAliasLifecycleTarget,
+        source: Option<crate::cross_mob_source::CrossMobSource>,
+    ) -> Result<String, IdentityRuntimeError> {
+        self.send_through_the_door(identity, member_alias, content, Some(sender), source)
+            .await
+    }
+
+    /// The one body of the identity door's two forms.
+    async fn send_through_the_door(
+        self: &Arc<Self>,
+        identity: &AgentIdentity,
+        member_alias: &str,
+        content: &meerkat_core::ContentInput,
+        sender: Option<MemberAliasLifecycleTarget>,
+        source: Option<crate::cross_mob_source::CrossMobSource>,
     ) -> Result<String, IdentityRuntimeError> {
         let expected_alias = crate::member_comms_id::is_reserved_generated_alias(member_alias)
             .then(|| member_alias.to_string());
@@ -12065,7 +12084,8 @@ impl IdentityRuntime {
                         commit_mode: SendCommitMode::Ingress,
                         console_human: None,
                         expected_spec_digest: None,
-                        sender: Some(&sender),
+                        sender: sender.as_ref(),
+                        source,
                     },
                 )
                 .await
@@ -12220,6 +12240,7 @@ impl IdentityRuntime {
                         }),
                         expected_spec_digest: None,
                         sender: None,
+                        source: None,
                     },
                 )
                 .await
@@ -12343,6 +12364,7 @@ impl IdentityRuntime {
                 console_human: None,
                 expected_spec_digest: None,
                 sender: None,
+                source: None,
             },
         )
         .await
@@ -12389,6 +12411,7 @@ impl IdentityRuntime {
             console_human,
             expected_spec_digest,
             sender,
+            source,
         } = request;
         self.refuse_unless_addressable(identity).await?;
         // A delivery is a use of the agent: one this process has not
@@ -12493,7 +12516,7 @@ impl IdentityRuntime {
         // external delivery and gets none.
         let PreparedMemberDelivery {
             content: content_to_deliver,
-            injected_context,
+            mut injected_context,
             request_only_context,
         } = self
             .prepare_member_delivery(
@@ -12511,6 +12534,21 @@ impl IdentityRuntime {
                 },
             )
             .await?;
+        // The host row of a delivery from another mob is the last injected
+        // row, right before the content. Core refuses injected context on
+        // generic autonomous work and on a steer, and that refusal is the
+        // whole turn, so such a delivery carries the content without the
+        // row.
+        if let Some(row) = crate::cross_mob_source::CrossMobSource::host_row(
+            source,
+            handling_mode == HandlingMode::Steer,
+            matches!(
+                memory_runtime_mode,
+                meerkat_mob::MobRuntimeMode::AutonomousHost
+            ),
+        ) {
+            injected_context.push(row);
+        }
 
         // Deliver through the session bridge when available.
         //

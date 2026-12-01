@@ -288,6 +288,28 @@ impl RuntimeCommsCommandHandle {
         Ok(receipt)
     }
 
+    /// [`Self::send_with_governed_origin`] for a peer message with its
+    /// delivery marks: the runtime's marked send, observed by the same
+    /// post-commit hooks.
+    pub async fn send_marked(
+        &self,
+        command: CommsCommand,
+        marks: meerkat_core::comms::PeerMessageMarks,
+        origin: Option<meerkat_core::GovernedSendOrigin>,
+    ) -> Result<meerkat_core::comms::MarkedSendReceipt, SendError> {
+        let observation_command = command.clone();
+        let marked = self.runtime.send_marked(command, marks, origin).await?;
+        if let Some(dispatcher) = &self.post_commit_hooks
+            && let Some(observation) = meerkat_core::HookObservation::from_committed_peer_send(
+                &observation_command,
+                &marked.receipt,
+            )
+        {
+            dispatcher.dispatch(observation);
+        }
+        Ok(marked)
+    }
+
     pub async fn peers(&self) -> Vec<PeerDirectoryEntry> {
         self.runtime.peers().await
     }
@@ -310,22 +332,22 @@ pub fn tools_list() -> Vec<Value> {
     vec![
         json!({
             "name": "send_message",
-            "description": format!("{}{}", "Send a fire-and-forget message to a peer. No response is expected.\n\nWhen to use: Use send_message for one-way collaboration - status updates, notifications, sharing results, or any case where you do not need the peer to reply with structured data. If you need a correlated reply, use send_request instead.\n\nhandling_mode:\n- \"queue\": The message is delivered at the peer's next turn boundary. Use for ordinary collaboration where you do not want to preempt the peer's current task.\n- \"steer\": The peer processes your message immediately, interrupting its current work. Use only for urgent or time-sensitive collaboration.", "\n\nExamples:\n1. Fire-and-forget collaboration:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"FYI: the database migration completed successfully.\", \"handling_mode\": \"queue\"}\n2. Send a generated image without expecting a reply:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"Here is the generated mockup.\", \"blocks\": [{\"type\":\"image_ref\",\"source\":\"blob\",\"blob_id\":\"sha256:generated-image\",\"media_type\":\"image/png\"}], \"handling_mode\": \"queue\"}\n3. Urgent preemption:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"display_name\": \"reporter\", \"body\": \"Stop before editing section 3; the requirement changed.\", \"handling_mode\": \"steer\"}\n\nFailure handling:\n- peer_not_found_or_not_trusted: The peer_id does not match a trusted peer. Call peers first to pick a peer_id.\n- peer_unreachable: The peer exists but is offline or the transport failed. Retry after a delay or inform the user."),
+            "description": format!("{}{}", "Send a fire-and-forget message to a peer. No response is expected.\n\nWhen to use: Use send_message for one-way collaboration - status updates, notifications, sharing results, or any case where you do not need the peer to reply with structured data. If you need a correlated reply, use send_request instead.\n\nhandling_mode:\n- \"queue\": The message is delivered at the peer's next turn boundary. Use for ordinary collaboration where you do not want to preempt the peer's current task.\n- \"steer\": The peer processes your message immediately, interrupting its current work. Use only for urgent or time-sensitive collaboration.", "\n\nExamples:\n1. Fire-and-forget collaboration:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"FYI: the database migration completed successfully.\", \"handling_mode\": \"queue\"}\n2. Send a generated image without expecting a reply:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"Here is the generated mockup.\", \"blocks\": [{\"type\":\"image_ref\",\"source\":\"blob\",\"blob_id\":\"sha256:generated-image\",\"media_type\":\"image/png\"}], \"handling_mode\": \"queue\"}\n3. Urgent preemption:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"display_name\": \"reporter\", \"body\": \"Stop before editing section 3; the requirement changed.\", \"handling_mode\": \"steer\"}\n\nFailure handling:\n- peer_not_found_or_not_trusted: The peer_id does not match a trusted peer. Call peers first to pick a peer_id.\n- peer_unreachable: The peer exists but is offline or the transport failed. Retry after a delay or inform the user.\n- message_too_large: The message, with its images, is larger than the transport to that peer carries. Nothing was sent and the same message is refused again: send less, or send it in parts."),
             "inputSchema": schema_for::<SendMessageInput>()
         }),
         json!({
             "name": "reply_to_peer",
-            "description": format!("{}{}", "Reply to a peer message delivered in the current turn: the one that started it, or one that joined it while it ran. The reply is pre-addressed: the runtime already knows which peer sent each delivered message, so you do not supply a peer_id.\n\nWhen to use: Use reply_to_peer to answer a peer message you received this turn. Use send_message with an explicit peer_id for unsolicited outreach, and use send_response only for typed request/response contracts (send_request traffic).\n\nreply_to (optional): Only needed when more than one peer message arrived in this turn. Each peer message notice shows its Delivery ID. On an ambiguous call the error lists the available delivery ids with their senders; retry with reply_to set to one of them.\n\nhandling_mode:\n- \"queue\": The reply is delivered at the peer's next turn boundary. Use for ordinary collaboration.\n- \"steer\": The peer processes your reply immediately, interrupting its current work. Use only for urgent or time-sensitive collaboration.", "\n\nExamples:\n1. Reply to the turn's peer message:\n   {\"body\": \"Done - the database migration completed successfully.\", \"handling_mode\": \"queue\"}\n2. Disambiguate between multiple deliveries in one turn:\n   {\"reply_to\": \"<delivery-id-from-ambiguous_reply-error>\", \"body\": \"Acknowledged.\", \"handling_mode\": \"queue\"}\n\nFailure handling:\n- no_reply_capability: No peer message was delivered in this turn; there is nothing to reply to. Use peers + send_message instead.\n- ambiguous_reply: Multiple peer messages arrived this turn, or the reply_to id belongs to messages from more than one peer. Nothing was sent. Retry with reply_to set to one of the listed delivery ids, or use send_message to answer a specific peer.\n- unknown_reply_to: The reply_to value does not match any of this turn's deliveries. Use one of the listed delivery ids.\n- peer_not_found_or_not_trusted / peer_unreachable: Same as send_message - the sending peer is no longer trusted or reachable."),
+            "description": format!("{}{}", "Reply to a peer message delivered in the current turn: the one that started it, or one that joined it while it ran. The reply is pre-addressed: the runtime already knows which peer sent each delivered message, so you do not supply a peer_id.\n\nWhen to use: Use reply_to_peer to answer a peer message you received this turn. Use send_message with an explicit peer_id for unsolicited outreach, and use send_response only for typed request/response contracts (send_request traffic).\n\nreply_to (optional): Only needed when more than one peer message arrived in this turn. Each peer message notice shows its Delivery ID. On an ambiguous call the error lists the available delivery ids with their senders; retry with reply_to set to one of them.\n\nhandling_mode:\n- \"queue\": The reply is delivered at the peer's next turn boundary. Use for ordinary collaboration.\n- \"steer\": The peer processes your reply immediately, interrupting its current work. Use only for urgent or time-sensitive collaboration.", "\n\nExamples:\n1. Reply to the turn's peer message:\n   {\"body\": \"Done - the database migration completed successfully.\", \"handling_mode\": \"queue\"}\n2. Disambiguate between multiple deliveries in one turn:\n   {\"reply_to\": \"<delivery-id-from-ambiguous_reply-error>\", \"body\": \"Acknowledged.\", \"handling_mode\": \"queue\"}\n\nFailure handling:\n- no_reply_capability: No peer message was delivered in this turn; there is nothing to reply to. Use peers + send_message instead.\n- ambiguous_reply: Multiple peer messages arrived this turn, or the reply_to id belongs to messages from more than one peer. Nothing was sent. Retry with reply_to set to one of the listed delivery ids, or use send_message to answer a specific peer.\n- unknown_reply_to: The reply_to value does not match any of this turn's deliveries. Use one of the listed delivery ids.\n- peer_not_found_or_not_trusted / peer_unreachable: Same as send_message - the sending peer is no longer trusted or reachable.\n- message_too_large: Same as send_message. Nothing was sent: send less, or send it in parts."),
             "inputSchema": schema_for::<ReplyToPeerInput>()
         }),
         json!({
             "name": "send_request",
-            "description": format!("{}{}{}", "Send a typed structured request to a peer and expect a correlated response. The peer will reply using send_response with the same request ID.\n\nWhen to use: Use send_request for typed comms request contracts such as checksum_token or supervisor.bridge. The response will arrive as an incoming message with the original request ID in its in_reply_to field, so you can match it. If you just need to share information without expecting a reply, use send_message instead.\n\nhandling_mode:\n- \"queue\": The request is delivered at the peer's next turn boundary. Use when the peer can handle it after finishing its current task.\n- \"steer\": The peer processes your request immediately, interrupting its current work. Use only for requests that block your own progress.", SEND_REQUEST_CONTRACTS_DESCRIPTION, "\n\nExamples:\n1. checksum_token image review request:\n   {\"peer_id\":\"<peer-id-from-peers>\",\"display_name\":\"reviewer\",\"intent\":\"checksum_token\",\"params\":{\"subject\":\"image_receipt_check\"},\"blocks\":[{\"type\":\"text\",\"text\":\"Please inspect this generated image and return a receipt token with an image receipt.\"},{\"type\":\"image_ref\",\"source\":\"blob\",\"blob_id\":\"sha256:generated-image\",\"media_type\":\"image/png\"}],\"handling_mode\":\"queue\"}\n2. supervisor bridge request/reply:\n  {\"peer_id\": \"<peer-id-from-peers>\", \"display_name\": \"member\", \"intent\": \"supervisor.bridge\", \"params\": {\"command\": \"observe_member\", \"supervisor\": {\"name\": \"supervisor\", \"peer_id\": \"<supervisor-peer-id>\", \"address\": \"inproc://supervisor\", \"pubkey\": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}, \"epoch\": 1, \"protocol_version\": 2}, \"handling_mode\": \"queue\"}\n  The peer receives this and sends back with your peer_id:\n  {\"peer_id\": \"<your-peer-id>\", \"in_reply_to\": \"<request-id>\", \"status\": \"completed\", \"result\": {\"result\": \"ack\", \"ok\": true}}\n\nFailure handling:\n- peer_not_found_or_not_trusted: The peer_id does not match a trusted peer. Call peers first to pick a peer_id.\n- peer_unreachable: The peer exists but is offline or the transport failed. Retry after a delay or inform the user.\n- Missing response: There is no built-in timeout. If the peer does not respond, it may have failed or dropped the request. Re-send or check with the peer via send_message."),
+            "description": format!("{}{}{}", "Send a typed structured request to a peer and expect a correlated response. The peer will reply using send_response with the same request ID.\n\nWhen to use: Use send_request for typed comms request contracts such as checksum_token or supervisor.bridge. The response will arrive as an incoming message with the original request ID in its in_reply_to field, so you can match it. If you just need to share information without expecting a reply, use send_message instead.\n\nhandling_mode:\n- \"queue\": The request is delivered at the peer's next turn boundary. Use when the peer can handle it after finishing its current task.\n- \"steer\": The peer processes your request immediately, interrupting its current work. Use only for requests that block your own progress.", SEND_REQUEST_CONTRACTS_DESCRIPTION, "\n\nExamples:\n1. checksum_token image review request:\n   {\"peer_id\":\"<peer-id-from-peers>\",\"display_name\":\"reviewer\",\"intent\":\"checksum_token\",\"params\":{\"subject\":\"image_receipt_check\"},\"blocks\":[{\"type\":\"text\",\"text\":\"Please inspect this generated image and return a receipt token with an image receipt.\"},{\"type\":\"image_ref\",\"source\":\"blob\",\"blob_id\":\"sha256:generated-image\",\"media_type\":\"image/png\"}],\"handling_mode\":\"queue\"}\n2. supervisor bridge request/reply:\n  {\"peer_id\": \"<peer-id-from-peers>\", \"display_name\": \"member\", \"intent\": \"supervisor.bridge\", \"params\": {\"command\": \"observe_member\", \"supervisor\": {\"name\": \"supervisor\", \"peer_id\": \"<supervisor-peer-id>\", \"address\": \"inproc://supervisor\", \"pubkey\": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}, \"epoch\": 1, \"protocol_version\": 2}, \"handling_mode\": \"queue\"}\n  The peer receives this and sends back with your peer_id:\n  {\"peer_id\": \"<your-peer-id>\", \"in_reply_to\": \"<request-id>\", \"status\": \"completed\", \"result\": {\"result\": \"ack\", \"ok\": true}}\n\nFailure handling:\n- peer_not_found_or_not_trusted: The peer_id does not match a trusted peer. Call peers first to pick a peer_id.\n- peer_unreachable: The peer exists but is offline or the transport failed. Retry after a delay or inform the user.\n- message_too_large: The message, with its images, is larger than the transport to that peer carries. Nothing was sent and the same message is refused again: send less, or send it in parts.\n- Missing response: There is no built-in timeout. If the peer does not respond, it may have failed or dropped the request. Re-send or check with the peer via send_message."),
             "inputSchema": schema_for::<SendRequestInput>()
         }),
         json!({
             "name": "send_response",
-            "description": format!("{}{}{}", "Send a typed response to a previous peer request. The in_reply_to field must match the request ID from the original send_request message you received, and peer_id must be the peer that sent that request.\n\nWhen to use: Use send_response after receiving a typed comms request from a peer. The requester is waiting for a correlated reply.\n\nstatus values:\n- \"accepted\": Acknowledge receipt; you will send a \"completed\" or \"failed\" response later. Do not include handling_mode on accepted progress responses.\n- \"completed\": The request succeeded. Include a typed result when the request contract requires one.\n- \"failed\": The request could not be fulfilled. Include a typed rejection result when the request contract requires one.\n\nhandling_mode (optional): Override how the requester processes this terminal response. Defaults to the original request's mode. Use \"steer\" only for urgent preemption, or \"queue\" to deliver at the requester's next turn boundary.", SEND_RESPONSE_CONTRACTS_DESCRIPTION, "\n\nExamples:\n1. Completed checksum_token response with a generated image receipt:\n   {\"peer_id\":\"<peer-id-from-peers>\",\"display_name\":\"requester\",\"in_reply_to\":\"<request-id>\",\"status\":\"completed\",\"result\":{\"request_intent\":\"checksum_token\",\"request_subject\":\"image_receipt_check\",\"token\":\"generated-image-response-ok\"},\"blocks\":[{\"type\":\"image_ref\",\"source\":\"blob\",\"blob_id\":\"sha256:receipt-image\",\"media_type\":\"image/png\"}],\"handling_mode\":\"queue\"}\n2. Acceptance then later completion:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"in_reply_to\": \"<request-id>\", \"status\": \"accepted\"}\n   ...later...\n   {\"peer_id\": \"<peer-id-from-peers>\", \"in_reply_to\": \"<request-id>\", \"status\": \"completed\", \"result\": {\"result\": \"ack\", \"ok\": true}}\n3. Failure response:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"in_reply_to\": \"<request-id>\", \"status\": \"failed\", \"result\": {\"result\": \"rejected\", \"cause\": \"unsupported\", \"reason\": \"unsupported command\"}}\n\nFailure handling:\n- peer_not_found_or_not_trusted / peer_unreachable: Same as send_message. The requester will not receive your response - they may re-send the request.\n- Invalid in_reply_to: If the ID is not a valid UUID or does not match a known request, the call fails with a validation error.\n- invalid_arguments (not the requester): The peer_id is not the peer that sent the request. Nothing was sent and the request is still open: send the response to the requester's peer_id."),
+            "description": format!("{}{}{}", "Send a typed response to a previous peer request. The in_reply_to field must match the request ID from the original send_request message you received, and peer_id must be the peer that sent that request.\n\nWhen to use: Use send_response after receiving a typed comms request from a peer. The requester is waiting for a correlated reply.\n\nstatus values:\n- \"accepted\": Acknowledge receipt; you will send a \"completed\" or \"failed\" response later. Do not include handling_mode on accepted progress responses.\n- \"completed\": The request succeeded. Include a typed result when the request contract requires one.\n- \"failed\": The request could not be fulfilled. Include a typed rejection result when the request contract requires one.\n\nhandling_mode (optional): Override how the requester processes this terminal response. Defaults to the original request's mode. Use \"steer\" only for urgent preemption, or \"queue\" to deliver at the requester's next turn boundary.", SEND_RESPONSE_CONTRACTS_DESCRIPTION, "\n\nExamples:\n1. Completed checksum_token response with a generated image receipt:\n   {\"peer_id\":\"<peer-id-from-peers>\",\"display_name\":\"requester\",\"in_reply_to\":\"<request-id>\",\"status\":\"completed\",\"result\":{\"request_intent\":\"checksum_token\",\"request_subject\":\"image_receipt_check\",\"token\":\"generated-image-response-ok\"},\"blocks\":[{\"type\":\"image_ref\",\"source\":\"blob\",\"blob_id\":\"sha256:receipt-image\",\"media_type\":\"image/png\"}],\"handling_mode\":\"queue\"}\n2. Acceptance then later completion:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"in_reply_to\": \"<request-id>\", \"status\": \"accepted\"}\n   ...later...\n   {\"peer_id\": \"<peer-id-from-peers>\", \"in_reply_to\": \"<request-id>\", \"status\": \"completed\", \"result\": {\"result\": \"ack\", \"ok\": true}}\n3. Failure response:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"in_reply_to\": \"<request-id>\", \"status\": \"failed\", \"result\": {\"result\": \"rejected\", \"cause\": \"unsupported\", \"reason\": \"unsupported command\"}}\n\nFailure handling:\n- peer_not_found_or_not_trusted / peer_unreachable: Same as send_message. The requester will not receive your response - they may re-send the request.\n- message_too_large: Same as send_message. Nothing was sent, and a smaller response can still be sent.\n- Invalid in_reply_to: If the ID is not a valid UUID or does not match a known request, the call fails with a validation error.\n- invalid_arguments (not the requester): The peer_id is not the peer that sent the request. Nothing was sent and the request is still open: send the response to the requester's peer_id."),
             "inputSchema": schema_for::<SendResponseInput>()
         }),
         json!({
@@ -969,6 +991,25 @@ async fn dispatch(
     command: CommsCommand,
     governed_origin: Option<meerkat_core::GovernedSendOrigin>,
 ) -> Result<Value, CommsToolCallError> {
+    // No tool has an argument for a mark.
+    dispatch_marked(
+        ctx,
+        command,
+        meerkat_core::comms::PeerMessageMarks::default(),
+        governed_origin,
+    )
+    .await
+}
+
+/// [`dispatch`] for a command with the delivery marks its message carries.
+/// Both routes carry them to the receiver, signed with the envelope's kind
+/// over a socket: the runtime's marked send, and the send without a runtime.
+async fn dispatch_marked(
+    ctx: &ToolContext,
+    command: CommsCommand,
+    marks: meerkat_core::comms::PeerMessageMarks,
+    governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+) -> Result<Value, CommsToolCallError> {
     // Capture peer display label for error normalization before consuming the command.
     let peer_for_errors = match &command {
         CommsCommand::PeerMessage { to, .. }
@@ -981,9 +1022,16 @@ async fn dispatch(
     let cmd_kind = command.command_kind().to_string();
 
     if let Some(runtime) = &ctx.runtime {
-        let sent = runtime
-            .send_with_governed_origin(command, governed_origin)
-            .await;
+        let sent = if marks.is_empty() {
+            runtime
+                .send_with_governed_origin(command, governed_origin)
+                .await
+        } else {
+            runtime
+                .send_marked(command, marks, governed_origin)
+                .await
+                .map(|marked| marked.receipt)
+        };
         let receipt = sent.map_err(|error| match error {
             // The runtime refused a response addressed to a peer that did not
             // send the request: the call's `peer_id` is the invalid argument.
@@ -1025,12 +1073,31 @@ async fn dispatch(
                 &refusal,
             )
             .into(),
+            SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
+            } => message_too_large_message(
+                peer_for_errors.as_deref().unwrap_or("<unknown>"),
+                limit_bytes,
+                actual_bytes,
+                largest_attachment.as_ref(),
+            )
+            .into(),
             other => other.to_string().into(),
         })?;
         return Ok(sent_result(&cmd_kind, receipt));
     }
 
-    Ok(dispatch_without_runtime(ctx, command, peer_for_errors, cmd_kind, governed_origin).await?)
+    Ok(dispatch_without_runtime(
+        ctx,
+        command,
+        marks,
+        peer_for_errors,
+        cmd_kind,
+        governed_origin,
+    )
+    .await?)
 }
 
 /// Transport-only dispatch for a tool context without runtime command
@@ -1038,10 +1105,21 @@ async fn dispatch(
 async fn dispatch_without_runtime(
     ctx: &ToolContext,
     command: CommsCommand,
+    marks: meerkat_core::comms::PeerMessageMarks,
     peer_for_errors: Option<String>,
     cmd_kind: String,
     governed_origin: Option<meerkat_core::GovernedSendOrigin>,
 ) -> Result<Value, String> {
+    if !marks.is_empty()
+        && !matches!(
+            command,
+            CommsCommand::PeerMessage { .. } | CommsCommand::IncarnationFencedPeerMessage { .. }
+        )
+    {
+        return Err(
+            "invalid_command: delivery marks are carried by a peer message only".to_string(),
+        );
+    }
     if matches!(
         command,
         CommsCommand::PeerRequest { .. } | CommsCommand::PeerResponse { .. }
@@ -1082,9 +1160,9 @@ async fn dispatch_without_runtime(
             reject_runtime_less_blob_blocks(blocks.as_deref())?;
             // The per-send taint override rides to the router's stamping
             // choke point even on the runtime-less fallback path.
-            let outcome = ctx
+            let (outcome, _took) = ctx
                 .router
-                .send_with_id_and_origin(
+                .send_with_extras(
                     dest_peer_id,
                     uuid::Uuid::new_v4(),
                     crate::types::MessageKind::Message {
@@ -1097,6 +1175,7 @@ async fn dispatch_without_runtime(
                     },
                     content_taint,
                     governed_origin,
+                    crate::signed_extras::SignedKindExtras::marks(marks),
                 )
                 .await
                 .map_err(|e| format_router_send_error(&dest_display, e))?;
@@ -1118,9 +1197,9 @@ async fn dispatch_without_runtime(
             ..
         } => {
             reject_runtime_less_blob_blocks(blocks.as_deref())?;
-            let outcome = ctx
+            let (outcome, _took) = ctx
                 .router
-                .send_with_id_and_origin(
+                .send_with_extras(
                     dest_peer_id,
                     uuid::Uuid::new_v4(),
                     crate::types::MessageKind::IncarnationFencedMessage {
@@ -1133,6 +1212,7 @@ async fn dispatch_without_runtime(
                     },
                     content_taint,
                     governed_origin,
+                    crate::signed_extras::SignedKindExtras::marks(marks),
                 )
                 .await
                 .map_err(|e| format_router_send_error(&dest_display, e))?;
@@ -1229,8 +1309,41 @@ fn peer_wake_refused_message(
     )
 }
 
+/// Tool text for a message refused as larger than the transport to the peer
+/// carries. Nothing was sent and the same message is refused again, so the
+/// text says what to change. It names sizes and the media type the sender
+/// itself gave, nothing of the content.
+fn message_too_large_message(
+    peer_name: &str,
+    limit_bytes: u64,
+    actual_bytes: u64,
+    largest_attachment: Option<&meerkat_core::comms::InlineAttachmentSize>,
+) -> String {
+    let attachment = largest_attachment
+        .map(|attachment| {
+            format!(
+                "; its largest attachment is {} bytes of {}",
+                attachment.bytes, attachment.media_type
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "message_too_large: the message to peer '{peer_name}' is {actual_bytes} bytes on the wire and the transport to that peer carries at most {limit_bytes} bytes{attachment}; nothing was sent, and the same message is refused again: send less, or send it in parts"
+    )
+}
+
 fn format_router_send_error(peer_name: &str, error: crate::router::SendError) -> String {
     match error {
+        crate::router::SendError::MessageTooLarge {
+            limit_bytes,
+            actual_bytes,
+            largest_attachment,
+        } => message_too_large_message(
+            peer_name,
+            limit_bytes,
+            actual_bytes,
+            largest_attachment.as_ref(),
+        ),
         crate::router::SendError::PeerWakeRefused {
             envelope_id,
             refusal,
@@ -1331,6 +1444,9 @@ fn peer_sendability_tool_name(kind: PeerSendability) -> &'static str {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[cfg(feature = "workspace-tests")]
+    mod marks_carry_rows;
+
     use super::*;
     use crate::{CommsRuntime, PubKey};
     use meerkat_contracts::wire::supervisor_bridge::{

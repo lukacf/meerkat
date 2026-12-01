@@ -274,6 +274,50 @@ signed peer codec.
 
 **Signed peer TCP/UDS wire format**: 4 bytes (big-endian) payload length followed by CBOR-encoded `Envelope` (up to 1 MB max).
 
+### Message size
+
+A message, request or response to a peer over TCP or UDS has to fit one
+frame: `max_message_bytes` (1,048,576 by default, and never more than that).
+The size is counted on the encoded envelope as it would be written, with
+every image the message carries: an image named by `image_ref` travels as its
+bytes, so it counts in full. A message's delivery marks are written into the
+same frame and count too.
+
+A send that does not fit is refused before a connection is opened. The send
+fails with `SendError::MessageTooLarge { limit_bytes, actual_bytes,
+largest_attachment }`, and the comms tools answer an error that begins with
+`message_too_large`, with the message's size, the limit and, where the
+message carries inline media, the size and media type of the largest one.
+`largest_attachment` is about inline images and video only: an attachment a
+delivery mark names is a description (a name, a media type, a size, and
+where its content is or that it was too large to carry), it counts in the
+frame as that description, and it is never what `largest_attachment`
+reports.
+Nothing was sent and nothing is cut to fit. The same message is refused
+again, so the sender has to send less or send it in parts. The receiver is
+told nothing, because nothing reached it.
+
+The acknowledgement comes back as a frame of its own, and the sender reads it
+under the same limit. An acknowledgement that names the delivery marks the
+receiver took is a little larger than a plain one. With a limit set so low
+that the acknowledgement does not fit, the message is delivered and its send
+still fails, as for an acknowledgement that was lost; at such a limit a
+marked message can fail that way where the same message without marks is
+acknowledged.
+
+The size is judged only after the sender's own trust store has named the
+peer, so the answer says nothing about a peer the sender does not trust: a
+message of any size to such a peer answers `peer_not_found_or_not_trusted`.
+
+A mob that records a failed send by its failure class records this refusal
+under `transport`: `MobError::failure_class()` answers
+`MobFailureClass::Transport` for every comms send failure, this one
+included. The class does not tell a refusal that repeats from a fault that
+passes; the error does.
+
+A peer of the same process (`inproc://`) has no frame and no such limit: the
+same message reaches it whole.
+
 ### Address formats
 
 | Scheme | Format | Use case |

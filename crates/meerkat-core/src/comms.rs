@@ -18,11 +18,12 @@ use std::sync::{
 };
 use uuid::Uuid;
 
-// The typed attachments a peer message can name. Nothing sends or reads one
-// yet, so the module is private to this crate and exports no name: a type
-// is published by the change that first gives it behaviour.
+// The attachment types are exported one by one with their first use from
+// another crate: the two the delivery marks name are exported here, the
+// checks and limits stay private until a tool uses them.
 #[allow(dead_code)]
 mod attachment;
+pub use attachment::{PeerAttachment, PeerAttachmentContent};
 
 /// Comms request intent used for all supervisor bridge commands.
 ///
@@ -2686,6 +2687,21 @@ pub enum SessionCommsIdentityRoot {
     /// fails the same way.
     Unresolved(String),
 }
+
+// The brief types are exported with their first use from another crate: the
+// mark and its topic are part of the delivery marks; the cause and the
+// delivery fact stay private until the feature that writes them.
+#[allow(dead_code)]
+mod brief;
+pub use brief::{PeerBrief, PeerBriefTopic, PeerBriefTopicError};
+mod marks;
+pub use marks::PeerMessageMarks;
+mod marks_delivery;
+pub use marks_delivery::{MarkedSendReceipt, PeerMessageMarksDelivery};
+// The word a receiver uses for a member it took is exported with its first
+// use from another crate, the acknowledgement that names it.
+#[allow(dead_code)]
+mod message_member;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

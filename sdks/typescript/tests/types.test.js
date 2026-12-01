@@ -2108,6 +2108,70 @@ describe("WorkGraph parsers", () => {
       invalidResponse,
     );
   });
+
+  it("reads WorkGraph events as recorded, beside the released event read", async () => {
+    const timestamp = "2026-11-30T10:00:00Z";
+    const answer = {
+      events: [
+        {
+          seq: 7,
+          realm_id: "example",
+          namespace: "team/appointments",
+          item_id: "prep-dentist-ride",
+          kind: "updated",
+          at: timestamp,
+          payload: {},
+          actor: { kind: "session", id: "019e63c2-0000-7000-8000-0000000000a1" },
+          previous_labels: ["x"],
+        },
+        // As an older server answers it: the event alone.
+        {
+          seq: 8,
+          realm_id: "example",
+          namespace: "team/appointments",
+          kind: "linked",
+          at: timestamp,
+        },
+      ],
+      truncated: true,
+      next_after_seq: 8,
+      event_high_water_mark: 9,
+    };
+    const seen = [];
+    const client = new MeerkatClient();
+    client.request = async (method, params) => {
+      seen.push([method, params]);
+      return answer;
+    };
+
+    const page = await client.listWorkGraphEventRecords({ realm_id: "example", limit: 2 });
+    assert.deepEqual(seen, [["workgraph/events", { realm_id: "example", limit: 2 }]]);
+    assert.deepEqual(page.events[0].actor, {
+      kind: "session",
+      id: "019e63c2-0000-7000-8000-0000000000a1",
+    });
+    assert.deepEqual(page.events[0].previous_labels, ["x"]);
+    assert.equal(page.events[0].seq, 7);
+    assert.equal(page.events[1].actor, undefined);
+    assert.equal(page.events[1].previous_labels, undefined);
+    assert.equal(page.truncated, true);
+    assert.equal(page.next_after_seq, 8);
+    assert.equal(page.event_high_water_mark, 9);
+
+    // The released read of the same answer is the released result: the
+    // events alone.
+    const released = await client.listWorkGraphEvents({ realm_id: "example", limit: 2 });
+    assert.deepEqual(Object.keys(released), ["events"]);
+    assert.equal("actor" in released.events[0], false);
+    assert.equal("previous_labels" in released.events[0], false);
+
+    const invalidResponse = (error) =>
+      error instanceof MeerkatError && error.code === "INVALID_RESPONSE";
+    client.request = async () => ({ events: [{ ...answer.events[0], actor: "a" }] });
+    await assert.rejects(client.listWorkGraphEventRecords(), invalidResponse);
+    client.request = async () => ({ events: 42 });
+    await assert.rejects(client.listWorkGraphEventRecords(), invalidResponse);
+  });
 });
 
 describe("Session wrappers", () => {

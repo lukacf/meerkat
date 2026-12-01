@@ -4,7 +4,7 @@ description: "Embedded Meta console with configurable branding, grouped roster, 
 icon: "desktop"
 ---
 
-*Mirrored from Meerkat Meta main at [0c705d060915](https://github.com/lukacf/meerkat/commit/0c705d0609159b4a4c20a9e5ed124a7605dde97a) on 2026-11-30; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [068f26a866ac](https://github.com/lukacf/meerkat/commit/068f26a866ac8995f419f5bd3b57d2ccc38582f9) on 2026-12-01; Meta version 0.9.19 at that commit.*
 
 <Note>
 Folded Q&A history and the chat-only reasoning-notice filter are available starting in Meta 0.9.19. In Meta 0.9.18, neither feature is available.
@@ -407,9 +407,9 @@ mob of its own, served by its own id beside the gateway's own mob: it is
 not listed there as a group and none of its members is. Its members are
 reached by a request that names it in `mob_id`, and a read over every mob
 (`mobs=*`) lists it to a caller who may address it. A mob's place comes from its creation record, so it stays
-under its creator's mob after that member was reset or left, while the
-gateway runs: a mob of a member whose session was archived is removed with
-its store at the gateway's next start. A mob created
+under its creator's mob after that member was reset or left, until it is
+removed: a mob of a member whose session was archived is removed with its
+store at its next load, at the latest the gateway's next start. A mob created
 for a session that is no member's is not listed, and neither are its members:
 a temporary council's mob is such a mob. A member of a nested mob has its own
 row, chat, transcript, send, schedules and retire, and a dormant member is

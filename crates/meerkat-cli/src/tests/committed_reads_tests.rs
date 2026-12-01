@@ -319,14 +319,6 @@ async fn cli_schedule_probe_and_identity_while_the_session_runs() {
             REALM.to_owned(),
             meerkat::WorkNamespace::default(),
         ),
-        run_sessions: Arc::new(CliRunSessions::default()),
-        resume: CliScheduledResume {
-            realm_id: scope.locator.realm.clone(),
-            instance_id: scope.instance_id.clone(),
-            backend: "sqlite".to_string(),
-            llm_override: None,
-        },
-        resume_gate: Arc::new(tokio::sync::Mutex::new(())),
     };
     let binding = meerkat::SessionTargetBinding::ResumableSession {
         session_id: held.session_id.clone(),

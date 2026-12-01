@@ -1007,13 +1007,25 @@ impl ScheduleService {
         }
 
         let remaining = desired_count.saturating_sub(future_pending_count);
-        let cursor = existing
+        // The walk starts after the newest due time that was planned: the
+        // later of the newest pending occurrence and the schedule's recorded
+        // planning cursor. The occurrences read here are the pending ones,
+        // so when every pending one is older than the cursor (an occurrence
+        // was claimed and went back to pending while later ones fired), a
+        // walk from the older one would plan due times that already have an
+        // occurrence. The cursor is the schedule revision's own: a revise
+        // clears it.
+        let newest_pending_utc = existing
             .iter()
             .filter(|occurrence| occurrence.schedule_revision == schedule.revision)
             .map(|occurrence| occurrence.due_at_utc)
-            .max()
-            .or(schedule.planning_cursor_utc)
-            .unwrap_or_else(|| store_now_utc - Duration::minutes(1));
+            .max();
+        let cursor = match (newest_pending_utc, schedule.planning_cursor_utc) {
+            (Some(pending), Some(recorded)) => pending.max(recorded),
+            (pending, recorded) => pending
+                .or(recorded)
+                .unwrap_or_else(|| store_now_utc - Duration::minutes(1)),
+        };
 
         let due_times = occurrences_for_horizon(
             &schedule.trigger,
@@ -1681,6 +1693,248 @@ mod tests {
                 .is_empty(),
             "far-future schedules must not be swept on ordinary ticks"
         );
+    }
+
+    fn interval_request(
+        name: &str,
+        start_at_utc: chrono::DateTime<Utc>,
+        every_seconds: u64,
+        planning_horizon_occurrences: u32,
+    ) -> CreateScheduleRequest {
+        CreateScheduleRequest {
+            name: Some(name.into()),
+            description: None,
+            trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                start_at_utc,
+                every_seconds,
+                end_at_utc: None,
+            }),
+            target: TargetBinding::session(SessionTargetBinding::ExactSession {
+                session_id: SessionId::new(),
+                action: plain_prompt_action(),
+            }),
+            misfire_policy: MisfirePolicy::CatchUpWithin { window_seconds: 60 },
+            overlap_policy: OverlapPolicy::AllowConcurrent,
+            missing_target_policy: crate::MissingTargetPolicy::MarkMisfired,
+            labels: BTreeMap::new(),
+            planning_horizon_days: Some(1),
+            planning_horizon_occurrences: Some(planning_horizon_occurrences),
+        }
+    }
+
+    fn planned_due_times(planned: &PlannedScheduleOccurrences) -> Vec<chrono::DateTime<Utc>> {
+        planned
+            .occurrences
+            .iter()
+            .map(|write| write.occurrence().due_at_utc)
+            .collect()
+    }
+
+    /// A refill reads the schedule's pending occurrences. When the only
+    /// pending one is older than the schedule's planning cursor (it was
+    /// claimed and went back to pending while a later one fired) and the
+    /// horizon has room, the refill plans the next due time after the
+    /// cursor. Walked from the older occurrence instead, it would plan the
+    /// already-fired due time again; the schedule authority refuses a
+    /// planning window that does not advance, so every refill of the
+    /// schedule would fail and nothing new would be planned until the older
+    /// occurrence left. The planner is given its time, so the row waits for
+    /// none.
+    #[tokio::test]
+    async fn a_refill_behind_a_fired_occurrence_plans_the_next_due_time()
+    -> Result<(), ScheduleDomainError> {
+        let store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let start_at_utc = Utc
+            .timestamp_millis_opt((Utc::now() + Duration::seconds(5)).timestamp_millis())
+            .single()
+            .expect("millisecond timestamp");
+        let created = service
+            .create(interval_request("every-ten-seconds", start_at_utc, 10, 2))
+            .await?;
+        // A horizon of two: the first two due times are planned, and the
+        // second is the planning cursor.
+        let schedule = service.get(&created.schedule_id).await?;
+        let planned = service.list_occurrences(&schedule.schedule_id).await?;
+        assert_eq!(
+            planned
+                .iter()
+                .map(|occurrence| occurrence.due_at_utc)
+                .collect::<Vec<_>>(),
+            [start_at_utc, start_at_utc + Duration::seconds(10)]
+        );
+        assert_eq!(
+            schedule.planning_cursor_utc,
+            Some(start_at_utc + Duration::seconds(10))
+        );
+
+        // Fifteen seconds in: the second occurrence fired and is no longer
+        // pending; the first is pending again. The pending set is the first
+        // alone, older than the cursor, and the horizon has room for one.
+        let refilled = service.plan_schedule_occurrences_from_snapshot(
+            &schedule,
+            start_at_utc + Duration::seconds(15),
+            &planned[..1],
+        )?;
+        assert_eq!(
+            planned_due_times(&refilled),
+            [start_at_utc + Duration::seconds(20)],
+            "the refill plans the next due time after the planning cursor"
+        );
+        let recorded = refilled
+            .schedule_mutator
+            .as_ref()
+            .expect("planning an occurrence records the planning window")
+            .schedule()
+            .planning_cursor_utc;
+        assert_eq!(recorded, Some(start_at_utc + Duration::seconds(20)));
+        Ok(())
+    }
+
+    /// The same scene through the service and the store, reached by a resume.
+    /// A resume plans the schedule in the same call and answers what the
+    /// planner answers. Two due times have passed; the newer occurrence
+    /// fired (it is claimed, no longer pending) and the older is still
+    /// pending, so the pending set is older than the planning cursor and the
+    /// horizon has room. The resume succeeds, the next due time is planned,
+    /// and the fired due time has its one occurrence.
+    #[tokio::test]
+    async fn a_resume_behind_a_fired_occurrence_plans_the_next_due_time()
+    -> Result<(), ScheduleDomainError> {
+        let store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store.clone());
+        // Started a hundred seconds ago, every ten seconds, a horizon of
+        // two: the create plans the two due times after its start cursor,
+        // both already passed and inside the catch-up window.
+        let start_at_utc = Utc
+            .timestamp_millis_opt((Utc::now() - Duration::seconds(100)).timestamp_millis())
+            .single()
+            .expect("millisecond timestamp");
+        let created = service
+            .create(interval_request("resumed", start_at_utc, 10, 2))
+            .await?;
+        let mut planned = service.list_occurrences(&created.schedule_id).await?;
+        planned.sort_by_key(|occurrence| occurrence.due_at_utc);
+        assert_eq!(planned.len(), 2);
+        let (older, newer) = (planned[0].clone(), planned[1].clone());
+        assert_eq!(newer.due_at_utc, older.due_at_utc + Duration::seconds(10));
+        assert_eq!(
+            service.get(&created.schedule_id).await?.planning_cursor_utc,
+            Some(newer.due_at_utc)
+        );
+
+        // The newer occurrence fires: it is claimed. The older stays pending.
+        let now_utc = Utc::now();
+        let claim = newer
+            .clone()
+            .apply(OccurrenceLifecycleInput::Claim {
+                owner_id: "resume-row".into(),
+                at_utc: now_utc,
+                lease_expires_at_utc: now_utc + Duration::seconds(30),
+                claim_token: Uuid::now_v7(),
+                admission_evidence: crate::AdmissionEvidence::None,
+            })
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        let _claimed = store
+            .commit_occurrence_write(claim.into_authorized_write())
+            .await?;
+
+        // A pause, then the resume: it plans and answers.
+        service.pause(&created.schedule_id).await?;
+        let resumed = service.resume(&created.schedule_id).await?;
+        assert_eq!(resumed.phase, SchedulePhase::Active);
+
+        let after = service.list_occurrences(&created.schedule_id).await?;
+        let due_times: Vec<_> = after
+            .iter()
+            .map(|occurrence| occurrence.due_at_utc)
+            .collect();
+        assert!(
+            due_times.contains(&(newer.due_at_utc + Duration::seconds(10))),
+            "the resume planned the next due time after the cursor: {due_times:?}"
+        );
+        assert_eq!(
+            due_times
+                .iter()
+                .filter(|due_at_utc| **due_at_utc == newer.due_at_utc)
+                .count(),
+            1,
+            "the fired due time has its one occurrence: {due_times:?}"
+        );
+        Ok(())
+    }
+
+    /// A refill never plans a due time at or before the schedule's planning
+    /// cursor: that due time already has an occurrence, pending or not. The
+    /// scene is the one in which the schedule authority's check of the
+    /// planning window would not stop a second occurrence for a fired due
+    /// time: a horizon bounded by its days, an occurrence that is pending
+    /// again for longer than the trigger's interval, and a batch that ends
+    /// beyond the cursor.
+    #[tokio::test]
+    async fn a_refill_plans_no_due_time_at_or_before_its_planning_cursor()
+    -> Result<(), ScheduleDomainError> {
+        let store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let start_at_utc = Utc
+            .timestamp_millis_opt((Utc::now() + Duration::seconds(5)).timestamp_millis())
+            .single()
+            .expect("millisecond timestamp");
+        let two_days = Duration::days(2);
+        let two_days_seconds = u64::try_from(two_days.num_seconds()).expect("a positive interval");
+        // Every two days with a horizon of one day: only the first due time
+        // lies inside the horizon at the create.
+        let created = service
+            .create(interval_request(
+                "every-two-days",
+                start_at_utc,
+                two_days_seconds,
+                64,
+            ))
+            .await?;
+        let schedule = service.get(&created.schedule_id).await?;
+        let first = service.list_occurrences(&schedule.schedule_id).await?;
+        assert_eq!(
+            first
+                .iter()
+                .map(|occurrence| occurrence.due_at_utc)
+                .collect::<Vec<_>>(),
+            [start_at_utc]
+        );
+
+        // A day later the first occurrence is claimed and not pending, and
+        // the second due time enters the horizon: it is planned and becomes
+        // the cursor.
+        let second_due_utc = start_at_utc + two_days;
+        let refilled = service.plan_schedule_occurrences_from_snapshot(
+            &schedule,
+            start_at_utc + Duration::days(1) + Duration::seconds(1),
+            &[],
+        )?;
+        assert_eq!(planned_due_times(&refilled), [second_due_utc]);
+        let schedule = refilled
+            .schedule_mutator
+            .as_ref()
+            .expect("planning an occurrence records the planning window")
+            .schedule()
+            .clone();
+        assert_eq!(schedule.planning_cursor_utc, Some(second_due_utc));
+
+        // Three days in: the second occurrence fired, the first is pending
+        // again, and the third due time enters the horizon. The batch ends
+        // beyond the cursor, so the window advances; the batch must still
+        // hold no due time at or before the cursor.
+        let refilled = service.plan_schedule_occurrences_from_snapshot(
+            &schedule,
+            start_at_utc + Duration::days(3) + Duration::seconds(1),
+            &first,
+        )?;
+        assert_eq!(
+            planned_due_times(&refilled),
+            [start_at_utc + two_days + two_days],
+            "the fired due time is not planned a second time"
+        );
+        Ok(())
     }
 
     #[tokio::test]

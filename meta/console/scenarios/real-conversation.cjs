@@ -6,7 +6,7 @@ const { chromium } = require("playwright");
 const { randomUUID } = require("node:crypto");
 const { startFixture, eventually, rpc } = require("../acceptance-runtime.cjs");
 const { startFromEmptyFirstPane } = require("./empty-first-pane.cjs");
-const { browserFailureMonitor } = require("./browser-failure-monitor.cjs");
+const { untilLastInitializingStart } = require("./browser-failure-monitor.cjs");
 
 const evidence = process.env.META_BROWSER_EVIDENCE || path.join(__dirname, "../../output/playwright/console-acceptance");
 const prose = index => `## Investigation ${index}\n\nThe reviewer checks the **candidate workgraph** and records the exact evidence. Repeated phrase, repeated phrase. Unicode: A\u030A, \u00e5 and \ud83d\ude80.\n\n- [x] Source inspected\n- [ ] Peer review pending\n\n| Check | Result |\n| --- | --- |\n| Runtime | Healthy |\n| Delivery | Confirmed |\n\n\`\`\`ts\nconst check = ${index};\n\`\`\`\n\n[Reference](https://example.com) and ![remote tracking image](https://example.com/tracker.png).\n\n`;
@@ -31,18 +31,18 @@ function browserErrors(page) {
     // subscription once more after it has read the experience for every
     // mob), and the cancelled stream of that replaced start is this
     // action's. The shared failure monitor reads the last start from the
-    // browser's requests; only its wait is used here, the failures are
-    // judged by this monitor's own matcher as before. A cancellation after
-    // that start is outside every allowance and an error.
+    // browser's requests (`untilLastInitializingStart`); only its wait is
+    // used here, the failures are judged by this monitor's own matcher as
+    // before. A cancellation after that start is outside every allowance
+    // and an error.
     async during(reason, action, matches = request => new URL(request.url()).pathname.endsWith("/timeline/stream"), { initializes } = {}) {
       assert.equal(allowed, null, "failure allowances must not overlap");
       allowed = { reason, matches };
-      const lifecycle = initializes ? browserFailureMonitor(page.context(), { origin: initializes }) : null;
       try {
-        return lifecycle
-          ? await lifecycle.during(page, reason, action, { priorRequests: () => false, initialize: true })
+        return initializes
+          ? await untilLastInitializingStart(page, { origin: initializes, reason }, action)
           : await action();
-      } finally { lifecycle?.stop(); allowed = null; }
+      } finally { allowed = null; }
     },
   };
 }

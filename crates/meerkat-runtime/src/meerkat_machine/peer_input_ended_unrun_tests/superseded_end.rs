@@ -4,19 +4,22 @@
 //! The machine's arm for a plain message whose input ended names three
 //! phases: a run finished with it, a later input superseded it, or an
 //! aggregate absorbed it. Nothing is owed for such a message and its
-//! sender's record ends. Only the first of the three arises for a peer's
-//! plain message or request today:
+//! sender's record ends.
 //!
-//! - no admission supersedes a queued input: the machine's admission plan
-//!   names an existing queued input only to coalesce it;
-//! - only the progress of a peer response coalesces (the admission arm
+//! - A later plain message under the same supersession key supersedes an
+//!   earlier one that is still unread. The ingress projection gives a key
+//!   only to a brief, a message its sender marked as its latest word on a
+//!   topic, and the key names that sender. The earlier message ends
+//!   superseded: it is answered to nobody and its sender's record ends.
+//! - A later request under the same key displaces nothing: no admission
+//!   supersedes a request, so both stay queued, both records stand, and
+//!   each ends on its own.
+//! - Only the progress of a peer response coalesces (the admission arm
 //!   `peer_response_progress`), and the machine records neither a requester
 //!   nor a sender for a response's progress.
 //!
-//! So a later message or request under the same supersession key displaces
-//! nothing: both inputs stay queued, both records stand, and each ends on
-//! its own
-//! ([`a_later_peer_input_under_the_same_supersession_key_displaces_nothing`]).
+//! Both of the first two are in
+//! [`a_later_message_under_one_key_supersedes_and_a_request_displaces_nothing`].
 //! The consumed arm has its row in the comms drain's rows.
 
 use super::*;
@@ -61,12 +64,16 @@ async fn admit_with_the_key(
 /// message, or a request, and then another of the same kind under the same
 /// supersession key while the first is still queued.
 ///
-/// - The second displaces nothing: both inputs stay queued, nothing is owed
-///   and nothing is sent, and the machine holds a record for each.
-/// - The retire that follows ends both without a run: each is answered,
-///   once, under its own id.
+/// - A second REQUEST displaces nothing: both inputs stay queued, nothing is
+///   owed and nothing is sent, and the machine holds a record for each. The
+///   retire that follows ends both without a run: each is answered, once,
+///   under its own id.
+/// - A second MESSAGE supersedes the first: the first ends superseded with
+///   no attempt and no run, nothing is owed for it, nothing is sent and its
+///   sender's record ends; the second stays queued with its record. The
+///   retire that follows ends the second alone, answered once under its id.
 #[tokio::test]
-async fn a_later_peer_input_under_the_same_supersession_key_displaces_nothing() {
+async fn a_later_message_under_one_key_supersedes_and_a_request_displaces_nothing() {
     for kind in [Kind::Request, Kind::Message] {
         let machine = Arc::new(MeerkatMachine::ephemeral());
         let (session_id, handle) = idle_session(&machine).await;
@@ -92,10 +99,16 @@ async fn a_later_peer_input_under_the_same_supersession_key_displaces_nothing() 
                 runtime.sent(),
             ),
             (
-                "Queued, attempts 0, run on record false".to_string(),
+                match kind {
+                    Kind::Request => "Queued, attempts 0, run on record false".to_string(),
+                    Kind::Message => "Superseded, attempts 0, run on record false".to_string(),
+                },
                 "Queued, attempts 0, run on record false".to_string(),
                 [None, None],
-                [true, true],
+                match kind {
+                    Kind::Request => [true, true],
+                    Kind::Message => [false, true],
+                },
                 Vec::new(),
             ),
             "{kind:?} after the second input: (the first's stored input, the second's, the \
@@ -117,11 +130,17 @@ async fn a_later_peer_input_under_the_same_supersession_key_displaces_nothing() 
                 [first, second].map(record_left),
             ),
             (
-                "retired, 2 abandoned".to_string(),
-                vec![
-                    (first, sender, PeerInputEndOutcome::EndedWithoutRun),
-                    (second, sender, PeerInputEndOutcome::EndedWithoutRun),
-                ],
+                match kind {
+                    Kind::Request => "retired, 2 abandoned".to_string(),
+                    Kind::Message => "retired, 1 abandoned".to_string(),
+                },
+                match kind {
+                    Kind::Request => vec![
+                        (first, sender, PeerInputEndOutcome::EndedWithoutRun),
+                        (second, sender, PeerInputEndOutcome::EndedWithoutRun),
+                    ],
+                    Kind::Message => vec![(second, sender, PeerInputEndOutcome::EndedWithoutRun)],
+                },
                 [None, None],
                 [false, false],
             ),

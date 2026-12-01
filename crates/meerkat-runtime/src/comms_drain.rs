@@ -251,6 +251,10 @@ pub fn spawn_comms_drain(
                 // binder is offered only a sender the transport established.
                 let sender_authentication = claim.sender_authentication();
                 let governed_send_origin = claim.governed_send_origin().cloned();
+                // The delivery marks the claim holds for this item. A claim
+                // keeps them only for a sender whose authentication was
+                // established, so a mark read here is that sender's.
+                let message_marks = claim.message_marks().clone();
                 let (claim, candidate) = match claim.delivery_contract() {
                     meerkat_core::PeerIngressDeliveryContract::DurableRuntime => {
                         let candidate = claim.candidate().cloned();
@@ -824,7 +828,7 @@ pub fn spawn_comms_drain(
                         }
 
                         let subscriber = comms_runtime.interaction_subscriber(&interaction_id);
-                        let input = match classified_interaction_to_runtime_input(
+                        let mut input = match classified_interaction_to_runtime_input(
                             &candidate,
                             &runtime_id,
                         ) {
@@ -847,6 +851,13 @@ pub fn spawn_comms_drain(
                                 return;
                             }
                         };
+                        // A plain message its sender marked as a brief is
+                        // keyed by that sender and the brief's topic, so the
+                        // machine's admission can let it take the place of
+                        // the same sender's earlier unread brief.
+                        if candidate_class == PeerInputClass::ActionableMessage {
+                            crate::peer_brief::key_a_brief(&mut input, &message_marks);
+                        }
                         let governed = governed_comms_origin(
                             &candidate,
                             sender_authentication,
@@ -8714,6 +8725,11 @@ mod tests {
         sender_authentication: std::sync::Mutex<meerkat_core::PeerIngressSenderAuthentication>,
         /// The governed origin each claimed item carries, if any.
         governed_send_origin: std::sync::Mutex<Option<meerkat_core::GovernedSendOrigin>>,
+        /// The delivery marks the transport carried beside an item, by the
+        /// item's id. The claim keeps them only for a sender whose
+        /// authentication is established, as the comms runtime's claim does.
+        message_marks:
+            std::sync::Mutex<HashMap<InteractionId, meerkat_core::comms::PeerMessageMarks>>,
     }
 
     impl TestPeerIngressQueue {
@@ -8726,7 +8742,16 @@ mod tests {
                     meerkat_core::PeerIngressSenderAuthentication::Unverified,
                 ),
                 governed_send_origin: std::sync::Mutex::new(None),
+                message_marks: std::sync::Mutex::new(HashMap::new()),
             })
+        }
+
+        /// The transport carried `marks` beside the item `id`.
+        fn carry_marks(&self, id: InteractionId, marks: meerkat_core::comms::PeerMessageMarks) {
+            self.message_marks
+                .lock()
+                .expect("message marks mutex")
+                .insert(id, marks);
         }
 
         /// Claim every later item as carrying `origin`, as an in-process
@@ -8814,6 +8839,13 @@ mod tests {
                 .lock()
                 .expect("governed origin mutex")
                 .clone();
+            let message_marks = self
+                .message_marks
+                .lock()
+                .expect("message marks mutex")
+                .get(&raw_item_id)
+                .cloned()
+                .unwrap_or_default();
             Some(
                 PeerIngressQueueClaim::from_comms_queue(
                     claim_id,
@@ -8824,7 +8856,8 @@ mod tests {
                     Arc::clone(self) as Arc<dyn PeerIngressClaimLease>,
                 )
                 .with_sender_authentication(sender_authentication)
-                .with_governed_send_origin(governed_send_origin),
+                .with_governed_send_origin(governed_send_origin)
+                .with_message_marks(message_marks),
             )
         }
     }

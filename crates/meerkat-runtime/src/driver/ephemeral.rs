@@ -4066,6 +4066,9 @@ impl EphemeralRuntimeDriver {
             .collect();
         candidates.into_iter().find_map(|queued_id| {
             let existing = self.ledger.get(&queued_id)?.persisted_input.as_ref()?;
+            if crate::peer_brief::left_in_place(input, existing) {
+                return None;
+            }
             let result = crate::coalescing::check_supersession(input, existing, &self.runtime_id);
             match result {
                 crate::coalescing::CoalescingResult::Supersedes { .. } => Some((queued_id, result)),

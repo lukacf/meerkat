@@ -20075,7 +20075,7 @@
                 "type": "null"
               }
             ],
-            "description": "The record, with the run it is about. Always present; `null` when\nnothing is on record: that run did not declare, something was stored\nafter it, the stored record is not consistent with the session, or\nthe request named another run.\n\nA run that started later and stored nothing is not in the stored\nsession: the record of the earlier run is then still answered, under\nthe earlier run's id."
+            "description": "The record, with the run it is about. Always present; `null` when\nnothing is on record: no run declared, something was stored after\nthe declared run (a later run's first committed round included), a\nlater run is running on the server that answers, the stored record\nis not consistent with the session, or the request named another\nrun.\n\nA later run that has stored nothing and that the answering server\ndoes not host (its process ended, or another process hosts it) is\nnot known to the read: the record of the earlier run is then still\nanswered, under the earlier run's id."
           }
         },
         "title": "SessionNoActionRecordResult",
@@ -26831,7 +26831,7 @@
         ]
       },
       "WireNoActionRecord": {
-        "description": "The record a session keeps of a run that ended by declaring no action:\nwhich run, and the reason its agent declared. It is answered while that\nrun is the last thing the session's stored transcript holds.\n\nA later server may add members; a reader ignores a member it does not\nknow.",
+        "description": "The record a session keeps of a run that ended by declaring no action:\nwhich run, and the reason its agent declared. It is answered while that\nrun is the last thing the session holds.\n\nA later server may add members; a reader ignores a member it does not\nknow.",
         "properties": {
           "reason": {
             "description": "The reason the agent declared. One of `nothing_to_do`,\n`already_done`, `not_addressed_to_me`, `waiting_on_another`,\n`superseded` today. The vocabulary may grow: a reader keeps a word\nit does not know.",

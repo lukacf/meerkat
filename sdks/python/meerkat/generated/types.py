@@ -2735,7 +2735,7 @@ documents and never wakes or materializes a member."""
 class WireNoActionRecord:
     """The record a session keeps of a run that ended by declaring no action:
 which run, and the reason its agent declared. It is answered while that
-run is the last thing the session's stored transcript holds.
+run is the last thing the session holds.
 
 A later server may add members; a reader ignores a member it does not
 know."""

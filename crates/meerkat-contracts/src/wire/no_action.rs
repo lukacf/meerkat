@@ -22,7 +22,7 @@ pub struct SessionNoActionRecordParams {
 
 /// The record a session keeps of a run that ended by declaring no action:
 /// which run, and the reason its agent declared. It is answered while that
-/// run is the last thing the session's stored transcript holds.
+/// run is the last thing the session holds.
 ///
 /// A later server may add members; a reader ignores a member it does not
 /// know.
@@ -56,13 +56,16 @@ impl WireNoActionRecord {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionNoActionRecordResult {
     /// The record, with the run it is about. Always present; `null` when
-    /// nothing is on record: that run did not declare, something was stored
-    /// after it, the stored record is not consistent with the session, or
-    /// the request named another run.
+    /// nothing is on record: no run declared, something was stored after
+    /// the declared run (a later run's first committed round included), a
+    /// later run is running on the server that answers, the stored record
+    /// is not consistent with the session, or the request named another
+    /// run.
     ///
-    /// A run that started later and stored nothing is not in the stored
-    /// session: the record of the earlier run is then still answered, under
-    /// the earlier run's id.
+    /// A later run that has stored nothing and that the answering server
+    /// does not host (its process ended, or another process hosts it) is
+    /// not known to the read: the record of the earlier run is then still
+    /// answered, under the earlier run's id.
     pub record: Option<WireNoActionRecord>,
 }
 

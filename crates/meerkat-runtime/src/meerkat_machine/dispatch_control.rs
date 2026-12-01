@@ -1254,13 +1254,37 @@ impl MeerkatMachine {
                         )
                         .await?;
 
-                    self.apply_session_dsl_input(
-                        &session_id,
-                        crate::meerkat_machine::dsl::MeerkatMachineInput::Recycle,
-                        "Recycle",
-                    )
-                    .await
-                    .map_err(RuntimeControlPlaneError::Internal)?;
+                    if let Err(refusal) = self
+                        .apply_session_dsl_input(
+                            &session_id,
+                            crate::meerkat_machine::dsl::MeerkatMachineInput::Recycle,
+                            "Recycle",
+                        )
+                        .await
+                    {
+                        // The machine decides: it takes no recycle while it
+                        // holds a run marked resumable. This only words that
+                        // refusal, naming the run, so the caller can act on
+                        // it; the machine's own text follows. The run is
+                        // named only when the machine itself says the mark is
+                        // what it refuses for (it would take the recycle with
+                        // the run released); every other failure keeps its
+                        // own text.
+                        let marked_run = {
+                            let drv = driver.lock().await;
+                            Self::recycle_refused_for_marked_run(
+                                &drv.shared_dsl_authority(),
+                                &refusal,
+                            )
+                        };
+                        return Err(RuntimeControlPlaneError::Internal(match marked_run {
+                            Some(run_id) => format!(
+                                "recycle refused: run {run_id} is marked resumable; resume, \
+                                 release or settle it before a recycle ({refusal})"
+                            ),
+                            None => refusal,
+                        }));
+                    }
 
                     let (transferred, active_after_recycle) = {
                         let mut drv = driver.lock().await;

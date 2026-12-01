@@ -2747,12 +2747,22 @@ jobs:
   # (a push that reaches Meta runs those jobs themselves). It warms a cache
   # and proves nothing the root CI's downstream rows do not, so the gate
   # does not wait for it.
+  #
+  # Its limit is sized for a compile the cache does not serve. Measured on
+  # main pushes, with the registry cache restored in each: one run finished
+  # in 28 min 28 s, one in 56 min 46 s, and one was cut at the 60 minute
+  # limit this job had, its build done in 40 min 53 s and its check 18 min
+  # 30 s old. How much of those compiles the cache served is not known: the
+  # job printed the cache's counters only before the compile. The compile
+  # step's own limit sits under the job's, because a step cut at the job's
+  # limit ends the job with no later step run, and the counters after the
+  # compile would not print.
   warm-cache:
     name: warm-cache
     needs: changes
     if: github.event_name == 'push' && needs.changes.outputs.meta == 'false'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -2783,9 +2793,67 @@ jobs:
           cache-targets: "false"
       - name: Compile Meta's production binaries and its no-default-features check
         working-directory: .
+        timeout-minutes: 85
         run: |
           ./scripts/repo-cargo build -p meerkat-meta --bin meta_flow_editor --bin rpc_gateway
           ./scripts/repo-cargo check -p meerkat-meta --no-default-features
+      # The compiler cache's counters after the compile, so a slow or cut run
+      # says whether the cache served it. The cache's server starts in this
+      # job, so the counters are this job's own. They are read as JSON into a
+      # file and only named counters are printed: the text form prints the
+      # cache's location. It runs after a failed or cut compile too, cannot
+      # fail the job, and prints "unknown" for what it cannot read.
+      - name: Compiler cache counters, after the compile
+        if: ${{ always() }}
+        continue-on-error: true
+        shell: bash
+        working-directory: .
+        run: |
+          sccache --show-stats --stats-format json > "${RUNNER_TEMP}/warm-cache-sccache-after.json" 2>/dev/null || true
+          python3 - <<'PY' || echo "warm-cache: compiler cache counters: unknown (the report script did not run)"
+          import json
+          import os
+          from pathlib import Path
+
+          try:
+              text = (Path(os.environ["RUNNER_TEMP"]) / "warm-cache-sccache-after.json").read_text(encoding="utf-8")
+              stats = json.loads(text)["stats"]
+              if not isinstance(stats, dict):
+                  raise ValueError("no statistics object")
+          except Exception:
+              print("warm-cache: compiler cache counters: unknown (the reading after the compile is missing or unreadable)")
+              raise SystemExit(0)
+
+
+          def count(key):
+              value = stats.get(key)
+              if isinstance(value, dict):
+                  value = value.get("counts")
+                  if not isinstance(value, dict) or not all(type(item) is int for item in value.values()):
+                      return "unknown"
+                  return str(sum(value.values()))
+              return str(value) if type(value) is int else "unknown"
+
+
+          def seconds(key):
+              value = stats.get(key)
+              if isinstance(value, dict) and type(value.get("secs")) is int and type(value.get("nanos")) is int:
+                  return f"{value['secs'] + value['nanos'] / 1e9:.1f}"
+              return "unknown"
+
+
+          counters = (
+              "compile_requests", "requests_executed", "cache_hits", "cache_misses", "cache_errors",
+              "cache_timeouts", "cache_read_errors", "forced_recaches", "cache_writes", "cache_write_errors",
+              "compilations", "compile_fails", "non_cacheable_compilations", "requests_not_cacheable",
+          )
+          print("warm-cache: compiler cache counters since its server started in this job: "
+                + " ".join(f"{key}={count(key)}" for key in counters))
+          print("warm-cache: compiler cache seconds:"
+                f" compiling={seconds('compiler_write_duration')} ({count('compilations')} compilations sccache ran)"
+                f" cache_read_hits={seconds('cache_read_hit_duration')} ({count('cache_hits')} hits)"
+                f" cache_writes={seconds('cache_write_duration')} ({count('cache_writes')} writes)")
+          PY
 
   gate:
     name: Meta gate

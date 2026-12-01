@@ -17,6 +17,7 @@ use crate::read_page::{self, PageCursor, PageRead, ReadyKey, UpdatedKey};
 use crate::store::{
     WorkGraphAdmissionFence, WorkGraphEventFilter, WorkGraphStore, WorkItemAdmissionInsert,
 };
+use crate::targets::WorkItemTargets;
 use crate::types::{
     AddEvidenceRequest, AttentionBindingRequest, AttentionBindingResult,
     AttentionContextProjection, AttentionListRequest, AttentionListResult, AttentionPauseRequest,
@@ -45,6 +46,8 @@ use crate::{
 
 // The verbs for a work item's targets, beside the released ones below.
 mod targets;
+
+use targets::{ItemTargetsRead, ReadTargets};
 
 fn validate_execution_evidence(
     binding: &WorkExecutionBinding,
@@ -651,6 +654,19 @@ impl WorkGraphService {
         &self,
         request: GoalStatusRequest,
     ) -> Result<GoalStatusResult, WorkGraphError> {
+        self.read_goal_status(request, ItemTargetsRead::Unread)
+            .await
+            .map(|(status, _)| status)
+    }
+
+    /// The body of [`Self::goal_status`]: the goal's binding and item and,
+    /// when `targets` asks for them, the item's targets from the same store
+    /// read as the item.
+    async fn read_goal_status(
+        &self,
+        request: GoalStatusRequest,
+        targets: ItemTargetsRead,
+    ) -> Result<(GoalStatusResult, WorkItemTargets), WorkGraphError> {
         let attention = self
             .attention_binding(AttentionBindingRequest {
                 binding_id: request.binding_id,
@@ -659,14 +675,15 @@ impl WorkGraphService {
             })
             .await?
             .attention;
-        let item = self
-            .get(
+        let (item, targets) = self
+            .read_item(
                 Some(attention.work_ref.realm_id.clone()),
                 Some(attention.work_ref.namespace.clone()),
                 attention.work_ref.item_id.clone(),
+                targets,
             )
             .await?;
-        Ok(GoalStatusResult { item, attention })
+        Ok((GoalStatusResult { item, attention }, targets))
     }
 
     pub async fn attention_binding(
@@ -1157,11 +1174,34 @@ impl WorkGraphService {
         namespace: Option<WorkNamespace>,
         id: WorkItemId,
     ) -> Result<WorkItem, WorkGraphError> {
+        self.read_item(realm_id, namespace, id, ItemTargetsRead::Unread)
+            .await
+            .map(|(item, _)| item)
+    }
+
+    /// The body of [`Self::get`]: the item and, when `targets` asks for them,
+    /// its targets from the same store read.
+    async fn read_item(
+        &self,
+        realm_id: Option<String>,
+        namespace: Option<WorkNamespace>,
+        id: WorkItemId,
+        targets: ItemTargetsRead,
+    ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
         let (realm_id, namespace) = self.scope(realm_id, namespace)?;
-        self.store
-            .get_item(&realm_id, &namespace, &id)
-            .await?
-            .ok_or_else(|| WorkGraphError::not_found(realm_id, namespace, id))
+        let read = match targets {
+            ItemTargetsRead::Unread => self
+                .store
+                .get_item(&realm_id, &namespace, &id)
+                .await?
+                .map(|item| (item, WorkItemTargets::none())),
+            ItemTargetsRead::WithItems => {
+                self.store
+                    .get_item_with_targets(&realm_id, &namespace, &id)
+                    .await?
+            }
+        };
+        read.ok_or_else(|| WorkGraphError::not_found(realm_id, namespace, id))
     }
 
     /// The items `filter` selects, most recently updated first, cut at its
@@ -1179,6 +1219,19 @@ impl WorkGraphService {
         &self,
         filter: WorkItemFilter,
     ) -> Result<WorkGraphItemsResponse, WorkGraphError> {
+        self.read_list_page(filter, ItemTargetsRead::Unread)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    /// The body of [`Self::list_page`]: the page and, when `targets` asks for
+    /// them, the targets of its items from the same store read, one per item
+    /// in the page's order.
+    async fn read_list_page(
+        &self,
+        filter: WorkItemFilter,
+        targets: ItemTargetsRead,
+    ) -> Result<(WorkGraphItemsResponse, Vec<WorkItemTargets>), WorkGraphError> {
         let mut filter = self.normalize_item_filter(filter)?;
         let (realm_id, namespace) =
             self.scope(filter.realm_id.clone(), filter.namespace.clone())?;
@@ -1194,7 +1247,16 @@ impl WorkGraphService {
             Some(cursor) => cursor.anchor,
             None => self.ledger_high_water_mark(&realm_id, &namespace).await?,
         };
-        let mut items = self.store.list_items(filter).await?;
+        let (mut items, read_targets) = match targets {
+            ItemTargetsRead::Unread => {
+                (self.store.list_items(filter).await?, ReadTargets::default())
+            }
+            ItemTargetsRead::WithItems => {
+                let (items, targets) = self.store.list_items_with_targets(filter).await?;
+                let read_targets = ReadTargets::beside(&items, targets);
+                (items, read_targets)
+            }
+        };
         items.sort_by(read_page::updated_order);
         let bounds = PageBounds::new(
             &items,
@@ -1214,14 +1276,19 @@ impl WorkGraphService {
         let changed_since_anchor =
             self.ledger_high_water_mark(&realm_id, &namespace).await? > anchor;
         items.truncate(bounds.end);
-        Ok(WorkGraphItemsResponse {
-            items: items.split_off(bounds.start),
-            total_items: Some(bounds.total),
-            truncated: Some(bounds.truncated()),
-            next_cursor,
-            anchor_event_seq: anchor,
-            changed_since_anchor: Some(changed_since_anchor),
-        })
+        let items = items.split_off(bounds.start);
+        let targets = read_targets.of(&items);
+        Ok((
+            WorkGraphItemsResponse {
+                items,
+                total_items: Some(bounds.total),
+                truncated: Some(bounds.truncated()),
+                next_cursor,
+                anchor_event_seq: anchor,
+                changed_since_anchor: Some(changed_since_anchor),
+            },
+            targets,
+        ))
     }
 
     /// The ready items, by priority (high first), then creation time, then
@@ -1240,6 +1307,19 @@ impl WorkGraphService {
         &self,
         filter: ReadyWorkFilter,
     ) -> Result<WorkGraphItemsResponse, WorkGraphError> {
+        self.read_ready_page(filter, ItemTargetsRead::Unread)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    /// The body of [`Self::ready_page`]: the page and, when `targets` asks
+    /// for them, the targets of its items from the same namespace
+    /// observation, one per item in the page's order.
+    async fn read_ready_page(
+        &self,
+        filter: ReadyWorkFilter,
+        targets: ItemTargetsRead,
+    ) -> Result<(WorkGraphItemsResponse, Vec<WorkItemTargets>), WorkGraphError> {
         let output_limit = bounded_collection_limit(filter.limit)?;
         let (realm_id, namespace) =
             self.scope(filter.realm_id.clone(), filter.namespace.clone())?;
@@ -1252,10 +1332,23 @@ impl WorkGraphService {
             Some(cursor) => cursor.anchor,
             None => self.ledger_high_water_mark(&realm_id, &namespace).await?,
         };
-        let (now, all_items, edges) = self
-            .store
-            .read_namespace_graph(&realm_id, &namespace)
-            .await?;
+        let (now, all_items, edges, read_targets) = match targets {
+            ItemTargetsRead::Unread => {
+                let (now, items, edges) = self
+                    .store
+                    .read_namespace_graph(&realm_id, &namespace)
+                    .await?;
+                (now, items, edges, ReadTargets::default())
+            }
+            ItemTargetsRead::WithItems => {
+                let (now, items, targets, edges) = self
+                    .store
+                    .read_namespace_graph_with_targets(&realm_id, &namespace)
+                    .await?;
+                let read_targets = ReadTargets::beside(&items, targets);
+                (now, items, edges, read_targets)
+            }
+        };
         let graph = NamespaceGraphIndex::new(&all_items, &edges);
         let labels = filter.labels;
         let mut ready = Vec::new();
@@ -1287,18 +1380,23 @@ impl WorkGraphService {
             .transpose()?;
         let changed_since_anchor =
             self.ledger_high_water_mark(&realm_id, &namespace).await? > anchor;
-        Ok(WorkGraphItemsResponse {
-            items: bounds
-                .page(&ready)
-                .iter()
-                .map(|item| (*item).clone())
-                .collect(),
-            total_items: Some(bounds.total),
-            truncated: Some(bounds.truncated()),
-            next_cursor,
-            anchor_event_seq: anchor,
-            changed_since_anchor: Some(changed_since_anchor),
-        })
+        let items = bounds
+            .page(&ready)
+            .iter()
+            .map(|item| (*item).clone())
+            .collect::<Vec<_>>();
+        let targets = read_targets.of(&items);
+        Ok((
+            WorkGraphItemsResponse {
+                items,
+                total_items: Some(bounds.total),
+                truncated: Some(bounds.truncated()),
+                next_cursor,
+                anchor_event_seq: anchor,
+                changed_since_anchor: Some(changed_since_anchor),
+            },
+            targets,
+        ))
     }
 
     /// One observation of the namespace: the items `filter` selects, most
@@ -1316,6 +1414,19 @@ impl WorkGraphService {
         &self,
         filter: WorkGraphSnapshotFilter,
     ) -> Result<WorkGraphSnapshot, WorkGraphError> {
+        self.read_snapshot(filter, ItemTargetsRead::Unread)
+            .await
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// The body of [`Self::snapshot`]: the snapshot and, when `targets` asks
+    /// for them, the targets of its items from the same namespace
+    /// observation, one per item in the snapshot's order.
+    async fn read_snapshot(
+        &self,
+        filter: WorkGraphSnapshotFilter,
+        targets: ItemTargetsRead,
+    ) -> Result<(WorkGraphSnapshot, Vec<WorkItemTargets>), WorkGraphError> {
         let filter = self.normalize_snapshot_filter(filter)?;
         let cursor = filter
             .cursor
@@ -1323,7 +1434,8 @@ impl WorkGraphService {
             .map(|cursor| read_page::decode_cursor::<UpdatedKey>(cursor, PageRead::Snapshot))
             .transpose()?;
         let limit = filter.limit.unwrap_or(DEFAULT_COLLECTION_LIMIT);
-        self.observe_snapshot(&filter, cursor.as_ref(), limit).await
+        self.observe_snapshot(&filter, cursor.as_ref(), limit, targets)
+            .await
     }
 
     /// One observation of the namespace with every item `filter` selects:
@@ -1342,18 +1454,23 @@ impl WorkGraphService {
         filter.limit = None;
         filter.cursor = None;
         let filter = self.normalize_snapshot_filter(filter)?;
-        self.observe_snapshot(&filter, None, usize::MAX).await
+        self.observe_snapshot(&filter, None, usize::MAX, ItemTargetsRead::Unread)
+            .await
+            .map(|(snapshot, _)| snapshot)
     }
 
     /// The snapshot body: one observation of the namespace, the items
     /// `filter` selects most recently updated first, after `cursor` and cut
-    /// at `limit`, with their edges, attention bindings and ready ids.
+    /// at `limit`, with their edges, attention bindings and ready ids; and,
+    /// when `targets` asks for them, the targets of those items from the
+    /// same observation, one per item in the snapshot's order.
     async fn observe_snapshot(
         &self,
         filter: &WorkGraphSnapshotFilter,
         cursor: Option<&PageCursor<UpdatedKey>>,
         limit: usize,
-    ) -> Result<WorkGraphSnapshot, WorkGraphError> {
+        targets: ItemTargetsRead,
+    ) -> Result<(WorkGraphSnapshot, Vec<WorkItemTargets>), WorkGraphError> {
         let realm_id = filter
             .realm_id
             .clone()
@@ -1362,10 +1479,22 @@ impl WorkGraphService {
             .namespace
             .clone()
             .unwrap_or_else(|| self.default_namespace.clone());
-        let read = self
-            .store
-            .read_namespace_snapshot(&realm_id, &namespace)
-            .await?;
+        let (read, read_targets) = match targets {
+            ItemTargetsRead::Unread => (
+                self.store
+                    .read_namespace_snapshot(&realm_id, &namespace)
+                    .await?,
+                ReadTargets::default(),
+            ),
+            ItemTargetsRead::WithItems => {
+                let (read, targets) = self
+                    .store
+                    .read_namespace_snapshot_with_targets(&realm_id, &namespace)
+                    .await?;
+                let read_targets = ReadTargets::beside(&read.items, targets);
+                (read, read_targets)
+            }
+        };
         // The observation's own high-water mark is atomic with its rows, so
         // a first page anchors the walk on it.
         let anchor = cursor.map_or(read.event_high_water_mark, |cursor| cursor.anchor);
@@ -1435,23 +1564,27 @@ impl WorkGraphService {
             })
             .transpose()?;
         let items = page.iter().map(|item| (*item).clone()).collect::<Vec<_>>();
+        let targets = read_targets.of(&items);
 
-        Ok(WorkGraphSnapshot {
-            realm_id,
-            namespace: Some(namespace),
-            all_namespaces: false,
-            captured_at: read.captured_at,
-            event_high_water_mark: read.event_high_water_mark,
-            items,
-            edges,
-            attention,
-            ready_item_ids,
-            total_items: Some(bounds.total),
-            truncated: Some(bounds.truncated()),
-            next_cursor,
-            anchor_event_seq: anchor,
-            changed_since_anchor: Some(read.event_high_water_mark > anchor),
-        })
+        Ok((
+            WorkGraphSnapshot {
+                realm_id,
+                namespace: Some(namespace),
+                all_namespaces: false,
+                captured_at: read.captured_at,
+                event_high_water_mark: read.event_high_water_mark,
+                items,
+                edges,
+                attention,
+                ready_item_ids,
+                total_items: Some(bounds.total),
+                truncated: Some(bounds.truncated()),
+                next_cursor,
+                anchor_event_seq: anchor,
+                changed_since_anchor: Some(read.event_high_water_mark > anchor),
+            },
+            targets,
+        ))
     }
 
     pub async fn claim(&self, request: ClaimWorkItemRequest) -> Result<WorkItem, WorkGraphError> {

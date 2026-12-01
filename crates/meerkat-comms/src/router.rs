@@ -3212,7 +3212,7 @@ mod tests {
 
         let dial_takes = Duration::from_millis(50);
         let result = tokio::time::timeout(
-            Duration::from_secs(600),
+            Duration::from_mins(10),
             run_socket_route_operation("tcp://trusted-peer:4311", false, Duration::ZERO, async {
                 tokio::time::sleep(dial_takes).await;
                 router.send_on_stream(&mut sender, envelope, false).await

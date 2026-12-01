@@ -124,6 +124,7 @@ fn generated_admission_projection(
 
 /// Resolve one admission on `authority`, which keeps what the machine wrote
 /// for it: the counted facts of later admissions build on earlier ones.
+#[allow(clippy::too_many_arguments)]
 fn generated_admission_projection_on(
     authority: &mut mm_dsl::MeerkatMachineAuthority,
     input_id: String,

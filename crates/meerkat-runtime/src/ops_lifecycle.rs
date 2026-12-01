@@ -4935,7 +4935,7 @@ mod tests {
                 .advance_completion_cursor(consumer, watermark, Some(&cursor_state))
                 .unwrap();
         }
-        assert_eq!(drain(), [own.clone()]);
+        assert_eq!(drain(), std::slice::from_ref(&own));
         assert!(
             registry.snapshot(&own).unwrap().is_none(),
             "the record is gone once a turn took the end and a drain collected it"

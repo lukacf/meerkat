@@ -1058,15 +1058,17 @@ impl SqliteScheduleStore {
     async fn commit_schedule_write_impl(
         &self,
         write: AuthorizedScheduleWrite,
-    ) -> Result<ScheduleTransitionCommit, StoreError> {
+    ) -> Result<Result<ScheduleTransitionCommit, RefusedWrite>, StoreError> {
         self.with_conn(move |conn| {
             let tx = begin_immediate_transaction(conn)?;
             reject_standalone_supersession_write(&write)?;
-            verify_authorized_schedule_write_in_txn(&tx, &write)?;
+            if let Some(refusal) = verify_authorized_schedule_write_in_txn(&tx, &write)? {
+                return Ok(Err(refusal));
+            }
             let schedule = write.schedule().clone();
             write_schedule_in_txn(&tx, &schedule)?;
             tx.commit()?;
-            Ok(write.into_transition_commit_after_store_commit(schedule))
+            Ok(Ok(write.into_transition_commit_after_store_commit(schedule)))
         })
         .await
     }
@@ -1076,10 +1078,12 @@ impl SqliteScheduleStore {
         schedule: AuthorizedScheduleWrite,
         occurrences: Vec<AuthorizedOccurrenceWrite>,
         refill_deadline: ScheduleRefillDeadlineProjection,
-    ) -> Result<Result<ScheduleMutationCommit, SecondOccurrenceForDueTime>, StoreError> {
+    ) -> Result<Result<ScheduleMutationCommit, RefusedWrite>, StoreError> {
         self.with_conn(move |conn| {
             let tx = begin_immediate_transaction(conn)?;
-            verify_authorized_schedule_write_in_txn(&tx, &schedule)?;
+            if let Some(refusal) = verify_authorized_schedule_write_in_txn(&tx, &schedule)? {
+                return Ok(Err(refusal));
+            }
             let mut new_in_batch = std::collections::BTreeSet::new();
             for occurrence in &occurrences {
                 if occurrence.has_generated_outputs() {
@@ -1249,7 +1253,7 @@ impl SqliteScheduleStore {
     async fn commit_occurrence_write_impl(
         &self,
         write: AuthorizedOccurrenceWrite,
-    ) -> Result<Result<OccurrenceTransitionCommit, SecondOccurrenceForDueTime>, StoreError> {
+    ) -> Result<Result<OccurrenceTransitionCommit, RefusedWrite>, StoreError> {
         self.with_conn(move |conn| {
             let tx = begin_immediate_transaction(conn)?;
             if let Some(refusal) =
@@ -1267,8 +1271,7 @@ impl SqliteScheduleStore {
     async fn commit_occurrence_writes_impl(
         &self,
         writes: Vec<AuthorizedOccurrenceWrite>,
-    ) -> Result<Result<Vec<OccurrenceTransitionCommit>, SecondOccurrenceForDueTime>, StoreError>
-    {
+    ) -> Result<Result<Vec<OccurrenceTransitionCommit>, RefusedWrite>, StoreError> {
         self.with_conn(move |conn| {
             let tx = begin_immediate_transaction(conn)?;
             let mut new_in_batch = std::collections::BTreeSet::new();
@@ -1995,7 +1998,8 @@ impl ScheduleStore for SqliteScheduleStore {
     ) -> Result<ScheduleTransitionCommit, ScheduleStoreError> {
         self.commit_schedule_write_impl(write)
             .await
-            .map_err(into_schedule_store_error)
+            .map_err(into_schedule_store_error)?
+            .map_err(RefusedWrite::into_schedule_store_error)
     }
 
     async fn get_schedule(
@@ -2032,7 +2036,7 @@ impl ScheduleStore for SqliteScheduleStore {
         self.commit_occurrence_write_impl(write)
             .await
             .map_err(into_schedule_store_error)?
-            .map_err(SecondOccurrenceForDueTime::into_schedule_store_error)
+            .map_err(RefusedWrite::into_schedule_store_error)
     }
 
     async fn commit_occurrence_writes(
@@ -2042,7 +2046,7 @@ impl ScheduleStore for SqliteScheduleStore {
         self.commit_occurrence_writes_impl(writes)
             .await
             .map_err(into_schedule_store_error)?
-            .map_err(SecondOccurrenceForDueTime::into_schedule_store_error)
+            .map_err(RefusedWrite::into_schedule_store_error)
     }
 
     async fn commit_schedule_mutation(
@@ -2057,7 +2061,7 @@ impl ScheduleStore for SqliteScheduleStore {
         )
         .await
         .map_err(into_schedule_store_error)?
-        .map_err(SecondOccurrenceForDueTime::into_schedule_store_error)
+        .map_err(RefusedWrite::into_schedule_store_error)
     }
 
     async fn commit_schedule_refill(
@@ -2073,7 +2077,7 @@ impl ScheduleStore for SqliteScheduleStore {
         )
         .await
         .map_err(into_schedule_store_error)?
-        .map_err(SecondOccurrenceForDueTime::into_schedule_store_error)
+        .map_err(RefusedWrite::into_schedule_store_error)
     }
 
     async fn record_refill_deadline_if_current(
@@ -2429,26 +2433,39 @@ fn read_occurrence_in_txn(
     .transpose()
 }
 
+/// The authorized schedule write's own prior check, inside the write's
+/// transaction: `Some` when the schedule the write was made from is no
+/// longer the schedule the store holds.
 fn verify_authorized_schedule_write_in_txn(
     tx: &rusqlite::Transaction<'_>,
     write: &AuthorizedScheduleWrite,
-) -> Result<(), StoreError> {
+) -> Result<Option<RefusedWrite>, StoreError> {
     let current = read_schedule_in_txn(tx, write.schedule_id())?;
-    write
+    Ok(write
         .precondition()
         .check_current(current.as_ref())
-        .map_err(StoreError::Internal)
+        .err()
+        .map(RefusedWrite))
 }
 
-/// A new occurrence the store refuses under its rule of one occurrence per
-/// schedule revision and due time (see `meerkat_schedule::ScheduleStore`).
-/// The trait answers it as `ScheduleStoreError::Concurrency`, the class of a
-/// failed write precondition, with this text. It is carried beside
-/// `StoreError`, which has no such class.
+/// A write the store refuses because its own prior check fails, or because
+/// of the store's rule on new occurrences. The check is the authorized
+/// write's precondition: the schedule or the occurrence the write was made
+/// from is no longer what the store holds (another writer's commit came
+/// first), a row is held where the write expects none, or none where it
+/// expects one. The check answers the same way when it cannot compare, that
+/// is when it cannot make the fingerprint of the held row; that answer is
+/// carried here too and not told apart, as on the in-memory store, which
+/// answers every refusal of the check as one class. The rule is one
+/// occurrence per schedule revision and due time (see
+/// `meerkat_schedule::ScheduleStore`). The trait answers the carrier as
+/// `ScheduleStoreError::Concurrency` with this text. It is carried beside
+/// `StoreError`, which has no such class, and the transaction that found it
+/// is dropped, so nothing of the call is written.
 #[derive(Debug)]
-struct SecondOccurrenceForDueTime(String);
+struct RefusedWrite(String);
 
-impl SecondOccurrenceForDueTime {
+impl RefusedWrite {
     fn into_schedule_store_error(self) -> ScheduleStoreError {
         ScheduleStoreError::Concurrency(self.0)
     }
@@ -2469,22 +2486,22 @@ WHERE schedule_id = ?1
 LIMIT 1";
 
 /// The authorized write's own prior check, then the store's rule on new
-/// occurrences, both inside the write's transaction. A write that brings a
-/// new occurrence (no row has its id) is refused when a row of the same
-/// schedule, revision and due time exists, or an earlier new occurrence of
-/// the same call (`new_in_batch`) has them. A write that changes a row the
-/// store holds is never refused here, so a file that already holds such a
-/// pair keeps serving it.
+/// occurrences, both inside the write's transaction. `Some` when the
+/// occurrence the write was made from is no longer what the store holds.
+/// A write that brings a new occurrence (no row has its id) is also refused
+/// when a row of the same schedule, revision and due time exists, or an
+/// earlier new occurrence of the same call (`new_in_batch`) has them. A
+/// write that changes a row the store holds is never refused by that rule,
+/// so a file that already holds such a pair keeps serving it.
 fn verify_occurrence_write_in_txn(
     tx: &rusqlite::Transaction<'_>,
     write: &AuthorizedOccurrenceWrite,
     new_in_batch: &mut std::collections::BTreeSet<OccurrenceDueKey>,
-) -> Result<Option<SecondOccurrenceForDueTime>, StoreError> {
+) -> Result<Option<RefusedWrite>, StoreError> {
     let current = read_occurrence_in_txn(tx, write.occurrence_id())?;
-    write
-        .precondition()
-        .check_current(current.as_ref())
-        .map_err(StoreError::Internal)?;
+    if let Err(lost_precondition) = write.precondition().check_current(current.as_ref()) {
+        return Ok(Some(RefusedWrite(lost_precondition)));
+    }
     if current.is_some() {
         return Ok(None);
     }
@@ -2509,7 +2526,7 @@ fn verify_occurrence_write_in_txn(
         None => None,
     };
     if let Some(held) = held {
-        return Ok(Some(SecondOccurrenceForDueTime(format!(
+        return Ok(Some(RefusedWrite(format!(
             "schedule {} revision {} already has an occurrence due at {} ({held}); \
              a second one ({}) is refused",
             occurrence.schedule_id,
@@ -3966,9 +3983,10 @@ mod tests {
 /// rows in its own crate; the third is this store's: a file written before
 /// the rule. The fourth is the planner's side on this store: a refill the
 /// rule refused plans again from what the store holds. The fifth is what
-/// this store answers a refill that another writer overtook. The sixth is the
-/// read a planner makes of the due times an earlier revision fired, from a
-/// due time on: this store answers it as the in-memory store does.
+/// this store answers a refill that another writer overtook: a concurrency
+/// loss, like the in-memory store. The sixth is the read a planner makes of
+/// the due times an earlier revision fired, from a due time on: this store
+/// answers it as the in-memory store does.
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod one_occurrence_per_due_time_tests {
@@ -4450,16 +4468,14 @@ mod one_occurrence_per_due_time_tests {
     /// Another writer's commit moved the schedule's planning cursor; a
     /// refill planned from the schedule as it was before carries a schedule
     /// write whose precondition no longer holds, and an occurrence for a
-    /// due time the other writer planned. This store answers the failed
-    /// precondition as `ScheduleStoreError::Internal`, where the in-memory
-    /// store answers `Concurrency`. A refill reads only `Concurrency` as a
-    /// refusal to plan again from the store, so on this store an overtaken
-    /// refill is not planned again: its caller gets this error, nothing of
-    /// it is written, and the next refill starts from a fresh read. Of the
-    /// refusals, only the rule of one occurrence per due time reaches a
-    /// refill's second plan here.
+    /// due time the other writer planned. This store answers the lost
+    /// precondition as `ScheduleStoreError::Concurrency`, as the in-memory
+    /// store does, and writes nothing of the refill: the class a refill
+    /// reads to plan once more from the store. (The rows of every call on
+    /// both stores, and of the refill planned again in a driver tick, are in
+    /// `tests/schedule_lost_precondition_class.rs`.)
     #[tokio::test]
-    async fn a_refill_planned_from_an_overtaken_schedule_gets_this_stores_answer() {
+    async fn a_refill_planned_from_an_overtaken_schedule_is_a_concurrency_loss() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = open(&dir.path().join("schedule.sqlite3"));
         let service = ScheduleService::new(Arc::clone(&store));
@@ -4512,10 +4528,10 @@ mod one_occurrence_per_due_time_tests {
         assert!(
             matches!(
                 &answer,
-                Err(ScheduleStoreError::Internal(detail))
+                Err(ScheduleStoreError::Concurrency(detail))
                     if detail.contains("schedule write precondition")
             ),
-            "this store answers an overtaken schedule write as an internal error: {answer:?}"
+            "this store answers an overtaken schedule write as a concurrency loss: {answer:?}"
         );
         assert_eq!(
             held(&store, &created.schedule_id).await,

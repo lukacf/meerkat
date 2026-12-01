@@ -12953,6 +12953,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `recycle_requires_registered_epoch`
+  - `no_run_marked_resumable`
 - Emits: `InitiateRecycle`
 - To: `Idle`
 
@@ -12962,6 +12963,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `recycle_requires_registered_epoch`
+  - `no_run_marked_resumable`
 - Emits: `InitiateRecycle`
 - To: `Attached`
 

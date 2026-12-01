@@ -4012,10 +4012,9 @@ mod tests {
     /// a schedule write whose precondition no longer holds. The in-memory
     /// store answers that as `Concurrency`, and the refill plans from the
     /// store, after the other's planning cursor, in the same call: no
-    /// refill fault. This is the in-memory store's answer only: the SQLite
-    /// store answers a failed write precondition as an internal error (its
-    /// own row in `meerkat-store`), and there an overtaken refill is not
-    /// planned again.
+    /// refill fault. The SQLite store answers the same class; its rows,
+    /// through a driver tick, are in `meerkat-store`
+    /// (`tests/schedule_lost_precondition_class.rs`).
     #[tokio::test]
     async fn a_refused_refill_overtaken_on_the_memory_store_plans_from_the_winners_cursor() {
         let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::default());

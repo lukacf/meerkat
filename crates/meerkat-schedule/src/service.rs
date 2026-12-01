@@ -788,11 +788,9 @@ impl ScheduleService {
     /// call's error.
     ///
     /// Which refusals arrive as `Concurrency` is the store's. Both stores of
-    /// this repository answer their rule of one occurrence per due time
-    /// that way. A write precondition that no longer holds (another writer
-    /// changed the schedule first) is `Concurrency` from the in-memory
-    /// store and an internal error from the SQLite store, which is this
-    /// call's error with no second plan.
+    /// this repository answer two that way: their rule of one occurrence
+    /// per due time, and a write precondition that no longer holds because
+    /// another writer changed the schedule first.
     pub async fn refill_horizon(
         &self,
         schedule_id: &ScheduleId,
@@ -828,13 +826,11 @@ impl ScheduleService {
     /// store refuses its batch with
     /// [`ScheduleStoreError::Concurrency`], the candidate no longer
     /// describes the store (the revision holds a due time the candidate's
-    /// pending occurrences do not show, or, on a store that answers a
-    /// failed write precondition that way, another writer changed the
+    /// pending occurrences do not show, or another writer changed the
     /// schedule), and the refill reads the store once and plans once more
     /// ([`Self::plan_refill_from_store`]). A refusal of that second batch is
     /// the call's error: the driver reports it as the schedule's refill
-    /// fault and the next tick starts from a fresh candidate. See
-    /// [`Self::refill_horizon`] for which refusals each store answers so.
+    /// fault and the next tick starts from a fresh candidate.
     pub(crate) async fn refill_candidate(
         &self,
         candidate: ScheduleRefillCandidate,
@@ -941,10 +937,8 @@ impl ScheduleService {
 
     /// Whether the store answered a refill's commit with
     /// [`ScheduleStoreError::Concurrency`]: the store's rule of one
-    /// occurrence per due time on both stores of this repository, and on the
-    /// in-memory store also a write precondition that no longer holds. Any
-    /// other error is not a refusal to plan again from: the SQLite store's
-    /// answer to a failed write precondition, an internal error, among them.
+    /// occurrence per due time, or a write precondition that no longer
+    /// holds. Any other error is not a refusal to plan again from.
     fn refused_by_the_store(refill: &Result<Vec<Occurrence>, ScheduleDomainError>) -> bool {
         matches!(
             refill,

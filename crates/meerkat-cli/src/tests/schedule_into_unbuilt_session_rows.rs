@@ -993,3 +993,55 @@ async fn the_run_command_registers_its_session_with_the_surface_it_builds() {
     eprintln!("stored user messages after the command returned: {texts:?}");
     assert_eq!(times(&texts, "check after the command"), 1, "{texts:?}");
 }
+
+/// A session that another host of the realm holds live is not made live a
+/// second time. Two hosts open the realm, each on its own, as two rkat
+/// processes do; the first holds its session live, and the second takes a
+/// fire for that session. The realm's hosting claim says who serves the
+/// session, so the second host builds nothing: the fire fails as a target
+/// it could not materialize, with that reason, and the first host's live
+/// session and the stored transcript are as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fire_for_a_session_another_host_holds_live_builds_nothing_and_says_why() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "two-hosts");
+    let (_, first) = create_persistence_bundle(&scope)
+        .await
+        .expect("the first host opens the realm");
+    let run = a_run_with_one_turn(&scope, first).await;
+    let first_actor = run
+        .service
+        .live_session_actor_witness(&run.session_id)
+        .await
+        .expect("the first host holds its session live");
+
+    let surface = the_persistent_surface(&scope).await;
+    let occurrence = surface
+        .fire("other-host", exact(&run.session_id, check_in()))
+        .await;
+    a_typed_materialization_failure(
+        "a session another host holds live",
+        &occurrence,
+        &run.session_id,
+        "is served by another runtime owner on this realm",
+    );
+    assert!(
+        !surface.holds_live(&run.session_id).await,
+        "the second host made no live copy"
+    );
+    let first_actor_after = run
+        .service
+        .live_session_actor_witness(&run.session_id)
+        .await;
+    assert!(
+        first_actor_after.as_ref() == Some(&first_actor),
+        "the first host's live session is the one it was"
+    );
+    let texts = surface.stored_user_texts(&run.session_id).await;
+    assert_eq!(
+        texts,
+        vec!["seed".to_string()],
+        "the transcript is as it was"
+    );
+    run.end().await;
+}

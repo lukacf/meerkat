@@ -1261,6 +1261,7 @@ pub struct PeerIngressQueueClaim {
     candidate: Option<PeerInputCandidate>,
     sender_authentication: PeerIngressSenderAuthentication,
     governed_send_origin: Option<GovernedSendOrigin>,
+    message_marks: crate::comms::PeerMessageMarks,
     lease: Option<Arc<dyn PeerIngressClaimLease>>,
 }
 
@@ -1294,18 +1295,23 @@ impl PeerIngressQueueClaim {
             candidate,
             sender_authentication: PeerIngressSenderAuthentication::Unverified,
             governed_send_origin: None,
+            message_marks: crate::comms::PeerMessageMarks::default(),
             lease: Some(lease),
         }
     }
 
     /// The same claim with the sender authentication the comms queue
-    /// recorded for its item when the transport admitted it.
+    /// recorded for its item when the transport admitted it. A claim whose
+    /// sender is not authenticated keeps no delivery marks.
     #[doc(hidden)]
     pub fn with_sender_authentication(
         mut self,
         authentication: PeerIngressSenderAuthentication,
     ) -> Self {
         self.sender_authentication = authentication;
+        if !authentication.is_established() {
+            self.message_marks = crate::comms::PeerMessageMarks::default();
+        }
         self
     }
 
@@ -1329,6 +1335,28 @@ impl PeerIngressQueueClaim {
     /// without it has none.
     pub fn governed_send_origin(&self) -> Option<&GovernedSendOrigin> {
         self.governed_send_origin.as_ref()
+    }
+
+    /// The same claim with the delivery marks the comms queue took from the
+    /// envelope of its item. The claim keeps them only when its sender is
+    /// authenticated (see [`PeerIngressSenderAuthentication::is_established`]):
+    /// marks given to a claim of any other sender are dropped, so set the
+    /// sender authentication first.
+    #[doc(hidden)]
+    pub fn with_message_marks(mut self, marks: crate::comms::PeerMessageMarks) -> Self {
+        if self.sender_authentication.is_established() {
+            self.message_marks = marks;
+        }
+        self
+    }
+
+    /// The optional delivery marks an authenticated sender put on its
+    /// message (see [`crate::comms::PeerMessageMarks`]): a sender whose
+    /// signature the listener verified, or a sender in the same process. A
+    /// claim built without them, a claim of any other sender, and every item
+    /// that is not a peer message, has none.
+    pub fn message_marks(&self) -> &crate::comms::PeerMessageMarks {
+        &self.message_marks
     }
 
     pub fn claim_id(&self) -> PeerIngressClaimId {
@@ -1431,6 +1459,85 @@ pub struct PeerIngressRuntimeSnapshot {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    struct NoopClaimLease;
+
+    impl PeerIngressClaimLease for NoopClaimLease {
+        fn commit(
+            &self,
+            _claim_id: PeerIngressClaimId,
+            _receipt: Arc<dyn std::any::Any + Send + Sync>,
+        ) -> Result<(), PeerIngressClaimCommitError> {
+            Ok(())
+        }
+
+        fn handoff_volatile(
+            &self,
+            _claim_id: PeerIngressClaimId,
+        ) -> Result<(), PeerIngressClaimCommitError> {
+            Ok(())
+        }
+
+        fn release(&self, _claim_id: PeerIngressClaimId) {}
+    }
+
+    fn a_claim() -> PeerIngressQueueClaim {
+        PeerIngressQueueClaim::from_comms_queue(
+            PeerIngressClaimId(Uuid::new_v4()),
+            InteractionId(Uuid::new_v4()),
+            PeerInputClass::ActionableMessage,
+            PeerIngressDeliveryContract::DurableRuntime,
+            None,
+            Arc::new(NoopClaimLease),
+        )
+    }
+
+    /// A queue claim of an authenticated sender reads back the delivery
+    /// marks the comms queue gave it, and a claim built without any has none.
+    #[test]
+    fn a_queue_claim_reads_back_the_marks_it_was_given_and_has_none_by_default() {
+        assert!(a_claim().message_marks().is_empty());
+
+        let marks =
+            crate::comms::PeerMessageMarks::default().with_brief(crate::comms::PeerBrief::new(
+                crate::comms::PeerBriefTopic::parse("status").expect("a topic"),
+            ));
+        for authentication in [
+            PeerIngressSenderAuthentication::SignatureVerified,
+            PeerIngressSenderAuthentication::InProcess,
+        ] {
+            let claim = a_claim()
+                .with_sender_authentication(authentication)
+                .with_message_marks(marks.clone());
+            assert_eq!(claim.message_marks(), &marks, "{authentication:?}");
+        }
+    }
+
+    /// A claim whose sender nothing established keeps no marks, whichever
+    /// way it is built: marks given to it are dropped, and marks it held are
+    /// dropped when its sender authentication is set to unverified.
+    #[test]
+    fn a_queue_claim_of_an_unverified_sender_keeps_no_marks() {
+        let marks =
+            crate::comms::PeerMessageMarks::default().with_brief(crate::comms::PeerBrief::new(
+                crate::comms::PeerBriefTopic::parse("status").expect("a topic"),
+            ));
+
+        // A claim is unverified until its sender authentication is set.
+        let claim = a_claim().with_message_marks(marks.clone());
+        assert!(claim.message_marks().is_empty());
+
+        let claim = a_claim()
+            .with_sender_authentication(PeerIngressSenderAuthentication::Unverified)
+            .with_message_marks(marks.clone());
+        assert!(claim.message_marks().is_empty());
+
+        let claim = a_claim()
+            .with_sender_authentication(PeerIngressSenderAuthentication::SignatureVerified)
+            .with_message_marks(marks)
+            .with_sender_authentication(PeerIngressSenderAuthentication::Unverified);
+        assert!(claim.message_marks().is_empty());
+    }
 
     #[test]
     fn kickoff_lifecycle_projection_preserves_no_peer_reply_and_local_completion() {

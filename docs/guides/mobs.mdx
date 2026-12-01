@@ -130,7 +130,8 @@ and `mob_not_running` are two that leave it a member). A helper whose call
 ended with its host stays too: a restarted host restores it seated and
 idle. A helper that stays does so until its owner's session is archived
 (for an owner that is a
-mob member retired by its mob: until the host's next start) or it is
+mob member retired by its mob: until the helper's mob is next loaded, at the
+latest the host's next start) or it is
 retired with `mob_retire_member` by a session that manages the mob (the
 error's `session_manages_mob` says whether the caller does), or by the host.
 On a Meta
@@ -1171,11 +1172,22 @@ that identity's next spawn goes above the recovered high-water.
 When a session's mobs end depends on what archives the session. A member
 its mob retires has its session archived by the mob, and the mobs that
 session owns (the mobs its agent created with `mob_create`, and the session's
-implicit mob with its delegates and forks) end with it at the next start of
-the host: the mob's retire archives the session and leaves its mobs to that
-start. The archive of a store-owned identity is such a retirement: each of
-the mobs its agent created is removed with its store at the host's next
-start, and unarchiving the identity does not bring them back. A session
+implicit mob with its delegates and forks) end with it, each at its own next
+load and at the latest at the next start of the host: the mob's retire
+archives the session and leaves its mobs as they are, and a mob that is
+loaded again finds its owner archived and is torn down. So such a mob lives
+while it stays loaded. A host that restores every mob at its start (the
+eager policy) loads it there. Under `OnDemand` the first lookup of the mob
+after the idle unload made it dormant loads it, and so does the host's next
+start: with the mobs whose members hold work, or in the sweep over the
+dormant stores that follows (see
+[Restoring mobs on demand](#restoring-mobs-on-demand)). Under either policy
+any other load of the mob's store by its host ends it the same way: the
+host owner's redefinition of a stopped mob (`MobMcpState::mob_redefine`)
+loads it again. The archive of a
+store-owned identity is such a retirement: each of the mobs its agent
+created is removed with its store in the same way, and unarchiving the
+identity does not bring them back. A session
 archived through a surface's own archive call (JSON-RPC
 `session/archive`, the REST and MCP archive) has its mobs destroyed at that
 call. A
@@ -1831,7 +1843,7 @@ members are not retired by this cascade. Keeping a seat does not guarantee
 that a new turn or scheduled delivery will be accepted, or that an earlier
 operation can return its result to its original recipient.
 The mobs the retired member created itself and its delegates end with its
-session, at the next start of the host.
+session: each at its next load, at the latest the next start of the host.
 
 Retiring a declared identity that its host's roster still lists does not
 remove it: the identity entry outlives the retirement, and the host's next
@@ -2283,9 +2295,19 @@ owns the default mob like every mob it hosts:
   until a later serve or a stand-down. A serve refused on its arguments (another
   mob's definition, a declaration the store does not admit) releases
   nobody. What is refused under the default mob's id (a create, a handle, a
-  destroy) is refused at once. A default mob in memory is held the same
-  way: a lookup of it waits for the launch's first serve, which creates
-  it.
+  destroy) is refused at once. An operation that holds only the id of a
+  session (a turn on it, a cold attach, a delivery addressed to it) does
+  not wait either: on a host that states that its set answers the wake of
+  a member's session (`answer_wakes_of_unserved_member_sessions`), such an
+  operation on a session whose stored member binding names the default mob
+  is refused as busy, retryably, for as long as this wait is on (a serve
+  refused on its arguments does not end it). Once the wait has ended the
+  set answers as for every other mob: a loaded mob answers for the session
+  itself, and a store the serve left quarantined refuses the operation as
+  any quarantined mob's does. A set that has stood down hosts no mob and
+  answers for no session. A default mob in memory
+  is held the same way: a lookup of it waits for the launch's first serve,
+  which creates it.
 - A store that cannot be opened or read, that holds another mob, or whose
   build the composition refuses, is quarantined under the default mob's id,
   and the serve answers the typed quarantine; the file is kept as found.

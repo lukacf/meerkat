@@ -2062,17 +2062,22 @@ async fn the_driver_is_quiet_on_an_idle_host_and_carries_out_a_decided_change() 
         )
         .expect("the driver starts")
         .expect("a host that acts drives its executors");
+    // The first pass is waited for, not timed: a loaded host finishes it
+    // later. Only then is the host watched for a pass it must not make.
+    passes_reach(|| driver.passes(), 1, "the driver makes its first pass").await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(driver.passes(), 1, "an idle host makes its first pass only");
     assert_eq!(rig.model_requests(), 0, "the first pass wakes nobody");
 
     let (decision_id, _) = pending(&rig.ask_create(&host_facts(), "driven-1", &["scout"]).await);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let while_open = driver.passes();
-    assert!(
-        while_open >= 3,
-        "the driver passes while a decision waits for its deadline: {while_open}"
-    );
+    // The same count as ever (the first pass, the held change's, a tick's),
+    // reached whenever the host gets there.
+    passes_reach(
+        || driver.passes(),
+        3,
+        "the driver passes while a decision waits for its deadline",
+    )
+    .await;
     assert_eq!(rig.model_requests(), 0, "its passes wake nobody");
 
     rig.present(&decision_id);
@@ -2106,6 +2111,23 @@ async fn the_driver_is_quiet_on_an_idle_host_and_carries_out_a_decided_change() 
     }
     driver.shutdown().await;
     rig.shutdown().await;
+}
+
+/// Wait until `passes` reads `at_least` or more. The bound only catches a
+/// driver that never gets there; `what` says what the row was waiting for.
+async fn passes_reach(passes: impl Fn() -> u64, at_least: u64, what: &str) {
+    let deadline = std::time::Instant::now() + BOUND;
+    loop {
+        let made = passes();
+        if made >= at_least {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: {made} passes after {BOUND:?}, fewer than {at_least}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// A decision of an `identity.*` kind that the holder did not write, whose

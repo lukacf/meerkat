@@ -2070,6 +2070,6 @@ async fn integration_real_rpc_a_server_killed_while_the_agents_job_runs_reports_
         [START_PROMPT, AFTER_KILL_PROMPT, SECOND_AFTER_KILL_PROMPT],
         "the committed history holds a user message other than the three prompts"
     );
-    // The job's process outlived the server that started it; let it end.
+    // The restarted host's recovery already ended the job's process; this release write is only a tidy-up.
     std::fs::write(&release, b"go").expect("release the job's process");
 }

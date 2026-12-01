@@ -121,7 +121,17 @@ async function repeatedReasoning(host) {
     allowance = null;
   }
   async function inspectRendered(label) {
-    await eventually(async () => await viewport().locator(".cc-rich-thinking__body").count() === 2, `${host} ${label}: two rendered thinking blocks`);
+    // The page renders the reply from its own stream, which can still be
+    // delivering its last rows when a direct reader of the stream has seen
+    // the interaction end. Wait until the page holds the whole reply (both
+    // thinking blocks complete and the final answer once), then judge
+    // exactly that, as before. A reply rendered twice never gets there and
+    // fails at the bound.
+    await eventually(async () => {
+      const bodies = await viewport().locator(".cc-rich-thinking__body").allTextContents();
+      return bodies.length === 2 && bodies.every(text => text === source)
+        && await viewport().getByText(answer, { exact: true }).count() === 1;
+    }, `${host} ${label}: two complete rendered thinking blocks and one final answer`);
     const actual = await viewport().locator(".cc-rich-thinking__body").allTextContents();
     assert.deepEqual(actual, [source, source], `${host} ${label}: exact raw reasoning source in both distinct blocks`);
     assert.equal(await viewport().getByText(answer, { exact: true }).count(), 1, `${host} ${label}: one final answer`);

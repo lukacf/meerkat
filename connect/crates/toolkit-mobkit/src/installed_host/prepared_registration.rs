@@ -148,4 +148,14 @@ impl MemberRuntimeRegistrationHook for PreparedMemberRegistration {
             .verify_member_surface(identity, surface)
             .await
     }
+
+    async fn select_member_native_tools(
+        &self,
+        identity: &MemberRuntimeBuildIdentity,
+    ) -> Result<Option<meerkat_core::ToolNameSet>, MobError> {
+        // The current owner answers: the preparation hook while the
+        // application is being completed (it records what is built), the
+        // installed owner afterwards (it holds the recorded surface).
+        self.current().select_member_native_tools(identity).await
+    }
 }

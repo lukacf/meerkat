@@ -1025,7 +1025,7 @@ impl MemberRuntimeRegistrationHook for InstalledMemberRegistration {
                 MobError::WiringError("dynamic native surface is unavailable".into())
             })?;
             if surface.iter().any(|tool| {
-                !native_surface.contains(&tool.identity())
+                !tool_policy::recorded_or_catalog_control(native_surface, &tool.identity())
                     || admission
                         .class
                         .callbacks
@@ -1059,7 +1059,7 @@ impl MemberRuntimeRegistrationHook for InstalledMemberRegistration {
         let installed = &self.surfaces[index];
         if surface
             .iter()
-            .any(|tool| !installed.contains(&tool.identity()))
+            .any(|tool| !tool_policy::recorded_or_catalog_control(installed, &tool.identity()))
         {
             return Err(MobError::WiringError(
                 "visible tool has no selected installed-artifact association".into(),
@@ -1069,6 +1069,48 @@ impl MemberRuntimeRegistrationHook for InstalledMemberRegistration {
         // demand that lazy/catalog tools already be visible. Native attachment
         // and operation owners govern later publication and invocation.
         Ok(())
+    }
+
+    /// The native tools a member is built with are the ones its recorded
+    /// surface names, so a surface recorded when the runtime mounted fewer
+    /// native tools still builds its member with exactly the recorded ones:
+    /// a native tool a later runtime adds is absent for that member until
+    /// its application is completed again, and both surface checks stay as
+    /// strict as they are for every tool the host itself supplies.
+    ///
+    /// The names are the host's own record: the installed member's compiled
+    /// initial surface, or a dynamic member's native surface as recorded at
+    /// its admission. Nothing here is read from a name an agent supplied. A
+    /// dynamic member is answered from its admission first, also under an
+    /// update preparation. Two cases name none and are built with what their
+    /// profile mounts: a dynamic member whose admission has recorded no
+    /// native surface yet (its first construction, which records what it
+    /// builds), and an installed member under an update preparation (whose
+    /// own associations judge the surface it prepares).
+    async fn select_member_native_tools(
+        &self,
+        identity: &MemberRuntimeBuildIdentity,
+    ) -> Result<Option<meerkat_core::ToolNameSet>, MobError> {
+        self.destination(identity)?;
+        let recorded = |surface: &[ToolIdentity]| {
+            let mut names = meerkat_core::ToolNameSet::new();
+            for tool in surface {
+                names.insert(tool.name.clone());
+            }
+            names
+        };
+        if let Some(admission) = self
+            .tool_policy
+            .member_class_admission(identity.member())
+            .map_err(|_| MobError::WiringError("dynamic member admission is unavailable".into()))?
+        {
+            return Ok(admission.native_surface.as_deref().map(recorded));
+        }
+        let (index, _) = self.member(identity)?;
+        if self.update_associations.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(recorded(&self.surfaces[index])))
     }
 }
 

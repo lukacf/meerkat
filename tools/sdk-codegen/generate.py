@@ -695,6 +695,9 @@ WORKGRAPH_RPC_CONTRACT_TYPES = [
     "WorkItem",
     "WorkItemFilter",
     "WorkItemRef",
+    # A work item answered with its targets beside its released members: the
+    # released WorkItem above keeps the members it was released with.
+    "WorkItemView",
 ]
 
 WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
@@ -1977,6 +1980,7 @@ def _sdk_contract_type_roster() -> list[str]:
 
 WORKGRAPH_PARSER_ROOT_TYPES = [
     "WorkItem",
+    "WorkItemView",
     "WorkEdge",
     "WorkGraphEvent",
     "WorkGraphItemsResponse",

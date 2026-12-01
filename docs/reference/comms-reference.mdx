@@ -224,7 +224,9 @@ cannot wait on each other.
 
 A member whose session has a socket listener of its own (`comms.mode` `tcp`
 or `uds`) is reached by a wired peer in another process over that listener.
-When its mob restores the member (a start that resumes the mob, or a wake),
+When its mob restores the member (a start that resumes the mob, a wake, an
+explicit resume or a registration reload that rebuilds it, or a respawn that
+spawns it again),
 the session is built first and the trust rows of the member's edges are
 restored after it. The build binds the listener, so the member's address is
 there, and the listener accepts only once the rows are restored. A connection

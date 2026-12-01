@@ -1551,6 +1551,7 @@ export type {
   WorkItemExternalRef,
   WorkItemOwner,
   WorkItemRef,
+  WorkItemView,
   WorkOwnerKey,
   WorkOwnerKind,
 } from "./generated/types.js";
@@ -1567,6 +1568,7 @@ export {
   parseWorkGraphItemsResponse,
   parseWorkGraphSnapshot,
   parseWorkItem,
+  parseWorkItemView,
 } from "./generated/types.js";
 
 export interface WorkGraphItemLookupOptions {

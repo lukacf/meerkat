@@ -3574,18 +3574,13 @@ mod shell_family_monitor {
         );
     }
 
-    /// The same poll is made by an agent's build where the build waits for
-    /// its MCP servers, so there the job is found in the build, before the
-    /// session's first run: the build sends no model request, and the first
-    /// model call of the caller's own run, which follows the build at once,
-    /// is told, once.
-    ///
-    /// The row sends the caller's prompt right after the build, as a build
-    /// made for an input is followed. It does not show a session left idle
-    /// after such a build.
+    /// An agent's build that waits for its MCP servers polls the same entry
+    /// before the agent exists. That poll finds nothing: the job the host
+    /// lost is still running in the store after the build, the session left
+    /// idle after it starts no run and keeps serving, and the first model
+    /// call of its next run finds the job and is told, once.
     #[tokio::test]
-    async fn a_build_that_waits_for_mcp_finds_the_job_the_host_lost_and_the_first_model_call_tells_it()
-     {
+    async fn a_build_that_waits_for_mcp_leaves_the_job_the_host_lost_to_the_first_model_call() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (session_id, lost) = a_lifetime_that_loses_a_running_shell_job(temp.path()).await;
 
@@ -3600,21 +3595,30 @@ mod shell_family_monitor {
         let blocked = lifetime.build_session(stored, Profile::open()).await;
         assert_eq!(
             terminal_of(&lifetime.job_store, &lost).await,
-            Some(JobTerminalResult::WorkerLost),
-            "the build found the job the host lost"
+            None,
+            "the build's poll leaves the job as it is"
         );
+
+        // Left idle after the build: no run starts, and the session serves
+        // its next prompt.
+        tokio::time::sleep(QUIET).await;
         assert_eq!(
             seen.lock().expect("seen").tools.len(),
             0,
-            "the build sent no model request"
+            "the build starts no run"
         );
         let mut events = lifetime
             .service
             .subscribe_session_events(&session_id)
             .await
-            .expect("subscribe to the session's events");
-
+            .expect("the session is still served after the quiet time");
         lifetime.run_prompt(&session_id, &blocked).await;
+
+        assert_eq!(
+            terminal_of(&lifetime.job_store, &lost).await,
+            Some(JobTerminalResult::WorkerLost),
+            "the run found the job the host lost"
+        );
         assert_eq!(
             notices_of(&seen, &lost),
             vec![1, 1],

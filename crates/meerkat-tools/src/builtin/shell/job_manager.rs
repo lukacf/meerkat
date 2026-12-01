@@ -360,6 +360,12 @@ pub struct JobManager {
     /// `recovery_lock`. A boundary asks no monitor admission; see
     /// `monitor_rerun_answer`.
     boundary_pass: std::sync::atomic::AtomicBool,
+    /// Whether the owning dispatcher has handed this manager out as an
+    /// agent's completion enrichment, which an agent's build does when it
+    /// wires the agent's completion feed. Only that agent's model-call
+    /// boundaries read the feed, so only from then on does a poll recover;
+    /// see `recover_at_model_call_boundary`.
+    serves_an_agent: std::sync::atomic::AtomicBool,
     projections: Arc<Mutex<HashMap<JobId, JobProjection>>>,
     active_attempts: Arc<Mutex<HashMap<JobId, ActiveAttempt>>>,
     canonical_job_ops: Arc<std::sync::Mutex<HashMap<JobId, OperationId>>>,
@@ -400,6 +406,7 @@ impl JobManager {
             recovery_lock: Mutex::new(()),
             boundary_recovery: std::sync::Mutex::new(BoundaryRecovery::Owed),
             boundary_pass: std::sync::atomic::AtomicBool::new(false),
+            serves_an_agent: std::sync::atomic::AtomicBool::new(false),
             projections: Arc::new(Mutex::new(HashMap::new())),
             active_attempts: Arc::new(Mutex::new(HashMap::new())),
             canonical_job_ops: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -532,21 +539,36 @@ impl JobManager {
         })
     }
 
-    /// The recovery owed where the session's dispatcher is polled for
-    /// external updates: at each model-call boundary, and in an agent's
-    /// build where the build waits for its MCP servers. With it a session
-    /// that calls no shell job tool still learns of a job its host lost: the
-    /// pass ends the job and puts its end on the completion feed, which the
+    /// The dispatcher that owns this manager has handed it out as an agent's
+    /// completion enrichment: that agent's model-call boundaries read the
+    /// completion feed, so from now on a poll recovers.
+    pub(crate) fn serve_an_agents_boundaries(&self) {
+        self.serves_an_agent
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The recovery owed at a model-call boundary, where the agent polls the
+    /// session's dispatcher for external updates. With it a session that
+    /// calls no shell job tool still learns of a job its host lost: the pass
+    /// ends the job and puts its end on the completion feed, which the
     /// boundary reads next.
     ///
-    /// A new manager owes one read of its session's jobs at its first poll.
-    /// Where one of them has not ended and is not running under a lease that
-    /// still stands, the recovery pass runs as a shell job call runs it,
-    /// except that it asks no monitor admission, so it runs no recorded
-    /// monitor again and ends none. After that the next read is owed only at
-    /// the first poll after the earliest lease end among the jobs still
-    /// running, and with none running no poll reads again until this manager
-    /// starts a job.
+    /// An agent's build polls the same entry while it waits for its MCP
+    /// servers, before the agent exists. An end found there would sit on the
+    /// feed with no model call to carry it, and the runtime's completion wake
+    /// would act on it. So a poll recovers only once the dispatcher has
+    /// handed this manager out as an agent's completion enrichment
+    /// (`serve_an_agents_boundaries`), which a build does after that wait,
+    /// when it wires the agent's completion feed.
+    ///
+    /// A new manager owes one read of its session's jobs at its first such
+    /// poll. Where one of them has not ended and is not running under a
+    /// lease that still stands, the recovery pass runs as a shell job call
+    /// runs it, except that it asks no monitor admission, so it runs no
+    /// recorded monitor again and ends none. After that the next read is
+    /// owed only at the first poll after the earliest lease end among the
+    /// jobs still running, and with none running no poll reads again until
+    /// this manager starts a job.
     ///
     /// The poll does not wait for a pass another caller is running and does
     /// not fail by a store error: either leaves the read owed at the next
@@ -555,6 +577,12 @@ impl JobManager {
         let Some(durable) = &self.durable else {
             return;
         };
+        if !self
+            .serves_an_agent
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         let now = unix_time_ms();
         let due = match *self
             .boundary_recovery
@@ -5116,6 +5144,26 @@ mod durable_tests {
         session_id: &SessionId,
         registry: Arc<RuntimeOpsLifecycleRegistry>,
         runtime: DurableShellJobRuntime,
+        config: ShellConfig,
+        tools: &crate::builtin::BuiltinToolConfig,
+    ) -> crate::builtin::CompositeDispatcher {
+        let dispatcher =
+            dispatcher_no_agent_took_yet(temp, session_id, registry, runtime, config, tools);
+        // An agent's build takes the dispatcher's completion enrichment when
+        // it wires the agent's completion feed; from then on the agent's
+        // boundaries poll it.
+        let _ = dispatcher.completion_enrichment();
+        dispatcher
+    }
+
+    /// The dispatcher as an agent's build holds it before it wires the
+    /// agent's completion feed: bound to the session and its registry, with
+    /// its completion enrichment not yet taken.
+    fn dispatcher_no_agent_took_yet(
+        temp: &TempDir,
+        session_id: &SessionId,
+        registry: Arc<RuntimeOpsLifecycleRegistry>,
+        runtime: DurableShellJobRuntime,
         mut config: ShellConfig,
         tools: &crate::builtin::BuiltinToolConfig,
     ) -> crate::builtin::CompositeDispatcher {
@@ -5495,6 +5543,72 @@ mod durable_tests {
                 .entries
                 .is_empty(),
             "a job that ended before is not told by the boundary"
+        );
+    }
+
+    /// A dispatcher is polled before any agent can be told: an agent's build
+    /// polls it while it waits for its MCP servers. Such a poll reads nothing
+    /// and leaves the lost job as it is; an end found there would be on the
+    /// completion feed with no model call to carry it. The recovery is owed
+    /// from the moment the dispatcher hands its job manager out as an
+    /// agent's completion enrichment, which a build does when it wires the
+    /// agent's completion feed: the next poll, a model call's, tells the job.
+    #[tokio::test]
+    async fn a_poll_before_an_agent_takes_the_completion_feed_reads_nothing_and_a_later_one_tells_the_job()
+     {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let job_id =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = dispatcher_no_agent_took_yet(
+            &temp,
+            &session_id,
+            registry.clone(),
+            runtime,
+            config,
+            &crate::builtin::BuiltinToolConfig::default(),
+        );
+        let reads_before = store.origin_list_reads.load(Ordering::SeqCst);
+
+        // The build's polls.
+        dispatcher.poll_external_updates().await;
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
+            0,
+            "a poll before an agent takes the completion feed reads nothing"
+        );
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::Running);
+        assert!(
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .is_empty()
+        );
+
+        // The build wires the agent's completion feed; the agent's first
+        // model call polls.
+        let _ = dispatcher.completion_enrichment();
+        dispatcher.poll_external_updates().await;
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::WorkerLost);
+        assert_eq!(
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .len(),
+            1,
+            "the model call tells the job"
         );
     }
 

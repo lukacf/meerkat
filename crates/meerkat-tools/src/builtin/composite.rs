@@ -1528,6 +1528,10 @@ impl AgentToolDispatcher for CompositeDispatcher {
     ) -> Option<Arc<dyn meerkat_core::completion_feed::CompletionEnrichmentProvider>> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mgr) = self.job_manager {
+            // The agent that is given this manager as its completion
+            // enrichment reads the completion feed at its model-call
+            // boundaries: from here on its polls may find a lost job.
+            mgr.serve_an_agents_boundaries();
             return Some(Arc::clone(mgr)
                 as Arc<
                     dyn meerkat_core::completion_feed::CompletionEnrichmentProvider,

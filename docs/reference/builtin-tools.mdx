@@ -1264,17 +1264,16 @@ seconds, each time to its `timeout_secs` plus 60 seconds from then: with the
 default timeout of 30 seconds a lost job is found by a model call more than
 90 seconds after the host died, and a job started with a timeout of N seconds
 by one more than N plus 60 seconds after. A model call before that leaves the
-job as running and reads again once the lease has ended. Three edges:
+job as running and reads again once the lease has ended. Two edges:
 
 - A run that a restart resumes at its tool round is told at its next model
   call, not before the round's calls are answered.
 - If the store cannot be read at a model call, the call goes out without the
   notice, a warning is logged, and the next model call reads again.
-- Where an agent's build waits for its MCP servers (the host asks for that
-  wait, the session is rebuilt with MCP servers after it already had a model
-  request, or the build resumes an open run), the job is found in the build,
-  before the session's first run. It is the same recovery, it starts no run,
-  and the first model call carries the notice.
+
+Only a model call finds a lost job this way. An agent's build polls the same
+tools while it waits for its MCP servers, before the agent exists; that poll
+leaves the job as running, and the session's first model call finds it.
 
 A model call runs no recorded monitor again and ends none; that stays with
 the session's next shell job call (see the `monitor_start` entry below).

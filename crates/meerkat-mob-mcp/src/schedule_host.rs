@@ -1116,7 +1116,7 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
     ///
     /// A delivery the mob already holds a record of is answered from that
     /// record, as before. A new one is begun only for a member that can
-    /// take it ([`MemberDeliveryStanding`]), read before anything is
+    /// take it (`MemberDeliveryStanding`), read before anything is
     /// recorded: a member whose life ended fails for a missing target, and
     /// a member that takes no delivery now (its mob is stopped, it is
     /// ending, or a respawn holds its successor owed) is answered deferred,

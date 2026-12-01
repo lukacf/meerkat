@@ -503,6 +503,28 @@ its window. A resume by name is accepted while the target still takes no
 delivery: the schedule is active again and each fire ends as the delivery
 says.
 
+A pause, a resume and a delete name no revision: they act on the schedule
+as it is, and so do the two calls for a target. A schedule write carries
+the state it was made from, and a store refuses it when another writer
+(another process on the same store, for one) committed in between. Such an
+operation has no state of the schedule to lose, so the refusal is not its
+answer: the operation reads the schedule again and is applied again, to the
+schedule the other writer left, and a resume plans its occurrences again
+from the store. An operation the other writer already made answers what it
+answers for that state: a pause of a schedule that writer paused answers
+the paused schedule, a delete of one it deleted the deleted schedule. The
+operation is applied once and at most three more times. A refusal of the
+last one is the answer: the store's concurrency refusal
+(`ScheduleStoreError::Concurrency` from `ScheduleService`), which the
+schedule tools, JSON-RPC, REST and the MCP server answer as their internal
+error, and nothing of the operation is written. It takes another writer's
+commit between each of the four reads and its commit to get there; making
+the call again is safe. An update is not applied again this way: it carries
+one caller's changes, made against the schedule that caller read. An update
+that names a revision (`expected_revision`) is refused when the schedule
+moved past it, and an update whose commit another writer overtook answers
+the store's refusal, as before.
+
 Occurrence phase is more detailed:
 
 - `pending`

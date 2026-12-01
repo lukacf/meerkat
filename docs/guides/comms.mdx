@@ -852,10 +852,12 @@ learned nothing about its input.
   (`MeerkatMachine::wait_owed_peer_end_answer_sends`).
 - A mob's retirement of a member whose runtime the retiring process itself
   holds does that: it cancels the member's queued
-  inputs by the exact cancel of each and its active turn, then waits until
+  inputs by the exact cancel of each and its active turn, detaches the
+  member's ingress, cancels in the same way what the member accepted in
+  between, then waits until
   none of the session's owed answers has its send in flight, for at most 10
   seconds (a third of the 30 seconds a retire gives its caller), and then
-  detaches the member and removes it from its peers' trust. A retirement
+  removes the member from its peers' trust. A retirement
   that is taken up again waits those 10 seconds once. So an answer is handed
   to its transport while its sender still accepts the member's frames,
   unless its send outlasts that wait: the retirement goes on, the answer is
@@ -867,11 +869,12 @@ learned nothing about its input.
   answers can still reach nobody (established by reading the stages; no
   test shows it yet). A requester whose own queue is full and never drained for
   that whole wait gets no answer from a retiring member. A peer's input that
-  arrives at the member after the retirement's cancels and before its
-  detach is not ended by those cancels, and it is not established that its
-  sender is answered before the trust is removed; that window is older than
-  the wait, which widens it to at most those 10 seconds, only while a send
-  is in flight. The cancels run one
+  the member accepts before its ingress is detached, while the retirement's
+  first cancels run or after them, is ended by the cancels that follow the
+  detach and is answered while the wire stands. One that had already started
+  a run is cancelled with its run and is among the ends not yet cured
+  (below). A frame that reaches the member after the detach is never
+  admitted, and nothing is owed for it. The cancels run one
   after another and each can take up to the bound of its pass, so over
   several queued inputs the cancels and the wait can outlast those 30
   seconds: the retire then answers that the retirement is in progress and

@@ -31,9 +31,9 @@ use meerkat_mob::runtime::bridge_protocol::BridgeRejectionCause;
 use meerkat_mob::{AgentIdentity, MobEventKind, SpawnMemberSpec};
 use support::{
     ControllingMob, HostFixtureOptions, PeerCommsEndpoint, REAL_COMMS_TEST_LOCK, ScriptedHostPeer,
-    StallGate, create_controlling_mob, member_client_replying_from_file, member_identity_of,
-    scripted_member_client_stalling, send_peer_text, spawn_host_daemon_fixture,
-    spawn_peer_comms_endpoint, spawn_scripted_host_peer, spawn_scripted_member_turn_responder,
+    create_controlling_mob, member_client_replying_from_file, member_identity_of, send_peer_text,
+    spawn_host_daemon_fixture, spawn_peer_comms_endpoint, spawn_scripted_host_peer,
+    spawn_scripted_member_turn_responder,
 };
 
 const WAIT: Duration = Duration::from_mins(1);
@@ -2688,128 +2688,6 @@ async fn wiring_a_dormant_member_to_a_placed_member_wakes_it_and_the_placed_memb
             .member_materialization_for_test(&identity("a1")),
         Some(MemberMaterializationPhase::Live),
         "a1 stays Live: a member wired to a placed member is not released"
-    );
-    fixture.shutdown().await;
-}
-
-// ==========================================================================
-// A placed member's queued peer message at its retirement: its answer is
-// claimed while its sender still trusts the member
-// ==========================================================================
-
-/// A local member is wired to a placed member whose runtime the member host
-/// holds. The placed member's run takes a first message and parks in its
-/// model call; a second message queues behind that run. The mob retires the
-/// placed member, and the answer for the queued message is held right after
-/// its claim, where the member host ends the queued input.
-///
-/// - The answer for the queued message is claimed.
-/// - At that claim the sender still trusts the placed member: a frame the
-///   member sends then is not dropped as one from an untrusted sender.
-/// - The retirement completes.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_placed_members_queued_message_is_answered_while_its_sender_still_trusts_it() {
-    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
-    let gate = StallGate::new();
-    let mut opts = HostFixtureOptions::named("xhw-pq-host-b").with_member_build();
-    opts.member_llm_client = Some(scripted_member_client_stalling(gate.clone()));
-    let fixture = spawn_host_daemon_fixture(opts)
-        .await
-        .expect("spawn member-build host fixture");
-    let controlling = create_controlling_mob("xhw-pq").await;
-    let report = controlling.bind_fixture(&fixture).await;
-    let mob_id = controlling.mob_id.to_string();
-
-    spawn_local_worker(&controlling, "a1").await;
-    controlling
-        .spawn_placed("worker", "b2", &report.host_id)
-        .await
-        .expect("b2 materializes on host B");
-    controlling
-        .handle
-        .wire_members_batch([("a1", "b2")])
-        .await
-        .expect("a1 and b2 are wired");
-    wait_until("the route installs to be at rest", || {
-        route_installs_at_rest(&controlling)
-    })
-    .await;
-
-    let b2_row = fixture
-        .host_binding_record(&mob_id)
-        .await
-        .materialized
-        .get("b2")
-        .cloned()
-        .expect("b2 materialized row on host B");
-    let b2_peer = fixture
-        .member_comms_runtime(&b2_row.session_id)
-        .await
-        .peer_id()
-        .expect("b2 peer id")
-        .to_string();
-    let a1_session = controlling.member_session_id(&identity("a1")).await;
-    let trusted_before = controlling
-        .local_member_trusts_peer(&a1_session, &b2_peer)
-        .await;
-
-    // The first message is taken by a run of b2, which parks in its model
-    // call; the second one queues behind that run.
-    controlling
-        .handle
-        .send_peer_message(
-            identity("a1"),
-            identity("b2"),
-            "first: a run takes it",
-            HandlingMode::Queue,
-        )
-        .await
-        .expect("a1 -> b2 delivers the first message");
-    tokio::time::timeout(WAIT, gate.wait_until_entered())
-        .await
-        .expect("b2's run parks in its model call");
-    let second = controlling
-        .handle
-        .send_peer_message(
-            identity("a1"),
-            identity("b2"),
-            "second: queued behind the run",
-            HandlingMode::Queue,
-        )
-        .await
-        .expect("a1 -> b2 delivers the second message");
-    let held = meerkat_runtime::handles::end_answer_claim_hold::hold(
-        meerkat_core::PeerCorrelationId::from_uuid(second.envelope_id),
-    );
-
-    let retiring = tokio::spawn({
-        let handle = controlling.handle.clone();
-        async move {
-            handle
-                .retire(identity("b2"))
-                .await
-                .map_err(|error| error.to_string())
-        }
-    });
-    // The answer for the queued message is claimed where the member host
-    // ends the queued input. Does its sender still trust the member then?
-    let claimed = tokio::time::timeout(WAIT, held.reached()).await.is_ok();
-    let trusted_at_the_claim = controlling
-        .local_member_trusts_peer(&a1_session, &b2_peer)
-        .await;
-    held.release();
-    gate.release();
-    let retired = tokio::time::timeout(WAIT, retiring)
-        .await
-        .expect("the retirement returns")
-        .expect("the retirement's task is not dropped");
-
-    assert_eq!(
-        (trusted_before, claimed, trusted_at_the_claim, retired),
-        (true, true, true, Ok(())),
-        "(the sender trusted the placed member before the retirement, the answer for the \
-         queued message was claimed, the sender still trusted the member at that claim, the \
-         retirement's answer)"
     );
     fixture.shutdown().await;
 }

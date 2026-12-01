@@ -234,9 +234,13 @@ async fn admit_once(
 /// envelope is never admitted twice.
 ///
 /// `sender_gone` resolves when the sender closes its side or writes again.
-/// A sender that left has read that its envelope was not acknowledged, so
-/// its kept envelope is dropped with nothing written and never admitted
-/// again: a resend can not deliver it twice.
+/// A sender that left has read that its envelope was not acknowledged. Once
+/// the host has seen that close, its kept envelope is dropped with nothing
+/// written and nothing of it is taken afterwards. A close that reaches the
+/// host just as the row lands can go unseen: the envelope is then taken, its
+/// acknowledgement goes unread, and a sender that sends the message again
+/// delivers it a second time, since every send of a message carries its own
+/// envelope id.
 ///
 /// Whether a refused connection waits depends on the span alone. An envelope
 /// for a key no identity has waits exactly like one for an identity that

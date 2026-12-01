@@ -5387,6 +5387,322 @@ mod job_end_wakes_starter_rows {
         );
     }
 
+    /// How long the two rows below watch after an archive. The worker of a
+    /// running shell job renews its lease every ten seconds, so this covers
+    /// the renewal that finds the job ended and what the worker does next.
+    const RENEWAL_WINDOW: Duration = Duration::from_secs(16);
+
+    /// A job that writes the id of its own process to `pid_file` and then
+    /// sleeps in that same process.
+    fn job_that_names_its_process(pid_file: &Path) -> String {
+        format!("echo $$ > '{}'; exec sleep 300", pid_file.display())
+    }
+
+    /// Whether the process a job named in `pid_file` still exists. `None`
+    /// where the row cannot tell (the file is unreadable, or the platform
+    /// has no process directory to read).
+    fn named_process_exists(pid_file: &Path) -> Option<bool> {
+        let pid = std::fs::read_to_string(pid_file).ok()?;
+        let processes = Path::new("/proc");
+        if !processes.join("self").exists() {
+            return None;
+        }
+        Some(processes.join(pid.trim()).exists())
+    }
+
+    /// The at-once scene of the row above, for a job that holds a starter
+    /// fact. The job is one the agent started by its own call, so the
+    /// session's operation registry holds the starter fact for it, and its
+    /// attempt is gone when the session is archived: the archive's request
+    /// then ends it at once, inside the archive call, and no later attempt
+    /// commits anything.
+    ///
+    /// The attempt is made gone the way the store itself finds a lost one:
+    /// the row observes the job's lease as expired through the job store's
+    /// own service, with a clock value one millisecond past the lease's end.
+    /// No process is killed for it. The worker of the row's own process
+    /// still holds the job's process until its next lease renewal is
+    /// refused; the row watches past that renewal and requires that the
+    /// worker has ended the process by then, so what the worker does on
+    /// finding the job ended is inside the watched window.
+    ///
+    /// As above, what decides is the model requests (every session of the
+    /// row is answered by the row's one stand-in), the registration is
+    /// printed and not asserted, and the session's event channel ends with
+    /// the archive.
+    #[tokio::test]
+    async fn an_archive_that_ends_at_once_a_job_the_agent_started_starts_no_run() {
+        let host = Host::open("R14").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let from = host.now();
+        let pid_file = host.temp.path().join("r14-job-process");
+        let job_id = agent
+            .start_job("r14_start", &job_that_names_its_process(&pid_file))
+            .await;
+        let starter_fact = host
+            .adapter
+            .ops_lifecycle_registry(&agent.session_id)
+            .await
+            .expect("the session's own operation registry")
+            .starter_job_outstanding();
+
+        // The attempt is gone: its lease is observed as expired.
+        let (_, running) = host.durable(&job_id).await;
+        let running = running.expect("the started job's record");
+        let lease_end = running
+            .lease_expires_at_ms
+            .expect("the running job holds a lease");
+        let lost = host
+            .jobs
+            .observe_lease_expired(
+                &running.job_id,
+                meerkat::AttemptWriteAuthority {
+                    attempt_id: running
+                        .current_attempt_id
+                        .clone()
+                        .expect("the running job's attempt"),
+                    fence: running.current_fence,
+                },
+                lease_end + 1,
+            )
+            .await;
+        let (lost_record, lost_snapshot) = host.durable(&job_id).await;
+        let process_before = named_process_exists(&pid_file);
+        println!(
+            "OBS {row} staging at +{} ms: a starter fact is outstanding: {starter_fact:?}; the lease observed as expired: {:?}; the job: {lost_record}; its process exists: {process_before:?}",
+            host.now(),
+            lost.as_ref().map(|_| "ok").map_err(ToString::to_string)
+        );
+        assert!(
+            matches!(starter_fact, Ok(true)),
+            "staging: the registry holds no outstanding starter fact for the agent's job: {starter_fact:?}"
+        );
+        assert!(
+            lost.is_ok(),
+            "staging: the lease was not observed as expired: {lost:?}"
+        );
+        assert!(
+            lost_snapshot.is_some_and(|snapshot| {
+                snapshot.terminal_result.is_none() && !snapshot.cancel_requested
+            }),
+            "staging: the job whose attempt is gone already ended or was asked to: {lost_record}"
+        );
+        let requests_idle = host.stand_in.calls();
+        let runs_idle = agent.events_named("run_started", from);
+
+        let archived = host
+            .service
+            .archive_with_machine_protocol(
+                &agent.session_id,
+                meerkat::MachineSessionArchiveProtocol::from_machine(host.adapter.as_ref()),
+            )
+            .await;
+        let loaded_at_return = host.adapter.contains_session(&agent.session_id).await;
+        let (at_return, snapshot_at_return) = host.durable(&job_id).await;
+        println!(
+            "OBS {row} the archive answered {:?} at +{} ms; the registration is still loaded: {loaded_at_return}; the agent's job: {at_return}",
+            archived.as_ref().map(|_| "ok"),
+            host.now()
+        );
+        tokio::time::sleep(RENEWAL_WINDOW).await;
+        let unasked = host.stand_in.calls() - requests_idle;
+        let loaded_after = host.adapter.contains_session(&agent.session_id).await;
+        let process_after = named_process_exists(&pid_file);
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from) - runs_idle;
+        let (after, _) = host.durable(&job_id).await;
+        println!(
+            "OBS {row} at +{} ms, past the worker's next renewal: the job's process exists: {process_after:?}; the registration is still loaded: {loaded_after}; model requests since the archive {unasked}; runs started since the archive {runs}; the record: {after}",
+            host.now()
+        );
+
+        assert!(archived.is_ok(), "the archive failed: {archived:?}");
+        assert_eq!(
+            snapshot_at_return.and_then(|snapshot| snapshot.terminal_result),
+            Some(meerkat::JobTerminalResult::Cancelled),
+            "the agent's job whose attempt is gone was not cancelled inside the archive call"
+        );
+        assert_ne!(
+            process_after,
+            Some(true),
+            "the worker still holds the job's process: its answer to the ended job is not inside the window"
+        );
+        assert_eq!(
+            unasked, 0,
+            "a job the archive ended at once asked the model for the archived session"
+        );
+        assert_eq!(
+            runs, 0,
+            "a job the archive ended at once started a run for the archived session"
+        );
+        assert_eq!(
+            after, at_return,
+            "the record of the job the archive ended changed afterwards"
+        );
+    }
+
+    /// A step after an archive's commit that refuses every time it is asked.
+    struct RefusingPostCommitStep {
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_runtime::MachineSessionArchivePostCommitHook for RefusingPostCommitStep {
+        async fn after_runtime_retire_commit(
+            &self,
+        ) -> Result<(), meerkat_runtime::RuntimeControlPlaneError> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(meerkat_runtime::RuntimeControlPlaneError::StoreError(
+                "the row's step after the commit refuses".to_string(),
+            ))
+        }
+    }
+
+    /// An archive attempt that stops after its commit leaves the session's
+    /// registration loaded, its runtime retired and its background work
+    /// running; a later attempt finds the session archived and asks that
+    /// work to end. The row drives that later attempt with a job the agent
+    /// started still running under its own attempt, so the request and the
+    /// committed cancellation land with the registration loaded by
+    /// construction:
+    ///
+    /// - the first attempt commits the runtime's retirement and is then
+    ///   stopped by a step after the commit that refuses (the service's own
+    ///   seam for such a step; the row holds no turn boundary of the idle
+    ///   session for it);
+    /// - the second attempt is the plain archive. It is answered as the
+    ///   archive of an archived session and asks the job to end; the job's
+    ///   own attempt commits the cancellation on a later lease renewal.
+    ///
+    /// Neither attempt, the time between them, nor the committed
+    /// cancellation may give the archived session a turn. What decides is
+    /// the model requests, as in the rows above.
+    ///
+    /// Not driven here: the two earlier returns of an archive attempt, taken
+    /// when it finds a terminal an earlier attempt left unpublished. They
+    /// ask the same work to end by the same store request; no step of the
+    /// composition this row builds leaves such a terminal behind.
+    #[tokio::test]
+    async fn an_archive_found_committed_by_a_later_attempt_starts_no_run() {
+        let host = Host::open("R15").await;
+        let row = host.row;
+        let agent = host.agent().await;
+        let from = host.now();
+        let pid_file = host.temp.path().join("r15-job-process");
+        let job_id = agent
+            .start_job("r15_start", &job_that_names_its_process(&pid_file))
+            .await;
+        let starter_fact = host
+            .adapter
+            .ops_lifecycle_registry(&agent.session_id)
+            .await
+            .expect("the session's own operation registry")
+            .starter_job_outstanding();
+        assert!(
+            matches!(starter_fact, Ok(true)),
+            "staging: the registry holds no outstanding starter fact for the agent's job: {starter_fact:?}"
+        );
+        let requests_idle = host.stand_in.calls();
+        let runs_idle = agent.events_named("run_started", from);
+
+        // The first attempt: its commit lands, the step after it refuses.
+        let step = Arc::new(RefusingPostCommitStep {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let first = host
+            .service
+            .archive_with_machine_protocol_under_runtime_turn_boundary_and_hook_before(
+                &agent.session_id,
+                meerkat::MachineSessionArchiveProtocol::from_machine(host.adapter.as_ref()),
+                meerkat_core::time_compat::Instant::now() + CANCEL_BOUND,
+                Some(step.clone()),
+            )
+            .await;
+        let first_at = host.now();
+        let asked = step.asked.load(std::sync::atomic::Ordering::SeqCst);
+        let loaded_after_first = host.adapter.contains_session(&agent.session_id).await;
+        let runtime_after_first = meerkat_runtime::RuntimeControlPlane::runtime_state(
+            host.adapter.as_ref(),
+            &meerkat_runtime::LogicalRuntimeId::for_session(&agent.session_id),
+        )
+        .await;
+        let (after_first, snapshot_after_first) = host.durable(&job_id).await;
+        let unasked_between = host.requests_in_quiet_window(requests_idle).await;
+        println!(
+            "OBS {row} the first attempt answered {:?} at +{first_at} ms; its step after the commit was asked {asked} time(s); the registration is still loaded: {loaded_after_first}; the runtime: {runtime_after_first:?}; the agent's job: {after_first}; model requests in the window after it {unasked_between}",
+            first.as_ref().map(|_| "ok").map_err(ToString::to_string)
+        );
+        assert!(
+            first.is_err() && asked >= 1,
+            "staging: the first attempt was not stopped by its step after the commit: {first:?}, asked {asked}"
+        );
+        assert!(
+            loaded_after_first
+                && matches!(
+                    runtime_after_first,
+                    Ok(meerkat_runtime::RuntimeState::Retired)
+                ),
+            "staging: the stopped attempt did not leave a loaded registration with a retired runtime: loaded {loaded_after_first}, runtime {runtime_after_first:?}"
+        );
+        assert!(
+            snapshot_after_first.is_some_and(|snapshot| {
+                snapshot.terminal_result.is_none() && !snapshot.cancel_requested
+            }),
+            "staging: the stopped attempt already asked the job to end: {after_first}"
+        );
+
+        // The second attempt finds the archive committed.
+        let second = host
+            .service
+            .archive_with_machine_protocol(
+                &agent.session_id,
+                meerkat::MachineSessionArchiveProtocol::from_machine(host.adapter.as_ref()),
+            )
+            .await;
+        let loaded_after_second = host.adapter.contains_session(&agent.session_id).await;
+        let (after_second, snapshot_after_second) = host.durable(&job_id).await;
+        println!(
+            "OBS {row} the second attempt answered {:?} at +{} ms; the registration is still loaded: {loaded_after_second}; the agent's job: {after_second}",
+            second.as_ref().map(|_| "ok").map_err(ToString::to_string),
+            host.now()
+        );
+        let committed = host.durable_terminal_within(&job_id, CANCEL_BOUND).await;
+        let loaded_at_commit = host.adapter.contains_session(&agent.session_id).await;
+        let unasked = host.requests_in_quiet_window(requests_idle).await;
+        agent.print_events(from);
+        let runs = agent.events_named("run_started", from) - runs_idle;
+        let (after_commit, _) = host.durable(&job_id).await;
+        println!(
+            "OBS {row} the agent's job after its attempt read the request: terminal {committed:?} at about +{} ms; the registration is still loaded: {loaded_at_commit}; its process exists: {:?}; model requests since the first attempt {unasked}; runs started since the first attempt {runs}; the record: {after_commit}",
+            host.now(),
+            named_process_exists(&pid_file)
+        );
+
+        assert!(
+            matches!(second, Err(meerkat::SessionError::NotFound { .. })),
+            "the second attempt did not find the archive committed: {second:?}"
+        );
+        assert!(
+            snapshot_after_second.is_some_and(|snapshot| snapshot.cancel_requested),
+            "the attempt that found the archive committed did not ask the agent's job to end"
+        );
+        assert_eq!(
+            committed,
+            Some(meerkat::JobTerminalResult::Cancelled),
+            "the agent's job did not end as cancelled: the row shows nothing"
+        );
+        assert_eq!(
+            (unasked_between, unasked),
+            (0, 0),
+            "an attempt at the archive, or the job it ended, asked the model for the archived session"
+        );
+        assert_eq!(
+            runs, 0,
+            "an attempt at the archive, or the job it ended, started a run for the archived session"
+        );
+    }
+
     /// The live row: R1's rig with a provider's model in the stand-in's
     /// seat. Nothing is scripted: the model is given one instruction, starts
     /// the background job by its own call, ends its turn, and is woken by the

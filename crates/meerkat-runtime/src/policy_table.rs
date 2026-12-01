@@ -971,6 +971,107 @@ mod tests {
         );
     }
 
+    /// A retired runtime is what a committed archive leaves, and the
+    /// registration of the archived session can still be loaded when the end
+    /// of a job its agent started lands. The retired phase has no arm for
+    /// that end: neither the job-end admission nor the reservation of a
+    /// governed starter's turn answers, with or without a run reported in
+    /// flight or an active turn boundary, below the bound and at it. So
+    /// nothing admits a turn for it, and the chain is left as it was.
+    #[test]
+    fn a_retired_runtime_has_no_arm_for_a_job_end_turn() {
+        for at_the_bound in [false, true] {
+            let session_id = SessionId::new();
+            let mut authority =
+            crate::meerkat_machine::dsl_authority::new_registered_authority_without_runtime_entry(
+                &session_id,
+            )
+            .expect("authority");
+            if at_the_bound {
+                // Eight governed job-end turns in a row, each reserved and
+                // settled as committed.
+                for turn in 1..=8 {
+                    let reservation = mm_dsl::MeerkatMachineMutator::apply(
+                        &mut authority,
+                        mm_dsl::MeerkatMachineInput::ReserveStarterJobEndedTurn {
+                            runtime_running: false,
+                        },
+                    )
+                    .unwrap_or_else(|error| panic!("turn {turn} was not reserved: {error:?}"))
+                    .into_effects()
+                    .into_iter()
+                    .find_map(|effect| match effect {
+                        mm_dsl::MeerkatMachineEffect::StarterJobEndedTurnReservation {
+                            reserved: true,
+                            reservation,
+                        } => Some(reservation),
+                        _ => None,
+                    })
+                    .expect("a reservation below the bound");
+                    mm_dsl::MeerkatMachineMutator::apply(
+                        &mut authority,
+                        mm_dsl::MeerkatMachineInput::SettleStarterJobEndedTurnReservation {
+                            reservation,
+                            committed: true,
+                        },
+                    )
+                    .unwrap_or_else(|error| panic!("turn {turn} was not settled: {error:?}"));
+                }
+            }
+            mm_dsl::MeerkatMachineMutator::apply(
+                &mut authority,
+                mm_dsl::MeerkatMachineInput::Retire {
+                    session_id: mm_dsl::SessionId::from_domain(&session_id),
+                },
+            )
+            .expect("the idle runtime retires");
+            assert_eq!(
+                format!("{:?}", authority.state().lifecycle_phase),
+                "Retired"
+            );
+            let chain = authority.state().starter_continuation_chain;
+            assert_eq!(chain, if at_the_bound { 8 } else { 0 });
+            for runtime_running in [false, true] {
+                for active_turn_boundary_available in [false, true] {
+                    for without_wake in [false, true] {
+                        let admitted = mm_dsl::MeerkatMachineMutator::apply(
+                            &mut authority,
+                            mm_dsl::MeerkatMachineInput::ResolveStarterJobEndAdmissionPlan {
+                                authority_binding: None,
+                                authority_batch_key: None,
+                                input_id: "job-end-after-the-archive".to_string(),
+                                existing_superseded_input_id: None,
+                                runtime_running,
+                                active_turn_boundary_available,
+                                without_wake,
+                            },
+                        );
+                        assert!(
+                            admitted.is_err(),
+                            "a retired runtime admitted a job-end continuation (chain {chain}, \
+                             running {runtime_running}, boundary \
+                             {active_turn_boundary_available}, without wake {without_wake})"
+                        );
+                    }
+                }
+                let reserved = mm_dsl::MeerkatMachineMutator::apply(
+                    &mut authority,
+                    mm_dsl::MeerkatMachineInput::ReserveStarterJobEndedTurn { runtime_running },
+                );
+                assert!(
+                    reserved.is_err(),
+                    "a retired runtime answered a reservation of a job-end turn (chain {chain}, \
+                     running {runtime_running})"
+                );
+            }
+            assert_eq!(authority.state().starter_continuation_chain, chain);
+            assert_eq!(
+                format!("{:?}", authority.state().lifecycle_phase),
+                "Retired"
+            );
+        }
+    }
+
     /// Every kind still resolves its per-kind policy projection.
     #[test]
     fn every_kind_resolves_its_policy_projection() {

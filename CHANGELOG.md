@@ -145,7 +145,7 @@ them.
 
   Why. A host that checks every member against a recorded surface (an installed application's host does) refused a member as soon as the runtime mounted one native tool more than the record named. With this a runtime can gain a native tool without stopping members that were recorded before it.
 
-  To know. A build composed without tools its configuration mounts logs one warning (target `meerkat::tools::left_out`) with the session and the names left out. The system prompt's comms usage text is composed before the tools are left out and still describes every comms tool the configuration mounts. No wire type, schema or SDK changes.
+  To know. A build composed without tools its configuration mounts logs one warning (target `meerkat::tools::left_out`) with the session and the names left out. The system prompt's comms usage text is composed before the tools are left out and still describes every comms tool the configuration mounts, and a skill that describes a native tool (`memory-retrieval` for `memory_search`) stays listed for a build composed without that tool. The deferred catalog's two control tools and `request_tool_grant` are never left out, so a host that requires every tool of a build in its record has to answer for them itself (the installed application host of Connect does so for the two control tools). No wire type, schema or SDK changes.
 
 ### Fixed
 

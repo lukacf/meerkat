@@ -48,15 +48,29 @@ guides give the conditional wording for Connect 0.9.14.
   and the member is built without the runtime's other native tools: a
   native tool a later runtime adds is absent for that member, and it gets
   the tool when its application is completed again (a member admitted on
-  the later runtime records it at its first build). The host's two checks
-  are unchanged, and a tool the host itself supplies is never left out. A
-  member whose record holds a native tool's name for a tool of another kind
-  is refused as before.
+  the later runtime records it at its first build). A tool the host itself
+  supplies is never left out. A member whose record holds a native tool's
+  name for a tool of another kind is refused as before.
+
+  The deferred catalog's two control tools (`tool_catalog_search`,
+  `tool_catalog_load`) are the runtime's own, composed for a member whenever
+  its catalog is exact, and the host no longer asks its record for them: a
+  member recorded before its runtime composed them is built and is offered
+  them, where it was refused before. They are known by name and by the
+  control tools' own source together; a tool registered under one of the
+  two names from any other source is judged as every other tool. For a
+  dynamically admitted member the recorded list and the built list are
+  compared without the two. `request_tool_grant` is not among them and is
+  still required in the record of a member that mounts it. Apart from this
+  the host's checks are unchanged.
 
   To know: a member built without native tools its profile mounts logs one
   warning (target `meerkat::tools::left_out`) with its session and the names
   left out. The member's system prompt still describes every comms tool its
-  profile mounts.
+  profile mounts, and a skill that describes a native tool (`memory-retrieval`
+  for `memory_search`) stays listed for a member built without that tool. A
+  catalog entry that could not be called when the record was made, and so is
+  not in it, is still refused once the member's catalog is exact.
 
 ### Security
 

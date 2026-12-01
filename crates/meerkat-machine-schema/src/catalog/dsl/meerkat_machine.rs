@@ -24629,8 +24629,12 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.turn_phase = TurnPhase::Failed;
                 self.extraction_active = false;
                 self.turn_terminal_run_id = Some(run_id);
+                // A failed run keeps no declared reason, whatever terminal
+                // outcome is already recorded: a completed declared turn
+                // whose run then fails, and a later run that fails before
+                // its turn starts, both arrive here with a reason standing.
+                self.turn_no_action_reason = None;
                 if self.terminal_outcome == None || self.terminal_outcome == Some(TurnTerminalOutcome::None) {
-                    self.turn_no_action_reason = None;
                     self.terminal_outcome = Some(
                         if terminal_failure_source == Some(RunFailureSourceKind::TokenBudgetExceeded)
                             || terminal_failure_source == Some(RunFailureSourceKind::ToolCallBudgetExceeded)

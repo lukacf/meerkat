@@ -14956,7 +14956,7 @@ RunFailed(run_id, runtime_apply_failure_cause, runtime_apply_failure_message, ma
     /\ runtime_completion_result_run_id' = Some(run_id)
     /\ runtime_completion_result_resolved' = FALSE
     /\ extraction_active' = FALSE
-    /\ turn_no_action_reason' = IF (IF (terminal_outcome = None) THEN TRUE ELSE (terminal_outcome = Some("None"))) THEN None ELSE turn_no_action_reason
+    /\ turn_no_action_reason' = None
     /\ UnchangedFrame_9abbfe3345e35022
 
 

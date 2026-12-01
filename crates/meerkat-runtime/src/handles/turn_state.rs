@@ -2572,6 +2572,114 @@ mod tests {
         assert!(reason(&handle).is_some());
     }
 
+    fn bind_run(dsl: &HandleDslAuthority, session_id: &meerkat_core::SessionId, run_id: &RunId) {
+        dsl.apply_input(
+            mm_dsl::MeerkatMachineInput::Prepare {
+                session_id: mm_dsl::SessionId::from_domain(session_id),
+                run_id: mm_dsl::RunId::from_domain(run_id),
+            },
+            "the run is bound",
+        )
+        .expect("the run is bound");
+    }
+
+    /// A turn that declares no action in a tool round and completes, in the
+    /// agent's order: the declaration, the round's operations (none), the
+    /// resolved round, the boundary.
+    fn declare_and_complete(handle: &RuntimeTurnStateHandle, run_id: &RunId) {
+        start_running_conversation_turn(handle, run_id);
+        handle
+            .llm_returned_tool_calls(run_id.clone(), 1)
+            .expect("a tool round");
+        handle
+            .declare_no_action(
+                run_id.clone(),
+                meerkat_core::KnownNoActionReason::NothingToDo,
+            )
+            .expect("the declaration is recorded");
+        handle
+            .register_pending_ops(run_id.clone(), BTreeSet::new(), BTreeSet::new())
+            .expect("the round registers no operation");
+        handle
+            .tool_calls_resolved(run_id.clone())
+            .expect("the round resolves to its boundary");
+        handle
+            .boundary_complete(run_id.clone())
+            .expect("the declared turn completes");
+        assert_eq!(handle.turn_phase(), TurnPhase::Completed);
+        assert_eq!(
+            handle.no_action_reason(),
+            Some(meerkat_core::KnownNoActionReason::NothingToDo),
+            "the reason stands beside the completed terminal"
+        );
+    }
+
+    /// The run's failure as the runtime loop records it for a failed apply.
+    fn fail_the_run(dsl: &HandleDslAuthority, run_id: &RunId) {
+        dsl.apply_input(
+            mm_dsl::MeerkatMachineInput::RunFailed {
+                run_id: mm_dsl::RunId::from_domain(run_id),
+                runtime_apply_failure_cause: Some(mm_dsl::RuntimeApplyFailureCause::RuntimeTurn),
+                runtime_apply_failure_message: Some("the apply fails".to_string()),
+                machine_terminal_failure_observed: false,
+                terminal_failure_source: None,
+                error: "the apply fails".to_string(),
+            },
+            "the run fails",
+        )
+        .expect("the run's failure is recorded");
+    }
+
+    /// A failed run leaves no reason recorded, whatever terminal the machine
+    /// holds for the turn: here the declared run's own apply fails after its
+    /// turn completed.
+    #[test]
+    fn the_no_action_reason_does_not_survive_its_own_runs_failure() {
+        let (session_id, dsl, handle) = registered_turn_handle(true);
+        let declared_run = RunId::new();
+        bind_run(&dsl, &session_id, &declared_run);
+        declare_and_complete(&handle, &declared_run);
+        fail_the_run(&dsl, &declared_run);
+        assert_eq!(dsl.snapshot_state().turn_phase, mm_dsl::TurnPhase::Failed);
+        assert_eq!(
+            handle.no_action_reason(),
+            None,
+            "a failed run of a declared turn keeps no reason"
+        );
+    }
+
+    /// Binding a run leaves the turn's facts alone, so a later run that
+    /// fails before its turn starts meets the earlier run's completed
+    /// terminal and its reason. The failure leaves no reason recorded.
+    #[test]
+    fn the_no_action_reason_does_not_survive_a_later_runs_failure() {
+        let (session_id, dsl, handle) = registered_turn_handle(true);
+        let declared_run = RunId::new();
+        bind_run(&dsl, &session_id, &declared_run);
+        declare_and_complete(&handle, &declared_run);
+        dsl.apply_input(
+            mm_dsl::MeerkatMachineInput::ServiceTurnCommitted {
+                run_id: mm_dsl::RunId::from_domain(&declared_run),
+            },
+            "the declared run closes",
+        )
+        .expect("the declared run closes");
+        assert_eq!(
+            handle.no_action_reason(),
+            Some(meerkat_core::KnownNoActionReason::NothingToDo),
+            "the closed run's reason still stands beside its completed terminal"
+        );
+        let later_run = RunId::new();
+        bind_run(&dsl, &session_id, &later_run);
+        fail_the_run(&dsl, &later_run);
+        assert_eq!(dsl.snapshot_state().turn_phase, mm_dsl::TurnPhase::Failed);
+        assert_eq!(
+            handle.no_action_reason(),
+            None,
+            "a later run's failure does not stand beside an earlier run's reason"
+        );
+    }
+
     /// #24 P2: applying a typed input while observing the phase yields the
     /// same effects and the same next phase as applying it and then reading
     /// the projection, or the same refusal (its kind, context and reason, so

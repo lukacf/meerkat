@@ -33225,7 +33225,7 @@ meerkat_RunFailed(arg_run_id, arg_runtime_apply_failure_cause, arg_runtime_apply
        /\ meerkat_runtime_completion_result_run_id' = Some(packet.payload.run_id)
        /\ meerkat_runtime_completion_result_resolved' = FALSE
        /\ meerkat_extraction_active' = FALSE
-       /\ meerkat_turn_no_action_reason' = IF (IF (meerkat_terminal_outcome = None) THEN TRUE ELSE (meerkat_terminal_outcome = Some("None"))) THEN None ELSE meerkat_turn_no_action_reason
+       /\ meerkat_turn_no_action_reason' = None
        /\ UnchangedFrame_2021b794960eadc2
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs

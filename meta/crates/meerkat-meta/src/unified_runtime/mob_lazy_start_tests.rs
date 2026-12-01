@@ -2407,3 +2407,141 @@ async fn a_wake_by_session_loads_the_members_mob_and_a_candidate_launch_answers_
     );
     shut_down(&candidate, &[]).await;
 }
+
+/// What a wake of a member's session answered, as the row below reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WakeAnswer {
+    /// No owner holds the session: the road goes on by itself.
+    NoOwner,
+    /// The retryable refusal.
+    RefusedForNow,
+    /// Any other refusal, in its own words.
+    Refused(String),
+    /// The session's member is woken.
+    Ready,
+}
+
+/// While a launch has stated that its mob set answers the wakes of its
+/// members' sessions and has not yet served its own mob, a road that holds
+/// only the session's id of a member of that mob is refused for now: it is
+/// not told that no owner holds the session, which would let it attach the
+/// member's session by itself, past everything the mob's own wake refuses.
+/// Once the launch has served its mob, the mob's actor has published the
+/// session and answers for it itself.
+///
+/// The wake is asked again and again from before the launch begins until
+/// the launch has returned, on the launch's own thread, so every step of
+/// the launch that waits lets a wake through. Each answer is filed by a
+/// read made just before the wake was asked: whether an owner's entry named
+/// the session then (the mob's actor publishes it when it starts). The row
+/// judges the answers given while no entry named the session: no owner
+/// before the launch states anything, then the refusal for now, and from
+/// that first refusal on never "no owner" again. What the mob's actor
+/// answers once it has published the session is the mob's own and is
+/// printed, not judged.
+#[tokio::test]
+async fn a_wake_by_session_of_the_launchs_own_mob_is_refused_until_the_launch_served_it() {
+    use meerkat_core::session_owner_wake::{SessionOwnerWakeOutcome, SessionOwnerWakeRegistry};
+
+    let stored = StoredHost::new();
+    let launch_mob = stored.definition.id.clone();
+    let host = stored.launch().await;
+    let set = set_of(&host);
+    let desk = meerkat_mob::AgentIdentity::from("desk");
+    set.mob_spawn(
+        &launch_mob,
+        meerkat_mob::ProfileName::from("worker"),
+        desk.clone(),
+        Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+        None,
+        None,
+    )
+    .await
+    .expect("the launch's mob seats its desk");
+    let session = set
+        .handle_for(&launch_mob)
+        .await
+        .expect("the launch's mob")
+        .resolve_bridge_session_id(&desk)
+        .await
+        .expect("the desk has a session");
+    drop(set);
+    shut_down(&host, &[]).await;
+    drop(host);
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asked = session.clone();
+    let wakes = tokio::spawn({
+        let stop = Arc::clone(&stop);
+        async move {
+            let registry = SessionOwnerWakeRegistry::global();
+            // The answers to the wakes asked while no owner's entry named the
+            // session (before the launch's set answers, and in the window),
+            // and to the ones asked once the mob's actor had published the
+            // session. Each list keeps the changes only.
+            let mut unnamed: Vec<WakeAnswer> = Vec::new();
+            let mut named: Vec<WakeAnswer> = Vec::new();
+            loop {
+                let launched = stop.load(std::sync::atomic::Ordering::SeqCst);
+                let published = registry.owned(&asked);
+                let answer = match registry.wake(&asked).await {
+                    None | Some(Ok(SessionOwnerWakeOutcome::NotOwned)) => WakeAnswer::NoOwner,
+                    Some(Ok(SessionOwnerWakeOutcome::Ready)) => WakeAnswer::Ready,
+                    Some(Ok(other)) => WakeAnswer::Refused(format!("{other:?}")),
+                    Some(Err(meerkat_core::service::SessionError::Busy { .. })) => {
+                        WakeAnswer::RefusedForNow
+                    }
+                    Some(Err(error)) => WakeAnswer::Refused(error.to_string()),
+                };
+                let answers = if published { &mut named } else { &mut unnamed };
+                if answers.last() != Some(&answer) {
+                    answers.push(answer);
+                }
+                if launched {
+                    return (unnamed, named);
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    let relaunched = stored.launch().await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (unnamed, named) = tokio::time::timeout(SETTLES_WITHIN, wakes)
+        .await
+        .expect("the last wake is answered once the launch has returned")
+        .expect("the wakes");
+    eprintln!(
+        "wakes asked while no owner's entry named the session: {unnamed:?}; once the mob's \
+         actor had published it: {named:?}"
+    );
+
+    let first_refusal = unnamed
+        .iter()
+        .position(|answer| *answer == WakeAnswer::RefusedForNow);
+    assert!(
+        first_refusal.is_some(),
+        "between the launch's statement and its serve, a wake that finds no owner's entry is \
+         refused for now and not told that no owner holds the session: {unnamed:?} (once the \
+         actor had published the session: {named:?})"
+    );
+    assert!(
+        unnamed
+            .iter()
+            .take(first_refusal.unwrap_or_default())
+            .all(|answer| *answer == WakeAnswer::NoOwner),
+        "before the launch's set answers, no owner holds the session: {unnamed:?}"
+    );
+    // The window is closed whole: from the first refusal on, a wake that
+    // finds no owner's entry is refused for now, or answered by the mob
+    // itself when the wait ends while the wake is asked, and is never again
+    // told that no owner holds the session.
+    assert!(
+        !unnamed
+            .iter()
+            .skip(first_refusal.unwrap_or(unnamed.len()))
+            .any(|answer| *answer == WakeAnswer::NoOwner),
+        "from its first refusal on, a wake that finds no owner's entry is never again told \
+         that no owner holds the session: {unnamed:?}"
+    );
+    shut_down(&relaunched, &[]).await;
+}

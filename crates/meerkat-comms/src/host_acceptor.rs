@@ -2215,6 +2215,118 @@ mod tests {
         handle.shutdown().await;
     }
 
+    /// A kept message carries its delivery marks into the admission that
+    /// follows the landed row: the queue entry holds the marks the sender
+    /// signed, and the acknowledgement names them as taken, as for a marked
+    /// message that is answered at once.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_marked_message_kept_while_its_row_is_owed_is_taken_with_its_marks() {
+        use crate::signed_extras::SignedKindExtras;
+        use meerkat_core::comms::{
+            PeerAttachment, PeerBrief, PeerBriefTopic, PeerMessageMarks, PeerMessageMember,
+        };
+
+        let marks = PeerMessageMarks::default()
+            .with_brief(PeerBrief::new(
+                PeerBriefTopic::parse("status").expect("a topic"),
+            ))
+            .with_attachments(vec![PeerAttachment::too_large(
+                Some("report.pdf".to_string()),
+                "application/pdf",
+                7_000_000,
+                1_048_576,
+            )]);
+        let sender = Keypair::generate();
+        let member = member_trusting_somebody_else();
+        let (registry, owner) = registry_with_owner();
+        let handle =
+            spawn_loopback_acceptor(registry.clone(), None, bounds_with_a_distant_deadline(8))
+                .await;
+        register_member_owing_rows(&registry, &owner, &member);
+
+        let marked = SignedKindExtras::marks(marks.clone())
+            .frame(
+                Envelope {
+                    id: Uuid::new_v4(),
+                    from: sender.public_key(),
+                    to: member.keypair.public_key(),
+                    kind: test_message(),
+                    sig: Signature::new([0u8; 64]),
+                },
+                Some(&sender),
+            )
+            .expect("the marks ride a peer message");
+        let envelope_id = marked.envelope.id;
+        let mut frame = u32::try_from(marked.raw.len())
+            .expect("frame length fits")
+            .to_be_bytes()
+            .to_vec();
+        frame.extend_from_slice(&marked.raw);
+
+        let mut kept = registry.parked_connections();
+        let mut stream = connect_and_write(handle.local_addr(), &frame).await;
+        wait_for_kept(&mut kept, 1).await;
+        assert!(
+            member.inbox.test_classified_entries_snapshot().is_empty(),
+            "nothing is admitted while the sender's row is owed"
+        );
+
+        trust_sender(&member, &sender.public_key());
+        registry.trust_rows_changed();
+        let inbox = Arc::clone(&member.inbox);
+        let finalizer = Arc::clone(&member.runtime_finalizer);
+        let claim = tokio::spawn(async move {
+            let claimed = loop {
+                if let Some(claimed) = inbox.try_claim_one_classified() {
+                    break claimed;
+                }
+                tokio::task::yield_now().await;
+            };
+            let entry_marks = claimed.entry.message_marks.clone();
+            let claim = crate::runtime::comms_runtime::test_peer_ingress_queue_claim(claimed);
+            let candidate = finalizer
+                .finalize(claim)
+                .await
+                .expect("real test MeerkatMachine must durably finalize the exact host claim");
+            (entry_marks, candidate)
+        });
+        let mut framed = FramedRead::new(
+            &mut stream,
+            TransportCodec::new(crate::transport::MAX_PAYLOAD_SIZE),
+        );
+        let ack = match tokio::time::timeout(Duration::from_mins(1), framed.next()).await {
+            Ok(Some(Ok(frame))) => frame,
+            other => panic!("expected ack frame once the row landed, got {other:?}"),
+        };
+        assert!(
+            matches!(ack.envelope.kind, MessageKind::Ack { in_reply_to } if in_reply_to == envelope_id),
+            "{:?}",
+            ack.envelope.kind
+        );
+        assert_eq!(ack.envelope.from, member.keypair.public_key());
+        assert!(
+            ack.verify_signature(),
+            "the naming acknowledgement is signed"
+        );
+        assert_eq!(
+            SignedKindExtras::of_received(&ack).took,
+            Some(vec![
+                PeerMessageMember::Brief,
+                PeerMessageMember::Attachments
+            ])
+        );
+        let (entry_marks, candidate) = claim.await.expect("claim task");
+        assert_eq!(
+            entry_marks, marks,
+            "the admission that follows the landed row carries the marks"
+        );
+        assert_eq!(candidate.interaction.id.0, envelope_id);
+        wait_for_kept(&mut kept, 0).await;
+
+        handle.shutdown().await;
+    }
+
     /// The span, not the key, decides. Inside it an envelope for a key no
     /// identity has is kept exactly like one for an identity that does not
     /// trust its sender; one span end releases both, and both close with the

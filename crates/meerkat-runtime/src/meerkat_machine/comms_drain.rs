@@ -405,6 +405,50 @@ impl MeerkatMachine {
             .await;
     }
 
+    /// [`Self::send_owed_peer_end_answers_through_drain_runtime`] for an
+    /// exact cancel that has ended a queued input and let the session's
+    /// mutation gate go, before it resolves that input's waiter. Returns
+    /// the time the pass took, which the cancel adds to its settle bound:
+    /// the pass has its own.
+    ///
+    /// The waiter's resolution wakes the input's completion bridge, a task
+    /// nobody waits for, which claims the answer and then sends it. A
+    /// caller that goes on to take the wire away (a mob retirement removes
+    /// the member from its peers' trust) could do so between that claim and
+    /// that send: the claimed answer then reaches a peer that drops it, and
+    /// a claimed answer is never sent again. Sent here, awaited, the bridge
+    /// finds nothing owed. The claim keeps one sender.
+    ///
+    /// With nothing owed no gate is taken and nothing waits. The read that
+    /// decides it holds no gate: the cancel made its own entry owed under
+    /// the gate it has since let go, so the entry is there to be seen, and
+    /// an entry of another end still in flight only makes the pass run,
+    /// which reads its list under the gate.
+    pub(super) async fn send_owed_peer_end_answers_before_an_exact_cancel_resolves_its_waiter(
+        &self,
+        session_id: &SessionId,
+    ) -> std::time::Duration {
+        let owes_any = {
+            let sessions = self.sessions.read().await;
+            sessions.get(session_id).is_some_and(|entry| {
+                !entry
+                    .dsl_authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .state()
+                    .peer_end_answers_owed
+                    .is_empty()
+            })
+        };
+        if !owes_any {
+            return std::time::Duration::ZERO;
+        }
+        let started = meerkat_core::time_compat::Instant::now();
+        self.send_owed_peer_end_answers_through_drain_runtime(session_id)
+            .await;
+        meerkat_core::time_compat::Instant::now().saturating_duration_since(started)
+    }
+
     /// [`Self::send_owed_peer_end_answers_through_drain_runtime`] for the
     /// registration of `epoch_id` only, after its runtime stopped. A stop
     /// that is no unregister leaves the registration standing, and its

@@ -299,10 +299,24 @@ pub enum InboundIdClaim {
 /// # What is not promised
 ///
 /// An owed answer is held in memory. It stops being owed when the runtime
-/// claims it to send it, before the transport is tried: when the input's
-/// own end is observed, or in the pass an end of the session runs. Nothing
-/// else sends it: a claimed answer's send is tried once, no timer sends
-/// what stays owed, and no store holds it. Its delivery is not promised.
+/// claims it to send it, before the transport is tried: when the exact
+/// cancel of a queued input has ended it, when the input's own end is
+/// observed, or in the pass an end of the session runs. Nothing else sends
+/// it: a claimed answer's send is tried once, no timer sends what stays
+/// owed, and no store holds it. Its delivery is not promised.
+///
+/// The exact cancel of a queued input sends what the session owes before it
+/// resolves the input's waiter, and answers its caller after that send. A
+/// mob's retirement of a member cancels the member's queued inputs this way
+/// before it removes the member from its peers' trust, so the answer for an
+/// input that was queued at the member is handed to the transport while its
+/// sender still accepts the member's frames. The observer of an input's own
+/// end is a task nothing waits for, and it claims before it sends. Where it
+/// is the first to claim and the wire to the sender is taken away before
+/// its send, the claimed answer reaches nobody and is not sent again. Two
+/// ends are still claimed by that observer first: an input that a run had
+/// only staged when a retirement cancelled the run, and an input recalled
+/// just before a retirement.
 ///
 /// - The pass is bounded. An answer whose send is in flight when the bound
 ///   is reached is already claimed: it is not owed any more and its send is

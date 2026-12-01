@@ -1131,6 +1131,101 @@ async fn a_send_to_an_identity_created_at_runtime_awaiting_its_preparation_is_re
     rig.shutdown().await;
 }
 
+/// A created agent that awaits its host's preparation reads broken in the
+/// bootstrap status after a roster pass, with that cause: Core holds no
+/// member of it, and the pass does not end the wait. Once its host settles
+/// the preparation, Core seats the agent's member in a step of its own. The
+/// lifecycle projection reaches that seat in Core's journal, and the entry
+/// reads active with no further pass and no use of the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_created_agent_reads_active_once_its_preparation_is_settled_with_no_pass_and_no_use() {
+    use meerkat_meta::identity_first::IdentityBootstrapState;
+
+    let temp = tempfile::tempdir().unwrap();
+    let rig = boot(temp.path(), &fresh_mob_id()).await;
+    rig.create_request(
+        meerkat_mob::CreatedIdentityRequest::new(created_spec(CREATED))
+            .with_preparation(meerkat_mob::IdentityPreparationMode::Required),
+        CREATED,
+    )
+    .await;
+    rig.roster_pass().await;
+    let identities = rig
+        .runtime
+        .identity_runtime()
+        .expect("identity runtime installed");
+    let met = identities.identity_bootstrap_status();
+    let entry = met
+        .identities
+        .get(&id(CREATED))
+        .unwrap_or_else(|| panic!("the pass tracks the created agent: {met:?}"));
+    assert_eq!(
+        entry.state,
+        IdentityBootstrapState::Broken,
+        "the pass settles the agent broken while it awaits its preparation: {met:?}"
+    );
+    assert!(
+        entry
+            .error
+            .as_deref()
+            .is_some_and(|cause| cause.contains("preparation")),
+        "the broken entry names the preparation the agent awaits: {met:?}"
+    );
+
+    // The host settles the preparation: Core's own step seats the member. No
+    // roster pass follows, and nothing is sent to the agent.
+    let settled = rig
+        .runtime
+        .mob_handle()
+        .settle_identity_preparation(
+            meerkat_mob::IdentityPreparationSettle::new(
+                operation(&format!("settle-{CREATED}")),
+                meerkat_mob::IdentityChangeRequesterInput::host_operator("console"),
+                CREATED,
+            ),
+            allow(),
+        )
+        .await
+        .map(|settled| settled.change);
+    assert!(
+        matches!(
+            settled,
+            Ok(meerkat_mob::IdentityChangeOutcome::Committed { .. })
+        ),
+        "the host settles the preparation: {settled:?}"
+    );
+
+    let healed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = identities.identity_bootstrap_status();
+            if status
+                .identities
+                .get(&id(CREATED))
+                .is_some_and(|entry| entry.state == IdentityBootstrapState::Active)
+            {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the agent's entry does not read active after its preparation was settled (Core \
+             holds its member seated: {}): {:?}",
+            rig.seated(CREATED),
+            identities.identity_bootstrap_status()
+        )
+    });
+    let entry = &healed.identities[&id(CREATED)];
+    assert_eq!(
+        (entry.error.as_deref(), healed.counts.broken),
+        (None, 0),
+        "the active entry carries no cause: {healed:?}"
+    );
+    rig.shutdown().await;
+}
+
 /// The governed door (a trusted host's governed input, the door Connect's
 /// governed submit uses) registers an identity created at runtime from its
 /// row first, as the other delivery doors do: the input reaches the host's

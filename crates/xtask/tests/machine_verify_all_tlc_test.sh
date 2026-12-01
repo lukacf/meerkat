@@ -464,19 +464,28 @@ if run_part audits-c; then
 fi
 
 # The live-context result barrier: a delegation result on a channel with a
-# late bootstrap summary is released after the summary's provider
-# acknowledgement and only after it, never held by queued context rows (S99).
-# Readiness and the result-delivery authorization guard state the same rule;
-# when they disagreed, the release task spun on refused authorizations. A
-# hand-written audit over the same generated model drives one experimental
-# channel's summary into delivery behind a queued row, with a released
-# delegation result, and explores the summary's ACK and result authorization
-# under every generated invariant plus "a result is authorized only after the
-# summary ACK", and requires a result authorized while the row is still
-# queued. It also refuses two seeded defects (--mutants): restoring the old
-# tail-drain conjuncts in the authorization guard must make that goal
-# unreachable, and dropping the summary conjunct must break the ACK rule.
-# 21 steps reach the goal.
+# late bootstrap summary is released once the summary has settled and only
+# then, never held by queued context rows (S99). The summary settles by its
+# provider acknowledgement or by a failed preparation: a failure is terminal
+# for the channel, so a result held for the summary was held for the rest of
+# the call, and a failed bootstrap forgoes its reserved history prefix so the
+# rows queued during the call are delivered too. Readiness and the
+# result-delivery authorization guard state the same rule; when they
+# disagreed, the release task spun on refused authorizations. A hand-written
+# audit over the same generated model drives one experimental channel's
+# summary into delivery behind a queued row, with a released delegation
+# result, and explores the summary's ACK, its rejected resolution, its failed
+# preparation, the forgone prefix, the queued row's delivery and result
+# authorization under every generated invariant plus "a result is authorized
+# only after the summary settled" and "the queued row is delivered only
+# across a closed prefix". It requires four goals: a result authorized while
+# the row is still queued, a result authorized behind a failed summary, the
+# forgone prefix, and the queued row delivered behind a failed summary. It
+# also refuses three seeded defects (--mutants): restoring the old tail-drain
+# conjuncts in the authorization guard must make the first goal unreachable,
+# restoring the acknowledgement-only guard must make the second unreachable,
+# and dropping the conjunct must break the settlement rule. 21 steps reach
+# the deepest goal.
 live_result_barrier_audit="${workspace_root}/specs/machines/meerkat_machine/live_context_result_barrier_audit.sh"
 if [[ ! -x "${live_result_barrier_audit}" ]]; then
   echo "error: live-context result barrier audit runner is missing from workspace runfiles: ${live_result_barrier_audit}" >&2

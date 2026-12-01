@@ -125,12 +125,12 @@ pub(crate) const PEER_NOT_FOUND_CONSTRUCTIONS: &[SiteAllowance] = &[
     ),
     settled(
         "crates/meerkat-comms/src/router.rs",
-        "send_with_id_and_origin",
+        "send_with_extras",
         "trust miss, unreachable for a seated, wired member with an endpoint. A seated member with no durable endpoint has no key and no trust row yet; the owed boot retry records its endpoint and publishes its wake route, and until then a peer cannot address it",
     ),
     settled(
         "crates/meerkat-comms/src/runtime/comms_runtime.rs",
-        "send_peer_command_with_id",
+        "send_peer_command_with_extras",
         "maps the router PeerNotFound to the public SendError, nothing else",
     ),
     settled(
@@ -140,7 +140,7 @@ pub(crate) const PEER_NOT_FOUND_CONSTRUCTIONS: &[SiteAllowance] = &[
     ),
     settled(
         "crates/meerkat-comms/src/mcp/tools.rs",
-        "dispatch",
+        "dispatch_marked",
         "maps the runtime PeerNotFound to the tool text, nothing else",
     ),
     settled(

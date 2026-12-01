@@ -873,6 +873,9 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "PeerInputEndedSettledMessageRunning",
     "PeerInputEndedSettledMessageRetired",
     "PeerInputEndedSettledMessageStopped",
+    "ForgoLiveContextBootstrapIdle",
+    "ForgoLiveContextBootstrapAttached",
+    "ForgoLiveContextBootstrapRunning",
     // The record of an agent's declaration that it takes no action: the
     // one arm of `DeclareNoAction`, an input declared after the
     // appended-input section, emitted here after every variant 0.9.19

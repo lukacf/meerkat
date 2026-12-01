@@ -19689,6 +19689,19 @@ pub mod inputs {
         pub reason: InputAbandonReason,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ForgoLiveContextBootstrap {
+        pub session_id: String,
+        pub channel_id: String,
+        pub lease_id: String,
+        pub reserved_cursor: u64,
+        pub retained_sessions: std::collections::BTreeMap<String, String>,
+        pub retained_cursors: std::collections::BTreeMap<String, u64>,
+        pub retained_digests: std::collections::BTreeMap<String, String>,
+        pub retained_commits: std::collections::BTreeMap<String, String>,
+        pub retained_dispositions: std::collections::BTreeMap<String, LiveContextRowDisposition>,
+        pub retained_append_by_cursor: std::collections::BTreeMap<u64, String>,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct DeclareNoAction {
         pub run_id: RunId,
         pub reason: NoActionReason,
@@ -20149,6 +20162,7 @@ pub enum Input {
     PeerEndAnswerClaimed(inputs::PeerEndAnswerClaimed),
     PeerMessageInputSettled(inputs::PeerMessageInputSettled),
     PeerMarkedInputSessionEnded(inputs::PeerMarkedInputSessionEnded),
+    ForgoLiveContextBootstrap(inputs::ForgoLiveContextBootstrap),
     DeclareNoAction(inputs::DeclareNoAction),
     ResumeDeclaredNoAction(inputs::ResumeDeclaredNoAction),
 }
@@ -20768,6 +20782,7 @@ impl Input {
             Self::PeerEndAnswerClaimed(_) => InputKind::PeerEndAnswerClaimed,
             Self::PeerMessageInputSettled(_) => InputKind::PeerMessageInputSettled,
             Self::PeerMarkedInputSessionEnded(_) => InputKind::PeerMarkedInputSessionEnded,
+            Self::ForgoLiveContextBootstrap(_) => InputKind::ForgoLiveContextBootstrap,
             Self::DeclareNoAction(_) => InputKind::DeclareNoAction,
             Self::ResumeDeclaredNoAction(_) => InputKind::ResumeDeclaredNoAction,
         }
@@ -21210,6 +21225,7 @@ pub enum InputKind {
     PeerEndAnswerClaimed,
     PeerMessageInputSettled,
     PeerMarkedInputSessionEnded,
+    ForgoLiveContextBootstrap,
     DeclareNoAction,
     ResumeDeclaredNoAction,
 }
@@ -27084,6 +27100,9 @@ pub enum TransitionId {
     PeerInputEndedSettledMessageRunning,
     PeerInputEndedSettledMessageRetired,
     PeerInputEndedSettledMessageStopped,
+    ForgoLiveContextBootstrapIdle,
+    ForgoLiveContextBootstrapAttached,
+    ForgoLiveContextBootstrapRunning,
     DeclareNoActionRecorded,
     ResumeDeclaredNoActionToBoundary,
 }

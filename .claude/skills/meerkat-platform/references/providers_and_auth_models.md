@@ -162,7 +162,7 @@ contains dots), it runs as a model id with no catalog row, without the
 | `gpt-5.4-mini` | S | 128K / 16,384 | none..xhigh |
 | `gpt-5.3-codex` | S | 400K / 128K | low..xhigh |
 | `gpt-realtime-2` | R | 128K / 32K | minimal..xhigh |
-| `gpt-live-1` | S | not published | - |
+| `gpt-live-1.1`, `gpt-live-1` | S | not published | - |
 | `gpt-live-1-codex` (experimental) | S | not published | - |
 
 Gemini (all 1,048,576 / 65,536 tokens, thinking via `thinking_level`):
@@ -213,12 +213,12 @@ controls.
 Capability flags come from the catalog row, never from the model name:
 
 - `vision` / `image_input` (images in user messages): every built-in row
-  except `gpt-live-1` and `gpt-live-1-codex`.
+  except `gpt-live-1.1`, `gpt-live-1` and `gpt-live-1-codex`.
 - `image_tool_results`: images inside tool results. All built-in text rows;
   not the realtime rows. Self-hosted aliases only with `api_style =
   "responses"`.
 - `inline_video`: Gemini rows only.
-- `realtime`: `gpt-realtime-2`, `gpt-live-1`, `gpt-live-1-codex`.
+- `realtime`: `gpt-realtime-2`, `gpt-live-1.1`, `gpt-live-1`, `gpt-live-1-codex`.
 - `image_generation` through the chat model: OpenAI GPT-5.x rows and
   `gpt-realtime-2`; not the GPT-6 rows.
 - Provider-native web search: every text row except `gpt-5.3-codex`.
@@ -403,12 +403,15 @@ run with `rkat run --no-web-search`, or in config with
   `gpt-4o-mini-transcribe`; no structured output). A session must use it (or
   another realtime row) before opening a live channel; the `openai-realtime`
   feature is in the default `rkat` and `rkat-rpc` builds.
-- `gpt-live-1`: public OpenAI Live voice model, opened only through
+- `gpt-live-1.1`: public OpenAI Live voice model, opened only through
   `live/open` with an execution identity over WebRTC and an OpenAI API-key
   binding. Requires the opt-in `openai-live` build feature, which default
-  binaries do not enable.
+  binaries do not enable. It is the model the public Live path opens since
+  0.9.20 (`meerkat::GPT_LIVE_PUBLIC_MODEL`); a host keeps the original model
+  by naming `gpt-live-1` in its identity. The execution profile id is the
+  same for both: `openai.gpt-live-1.client-context.v1`.
 - `gpt-live-1-codex`: experimental private path (`experimental-gpt-live`),
-  deprecated since 0.8.38; use `gpt-live-1`.
+  deprecated since 0.8.38; use `gpt-live-1.1`.
 - Image generation (`generate_image` builtin) models: OpenAI
   `gpt-image-2.6-sunburst` (default since 0.9.11), `gpt-image-2.6-flare`,
   `gpt-image-2` (the default before 0.9.11; select it by model to keep it);
@@ -595,4 +598,4 @@ content filters).
 - Realm `[agent] provider_params`: refused since 0.8.34; set
   `provider_params` per session, mob profile or `AgentBuildConfig`.
 - `gpt-live-1-codex` / `experimental-gpt-live`: deprecated since 0.8.38; use
-  `gpt-live-1` with `openai-live`.
+  `gpt-live-1.1` with `openai-live`.

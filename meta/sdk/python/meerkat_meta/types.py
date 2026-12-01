@@ -4536,12 +4536,16 @@ class MobStanding:
     owner holds for a member are not part of the answer. A mob whose member
     owns a mob with members says ``unknown`` with
     ``owned_mob_members_unread`` by itself: its own read does not read the
-    members of a mob its members own. The host serves those mobs too and
+    members of a mob its members own. A mob that a member created stays
+    below this mob after that member was retired, for as long as it exists.
+    The host serves those mobs too and
     reads them together: when it could read them all it answers ``idle``
     when all are quiet, or ``busy`` when one of them is working, and the
     answer then carries :attr:`composed`, with what the mob's own
-    observation said (``unknown`` with that cause, or ``idle`` for a mob
-    that was loaded again). ``counts`` stay the asked mob's own, also in a
+    observation said (``unknown`` with that cause, or ``idle`` where its
+    own read named none: a mob that was loaded again, or one whose member
+    that created the mob below was retired). ``counts`` stay the asked
+    mob's own, also in a
     composed answer. When the host could not read them all, the answer is
     ``unknown`` with ``owned_mob_members_unread``, without
     :attr:`composed`. Read the causes of an answer

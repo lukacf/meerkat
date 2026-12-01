@@ -1105,7 +1105,9 @@ work in flight or owed (`counts.runs` counts member turns and flow runs).
 read: `causes` names each missing piece and is never empty for it. A mob
 whose member created or owns another mob with members says `unknown` with
 `owned_mob_members_unread` by itself: its own read does not read the members
-of a mob its members own. The host serves those mobs too and reads them
+of a mob its members own. A mob that a member created stays below this mob
+after that member was retired, for as long as it exists. The host serves
+those mobs too and reads them
 together: when it could read them all, it answers `idle` when all are quiet
 or `busy` when one of them is working, and the answer carries `composed`
 with what the mob's own observation said (`ownStanding`, which is `unknown`

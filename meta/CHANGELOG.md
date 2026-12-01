@@ -26,13 +26,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   (never empty there), and the four `counts` when the mob's actor answered.
   Only `idle` means idle. A mob whose member created or owns another mob with
   members says `unknown` with `owned_mob_members_unread` by itself: its own
-  read does not read the members of a mob its members own. The host serves
+  read does not read the members of a mob its members own. A mob that a
+  member created stays below this mob after that member was retired, for as
+  long as it exists. The host serves
   those mobs too and reads them together: when it could read every one, the
   answer is composed, `idle` when all are quiet and `busy` when one of them
   is working, and carries `composed` (`own_standing`, `own_causes`) with
   what the mob's own observation said (`unknown` with the cause, or `idle`
-  for a mob that was loaded again), no `causes`, and the asked mob's own
-  `counts`. A mob below that has finished is left out. When the host could
+  where its own read named none: a mob that was loaded again, or one whose
+  member that created the mob below was retired), no `causes`, and the
+  asked mob's own `counts`. A mob below that has finished, was destroyed or
+  is no longer held by the host's mob set is left out. When the host could
   not read them all (a mob below that is not loaded, stopped, closed or
   unknown for another reason), the answer is `unknown` with that cause and
   no `composed`. The method is one of

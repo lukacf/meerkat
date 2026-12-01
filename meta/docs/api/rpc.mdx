@@ -753,10 +753,14 @@ each. Three on a gateway:
   such a member. The host serves that mob too and reads the mobs together;
   it finds the mobs a member created also after this mob was unloaded and
   loaded again, when the mob's own read no longer names the cause and can
-  read `idle`. When it could read every such mob, and each stands `idle`,
+  read `idle`, and it keeps a mob below the mob its creator sat in after
+  that member was retired, for as long as that mob exists (Meerkat's guide
+  linked above says which mobs are found below a mob). When it could read
+  every such mob, and each stands `idle`,
   `busy` or `unknown` with this one cause, the answer is composed: `busy`
   when one of them is working, `idle` when none is and nothing moved while
-  they were read. A mob below that has finished is left out. A composed
+  they were read. A mob below that has finished, was destroyed or is no
+  longer held by the host's mob set is left out. A composed
   answer has no `causes`, keeps the asked mob's own
   `counts` (a composed `busy` has all four at zero: the work is in a mob
   below) and carries `composed`:
@@ -779,8 +783,10 @@ each. Three on a gateway:
   ```
 
   `composed` holds what the mob's own observation said: `own_standing` is
-  `unknown` with this cause in `own_causes`, or `idle` for a mob that was
-  loaded again. `composed.own_causes` are not causes of the answer: read
+  `unknown` with this cause in `own_causes`, or `idle` where the mob's own
+  read named no cause: a mob that was loaded again, or one whose member
+  that created the mob below was retired. `composed.own_causes` are not
+  causes of the answer: read
   the causes of an answer from its own `causes`. In every other case
   nothing is composed, and the answer is `unknown` with this cause and no
   `composed`, never `idle` or `busy`: a mob below that is not loaded, or

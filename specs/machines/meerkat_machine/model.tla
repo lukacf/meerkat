@@ -16269,6 +16269,7 @@ RecycleFromIdleOrRetired ==
     /\ phase = "Idle" \/ phase = "Retired"
     /\ (session_id # None)
     /\ (active_runtime_epoch_id # None)
+    /\ (resumable_run_id = None)
     /\ phase' = "Idle"
     /\ model_step_count' = model_step_count + 1
     /\ active_runtime_id' = None
@@ -16284,6 +16285,7 @@ RecycleFromAttached ==
     /\ phase = "Attached"
     /\ (session_id # None)
     /\ (active_runtime_epoch_id # None)
+    /\ (resumable_run_id = None)
     /\ phase' = "Attached"
     /\ model_step_count' = model_step_count + 1
     /\ active_runtime_id' = None

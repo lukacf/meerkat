@@ -1791,6 +1791,79 @@ mod tests {
         Ok(())
     }
 
+    /// The same scene through the service and the store, reached by a resume.
+    /// A resume plans the schedule in the same call and answers what the
+    /// planner answers. Two due times have passed; the newer occurrence
+    /// fired (it is claimed, no longer pending) and the older is still
+    /// pending, so the pending set is older than the planning cursor and the
+    /// horizon has room. The resume succeeds, the next due time is planned,
+    /// and the fired due time has its one occurrence.
+    #[tokio::test]
+    async fn a_resume_behind_a_fired_occurrence_plans_the_next_due_time()
+    -> Result<(), ScheduleDomainError> {
+        let store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store.clone());
+        // Started a hundred seconds ago, every ten seconds, a horizon of
+        // two: the create plans the two due times after its start cursor,
+        // both already passed and inside the catch-up window.
+        let start_at_utc = Utc
+            .timestamp_millis_opt((Utc::now() - Duration::seconds(100)).timestamp_millis())
+            .single()
+            .expect("millisecond timestamp");
+        let created = service
+            .create(interval_request("resumed", start_at_utc, 10, 2))
+            .await?;
+        let mut planned = service.list_occurrences(&created.schedule_id).await?;
+        planned.sort_by_key(|occurrence| occurrence.due_at_utc);
+        assert_eq!(planned.len(), 2);
+        let (older, newer) = (planned[0].clone(), planned[1].clone());
+        assert_eq!(newer.due_at_utc, older.due_at_utc + Duration::seconds(10));
+        assert_eq!(
+            service.get(&created.schedule_id).await?.planning_cursor_utc,
+            Some(newer.due_at_utc)
+        );
+
+        // The newer occurrence fires: it is claimed. The older stays pending.
+        let now_utc = Utc::now();
+        let claim = newer
+            .clone()
+            .apply(OccurrenceLifecycleInput::Claim {
+                owner_id: "resume-row".into(),
+                at_utc: now_utc,
+                lease_expires_at_utc: now_utc + Duration::seconds(30),
+                claim_token: Uuid::now_v7(),
+                admission_evidence: crate::AdmissionEvidence::None,
+            })
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        let _claimed = store
+            .commit_occurrence_write(claim.into_authorized_write())
+            .await?;
+
+        // A pause, then the resume: it plans and answers.
+        service.pause(&created.schedule_id).await?;
+        let resumed = service.resume(&created.schedule_id).await?;
+        assert_eq!(resumed.phase, SchedulePhase::Active);
+
+        let after = service.list_occurrences(&created.schedule_id).await?;
+        let due_times: Vec<_> = after
+            .iter()
+            .map(|occurrence| occurrence.due_at_utc)
+            .collect();
+        assert!(
+            due_times.contains(&(newer.due_at_utc + Duration::seconds(10))),
+            "the resume planned the next due time after the cursor: {due_times:?}"
+        );
+        assert_eq!(
+            due_times
+                .iter()
+                .filter(|due_at_utc| **due_at_utc == newer.due_at_utc)
+                .count(),
+            1,
+            "the fired due time has its one occurrence: {due_times:?}"
+        );
+        Ok(())
+    }
+
     /// A refill never plans a due time at or before the schedule's planning
     /// cursor: that due time already has an occurrence, pending or not. The
     /// scene is the one in which the schedule authority's check of the

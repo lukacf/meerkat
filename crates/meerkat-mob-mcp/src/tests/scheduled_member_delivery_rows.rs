@@ -1289,8 +1289,7 @@ async fn a_scheduled_prompt_to_a_seated_identity_entry_is_refused_deferred_and_f
     assert!(
         matches!(
             &sent,
-            Err(MobError::IdentityMember { member_id })
-                if *member_id == AgentIdentity::from("desk-1")
+            Err(MobError::IdentityMember { member_id }) if member_id.as_str() == "desk-1"
         ),
         "the mob refuses external work to an identity entry, typed: {:?}",
         sent.as_ref().map(|_| "delivered")

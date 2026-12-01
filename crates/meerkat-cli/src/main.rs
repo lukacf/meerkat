@@ -16039,6 +16039,108 @@ async fn run_agent(
     )>,
     scope: &RuntimeScope,
 ) -> anyhow::Result<()> {
+    run_agent_with_llm_override(
+        prompt,
+        system_prompt,
+        model,
+        provider,
+        model_was_explicit,
+        provider_was_explicit,
+        max_tokens,
+        limits,
+        output,
+        stream,
+        stream_policy,
+        provider_params,
+        no_web_search,
+        export_atif,
+        output_schema,
+        structured_output_retries,
+        comms_overrides,
+        enable_builtins,
+        enable_shell,
+        enable_memory,
+        enable_workgraph,
+        enable_mob,
+        wait_for_mcp,
+        mcp_auth,
+        verbose,
+        keep_alive,
+        stdin_events,
+        line_format,
+        config,
+        preload_skills,
+        allow_tools,
+        block_tools,
+        labels,
+        instructions,
+        app_context,
+        config_base_dir,
+        hooks_override,
+        auth_binding,
+        manifest,
+        persistence,
+        storage_scope,
+        help_tools,
+        scope,
+        None,
+    )
+    .await
+}
+
+/// [`run_agent`] with the model client the run's session is built with, and
+/// with it any session the schedule host of the surface this run builds
+/// makes live; `None`, as the command passes, builds each session's own.
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_with_llm_override(
+    prompt: &str,
+    system_prompt: Option<String>,
+    model: &str,
+    provider: Provider,
+    model_was_explicit: bool,
+    provider_was_explicit: bool,
+    max_tokens: u32,
+    limits: BudgetLimits,
+    output: CliOutputSelection,
+    stream: bool,
+    stream_policy: Option<stream_renderer::StreamRenderPolicy>,
+    provider_params: Option<meerkat_core::lifecycle::run_primitive::ProviderParamsOverride>,
+    no_web_search: bool,
+    export_atif: bool,
+    output_schema: Option<OutputSchema>,
+    structured_output_retries: Option<u32>,
+    comms_overrides: CommsOverrides,
+    enable_builtins: bool,
+    enable_shell: bool,
+    enable_memory: bool,
+    enable_workgraph: bool,
+    enable_mob: bool,
+    wait_for_mcp: bool,
+    mcp_auth: CliMcpAuthMode,
+    verbose: bool,
+    keep_alive: bool,
+    stdin_events: bool,
+    line_format: LineFormat,
+    config: &Config,
+    preload_skills: Vec<String>,
+    allow_tools: Vec<String>,
+    block_tools: Vec<String>,
+    labels: Vec<(String, String)>,
+    instructions: Vec<String>,
+    app_context: Option<String>,
+    config_base_dir: PathBuf,
+    hooks_override: HookRunOverrides,
+    auth_binding: Option<AuthBindingRef>,
+    manifest: meerkat_store::RealmManifest,
+    persistence: PersistenceBundle,
+    storage_scope: &RuntimeScope,
+    help_tools: Option<(
+        Arc<dyn AgentToolDispatcher>,
+        meerkat_core::ops::ToolAccessPolicy,
+    )>,
+    scope: &RuntimeScope,
+    llm_override: Option<Arc<dyn meerkat_client::LlmClient>>,
+) -> anyhow::Result<()> {
     #[cfg(not(feature = "session-store"))]
     {
         let _ = (
@@ -16085,6 +16187,7 @@ async fn run_agent(
             storage_scope,
             help_tools,
             scope,
+            llm_override,
         );
         anyhow::bail!("rkat built without session-store support");
     }
@@ -16245,11 +16348,12 @@ async fn run_agent(
 
         #[cfg(feature = "mob")]
         let run_mob_tools = if effective_mob {
-            let mob_surface = get_or_create_cli_persistent_surface_from_bundle(
+            let mob_surface = get_or_create_cli_persistent_surface_from_bundle_with_llm_override(
                 storage_scope,
                 config.clone(),
                 manifest.clone(),
                 persistence.clone(),
+                llm_override.clone(),
             )
             .await?;
             let ctx = prepare_run_mob_tools_from_surface(storage_scope, mob_surface).await?;
@@ -16368,7 +16472,7 @@ async fn run_agent(
             mcp_servers: governed_mcp.clone().unwrap_or_default(),
             refused_mcp_servers: governed_refused_mcp,
             recoverable_tool_defs: None,
-            llm_client_override: None,
+            llm_client_override: llm_override.map(meerkat::encode_llm_client_override_for_service),
             mcp_auth_resolver_override: None,
             session_comms_runtime_override: None,
             prepared_controller: None,
@@ -17580,6 +17684,27 @@ async fn get_or_create_cli_persistent_surface_from_bundle(
     manifest: meerkat_store::RealmManifest,
     persistence: PersistenceBundle,
 ) -> anyhow::Result<Arc<CliPersistentSurfaceState>> {
+    get_or_create_cli_persistent_surface_from_bundle_with_llm_override(
+        scope,
+        config,
+        manifest,
+        persistence,
+        None,
+    )
+    .await
+}
+
+/// [`get_or_create_cli_persistent_surface_from_bundle`] with the model
+/// client a session the schedule host resumes is built with; `None`, as rkat
+/// passes, builds each session's own.
+#[cfg(feature = "session-store")]
+async fn get_or_create_cli_persistent_surface_from_bundle_with_llm_override(
+    scope: &RuntimeScope,
+    config: Config,
+    manifest: meerkat_store::RealmManifest,
+    persistence: PersistenceBundle,
+    _resume_llm_override: Option<Arc<dyn meerkat_client::LlmClient>>,
+) -> anyhow::Result<Arc<CliPersistentSurfaceState>> {
     if let Some(existing) = cached_cli_persistent_surface(scope)? {
         return Ok(existing);
     }
@@ -17645,6 +17770,7 @@ async fn get_or_create_cli_persistent_surface_from_bundle(
         state: tokio::sync::Mutex::new(None),
         schedule_service: Some(schedule_service.clone()),
     });
+    let run_sessions = Arc::new(CliRunSessions::default());
     let schedule_host = if schedule_host_supported(schedule_service.store().kind()) {
         #[cfg(all(feature = "mob", feature = "session-store"))]
         let mob_host = build_cli_schedule_mob_host(
@@ -17686,6 +17812,7 @@ async fn get_or_create_cli_persistent_surface_from_bundle(
             runtime_adapter,
             #[cfg(all(feature = "mob", feature = "session-store"))]
             mob_state_cache,
+            run_sessions,
             _schedule_host: schedule_host,
         }),
     )
@@ -17730,7 +17857,91 @@ struct CliPersistentSurfaceState {
     runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
     #[cfg(all(feature = "mob", feature = "session-store"))]
     mob_state_cache: Arc<CliMobStateCache>,
+    /// The sessions a run of this process holds live in its own
+    /// composition; the schedule host delivers into those through the run.
+    run_sessions: Arc<CliRunSessions>,
     _schedule_host: Option<meerkat::surface::ScheduleHostHandle>,
+}
+
+/// What serves a session an `rkat run` of this process holds live: the
+/// run's own session service and runtime, where the session and its
+/// executor are registered.
+#[cfg(feature = "session-store")]
+#[derive(Clone)]
+struct CliRunSessionServing {
+    service: Arc<CliPersistentService>,
+    runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
+}
+
+/// The live sessions of this process's runs, as the persistent surface's
+/// schedule host knows them. A run registers its session once its executor
+/// is registered with its runtime, and the registration ends with the run.
+/// The host delivers into a registered session through the run's runtime and
+/// never builds a second live copy of it; an entry is the host's own fact,
+/// written by the run that holds the session and by nothing else.
+#[cfg(feature = "session-store")]
+#[derive(Default)]
+struct CliRunSessions {
+    serving: Mutex<std::collections::HashMap<SessionId, CliRunSessionServing>>,
+}
+
+#[cfg(feature = "session-store")]
+impl CliRunSessions {
+    /// Register `session_id` as held live by a run for as long as the
+    /// answered registration lives.
+    fn register(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        serving: CliRunSessionServing,
+    ) -> CliRunSessionRegistration {
+        self.serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), serving);
+        CliRunSessionRegistration {
+            sessions: Arc::clone(self),
+            session_id,
+        }
+    }
+
+    /// What serves `session_id`, while a run holds it.
+    fn serving(&self, session_id: &SessionId) -> Option<CliRunSessionServing> {
+        self.serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned()
+    }
+
+    /// The sessions registered now.
+    #[cfg(test)]
+    fn session_ids(&self) -> Vec<SessionId> {
+        self.serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+}
+
+/// A run's registration of its live session with the schedule host; it ends
+/// when this value is dropped.
+#[cfg(feature = "session-store")]
+struct CliRunSessionRegistration {
+    sessions: Arc<CliRunSessions>,
+    session_id: SessionId,
+}
+
+#[cfg(feature = "session-store")]
+impl Drop for CliRunSessionRegistration {
+    fn drop(&mut self) {
+        self.sessions
+            .serving
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.session_id);
+    }
 }
 
 #[cfg(all(feature = "mob", feature = "session-store"))]

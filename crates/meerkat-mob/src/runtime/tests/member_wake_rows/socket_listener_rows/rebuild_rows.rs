@@ -1,6 +1,6 @@
 //! Rows for a socket member's listener at the rebuilds that are not a wake
 //! or a cold resume: an explicit Resume that rebuilds the member's session,
-//! and a registration reload.
+//! a registration reload, and a respawn that spawns the member's successor.
 //!
 //! Each builds the member's session, and with it its comms runtime with no
 //! trust rows, and restores the rows of the member's edges in a later step
@@ -398,6 +398,70 @@ async fn a_reload_stopped_inside_the_pause_ends_the_rebuilt_members_listeners_wi
         !fixture.transcript(&session).await.contains(&body),
         "the message is in no transcript"
     );
+    fixture.finish().await;
+}
+
+/// A wired outside peer's message that is in a socket member's socket while
+/// a respawn builds the member's successor is taken. The respawn retires
+/// the member and spawns its successor on a new session, which listens on
+/// the member's socket under the member's key; the spawn's activation
+/// restores the predecessor's wiring, and with it the trust row of the
+/// outside peer, in its wiring step, after the build. The row holds the
+/// activation before that step.
+///
+/// RED: let the successor's listeners serve from the session build. The
+/// message is read while the successor trusts nobody and dropped as an
+/// untrusted sender's.
+///
+/// The two forms differ in one wait, as in the rows above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wired_outside_peers_message_to_a_socket_member_a_respawn_rebuilds_is_taken() {
+    let (fixture, sockets) = socket_member_fixture("respawn-socket-listener").await;
+    let member = fixture.spawn("socket-respawned-member").await;
+    let predecessor = fixture.session(&member).await;
+    let mut peer = OutsidePeer::wired_with(&fixture, &member, sockets.path()).await;
+
+    let mut hold = crate::runtime::actor::spawn_activation::hold_spawn_wiring_for_test(&member);
+    let respawn = {
+        let handle = fixture.handle.clone();
+        let respawned = member.clone();
+        tokio::spawn(async move { handle.respawn(respawned, None).await })
+    };
+    tokio::time::timeout(WAIT, hold.entered.wait_for(|entered| *entered))
+        .await
+        .expect("the respawn's successor reaches its wiring step")
+        .expect("the wiring hold stays armed");
+
+    // The peer's message is handed whole to the successor's socket in the
+    // hold.
+    let body = token("socket-respawned");
+    let sent = peer.send(&body);
+    peer.envelope_handed().await;
+
+    hold.release.send_replace(true);
+    tokio::time::timeout(WAIT, respawn)
+        .await
+        .expect("the respawn answers")
+        .expect("the respawn task joins")
+        .expect("the respawn succeeds");
+    assert_ne!(
+        fixture.session(&member).await,
+        predecessor,
+        "the respawn built its successor on a new session"
+    );
+    assert!(
+        trusts(&fixture, &member, &peer.name).await,
+        "the respawn restored the member's trust row for the outside peer"
+    );
+    // STANDING FORM: the sender's answer is awaited after the respawn. (The
+    // red form awaits it before the hold is released.)
+    let taken = answer(sent).await;
+    assert!(
+        taken.is_ok(),
+        "a wired outside peer's message that reached a socket member's socket while a respawn \
+         built its successor was not taken: {taken:?}"
+    );
+    assert_eq!(fixture.delivered_count(&member, &body).await, 1);
     fixture.finish().await;
 }
 

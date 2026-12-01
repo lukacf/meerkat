@@ -756,8 +756,8 @@ async fn a_dropped_cold_resume_guard_releases_the_listeners_it_took() {
 /// resume that fails or is dropped after its first restore, through its
 /// guard). The request to hold them is made in one place, for the provisions
 /// whose caller restores the member's trust rows afterwards: a cold restore,
-/// and the rebuild of an explicit Resume or a registration reload, whose
-/// release sites the row's second half holds.
+/// the rebuild of an explicit Resume or a registration reload, and the
+/// successor of a respawn, whose release sites the row's second half holds.
 #[test]
 fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_rows() {
     use super::super::fail_stop_cause::{function_body, shipped_code};
@@ -933,9 +933,11 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
         .expect("provisioner.rs says which provisions hold their listeners");
     assert!(
         provisioner[asked.clone()].contains("Self::None => false")
-            && provisioner[asked]
-                .contains("Self::MissingLiveMaterialization | Self::ColdRestore => true"),
-        "the hold is asked for a cold restore and for a missing-live rebuild, and for no spawn"
+            && provisioner[asked].contains(
+                "Self::MissingLiveMaterialization | Self::ColdRestore | Self::RespawnRestore => true"
+            ),
+        "the hold is asked for a cold restore, a missing-live rebuild and a respawn's successor, \
+         and for no other spawn"
     );
     let body_in = |source: &str, file: &str, signature: &str| {
         let body = function_body(source, signature)
@@ -1049,5 +1051,55 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
     assert!(
         reload.contains("held_listeners: super::super::builder::RestoredMemberListeners,"),
         "the revival's work owns the guard, so its end releases what it took"
+    );
+
+    // A respawn's successor, provisioned through a spawn: the spawn says it
+    // is a respawn on both of its provision requests, the activation
+    // releases the successor's listeners once its wiring step has realized
+    // the restored wiring, before the kickoff, and every settle of a spawn
+    // releases by its member.
+    assert_eq!(
+        actor
+            .matches("runtime_revival_intent: spawn_revival_intent,")
+            .count(),
+        2,
+        "both provision requests of a spawn carry whether it is a respawn"
+    );
+    assert!(
+        actor.contains("super::provisioner::RuntimeRevivalIntent::RespawnRestore"),
+        "a spawn whose source is a respawn says so"
+    );
+    let activation = shipped("actor/spawn_activation.rs");
+    let step = body_in(
+        &activation,
+        "spawn_activation.rs",
+        "async fn advance_spawn_activation(",
+    );
+    let realized = step
+        .find("self.realize_spawn_wiring(")
+        .expect("the activation has a wiring step");
+    let released = step
+        .find(RELEASE_OF)
+        .expect("the activation releases the successor's listeners");
+    let kickoff = step
+        .find("pending.phase = SpawnActivationPhase::Kickoff;")
+        .expect("the activation goes on to its kickoff");
+    assert!(
+        realized < released && released < kickoff,
+        "the listeners are released after the wiring step and before the kickoff"
+    );
+    assert_eq!(
+        step.matches(RELEASE_OF).count(),
+        1,
+        "the activation releases in one place"
+    );
+    assert!(
+        body_in(
+            &activation,
+            "spawn_activation.rs",
+            "async fn settle_spawn_activation_receipt(",
+        )
+        .contains(call),
+        "every settle of a spawn releases the listeners of its member"
     );
 }

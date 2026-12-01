@@ -42,6 +42,58 @@
 use super::member_wake::MemberWiringEdge;
 use super::*;
 
+/// Test seam: members whose spawn activation waits before it realizes its
+/// wiring until the test releases it, so a row can act between a respawn's
+/// build of its successor and the restore of the predecessor's wiring.
+#[cfg(test)]
+static SPAWN_WIRING_HOLDS_FOR_TEST: std::sync::Mutex<
+    Vec<(
+        AgentIdentity,
+        Arc<crate::tokio::sync::watch::Sender<bool>>,
+        crate::tokio::sync::watch::Receiver<bool>,
+    )>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// A spawn activation held before its wiring step
+/// ([`hold_spawn_wiring_for_test`]).
+#[cfg(test)]
+pub(in crate::runtime) struct SpawnWiringHoldForTest {
+    /// `true` once an activation of the member reached the hold.
+    pub(in crate::runtime) entered: crate::tokio::sync::watch::Receiver<bool>,
+    /// Send `true` to let the held activation go on.
+    pub(in crate::runtime) release: crate::tokio::sync::watch::Sender<bool>,
+}
+
+/// Hold every spawn activation of `identity` before its wiring step until
+/// the returned hold's `release` sends `true`. The actor waits in the hold:
+/// a row acts there only through what needs no actor command.
+#[cfg(test)]
+pub(in crate::runtime) fn hold_spawn_wiring_for_test(
+    identity: &AgentIdentity,
+) -> SpawnWiringHoldForTest {
+    let (entered_tx, entered) = crate::tokio::sync::watch::channel(false);
+    let (release, released) = crate::tokio::sync::watch::channel(false);
+    SPAWN_WIRING_HOLDS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((identity.clone(), Arc::new(entered_tx), released));
+    SpawnWiringHoldForTest { entered, release }
+}
+
+#[cfg(test)]
+async fn wait_for_spawn_wiring_release_for_test(identity: &AgentIdentity) {
+    let held = SPAWN_WIRING_HOLDS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(armed, _, _)| armed == identity)
+        .map(|(_, entered, released)| (Arc::clone(entered), released.clone()));
+    if let Some((entered, mut released)) = held {
+        entered.send_replace(true);
+        let _ = released.wait_for(|released| *released).await;
+    }
+}
+
 /// Monotonic per-actor identifier for one spawn activation.
 ///
 /// Mirrors the `actor_ticket!` shape used by the admission and resume lanes;
@@ -2025,6 +2077,13 @@ impl MobActor {
         // The note a refusal for a held transport key left in this turn. It
         // is taken at every settle, so it never outlives its spawn.
         let refused_for_held_key = self.take_spawn_refused_for_held_key(&agent_identity);
+        // No spawn ends with its member's listeners bound and their accept
+        // held: an activation that ended before its wiring step released
+        // them (a failure whose unwinding left the member seated) releases
+        // them here. A member that left the roster has no session to name,
+        // and one released before is left as it is.
+        self.release_restored_member_listeners(&agent_identity)
+            .await;
         let reply = match outcome {
             Ok(outcome) => {
                 let mut receipt = outcome.receipt;
@@ -2186,8 +2245,20 @@ impl MobActor {
                 SpawnActivationStep::Continue
             }
             SpawnActivationPhase::WiringRealize => {
+                #[cfg(test)]
+                wait_for_spawn_wiring_release_for_test(&pending.state.agent_identity).await;
                 match Box::pin(self.realize_spawn_wiring(&mut pending.state)).await {
                     Ok(()) => {
+                        // A respawn's successor was built with the accept of
+                        // its comms listeners held; the wiring step restored
+                        // its predecessor's trust rows, so they begin to
+                        // accept. A session with no held listener (every
+                        // spawn that is no respawn) is left as it is.
+                        super::member_wake_turn::release_listeners_of(
+                            self.provisioner.as_ref(),
+                            &pending.state.member_ref,
+                        )
+                        .await;
                         pending.phase = SpawnActivationPhase::Kickoff;
                         SpawnActivationStep::Continue
                     }

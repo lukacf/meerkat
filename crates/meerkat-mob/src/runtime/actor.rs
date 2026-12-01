@@ -38274,6 +38274,14 @@ impl MobActor {
         }
         let preparation_context = spawn_preparation::LocalSpawnPreparationContext::from_actor(self);
         let preparation_identity = agent_identity.clone();
+        // A respawn's successor is built before the activation restores the
+        // predecessor's wiring: its provision says so, and its session's
+        // listeners accept only once that wiring is realized.
+        let spawn_revival_intent = if matches!(spawn_source, super::handle::SpawnSource::Respawn) {
+            super::provisioner::RuntimeRevivalIntent::RespawnRestore
+        } else {
+            super::provisioner::RuntimeRevivalIntent::None
+        };
         let carry = spawn_preparation::SpawnPreparationCarry {
             requested_identity,
             spawn_source,
@@ -38705,8 +38713,7 @@ impl MobActor {
                         owner_bridge_session_id: owner_bridge_session_id.clone(),
                         ops_registry: ops_registry.clone(),
                         generated_self_owned_operation_owner: None,
-                        runtime_revival_intent:
-                            super::provisioner::RuntimeRevivalIntent::None,
+                        runtime_revival_intent: spawn_revival_intent,
                         direct_member_incarnation: None,
                         held_bound: None,
                         continuity_intent: continuity_intent.clone(),
@@ -38884,7 +38891,7 @@ impl MobActor {
                 owner_bridge_session_id: owner_bridge_session_id.clone(),
                 ops_registry: ops_registry.clone(),
                 generated_self_owned_operation_owner: None,
-                runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
+                runtime_revival_intent: spawn_revival_intent,
                 direct_member_incarnation: None,
                 held_bound: None,
                 continuity_intent: continuity_intent.clone(),

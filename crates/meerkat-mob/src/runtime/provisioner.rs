@@ -451,18 +451,34 @@ pub(crate) enum RuntimeRevivalIntent {
     /// prepared comes back typed (`MobError::MemberRegistrationRefused`), and
     /// the transaction's own rollback removes that registration.
     ColdRestore,
+    /// The successor of a respawn, provisioned through a spawn. It is no
+    /// revival: it provisions exactly as `None` does. The spawn's activation
+    /// restores the predecessor's wiring after the build, so the session is
+    /// built with the accept of its comms listeners held (see
+    /// [`hold_restored_member_listeners`]) and the activation releases them
+    /// once that wiring is realized.
+    RespawnRestore,
 }
 
 impl RuntimeRevivalIntent {
+    /// Whether this provision revives or restores a member (a spawn, a
+    /// respawn's included, does not).
+    fn is_revival(self) -> bool {
+        match self {
+            Self::None | Self::RespawnRestore => false,
+            Self::MissingLiveMaterialization | Self::ColdRestore => true,
+        }
+    }
+
     /// Whether the caller of this provision restores the member's trust
     /// rows in a later step of its own (see
-    /// [`hold_restored_member_listeners`]). A provision with no revival
-    /// intent (a spawn) does not.
+    /// [`hold_restored_member_listeners`]). A spawn that is no respawn does
+    /// not: nothing would release its listeners.
     #[cfg(feature = "runtime-adapter")]
     fn restores_trust_rows_after_the_build(self) -> bool {
         match self {
             Self::None => false,
-            Self::MissingLiveMaterialization | Self::ColdRestore => true,
+            Self::MissingLiveMaterialization | Self::ColdRestore | Self::RespawnRestore => true,
         }
     }
 }
@@ -473,9 +489,10 @@ impl RuntimeRevivalIntent {
 /// step that releases the listeners (`CommsRuntime::release_held_listeners`):
 /// a cold restore (a boot resume or a wake) at its topology step, an explicit
 /// Resume's rebuild at the Resume's topology step, a registration reload's
-/// revival once its topology has drained. An envelope a wired peer in
-/// another process sends in between then waits in the listener's queue
-/// instead of being judged against an empty trust store.
+/// revival once its topology has drained, a respawn's successor once its
+/// spawn's wiring step has realized the restored wiring. An envelope a wired
+/// peer in another process sends in between then waits in the listener's
+/// queue instead of being judged against an empty trust store.
 ///
 /// Every provision states it on the bindings it builds from, so a request a
 /// failed build left behind is never taken by a build that does not ask.
@@ -14479,7 +14496,7 @@ impl SessionBackend {
                         .filter(|witness| witness.is_parent_owned(session_id))
                 })
             }
-            RuntimeRevivalIntent::None => None,
+            RuntimeRevivalIntent::None | RuntimeRevivalIntent::RespawnRestore => None,
         };
         let rebind_superseded_ops_binding =
             missing_live_revival || superseded_ops_binding.is_some();
@@ -15006,7 +15023,7 @@ impl SessionBackend {
         req: ProvisionMemberRequest,
     ) -> Result<HeldMemberProvision, MobError> {
         if req.session_origin != ProvisionSessionOrigin::Fresh
-            || req.runtime_revival_intent != RuntimeRevivalIntent::None
+            || req.runtime_revival_intent.is_revival()
             || !matches!(req.binding, RuntimeBinding::Session)
             || self.runtime_adapter.is_none()
             || self.member_runtime_registration_hook.is_none()

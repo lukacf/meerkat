@@ -20089,8 +20089,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             // caller can be kept out of one: by the access rules, or as the
             // one operator of a console that identifies nobody is kept out
             // of a member private to a person.
-            let administrator =
-                access_view.is_some_and(super::access::controller::AccessView::is_admin);
+            let administrator = access_view.is_some_and(AccessView::is_admin);
             // How many rows a complete answer holds: one for each roster
             // entry read, or one for each name the request names.
             let owed = named.as_ref().map_or(entries.len(), Vec::len);

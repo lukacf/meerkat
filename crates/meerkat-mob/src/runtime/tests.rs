@@ -62741,6 +62741,7 @@ async fn test_spawn_rejects_duplicate_id_while_first_spawn_is_pending() {
 async fn test_stop_fails_pending_spawns_and_cleans_up_provisioned_session() {
     let (handle, service) = create_test_mob(sample_definition()).await;
     service.set_create_session_delay_ms(220);
+    let sessions_made_before = service.session_counter.load(Ordering::Relaxed);
 
     let pending_spawn = {
         let handle = handle.clone();
@@ -62786,6 +62787,10 @@ async fn test_stop_fails_pending_spawns_and_cleans_up_provisioned_session() {
     // cleanup of the canceled spawn then retires. The row waits for both
     // facts, not for a time: the create has ended, and no session is live.
     // (No live session alone is also what is read before the create ends.)
+    // So the row also holds that a stop does not drop the create it finds
+    // in flight: the mock lowers its count of creates in flight only where
+    // a create returns, and a dropped create would leave this wait at its
+    // bound, reading one create in flight and no live session.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let creates_in_flight = service.create_session_in_flight.load(Ordering::Relaxed);
@@ -62801,6 +62806,12 @@ async fn test_stop_fails_pending_spawns_and_cleans_up_provisioned_session() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // The create that ended made one session: the one the cleanup retired.
+    assert_eq!(
+        service.session_counter.load(Ordering::Relaxed),
+        sessions_made_before + 1,
+        "the canceled spawn's create should have provisioned one session"
+    );
 }
 
 /// The lifecycle step that cancels a spawn whose provision has finished and

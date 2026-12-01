@@ -238,6 +238,16 @@ pub struct AttentionItemWriteMark {
     /// `None` for a write that carries no mark: the store's plain
     /// item-moving methods, for which nothing is marked.
     mark: Option<(AttentionWriteAttribution, DateTime<Utc>)>,
+    /// The sessions the host says are the named writer's own, as owner
+    /// keys of the kind `Session`. A binding can name a member's session
+    /// while the member writes under its own key, and the key of a session
+    /// is never a member's key: the store cannot tell from the two keys
+    /// that such a binding is the writer's. The host can, and says it
+    /// here; the store compares these keys with a binding's target and
+    /// asks nobody. Empty when the host says of no session that it is the
+    /// writer's: a binding that names a session is then another's for this
+    /// write. Nothing a writer supplies reaches this member.
+    writers_sessions: Vec<WorkOwnerKey>,
 }
 
 impl AttentionItemWriteMark {
@@ -246,12 +256,28 @@ impl AttentionItemWriteMark {
     pub(crate) fn new(written_by: AttentionWriteAttribution, now: DateTime<Utc>) -> Self {
         Self {
             mark: Some((written_by, now)),
+            writers_sessions: Vec::new(),
         }
     }
 
     /// A write that carries no mark.
     pub(crate) fn none() -> Self {
-        Self { mark: None }
+        Self {
+            mark: None,
+            writers_sessions: Vec::new(),
+        }
+    }
+
+    /// This mark with the sessions the host says are its named writer's
+    /// own: see `the_writers_sessions`, which answers them from the host's
+    /// facts of the call.
+    #[must_use]
+    pub(crate) fn with_the_writers_sessions(
+        mut self,
+        sessions: impl IntoIterator<Item = WorkOwnerKey>,
+    ) -> Self {
+        self.writers_sessions = sessions.into_iter().collect();
+        self
     }
 
     /// Who the events of this write are recorded for. A mark that names its
@@ -277,6 +303,55 @@ impl AttentionItemWriteMark {
             None => view_actor.cloned(),
         }
     }
+}
+
+/// The sessions the host says are a named writer's own, for the mark of
+/// one item write (`AttentionItemWriteMark::with_the_writers_sessions`).
+/// Two facts of the host answer it, and nothing a writer supplies does:
+/// the session the write's call was made in, as the host's dispatch
+/// identity names it for that writer (`None` for a call the host ties to
+/// no session), and, for each binding of the item whose target is a
+/// session, the member the host's resolver says that session is. A
+/// session is the writer's when the call was made in it, or when the
+/// resolver answers the writer's own key for it.
+///
+/// A host with no resolver, a session the resolver knows nobody for and a
+/// call the host ties to no session leave that session out: a binding
+/// that names it is then another's for the write, and its record owes a
+/// turn. A resolver that fails fails the answer, and the caller refuses
+/// the write, as a service refuses a write whose caller it cannot
+/// resolve.
+pub(crate) async fn the_writers_sessions(
+    resolver: Option<&dyn crate::service::AttentionTargetRealmResolver>,
+    writer: &WorkOwnerKey,
+    call_session: Option<&meerkat_core::SessionId>,
+    bindings_of_the_item: &[WorkAttentionBinding],
+) -> Result<Vec<WorkOwnerKey>, WorkGraphError> {
+    let mut sessions = Vec::new();
+    if let Some(session_id) = call_session {
+        sessions.push(WorkOwnerKey::session(session_id.to_string())?);
+    }
+    let Some(resolver) = resolver else {
+        return Ok(sessions);
+    };
+    for binding in bindings_of_the_item {
+        let crate::types::WorkAttentionTarget::Session { session_id } = &binding.target else {
+            continue;
+        };
+        let session = WorkOwnerKey::session(session_id.to_string())?;
+        if sessions.contains(&session) {
+            continue;
+        }
+        if resolver
+            .member_owner_key_for_session(session_id)
+            .await?
+            .as_ref()
+            == Some(writer)
+        {
+            sessions.push(session);
+        }
+    }
+    Ok(sessions)
 }
 
 /// Why an item write that carries a mark for the weighing ledger did not
@@ -2854,6 +2929,7 @@ impl MemoryWorkGraphState {
         written_by: &AttentionItemWriteMark,
     ) -> Result<AttentionItemWriteMarks, AttentionMarkedWriteError> {
         let mut marks = AttentionItemWriteMarks::default();
+        let writers_sessions = written_by.writers_sessions.as_slice();
         let Some((written_by, now)) = &written_by.mark else {
             return Ok(marks);
         };
@@ -2886,7 +2962,7 @@ impl MemoryWorkGraphState {
             let Some(binding) = as_written(key) else {
                 continue;
             };
-            let next = if record_is_the_writers_own(binding, written_by)? {
+            let next = if record_is_the_writers_own(binding, written_by, writers_sessions)? {
                 // The writer's own record moves with its write, whatever
                 // the mode of its binding, and is never marked by it.
                 moved_row_for_own_write(
@@ -4207,6 +4283,7 @@ pub(super) fn mark_in_item_write_transaction(
     previous_item_revision: u64,
     written_by: &AttentionItemWriteMark,
 ) -> Result<(), AttentionMarkedWriteError> {
+    let writers_sessions = written_by.writers_sessions.as_slice();
     let Some((written_by, now)) = &written_by.mark else {
         return Ok(());
     };
@@ -4232,7 +4309,7 @@ pub(super) fn mark_in_item_write_transaction(
         let Some(binding) = stored_binding_of_record(conn, item, &binding_id)? else {
             continue;
         };
-        if record_is_the_writers_own(&binding, written_by)? {
+        if record_is_the_writers_own(&binding, written_by, writers_sessions)? {
             move_own_record_in_item_write_transaction(
                 conn,
                 item,
@@ -4281,15 +4358,29 @@ fn whose_binding(
 /// itself a weighing of its own write. It is the comparison the store
 /// already makes for every mark, so no fact of the machine is repeated. A
 /// write that names nobody has no writer: no record is its own.
+///
+/// A binding can name a member's session while the member writes under
+/// its own key. The two keys never compare equal, so the binding is the
+/// writer's own also when its target is one of `writers_sessions`: the
+/// sessions the host said, with the write's mark, are the named writer's.
+/// Where the host said it of no session, such a binding is another's for
+/// this write and its record owes a turn.
 fn record_is_the_writers_own(
     binding: &WorkAttentionBinding,
     written_by: &AttentionWriteAttribution,
+    writers_sessions: &[WorkOwnerKey],
 ) -> Result<bool, AttentionMarkedWriteError> {
     let Some(writer) = written_by.writer() else {
         return Ok(false);
     };
+    let target = binding.target.owner_key();
+    if let Ok(target) = &target
+        && writers_sessions.contains(target)
+    {
+        return Ok(true);
+    }
     whose_binding(
-        target_is_the_writer(binding.target.owner_key(), writer),
+        target_is_the_writer(target, writer),
         binding.binding_id.as_str(),
     )
 }
@@ -4409,10 +4500,8 @@ fn mark_binding_in_item_write_transaction(
             "the binding's weighing record cannot be read",
         ));
     };
-    // The writer's own record is never marked by its own write.
-    if record_is_the_writers_own(binding, written_by)? {
-        return Ok(());
-    }
+    // The caller hands over only records that are not the writer's own:
+    // the writer's own record is moved by its write and never marked.
     if let Some(next) = mark_row_for_item_write(binding, item, row, ledger_epoch, written_by, now)?
     {
         write_ledger_row(
@@ -23257,5 +23346,247 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    // A MEMBER BOUND BY ITS SESSION. A pursue binding can name a member's
+    // session while the member writes under its own key. The key of a
+    // session is never a member's key, so the store learns from the host,
+    // with the write's mark, which sessions are the named writer's own.
+
+    /// The member whose session the rows' bindings name, as a host names
+    /// it: by a key that is not the session's.
+    fn member_bound_by_its_session() -> WorkOwnerKey {
+        WorkOwnerKey::agent("the-member-of-the-session").expect("owner key")
+    }
+
+    /// The session a binding names, as an owner key.
+    fn session_of(binding: &WorkAttentionBinding) -> WorkOwnerKey {
+        let key = binding.target.owner_key().expect("the target's key");
+        assert_eq!(
+            key.kind,
+            super::WorkOwnerKind::Session,
+            "the rows' bindings name a session"
+        );
+        key
+    }
+
+    /// What an item write by that member carries when the host says that
+    /// the binding's session is the member's own.
+    fn written_by_the_member_of_the_session(
+        binding: &WorkAttentionBinding,
+    ) -> AttentionItemWriteMark {
+        written_by(AttentionWriter::Member(member_bound_by_its_session()))
+            .with_the_writers_sessions([session_of(binding)])
+    }
+
+    /// A member's own write is its own when the host says the binding's
+    /// session is that member's: the record moves with the write, nothing
+    /// is marked and no turn is owed, outside a turn and inside one. The
+    /// event names the member, not the session.
+    #[tokio::test]
+    async fn attention_write_of_a_member_bound_by_its_session_is_its_own_by_the_hosts_fact() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        let member = member_bound_by_its_session();
+        for kept in Kept::both().await {
+            let (item, binding) = kept.goal("a member bound by its session", None).await;
+            assert_ne!(session_of(&binding), member);
+
+            // Outside any turn.
+            let written = kept
+                .written(&item, written_by_the_member_of_the_session(&binding))
+                .await;
+            assert_eq!(
+                standing(&kept.row(&binding).await.weighing),
+                (Record::Baselined, written.revision, 0, 0),
+                "{}: the member's own write moves its record and marks nothing",
+                kept.name()
+            );
+            assert_eq!(
+                kept.decide(&binding, &written, 0).await,
+                AttentionTurnStartDecision::UpToDate,
+                "{}: its own write owes it no turn",
+                kept.name()
+            );
+            assert_eq!(
+                last_recorded_event(&kept).await.actor,
+                Some(member.clone()),
+                "{}: the event names the member",
+                kept.name()
+            );
+
+            // Inside its own started turn.
+            let by_another = kept.written(&written, written_by(another_member())).await;
+            assert_eq!(
+                kept.decide(&binding, &by_another, 0).await,
+                AttentionTurnStartDecision::Started { starts: 1 }
+            );
+            let own = kept
+                .written(&by_another, written_by_the_member_of_the_session(&binding))
+                .await;
+            assert_eq!(
+                kept.row(&binding)
+                    .await
+                    .weighing
+                    .own_writes_through_item_revision,
+                own.revision,
+                "{}: the write is recorded as the turn's own",
+                kept.name()
+            );
+            kept.complete(&binding, by_another.revision, 0, 0).await;
+            assert_eq!(
+                kept.decide(&binding, &own, 1).await,
+                AttentionTurnStartDecision::UpToDate,
+                "{}: the turn's own write owes no further turn",
+                kept.name()
+            );
+        }
+    }
+
+    /// Where the host does not say that the binding's session is the
+    /// writer's, the write is another's: the record is marked and owes one
+    /// turn, exactly as a write by any other named member. That holds for a
+    /// mark with no session at all and for a mark whose sessions do not
+    /// hold the binding's.
+    #[tokio::test]
+    async fn attention_write_of_a_member_the_host_cannot_tie_to_the_session_is_anothers() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        let member = member_bound_by_its_session();
+        for kept in Kept::both().await {
+            for (case, sessions) in [
+                ("the host names no session of the writer", Vec::new()),
+                (
+                    "the host names another session of the writer",
+                    vec![
+                        WorkOwnerKey::session("another-session-of-the-member")
+                            .expect("session key"),
+                    ],
+                ),
+            ] {
+                let (item, binding) = kept
+                    .goal("a session nobody can tie to the writer", None)
+                    .await;
+                let written = kept
+                    .written(
+                        &item,
+                        written_by(AttentionWriter::Member(member.clone()))
+                            .with_the_writers_sessions(sessions),
+                    )
+                    .await;
+                assert_eq!(
+                    standing(&kept.row(&binding).await.weighing).0,
+                    Record::NeverWeighed,
+                    "{}, {case}: the write is another's for the record",
+                    kept.name()
+                );
+                assert_eq!(
+                    kept.decide(&binding, &written, 0).await,
+                    AttentionTurnStartDecision::Started { starts: 1 },
+                    "{}, {case}: and owes one turn",
+                    kept.name()
+                );
+                kept.complete(&binding, written.revision, 0, 0).await;
+                assert_eq!(
+                    kept.decide(&binding, &written, 1).await,
+                    AttentionTurnStartDecision::UpToDate,
+                    "{}, {case}: and no second",
+                    kept.name()
+                );
+            }
+        }
+    }
+
+    /// The host's facts that answer which sessions are a writer's own: the
+    /// session the call was made in, and each session target of the item's
+    /// bindings that the host's resolver answers with the writer's own
+    /// key. A session the resolver answers with another member, or with
+    /// nobody, is not the writer's; with no resolver only the call's
+    /// session is; a resolver that fails fails the answer.
+    #[tokio::test]
+    async fn attention_writers_sessions_are_the_calls_and_those_the_host_ties_to_the_writer() {
+        struct Resolver {
+            known: Vec<(meerkat_core::SessionId, WorkOwnerKey)>,
+            fails: bool,
+        }
+        #[async_trait::async_trait]
+        impl crate::service::AttentionTargetRealmResolver for Resolver {
+            async fn member_owner_key_for_session(
+                &self,
+                session_id: &meerkat_core::SessionId,
+            ) -> Result<Option<WorkOwnerKey>, WorkGraphError> {
+                if self.fails {
+                    return Err(WorkGraphError::Store("the host cannot answer".to_string()));
+                }
+                Ok(self
+                    .known
+                    .iter()
+                    .find(|(known, _)| known == session_id)
+                    .map(|(_, member)| member.clone()))
+            }
+        }
+        fn session_id_of(binding: &WorkAttentionBinding) -> meerkat_core::SessionId {
+            let session_id = match &binding.target {
+                crate::types::WorkAttentionTarget::Session { session_id } => {
+                    Some(session_id.clone())
+                }
+                crate::types::WorkAttentionTarget::LoweredOwner { .. } => None,
+            };
+            session_id.expect("the rows' bindings name a session")
+        }
+
+        let writer = member_bound_by_its_session();
+        let another = WorkOwnerKey::agent("another-member-of-the-host").expect("owner key");
+        let [kept, _] = Kept::both().await;
+        let (_, the_writers) = kept.goal("a session of the writer", None).await;
+        let (_, anothers) = kept.goal("a session of another member", None).await;
+        let (_, nobodys) = kept.goal("a session the host knows nobody for", None).await;
+        let (_, the_calls) = kept.goal("the session the call is made in", None).await;
+        let bindings = [the_writers.clone(), anothers.clone(), nobodys.clone()];
+        let resolver = Resolver {
+            known: vec![
+                (session_id_of(&the_writers), writer.clone()),
+                (session_id_of(&anothers), another),
+            ],
+            fails: false,
+        };
+        let call_session = session_id_of(&the_calls);
+
+        assert_eq!(
+            super::the_writers_sessions(Some(&resolver), &writer, Some(&call_session), &bindings)
+                .await
+                .expect("the host's answer"),
+            vec![session_of(&the_calls), session_of(&the_writers)],
+            "the call's session and the one the resolver ties to the writer"
+        );
+        assert_eq!(
+            super::the_writers_sessions(Some(&resolver), &writer, None, &bindings)
+                .await
+                .expect("the host's answer"),
+            vec![session_of(&the_writers)],
+            "a call tied to no session"
+        );
+        assert_eq!(
+            super::the_writers_sessions(None, &writer, Some(&call_session), &bindings)
+                .await
+                .expect("the host's answer"),
+            vec![session_of(&the_calls)],
+            "a host with no resolver says it of the call's session only"
+        );
+        assert_eq!(
+            super::the_writers_sessions(None, &writer, None, &bindings)
+                .await
+                .expect("the host's answer"),
+            Vec::<WorkOwnerKey>::new(),
+            "a host that can say nothing names no session"
+        );
+        let failing = Resolver {
+            known: Vec::new(),
+            fails: true,
+        };
+        assert!(
+            super::the_writers_sessions(Some(&failing), &writer, None, &bindings)
+                .await
+                .is_err(),
+            "a resolver that fails fails the answer"
+        );
     }
 }

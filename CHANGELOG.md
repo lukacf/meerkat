@@ -336,7 +336,13 @@ them.
   recorded for the caller of the store view it is made through, as an
   unmarked write is. A view of the SQLite store made for a caller holds
   the store's own continuity witness, so a marked write through it marks
-  as through the store.
+  as through the store. A binding can name a member's session while the
+  member writes under its own key: such a write is the member's own, and
+  owes it no turn, when the host says the session is that member's (the
+  session the call was made in, or one the host's session resolver
+  answers with the member's key). Where the host cannot say it, the write
+  is another's for that binding and owes it a turn: bind the member by
+  its key, or install the resolver.
 
 - **An observer can tell a mob that finished from one that is quiet, stopped or closed.** Until now one observation of a mob answered a count of work in flight and `is_idle()`, which is also true for a stopped mob and for a completed mob with nothing in flight, and says nothing about what the observation did not read. The observation now also answers where the mob stands, as one word:
 

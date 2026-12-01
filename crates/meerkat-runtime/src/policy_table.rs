@@ -1031,6 +1031,40 @@ mod tests {
             );
             let chain = authority.state().starter_continuation_chain;
             assert_eq!(chain, if at_the_bound { 8 } else { 0 });
+            // The contrast: the same two requests on a fresh runtime that
+            // was not retired are answered (a turn is admitted, a place is
+            // reserved).
+            let mut live =
+            crate::meerkat_machine::dsl_authority::new_registered_authority_without_runtime_entry(
+                &SessionId::new(),
+            )
+            .expect("authority");
+            assert!(
+                mm_dsl::MeerkatMachineMutator::apply(
+                    &mut live,
+                    mm_dsl::MeerkatMachineInput::ResolveStarterJobEndAdmissionPlan {
+                        authority_binding: None,
+                        authority_batch_key: None,
+                        input_id: "job-end-on-a-live-runtime".to_string(),
+                        existing_superseded_input_id: None,
+                        runtime_running: false,
+                        active_turn_boundary_available: false,
+                        without_wake: false,
+                    },
+                )
+                .is_ok(),
+                "contrast: a runtime that is not retired admits the job-end continuation"
+            );
+            assert!(
+                mm_dsl::MeerkatMachineMutator::apply(
+                    &mut live,
+                    mm_dsl::MeerkatMachineInput::ReserveStarterJobEndedTurn {
+                        runtime_running: false,
+                    },
+                )
+                .is_ok(),
+                "contrast: a runtime that is not retired answers the reservation"
+            );
             for runtime_running in [false, true] {
                 for active_turn_boundary_available in [false, true] {
                     for without_wake in [false, true] {

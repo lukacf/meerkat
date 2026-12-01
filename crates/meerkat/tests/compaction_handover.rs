@@ -678,7 +678,8 @@ mod tests {
     /// cannot call. The turns are those of the row above up to the turn that
     /// is told there; here the session's tool filter hides the one tool, and
     /// the list the model is offered shows that it is not there while the
-    /// session's other tools are.
+    /// session's other tools are. The session then compacts as before: a
+    /// summary row with no handover on it.
     #[tokio::test]
     async fn a_session_without_the_handover_tool_is_not_told_to_write_one() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -710,6 +711,25 @@ mod tests {
             "a session without the handover tool is told to write a handover"
         );
         assert_eq!(client.compactions(), 0, "being close compacts nothing");
+
+        // It compacts as a session did before the tool existed: one
+        // compaction, its summary row, and no handover on that row.
+        host.compact_then_run(&id, "fifth turn").await;
+        assert_eq!(client.compactions(), 1, "the session compacts");
+        let stored = host.stored_messages(&id).await;
+        assert!(
+            stored.iter().any(|message| matches!(
+                message,
+                Message::User(user)
+                    if user.transcript_role == TranscriptUserRole::CompactionSummary
+            )),
+            "the compaction left its summary row"
+        );
+        assert_eq!(
+            handovers_held(&stored),
+            Vec::<serde_json::Value>::new(),
+            "a session without the tool has no handover to carry"
+        );
         host.stand_down().await;
     }
 

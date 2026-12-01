@@ -14983,6 +14983,21 @@ Ok::<(), RuntimeDriverError>(())
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// The shell host installed for live LLM reconfiguration, if any.
+    ///
+    /// The machine holds one host, and
+    /// [`Self::set_session_llm_reconfigure_host`] replaces it. A composition
+    /// that installs a host on a machine that may already have one reads the
+    /// standing host here first, so its own host can hand that one the
+    /// sessions its own service does not hold.
+    #[must_use]
+    pub fn session_llm_reconfigure_host(&self) -> Option<Arc<dyn SessionLlmReconfigureHost>> {
+        self.llm_reconfigure_host
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Whether this concrete adapter has a shell host capable of realizing
     /// live session LLM reconfiguration.
     ///

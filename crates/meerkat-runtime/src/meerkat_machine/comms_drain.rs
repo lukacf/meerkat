@@ -382,6 +382,71 @@ impl DrainAuthorityState {
 /// runtime does not learn whether it reached the peer.
 const OWED_PEER_END_ANSWER_SEND_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The sends of answers owed for ended peer inputs that work of the
+/// machine's cleanup runtime is running right now, counted by session.
+///
+/// It is bookkeeping of tasks, held in memory beside the cleanup runtime,
+/// which is one per process as this is: a session id names one session in
+/// the process, and the count outlives a registration that is removed or
+/// replaced while a send is in flight. No machine state reads it. A caller
+/// that is about to take the wire to a session's peers away waits on it
+/// ([`MeerkatMachine::wait_owed_peer_end_answer_sends`]).
+static OWED_ANSWER_SENDS_IN_FLIGHT: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<SessionId, crate::tokio::sync::watch::Sender<usize>>,
+    >,
+> = std::sync::OnceLock::new();
+
+fn owed_answer_sends_in_flight() -> std::sync::MutexGuard<
+    'static,
+    std::collections::HashMap<SessionId, crate::tokio::sync::watch::Sender<usize>>,
+> {
+    OWED_ANSWER_SENDS_IN_FLIGHT
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One task's share of [`OWED_ANSWER_SENDS_IN_FLIGHT`]: counted from its
+/// making to its drop.
+struct OwedAnswerSendInFlight {
+    session_id: SessionId,
+}
+
+impl OwedAnswerSendInFlight {
+    fn begin(session_id: &SessionId) -> Self {
+        let mut in_flight = owed_answer_sends_in_flight();
+        match in_flight.get(session_id) {
+            Some(count) => count.send_modify(|count| *count += 1),
+            None => {
+                let (count, _) = crate::tokio::sync::watch::channel(1usize);
+                in_flight.insert(session_id.clone(), count);
+            }
+        }
+        Self {
+            session_id: session_id.clone(),
+        }
+    }
+}
+
+impl Drop for OwedAnswerSendInFlight {
+    fn drop(&mut self) {
+        let mut in_flight = owed_answer_sends_in_flight();
+        let ended = match in_flight.get(&self.session_id) {
+            Some(count) => {
+                count.send_modify(|count| *count = count.saturating_sub(1));
+                *count.borrow() == 0
+            }
+            None => false,
+        };
+        if ended {
+            // Dropping the count wakes every waiter, which reads again and
+            // finds nothing in flight.
+            in_flight.remove(&self.session_id);
+        }
+    }
+}
+
 impl MeerkatMachine {
     /// [`Self::send_owed_peer_end_answers`] through the runtime the
     /// session's drain serves, for a retire, which is no teardown. Its
@@ -395,14 +460,131 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
     ) {
-        let runtime = {
+        // The pass of a retire and of the exact cancel of a queued input.
+        // Its list is read under the session's mutation gate, as every
+        // pass reads it; the wait for the gate counts in the bound. Its
+        // sends run in work the cleanup runtime owns and are not cut
+        // ([`send_owed_answers_in_owned_work`]).
+        let pass_began = meerkat_core::time_compat::Instant::now();
+        let (runtime, authority, mutation_gate) = {
             let sessions = self.sessions.read().await;
-            sessions
-                .get(session_id)
-                .and_then(|entry| entry.drain_slot.task_runtime())
+            let Some(entry) = sessions.get(session_id) else {
+                return;
+            };
+            let Some(runtime) = entry.drain_slot.task_runtime() else {
+                return;
+            };
+            (
+                runtime,
+                Arc::clone(&entry.dsl_authority),
+                entry.mutation_gate.clone(),
+            )
         };
-        self.send_owed_peer_end_answers(session_id, runtime.as_ref())
+        let listed = crate::tokio::time::timeout(OWED_PEER_END_ANSWER_SEND_BOUND, async {
+            let Ok(_gate) = mutation_gate.lock_for_owed_peer_end_answers().await else {
+                tracing::debug!(
+                    %session_id,
+                    "the session needs a durability reload under another holder of its mutation gate; no answer for an ended peer input is sent by this pass"
+                );
+                return Vec::new();
+            };
+            let authority = authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            authority
+                .state()
+                .peer_end_answers_owed
+                .keys()
+                .filter_map(|corr_id| uuid::Uuid::parse_str(&corr_id.0).ok())
+                .collect::<Vec<uuid::Uuid>>()
+        })
+        .await;
+        let Ok(owed) = listed else {
+            tracing::warn!(
+                %session_id,
+                "a pass waited for the session's mutation gate to its bound; it sends nothing and everything owed stays owed"
+            );
+            return;
+        };
+        send_owed_answers_in_owned_work(session_id, owed, runtime, pass_began).await;
+    }
+
+    /// Wait until no send of an answer owed for an ended peer input of
+    /// `session_id` is in flight in work this process owns.
+    ///
+    /// The exact cancel of a queued input and a retire send what the
+    /// session owes in work the machine's cleanup runtime owns, and answer
+    /// their callers once the bound of a pass has passed while a claimed
+    /// answer's send may still be with its transport. A caller that is
+    /// about to take the wire to the session's peers away waits here first,
+    /// under a bound of its own: a send to a peer on a socket ends at the
+    /// send budget of its route (none where the acknowledgement timeout is
+    /// configured as zero), and a response handed to a peer in the same
+    /// process waits for room in that peer's queue without a bound, so
+    /// this wait need not end by itself. A mob's retirement waits here
+    /// once, for a bound of its own, before it detaches the member and
+    /// removes it from its peers' trust; a host that retires a runtime
+    /// itself and then closes its comms does the same with its own bound.
+    /// It returns at once when nothing is in flight.
+    pub async fn wait_owed_peer_end_answer_sends(&self, session_id: &SessionId) {
+        loop {
+            let mut count = {
+                let in_flight = owed_answer_sends_in_flight();
+                match in_flight.get(session_id) {
+                    Some(count) => count.subscribe(),
+                    None => return,
+                }
+            };
+            if *count.borrow_and_update() == 0 {
+                return;
+            }
+            // A change, or the count's end with its last send: read again.
+            let _ = count.changed().await;
+        }
+    }
+
+    /// [`Self::send_owed_peer_end_answers_through_drain_runtime`] for an
+    /// exact cancel that has ended a queued input and let the session's
+    /// mutation gate go, before it resolves that input's waiter. Returns
+    /// the time the pass took, which the cancel adds to its settle bound:
+    /// the pass has its own.
+    ///
+    /// The waiter's resolution wakes the input's completion bridge, a task
+    /// nobody waits for, which claims the answer and then sends it. A
+    /// caller that goes on to take the wire away (a mob retirement removes
+    /// the member from its peers' trust) could do so between that claim and
+    /// that send: the claimed answer then reaches a peer that drops it, and
+    /// a claimed answer is never sent again. Sent here, awaited, the bridge
+    /// finds nothing owed. The claim keeps one sender.
+    ///
+    /// With nothing owed no gate is taken and nothing waits. The read that
+    /// decides it holds no gate: the cancel made its own entry owed under
+    /// the gate it has since let go, so the entry is there to be seen, and
+    /// an entry of another end still in flight only makes the pass run,
+    /// which reads its list under the gate.
+    pub(super) async fn send_owed_peer_end_answers_before_an_exact_cancel_resolves_its_waiter(
+        &self,
+        session_id: &SessionId,
+    ) -> std::time::Duration {
+        let owes_any = {
+            let sessions = self.sessions.read().await;
+            sessions.get(session_id).is_some_and(|entry| {
+                !entry
+                    .dsl_authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .state()
+                    .peer_end_answers_owed
+                    .is_empty()
+            })
+        };
+        if !owes_any {
+            return std::time::Duration::ZERO;
+        }
+        let started = meerkat_core::time_compat::Instant::now();
+        self.send_owed_peer_end_answers_through_drain_runtime(session_id)
             .await;
+        meerkat_core::time_compat::Instant::now().saturating_duration_since(started)
     }
 
     /// [`Self::send_owed_peer_end_answers_through_drain_runtime`] for the
@@ -505,6 +687,65 @@ impl MeerkatMachine {
             }),
             owed: false,
         }
+    }
+}
+
+/// Send `owed` through `runtime` in work the machine's cleanup runtime owns,
+/// and wait for it for what is left of [`OWED_PEER_END_ANSWER_SEND_BOUND`]
+/// since `pass_began`.
+///
+/// Nothing is cut. The work claims and sends one answer after another and
+/// starts no further send once the bound has passed since the pass began:
+/// an answer it had not claimed by then stays owed. A send it has started
+/// runs on to its transport's own answer, counted for the session until
+/// then ([`MeerkatMachine::wait_owed_peer_end_answer_sends`]); the caller
+/// goes on at the bound. Where the cleanup runtime could not be started
+/// the sends run in the caller, to their end.
+async fn send_owed_answers_in_owned_work(
+    session_id: &SessionId,
+    owed: Vec<uuid::Uuid>,
+    runtime: Arc<dyn meerkat_core::agent::CommsRuntime>,
+    pass_began: meerkat_core::time_compat::Instant,
+) {
+    if owed.is_empty() {
+        return;
+    }
+    let in_flight = OwedAnswerSendInFlight::begin(session_id);
+    let sent_session_id = session_id.clone();
+    let send_all = async move {
+        let _in_flight = in_flight;
+        for interaction in owed {
+            if meerkat_core::time_compat::Instant::now().saturating_duration_since(pass_began)
+                >= OWED_PEER_END_ANSWER_SEND_BOUND
+            {
+                tracing::warn!(
+                    session_id = %sent_session_id,
+                    "a pass started no further send of an answer for an ended peer input at its bound; what it had not claimed stays owed"
+                );
+                break;
+            }
+            if let Err(error) = runtime
+                .send_peer_input_end_answer(meerkat_core::InteractionId(interaction))
+                .await
+            {
+                tracing::debug!(
+                    session_id = %sent_session_id,
+                    %interaction,
+                    error = %error,
+                    "the answer for a peer input that ended unfinished was not sent"
+                );
+            }
+        }
+    };
+    match MachineCleanupTaskSpawner::acquire() {
+        Ok(spawner) => {
+            let left = OWED_PEER_END_ANSWER_SEND_BOUND.saturating_sub(
+                meerkat_core::time_compat::Instant::now().saturating_duration_since(pass_began),
+            );
+            // The handle is dropped at the bound; the work is not.
+            let _ = crate::tokio::time::timeout(left, spawner.spawn(send_all)).await;
+        }
+        Err(_) => send_all.await,
     }
 }
 

@@ -1655,7 +1655,8 @@ file or `MobStorage::identity_record_rows` for a storage). While
   (`MobHandle::rotate_member`), or archive or remove its agent. A rotation
   does not keep the mobs the agent created with its own tools: it takes a
   fresh session, so the agent no longer manages them, and the mobs of a
-  session its mob archived are removed at the host's next start. An archive
+  session its mob archived are removed each at its next load, at the latest
+  the host's next start. An archive
   or a removal through Meta is refused `owns_mobs` while the agent still
   owns mobs it created. Either way, have the agent destroy them first.
 

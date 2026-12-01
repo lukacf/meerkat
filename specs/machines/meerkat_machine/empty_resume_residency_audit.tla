@@ -2,17 +2,31 @@
 \* Hand-written bounded audit of the empty-resume retirement verdict.
 \*
 \* A recovered registration whose resume found nothing to run asks the
-\* machine whether to retire it (ResolveEmptyResumeRetirement). A
-\* Session-owned registration with nothing queued retires: that is the
-\* standalone recovery teardown. Queued input, a job of the session's own
-\* agent that is still owed its end's turn, or a Composition-owned
-\* registration, keeps it serving: the composition owns a mob member's
-\* residency, so an empty resume never unloads a seated member, and a
-\* notice-only wake never unloads the registration an agent waits in for its
-\* own job. The owner is
-\* typed machine state (residency_owner): a placement through the
-\* composition's binding route claims the registration (PrepareBindings with
-\* the Composition owner, sticky for the registration's lifetime), the
+\* machine whether to retire it. The question has two inputs, and the
+\* runtime applies exactly one of them per verdict:
+\*
+\*   ResolveEmptyResumeRetirement(queued_input_present), the released input.
+\*     A Session-owned registration with nothing queued retires: that is the
+\*     standalone recovery teardown. Queued input or a Composition-owned
+\*     registration keeps it serving: the composition owns a mob member's
+\*     residency, so an empty resume never unloads a seated member.
+\*   KeepEmptyResumeForStarterJob, applied in its place while a job of the
+\*     session's own agent is still owed its end's turn: a notice-only wake
+\*     never unloads the registration an agent waits in for its own job.
+\*
+\* The keep input has one arm in every phase, with no guard and no update.
+\* Whether such a job is outstanding is the operations registry's own
+\* classification; this model holds no emitted effect, so the verdict the
+\* keep input answers (KeepServing) is pinned by the kernel's rows, and this
+\* audit pins what the model can say: the keep input answers whoever owns the
+\* registration, and it leaves the phase and the owner as they were. The
+\* audit's step relation reaches Idle and Attached only, so it states both
+\* for those two phases; the arms of the other three phases come from the
+\* same per-phase declaration.
+\*
+\* The owner is typed machine state (residency_owner): a placement through
+\* the composition's binding route claims the registration (PrepareBindings
+\* with the Composition owner, sticky for the registration's lifetime), the
 \* composition's boot recovery re-claims the exact recovered binding
 \* (ClaimCompositionResidency), and a standalone placement never downgrades
 \* it.
@@ -20,28 +34,34 @@
 \* This audit keeps the generated MeerkatMachine model unchanged and drives,
 \* for one session and one runtime binding, the initialization, the
 \* registration, the placement with either owner (the fresh binding and its
-\* exact re-assertion), the composition's claim, and the verdict with and
-\* without queued input and with and without an outstanding starter job in
-\* Idle and Attached. Properties:
+\* exact re-assertion), the composition's claim, the released verdict with
+\* and without queued input, and the keep input, in Idle and Attached.
+\* Properties:
 \*
 \*   every generated invariant of ci.cfg (kept);
 \*   AuditVerdictExactlyOne (invariant): in Idle and Attached exactly one
-\*     verdict arm answers each pair of observations (queued input, an
-\*     outstanding starter job);
+\*     arm of the released input answers each observation of queued input;
+\*   AuditKeepInputsAnswer (invariant): in Idle and Attached the keep input
+\*     is enabled, whoever owns the registration and whatever the released
+\*     input would answer;
 \*   AuditRetireOnlySessionOwned (action property): the Retire verdict fires
-\*     only for a Session-owned registration with nothing queued and no
-\*     starter job outstanding;
+\*     only for a Session-owned registration with nothing queued;
+\*   AuditKeepInputsLeaveOwnerAndPhase (action property): the keep input
+\*     leaves the phase and the residency owner as they were;
 \*   AuditPlacementOwnership (action property): a Composition placement
 \*     leaves the registration Composition-owned; a Session placement leaves
 \*     its owner as it was.
 \*
 \* AuditWitness* operators are reachability goals the runner checks as
 \* expected violations, so the properties are not vacuous. With --mutants
-\* the runner also checks that three seeded defects are refused: the Retire
+\* the runner also checks that four seeded defects are refused: the Retire
 \* verdict without its owner guard (an empty resume would unload a seated mob
-\* member), the Retire verdict without its starter-job guard (a notice-only
-\* wake would unload a registration whose agent waits for its own job) and a
-\* placement that records no owner.
+\* member), the keep input answering only for a Composition-owned
+\* registration (the runtime's one applied input would be refused for the
+\* Session-owned registration it exists for: the agent that waits for its own
+\* job), the keep input moving the phase (a verdict that keeps the
+\* registration serving would also detach it) and a placement that records
+\* no owner.
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* empty_resume_residency_audit.sh.
@@ -62,38 +82,53 @@ AuditPlace(owner) ==
 \* The composition's claim of the exact recovered binding.
 AuditClaim == ClaimCompositionResidencyAttached(AuditSession, AuditRuntime, 1, Some(1))
 
-AuditRetire(queued, starter) ==
-    \/ ResolveEmptyResumeRetirementRetireIdle(queued, starter)
-    \/ ResolveEmptyResumeRetirementRetireAttached(queued, starter)
+AuditRetire(queued) ==
+    \/ ResolveEmptyResumeRetirementRetireIdle(queued)
+    \/ ResolveEmptyResumeRetirementRetireAttached(queued)
 
-AuditKeepServing(queued, starter) ==
-    \/ ResolveEmptyResumeRetirementKeepServingIdle(queued, starter)
-    \/ ResolveEmptyResumeRetirementKeepServingAttached(queued, starter)
+AuditKeepServing(queued) ==
+    \/ ResolveEmptyResumeRetirementKeepServingIdle(queued)
+    \/ ResolveEmptyResumeRetirementKeepServingAttached(queued)
+
+AuditKeepForStarterJob ==
+    \/ KeepEmptyResumeForStarterJobIdle
+    \/ KeepEmptyResumeForStarterJobAttached
 
 AuditNext ==
     \/ Initialize
     \/ RegisterSessionIdle(AuditSession, None, {})
     \/ \E owner \in AuditOwners : AuditPlace(owner)
     \/ AuditClaim
-    \/ \E queued, starter \in BOOLEAN :
-            AuditRetire(queued, starter) \/ AuditKeepServing(queued, starter)
+    \/ \E queued \in BOOLEAN : AuditRetire(queued) \/ AuditKeepServing(queued)
+    \/ AuditKeepForStarterJob
 
 AuditSpec == Init /\ [][AuditNext]_vars
 
 AuditStateConstraint == model_step_count <= AuditMaxSteps
 
-\* Exactly one verdict arm answers each pair of observations.
+\* Exactly one arm of the released input answers each observation.
 AuditVerdictExactlyOne ==
     phase \in {"Idle", "Attached"} =>
-        \A queued, starter \in BOOLEAN :
-            (ENABLED AuditRetire(queued, starter)) # (ENABLED AuditKeepServing(queued, starter))
+        \A queued \in BOOLEAN :
+            (ENABLED AuditRetire(queued)) # (ENABLED AuditKeepServing(queued))
+
+\* The keep input answers in Idle and Attached, whoever owns the
+\* registration.
+AuditKeepInputsAnswer ==
+    phase \in {"Idle", "Attached"} =>
+        /\ ENABLED AuditKeepForStarterJob
 
 \* The Retire verdict fires only for a Session-owned registration with
-\* nothing queued and no starter job outstanding.
+\* nothing queued.
 AuditRetireOnlySessionOwned ==
-    [][\A queued, starter \in BOOLEAN :
-         AuditRetire(queued, starter)
-             => (~queued /\ ~starter /\ residency_owner = "Session")
+    [][\A queued \in BOOLEAN :
+         AuditRetire(queued) => (~queued /\ residency_owner = "Session")
+      ]_vars
+
+\* The keep input leaves the phase and the residency owner as they were.
+AuditKeepInputsLeaveOwnerAndPhase ==
+    [][(AuditKeepForStarterJob)
+         => (phase' = phase /\ residency_owner' = residency_owner)
       ]_vars
 
 \* A Composition placement claims the registration; a Session placement never
@@ -108,18 +143,19 @@ AuditPlacementOwnership ==
 \* its negation.
 \* A Session-owned registration with nothing queued retires.
 AuditWitnessSessionOwnedRetiresStep ==
-    residency_owner = "Session" /\ ResolveEmptyResumeRetirementRetireAttached(FALSE, FALSE)
+    residency_owner = "Session" /\ ResolveEmptyResumeRetirementRetireAttached(FALSE)
 \* A Composition-owned registration with nothing queued keeps serving.
 AuditWitnessCompositionKeepsServingStep ==
-    residency_owner = "Composition"
-    /\ ResolveEmptyResumeRetirementKeepServingAttached(FALSE, FALSE)
+    residency_owner = "Composition" /\ ResolveEmptyResumeRetirementKeepServingAttached(FALSE)
 \* Queued input keeps a Session-owned registration serving.
 AuditWitnessQueuedKeepsServingStep ==
-    residency_owner = "Session" /\ ResolveEmptyResumeRetirementKeepServingAttached(TRUE, FALSE)
-\* An outstanding starter job keeps a Session-owned registration serving with
-\* nothing queued.
+    residency_owner = "Session" /\ ResolveEmptyResumeRetirementKeepServingAttached(TRUE)
+\* The starter job's keep input answers for a Session-owned registration with
+\* nothing queued: the state in which the released input would retire it.
 AuditWitnessStarterJobKeepsServingStep ==
-    residency_owner = "Session" /\ ResolveEmptyResumeRetirementKeepServingAttached(FALSE, TRUE)
+    /\ residency_owner = "Session"
+    /\ ENABLED ResolveEmptyResumeRetirementRetireAttached(FALSE)
+    /\ KeepEmptyResumeForStarterJobAttached
 \* The composition's claim moves a Session-owned binding to Composition.
 AuditWitnessCompositionClaimedStep ==
     residency_owner = "Session" /\ AuditClaim

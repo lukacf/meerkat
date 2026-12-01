@@ -363,7 +363,7 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # empty_resume_residency_audit.sh requires its five witnesses violated, and
 # with --mutants each seeded defect's invariant or property violated.
 # starter_continuation_chain_audit.sh requires its twelve witnesses violated,
-# and with --mutants each of its twenty-nine seeded defects' invariant or action
+# and with --mutants each of its twenty-seven seeded defects' invariant or action
 # property violated.
 # operation_starter_job_audit.sh requires its fifteen witnesses violated (nine
 # as action properties, six as invariants), and with --mutants each of its
@@ -821,6 +821,8 @@ printf '%s\n' \
   'echo "Error: Action property NotAuditWitnessStarterJobKeepsServing is violated."' \
   'echo "Error: Action property NotAuditWitnessCompositionClaimed is violated."' \
   'echo "Error: Invariant AuditVerdictExactlyOne is violated."' \
+  'echo "Error: Invariant AuditKeepInputsAnswer is violated."' \
+  'echo "Error: Action property AuditKeepInputsLeaveOwnerAndPhase is violated."' \
   'echo "Error: Action property AuditPlacementOwnership is violated."' \
   'echo "Error: Action property NotAuditWitnessChainReachesTheBound is violated."' \
   'echo "Error: Action property NotAuditWitnessReservationReachesTheBound is violated."' \
@@ -848,7 +850,6 @@ printf '%s\n' \
   'echo "Error: Invariant AuditResetArmsAnswerExactlyWhenDue is violated."' \
   'echo "Error: Invariant AuditReservationArmsAnswerExactlyWhenDue is violated."' \
   'echo "Error: Action property AuditReservationOnlyBelowTheBoundAndIdle is violated."' \
-  'echo "Error: Action property AuditJobEndAdmittedOnlyByItsArms is violated."' \
   'echo "Error: Action property AuditChainCountsJobEndTurns is violated."' \
   'echo "Error: Action property AuditJobEndTurnOnlyBelowTheBound is violated."' \
   'echo "Error: Action property AuditJobEndTurnOnlyWhileNoTurnIsActive is violated."' \

@@ -2,8 +2,9 @@
 \* Hand-written bounded audit of the chain of job-end turns.
 \*
 \* The end of a background job the session's own agent started is admitted as
-\* a turn of its own (a StarterJobEnded continuation staged as a queued
-\* content turn). Such turns can follow each other with no person or peer
+\* a turn of its own (the job-end continuation, asked by its own input
+\* ResolveStarterJobEndAdmissionPlan and staged as a queued content turn).
+\* Such turns can follow each other with no person or peer
 \* between them, so the machine counts them (starter_continuation_chain) and
 \* bounds the chain at eight: at the bound the continuation is admitted as
 \* the ordinary detached wake, which starts no turn of its own, until the
@@ -35,18 +36,17 @@
 \*
 \* This audit keeps the generated MeerkatMachine model unchanged and drives
 \* one session through the initialization, the registration, the placement
-\* (Attached) and the start of a run (Running), and in every phase: every
-\* admission arm of the machine (all thirty-eight) with a job-end
-\* continuation under every requested lane, with and without a silent
-\* intent match, a run in flight and an active turn boundary; every
-\* admission arm with a second input of every admission input kind; the
+\* (Attached) and the start of a run (Running), and in every phase: the
+\* five arms of the job-end admission input with a job-end continuation,
+\* with and without a run in flight and an active turn boundary; every
+\* other admission arm of the machine (all thirty-three) with a second
+\* input of every admission input kind; the
 \* chain reset for a prompt of an operator, a prompt of the system and a
 \* continuation; the reservation, also while one is open and at the bound;
 \* and the settle,
 \* committed and not, of the reservation asked last and of the one asked
 \* before it (a late settle). Neither input is governed (no authority
-\* binding), and the job-end continuation carries the one turn-append shape
-\* admission accepts for it (Untyped). A job-end turn is a job-end
+\* binding). A job-end turn is a job-end
 \* continuation staged as a content turn, or a committed settle; the audit
 \* counts them since the last reset (audit_turns_in_a_row), and the
 \* reservations left unsettled since then (audit_unsettled_places).
@@ -74,10 +74,11 @@
 \*   AuditJobEndArmsAnswerExactlyWhenDue (invariant): for every job-end
 \*     request the turn arm is enabled exactly in Idle and Attached, below
 \*     the bound, with no run in flight and no active turn boundary, and the
-\*     withheld arm exactly at the bound, whatever lane the request asks for;
-\*   AuditJobEndAdmittedOnlyByItsArms (action property): no other admission
-\*     arm takes a job-end request; with the invariant above: below the
-\*     bound with a turn active, and in Running, no arm admits it;
+\*     withheld arm exactly at the bound; so below the bound with a turn
+\*     active, and in Running, no arm admits it. The job-end admission is
+\*     an input of its own, so no arm of ResolveAdmissionPlan can be asked
+\*     it: that the runtime asks this input for a job-end continuation,
+\*     and no other, is shown by the runtime's rows and not here;
 \*   AuditChainCountsJobEndTurns (action property): a job-end turn adds one
 \*     to the chain, and nothing but it and a reservation adds to it;
 \*   AuditReservationArmsAnswerExactlyWhenDue (invariant): the Reserved arm
@@ -133,13 +134,12 @@
 \* runner looks for them in a narrow space (AuditPathSpec: one job-end
 \* request and, as the second input, a prompt): every step of it is a step
 \* of the whole space (AuditSpec), so what it reaches the whole space
-\* reaches. With --mutants the runner also checks that twenty-nine seeded
+\* reaches. With --mutants the runner also checks that twenty-seven seeded
 \* defects are refused, each by the property it breaks: a turn arm without
 \* its bound guard, a turn arm whose bound admits one more, a turn that
-\* does not count, a turn admitted with an active turn boundary, a turn arm
-\* that refuses the steer lane, a withheld arm without its bound guard, a
-\* prompt admission that zeroes the chain, an ordinary continuation arm
-\* that also admits a job-end continuation, a reset without its origin
+\* does not count, a turn admitted with an active turn boundary, a
+\* withheld arm without its bound guard, a prompt admission that zeroes
+\* the chain, a reset without its origin
 \* guard, a reset without its kind guard, a Kept arm without its guard, a
 \* reset for an input that was not admitted, a reservation without its
 \* bound guard, one taken while a run is in flight, one that does not
@@ -244,17 +244,16 @@ AuditChainBound == 8
 
 AuditLanes == {None, Some("Queue"), Some("Steer")}
 
-\* A job-end continuation under every requested lane, silent-intent answer
-\* and activity reading.
+\* A job-end continuation asked by its own input, under every activity
+\* reading. That input carries no kind, lane, shape or silent-intent
+\* answer: the runtime asks it only for a job-end continuation.
 AuditJobEndRequests ==
-    [input : {AuditJobEnd}, kind : {"Continuation"}, continuation : {"StarterJobEnded"},
-     lane : AuditLanes, shape : {"Untyped"}, silent : BOOLEAN, running : BOOLEAN,
-     boundary : BOOLEAN]
+    [input : {AuditJobEnd}, running : BOOLEAN, boundary : BOOLEAN]
 
-\* The job-end requests of the narrow space: no requested lane, no silent
+\* The job-end requests of the narrow space: no active turn boundary, with
 \* intent match, no active turn boundary, with and without a run in flight.
 AuditPathJobEndRequests ==
-    {p \in AuditJobEndRequests : p.lane = None /\ ~p.silent /\ ~p.boundary}
+    {p \in AuditJobEndRequests : ~p.boundary}
 
 \* A second input that takes every other admission arm: each admission
 \* input kind as an ordinary request with no requested lane, a WorkGraph
@@ -278,16 +277,21 @@ AuditAdmit(Arm(_, _, _, _, _, _, _, _, _, _, _, _), p) ==
     Arm(p.input, None, None, p.kind, p.lane, p.continuation, p.shape, p.silent, None,
         p.running, p.boundary, FALSE)
 
+\* One arm of the job-end admission input applied to a job-end request; no
+\* authority binding, no batch key, nothing superseded, with a wake.
+AuditJobEndAdmit(Arm(_, _, _, _, _, _, _), p) ==
+    Arm(p.input, None, None, None, p.running, p.boundary, FALSE)
+
 \* The arm that gives a job-end continuation a turn of its own.
 AuditTurnArms(p) ==
-    \/ AuditAdmit(ResolveAdmissionPlanStarterJobEndedContinuationIdle, p)
-    \/ AuditAdmit(ResolveAdmissionPlanStarterJobEndedContinuationAttached, p)
+    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationIdle, p)
+    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationAttached, p)
 
 \* The arm that admits it as the ordinary detached wake.
 AuditWithheldArms(p) ==
-    \/ AuditAdmit(ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle, p)
-    \/ AuditAdmit(ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached, p)
-    \/ AuditAdmit(ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning, p)
+    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle, p)
+    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached, p)
+    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning, p)
 
 \* Every other admission arm of the machine. The runner fails when the
 \* generated model holds an admission arm this module does not name.
@@ -326,7 +330,9 @@ AuditOtherArms(p) ==
     \/ AuditAdmit(ResolveAdmissionPlanOperationAttached, p)
     \/ AuditAdmit(ResolveAdmissionPlanOperationRunning, p)
 
-AuditAnyArm(p) == AuditTurnArms(p) \/ AuditWithheldArms(p) \/ AuditOtherArms(p)
+\* The second input is asked through ResolveAdmissionPlan, whose arms are
+\* the other arms; the job-end arms are another input's.
+AuditAnyArm(p) == AuditOtherArms(p)
 
 \* The reservation of a governed starter's turn, and its answer at the bound.
 AuditReserveArms(running) ==
@@ -401,7 +407,7 @@ AuditLifecycle ==
 \* A step of that kind staged the job-end continuation as a content turn (a
 \* turn of its own), read from what the step staged, whatever arm took it.
 AuditStagedAJobEndTurn(step) ==
-    /\ step \in {"job_end", "job_end_by_another_arm"}
+    /\ step = "job_end"
     /\ AuditJobEnd \in DOMAIN input_runtime_execution_kind'
     /\ input_runtime_execution_kind'[AuditJobEnd] = "ContentTurn"
 
@@ -428,15 +434,12 @@ AuditHistoryOwn(step, active, restarts, own) ==
 AuditHistory(step, active, restarts) == AuditHistoryOwn(step, active, restarts, FALSE)
 
 \* The audit's steps over a set of job-end requests and a set of requests of
-\* the second input. A job-end request taken by any arm but its own two is
-\* recorded as such.
+\* the second input.
 AuditStepsOver(job_end_requests, other_requests) ==
     \/ AuditLifecycle /\ AuditHistory("lifecycle", FALSE, FALSE)
     \/ \E p \in job_end_requests :
-        \/ /\ AuditTurnArms(p) \/ AuditWithheldArms(p)
-           /\ AuditHistory("job_end", p.running \/ p.boundary, FALSE)
-        \/ /\ AuditOtherArms(p)
-           /\ AuditHistory("job_end_by_another_arm", p.running \/ p.boundary, FALSE)
+        /\ AuditTurnArms(p) \/ AuditWithheldArms(p)
+        /\ AuditHistory("job_end", p.running \/ p.boundary, FALSE)
     \/ \E p \in other_requests : AuditAnyArm(p) /\ AuditHistory("other", FALSE, FALSE)
     \/ \E running \in BOOLEAN :
         AuditReserveArms(running) /\ AuditHistory("reserve", running, FALSE)
@@ -479,7 +482,7 @@ AuditPathSpec == AuditInit /\ [][AuditPathNext]_<<vars, auditVars>>
 
 AuditStateConstraint == model_step_count <= AuditMaxSteps
 
-AuditJobEndStep == audit_step' \in {"job_end", "job_end_by_another_arm"}
+AuditJobEndStep == audit_step' = "job_end"
 
 \* A job-end admission that stages the continuation as a content turn.
 AuditJobEndTurnStep == AuditStagedAJobEndTurn(audit_step')
@@ -511,17 +514,12 @@ AuditJobEndArmsAnswerExactlyWhenDue ==
     \A p \in AuditJobEndRequests :
         /\ (ENABLED AuditTurnArms(p)) =
              (/\ phase \in {"Idle", "Attached"}
-              /\ ~p.silent
               /\ ~p.running
               /\ ~p.boundary
               /\ starter_continuation_chain < AuditChainBound)
         /\ (ENABLED AuditWithheldArms(p)) =
              (/\ phase \in {"Idle", "Attached", "Running"}
-              /\ ~p.silent
               /\ starter_continuation_chain >= AuditChainBound)
-
-AuditJobEndAdmittedOnlyByItsArms ==
-    [][audit_step' # "job_end_by_another_arm"]_<<vars, auditVars>>
 
 AuditChainCountsJobEndTurns ==
     [][/\ AuditJobEndTurnStep => starter_continuation_chain' = starter_continuation_chain + 1

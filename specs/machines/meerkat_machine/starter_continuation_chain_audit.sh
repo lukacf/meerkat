@@ -6,7 +6,7 @@
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's finite
 # model values (one session, one runtime id, one run id), its eight
-# invariants, its thirteen action properties and its step bound, and checks
+# invariants, its twelve action properties and its step bound, and checks
 # them over the whole bounded space (AuditSpec), comparing states by every
 # machine variable but the reservation serial and by the sum of the audit's
 # two counts (a view written below from the model's own variable list;
@@ -18,7 +18,7 @@
 # of the whole space) once per reachability witness, with that witness's
 # negation as an extra action property, and requires TLC to report exactly
 # that violation, so the properties are not vacuous. With --mutants it then
-# seeds twenty-nine defects into a copy of the generated model (the module
+# seeds twenty-seven defects into a copy of the generated model (the module
 # lists them), checks each with the one audit property it breaks (and every
 # generated invariant; the six that show only at the bound in the narrow
 # space, the others in the whole space), and requires TLC to refuse it with
@@ -55,8 +55,7 @@ AuditJobEndArmsAnswerExactlyWhenDue
 AuditResetArmsAnswerExactlyWhenDue
 AuditReservationArmsAnswerExactlyWhenDue
 AuditSettleArmsAnswerExactlyWhenDue"
-audit_properties="AuditJobEndAdmittedOnlyByItsArms
-AuditChainCountsJobEndTurns
+audit_properties="AuditChainCountsJobEndTurns
 AuditJobEndTurnOnlyBelowTheBound
 AuditJobEndTurnOnlyWhileNoTurnIsActive
 AuditWithheldOnlyAtTheBound
@@ -69,11 +68,12 @@ AuditSettleClosesAndGivesBackOnePlace
 AuditOnlyAReservationOpensAndASettleCloses
 AuditResetKeepsTheOpenPlace"
 
-# The audit's "no other arm admits a job-end continuation" covers the arms it
-# names: require that it names every admission arm the generated model has.
+# The audit drives the admission arms it names: require that it names every
+# admission arm the generated model has (the five of the job-end admission
+# input and every arm of ResolveAdmissionPlan).
 model_arms="$(grep -oE '^ResolveAdmissionPlan[A-Za-z]+\(' "${spec_dir}/model.tla" | tr -d '(' | sort -u)"
-audit_arms="$(grep -oE 'AuditAdmit\(ResolveAdmissionPlan[A-Za-z]+,' \
-  "${spec_dir}/starter_continuation_chain_audit.tla" | sed -e 's/^AuditAdmit(//' -e 's/,$//' | sort -u)"
+audit_arms="$(grep -oE 'Audit(JobEnd)?Admit\(ResolveAdmissionPlan[A-Za-z]+,' \
+  "${spec_dir}/starter_continuation_chain_audit.tla" | sed -E -e 's/^Audit(JobEnd)?Admit\(//' -e 's/,$//' | sort -u)"
 if [[ -z "${model_arms}" || "${model_arms}" != "${audit_arms}" ]]; then
   echo "error: the audit does not name exactly the generated admission arms" >&2
   diff <(printf '%s\n' "${model_arms}") <(printf '%s\n' "${audit_arms}") >&2 || true
@@ -381,10 +381,6 @@ PY
   # content turn queued behind the turn at whose boundary the job ended.
   mutate turn_with_an_active_boundary AuditSpec "Action property" AuditJobEndTurnOnlyWhileNoTurnIsActive \
     'replace_guard(TURN, "(active_turn_boundary_available = FALSE)", "(runtime_running = FALSE)")' "$@"
-  # The turn arm with a lane test: a job-end continuation asked on the steer
-  # lane would be admitted by no arm below the bound.
-  mutate turn_refuses_the_steer_lane AuditSpec "Invariant" AuditJobEndArmsAnswerExactlyWhenDue \
-    'replace_guard(TURN, "(starter_continuation_chain < 8)", "((starter_continuation_chain < 8) /\\ (requested_lane # Some(\"Steer\")))")' "$@"
   # The withheld arm without its bound guard: a job-end continuation below
   # the bound would get no turn of its own.
   mutate withheld_below_the_bound AuditSpec "Action property" AuditWithheldOnlyAtTheBound \
@@ -393,10 +389,6 @@ PY
   # included, would open the chain again).
   mutate prompt_admission_zeroes_the_chain AuditSpec "Action property" AuditChainFallsOnlyByAResetOrARelease \
     'frame_with("ResolveAdmissionPlanDefaultQueueKindIdle", "starter_continuation_chain", "0")' "$@"
-  # The ordinary continuation arm without its kind test: a second arm would
-  # admit a job-end continuation, also below the bound with a turn active.
-  mutate ordinary_continuation_arm_admits_a_job_end AuditSpec "Action property" AuditJobEndAdmittedOnlyByItsArms \
-    'replace_guard("ResolveAdmissionPlanDefaultContinuationIdle", "(continuation_kind = \"Ordinary\")", "((input_kind = \"Continuation\") /\\ (requested_lane = None) /\\ (silent_intent_match = FALSE))")' "$@"
   # The reset without its origin guard: the system's own prompt (another
   # mechanism of the runtime) would open the chain again.
   mutate reset_for_the_systems_own_input AuditSpec "Action property" AuditResetOnlyForAContentInputNotTheSystems \

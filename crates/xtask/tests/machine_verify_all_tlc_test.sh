@@ -656,20 +656,25 @@ fi
 
 # The empty-resume retirement verdict (a recovered registration whose resume
 # found nothing to run retires only when it is Session-owned with nothing
-# queued and no job of its own agent still owed its end's turn; a
-# Composition-owned one, a mob member, keeps serving) reads the
-# registration's residency owner, which no ci-sweep step sets. A hand-written
+# queued; a Composition-owned one, a mob member, keeps serving) reads the
+# registration's residency owner, which no ci-sweep step sets. A registration
+# whose agent still waits for the end of a job it started is asked with a
+# second input in place of the verdict's (one input per verdict), whose arm
+# has no guard and writes nothing. A hand-written
 # audit over the same generated model drives one session and one runtime
 # binding through the registration, the placement with either owner, the
-# composition's claim and the verdict with and without queued input and
-# with and without an outstanding starter job in Idle and Attached, under
-# every generated invariant plus: exactly one verdict answers each pair of
-# observations, Retire fires only for a Session-owned registration with
-# nothing queued and no starter job outstanding, and a Composition placement
+# composition's claim, the verdict with and without queued input and that
+# keep input in Idle and Attached, under
+# every generated invariant plus: exactly one verdict answers each
+# queued-input observation, the keep input has an arm whoever owns the
+# registration, Retire fires only for a Session-owned registration with
+# nothing queued, the keep input leaves the phase and the owner as they
+# were, and a Composition placement
 # claims the registration while a Session placement never downgrades it. It
 # requires five witnesses reached (a Session-owned retire, a
-# Composition-owned keep, a queued keep, a keep for an outstanding starter
-# job and the claim) and refuses three seeded defects (--mutants).
+# Composition-owned keep, a queued keep, the keep input taken by a
+# Session-owned registration and the claim) and refuses four seeded defects
+# (--mutants).
 # 4 steps reach every witness.
 empty_resume_residency_audit="${workspace_root}/specs/machines/meerkat_machine/empty_resume_residency_audit.sh"
 if [[ ! -x "${empty_resume_residency_audit}" ]]; then
@@ -688,17 +693,18 @@ fi
 # after one step, and the bound needs eight admissions. A hand-written audit
 # over the same generated model
 # drives one session through the initialization, the registration, the
-# placement and the start of a run, and in every phase every admission arm
-# of the machine with a job-end continuation (every requested lane, with and
-# without a silent intent match, a run in flight and an active turn
-# boundary), every admission arm with a second input of every admission
+# placement and the start of a run, and in every phase the five arms of the
+# job-end admission input with a job-end continuation (with and without a
+# run in flight and an active turn boundary), every other admission arm of
+# the machine with a second input of every admission
 # input kind, the reservation of a governed starter's turn, and the chain
 # reset for a prompt of an operator, a prompt of the system and a
-# continuation, under every generated invariant plus four
-# invariants and eight action properties: the chain is never above eight; the
+# continuation, under every generated invariant plus eight
+# invariants and twelve action properties: the chain is never above eight; the
 # turn arm answers a job-end request exactly in Idle and Attached, below the
 # bound, with no run in flight and no active turn boundary, and the withheld
-# arm exactly at the bound; no other admission arm takes a job-end request;
+# arm exactly at the bound (the job-end admission is an input of its own, so
+# no other admission arm can be asked it);
 # a job-end turn adds one to the chain and nothing but it and a
 # reservation adds to it; the reservation's Reserved arm is enabled exactly
 # in Idle and Attached, below the bound, with no run in flight, its
@@ -723,7 +729,7 @@ fi
 # the audit names every admission arm of the model. It requires twelve
 # witnesses reached, in the audit's narrow space (one job-end request and a
 # prompt as the second input: its steps are steps of the whole space), and
-# refuses twenty-nine seeded defects (--mutants). 12 steps reach every
+# refuses twenty-seven seeded defects (--mutants). 12 steps reach every
 # witness. Its whole-space run compares states by the machine's variables
 # without the reservation serial and by the sum of the audit's two counts.
 # It runs in shard audits-ad.

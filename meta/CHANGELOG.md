@@ -223,6 +223,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   down. Now the size is judged before anything is written, and the method
   answers `-32602` with
   `{"kind": "request_too_large", "limit_bytes": 65536, "actual_bytes": N}`.
+  The answer's message names the mob as the caller named it and the two
+  sizes, and not where the other gateway listens; a member the other
+  gateway does not hold is answered as one it holds.
   Nothing was sent, nothing is cut to fit, and the same content is refused
   again; a content that fits is carried as before (shown through two
   gateway processes). In Rust the refusal is the new

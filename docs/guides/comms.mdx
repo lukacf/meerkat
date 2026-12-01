@@ -291,6 +291,16 @@ Nothing was sent and nothing is cut to fit. The same message is refused
 again, so the sender has to send less or send it in parts. The receiver is
 told nothing, because nothing reached it.
 
+The size is judged only after the sender's own trust store has named the
+peer, so the answer says nothing about a peer the sender does not trust: a
+message of any size to such a peer answers `peer_not_found_or_not_trusted`.
+
+A mob that records a failed send by its failure class records this refusal
+under `transport`: `MobError::failure_class()` answers
+`MobFailureClass::Transport` for every comms send failure, this one
+included. The class does not tell a refusal that repeats from a fault that
+passes; the error does.
+
 A peer of the same process (`inproc://`) has no frame and no such limit: the
 same message reaches it whole.
 

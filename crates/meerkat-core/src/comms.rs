@@ -18,11 +18,11 @@ use std::sync::{
 };
 use uuid::Uuid;
 
+// The typed attachments a peer message can name. Nothing sends or reads one
+// yet, so the module is private to this crate and exports no name: a type
+// is published by the change that first gives it behaviour.
+#[allow(dead_code)]
 mod attachment;
-pub use attachment::{
-    MAX_PEER_ATTACHMENT_TEXT_BYTES, MAX_PEER_ATTACHMENTS, PeerAttachment, PeerAttachmentContent,
-    PeerAttachmentsRefusal, check_peer_attachments, peer_attachment_notice_lines,
-};
 
 /// Comms request intent used for all supervisor bridge commands.
 ///

@@ -2114,12 +2114,10 @@ pub(super) async fn handle_cross_mob_unwire(
 /// answers it.
 enum CrossMobSendFailure {
     /// The content does not fit one request to the other gateway. Judged
-    /// before anything was written to it.
-    RequestTooLarge {
-        limit_bytes: u64,
-        actual_bytes: u64,
-        message: String,
-    },
+    /// before anything was written to it. It holds the two sizes and
+    /// nothing of the other gateway: where that gateway listens is this
+    /// host's own fact and is not said to a caller.
+    RequestTooLarge { limit_bytes: u64, actual_bytes: u64 },
     /// Any other failure, in its own words.
     Other(String),
 }
@@ -2128,16 +2126,14 @@ impl From<crate::unified_runtime::cross_mob::CrossMobError> for CrossMobSendFail
     fn from(error: crate::unified_runtime::cross_mob::CrossMobError) -> Self {
         use crate::runtime::cross_mob_remote::RemoteMobError;
         use crate::unified_runtime::cross_mob::CrossMobError;
-        let message = error.to_string();
         match error {
             CrossMobError::Remote(RemoteMobError::RequestTooLarge {
                 bytes, limit_bytes, ..
             }) => Self::RequestTooLarge {
                 limit_bytes,
                 actual_bytes: bytes,
-                message,
             },
-            _ => Self::Other(message),
+            other => Self::Other(other.to_string()),
         }
     }
 }
@@ -2239,18 +2235,22 @@ pub(super) async fn handle_cross_mob_send(
                 },
                 // The content does not fit one request to the other gateway.
                 // Nothing was sent, and the same content is refused again:
-                // the caller's content is what has to change.
+                // the caller's content is what has to change. The message
+                // names the mob as the caller named it and the two sizes.
                 Err(CrossMobSendFailure::RequestTooLarge {
                     limit_bytes,
                     actual_bytes,
-                    message,
                 }) => JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: response_id,
                     result: None,
                     error: Some(JsonRpcError {
                         code: -32602,
-                        message: format!("cross_mob/send: {message}"),
+                        message: format!(
+                            "cross_mob/send: the content does not fit one request to mob \
+                             '{mob}' on another gateway: the request is {actual_bytes} bytes \
+                             and one request carries at most {limit_bytes}; nothing was sent"
+                        ),
                         data: Some(serde_json::json!({
                             "kind": "request_too_large",
                             "limit_bytes": limit_bytes,

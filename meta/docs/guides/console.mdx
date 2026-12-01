@@ -405,9 +405,9 @@ mob of its own, served by its own id beside the gateway's own mob: it is
 not listed there as a group and none of its members is. Its members are
 reached by a request that names it in `mob_id`, and a read over every mob
 (`mobs=*`) lists it to a caller who may address it. A mob's place comes from its creation record, so it stays
-under its creator's mob after that member was reset or left, while the
-gateway runs: a mob of a member whose session was archived is removed with
-its store at the gateway's next start. A mob created
+under its creator's mob after that member was reset or left, until it is
+removed: a mob of a member whose session was archived is removed with its
+store at its next load, at the latest the gateway's next start. A mob created
 for a session that is no member's is not listed, and neither are its members:
 a temporary council's mob is such a mob. A member of a nested mob has its own
 row, chat, transcript, send, schedules and retire, and a dormant member is

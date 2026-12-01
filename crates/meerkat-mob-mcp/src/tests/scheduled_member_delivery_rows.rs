@@ -10,7 +10,14 @@
 //! schedule and hands to the host itself: no schedule driver runs, so a
 //! deferred answer is retried by the row. One row runs the real schedule
 //! driver over an in-memory schedule store, with the mob schedule host as its
-//! probe and its delivery.
+//! probe and its delivery. The rows of store-owned identities run on a mob
+//! the host built itself, with network member comms over in-memory mob
+//! storage, and inserted into its hosted set (the hosted set's own create
+//! declares no comms identity source over this session service, which a
+//! store-owned identity's seat needs); they create, archive, unarchive and
+//! remove the identities through the mob's own handle, as a host surface
+//! does. The row of an entry this build cannot read writes a later build's
+//! row into the mob's store itself, between two processes of the host.
 
 use super::*;
 use meerkat::surface::SurfaceScheduleMobHost as _;
@@ -26,20 +33,63 @@ struct Hosted {
     _root: tempfile::TempDir,
 }
 
-async fn hosted(mob: &str) -> Hosted {
-    let svc = Arc::new(MockSessionSvc::new());
-    let root = tempfile::tempdir().expect("tempdir");
-    let state = restored_state(&svc, root.path());
+/// The rows' mob definition: the worker profile admits external work and is
+/// turn-driven, as the rows seat their workers, so a store-owned identity's
+/// seat on it owes no kickoff.
+fn rows_definition(mob: &str) -> MobDefinition {
     let mut definition = explicit_definition(mob);
     if let Some(meerkat_mob::ProfileBinding::Inline(profile)) =
         definition.profiles.get_mut(&ProfileName::from("worker"))
     {
         profile.external_addressable = true;
+        profile.runtime_mode = meerkat_mob::MobRuntimeMode::TurnDriven;
     }
+    definition
+}
+
+async fn hosted(mob: &str) -> Hosted {
+    let svc = Arc::new(MockSessionSvc::new());
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = restored_state(&svc, root.path());
     let mob_id = state
-        .mob_create_definition(definition)
+        .mob_create_definition(rows_definition(mob))
         .await
         .expect("the host creates the mob");
+    Hosted {
+        svc,
+        host: MobMcpScheduleHost::new(Arc::clone(&state)),
+        state,
+        mob_id,
+        _root: root,
+    }
+}
+
+/// One host with a mob it built itself and inserted into its hosted set, for
+/// the rows of store-owned identities. The seat of a store-owned identity
+/// needs the members' comms identity source, which the hosted set's own
+/// create does not declare over this session service (it keeps no session
+/// comms identity): the mob is built with network member comms, over
+/// in-memory mob storage, and the host holds it as a mob it inserted.
+async fn hosted_with_identity_seats(mob: &str) -> Hosted {
+    let svc = Arc::new(MockSessionSvc::new());
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = restored_state(&svc, root.path());
+    let mob_id = MobId::from(mob);
+    let handle = tokio::time::timeout(
+        Duration::from_mins(1),
+        MobBuilder::new(rows_definition(mob), MobStorage::in_memory())
+            .with_session_service(svc.clone())
+            .allow_ephemeral_sessions(true)
+            .with_network_member_comms()
+            .create(),
+    )
+    .await
+    .expect("the create answers")
+    .expect("the host builds its mob");
+    state
+        .try_mob_insert_handle(mob_id.clone(), handle)
+        .await
+        .expect("the host inserts its mob");
     Hosted {
         svc,
         host: MobMcpScheduleHost::new(Arc::clone(&state)),
@@ -102,6 +152,40 @@ impl Hosted {
                 self.svc.start_turn_call_count()
             );
             sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// End this host's process (the mob's actor is crash-stopped and the
+    /// host's state dropped) and start a new host over the same stores.
+    /// `between` runs on the mob's store while no host holds it.
+    async fn restarted(self, between: impl FnOnce(&std::path::Path, &MobId)) -> Hosted {
+        let Hosted {
+            svc,
+            state,
+            host,
+            mob_id,
+            _root: root,
+        } = self;
+        let handle = state
+            .handle_for(&mob_id)
+            .await
+            .expect("the host holds the mob");
+        handle
+            .crash_stop_preserving_durable_work_for_test()
+            .await
+            .expect("the mob's actor is crash-stopped");
+        drop(handle);
+        drop(host);
+        drop(state);
+        between(&stored_mob_path(root.path(), &mob_id), &mob_id);
+        let svc = Arc::new(svc.cold_restart().await);
+        let state = restored_state(&svc, root.path());
+        Hosted {
+            svc,
+            host: MobMcpScheduleHost::new(Arc::clone(&state)),
+            state,
+            mob_id,
+            _root: root,
         }
     }
 }
@@ -629,6 +713,14 @@ fn probe_missing(outcome: &meerkat::TargetProbeOutcome) -> bool {
     matches!(outcome, meerkat::TargetProbeOutcome::Missing { .. })
 }
 
+/// Whether the probe answered missing with exactly the detail `words`.
+fn probe_missing_saying(outcome: &meerkat::TargetProbeOutcome, words: &str) -> bool {
+    matches!(
+        outcome,
+        meerkat::TargetProbeOutcome::Missing { detail: Some(detail) } if detail == words
+    )
+}
+
 type RespawnTask = tokio::task::JoinHandle<
     Result<meerkat_mob::MemberRespawnReceipt, meerkat_mob::MobRespawnError>,
 >;
@@ -856,8 +948,8 @@ async fn the_probe_still_answers_missing_for_a_mob_this_host_does_not_hold() {
 
     let probed = probe(&hosted.host, &due).await;
     assert!(
-        probe_missing(&probed),
-        "a mob this host does not hold probes missing, as before: {probed:?}"
+        probe_missing_saying(&probed, "mob not found: probe-held-elsewhere"),
+        "a mob this host does not hold probes missing, with the words it had: {probed:?}"
     );
 }
 
@@ -872,9 +964,292 @@ async fn the_probe_still_answers_missing_for_a_name_the_mob_never_held() {
 
     let probed = probe(&hosted.host, &due).await;
     assert!(
-        probe_missing(&probed),
-        "a name the mob never held probes missing, as before: {probed:?}"
+        probe_missing_saying(&probed, "mob member not found: worker-never-seated"),
+        "a name the mob never held probes missing, with the words it had: {probed:?}"
     );
+}
+
+fn operation(name: &str) -> meerkat_mob::IdentityOperation {
+    meerkat_mob::IdentityOperation::new(name, format!("digest-of-{name}"))
+}
+
+fn console() -> meerkat_mob::IdentityChangeRequesterInput {
+    meerkat_mob::IdentityChangeRequesterInput::host("console")
+}
+
+const ALLOW: meerkat_mob::IdentityChangeConsentInput<'static> =
+    meerkat_mob::IdentityChangeConsentInput::Policy(meerkat_mob::IdentityPolicyOutcome::Allow);
+
+/// A host surface creates the store-owned identity `name` on the worker
+/// profile, as the product's create does (`held`: its host holds its
+/// creation, so the commit seats no member).
+async fn create_identity(hosted: &Hosted, name: &str, held: bool) {
+    let request = meerkat_mob::CreatedIdentityRequest::new(meerkat_mob::CreatedIdentitySpec::new(
+        name, "worker",
+    ))
+    .with_held_creation(held);
+    let created = hosted
+        .handle()
+        .await
+        .create_store_owned_identities(
+            meerkat_mob::StoreOwnedIdentityCreate::new(
+                operation(&format!("create-{name}")),
+                console(),
+                vec![request],
+            ),
+            ALLOW,
+        )
+        .await;
+    assert!(
+        created.is_ok(),
+        "the host creates the identity {name}: {created:?}"
+    );
+}
+
+fn entry_read(handle: &MobHandle, name: &str) -> meerkat_mob::IdentityEntryRead {
+    handle
+        .identity_entry(&AgentIdentity::from(name))
+        .expect("the entry read answers")
+}
+
+/// One identity change of `name`, asked again while the mob answers that a
+/// member step of the identity still runs (its retryable answer: the seat a
+/// create or an unarchive commits settles on the mob's own time). A change
+/// still held after the row's bound fails the row with what the mob holds
+/// for the name.
+async fn settled_change<T, Change, Asked>(
+    handle: &MobHandle,
+    name: &str,
+    mut change: Change,
+) -> Result<T, MobError>
+where
+    Change: FnMut() -> Asked,
+    Asked: std::future::Future<Output = Result<T, MobError>>,
+{
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let answer = tokio::time::timeout(Duration::from_mins(1), change())
+            .await
+            .expect("the identity change answers");
+        if !matches!(answer, Err(MobError::LifecycleOperationPending { .. })) {
+            return answer;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the member step of {name} settles: the mob reads the name as {:?}, its lifecycle \
+             as {:?}",
+            entry_read(handle, name),
+            handle.member_lifecycle_status(&AgentIdentity::from(name))
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// An archived identity entry is an operator's record that the identity has
+/// no member until it is unarchived. Its probe answers missing, with the
+/// words the roster's probe had for it, so the schedule's missing-target
+/// policy ends an occurrence due while it is archived. A delivery that
+/// reaches it past the probe is deferred with nothing recorded: the identity
+/// is not gone. Once it is unarchived and seated again, the probe of a later
+/// occurrence answers ready.
+#[tokio::test]
+async fn an_archived_identity_entry_probes_missing_and_ready_again_once_unarchived() {
+    let hosted = hosted_with_identity_seats("standing-archived").await;
+    create_identity(&hosted, "desk-1", false).await;
+    let handle = hosted.handle().await;
+    let due = due_prompt(&hosted.mob_id, "desk-1");
+    let seated = probe(&hosted.host, &due).await;
+    assert!(
+        probe_ready(&seated),
+        "the created identity is seated and ready: {seated:?}"
+    );
+
+    let archived = settled_change(&handle, "desk-1", || {
+        handle.archive_identity(
+            meerkat_mob::IdentityArchiveChange::new(
+                operation("archive-desk-1"),
+                console(),
+                "desk-1",
+            ),
+            ALLOW,
+        )
+    })
+    .await;
+    assert!(
+        archived.is_ok(),
+        "the host archives the identity: {archived:?}"
+    );
+    let read = entry_read(&handle, "desk-1");
+    assert!(
+        matches!(
+            &read,
+            meerkat_mob::IdentityEntryRead::Entry(view)
+                if view.standing
+                    == meerkat_mob::EntryStanding::Unseated(
+                        meerkat_mob::UnseatedEntryCause::Archived
+                    )
+        ),
+        "the row holds an archived identity entry: {read:?}"
+    );
+    let before = hosted.svc.start_turn_call_count();
+
+    let while_archived = probe(&hosted.host, &due).await;
+    assert!(
+        probe_missing_saying(&while_archived, "mob member not found: desk-1"),
+        "an archived identity entry probes missing, with the words it had: {while_archived:?}"
+    );
+    let delivered = attempt(&hosted.host, &due).await;
+    assert!(
+        matches!(delivered, Attempt::Deferred(_)),
+        "a delivery that reaches an archived identity is deferred, not ended: {delivered:?}"
+    );
+    assert!(
+        !hosted.holds_record(&due).await,
+        "no delivery record is begun for an archived identity"
+    );
+    assert_eq!(hosted.svc.start_turn_call_count(), before);
+
+    let unarchived = settled_change(&handle, "desk-1", || {
+        handle.unarchive_identity(
+            meerkat_mob::IdentityArchiveChange::new(
+                operation("unarchive-desk-1"),
+                console(),
+                "desk-1",
+            ),
+            ALLOW,
+        )
+    })
+    .await;
+    assert!(
+        unarchived.is_ok(),
+        "the host unarchives the identity: {unarchived:?}"
+    );
+    let later = due_prompt(&hosted.mob_id, "desk-1");
+    let after_unarchive = probe(&hosted.host, &later).await;
+    assert!(
+        probe_ready(&after_unarchive),
+        "a later occurrence's probe answers ready once the identity is unarchived: \
+         {after_unarchive:?}"
+    );
+}
+
+/// A removed identity's tombstone is a positive record that the name is
+/// never an entry or a member again. The probe answers missing and a
+/// delivery that reaches it ends as a missing target, for a removed identity
+/// that had a member and for one that never had one.
+#[tokio::test]
+async fn a_removed_identity_probes_missing_and_its_prompt_fails_as_a_missing_target() {
+    let hosted = hosted_with_identity_seats("standing-removed").await;
+    create_identity(&hosted, "desk-seated", false).await;
+    create_identity(&hosted, "desk-held", true).await;
+    let handle = hosted.handle().await;
+    for name in ["desk-seated", "desk-held"] {
+        let removed = settled_change(&handle, name, || {
+            handle.remove_identity(
+                meerkat_mob::IdentityRemoval::new(
+                    operation(&format!("remove-{name}")),
+                    console(),
+                    name,
+                ),
+                ALLOW,
+            )
+        })
+        .await;
+        assert!(removed.is_ok(), "the host removes {name}: {removed:?}");
+        let read = entry_read(&handle, name);
+        assert!(
+            matches!(read, meerkat_mob::IdentityEntryRead::Removed),
+            "the row holds the tombstone of {name}: {read:?}"
+        );
+    }
+    let before = hosted.svc.start_turn_call_count();
+
+    for name in ["desk-seated", "desk-held"] {
+        let due = due_prompt(&hosted.mob_id, name);
+        let probed = probe(&hosted.host, &due).await;
+        assert!(
+            probe_missing(&probed),
+            "the removed identity {name} probes missing: {probed:?}"
+        );
+        let delivered = attempt(&hosted.host, &due).await;
+        assert!(
+            matches!(
+                delivered,
+                Attempt::Ended {
+                    phase: meerkat::OccurrencePhase::DeliveryFailed,
+                    failure: Some(meerkat::DeliveryFailureReason::TargetMissing),
+                    ..
+                }
+            ),
+            "a prompt to the removed identity {name} fails as a missing target: {delivered:?}"
+        );
+        assert!(
+            !hosted.holds_record(&due).await,
+            "no delivery record is begun for the removed identity {name}"
+        );
+    }
+    assert_eq!(hosted.svc.start_turn_call_count(), before);
+}
+
+/// A name whose entry this build cannot read (its stored row is a later
+/// build's, as after a step back from a newer build) is reserved: the mob
+/// holds it and this build cannot say how it stands. With no member seated
+/// the probe answers ready, not missing, and a delivery is deferred with
+/// nothing recorded.
+///
+/// The row writes the later build's row into the mob's store itself, between
+/// two processes of the host: no build writes such a row for itself.
+#[tokio::test]
+async fn an_entry_this_build_cannot_read_is_not_a_missing_target_and_its_prompt_is_deferred() {
+    let hosted = hosted("standing-unreadable").await;
+    hosted.seat("worker-1").await;
+    let hosted = hosted
+        .restarted(|store, mob_id| {
+            let connection = meerkat_sqlite::Connection::open(store)
+                .expect("a connection to the mob's store between two processes");
+            connection
+                .busy_timeout(Duration::from_secs(30))
+                .expect("the connection's own wait, a bound for failure only");
+            connection
+                .execute(
+                    "INSERT INTO mob_identity_intents (mob_id, agent_identity, record_json)
+                     VALUES (?1, ?2, ?3)",
+                    (
+                        mob_id.to_string(),
+                        "desk-later",
+                        br#"{"schema_version":9999,"a_later_field":true}"#.to_vec(),
+                    ),
+                )
+                .expect("a later build's row is written");
+        })
+        .await;
+    let handle = hosted.handle().await;
+    let read = entry_read(&handle, "desk-later");
+    assert!(
+        matches!(
+            read,
+            meerkat_mob::IdentityEntryRead::Unreadable { member: None }
+        ),
+        "the row holds an entry this build cannot read, with no member: {read:?}"
+    );
+    let due = due_prompt(&hosted.mob_id, "desk-later");
+    let before = hosted.svc.start_turn_call_count();
+
+    let probed = probe(&hosted.host, &due).await;
+    assert!(
+        probe_ready(&probed),
+        "an entry this build cannot read is not a missing target: {probed:?}"
+    );
+    let delivered = attempt(&hosted.host, &due).await;
+    assert!(
+        matches!(delivered, Attempt::Deferred(_)),
+        "a prompt to an entry this build cannot read is deferred: {delivered:?}"
+    );
+    assert!(
+        !hosted.holds_record(&due).await,
+        "no delivery record is begun for an entry this build cannot read"
+    );
+    assert_eq!(hosted.svc.start_turn_call_count(), before);
 }
 
 /// The mob schedule host as the schedule driver's probe and delivery, for
@@ -958,7 +1333,12 @@ async fn an_occurrence_the_driver_claims_in_the_respawn_window_is_deferred_then_
                 due_at_utc: chrono::Utc::now() - chrono::Duration::seconds(1),
             },
             target: meerkat::TargetBinding::Identity(Box::new(due.binding.clone())),
-            misfire_policy: meerkat::MisfirePolicy::Skip,
+            // A lateness window above every wait of the row (the respawn's
+            // minute, the lease, the delivery): a loaded host cannot misfire
+            // the occurrence before the second claim.
+            misfire_policy: meerkat::MisfirePolicy::CatchUpWithin {
+                window_seconds: 600,
+            },
             overlap_policy: meerkat::OverlapPolicy::SkipIfRunning,
             missing_target_policy: meerkat::MissingTargetPolicy::MarkMisfired,
             labels: Default::default(),

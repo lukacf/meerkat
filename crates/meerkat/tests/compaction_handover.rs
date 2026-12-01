@@ -298,15 +298,17 @@ mod tests {
         /// A session whose compaction trigger is `threshold` tokens, or
         /// the default policy's.
         async fn create_with(&self, threshold: Option<u64>) -> SessionId {
-            self.create_built(threshold, None).await
+            self.create_built(threshold, None, None).await
         }
 
         /// A session with the compaction trigger of [`Self::create_with`]
-        /// and, when given, a host's own tools beside the built-in ones.
+        /// and, when given, a host's own tools beside the built-in ones and
+        /// a filter on the tools the model is offered.
         async fn create_built(
             &self,
             threshold: Option<u64>,
             external_tools: Option<Arc<dyn meerkat_core::AgentToolDispatcher>>,
+            initial_tool_filter: Option<meerkat_core::ToolFilter>,
         ) -> SessionId {
             let session = Session::new();
             let id = session.id().clone();
@@ -323,6 +325,7 @@ mod tests {
                     auto_compact_threshold_override: threshold.and_then(std::num::NonZeroU64::new),
                     override_memory: meerkat_core::ToolCategoryOverride::Enable,
                     external_tools,
+                    initial_tool_filter,
                     ..SessionBuildOptions::default()
                 }),
                 labels: None,
@@ -667,6 +670,46 @@ mod tests {
         }
 
         assert!(unmet.is_empty(), "{unmet:#?}");
+        host.stand_down().await;
+    }
+
+    /// A session that is not offered the handover tool is told nothing when
+    /// its context nears a compaction: a notice would name a tool the model
+    /// cannot call. The turns are those of the row above up to the turn that
+    /// is told there; here the session's tool filter hides the one tool, and
+    /// the list the model is offered shows that it is not there while the
+    /// session's other tools are.
+    #[tokio::test]
+    async fn a_session_without_the_handover_tool_is_not_told_to_write_one() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let client = Arc::new(ScriptedClient::new());
+        let host = Host::open(temp.path(), Arc::clone(&client)).await;
+        let hidden = meerkat_core::ToolFilter::Deny([HANDOVER_TOOL].into_iter().collect());
+        let id = host
+            .create_built(Some(TRIGGER_TOKENS), None, Some(hidden))
+            .await;
+
+        host.run_prompt(&id, "first turn").await;
+        host.run_prompt(&id, "second turn").await;
+        client.report_input_tokens(NEAR_TOKENS);
+        host.run_prompt(&id, "third turn").await;
+        host.run_prompt(&id, "fourth turn").await;
+
+        let offered = client.newest_offered();
+        assert!(
+            !offered.iter().any(|name| name == HANDOVER_TOOL),
+            "the session is offered the handover tool: {offered:?}"
+        );
+        assert!(
+            offered.iter().any(|name| name == SEARCH_TOOL),
+            "the filter hid more than the handover tool: {offered:?}"
+        );
+        assert_eq!(
+            near_notices(&client.newest_context()),
+            Vec::<serde_json::Value>::new(),
+            "a session without the handover tool is told to write a handover"
+        );
+        assert_eq!(client.compactions(), 0, "being close compacts nothing");
         host.stand_down().await;
     }
 
@@ -1029,7 +1072,7 @@ mod tests {
         let client = Arc::new(ScriptedClient::new());
         let host = Host::open(temp.path(), Arc::clone(&client)).await;
         let id = host
-            .create_built(None, Some(Arc::new(HostsDeferredTools::new())))
+            .create_built(None, Some(Arc::new(HostsDeferredTools::new())), None)
             .await;
 
         host.run_prompt(&id, "say what tools you have").await;

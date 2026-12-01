@@ -1671,6 +1671,12 @@ meerkat_machine_later_runtime_internal_inputs!(
         PeerMessageInputSettled,
         PeerMarkedInputSessionEnded,
     ],
+    // A failed live-context bootstrap forgoes its reserved history prefix:
+    // the channel's context drain applies it before the rows queued during
+    // the call.
+    LiveExecutionLifecycle => [
+        ForgoLiveContextBootstrap,
+    ],
     // The starter fact of a background operation and its classifier, applied
     // by the operations registry on its own instance: declared for the
     // agent's own fresh start, settled before every end (the machine keeps

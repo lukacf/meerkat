@@ -957,6 +957,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `PeerEndAnswerClaimed`(corr_id: PeerCorrelationId, addressee: PeerId)
 - `PeerMessageInputSettled`(corr_id: PeerCorrelationId, sender: PeerId)
 - `PeerMarkedInputSessionEnded`(corr_id: PeerCorrelationId, reason: InputAbandonReason)
+- `ForgoLiveContextBootstrap`(session_id: String, channel_id: String, lease_id: String, reserved_cursor: u64, retained_sessions: Map<String, String>, retained_cursors: Map<String, u64>, retained_digests: Map<String, String>, retained_commits: Map<String, String>, retained_dispositions: Map<String, LiveContextRowDisposition>, retained_append_by_cursor: Map<u64, String>)
 - `ClassifyOperationStarterContinuation`(operation_id: String)
 - `DeclareOperationStarterJob`(operation_id: String, job_id: String, work: StarterWorkKind)
 - `SettleOperationStarterJob`(operation_id: String, end_kind: StarterJobEndKind, applied_by: StarterJobEndApplier)
@@ -19580,7 +19581,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveDelegationResultDelivery`(channel_id, runtime_id, fence_token, generation, interaction_id, operation_id, provider_turn_correlation, result_digest, disposition)
 - Guards:
   - `result_digest_present`
-  - `bootstrap_summary_is_acknowledged`
+  - `bootstrap_summary_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -19596,7 +19597,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveDelegationResultDelivery`(channel_id, runtime_id, fence_token, generation, interaction_id, operation_id, provider_turn_correlation, result_digest, disposition)
 - Guards:
   - `result_digest_present`
-  - `bootstrap_summary_is_acknowledged`
+  - `bootstrap_summary_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -19612,7 +19613,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveDelegationResultDelivery`(channel_id, runtime_id, fence_token, generation, interaction_id, operation_id, provider_turn_correlation, result_digest, disposition)
 - Guards:
   - `result_digest_present`
-  - `bootstrap_summary_is_acknowledged`
+  - `bootstrap_summary_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -20487,7 +20488,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveBridgeSubmission`(channel_id, runtime_id, fence_token, generation, interaction_id, operation_id, provider_call_ref, output_kind, output_digest)
 - Guards:
   - `output_digest_present`
-  - `bootstrap_summary_is_acknowledged`
+  - `bootstrap_summary_is_settled`
   - `active_binding_matches`
   - `exact_terminal_call_matches`
   - `terminal_authorizes_projection`
@@ -20500,7 +20501,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveBridgeSubmission`(channel_id, runtime_id, fence_token, generation, interaction_id, operation_id, provider_call_ref, output_kind, output_digest)
 - Guards:
   - `output_digest_present`
-  - `bootstrap_summary_is_acknowledged`
+  - `bootstrap_summary_is_settled`
   - `active_binding_matches`
   - `exact_terminal_call_matches`
   - `terminal_authorizes_projection`
@@ -20513,7 +20514,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveBridgeSubmission`(channel_id, runtime_id, fence_token, generation, interaction_id, operation_id, provider_call_ref, output_kind, output_digest)
 - Guards:
   - `output_digest_present`
-  - `bootstrap_summary_is_acknowledged`
+  - `bootstrap_summary_is_settled`
   - `active_binding_matches`
   - `exact_terminal_call_matches`
   - `terminal_authorizes_projection`
@@ -20995,7 +20996,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AdvanceLiveContextCanonicalCoverage`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, disposition)
 - Guards:
   - `runtime_binding_matches`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_canonical_outbox_head`
@@ -21008,7 +21009,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AdvanceLiveContextCanonicalCoverage`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, disposition)
 - Guards:
   - `runtime_binding_matches`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_canonical_outbox_head`
@@ -21021,7 +21022,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AdvanceLiveContextCanonicalCoverage`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, disposition)
 - Guards:
   - `runtime_binding_matches`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_canonical_outbox_head`
@@ -21034,7 +21035,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -21055,7 +21056,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -21076,7 +21077,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -21097,7 +21098,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextCausalTailBatch`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, tail_cursors)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -21117,7 +21118,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextCausalTailBatch`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, tail_cursors)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -21137,7 +21138,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextCausalTailBatch`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor, tail_cursors)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -21157,7 +21158,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -21178,7 +21179,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -21199,7 +21200,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `append_present`
-  - `bootstrap_is_acknowledged`
+  - `bootstrap_is_settled`
   - `runtime_binding_matches`
   - `fence_binding_matches`
   - `generation_binding_matches`
@@ -32787,6 +32788,33 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `not_a_request`
   - `not_marked`
 - To: `Stopped`
+
+### `ForgoLiveContextBootstrapIdle`
+- From: `Idle`
+- On: `ForgoLiveContextBootstrap`(session_id, channel_id, lease_id, reserved_cursor, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
+- Guards:
+  - `exact_failed_preparation`
+  - `reserved_prefix_is_not_yet_crossed`
+  - `retained_outbox_is_exact_forgone_complement`
+- To: `Idle`
+
+### `ForgoLiveContextBootstrapAttached`
+- From: `Attached`
+- On: `ForgoLiveContextBootstrap`(session_id, channel_id, lease_id, reserved_cursor, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
+- Guards:
+  - `exact_failed_preparation`
+  - `reserved_prefix_is_not_yet_crossed`
+  - `retained_outbox_is_exact_forgone_complement`
+- To: `Attached`
+
+### `ForgoLiveContextBootstrapRunning`
+- From: `Running`
+- On: `ForgoLiveContextBootstrap`(session_id, channel_id, lease_id, reserved_cursor, retained_sessions, retained_cursors, retained_digests, retained_commits, retained_dispositions, retained_append_by_cursor)
+- Guards:
+  - `exact_failed_preparation`
+  - `reserved_prefix_is_not_yet_crossed`
+  - `retained_outbox_is_exact_forgone_complement`
+- To: `Running`
 
 ## Coverage
 ### Code Anchors

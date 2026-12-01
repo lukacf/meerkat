@@ -327,8 +327,12 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # goals violated, and with --mutants its nine unreachable-goal mutants' runs
 # to end without an error (the success line above) and its five other
 # mutants' invariants violated.
-# live_context_result_barrier_audit.sh with --mutants requires its
-# summary-dropped mutant to violate AuditResultFollowsSummary.
+# live_context_result_barrier_audit.sh requires its four goals violated (a
+# result delivered with a replay still queued, a result delivered behind a
+# failed summary, a failed bootstrap's forgone prefix, the queued row
+# delivered behind a failed summary), and with --mutants its two
+# unreachable-goal mutants' runs to end without an error (the success line
+# above) and its summary-dropped mutant to violate AuditResultFollowsSummary.
 # peer_request_maps_audit.sh requires its six witnesses reported violated,
 # and with --mutants each seeded defect's property or invariant violated.
 # mob_operator_grant_audit.sh requires each of its seven reachability
@@ -499,6 +503,9 @@ printf '%s\n' \
   'echo "Error: Invariant NotGoalMissing is violated."' \
   'echo "Error: Invariant NotAuditWitnessRefused is violated."' \
   'echo "Error: Invariant AuditNeverDeliveredWithQueuedReplay is violated."' \
+  'echo "Error: Invariant AuditNeverDeliveredAfterFailedSummary is violated."' \
+  'echo "Error: Invariant AuditNeverForgoesFailedPrefix is violated."' \
+  'echo "Error: Invariant AuditNeverDeliversRowAfterFailedSummary is violated."' \
   'echo "Error: Invariant AuditResultFollowsSummary is violated."' \
   'echo "Error: Invariant AuditNeverBatchAuthorized is violated."' \
   'echo "Error: Invariant AuditNeverBatchDelivered is violated."' \

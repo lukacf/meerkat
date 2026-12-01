@@ -9383,6 +9383,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `PeerInputEndedSettledMessageStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ForgoLiveContextBootstrapIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ForgoLiveContextBootstrapAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ForgoLiveContextBootstrapRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Effects
 - `RuntimeBound`

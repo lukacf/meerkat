@@ -1563,7 +1563,7 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
             ),
             NamedTypeBinding::string_enum(
                 "LiveContextDeliveryReadiness",
-                &["Ready", "Pending", "Failed", "Revoked"],
+                &["Ready", "Pending", "Revoked"],
             ),
             NamedTypeBinding::string_enum(
                 "LiveConversationStartCause",
@@ -3678,6 +3678,10 @@ runtime_internal_inputs!(
         PeerEndAnswerClaimed,
         PeerMessageInputSettled,
         PeerMarkedInputSessionEnded,
+        // A failed live-context bootstrap forgoes its reserved history
+        // prefix: the channel's context drain applies it before the rows
+        // queued during the call. No caller can ask for it.
+        ForgoLiveContextBootstrap,
     ]
 );
 

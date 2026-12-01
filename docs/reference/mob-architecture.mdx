@@ -1283,6 +1283,28 @@ by recipient public key. The peer envelope stays identity-addressed. The
 private `supervisor.bridge` protocol shares that transport but has separate
 machine admission and is never promoted to ordinary agent authority.
 
+A member host answers at a placed member's key as soon as it has built the
+member, while the member holds the supervisor's trust row only: the rows of
+its wired peers arrive afterwards, in the controller's route installs. Such a
+registration opens a span on the acceptor, as long as its connection deadline
+(`[mob_host].read_deadline_ms`, 10 seconds by default). Within the span the
+acceptor keeps a connection open while its envelope cannot be delivered, and
+answers it once the sender's row is in; when the span or the connection's own
+deadline ends first, it closes the connection with nothing written, as it
+does outside a span at once. The span belongs to the host and names no
+member: an envelope for a key no member has is kept and closed exactly like
+one for a member that does not trust its sender, so neither the answer nor
+its timing says whether a member exists there. A sender the member already
+trusts is never kept, and a kept connection counts against
+`[mob_host].max_connections`.
+
+A trust row that lands later than that bound still reads as an offline peer.
+After a host restart the controller installs a host's routes again once a
+host status read (every 5 seconds) or a member events page shows the new host
+runtime. A pair on one host that delivers in process does not pass the
+acceptor, and a peer wired to a member long after the member was built is
+outside any span.
+
 Remote observation is controller-proxied. Member history is read from the
 owning host, and remote event pages feed the controlling mob's merged stream.
 The public identity-routed operations remain placement-transparent. Host

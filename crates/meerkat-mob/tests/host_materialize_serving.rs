@@ -3770,3 +3770,138 @@ async fn a_wired_peers_message_sent_before_its_trust_row_lands_is_taken_when_the
 
     fixture.shutdown().await;
 }
+
+/// A materialize that fails registers no key on the acceptor and opens no
+/// rows-owed span: both come only with the registration that follows a
+/// successful build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_materialize_leaves_no_key_and_no_rows_owed_span() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(HostFixtureOptions {
+        failing_first_create_session: true,
+        ..HostFixtureOptions::named("mat-rows-owed-failed-host").with_member_build()
+    })
+    .await
+    .expect("failing-once fixture");
+    let supervisor = spawn_peer_comms_endpoint("mat-rows-owed-failed-supervisor", true, None).await;
+    supervisor.trust(fixture.host_peer_descriptor()).await;
+    let mob_id = format!("mob-rows-owed-failed-{}", uuid::Uuid::new_v4().simple());
+    raw_bind(&supervisor, &fixture, &mob_id, 1).await;
+    let keys_before = fixture.registry.registered_identity_count();
+    assert!(
+        !fixture.registry.rows_owed(),
+        "precondition: no member was registered, so no span is open"
+    );
+
+    let command = BridgeCommand::MaterializeMember(sample_materialize_payload(
+        &supervisor,
+        1,
+        sample_portable_member_spec(&mob_id, "b2", "worker"),
+        1,
+        1,
+        MaterializeLaunchMode::Fresh {},
+    ));
+    let reply = supervisor
+        .send_bridge_command_raw(&fixture.host_peer_descriptor(), &command, REPLY_TIMEOUT)
+        .await
+        .expect("typed failure reply");
+    assert!(
+        matches!(reply, BridgeReply::Rejected { .. }),
+        "build failure surfaces typed, got {reply:?}"
+    );
+    assert_eq!(
+        fixture.registry.registered_identity_count(),
+        keys_before,
+        "the failed materialize left no key on the acceptor"
+    );
+    assert!(
+        !fixture.registry.rows_owed(),
+        "the failed materialize opened no span"
+    );
+
+    // The retry builds, and only then the key and the span appear.
+    let reply = supervisor
+        .send_bridge_command_raw(&fixture.host_peer_descriptor(), &command, REPLY_TIMEOUT)
+        .await
+        .expect("retry materialize");
+    assert!(
+        matches!(reply, BridgeReply::MemberMaterialized(_)),
+        "got {reply:?}"
+    );
+    assert_eq!(
+        fixture.registry.registered_identity_count(),
+        keys_before + 1
+    );
+    assert!(fixture.registry.rows_owed());
+
+    fixture.shutdown().await;
+}
+
+/// A materialize replayed while the member's runtime is live registers the
+/// same runtime again: the key keeps resolving to it, the trust rows it
+/// holds stay, and a wired peer is answered at once, before and after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_with_a_live_runtime_keeps_the_key_and_its_trust_rows() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = member_build_fixture("mat-rows-owed-replay-host").await;
+    let supervisor = spawn_peer_comms_endpoint("mat-rows-owed-replay-supervisor", true, None).await;
+    supervisor.trust(fixture.host_peer_descriptor()).await;
+    let mob_id = format!("mob-rows-owed-replay-{}", uuid::Uuid::new_v4().simple());
+    let ack = bind_then_materialize(&supervisor, &fixture, &mob_id, "b2").await;
+
+    let peer = spawn_peer_comms_endpoint("mat-rows-owed-replay-a1", true, None).await;
+    let member = member_descriptor_from_ack(&format!("{mob_id}/b2"), &ack);
+    peer.trust(member.clone()).await;
+    let peer_descriptor = peer.self_descriptor();
+    let peer_id = peer_descriptor.peer_id.to_string();
+    let reply = supervisor
+        .send_bridge_command_raw(
+            &fixture.host_peer_descriptor(),
+            &install_peer_trust_command(&supervisor, &mob_id, "b2", peer_descriptor),
+            REPLY_TIMEOUT,
+        )
+        .await
+        .expect("install peer trust reply");
+    assert!(matches!(reply, BridgeReply::Ack(_)), "got {reply:?}");
+
+    let keys = fixture.registry.registered_identity_count();
+    let mut kept = fixture.registry.parked_connections();
+    kept.borrow_and_update();
+    for body in ["before the replay", "after the replay"] {
+        let receipt = peer
+            .runtime
+            .send(CommsCommand::PeerMessage {
+                content_taint: None,
+                to: PeerRoute::with_display_name(member.peer_id, member.name.clone()),
+                body: body.to_string(),
+                blocks: None,
+                handling_mode: HandlingMode::Queue,
+                objective_id: None,
+                in_reply_to: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("the wired peer's message {body} is taken: {error}"));
+        assert!(
+            matches!(receipt, SendReceipt::PeerMessageSent { .. }),
+            "got {receipt:?}"
+        );
+        if body == "before the replay" {
+            let replayed = replay_exact_materialization(&supervisor, &fixture, &mob_id, "b2").await;
+            assert_eq!(replayed.session_id, ack.session_id);
+            assert_eq!(replayed.member_pubkey, ack.member_pubkey);
+            assert_eq!(fixture.registry.registered_identity_count(), keys);
+            assert!(
+                fixture.member_trusts_peer(&ack.session_id, &peer_id).await,
+                "the live runtime kept the peer's row through the replay"
+            );
+        }
+    }
+    assert!(
+        !kept
+            .has_changed()
+            .expect("the acceptor registry outlives the row"),
+        "a trusted peer's connection is never kept"
+    );
+
+    fixture.shutdown().await;
+}

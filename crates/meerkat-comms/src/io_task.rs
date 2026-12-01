@@ -51,7 +51,7 @@ where
 {
     // The degenerate one-identity resolver: the single runtime identity is
     // addressable, everything else is misaddressed.
-    handle_connection_inner(stream, require_peer_auth, None, |to| {
+    handle_connection_inner(stream, require_peer_auth, None, None, |to| {
         (*to == keypair.public_key()).then(|| (Arc::new(keypair.clone()), inbox_sender.clone()))
     })
     .await
@@ -72,9 +72,15 @@ pub(crate) async fn handle_tcp_connection<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    handle_connection_inner(stream, require_peer_auth, Some(observed_source), |to| {
-        (*to == keypair.public_key()).then(|| (Arc::new(keypair.clone()), inbox_sender.clone()))
-    })
+    handle_connection_inner(
+        stream,
+        require_peer_auth,
+        Some(observed_source),
+        None,
+        |to| {
+            (*to == keypair.public_key()).then(|| (Arc::new(keypair.clone()), inbox_sender.clone()))
+        },
+    )
     .await
 }
 
@@ -92,7 +98,10 @@ pub(crate) async fn handle_connection_demux<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    handle_connection_inner(stream, true, None, |to| registry.resolve(to)).await
+    handle_connection_inner(stream, true, None, Some(registry), |to| {
+        registry.resolve(to)
+    })
+    .await
 }
 
 /// TCP-specific multi-identity host-demux handler carrying the observed
@@ -105,58 +114,38 @@ pub(crate) async fn handle_tcp_connection_demux<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    handle_connection_inner(stream, true, Some(observed_source), |to| {
+    handle_connection_inner(stream, true, Some(observed_source), Some(registry), |to| {
         registry.resolve(to)
     })
     .await
 }
 
-/// Shared per-connection body, parameterized by recipient-identity
-/// resolution. Order is identical to the pre-demux single-identity handler:
-/// frame read, signature verify, identity gate, inbox admission, ack.
-async fn handle_connection_inner<S, R>(
-    stream: S,
+/// What one admitted envelope still owes its sender: the keypair an ack is
+/// signed with, or nothing for a kind that is not acknowledged.
+type AckOwed = Option<Arc<Keypair>>;
+
+fn refusal_for_drop(reason: DropReason) -> IoTaskError {
+    match reason {
+        DropReason::SessionClosed => IoTaskError::InboxClosed,
+        DropReason::InboxFull => IoTaskError::InboxFull,
+        DropReason::UntrustedSender | DropReason::ClassificationRejected => {
+            IoTaskError::IngressDropped(reason)
+        }
+    }
+}
+
+/// One admission of one verified envelope: the recipient gate, then the
+/// inbox seam. Returns what the sender is still owed, or the typed refusal.
+async fn admit_once(
+    envelope: &Envelope,
     require_peer_auth: bool,
     observed_tcp_source: Option<SocketAddr>,
-    resolve: R,
-) -> Result<(), IoTaskError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-    R: FnOnce(&PubKey) -> Option<ResolvedInboundIdentity>,
-{
-    let mut framed = Framed::new(
-        stream,
-        TransportCodec::new(crate::transport::MAX_PAYLOAD_SIZE),
-    );
-    let frame = match framed.next().await {
-        Some(Ok(frame)) => frame,
-        Some(Err(err)) => return Err(IoTaskError::Io(err)),
-        None => {
-            return Err(IoTaskError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "connection closed",
-            )));
-        }
-    };
-
-    // Verify signature (when peer auth is enabled), over the frame as
-    // received: a signed field this build does not know is still covered.
-    //
-    // A rejected envelope is a *failed* admission, not successful handling.
-    // Return a typed auth/address fault (mirroring the `IngressDropped` arm
-    // below) so the listener's `Err -> warn` arm records the rejection fact
-    // rather than treating the silent `Ok(())` as a clean connection.
-    if require_peer_auth && !frame.verify_signature() {
-        return Err(IoTaskError::InvalidSignature {
-            envelope_id: frame.envelope.id,
-        });
-    }
-    let envelope = frame.envelope;
-
+    resolved: Option<ResolvedInboundIdentity>,
+) -> Result<AckOwed, IoTaskError> {
     // Verify the envelope is addressed to a resolvable local identity. One
     // typed error covers both "never registered" and "registered then
     // removed" recipients.
-    let Some((keypair, inbox_sender)) = resolve(&envelope.to) else {
+    let Some((keypair, inbox_sender)) = resolved else {
         return Err(IoTaskError::Misaddressed {
             envelope_id: envelope.id,
         });
@@ -168,15 +157,9 @@ where
         &envelope.kind,
         MessageKind::Ack { .. } | MessageKind::Response { .. }
     ) {
-        return match inbox_sender.send_connection_ingress(envelope, require_peer_auth) {
-            crate::inbox::AdmissionOutcome::Admitted => Ok(()),
-            crate::inbox::AdmissionOutcome::Dropped { reason } => Err(match reason {
-                DropReason::SessionClosed => IoTaskError::InboxClosed,
-                DropReason::InboxFull => IoTaskError::InboxFull,
-                DropReason::UntrustedSender | DropReason::ClassificationRejected => {
-                    IoTaskError::IngressDropped(reason)
-                }
-            }),
+        return match inbox_sender.send_connection_ingress(envelope.clone(), require_peer_auth) {
+            crate::inbox::AdmissionOutcome::Admitted => Ok(None),
+            crate::inbox::AdmissionOutcome::Dropped { reason } => Err(refusal_for_drop(reason)),
         };
     }
 
@@ -209,37 +192,169 @@ where
         ) => Err(IoTaskError::DurableAdmissionRejected {
             envelope_id: envelope.id,
         }),
-        crate::inbox::IngressDeliveryOutcome::DurablyResolved(_) => {
-            if should_ack(&envelope.kind) {
-                let ack = create_ack(&envelope, &keypair);
-                let frame = EnvelopeFrame {
-                    envelope: ack,
-                    raw: Arc::new(Bytes::new()),
-                };
-                framed.send(frame).await?;
-            }
-            Ok(())
+        crate::inbox::IngressDeliveryOutcome::DurablyResolved(_)
+        | crate::inbox::IngressDeliveryOutcome::VolatileHandedOff => {
+            Ok(should_ack(&envelope.kind).then_some(keypair))
         }
-        crate::inbox::IngressDeliveryOutcome::VolatileHandedOff => {
-            if should_ack(&envelope.kind) {
-                let ack = create_ack(&envelope, &keypair);
-                let frame = EnvelopeFrame {
-                    envelope: ack,
-                    raw: Arc::new(Bytes::new()),
-                };
-                framed.send(frame).await?;
-            }
-            Ok(())
-        }
-        crate::inbox::IngressDeliveryOutcome::Queued => Ok(()),
-        crate::inbox::IngressDeliveryOutcome::Dropped { reason } => Err(match reason {
-            DropReason::SessionClosed => IoTaskError::InboxClosed,
-            DropReason::InboxFull => IoTaskError::InboxFull,
-            DropReason::UntrustedSender | DropReason::ClassificationRejected => {
-                IoTaskError::IngressDropped(reason)
-            }
-        }),
+        crate::inbox::IngressDeliveryOutcome::Queued => Ok(None),
+        crate::inbox::IngressDeliveryOutcome::Dropped { reason } => Err(refusal_for_drop(reason)),
     }
+}
+
+/// Admission on the host acceptor, keeping the connection open while trust
+/// rows are owed.
+///
+/// A member host answers at a placed member's key before the controller has
+/// installed the trust rows of that member's wired peers. The envelope is
+/// first admitted as on any listener, so whatever is taken today is taken at
+/// once. When it is refused and the addressed identity does not hold the
+/// sender's trust row (or no identity has the key), the refusal is not
+/// written while the registry's span is open: the connection waits, and when
+/// the row is in, the envelope is admitted again and answered. When the span
+/// ends first, the first refusal stands, exactly as it would have been
+/// written; the caller's own connection deadline cuts the wait the same way,
+/// with nothing written.
+///
+/// Whether a refused connection waits depends on the span alone. An envelope
+/// for a key no identity has waits exactly like one for an identity that
+/// does not trust its sender, so neither the answer nor its timing says
+/// whether a key exists here. A sender the addressed identity trusts is
+/// never kept: its refusal is written at once. Outside a span nothing waits.
+async fn admit_while_rows_are_owed<R>(
+    registry: &crate::host_acceptor::HostAcceptorIdentityRegistry,
+    envelope: &Envelope,
+    require_peer_auth: bool,
+    observed_tcp_source: Option<SocketAddr>,
+    resolve: &R,
+) -> Result<AckOwed, IoTaskError>
+where
+    R: Fn(&PubKey) -> Option<ResolvedInboundIdentity>,
+{
+    let trusting_recipient = || {
+        resolve(&envelope.to).filter(|(_, inbox_sender)| inbox_sender.trusts_sender(&envelope.from))
+    };
+
+    // Armed before the first read of the trust store, so a row that lands
+    // between a read and the wait still wakes this connection.
+    let wake = registry.rows_wake().notified();
+    tokio::pin!(wake);
+    wake.as_mut().enable();
+
+    let resolved = resolve(&envelope.to);
+    let trusted = resolved
+        .as_ref()
+        .is_some_and(|(_, inbox_sender)| inbox_sender.trusts_sender(&envelope.from));
+    let refusal = match admit_once(envelope, require_peer_auth, observed_tcp_source, resolved).await
+    {
+        Ok(owed) => return Ok(owed),
+        Err(refusal) => refusal,
+    };
+    if trusted {
+        return Err(refusal);
+    }
+
+    let mut kept = None;
+    loop {
+        let Some(span_end) = registry.rows_owed_until() else {
+            return Err(refusal);
+        };
+        if kept.is_none() {
+            kept = Some(registry.keep_connection());
+        }
+        tokio::select! {
+            () = wake.as_mut() => {}
+            () = tokio::time::sleep_until(span_end) => {}
+        }
+        wake.set(registry.rows_wake().notified());
+        wake.as_mut().enable();
+        if let Some(recipient) = trusting_recipient() {
+            return admit_once(
+                envelope,
+                require_peer_auth,
+                observed_tcp_source,
+                Some(recipient),
+            )
+            .await;
+        }
+    }
+}
+
+/// Shared per-connection body, parameterized by recipient-identity
+/// resolution. Order is identical to the pre-demux single-identity handler:
+/// frame read, signature verify, identity gate, inbox admission, ack.
+///
+/// `rows_owed` is the host acceptor's registry on the demux path and `None`
+/// on a single-identity listener, where nothing ever waits.
+async fn handle_connection_inner<S, R>(
+    stream: S,
+    require_peer_auth: bool,
+    observed_tcp_source: Option<SocketAddr>,
+    rows_owed: Option<&crate::host_acceptor::HostAcceptorIdentityRegistry>,
+    resolve: R,
+) -> Result<(), IoTaskError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    R: Fn(&PubKey) -> Option<ResolvedInboundIdentity>,
+{
+    let mut framed = Framed::new(
+        stream,
+        TransportCodec::new(crate::transport::MAX_PAYLOAD_SIZE),
+    );
+    let frame = match framed.next().await {
+        Some(Ok(frame)) => frame,
+        Some(Err(err)) => return Err(IoTaskError::Io(err)),
+        None => {
+            return Err(IoTaskError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed",
+            )));
+        }
+    };
+
+    // Verify signature (when peer auth is enabled), over the frame as
+    // received: a signed field this build does not know is still covered.
+    //
+    // A rejected envelope is a *failed* admission, not successful handling.
+    // Return a typed auth/address fault (mirroring the `IngressDropped` arm
+    // below) so the listener's `Err -> warn` arm records the rejection fact
+    // rather than treating the silent `Ok(())` as a clean connection.
+    if require_peer_auth && !frame.verify_signature() {
+        return Err(IoTaskError::InvalidSignature {
+            envelope_id: frame.envelope.id,
+        });
+    }
+    let envelope = frame.envelope;
+
+    let owed = match rows_owed {
+        Some(registry) => {
+            admit_while_rows_are_owed(
+                registry,
+                &envelope,
+                require_peer_auth,
+                observed_tcp_source,
+                &resolve,
+            )
+            .await
+        }
+        None => {
+            admit_once(
+                &envelope,
+                require_peer_auth,
+                observed_tcp_source,
+                resolve(&envelope.to),
+            )
+            .await
+        }
+    }?;
+    if let Some(keypair) = owed {
+        let ack = create_ack(&envelope, &keypair);
+        let frame = EnvelopeFrame {
+            envelope: ack,
+            raw: Arc::new(Bytes::new()),
+        };
+        framed.send(frame).await?;
+    }
+    Ok(())
 }
 
 /// Determine if we should send an ack for this message kind.
@@ -1548,6 +1663,86 @@ mod tests {
                 .unwrap();
         }
         (registry, owner)
+    }
+
+    /// Inside the rows-owed span, an envelope the addressed identity admits
+    /// without the sender's trust row (a supervisor bridge request, exempt
+    /// from the trust check) is admitted and acknowledged at once: only a
+    /// refusal is held back, never an admission.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn inside_the_span_an_envelope_admitted_without_a_trust_row_is_answered_at_once() {
+        let sender_keypair = make_keypair();
+        let receiver_keypair = make_keypair();
+        let trusted = make_trusted_peers(&make_keypair().public_key());
+        let (inbox, inbox_sender) = classified_inbox_for_trust(&trusted, true);
+        let handoff = spawn_handoff_next_volatile(Arc::new(inbox));
+        let (registry, owner) = demux_registry(&[]);
+        registry
+            .register_identity_owing_rows(
+                &owner,
+                receiver_keypair.public_key(),
+                Arc::new(receiver_keypair.clone()),
+                inbox_sender.clone(),
+            )
+            .unwrap();
+        assert!(registry.rows_owed(), "the registration opened the span");
+        assert!(
+            !inbox_sender.trusts_sender(&sender_keypair.public_key()),
+            "the sender holds no trust row on the addressed identity"
+        );
+        let mut kept = registry.parked_connections();
+        kept.borrow_and_update();
+
+        let envelope = make_signed_envelope(
+            &sender_keypair,
+            receiver_keypair.public_key(),
+            MessageKind::Request {
+                objective_id: None,
+                content_taint: None,
+                intent: meerkat_core::SUPERVISOR_BRIDGE_INTENT.to_string(),
+                params: serde_json::json!({
+                    "command": "bind_member",
+                    "supervisor": {
+                        "name": "mob/__mob_supervisor__",
+                        "peer_id": sender_keypair.public_key().to_peer_id(),
+                        "address": "inproc://mob/__mob_supervisor__"
+                    },
+                    "epoch": 1,
+                    "protocol_version": 1,
+                    "expected_peer_id": "peer-id",
+                    "expected_address": "inproc://peer"
+                }),
+                blocks: None,
+                reply_endpoint: None,
+                handling_mode: None,
+            },
+        );
+        let original_id = envelope.id;
+        let bytes = envelope_to_bytes(&envelope).await;
+        let (client, server) = tokio::io::duplex(4096);
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        tokio::spawn(async move {
+            client_write.write_all(&bytes).await.unwrap();
+        });
+
+        handle_connection_demux(server, &registry)
+            .await
+            .expect("the exempt request is admitted inside the span");
+        let ack = read_one_envelope(&mut client_read)
+            .await
+            .expect("the exempt request is acknowledged");
+        assert!(matches!(
+            ack.kind,
+            MessageKind::Ack {
+                in_reply_to,
+            } if in_reply_to == original_id
+        ));
+        handoff.await.expect("volatile handoff task");
+        assert!(
+            !kept.has_changed().unwrap(),
+            "an admitted envelope's connection is never kept"
+        );
     }
 
     /// §11 demux row: an envelope addressed to member B lands in B's inbox

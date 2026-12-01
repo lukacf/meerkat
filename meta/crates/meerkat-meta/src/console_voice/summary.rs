@@ -10,6 +10,10 @@ use meerkat_core::types::{AssistantBlock, Message, SystemMessage, UserMessage};
 pub(crate) enum SummaryError {
     InvalidBudget,
     Encoding,
+    /// The provider client refused the request before it was sent: its
+    /// replay projection failed, which is also where a client that routes
+    /// each request (a Copilot account's model route) prepares that route.
+    Preparation,
     Provider,
     NonTextOutput,
     /// The provider stopped before a finished summary, for the stop reason
@@ -42,7 +46,7 @@ pub(crate) async fn summarize_context(
     max_output_bytes: usize,
 ) -> Result<String, SummaryError> {
     let request = summary_request(client.provider(), model, messages, max_output_bytes)?;
-    collect_summary(client, &request, max_output_bytes).await
+    collect_summary(client, request, max_output_bytes).await
 }
 
 fn summary_request(
@@ -90,16 +94,36 @@ fn summary_request(
     Ok(request)
 }
 
+/// Send the summary request the way a turn sends its own: projected by the
+/// client, then dispatched in its prepared form. The projection is where a
+/// client binds a request to the route it will travel (a Copilot account
+/// resolves the model's endpoint there and refuses a request that carries no
+/// such witness), so `LlmClient::stream` on the bare request is not a
+/// substitute: it reaches every provider except the ones that route per
+/// request. The request commits no transcript message, so it is the agent's
+/// own work whatever its messages are.
 async fn collect_summary(
     client: &dyn LlmClient,
-    request: &LlmRequest,
+    request: LlmRequest,
     max_output_bytes: usize,
 ) -> Result<String, SummaryError> {
-    let mut stream = client.stream(request);
+    let projection = client
+        .project_replay_request(&request.messages)
+        .map_err(|error| {
+            tracing::warn!(%error, "console voice context summary request could not be prepared");
+            SummaryError::Preparation
+        })?;
+    let prepared = meerkat_llm_core::PreparedLlmRequest::from_projection(request, projection)
+        .agent_initiated();
+    let mut stream = client.stream_prepared(&prepared);
     let mut text = String::new();
     let mut completed = false;
     while let Some(event) = stream.next().await {
-        match event.map_err(|_| SummaryError::Provider)? {
+        let event = event.map_err(|error| {
+            tracing::warn!(%error, "console voice context summary stream failed");
+            SummaryError::Provider
+        })?;
+        match event {
             LlmEvent::TextDelta { delta, .. } => {
                 append_bounded(&mut text, &delta, max_output_bytes)?;
             }
@@ -125,7 +149,10 @@ async fn collect_summary(
                     LlmDoneOutcome::Success { stop_reason, .. } => {
                         return Err(SummaryError::Incomplete(stop_reason));
                     }
-                    LlmDoneOutcome::Error { .. } => return Err(SummaryError::Provider),
+                    LlmDoneOutcome::Error { error } => {
+                        tracing::warn!(%error, "console voice context summary ended in a provider error");
+                        return Err(SummaryError::Provider);
+                    }
                 }
                 break;
             }
@@ -288,6 +315,13 @@ mod tests {
             Box::pin(futures::stream::iter(events.into_iter().map(Ok)))
         }
 
+        fn project_replay_messages(
+            &self,
+            messages: &[Message],
+        ) -> Result<Vec<Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
         fn provider(&self) -> meerkat_core::Provider {
             meerkat_core::Provider::Other
         }
@@ -295,6 +329,132 @@ mod tests {
         async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
             Ok(())
         }
+    }
+
+    /// A client that routes each request, as a Copilot account's client
+    /// does: its projection binds the request to a route, the prepared
+    /// dispatch requires that witness, and the bare `stream` refuses.
+    struct RoutedClient {
+        events: Mutex<Vec<LlmEvent>>,
+        prepared: Mutex<Vec<(bool, meerkat_core::HttpRequestInitiator, usize)>>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct RouteWitness(u64);
+
+    impl RoutedClient {
+        fn new(events: Vec<LlmEvent>) -> Self {
+            Self {
+                events: Mutex::new(events),
+                prepared: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn missing_route() -> meerkat_client::LlmError {
+            meerkat_client::LlmError::InvalidRequest {
+                message: "routed requests require request-scoped route preparation".to_string(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmClient for RoutedClient {
+        fn stream<'a>(&'a self, _request: &'a LlmRequest) -> meerkat_client::types::LlmStream<'a> {
+            Box::pin(futures::stream::once(async { Err(Self::missing_route()) }))
+        }
+
+        fn project_replay_request(
+            &self,
+            messages: &[Message],
+        ) -> Result<meerkat_llm_core::LlmReplayProjection, meerkat_client::LlmError> {
+            Ok(
+                meerkat_llm_core::LlmReplayProjection::new(messages.to_vec()).with_route_witness(
+                    meerkat_llm_core::LlmRequestRouteWitness::new(RouteWitness(7)),
+                ),
+            )
+        }
+
+        fn stream_prepared<'a>(
+            &'a self,
+            request: &'a meerkat_llm_core::PreparedLlmRequest,
+        ) -> meerkat_client::types::LlmStream<'a> {
+            let routed = request.route_witness::<RouteWitness>() == Some(&RouteWitness(7));
+            self.prepared.lock().expect("prepared").push((
+                routed,
+                request.initiator(),
+                request.request().messages.len(),
+            ));
+            if !routed {
+                return Box::pin(futures::stream::once(async { Err(Self::missing_route()) }));
+            }
+            let events = std::mem::take(&mut *self.events.lock().expect("events"));
+            Box::pin(futures::stream::iter(events.into_iter().map(Ok)))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::Other
+        }
+
+        async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+            Ok(())
+        }
+    }
+
+    /// The summary reaches a client that routes each request (a Copilot
+    /// account): it is projected by the client and dispatched in its
+    /// prepared form with the route witness, as the agent's own request.
+    /// Sent through the bare `stream`, the request was refused with "requires
+    /// request-scoped route preparation" and every Copilot-backed voice
+    /// session started without its history.
+    #[tokio::test]
+    async fn summary_is_dispatched_through_the_clients_prepared_route() {
+        let client = RoutedClient::new(vec![
+            delta("Deadline: Friday."),
+            done(meerkat_core::StopReason::EndTurn),
+        ]);
+        let source = vec![Message::User(UserMessage::text("The deadline is Friday."))];
+        assert_eq!(
+            summarize_context(&client, "test-summary-model", &source, 1024).await,
+            Ok("Deadline: Friday.".to_string())
+        );
+        assert_eq!(
+            *client.prepared.lock().expect("prepared"),
+            vec![(true, meerkat_core::HttpRequestInitiator::Agent, 2)],
+            "one prepared dispatch, with the route witness, as agent work, carrying the \
+             instructions and the quoted transcript"
+        );
+    }
+
+    /// A client whose projection refuses the request fails the summary as a
+    /// preparation failure, before anything is sent.
+    #[tokio::test]
+    async fn a_refused_projection_is_a_preparation_failure() {
+        struct UnprojectedClient;
+
+        #[async_trait]
+        impl LlmClient for UnprojectedClient {
+            fn stream<'a>(
+                &'a self,
+                _request: &'a LlmRequest,
+            ) -> meerkat_client::types::LlmStream<'a> {
+                Box::pin(futures::stream::once(async {
+                    Ok(done(meerkat_core::StopReason::EndTurn))
+                }))
+            }
+
+            fn provider(&self) -> meerkat_core::Provider {
+                meerkat_core::Provider::Other
+            }
+
+            async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+                Ok(())
+            }
+        }
+
+        assert_eq!(
+            summarize_context(&UnprojectedClient, "test-summary-model", &[], 1024).await,
+            Err(SummaryError::Preparation)
+        );
     }
 
     fn delta(text: &str) -> LlmEvent {

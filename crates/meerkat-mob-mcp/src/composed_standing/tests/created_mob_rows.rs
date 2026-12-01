@@ -685,3 +685,112 @@ async fn a_named_member_reads_the_same_after_its_mob_was_unloaded_and_loaded_aga
     );
     destroy_all(&state).await;
 }
+
+/// What a roster row holds that a store's journal holds too, in one
+/// order, for comparing a cold row with a loaded one.
+type RosterFacts = (
+    AgentIdentity,
+    meerkat_mob::Generation,
+    ProfileName,
+    std::collections::BTreeMap<String, String>,
+    Option<AgentIdentity>,
+    Option<meerkat_core::ForkBuildSource>,
+    Option<SessionId>,
+);
+
+/// THE STORED ROSTER OF A MOB THAT IS NOT LOADED IS READ WITHOUT LOADING
+/// IT (`MobMcpState::stored_members`). While the mob is loaded there is no
+/// dormant store to read and the read answers nothing: a loaded mob's
+/// roster is its handle's. Once the mob is not loaded the read answers its
+/// members as the journal holds them, and each cold row holds the facts
+/// the loaded roster's entry held: identity, generation, role, labels,
+/// spawner, fork source and session. The read loads nothing: the mob and
+/// the mob below are still not loaded after it, and the set holds no
+/// handle of either. An id the set does not know answers nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stored_roster_of_a_mob_that_is_not_loaded_is_read_without_loading_it() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let (launch, helper) =
+        planner_owning_a_quiet_helper(&state, "stored-roster", "stored-roster-helper").await;
+    let loaded: Vec<RosterFacts> = state
+        .handle_for(&launch)
+        .await
+        .expect("the launch's handle")
+        .list_all_members()
+        .await
+        .iter()
+        .map(|entry| {
+            (
+                entry.agent_identity.clone(),
+                entry.generation,
+                entry.role.clone(),
+                entry.labels.clone(),
+                entry.spawned_by.clone(),
+                entry.fork_source.clone(),
+                entry.bridge_session_id().cloned(),
+            )
+        })
+        .collect();
+    assert_eq!(loaded.len(), 1, "the planner alone: {loaded:?}");
+    assert_eq!(
+        state
+            .stored_members(&launch)
+            .await
+            .expect("the read is the console owner's"),
+        None,
+        "a loaded mob has no dormant store to read"
+    );
+
+    unload(&state, &[&launch, &helper]).await;
+    let stored = state
+        .stored_members(&launch)
+        .await
+        .expect("the read is the console owner's")
+        .expect("the stored roster of a mob that is not loaded");
+    println!("ROW the stored roster of a mob that is not loaded: {stored:?}");
+    let cold: Vec<RosterFacts> = stored
+        .iter()
+        .map(|member| {
+            (
+                member.agent_identity.clone(),
+                member.generation,
+                member.role.clone(),
+                member.labels.clone(),
+                member.spawned_by.clone(),
+                member.fork_source.clone(),
+                member.bridge_session_id.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(cold, loaded, "a cold row holds the loaded entry's facts");
+    assert!(
+        stored.iter().all(|member| !member.retirement_started),
+        "no retirement of the planner was begun: {stored:?}"
+    );
+
+    // Nothing was loaded for it, and no actor was built.
+    assert!(
+        not_loaded(&state, &launch).await,
+        "reading the stored roster loaded the mob"
+    );
+    assert!(
+        not_loaded(&state, &helper).await,
+        "reading the stored roster loaded the mob below"
+    );
+    let handles = state.mob_handles_snapshot().await.unwrap_or_default();
+    assert!(
+        handles
+            .iter()
+            .all(|(mob_id, _)| *mob_id != launch && *mob_id != helper),
+        "reading the stored roster built an actor"
+    );
+    assert_eq!(
+        state
+            .stored_members(&MobId::from("stored-roster-no-such-mob"))
+            .await
+            .expect("the read is the console owner's"),
+        None
+    );
+    destroy_all(&state).await;
+}

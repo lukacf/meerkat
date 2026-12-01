@@ -251,6 +251,49 @@ pub enum StoredMobCreation {
     PredatesCreationRecords,
 }
 
+/// One member of a mob's roster as the mob's journal holds it, read with
+/// no running mob ([`MobStorage::stored_roster`]): a COLD row.
+///
+/// It holds what the member's seat rows recorded, as the roster of a
+/// running mob projects them: who the member is, which incarnation, the
+/// role it was seated under, its labels, who spawned it, what it was
+/// forked from, and its session. It is as of the last event the journal
+/// committed.
+///
+/// What a cold row CANNOT hold, so that it is not read as a loaded mob's
+/// roster entry: the member's status (whether it is running, retiring or
+/// broken is the running mob's fact, held by its machine and its
+/// runtime, and a store has none); whether the member is materialized in
+/// a process; and the role its session was last BUILT under, which
+/// differs from `role` after a role migration until the session's next
+/// build (a running mob reads that from the build, a store only from the
+/// seat row). A caller that needs one of those loads the mob.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct StoredRosterMember {
+    /// The member's identity.
+    pub agent_identity: crate::AgentIdentity,
+    /// The generation of the incarnation the journal holds seated.
+    pub generation: crate::Generation,
+    /// The profile the member was seated under (its spawn role).
+    pub role: crate::ProfileName,
+    /// The member's labels, as a loaded roster's entry carries them.
+    pub labels: BTreeMap<String, String>,
+    /// The member whose own turn created this one, when one did.
+    pub spawned_by: Option<crate::AgentIdentity>,
+    /// The member and session this member was forked from, for a
+    /// fork-derived member.
+    pub fork_source: Option<meerkat_core::ForkBuildSource>,
+    /// The member's bridge session, when it has one.
+    pub bridge_session_id: Option<meerkat_core::SessionId>,
+    /// Whether the journal holds a retirement-started row for this
+    /// identity at this generation. A stored fact, not a status: such a
+    /// member is retiring, or has ended and its retired row is not written
+    /// yet, and the journal cannot say which. A running mob shows the
+    /// first as retiring and no longer lists the second.
+    pub retirement_started: bool,
+}
+
 /// Storage bundle for a mob.
 ///
 /// Contains both the mob event store (structural state) and session
@@ -753,6 +796,21 @@ impl MobStorage {
             }
         }
         Ok(members)
+    }
+
+    /// The roster this store's journal holds, read from the stored events
+    /// without building a runtime: one [`StoredRosterMember`] for each
+    /// member the journal holds seated at its last committed event, in the
+    /// order of their identities. One read of the stored events, projected
+    /// as a running mob projects its roster; no actor is built, no member
+    /// is restored and nothing is written.
+    ///
+    /// These are cold rows: see [`StoredRosterMember`] for what they
+    /// cannot hold (a member's status, whether it is materialized, the
+    /// role its session was last built under).
+    pub async fn stored_roster(&self) -> Result<Vec<StoredRosterMember>, MobError> {
+        let events = self.events.replay_all().await?;
+        Ok(crate::roster::Roster::stored_members(&events))
     }
 
     /// Read the member binding history of the persistent mob store at

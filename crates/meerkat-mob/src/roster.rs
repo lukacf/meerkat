@@ -319,6 +319,40 @@ impl Roster {
         roster
     }
 
+    /// The members a journal holds seated at its last event, as cold rows
+    /// ([`crate::StoredRosterMember`]): the entries of the roster these
+    /// events project, in the order of their identities, each with whether
+    /// the journal holds a retirement-started row for its identity at its
+    /// generation. A retirement-started row of an earlier incarnation says
+    /// nothing of the one seated now.
+    pub(crate) fn stored_members(events: &[MobEvent]) -> Vec<crate::StoredRosterMember> {
+        let roster = Self::project(events);
+        let retiring: Vec<(&AgentIdentity, Generation)> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                MobEventKind::MemberRetirementStarted {
+                    agent_identity,
+                    generation,
+                    ..
+                } => Some((agent_identity, *generation)),
+                _ => None,
+            })
+            .collect();
+        roster
+            .list_all()
+            .map(|entry| crate::StoredRosterMember {
+                agent_identity: entry.agent_identity.clone(),
+                generation: entry.generation,
+                role: entry.role.clone(),
+                labels: entry.labels.clone(),
+                spawned_by: entry.spawned_by.clone(),
+                fork_source: entry.fork_source.clone(),
+                bridge_session_id: entry.member_ref.bridge_session_id().cloned(),
+                retirement_started: retiring.contains(&(&entry.agent_identity, entry.generation)),
+            })
+            .collect()
+    }
+
     /// Apply a single event to update roster state.
     pub fn apply(&mut self, event: &MobEvent) {
         match &event.kind {
@@ -2115,6 +2149,74 @@ mod tests {
         let roster = Roster::new();
         let sid = session_id();
         assert!(roster.find_by_bridge_session_id(&sid).is_none());
+    }
+
+    /// THE COLD ROWS OF A JOURNAL. The members a journal holds seated are
+    /// the entries its events project, each with the facts of its seat row
+    /// (identity, generation, role, labels, session), in the order of the
+    /// identities. A retirement-started row marks exactly its member, and
+    /// leaves the row in place: the journal cannot say whether that member
+    /// is still retiring or has ended. The retired row removes the member.
+    #[test]
+    fn the_stored_members_of_a_journal_carry_the_retirement_the_journal_holds() {
+        let kept = session_id();
+        let leaving = session_id();
+        let labels = BTreeMap::from([("team".to_string(), "blue".to_string())]);
+        let seat = |name: &str, session: &SessionId, labels: BTreeMap<String, String>| {
+            spawned_kind(
+                name,
+                "worker",
+                MobRuntimeMode::TurnDriven,
+                MemberRef::from_bridge_session_id(session.clone()),
+                labels,
+            )
+        };
+        let seated = vec![
+            make_event(1, seat("kept", &kept, labels.clone())),
+            make_event(2, seat("leaving", &leaving, BTreeMap::new())),
+        ];
+        let rows = Roster::stored_members(&seated);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].agent_identity, AgentIdentity::from("kept"));
+        assert_eq!(rows[0].generation, Generation::INITIAL);
+        assert_eq!(rows[0].role, ProfileName::from("worker"));
+        assert_eq!(rows[0].labels, labels);
+        assert_eq!(rows[0].spawned_by, None);
+        assert_eq!(rows[0].fork_source, None);
+        assert_eq!(rows[0].bridge_session_id, Some(kept.clone()));
+        assert_eq!(rows[1].agent_identity, AgentIdentity::from("leaving"));
+        assert_eq!(rows[1].bridge_session_id, Some(leaving.clone()));
+        assert!(rows.iter().all(|row| !row.retirement_started), "{rows:?}");
+
+        let mut retiring = seated;
+        retiring.push(make_event(
+            3,
+            MobEventKind::MemberRetirementStarted {
+                agent_identity: AgentIdentity::from("leaving"),
+                agent_runtime_id: AgentRuntimeId::initial(AgentIdentity::from("leaving")),
+                generation: Generation::INITIAL,
+                role: ProfileName::from("worker"),
+                releasing: None,
+                session_id: Some(leaving),
+                retiring_peer_endpoint: None,
+                preserve_machine_topology: false,
+                rotation: None,
+                cause: None,
+            },
+        ));
+        let rows = Roster::stored_members(&retiring);
+        let started: Vec<(&str, bool)> = rows
+            .iter()
+            .map(|row| (row.agent_identity.as_str(), row.retirement_started))
+            .collect();
+        assert_eq!(started, vec![("kept", false), ("leaving", true)]);
+
+        let mut retired = retiring;
+        retired.push(make_event(4, retired_kind("leaving", "worker")));
+        let rows = Roster::stored_members(&retired);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].agent_identity, AgentIdentity::from("kept"));
+        assert!(!rows[0].retirement_started);
     }
 
     #[test]

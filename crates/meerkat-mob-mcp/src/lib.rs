@@ -10055,6 +10055,58 @@ impl MobMcpState {
         }
     }
 
+    /// The members of the mob `mob_id`, a mob this state knows and that is
+    /// not loaded (its store is dormant), as the mob's journal holds them
+    /// ([`meerkat_mob::StoredRosterMember`]): read without loading the mob,
+    /// by one open of that one store (`open_dormant_store_judged`, the open
+    /// [`Self::unloaded_mob_member`] makes). No actor is built, no member
+    /// is restored, no other store is opened, the mob stays not loaded, and
+    /// nothing is kept of the read.
+    ///
+    /// The rows are COLD: each holds the identity, generation, spawn role,
+    /// labels, spawner, fork source and session its seat rows recorded, as
+    /// of the journal's last committed event, and none holds what only a
+    /// running mob knows (a member's status, whether it is materialized,
+    /// the role its session was last built under after a role migration).
+    /// The labels are the ones a loaded roster's entries carry, and nothing
+    /// more. For a host that judges, for a mob it does not load, which of
+    /// the mob's members one of its callers is shown.
+    ///
+    /// `None` when nothing may be read for it, as for
+    /// [`Self::unloaded_mob_member`]: no dormant store is known under the
+    /// id (a managed mob answers through its handle; a mob whose idle
+    /// unload is admitted and not answered yet, a quarantined store, one
+    /// whose load is in flight and the declared default store are not
+    /// read), or the store cannot be opened or holds another mob than its
+    /// file is filed under. A journal that cannot be read is an error,
+    /// never an empty roster.
+    ///
+    /// Needs the console owner (`List`), as [`Self::unloaded_mob_member`]
+    /// does.
+    pub async fn stored_members(
+        &self,
+        mob_id: &MobId,
+    ) -> Result<Option<Vec<meerkat_mob::StoredRosterMember>>, MobError> {
+        self.require_console_owner(ControlScope::List)?;
+        self.ensure_restored().await?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = mob_id;
+            Ok(None)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(path) = self.hosted.read().await.dormant_store_of(mob_id) else {
+                return Ok(None);
+            };
+            let _admission = self.admit("stored members read")?;
+            let Some(storage) = self.open_dormant_store_judged(&path).await else {
+                return Ok(None);
+            };
+            storage.stored_roster().await.map(Some)
+        }
+    }
+
     /// Operator release of a held child mob whose owner never resolves: tear
     /// it down without activation, through the same admitted destroy as an
     /// archived owner. An explicit operator decision; restore never does

@@ -4,7 +4,7 @@ description: "TypeScript SDK for Meta with type-safe contracts, parity tests, an
 icon: "js"
 ---
 
-*Mirrored from Meerkat Meta main at [0c705d060915](https://github.com/lukacf/meerkat/commit/0c705d0609159b4a4c20a9e5ed124a7605dde97a) on 2026-11-30; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [7cf477f36c40](https://github.com/lukacf/meerkat/commit/7cf477f36c4099b2c512951f21a13bf19d7c430f) on 2026-12-01; Meta version 0.9.19 at that commit.*
 
 The TypeScript SDK (`@rkat/meta-sdk`) provides type-safe access to the Meta JSON-RPC gateway from Node.js.
 
@@ -430,10 +430,14 @@ under [`meta/decisions/decide`](/meta/api/rpc#meta%2Fdecisions%2Fdecide).
 `MetaRuntime.onDecisionNotice(handler)` receives each `meta/decisions/notice`.
 With the released **Meta 0.9.19** gateway and SDK, register the handler before
 calling `decisionsList`. As it serves the list, the gateway writes one `held`
-notice for each open decision of the page this connection has not noticed yet;
+notice for each open decision of the page this connection has not noticed yet
+(a decision that waits for a person and that the stdio operator may decide
+gets a `presented` notice instead, also where it was noticed `held` before:
+see [Notices on the stdio gateway](/meta/api/rpc#notices-on-the-stdio-gateway));
 registering the handler alone does not report new questions. Register the
 handler before the first list on a connection: a `held` notice that arrives
-while no handler is set is not sent again on that connection; a list on a new
+while no handler is set is not sent again on that connection, and neither is
+a `presented` notice once its presentation is recorded; a list on a new
 connection notices the decision again.
 
 In the **development version**, the gateway writes a notice when a decision opens, once when the connection

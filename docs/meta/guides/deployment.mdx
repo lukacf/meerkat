@@ -4,7 +4,7 @@ description: "Why the gateways bind loopback, how to publish them behind a rever
 icon: "server"
 ---
 
-*Mirrored from Meerkat Meta main at [0c705d060915](https://github.com/lukacf/meerkat/commit/0c705d0609159b4a4c20a9e5ed124a7605dde97a) on 2026-11-30; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [7cf477f36c40](https://github.com/lukacf/meerkat/commit/7cf477f36c4099b2c512951f21a13bf19d7c430f) on 2026-12-01; Meta version 0.9.19 at that commit.*
 
 Both bundled gateways, the console/admin `meta_gateway` and the SDK-facing
 `rpc_gateway`, bind `127.0.0.1` on an ephemeral port unless the launch selects
@@ -307,6 +307,20 @@ including every SQLite database and its adjacent `-wal` and `-shm` files if
 present. Restore them together from the same copy. A clean shutdown does not
 guarantee that all committed data has moved from the write-ahead log into the
 main database file.
+
+A database and the `-wal` and `-shm` files that SQLite keeps beside it (its
+write-ahead log and that log's index) are one store, and a mob's store is
+such a database too. Put back exactly the set of files the copy holds for a
+database, and where the copy holds no `-wal` or `-shm` file for it, remove
+the ones the store you replace left beside it. A database file put beside
+the log files of the store it replaces is read together with those log
+files: a reader gets the pages that log holds in place of the same pages of
+the file you restored, or an error where the two do not fit. When the last
+connection to such a store closes, and it was opened for writing, SQLite
+copies those pages into the file you restored, sets the file's length from
+the log and removes the log. From then on the file itself is changed, and
+the right log files no longer repair it: restore the set from the copy
+again.
 
 A successful restart is not proof that the backup is complete. After a clean
 SDK shutdown of `rpc_gateway` 0.9.15, a copy without the SQLite side files

@@ -54,7 +54,7 @@ pub use job_cancel_tool::ShellJobCancelTool;
 pub use job_manager::{
     CancelJobDisposition, DurableShellJobRuntime, JobManager, MonitorRerunAdmission,
     MonitorRerunAnswer, MonitorStartOptions, SessionShellJobsEnd, ShellJobDeliveryProjector,
-    end_session_shell_jobs,
+    end_session_shell_jobs, session_shell_jobs_not_ended,
 };
 pub use job_status_tool::ShellJobStatusTool;
 pub use jobs_list_tool::ShellJobsListTool;

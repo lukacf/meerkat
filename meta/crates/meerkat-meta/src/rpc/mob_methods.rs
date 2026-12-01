@@ -2175,6 +2175,27 @@ pub(super) async fn handle_cross_mob_send(
         (Some(from), Some(remote), Some(mob), Some(content))
             if !from.is_empty() && !remote.is_empty() && !mob.is_empty() =>
         {
+            // A member of a same-process peer that the send reaches through
+            // its raw door takes an image only when its model does, as a
+            // direct send to it is judged (`meta/send_message`), and is
+            // refused in the same words. The sender is judged first: a
+            // request the send refuses for its sending member gets that
+            // refusal from the send, and nothing about the remote member.
+            if let Some(refusal) = local_mob
+                .raw_door_content_refusal(from, identity_runtime, remote, mob, &content)
+                .await
+            {
+                return JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32602,
+                        message: refusal.to_string(),
+                        data: None,
+                    }),
+                };
+            }
             let owned_from = from.to_string();
             let owned_remote = remote.to_string();
             let owned_mob = mob.to_string();

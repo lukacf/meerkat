@@ -54,6 +54,7 @@ import type {
   TranscriptRewriteReason,
   TranscriptRewriteSelection,
   TurnOptions,
+  WireNoActionRecord,
 } from "./types.js";
 import type { MeerkatClient } from "./client.js";
 import type {
@@ -160,6 +161,27 @@ export class Session {
       | { idempotencyKey: string; inputId?: never },
   ): Promise<RecallInputResult> {
     return this._client._recallInput(this._id, selector);
+  }
+
+  /**
+   * Read this session's record of a run that ended by declaring no action.
+   * The answer is the record, with the id of its run (`run_id`) beside the
+   * declared `reason`, or `null`. With `runId` given, the record is answered
+   * only if it is that run's; another run's record is never answered in its
+   * place. Without it, the answer is the one record the session's stored
+   * document holds, and its `run_id` says which run that is: compare it
+   * with the run you mean (a run's id is on its `run_started` event,
+   * `identity.run_id`). A later run that stored nothing is not in that
+   * document, so the record can name an earlier run than the session's
+   * newest. `null` means that nothing is on record for the question asked:
+   * the run did not declare, or the session holds no record for that run;
+   * the answer does not tell the two apart. `reason` is the word the server
+   * sent, unchanged: one of `NO_ACTION_REASONS`, or a word a later server
+   * added. The record shows the session's stored document; it does not say
+   * who wrote it.
+   */
+  async noActionRecord(options?: { runId?: string }): Promise<WireNoActionRecord | null> {
+    return this._client.noActionRecord(this._id, options);
   }
 
   /**
@@ -457,6 +479,17 @@ export class DeferredSession {
       | { idempotencyKey: string; inputId?: never },
   ): Promise<RecallInputResult> {
     return this._client._recallInput(this._id, selector);
+  }
+
+  /**
+   * Read this session's record of a run that ended by declaring no action.
+   * The answer is the record, with the id of its run (`run_id`) beside the
+   * declared `reason`, or `null` when nothing is on record for the question
+   * asked. A session whose first turn has not run holds no record and
+   * answers `null`. See `Session.noActionRecord`.
+   */
+  async noActionRecord(options?: { runId?: string }): Promise<WireNoActionRecord | null> {
+    return this._client.noActionRecord(this._id, options);
   }
 
   /**

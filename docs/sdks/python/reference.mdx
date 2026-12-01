@@ -256,6 +256,48 @@ the call raises `MeerkatError` with the code `"-32601"`; the method does not
 read the server's contract version or capabilities first, and the refused
 call changes nothing.
 
+### `no_action_record`
+
+```python
+record = await session.no_action_record()
+record = await session.no_action_record(run_id=run_id)
+record = await client.no_action_record(session_id, run_id=run_id)
+```
+
+Reads the session's record of a run that ended by declaring no action
+(`session/no_action_record`; see the
+[`no_action` tool](/reference/builtin-tools)). Returns a
+`WireNoActionRecord`, with the id of its run (`run_id`) beside the declared
+`reason`, or `None`. `DeferredSession` has the same method; a session whose
+first turn has not run answers `None`.
+
+- With `run_id` given, the record is returned only if it is that run's.
+  Another run's record is never returned in its place.
+- Without `run_id`, the record is the one the session's stored document
+  holds, and its `run_id` says which run that is. Compare it with the run
+  you mean (a run's id is `identity.run_id` on its `run_started` event)
+  before you read the reason as that run's.
+- `None` means nothing is on record for the question asked: the run did not
+  declare, or the session holds no record for that run. The answer does not
+  tell the two apart.
+- `reason` is the word the server sent, unchanged. `NO_ACTION_REASONS` lists
+  the words this SDK knows (`nothing_to_do`, `already_done`,
+  `not_addressed_to_me`, `waiting_on_another`, `superseded`) and
+  `is_known_no_action_reason(reason)` tests for them. The list can grow: a
+  word outside it is returned as it is and raises nothing.
+
+The record is the record of one run and is answered while that run is the
+last thing the session's stored transcript holds; anything stored after it
+ends the answer. Two limits: a later run that stored nothing is not in the
+stored document, so the read still answers the earlier run's record, under
+the earlier run's id (and `None` when asked with the later run's id); and
+the record shows the session's stored document, not who wrote it. A `record`
+the SDK cannot read (no `run_id`, or a `reason` that is not a string) raises
+`MeerkatError` with the code `INVALID_RESPONSE` and is never returned as
+`None`. An unknown session is refused as any other read of it, and a server
+that does not serve the method answers method not found (`MeerkatError` with
+the code `"-32601"`).
+
 ### `compact`
 
 ```python

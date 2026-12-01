@@ -80,7 +80,8 @@ The package exports more than the core session lifecycle. The `MeerkatClient` al
 - blob/skill helpers: `getBlob`, `listSkills`
 - runtime host helpers: `getRuntimeHostInfo`, `getRuntimeHostCapabilities`,
   `getRuntimeHostHealth`
-- transcript and recovery helpers: `inputState`, `exportSessionAtif`, revision
+- transcript and recovery helpers: `inputState`, `noActionRecord`,
+  `exportSessionAtif`, revision
   read/list, fork-at/fork-replace, rewrite, system-prompt update, and restore
 - WorkGraph observability: item/ready/event listing, snapshot, goal status,
   and attention listing
@@ -218,9 +219,46 @@ The `Session` methods are thin conveniences over canonical runtime calls:
 - `await session.interrupt()`
 - `await session.stopRun(runId, reason)`
 - `await session.recallInput({ inputId })` / `await session.recallInput({ idempotencyKey })` (from 0.9.15)
+- `await session.noActionRecord()` / `await session.noActionRecord({ runId })`
 - `await session.compact()`
 - `await session.invokeSkill(...)`
 - `await session.subscribeEvents()`
+
+`noActionRecord` reads the session's record of a run that ended by declaring
+no action (`session/no_action_record`; see the
+[`no_action` tool](/reference/builtin-tools)). It resolves to a
+`WireNoActionRecord`, with the id of its run (`run_id`) beside the declared
+`reason`, or to `null`. `client.noActionRecord(sessionId, { runId })` reads
+the same by session id, and `DeferredSession` has the same method; a session
+whose first turn has not run answers `null`.
+
+- With `runId` given, the record is returned only if it is that run's.
+  Another run's record is never returned in its place.
+- Without `runId`, the record is the one the session's stored document
+  holds, and its `run_id` says which run that is. Compare it with the run
+  you mean (a run's id is `identity.run_id` on its `run_started` event)
+  before you read the reason as that run's.
+- `null` means nothing is on record for the question asked: the run did not
+  declare, or the session holds no record for that run. The answer does not
+  tell the two apart.
+- `reason` is the word the server sent, unchanged. `NO_ACTION_REASONS` lists
+  the words this SDK knows (`nothing_to_do`, `already_done`,
+  `not_addressed_to_me`, `waiting_on_another`, `superseded`) and
+  `isKnownNoActionReason(reason)` narrows to them (`KnownNoActionReason`).
+  The list can grow: a word outside it is returned as it is and rejects
+  nothing.
+
+The record is the record of one run and is answered while that run is the
+last thing the session's stored transcript holds; anything stored after it
+ends the answer. Two limits: a later run that stored nothing is not in the
+stored document, so the read still answers the earlier run's record, under
+the earlier run's id (and `null` when asked with the later run's id); and
+the record shows the session's stored document, not who wrote it. A `record`
+the SDK cannot read (no `run_id`, or a `reason` that is not a string)
+rejects with `MeerkatError` code `INVALID_RESPONSE` and is never returned as
+`null`. An unknown session is refused as any other read of it, and a server
+that does not serve the method answers method not found (`MeerkatError` with
+the code `"-32601"`).
 
 ### DeferredSession
 

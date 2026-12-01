@@ -235,6 +235,7 @@ import type {
   ListSessionTranscriptRevisionsParams as RpcListSessionTranscriptRevisionsParams,
   SessionInputStateParams as RpcSessionInputStateParams,
   SessionInputStateResult as RpcSessionInputStateResult,
+  SessionNoActionRecordParams as RpcSessionNoActionRecordParams,
   ListSessionsParams as RpcListSessionsParams,
   ListSessionsResult as RpcListSessionsResult,
   ListToolGrantsParams as RpcListToolGrantsParams,
@@ -467,6 +468,7 @@ import {
 import { EventStream, AsyncQueue } from "./streaming.js";
 import { parseUsage } from "./events.js";
 import { parseReasoningEffortReport } from "./reasoning-effort.js";
+import { parseNoActionRecord } from "./no-action.js";
 import type { RealtimeMessageOrigin } from "./events.js";
 import { EventSubscription, type SubscriptionEvent, type SubscriptionItem } from "./subscription.js";
 import type {
@@ -570,6 +572,7 @@ import type {
   ToolCallRequester,
   Usage,
   ReadyWorkFilter,
+  WireNoActionRecord,
   WorkGraphEventFilter,
   WorkGraphIdParams,
   WorkGraphItemLookupOptions,
@@ -1947,6 +1950,44 @@ export class MeerkatClient {
     };
     const result = await this.request("session/input_status", params);
     return (result.state as Record<string, unknown> | undefined) ?? null;
+  }
+
+  /**
+   * Read the session's record of a run that ended by declaring no action.
+   *
+   * The answer is the record, with the id of its run (`run_id`) beside the
+   * declared `reason`, or `null`. With `runId` given, the record is answered
+   * only if it is that run's; another run's record is never answered in its
+   * place. Without it, the answer is the one record the session's stored
+   * document holds, and its `run_id` says which run that is: compare it
+   * with the run you mean. A later run that stored nothing is not in that
+   * document, so the record can name an earlier run than the session's
+   * newest.
+   *
+   * `null` means that nothing is on record for the question asked: the run
+   * did not declare, or the session holds no record for that run. The
+   * answer does not tell the two apart. A session whose first turn has not
+   * run answers `null`; an unknown session is refused as any other read of
+   * it.
+   *
+   * `reason` is the word the server sent, unchanged. The words this SDK
+   * knows are `NO_ACTION_REASONS` (`isKnownNoActionReason` narrows to
+   * them); a word outside them is a reason a later server added, not an
+   * error. The record shows the session's stored document; it does not say
+   * who wrote it.
+   */
+  async noActionRecord(
+    sessionId: string,
+    options?: { runId?: string },
+  ): Promise<WireNoActionRecord | null> {
+    const params: RpcSessionNoActionRecordParams = { session_id: sessionId };
+    // A run id that is `undefined` or `null` names no run.
+    const runId = options?.runId;
+    if (runId !== undefined && runId !== null) {
+      params.run_id = runId;
+    }
+    const result = await this.request("session/no_action_record", params);
+    return parseNoActionRecord(result.record, "Invalid session/no_action_record response");
   }
 
   async readSessionHistory(

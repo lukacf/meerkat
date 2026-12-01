@@ -280,7 +280,8 @@ A message, request or response to a peer over TCP or UDS has to fit one
 frame: `max_message_bytes` (1,048,576 by default, and never more than that).
 The size is counted on the encoded envelope as it would be written, with
 every image the message carries: an image named by `image_ref` travels as its
-bytes, so it counts in full.
+bytes, so it counts in full. A message's delivery marks are written into the
+same frame and count too.
 
 A send that does not fit is refused before a connection is opened. The send
 fails with `SendError::MessageTooLarge { limit_bytes, actual_bytes,

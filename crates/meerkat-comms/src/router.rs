@@ -185,6 +185,17 @@ fn stream_frame_bytes(envelope: &Envelope) -> Option<u64> {
     Some(count.0)
 }
 
+/// The bytes the frame of a send takes as it is written behind its length
+/// prefix: the marked frame's own bytes when there is one (the codec writes
+/// them as they are), else the envelope's encoding.
+#[cfg(not(target_arch = "wasm32"))]
+fn written_frame_bytes(envelope: &Envelope, marked_frame: Option<&EnvelopeFrame>) -> Option<u64> {
+    match marked_frame {
+        Some(frame) => Some(u64::try_from(frame.raw.len()).unwrap_or(u64::MAX)),
+        None => stream_frame_bytes(envelope),
+    }
+}
+
 /// The largest attachment `kind` carries inline: the media type its sender
 /// named and the bytes of its encoded form.
 #[cfg(not(target_arch = "wasm32"))]
@@ -786,19 +797,28 @@ impl Router {
         before - endpoints.len()
     }
 
-    /// Refuses `envelope` when it is larger than one frame of the stream
+    /// Refuses a send whose frame is larger than one frame of the stream
     /// transport, by the limit the codec applies to this router's sends. A
     /// socket send asks this before it connects, so the refusal is the
     /// send's own answer and nothing was sent; the in-process lane has no
     /// frame and does not ask.
+    ///
+    /// The frame is judged as it is written: `marked_frame`, when the
+    /// envelope carries signed entries beside its typed kind (the delivery
+    /// marks of a peer message), else the envelope's own encoding. A marked
+    /// message is judged with its marks.
     #[cfg(not(target_arch = "wasm32"))]
-    fn fits_one_frame(&self, envelope: &Envelope) -> Result<(), SendError> {
+    fn fits_one_frame(
+        &self,
+        envelope: &Envelope,
+        marked_frame: Option<&EnvelopeFrame>,
+    ) -> Result<(), SendError> {
         let limit_bytes = u64::from(
             self.config
                 .max_message_bytes
                 .min(crate::transport::MAX_PAYLOAD_SIZE),
         );
-        match stream_frame_bytes(envelope) {
+        match written_frame_bytes(envelope, marked_frame) {
             Some(actual_bytes) if actual_bytes > limit_bytes => Err(SendError::MessageTooLarge {
                 limit_bytes,
                 actual_bytes,
@@ -1193,7 +1213,7 @@ impl Router {
                 PeerAddr::Uds(path) => {
                     let display = path.display().to_string();
                     run_socket_route_operation(&display, is_declared_reply, send_budget, async {
-                        self.fits_one_frame(&envelope)?;
+                        self.fits_one_frame(&envelope, marked_frame.as_ref())?;
                         let mut stream = UnixStream::connect(&path).await?;
                         let frame = match marked_frame {
                             Some(frame) => frame,
@@ -1212,7 +1232,7 @@ impl Router {
                 .into()),
                 PeerAddr::Tcp(addr_str) => {
                     run_socket_route_operation(&addr_str, is_declared_reply, send_budget, async {
-                        self.fits_one_frame(&envelope)?;
+                        self.fits_one_frame(&envelope, marked_frame.as_ref())?;
                         let mut stream = TcpStream::connect(&addr_str).await?;
                         let frame = match marked_frame {
                             Some(frame) => frame,

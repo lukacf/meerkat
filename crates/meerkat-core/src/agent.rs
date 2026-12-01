@@ -5167,9 +5167,10 @@ pub trait CommsRuntime: Send + Sync {
 
     /// Dispatch a peer message command together with its optional delivery
     /// marks ([`crate::comms::PeerMessageMarks`]: a brief, its attachments)
-    /// and the origin of the governed work that sends it, if any. The marks
-    /// travel signed in the message's envelope; the receipt says, for each
-    /// mark, what the sender knows of its delivery.
+    /// and the origin of the governed work that sends it, if any. A runtime
+    /// that carries marks sends them signed in the message's envelope, and
+    /// its receipt says, for each mark, what the sender knows of its
+    /// delivery.
     ///
     /// With no mark this is [`Self::send_with_governed_origin`]. The default
     /// refuses a marked send as unsupported, so a runtime that does not carry

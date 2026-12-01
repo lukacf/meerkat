@@ -18,8 +18,9 @@ use super::{PeerAttachment, PeerBrief};
 
 /// The optional delivery marks a peer message carries beside its content.
 ///
-/// Marks are labels the sender puts on its own message. They travel signed in
-/// the envelope and are never routing or authority.
+/// Marks are labels the sender puts on its own message. A runtime that
+/// carries them sends them signed in the envelope; they are never routing or
+/// authority.
 ///
 /// Build one with [`PeerMessageMarks::default`] and the `with_` setters; the
 /// type is open so a later release can add a mark.
@@ -52,8 +53,8 @@ impl<'de> Deserialize<'de> for PeerMessageMarks {
 
         let arrived = ArrivedMarks::deserialize(deserializer)?;
         Ok(Self {
-            brief: arrived.brief.and_then(Arrived::read),
-            attachments: arrived.attachments.and_then(Arrived::read),
+            brief: arrived.brief.and_then(Arrived::read_map),
+            attachments: arrived.attachments.and_then(Arrived::read_list_of_maps),
         })
     }
 }
@@ -67,12 +68,26 @@ enum Arrived {
 }
 
 impl Arrived {
-    /// The mark this value states, or nothing when this release cannot read
-    /// it as that mark.
-    fn read<T: serde::de::DeserializeOwned>(self) -> Option<T> {
+    /// The mark this value states when the mark is one map of named
+    /// members, or nothing when this release cannot read it as that mark. A
+    /// value of another shape is not read by position: a later release may
+    /// give the mark another form.
+    fn read_map<T: serde::de::DeserializeOwned>(self) -> Option<T> {
         match self {
-            Self::Plain(value) => serde_json::from_value(value).ok(),
-            Self::Unreadable => None,
+            Self::Plain(value @ serde_json::Value::Object(_)) => serde_json::from_value(value).ok(),
+            Self::Plain(_) | Self::Unreadable => None,
+        }
+    }
+
+    /// The mark this value states when the mark is a list of such maps.
+    fn read_list_of_maps<T: serde::de::DeserializeOwned>(self) -> Option<Vec<T>> {
+        match self {
+            Self::Plain(serde_json::Value::Array(items))
+                if items.iter().all(serde_json::Value::is_object) =>
+            {
+                serde_json::from_value(serde_json::Value::Array(items)).ok()
+            }
+            Self::Plain(_) | Self::Unreadable => None,
         }
     }
 }
@@ -307,6 +322,18 @@ mod tests {
         .expect("the marks read although the attachments do not");
         assert_eq!(read.brief, Some(brief()));
         assert_eq!(read.attachments, None);
+    }
+
+    /// A mark is read by its members' names, never by position: a brief or
+    /// an attachment written as a list of values is absent.
+    #[test]
+    fn peer_message_marks_read_no_mark_from_a_value_of_another_shape() {
+        let read: PeerMessageMarks = serde_json::from_value(serde_json::json!({
+            "brief": ["status"],
+            "attachments": [[null, "text/plain", 12, { "kind": "too_large", "limit_bytes": 8 }]]
+        }))
+        .expect("the marks read although neither mark does");
+        assert!(read.is_empty(), "{read:?}");
     }
 
     /// Writing stays closed: a topic this release does not accept cannot be

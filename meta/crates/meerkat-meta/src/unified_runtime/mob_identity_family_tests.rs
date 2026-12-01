@@ -3110,6 +3110,14 @@ async fn asked_of_the_record(host: &UnifiedRuntime, mob_id: &MobId) -> AskedOfTh
     }
 }
 
+/// How many calls [`asked_of_the_record`] makes at the same time. Each
+/// judges by the record, so each waits for a read the record owes.
+const CALLS_ASKED_OF_THE_RECORD: usize = 6;
+
+/// How long a row watches for the calls of [`asked_of_the_record`] to wait
+/// for the read of their mob before it lets that read land anyway.
+const CALLS_WATCHED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// A call of the family that comes while the read of its mob is owed waits
 /// for that read and is answered from what the read found. After a restart
 /// a second mob is loaded by the request that names it and read just after
@@ -3122,41 +3130,66 @@ async fn asked_of_the_record(host: &UnifiedRuntime, mob_id: &MobId) -> AskedOfTh
 /// agents a list, a get and a directory show the agent, and a peer the
 /// host names. Each call made in the window is answered after the read
 /// landed, and as the same call is answered then.
+///
+/// The window is closed by what the row sees, not by a clock. The fixture's
+/// second mob is loaded before the row's calls, nothing waits for a read of
+/// a mob then, and the read of the mob lands only once the record counts
+/// every one of the calls waiting for it. Calls that are answered without
+/// all of them having waited, or that neither wait nor are answered within
+/// [`CALLS_WATCHED_FOR`], let the read land unseen, and the row fails on
+/// that.
 #[tokio::test]
 async fn a_family_call_made_while_the_read_of_its_mob_is_owed_waits_for_the_read() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let HostWhoseSecondMobOwesItsRead {
         host,
         _sessions,
         second_id,
-        record: _,
+        record,
         owed,
     } = restarted_host_whose_second_mob_owes_its_read().await;
-    let landed = Arc::new(AtomicBool::new(false));
+    assert_eq!(
+        record.reads_of_mobs_awaited_in_tests(),
+        0,
+        "nothing waits for a read of a mob before the row's calls"
+    );
+    let most_seen_waiting = Arc::new(AtomicUsize::new(0));
+    let answered = Arc::new(AtomicBool::new(false));
     let read_lands = {
-        let landed = Arc::clone(&landed);
+        let most_seen_waiting = Arc::clone(&most_seen_waiting);
+        let answered = Arc::clone(&answered);
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            landed.store(true, Ordering::SeqCst);
+            let watched_until = tokio::time::Instant::now() + CALLS_WATCHED_FOR;
+            while !answered.load(Ordering::SeqCst) && tokio::time::Instant::now() < watched_until {
+                let waiting = record.reads_of_mobs_awaited_in_tests();
+                most_seen_waiting.fetch_max(waiting, Ordering::SeqCst);
+                if waiting >= CALLS_ASKED_OF_THE_RECORD {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
             drop(owed);
         })
     };
     let in_the_window = asked_of_the_record(&host, &second_id).await;
-    let answered_after_the_read = landed.load(Ordering::SeqCst);
+    answered.store(true, Ordering::SeqCst);
     read_lands.await.expect("the read lands");
+    let most_seen_waiting = most_seen_waiting.load(Ordering::SeqCst);
     let after_the_read = asked_of_the_record(&host, &second_id).await;
     shut_down(&host, &[]).await;
 
+    // Judged first: a build that answers without waiting fails here, on
+    // the number of calls it was seen to hold, and not on an answer.
+    assert_eq!(
+        most_seen_waiting, CALLS_ASKED_OF_THE_RECORD,
+        "every call made while the read was owed was seen waiting for that read before it landed"
+    );
     assert_eq!(
         in_the_window.planned_by_the_agent,
         Err("change_denied".to_string()),
         "the agent that is private to no one is denied by the rules, and not answered as a \
          member private to a person"
-    );
-    assert!(
-        answered_after_the_read,
-        "the calls made while the read was owed were answered after it landed"
     );
     // What the calls answer once the mob is read: the rules' answers, and
     // none of them the closed side's.

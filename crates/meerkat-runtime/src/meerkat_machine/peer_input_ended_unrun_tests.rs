@@ -1800,3 +1800,15 @@ mod failed_retire_end;
 
 /// Ends that answer nothing, and answers that stay owed: the explicit gaps.
 mod unanswered_ends;
+
+/// The pass that sends what an end made owed is owned by the end itself.
+mod pass_owned_by_the_end;
+
+/// A peer input through a run a store fence gap suspended and its resume.
+mod suspended_run;
+
+/// A peer input and the ends that are no abandon and no run.
+mod superseded_end;
+
+/// The failing paths of a stop, an unregister and a retired sweep.
+mod failing_ends;

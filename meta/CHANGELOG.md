@@ -258,7 +258,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   publication is then seen.
 
   Limits, each of which ends at the next roster pass (a host's roster
-  refresh, `meta/reconcile_identity`, or a restart):
+  refresh, `meta/reconcile_identity`, or a restart), and for one identity
+  also at its next successful wake or explicit materialization:
 
   - Where the lifecycle projection is off (`/healthz` says so) no seat
     raises anything, as before.
@@ -271,7 +272,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     regression against the released behaviour.
   - A pass whose read of the journal's head fails keeps no head: no seat
     raises an entry of its snapshot. The same holds while a pass is
-    pending, and after a pass that failed before its reads.
+    pending, and after a pass that failed before its reads; a pass its
+    caller abandoned stays pending until the next pass.
   - A seat of another journal than the one whose head the pass read (the
     mob was made again between the two reads) raises nothing.
   - An entry Core shows with no member raises too, because Core's published

@@ -823,27 +823,33 @@ pub const MAX_HANDOVER_FIELD_BYTES: usize = 4 * 1024;
 /// beside the summary's text, and a later compaction carries it on from that
 /// row. No summarizer writes it and nothing reads it out of prose.
 ///
-/// Reading is tolerant and carrying is exact: a member this version does not
-/// know is kept as it was read, so a handover a newer version wrote is
-/// carried whole.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Reading is tolerant and carrying is exact. A handover is a JSON object;
+/// this version reads four of its members. A member it does not know is
+/// kept as it was read, and so is a member it knows whose value has a shape
+/// it does not read, and a member of an id it does not know. So a handover
+/// a newer version wrote is carried whole: nothing in it makes it
+/// unreadable, and what this version reads of it, it uses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompactionHandover {
     /// What the agent owes, to whom, and until when.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub obligations: Vec<String>,
     /// What was decided, and by whom.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decisions: Vec<String>,
     /// The ids the agent will need: work items, schedules, records, files.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ids: Vec<HandoverId>,
     /// What the agent does next, in order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next_actions: Vec<String>,
-    /// Members this version does not know, kept as they were read.
-    #[serde(flatten)]
+    /// Members this version does not read, kept as they were read: a member
+    /// it does not know, and a member it knows (under that member's own
+    /// name) whose value has a shape it does not read.
     pub other: std::collections::BTreeMap<String, serde_json::Value>,
 }
+
+/// The members of a handover this version reads.
+const HANDOVER_OBLIGATIONS: &str = "obligations";
+const HANDOVER_DECISIONS: &str = "decisions";
+const HANDOVER_IDS: &str = "ids";
+const HANDOVER_NEXT_ACTIONS: &str = "next_actions";
 
 impl CompactionHandover {
     /// Whether the handover holds nothing.
@@ -853,6 +859,79 @@ impl CompactionHandover {
             && self.ids.is_empty()
             && self.next_actions.is_empty()
             && self.other.is_empty()
+    }
+
+    /// Replace each member `members` names, as a call of the handover tool
+    /// does: a member that is named replaces that member whole, whatever it
+    /// held and in whatever shape; an empty list clears it; the members
+    /// that are not named stay as they are. A member named with `null` is
+    /// not named. A value this version does not read (a member it does not
+    /// know, or one it knows in another shape) is kept as it was given.
+    pub fn replace_members(
+        &mut self,
+        members: impl IntoIterator<Item = (String, serde_json::Value)>,
+    ) {
+        fn read_into<T: serde::de::DeserializeOwned>(
+            field: &mut Vec<T>,
+            value: &serde_json::Value,
+        ) -> bool {
+            match Vec::<T>::deserialize(value) {
+                Ok(read) => {
+                    *field = read;
+                    true
+                }
+                Err(_) => {
+                    field.clear();
+                    false
+                }
+            }
+        }
+        for (name, value) in members {
+            if value.is_null() {
+                continue;
+            }
+            self.other.remove(&name);
+            let read = match name.as_str() {
+                HANDOVER_OBLIGATIONS => read_into(&mut self.obligations, &value),
+                HANDOVER_DECISIONS => read_into(&mut self.decisions, &value),
+                HANDOVER_IDS => read_into(&mut self.ids, &value),
+                HANDOVER_NEXT_ACTIONS => read_into(&mut self.next_actions, &value),
+                _ => false,
+            };
+            let cleared = value.as_array().is_some_and(Vec::is_empty);
+            if !read && !cleared {
+                self.other.insert(name, value);
+            }
+        }
+    }
+
+    /// The handover's members as they are stored: each member this version
+    /// reads that holds something, and each member it keeps as it was read.
+    fn members(&self) -> Result<serde_json::Map<String, serde_json::Value>, serde_json::Error> {
+        let mut members: serde_json::Map<String, serde_json::Value> =
+            self.other.clone().into_iter().collect();
+        if !self.obligations.is_empty() {
+            members.insert(
+                HANDOVER_OBLIGATIONS.to_string(),
+                serde_json::to_value(&self.obligations)?,
+            );
+        }
+        if !self.decisions.is_empty() {
+            members.insert(
+                HANDOVER_DECISIONS.to_string(),
+                serde_json::to_value(&self.decisions)?,
+            );
+        }
+        if !self.ids.is_empty() {
+            members.insert(HANDOVER_IDS.to_string(), serde_json::to_value(&self.ids)?);
+        }
+        if !self.next_actions.is_empty() {
+            members.insert(
+                HANDOVER_NEXT_ACTIONS.to_string(),
+                serde_json::to_value(&self.next_actions)?,
+            );
+        }
+        Ok(members)
     }
 
     /// The structured block a compaction's summary row carries this handover
@@ -867,19 +946,67 @@ impl CompactionHandover {
     /// that carries one. Read from the row's typed role and its structured
     /// block; the summary's text is not consulted.
     pub fn of_summary_row(message: &Message) -> Option<Self> {
+        Self::of_summary_row_with_its_block(message).map(|(handover, _)| handover)
+    }
+
+    /// The handover `message` carries and the block it was read from, when
+    /// `message` is a compaction's summary row that carries one.
+    pub(crate) fn of_summary_row_with_its_block(
+        message: &Message,
+    ) -> Option<(Self, &crate::types::ContentBlock)> {
         let Message::User(user) = message else {
             return None;
         };
         if !user.transcript_role.is_compaction_summary() {
             return None;
         }
-        user.content
-            .iter()
-            .filter_map(crate::types::ContentBlock::structured_data)
-            .find_map(|data| serde_json::from_str::<CompactionHandoverBlock>(data.get()).ok())
-            .map(|block| block.handover)
+        user.content.iter().find_map(|block| {
+            let data = block.structured_data()?;
+            let read = serde_json::from_str::<CompactionHandoverBlock>(data.get()).ok()?;
+            Some((read.handover, block))
+        })
+    }
+
+    /// `block`, the block a handover was read from, with this handover in
+    /// the place of the one it held: every other member of the block stays
+    /// as it was read.
+    pub(crate) fn in_the_block_it_was_read_from(
+        &self,
+        block: &crate::types::ContentBlock,
+    ) -> Result<crate::types::ContentBlock, serde_json::Error> {
+        let Some(data) = block.structured_data() else {
+            return self.summary_block();
+        };
+        let mut members: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(data.get())?;
+        members.insert(
+            HANDOVER_BLOCK_MEMBER.to_string(),
+            serde_json::Value::Object(self.members()?),
+        );
+        crate::types::ContentBlock::structured(&members)
     }
 }
+
+impl Serialize for CompactionHandover {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.members()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactionHandover {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let members =
+            std::collections::BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+        let mut handover = Self::default();
+        handover.replace_members(members);
+        Ok(handover)
+    }
+}
+
+/// The member of a summary row's structured block that holds the handover.
+const HANDOVER_BLOCK_MEMBER: &str = "handover";
 
 /// The structured block a summary row carries a handover in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -888,13 +1015,30 @@ struct CompactionHandoverBlock {
 }
 
 /// One id an agent hands over, with what it names.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Read tolerantly, like the handover that holds it: a member this version
+/// does not know is kept as it was read. The handover tool refuses a call
+/// whose id names one, so what an agent writes here is a label and an id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoverId {
     /// What the id names ("work item", "schedule").
     pub label: String,
     /// The id, exactly as the system that issued it wrote it.
     pub id: String,
+    /// Members this version does not know, kept as they were read.
+    #[serde(flatten)]
+    pub other: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl HandoverId {
+    /// An id and what it names.
+    pub fn new(label: impl Into<String>, id: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            id: id.into(),
+            other: std::collections::BTreeMap::new(),
+        }
+    }
 }
 
 /// One call of the handover tool: the fields the agent names. A field it
@@ -989,6 +1133,26 @@ pub struct CompactionHandoverReceipt {
     pub recorded: CompactionHandoverEdit,
 }
 
+impl CompactionHandoverReceipt {
+    /// The members a receipt recorded, when `data` is the structured answer
+    /// of the handover tool. This is how a compaction reads a receipt: by
+    /// its one member `recorded`, an object, and tolerantly, so that a
+    /// receipt a newer version wrote (a field this version does not know, a
+    /// member more in an id) is folded with everything it names
+    /// ([`CompactionHandover::replace_members`]).
+    pub fn recorded_members(
+        data: &serde_json::value::RawValue,
+    ) -> Option<std::collections::BTreeMap<String, serde_json::Value>> {
+        #[derive(Deserialize)]
+        struct Recorded {
+            recorded: std::collections::BTreeMap<String, serde_json::Value>,
+        }
+        serde_json::from_str::<Recorded>(data.get())
+            .ok()
+            .map(|receipt| receipt.recorded)
+    }
+}
+
 /// Why a handover call is refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CompactionHandoverEditError {
@@ -1014,6 +1178,9 @@ pub enum CompactionHandoverEditError {
     /// An entry is empty.
     #[error("`{field}` holds an empty entry")]
     EmptyEntry { field: &'static str },
+    /// An id names a member a handover's id does not have.
+    #[error("an entry of `ids` names `{member}`; an id is a `label` and an `id`")]
+    UnknownIdMember { member: String },
 }
 
 impl CompactionHandoverEdit {
@@ -1052,6 +1219,11 @@ impl CompactionHandoverEdit {
             )?;
         }
         if let Some(ids) = self.ids.as_deref() {
+            if let Some(member) = ids.iter().find_map(|id| id.other.keys().next()) {
+                return Err(CompactionHandoverEditError::UnknownIdMember {
+                    member: member.clone(),
+                });
+            }
             Self::within_bounds(
                 "ids",
                 ids.len(),
@@ -1089,18 +1261,24 @@ impl CompactionHandoverEdit {
         Ok(())
     }
 
-    /// Replace each field of `handover` the call names; keep the others.
+    /// Replace each field of `handover` the call names; keep the others. A
+    /// field the call names is replaced whole, also where `handover` kept it
+    /// as it was read ([`CompactionHandover::other`]).
     pub fn apply_to(self, handover: &mut CompactionHandover) {
         if let Some(obligations) = self.obligations {
+            handover.other.remove(HANDOVER_OBLIGATIONS);
             handover.obligations = obligations;
         }
         if let Some(decisions) = self.decisions {
+            handover.other.remove(HANDOVER_DECISIONS);
             handover.decisions = decisions;
         }
         if let Some(ids) = self.ids {
+            handover.other.remove(HANDOVER_IDS);
             handover.ids = ids;
         }
         if let Some(next_actions) = self.next_actions {
+            handover.other.remove(HANDOVER_NEXT_ACTIONS);
             handover.next_actions = next_actions;
         }
     }
@@ -1169,6 +1347,7 @@ mod tests {
                 content: Vec<serde_json::Value>,
             },
             ToolProcessInterrupted(serde_json::Value),
+            ForkBoundary(serde_json::Value),
             Unknown(serde_json::Value),
         }
     }

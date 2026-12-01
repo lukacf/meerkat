@@ -359,6 +359,10 @@ mod tests {
             json!({"next_actions": too_many}),
             json!({"obligations": ["x".repeat(MAX_HANDOVER_FIELD_BYTES + 1)]}),
             json!({"ids": [{"label": "work item"}]}),
+            // An id is a label and an id: the tool takes no other member of
+            // one, though a stored handover may hold one a later version
+            // wrote.
+            json!({"ids": [{"label": "work item", "id": "work_1", "url": "https://example.test"}]}),
         ] {
             let refused = dispatch(args.clone()).await;
             assert!(

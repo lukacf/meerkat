@@ -587,6 +587,41 @@ fn fold_instruction_rows(
     Ok(folded)
 }
 
+/// What a fold carries on its summary row: the handover, and the block it
+/// was read from when it came from a summary row.
+///
+/// Carrying is exact. A handover no folded call changed is carried as the
+/// block it was read from, as it stands: this version does not write it
+/// again from what it read of it. A handover a folded call changed is
+/// written into that block in the place of the one it held, so the block's
+/// other members and the handover's members the call does not name stay as
+/// they were read.
+#[derive(Debug, Clone, PartialEq)]
+struct CarriedHandover {
+    handover: crate::compact::CompactionHandover,
+    /// The block of the summary row the handover was read from.
+    read_from: Option<crate::types::ContentBlock>,
+    /// Whether a folded call changed the handover since it was read.
+    changed: bool,
+}
+
+impl CarriedHandover {
+    /// The block the next summary row carries.
+    fn summary_block(&self) -> Result<crate::types::ContentBlock, serde_json::Error> {
+        match &self.read_from {
+            Some(block) if !self.changed => Ok(block.clone()),
+            Some(block) => self.handover.in_the_block_it_was_read_from(block),
+            None => self.handover.summary_block(),
+        }
+    }
+
+    /// Whether nothing is left to carry: no block that was read stands
+    /// unchanged, and the handover holds nothing.
+    fn is_empty(&self) -> bool {
+        (self.changed || self.read_from.is_none()) && self.handover.is_empty()
+    }
+}
+
 /// The handover a fold carries: the handover on the newest summary row of
 /// the source transcript, edited by every call of the handover tool among
 /// the rows the fold discards that the tool accepted, in transcript order.
@@ -596,19 +631,26 @@ fn fold_instruction_rows(
 /// transcript role and carries its handover as structured data; a call is
 /// known by its tool name and is read from the structured receipt its tool
 /// answered with, paired within its own round like the folded-call list. The
-/// model's arguments and the summary's prose are never read.
+/// model's arguments and the summary's prose are never read. Both are read
+/// tolerantly: a member this version does not know makes neither unreadable.
 fn carried_handover(
     messages: &[Message],
     discarded: &[CompactionDiscard],
-) -> Option<crate::compact::CompactionHandover> {
+) -> Option<CarriedHandover> {
     let folded: std::collections::BTreeSet<usize> = discarded
         .iter()
         .filter_map(|discard| usize::try_from(discard.source_offset).ok())
         .collect();
-    let mut handover: Option<crate::compact::CompactionHandover> = None;
+    let mut carried: Option<CarriedHandover> = None;
     for (offset, message) in messages.iter().enumerate() {
-        if let Some(carried) = crate::compact::CompactionHandover::of_summary_row(message) {
-            handover = Some(carried);
+        if let Some((handover, block)) =
+            crate::compact::CompactionHandover::of_summary_row_with_its_block(message)
+        {
+            carried = Some(CarriedHandover {
+                handover,
+                read_from: Some(block.clone()),
+                changed: false,
+            });
             continue;
         }
         if !folded.contains(&offset) {
@@ -632,7 +674,7 @@ fn carried_handover(
             if name != crate::compact::COMPACTION_HANDOVER_TOOL_NAME {
                 continue;
             }
-            let receipt = round_results
+            let recorded = round_results
                 .and_then(|results| results.iter().find(|result| &result.tool_use_id == id))
                 .filter(|result| !result.is_error)
                 .and_then(|result| {
@@ -640,21 +682,20 @@ fn carried_handover(
                         .content
                         .iter()
                         .filter_map(crate::types::ContentBlock::structured_data)
-                        .find_map(|data| {
-                            serde_json::from_str::<crate::compact::CompactionHandoverReceipt>(
-                                data.get(),
-                            )
-                            .ok()
-                        })
+                        .find_map(crate::compact::CompactionHandoverReceipt::recorded_members)
                 });
-            if let Some(receipt) = receipt {
-                receipt
-                    .recorded
-                    .apply_to(handover.get_or_insert_with(Default::default));
+            if let Some(recorded) = recorded {
+                let carried = carried.get_or_insert_with(|| CarriedHandover {
+                    handover: crate::compact::CompactionHandover::default(),
+                    read_from: None,
+                    changed: false,
+                });
+                carried.handover.replace_members(recorded);
+                carried.changed = true;
             }
         }
     }
-    handover.filter(|handover| !handover.is_empty())
+    carried.filter(|carried| !carried.is_empty())
 }
 
 /// Put the handover the fold carries on the summary row of a validated
@@ -664,10 +705,10 @@ fn carry_handover(
     messages: &[Message],
     mut result: CompactionResult,
 ) -> Result<CompactionResult, CompactionError> {
-    let Some(handover) = carried_handover(messages, &result.discarded) else {
+    let Some(carried) = carried_handover(messages, &result.discarded) else {
         return Ok(result);
     };
-    let block = handover.summary_block().map_err(|error| {
+    let block = carried.summary_block().map_err(|error| {
         CompactionError::InvalidRebuild(format!("the handover does not encode: {error}"))
     })?;
     let rebuilt_summary = usize::try_from(result.summary.rebuilt_offset)
@@ -4621,8 +4662,8 @@ mod tests {
             .collect()
     }
 
-    fn handover_json(handover: &crate::compact::CompactionHandover) -> serde_json::Value {
-        serde_json::to_value(handover).unwrap()
+    fn handover_json(carried: &CarriedHandover) -> serde_json::Value {
+        serde_json::to_value(&carried.handover).unwrap()
     }
 
     /// The fold carries what the tool's receipts recorded, field by field
@@ -4724,7 +4765,7 @@ mod tests {
                 row.content.push(untouched.summary_block().unwrap());
                 row
             })),
-            Some(untouched)
+            Some(untouched.handover)
         );
     }
 
@@ -5003,10 +5044,7 @@ mod tests {
     fn a_released_reader_reads_a_summary_row_that_carries_a_handover() {
         let handover = crate::compact::CompactionHandover {
             obligations: vec!["Answer the release owner.".to_string()],
-            ids: vec![crate::compact::HandoverId {
-                label: "work item".to_string(),
-                id: "work_1".to_string(),
-            }],
+            ids: vec![crate::compact::HandoverId::new("work item", "work_1")],
             ..Default::default()
         };
         let mut row =

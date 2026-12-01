@@ -426,9 +426,9 @@ family's vocabulary, so a tool selection names or denies it there.
 
 A call names at least one field. A field it names replaces that field of the
 handover; a field it does not name stays; an empty list clears a field. Each
-field holds at most 32 entries and 4096 bytes, so the whole handover is
-bounded. The tool answers an accepted call with a structured receipt,
-`{"recorded": {...}}`, of the fields it took.
+field holds at most 32 entries and 4096 bytes, so the handover an agent writes
+with this tool is bounded. The tool answers an accepted call with a structured
+receipt, `{"recorded": {...}}`, of the fields it took.
 
 ### What a compaction does with it
 
@@ -455,7 +455,15 @@ summary's text:
   is written again.
 - A call the tool refused (invalid arguments, or governed work without that
   write) is not carried.
-- Rust hosts read it typed with `CompactionHandover::of_summary_row`.
+- The block is read tolerantly and carried as it was read. A member this
+  version does not know (of the block, of the handover or of an id), or one it
+  knows in a shape it does not read, does not make the block unreadable: a
+  block no folded call changed is on the next summary row as it stood, and a
+  folded call replaces the members it names and leaves the rest. So a session
+  that a later version wrote a handover for keeps it here; the bounds above
+  are the tool's, and a handover that came from elsewhere is carried as it is.
+- Rust hosts read it typed with `CompactionHandover::of_summary_row`; members
+  this version does not read are in its `other`.
 
 ### The notice that a compaction is near
 

@@ -809,8 +809,19 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
         vec![
             ("actor/member_wake_turn.rs".to_string(), 1),
             ("builder.rs".to_string(), 1),
+            ("provision_guard.rs".to_string(), 1),
         ],
         "the shipped calls of {RELEASE}"
+    );
+    // A rollback of any provision that does not settle releases the
+    // listeners of the session it may leave, once.
+    let guard = shipped("provision_guard.rs");
+    let rollback = function_body(&guard, "async fn attempt_rollback(")
+        .expect("provision_guard.rs rolls a provision back");
+    assert!(
+        guard[rollback].contains("if !self.rollback_attempted")
+            && guard.matches(RELEASE).count() == 1,
+        "a rollback that does not settle releases the listeners it leaves, at its first failure"
     );
     assert_eq!(
         calls(REQUEST),
@@ -1052,12 +1063,74 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
         reload.contains("held_listeners: super::super::builder::RestoredMemberListeners,"),
         "the revival's work owns the guard, so its end releases what it took"
     );
+}
 
-    // A respawn's successor, provisioned through a spawn: the spawn says it
-    // is a respawn on both of its provision requests, the activation
-    // releases the successor's listeners once its wiring step has realized
-    // the restored wiring, before the kickoff, and every settle of a spawn
-    // releases by its member.
+/// A respawn's successor, provisioned through a spawn, is released by its
+/// own activation and by nothing that names its member. The spawn says it is
+/// a respawn on both of its provision requests; the activation owns a guard
+/// over the listeners of the session that spawn built, taken when the
+/// activation is admitted, released once its wiring step has realized the
+/// restored wiring, before the kickoff, and dropped when the activation
+/// ends.
+///
+/// RED: let a spawn's settle release by its member's identity. An
+/// activation declined because a successor owns the identity by then
+/// releases the successor's listeners before the successor's trust rows.
+#[test]
+fn a_spawn_releases_only_the_listeners_of_the_session_it_built() {
+    use super::super::fail_stop_cause::{function_body, shipped_code};
+
+    let runtime = std::path::PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set for test processes"),
+    )
+    .join("src")
+    .join("runtime");
+    let shipped = |file: &str| {
+        let source = std::fs::read_to_string(runtime.join(file))
+            .unwrap_or_else(|error| panic!("read {file}: {error}"));
+        shipped_code(&source)
+    };
+    let activation = shipped("actor/spawn_activation.rs");
+    assert!(
+        !activation.contains("self.release_restored_member_listeners(")
+            && !activation.contains("release_listeners_of("),
+        "a spawn's activation releases nothing by its member's identity or ref: a successor may \
+         own the identity by then, and its listeners are its own rebuild's to release"
+    );
+    assert!(
+        activation.contains("held_listeners: super::super::builder::RestoredMemberListeners,"),
+        "the activation owns the guard, so its end releases what it took"
+    );
+    assert!(
+        activation.contains(".take(self.provisioner.as_ref(), &state.member_ref)"),
+        "the activation takes the listeners of the session its spawn built"
+    );
+    let body_of = |signature: &str| {
+        let body = function_body(&activation, signature)
+            .unwrap_or_else(|| panic!("spawn_activation.rs has no shipped `{signature}`"));
+        &activation[body]
+    };
+    let step = body_of("async fn advance_spawn_activation(");
+    let realized = step
+        .find("self.realize_spawn_wiring(")
+        .expect("the activation has a wiring step");
+    let released = step
+        .find("pending.held_listeners.release()")
+        .expect("the activation releases the successor's listeners");
+    let kickoff = step
+        .find("pending.phase = SpawnActivationPhase::Kickoff;")
+        .expect("the activation goes on to its kickoff");
+    assert!(
+        realized < released && released < kickoff,
+        "the listeners are released after the wiring step and before the kickoff"
+    );
+    assert!(
+        body_of("async fn settle_spawn_activation(").contains("drop(held_listeners);"),
+        "an activation that ends drops its guard"
+    );
+
+    let actor = shipped("actor.rs");
     assert_eq!(
         actor
             .matches("runtime_revival_intent: spawn_revival_intent,")
@@ -1068,38 +1141,5 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
     assert!(
         actor.contains("super::provisioner::RuntimeRevivalIntent::RespawnRestore"),
         "a spawn whose source is a respawn says so"
-    );
-    let activation = shipped("actor/spawn_activation.rs");
-    let step = body_in(
-        &activation,
-        "spawn_activation.rs",
-        "async fn advance_spawn_activation(",
-    );
-    let realized = step
-        .find("self.realize_spawn_wiring(")
-        .expect("the activation has a wiring step");
-    let released = step
-        .find(RELEASE_OF)
-        .expect("the activation releases the successor's listeners");
-    let kickoff = step
-        .find("pending.phase = SpawnActivationPhase::Kickoff;")
-        .expect("the activation goes on to its kickoff");
-    assert!(
-        realized < released && released < kickoff,
-        "the listeners are released after the wiring step and before the kickoff"
-    );
-    assert_eq!(
-        step.matches(RELEASE_OF).count(),
-        1,
-        "the activation releases in one place"
-    );
-    assert!(
-        body_in(
-            &activation,
-            "spawn_activation.rs",
-            "async fn settle_spawn_activation_receipt(",
-        )
-        .contains(call),
-        "every settle of a spawn releases the listeners of its member"
     );
 }

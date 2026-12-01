@@ -79,6 +79,9 @@ pub use model_routing::RuntimeModelRoutingHandle;
 pub use oauth_flow::RuntimeOAuthFlowHandle;
 pub use peer_comms::RuntimePeerCommsHandle;
 pub use peer_interaction::RuntimePeerInteractionHandle;
+#[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+#[doc(hidden)]
+pub use peer_interaction::end_answer_claim_hold;
 pub use session_admission::RuntimeSessionAdmissionHandle;
 pub use session_claim::RuntimeSessionClaimRegistry;
 pub use session_context::RuntimeSessionContextHandle;

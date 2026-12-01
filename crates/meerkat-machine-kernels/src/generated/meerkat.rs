@@ -4321,8 +4321,6 @@ pub enum LiveContextDeliveryReadiness {
     Ready,
     #[serde(rename = "Pending")]
     Pending,
-    #[serde(rename = "Failed")]
-    Failed,
     #[serde(rename = "Revoked")]
     Revoked,
 }
@@ -4331,7 +4329,6 @@ impl LiveContextDeliveryReadiness {
         match self {
             Self::Ready => "Ready",
             Self::Pending => "Pending",
-            Self::Failed => "Failed",
             Self::Revoked => "Revoked",
         }
     }
@@ -4342,7 +4339,6 @@ impl std::convert::TryFrom<&str> for LiveContextDeliveryReadiness {
         match value {
             "Ready" => Ok(Self::Ready),
             "Pending" => Ok(Self::Pending),
-            "Failed" => Ok(Self::Failed),
             "Revoked" => Ok(Self::Revoked),
             other => Err(format!(
                 "invalid LiveContextDeliveryReadiness value `{other}`"
@@ -19624,6 +19620,19 @@ pub mod inputs {
         pub corr_id: PeerCorrelationId,
         pub reason: InputAbandonReason,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ForgoLiveContextBootstrap {
+        pub session_id: String,
+        pub channel_id: String,
+        pub lease_id: String,
+        pub reserved_cursor: u64,
+        pub retained_sessions: std::collections::BTreeMap<String, String>,
+        pub retained_cursors: std::collections::BTreeMap<String, u64>,
+        pub retained_digests: std::collections::BTreeMap<String, String>,
+        pub retained_commits: std::collections::BTreeMap<String, String>,
+        pub retained_dispositions: std::collections::BTreeMap<String, LiveContextRowDisposition>,
+        pub retained_append_by_cursor: std::collections::BTreeMap<u64, String>,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20075,6 +20084,7 @@ pub enum Input {
     PeerEndAnswerClaimed(inputs::PeerEndAnswerClaimed),
     PeerMessageInputSettled(inputs::PeerMessageInputSettled),
     PeerMarkedInputSessionEnded(inputs::PeerMarkedInputSessionEnded),
+    ForgoLiveContextBootstrap(inputs::ForgoLiveContextBootstrap),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20692,6 +20702,7 @@ impl Input {
             Self::PeerEndAnswerClaimed(_) => InputKind::PeerEndAnswerClaimed,
             Self::PeerMessageInputSettled(_) => InputKind::PeerMessageInputSettled,
             Self::PeerMarkedInputSessionEnded(_) => InputKind::PeerMarkedInputSessionEnded,
+            Self::ForgoLiveContextBootstrap(_) => InputKind::ForgoLiveContextBootstrap,
         }
     }
 }
@@ -21132,6 +21143,7 @@ pub enum InputKind {
     PeerEndAnswerClaimed,
     PeerMessageInputSettled,
     PeerMarkedInputSessionEnded,
+    ForgoLiveContextBootstrap,
 }
 
 pub mod signals {
@@ -27004,6 +27016,9 @@ pub enum TransitionId {
     PeerInputEndedSettledMessageRunning,
     PeerInputEndedSettledMessageRetired,
     PeerInputEndedSettledMessageStopped,
+    ForgoLiveContextBootstrapIdle,
+    ForgoLiveContextBootstrapAttached,
+    ForgoLiveContextBootstrapRunning,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

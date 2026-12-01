@@ -9204,13 +9204,33 @@ pub async fn shutdown_all_mcp_sessions(state: &AppState) {
 /// session registered meanwhile. It cancels the requests still tracked only
 /// after that, as cancelling them first would cancel such a run. A teardown
 /// that fails is logged, and the rest still run.
+///
+/// Each session is unregistered under its REST runtime registration lock,
+/// which a request holds from its first read of the session's registration
+/// until its input is admitted. A request that holds it when the signal
+/// arrives is therefore admitted into the registration this call then ends:
+/// its prompt stays queued for the next start and its caller is told so. A
+/// request that takes the lock afterwards reads the session as this call
+/// left it.
 pub async fn unregister_runtime_sessions_for_shutdown(state: &AppState) {
     let queued_inputs = state.runtime_adapter.graceful_shutdown_queued_inputs();
-    for registration in state
+    for listed in state
         .runtime_adapter
         .current_session_registration_witnesses()
         .await
     {
+        let session_id = listed.session_id();
+        let runtime_registration_lock = rest_runtime_registration_lock(state, session_id);
+        let _runtime_registration_guard = runtime_registration_lock.mutex().lock().await;
+        // Read again under the lock: the registration a request that held
+        // the lock left, not the one listed before the wait.
+        let Some(registration) = state
+            .runtime_adapter
+            .current_session_registration_witness(session_id)
+            .await
+        else {
+            continue;
+        };
         if let Err(error) = state
             .runtime_adapter
             .unregister_session_registration_until_terminal_with_queued_inputs_if_current(
@@ -12017,6 +12037,11 @@ mod tests {
     /// continue's answer and its run at the next start also need the runtime
     /// stop to suspend a run that commits each round, and the start to resume
     /// it.
+    ///
+    /// The shutdown begins here only once the second continue is admitted and
+    /// queued, so this row does not meet a continue that is still on its way
+    /// to admission at the signal:
+    /// `rest_graceful_shutdown_keeps_a_continue_on_its_way_to_admission` does.
     #[tokio::test]
     async fn rest_graceful_shutdown_keeps_a_durable_sessions_turns_for_the_next_start() {
         // Bounds a failure only; the passing path never waits for it.
@@ -12039,18 +12064,21 @@ mod tests {
                 "the running turn",
             );
             wait_for_rest_llm_calls(&calls, 1, "the running turn reaches the LLM").await;
-            let mut queued = spawn_tracked_rest_continue(
+            let ahead = state
+                .runtime_adapter
+                .list_active_inputs(&session_id)
+                .await
+                .expect("the running turn's input is active");
+            assert_eq!(ahead.len(), 1, "only the running turn's input is active");
+            let queued = spawn_tracked_rest_continue(
                 &state,
                 &session_id,
                 "shutdown-queued",
                 "the queued turn",
             );
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(300), &mut queued)
-                    .await
-                    .is_err(),
-                "the second continue waits queued behind the running turn"
-            );
+            // The fact, not a time: the session holds two active inputs and
+            // the second one is queued behind the running turn.
+            wait_for_rest_queued_input(&state, &session_id, &ahead).await;
 
             // The server's shutdown at the signal, before its HTTP drain:
             // schedule delivery stops and the sessions unregister. That alone
@@ -12120,6 +12148,153 @@ mod tests {
         assert_eq!(
             user_rows,
             ["the running turn", "the queued turn", "after the restart"],
+            "the kept run and the kept prompt each run once at the next start, ahead of \
+             the new continue"
+        );
+    }
+
+    /// Wait until the session's REST runtime registration lock is observed
+    /// held (`held`) or free. A request holds it from its first read of the
+    /// session's registration until its input is admitted, so "held" is the
+    /// fact that a request is between the two, and "free" that none is. The
+    /// deadline is only a failure backstop.
+    async fn wait_for_rest_runtime_registration_lock(
+        state: &AppState,
+        session_id: &SessionId,
+        held: bool,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let lock = state
+                    .runtime_registration_locks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(session_id)
+                    .and_then(Weak::upgrade);
+                let held_now = lock.is_some_and(|lock| lock.try_lock().is_err());
+                if held_now == held {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("the session's runtime registration lock is not observed held={held}")
+        });
+    }
+
+    /// The REST server's graceful shutdown keeps a continue that is still on
+    /// its way to admission when the signal arrives, and the turn that runs
+    /// ahead of it. The order is a fact, not a time: the shutdown begins once
+    /// the second continue holds the session's runtime registration lock,
+    /// which a continue takes before its first read of the registration and
+    /// holds until its prompt is admitted. The shutdown's unregister waits
+    /// for that lock, so the prompt is admitted into the registration the
+    /// shutdown then ends, stays queued for the next start, and its caller is
+    /// answered `409` `SESSION_NOT_RUNNING` with `requeued_across_stop`, as
+    /// the running turn's caller is. A server started again on the realm runs
+    /// both once.
+    ///
+    /// Without the wait, the shutdown ended the registration between the
+    /// request's reads and its admission, the request went on with what it
+    /// had read, and neither the kept turn nor the new prompt was there at
+    /// the next start; the new prompt's caller got a `500`.
+    #[tokio::test]
+    async fn rest_graceful_shutdown_keeps_a_continue_on_its_way_to_admission() {
+        // Bounds a failure only; the passing path never waits for it.
+        const FAILURE_BOUND: std::time::Duration = std::time::Duration::from_mins(1);
+
+        let temp = TempDir::new().unwrap();
+        let session_id = {
+            let mut state = load_rest_state_with_capacity(&temp, 4).await;
+            let calls = Arc::new(tokio::sync::watch::channel(0).0);
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            state.llm_client_override = Some(Arc::new(BlockingMockLlmClient {
+                calls: Arc::clone(&calls),
+                release: Arc::clone(&release),
+            }));
+            let session_id = create_deferred_rest_runtime_session(&state).await;
+            let running = spawn_tracked_rest_continue(
+                &state,
+                &session_id,
+                "shutdown-running",
+                "the running turn",
+            );
+            wait_for_rest_llm_calls(&calls, 1, "the running turn reaches the LLM").await;
+            // The running turn's own request has let the lock go: only the
+            // arriving continue can hold it from here on.
+            wait_for_rest_runtime_registration_lock(&state, &session_id, false).await;
+            let arriving = spawn_tracked_rest_continue(
+                &state,
+                &session_id,
+                "shutdown-arriving",
+                "the arriving turn",
+            );
+            wait_for_rest_runtime_registration_lock(&state, &session_id, true).await;
+
+            state.shutdown_schedule_host().await;
+            unregister_runtime_sessions_for_shutdown(&state).await;
+            let running = tokio::time::timeout(FAILURE_BOUND, running)
+                .await
+                .expect("the running continue is answered by the unregister")
+                .expect("running continue task");
+            let arriving = tokio::time::timeout(FAILURE_BOUND, arriving)
+                .await
+                .expect("the arriving continue is answered by the unregister")
+                .expect("arriving continue task");
+            unregister_runtime_sessions_for_shutdown(&state).await;
+            state.request_executor.shutdown_and_abort_stragglers().await;
+            let kept = |(status, body): &(StatusCode, Value)| {
+                *status == StatusCode::CONFLICT
+                    && body["code"] == "SESSION_NOT_RUNNING"
+                    && body["details"]["kind"] == "requeued_across_stop"
+            };
+            assert!(
+                kept(&running) && kept(&arriving),
+                "both tracked continues are kept across the stop: running={running:?} \
+                 arriving={arriving:?}"
+            );
+            assert_eq!(*calls.borrow(), 1, "nothing ran after the stop");
+            session_id
+        };
+
+        let mut reopened = load_rest_state_with_capacity(&temp, 4).await;
+        reopened.llm_client_override = Some(Arc::new(MockLlmClient));
+        let (status, body) = tokio::time::timeout(
+            FAILURE_BOUND,
+            spawn_tracked_rest_continue(
+                &reopened,
+                &session_id,
+                "after-restart",
+                "after the restart",
+            ),
+        )
+        .await
+        .expect("the continue after the restart finishes")
+        .expect("continue task");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let session = reopened
+            .session_service
+            .load_authoritative_session(&session_id)
+            .await
+            .expect("load the session")
+            .expect("the session is committed");
+        let user_rows: Vec<String> = session
+            .messages()
+            .iter()
+            .filter_map(|message| match message {
+                meerkat_core::Message::User(user)
+                    if !user.transcript_role.is_injected_context() =>
+                {
+                    Some(user.text_content())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            user_rows,
+            ["the running turn", "the arriving turn", "after the restart"],
             "the kept run and the kept prompt each run once at the next start, ahead of \
              the new continue"
         );
@@ -17463,7 +17638,6 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
     /// The input of `session_id` that is admitted and queued, not yet
     /// running, other than the inputs in `ahead`. The bound is only a failure
     /// backstop.
-    #[cfg(feature = "mob")]
     async fn wait_for_rest_queued_input(
         state: &AppState,
         session_id: &SessionId,

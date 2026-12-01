@@ -89,6 +89,17 @@ pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30)
 #[cfg(test)]
 pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a retirement waits for the sends of the answers the member's
+/// session owes for ended peer inputs, in the one quiesce that follows the
+/// detach of the member's ingress, before it removes the member from its
+/// peers' trust. A third of a retire's budget
+/// ([`MEMBER_RETIRE_TOTAL_TIMEOUT`]): 10 of 30 seconds (3 of 10 in a test
+/// build). A retirement that is taken up again waits it once, and what
+/// follows the wait keeps the rest.
+#[cfg(feature = "runtime-adapter")]
+pub(super) const MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT: Duration =
+    Duration::from_secs(MEMBER_RETIRE_TOTAL_TIMEOUT.as_secs() / 3);
+
 #[cfg(not(test))]
 pub(super) const EXPLICIT_RESUME_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -451,6 +462,28 @@ pub(crate) enum RuntimeRevivalIntent {
     /// prepared comes back typed (`MobError::MemberRegistrationRefused`), and
     /// the transaction's own rollback removes that registration.
     ColdRestore,
+}
+
+/// Whether the member's session is built with the accept of its comms
+/// listeners held: a cold restore (a boot resume or a wake) builds the
+/// session first and restores the trust rows of the edges MobMachine holds
+/// afterwards, at its topology step, which releases the listeners
+/// (`CommsRuntime::release_held_listeners`). An envelope a wired peer in
+/// another process sends in between then waits in the listener's queue
+/// instead of being judged against an empty trust store.
+///
+/// Every provision states it on the bindings it builds from, so a request a
+/// failed build left behind is never taken by a build that does not ask.
+#[cfg(feature = "runtime-adapter")]
+fn hold_restored_member_listeners(
+    bindings: &meerkat_core::SessionRuntimeBindings,
+    intent: RuntimeRevivalIntent,
+) {
+    if intent == RuntimeRevivalIntent::ColdRestore {
+        bindings.request_peer_listener_hold();
+    } else {
+        let _ = bindings.take_peer_listener_hold_request();
+    }
 }
 
 #[doc(hidden)]
@@ -14638,6 +14671,7 @@ impl SessionBackend {
                 let bindings = prepared.bindings_clone();
                 let ops_registry = Arc::clone(bindings.ops_lifecycle());
                 if let Some(ref mut build) = req.create_session.build {
+                    hold_restored_member_listeners(&bindings, req.runtime_revival_intent);
                     build.runtime_build_mode =
                         meerkat_core::runtime_epoch::RuntimeBuildMode::SessionOwned(bindings);
                 }
@@ -14723,6 +14757,7 @@ impl SessionBackend {
                         requested_materialization.authorize_revival(resume_route, authorization)?;
                 }
                 if let Some(ref mut build) = req.create_session.build {
+                    hold_restored_member_listeners(&bindings, req.runtime_revival_intent);
                     build.runtime_build_mode =
                         meerkat_core::runtime_epoch::RuntimeBuildMode::SessionOwned(bindings);
                 }

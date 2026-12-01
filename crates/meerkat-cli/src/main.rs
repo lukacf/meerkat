@@ -11375,7 +11375,7 @@ async fn handle_workgraph_command(
             json,
         } => {
             let page = service
-                .list_page(meerkat::WorkItemFilter {
+                .list_page_views(meerkat::WorkItemFilter {
                     realm_id: None,
                     namespace: parse_work_namespace(namespace)?,
                     all_namespaces,
@@ -11394,7 +11394,7 @@ async fn handle_workgraph_command(
             json,
         } => {
             let item = service
-                .get(
+                .get_view(
                     None,
                     parse_work_namespace(namespace)?,
                     meerkat::WorkItemId::new(id)?,
@@ -11415,7 +11415,7 @@ async fn handle_workgraph_command(
             json,
         } => {
             let page = service
-                .ready_page(meerkat::ReadyWorkFilter {
+                .ready_page_views(meerkat::ReadyWorkFilter {
                     realm_id: None,
                     namespace: parse_work_namespace(namespace)?,
                     labels,
@@ -11436,7 +11436,7 @@ async fn handle_workgraph_command(
             json,
         } => {
             let snapshot = service
-                .snapshot(meerkat::WorkGraphSnapshotFilter {
+                .snapshot_views(meerkat::WorkGraphSnapshotFilter {
                     realm_id: None,
                     namespace: parse_work_namespace(namespace)?,
                     all_namespaces,
@@ -11531,15 +11531,17 @@ async fn handle_workgraph_command(
             let completion_policy = work_completion_policy_from_args(completion_policy);
             let target = workgraph_goal_attention_target_for_session(scope, session_id).await?;
             let result = service
-                .create_goal(workgraph_goal_create_request(
-                    title,
-                    parse_work_namespace(namespace)?,
-                    description,
-                    finish_by,
-                    target,
-                    mode.into(),
-                    completion_policy,
-                ))
+                .create_goal_with_targets(
+                    workgraph_goal_create_request(
+                        title,
+                        parse_work_namespace(namespace)?,
+                        description,
+                        target,
+                        mode.into(),
+                        completion_policy,
+                    ),
+                    workgraph_goal_targets(finish_by),
+                )
                 .await?;
             print_workgraph_goal_result(&result.item, &result.attention, json)
         }
@@ -11549,7 +11551,7 @@ async fn handle_workgraph_command(
             json,
         } => {
             let result = service
-                .goal_status(meerkat::GoalStatusRequest {
+                .goal_status_view(meerkat::GoalStatusRequest {
                     binding_id: meerkat::WorkAttentionBindingId::new(binding_id)?,
                     realm_id: None,
                     namespace: parse_work_namespace(namespace)?,
@@ -11583,6 +11585,7 @@ async fn handle_workgraph_command(
                     trusted_principal: None,
                 })
                 .await?;
+            let result = service.goal_view(result.item, result.attention).await?;
             print_workgraph_goal_result(&result.item, &result.attention, json)
         }
         WorkGraphCommands::GoalClose {
@@ -11601,6 +11604,7 @@ async fn handle_workgraph_command(
                     status: status.into(),
                 })
                 .await?;
+            let result = service.goal_view(result.item, result.attention).await?;
             print_workgraph_goal_result(&result.item, &result.attention, json)
         }
         WorkGraphCommands::AttentionList {
@@ -11697,7 +11701,6 @@ fn workgraph_goal_create_request(
     title: String,
     namespace: Option<meerkat::WorkNamespace>,
     description: Option<String>,
-    finish_by: Option<chrono::DateTime<chrono::Utc>>,
     target: meerkat::GoalAttentionTarget,
     mode: meerkat::WorkAttentionMode,
     completion_policy: meerkat::WorkCompletionPolicy,
@@ -11708,7 +11711,6 @@ fn workgraph_goal_create_request(
         priority: Default::default(),
         labels: Default::default(),
         due_at: None,
-        finish_by,
         not_before: None,
         snoozed_until: None,
         external_refs: Vec::new(),
@@ -11726,6 +11728,15 @@ fn workgraph_goal_create_request(
     }
 }
 
+/// The targets of `rkat workgraph goal-create`: `--finish-by` when given.
+fn workgraph_goal_targets(
+    finish_by: Option<chrono::DateTime<chrono::Utc>>,
+) -> meerkat::WorkItemTargets {
+    finish_by
+        .map(meerkat::WorkItemTargets::with_finish_by)
+        .unwrap_or_default()
+}
+
 fn parse_work_namespace(
     namespace: Option<String>,
 ) -> anyhow::Result<Option<meerkat::WorkNamespace>> {
@@ -11738,7 +11749,10 @@ fn parse_work_namespace(
 /// `--json` prints the page as the service returns it: the rows, then
 /// `total_items`, `truncated`, `next_cursor` and the walk's anchor. The text
 /// ends with the continuation when the page ended early.
-fn print_workgraph_items(page: meerkat::WorkGraphItemsResponse, json: bool) -> anyhow::Result<()> {
+fn print_workgraph_items(
+    page: meerkat::WorkGraphItemViewsResponse,
+    json: bool,
+) -> anyhow::Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&page)?);
         return Ok(());
@@ -11752,7 +11766,7 @@ fn print_workgraph_items(page: meerkat::WorkGraphItemsResponse, json: bool) -> a
         "ID", "STATUS", "PRIORITY", "UPDATED"
     );
     println!("{}", "-".repeat(110));
-    for item in &page.items {
+    for item in page.items.iter().map(|view| &view.item) {
         println!(
             "{:<42} {:<12} {:<8} {:<18} {}",
             item.id,
@@ -11797,8 +11811,10 @@ fn print_workgraph_page_footer(
     }
 }
 
-/// The lines `rkat workgraph` prints for one item, in order.
-fn workgraph_item_lines(item: &meerkat::WorkItem) -> Vec<String> {
+/// The lines `rkat workgraph` prints for one item, in order: its released
+/// members and, among the dates, each target it has.
+fn workgraph_item_lines(view: &meerkat::WorkItemView) -> Vec<String> {
+    let item = &view.item;
     let mut lines = vec![
         format!("id: {}", item.id),
         format!("realm_id: {}", item.realm_id),
@@ -11816,7 +11832,7 @@ fn workgraph_item_lines(item: &meerkat::WorkItem) -> Vec<String> {
     if let Some(due_at) = item.due_at {
         lines.push(format!("due_at: {due_at}"));
     }
-    if let Some(finish_by) = item.finish_by {
+    if let Some(finish_by) = view.targets.finish_by {
         lines.push(format!("finish_by: {finish_by}"));
     }
     if let Some(not_before) = item.not_before {
@@ -11849,14 +11865,14 @@ fn workgraph_item_lines(item: &meerkat::WorkItem) -> Vec<String> {
     lines
 }
 
-fn print_workgraph_item(item: &meerkat::WorkItem) {
+fn print_workgraph_item(item: &meerkat::WorkItemView) {
     for line in workgraph_item_lines(item) {
         println!("{line}");
     }
 }
 
 fn print_workgraph_goal_result(
-    item: &meerkat::WorkItem,
+    item: &meerkat::WorkItemView,
     attention: &meerkat::WorkAttentionBinding,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -32231,17 +32247,17 @@ default_model = "gemma"
             title,
             None,
             description,
-            finish_by,
             meerkat::GoalAttentionTarget::Session { session_id },
             mode.into(),
             work_completion_policy_from_args(completion_policy),
         );
-        assert_eq!(request.finish_by, Some(expected));
+        let targets = workgraph_goal_targets(finish_by);
+        assert_eq!(targets.finish_by, Some(expected));
         let result = service
-            .create_goal(request)
+            .create_goal_with_targets(request, targets)
             .await
             .expect("create a goal with a target");
-        assert_eq!(result.item.finish_by, Some(expected));
+        assert_eq!(result.item.targets.finish_by, Some(expected));
         let lines = workgraph_item_lines(&result.item);
         let finish_by_lines: Vec<&String> = lines
             .iter()
@@ -32291,16 +32307,16 @@ default_model = "gemma"
             title,
             None,
             description,
-            finish_by,
             meerkat::GoalAttentionTarget::Session {
                 session_id: SessionId::new(),
             },
             mode.into(),
             work_completion_policy_from_args(completion_policy),
         );
-        assert_eq!(request.finish_by, None);
+        let targets = workgraph_goal_targets(finish_by);
+        assert!(targets.is_none());
         let result = service
-            .create_goal(request)
+            .create_goal_with_targets(request, targets)
             .await
             .expect("create a goal without a target");
         let lines = workgraph_item_lines(&result.item);
@@ -32331,7 +32347,6 @@ default_model = "gemma"
                 priority: Default::default(),
                 labels: Default::default(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),

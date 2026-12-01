@@ -100,6 +100,59 @@ without it, replaying the same field-bearing request to a newer server conflicts
 The reverse also conflicts after rollback. Pin the server version when replaying
 such keyed requests across an upgrade or rollback.
 
+#### What a caller that asks for a target gets back
+
+The answer of the one call says which of three things happened. Nothing has to
+be sent again to find out.
+
+| Result | The answer | Afterwards |
+|--------|------------|------------|
+| Committed with the target | The item, with `finish_by` | A read by its id shows the target |
+| Refused before any write | An error: the store keeps no targets (`capability_unavailable` from a tool, the unsupported-backend refusal in Rust) | No item exists; a list read shows none |
+| Committed without the target, by a host of 0.9.19 or earlier | The item, by id and revision, without `finish_by` | A read by its id shows the item without a target |
+
+An item is never created with its target refused. The memory and SQLite
+stores commit the item, its target and its event in one write, so no reader
+sees a created item without its target. A store of the host's own that keeps
+no targets refuses a create, a keyed create, a goal create and an update that
+carry one, and takes the same calls without one as before.
+
+A read answers the item and then its targets. Between the two an item can
+change, so a read can show an earlier revision of an item beside its current
+target; it never shows a created or updated item without the target that
+write gave it.
+
+#### Rust
+
+`finish_by` is not a member of `WorkItem` or of the released request types,
+which are as they were in 0.9.19. It is carried beside them:
+
+| Type | Holds |
+|------|-------|
+| `WorkItemTargets` | The targets of an item (`finish_by`) |
+| `WorkItemTargetsUpdate`, `WorkFinishByUpdate` | What an update does to them: keep, set, clear |
+| `WorkItemView`, `WorkGoalView` | An item with its targets, serialized as one object |
+| `CreateWorkItemWithTargets`, `UpdateWorkItemWithTargets`, `GoalCreateWithTargets`, `PublicGoalCreateWithTargets` | A released request with the targets beside it, read from the same arguments |
+| `WorkGraphItemViewsResponse`, `WorkGraphSnapshotView` | A page and a snapshot of views |
+
+All are non-exhaustive and built by their constructors
+(`WorkItemTargets::none()`, `WorkItemTargets::with_finish_by(..)`,
+`WorkItemTargetsUpdate::keep()`, `WorkItemView::new(..)`).
+
+`WorkGraphService::create_with_targets`, `create_idempotent_with_targets`,
+`create_goal_with_targets` and `update_with_targets` take the released request
+and the targets. `get_view`, `list_page_views`, `ready_page_views`,
+`snapshot_views`, `goal_status_view`, `item_view`, `item_views` and
+`item_targets` answer items with their targets. `create`, `create_idempotent`,
+`create_goal` and `update` are unchanged: no target on create, and the target
+an item has is kept on update.
+
+A `WorkGraphStore` keeps targets by overriding the trait's provided methods
+(`keeps_item_targets`, `read_item_targets`, `insert_item_with_targets`,
+`insert_item_admitted_with_targets`, `insert_goal_with_targets`,
+`update_item_with_targets_cas`). A store that does not reads no target and
+refuses one.
+
 ## Statuses
 
 | Status | Meaning |

@@ -6573,10 +6573,10 @@ async fn schedule_call(
 async fn workgraph_list_items(
     State(state): State<AppState>,
     Query(query): Query<WorkGraphItemsQuery>,
-) -> Result<Json<meerkat::WorkGraphItemsResponse>, ApiError> {
+) -> Result<Json<meerkat::WorkGraphItemViewsResponse>, ApiError> {
     state
         .workgraph_service
-        .list_page(query.into())
+        .list_page_views(query.into())
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6586,11 +6586,11 @@ async fn workgraph_get_item(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<WorkGraphReadyQuery>,
-) -> Result<Json<meerkat::WorkItem>, ApiError> {
+) -> Result<Json<meerkat::WorkItemView>, ApiError> {
     let id = meerkat::WorkItemId::new(id).map_err(workgraph_error_to_api)?;
     state
         .workgraph_service
-        .get(query.realm_id, query.namespace, id)
+        .get_view(query.realm_id, query.namespace, id)
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6599,10 +6599,10 @@ async fn workgraph_get_item(
 async fn workgraph_ready(
     State(state): State<AppState>,
     Query(query): Query<WorkGraphReadyQuery>,
-) -> Result<Json<meerkat::WorkGraphItemsResponse>, ApiError> {
+) -> Result<Json<meerkat::WorkGraphItemViewsResponse>, ApiError> {
     state
         .workgraph_service
-        .ready_page(query.into())
+        .ready_page_views(query.into())
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6611,10 +6611,10 @@ async fn workgraph_ready(
 async fn workgraph_snapshot(
     State(state): State<AppState>,
     Query(query): Query<WorkGraphItemsQuery>,
-) -> Result<Json<meerkat::WorkGraphSnapshot>, ApiError> {
+) -> Result<Json<meerkat::WorkGraphSnapshotView>, ApiError> {
     state
         .workgraph_service
-        .snapshot(query.into())
+        .snapshot_views(query.into())
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -6635,10 +6635,10 @@ async fn workgraph_events(
 async fn workgraph_goal_status(
     State(state): State<AppState>,
     Json(request): Json<meerkat::GoalStatusRequest>,
-) -> Result<Json<meerkat::GoalStatusResult>, ApiError> {
+) -> Result<Json<meerkat::WorkGoalView>, ApiError> {
     state
         .workgraph_service
-        .goal_status(request)
+        .goal_status_view(request)
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
@@ -16570,7 +16570,6 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
                 cancelled_child_join_policy: Default::default(),
                 labels: Default::default(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),

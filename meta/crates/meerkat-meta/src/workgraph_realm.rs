@@ -339,31 +339,39 @@ async fn migrate_one(
         WorkStatus::Blocked => Some(WorkStatus::Blocked),
         _ => None,
     };
+    // The item's targets move with it, in the new goal's own write.
+    let targets = service
+        .item_targets(std::slice::from_ref(item))
+        .await?
+        .pop()
+        .unwrap_or_default();
     let created = sibling
-        .create_goal(GoalCreateRequest {
-            realm_id: None,
-            namespace: None,
-            title: item.title.clone(),
-            description: item.description.clone(),
-            target: GoalAttentionTarget::Owner {
-                owner_key: owner_key.clone(),
+        .create_goal_with_targets(
+            GoalCreateRequest {
+                realm_id: None,
+                namespace: None,
+                title: item.title.clone(),
+                description: item.description.clone(),
+                target: GoalAttentionTarget::Owner {
+                    owner_key: owner_key.clone(),
+                },
+                mode: binding.mode,
+                completion_policy: item.completion_policy.clone(),
+                failed_child_join_policy: item.failed_child_join_policy,
+                cancelled_child_join_policy: item.cancelled_child_join_policy,
+                priority: item.priority,
+                labels: item.labels.clone(),
+                due_at: item.due_at,
+                not_before: item.not_before,
+                snoozed_until: item.snoozed_until,
+                external_refs: item.external_refs.clone(),
+                evidence_refs: item.evidence_refs.clone(),
+                status,
+                delegated_authority: binding.delegated_authority,
+                projection_policy: binding.projection_policy.clone(),
             },
-            mode: binding.mode,
-            completion_policy: item.completion_policy.clone(),
-            failed_child_join_policy: item.failed_child_join_policy,
-            cancelled_child_join_policy: item.cancelled_child_join_policy,
-            priority: item.priority,
-            labels: item.labels.clone(),
-            due_at: item.due_at,
-            finish_by: item.finish_by,
-            not_before: item.not_before,
-            snoozed_until: item.snoozed_until,
-            external_refs: item.external_refs.clone(),
-            evidence_refs: item.evidence_refs.clone(),
-            status,
-            delegated_authority: binding.delegated_authority,
-            projection_policy: binding.projection_policy.clone(),
-        })
+            targets,
+        )
         .await?;
     if let WorkAttentionStatus::Paused { until } = &binding.status {
         sibling
@@ -386,7 +394,7 @@ async fn migrate_one(
         })
         .await?;
     Ok((
-        created.item.id.to_string(),
+        created.item.item.id.to_string(),
         created.attention.binding_id.to_string(),
     ))
 }
@@ -516,7 +524,6 @@ mod tests {
                 priority: Default::default(),
                 labels: ["legacy".to_string()].into_iter().collect(),
                 due_at: None,
-                finish_by: Some("2030-01-02T03:04:05Z".parse().expect("finish-by")),
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -553,7 +560,15 @@ mod tests {
         );
         let (_, attention) = service
             .store()
-            .insert_goal(item, item_event, attention, attention_event)
+            .insert_goal_with_targets(
+                item,
+                item_event,
+                attention,
+                attention_event,
+                meerkat::WorkItemTargets::with_finish_by(
+                    "2030-01-02T03:04:05Z".parse().expect("finish-by"),
+                ),
+            )
             .await
             .expect("seed legacy goal");
         attention
@@ -660,14 +675,15 @@ mod tests {
             moved_active.delegated_authority,
             AttentionDelegatedAuthority::AddEvidence
         );
-        let moved_item = child
-            .get(None, None, moved_active.work_ref.item_id.clone())
+        let moved = child
+            .get_view(None, None, moved_active.work_ref.item_id.clone())
             .await
             .expect("moved item");
+        let moved_item = &moved.item;
         assert_eq!(moved_item.title, "child reviewer goal");
         assert_eq!(moved_item.description.as_deref(), Some("legacy"));
         assert_eq!(
-            moved_item.finish_by,
+            moved.targets.finish_by,
             Some(
                 "2030-01-02T03:04:05Z"
                     .parse()

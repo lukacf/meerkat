@@ -14,6 +14,10 @@ use rusqlite::{
 use crate::WorkGraphError;
 use crate::machines::work_item_admission::WorkItemAdmissionPhase;
 use crate::machines::workgraph_lifecycle::{WorkAdmissionDigestRef, WorkAdmissionKeyRef};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::targets::StoredItemRow;
+use crate::targets::{WorkItemTargets, WorkItemTargetsUpdate, event_with_item_targets};
+use crate::types::WorkItemRef;
 use crate::types::{
     AttentionListRequest, AttentionPruneRequest, ClaimWorkItemRequest, ObserveReadinessRequest,
     WorkAttentionBinding, WorkAttentionBindingId, WorkAttentionStatus, WorkEdge,
@@ -497,6 +501,80 @@ pub trait WorkGraphStore: Send + Sync {
             .filter_map(|event| event.seq)
             .max())
     }
+
+    /// Whether this store keeps the targets of a work item
+    /// ([`WorkItemTargets`]) beside it.
+    ///
+    /// A store that keeps none answers every [`Self::read_item_targets`] with
+    /// no target and refuses every write that carries one with its
+    /// unsupported-backend refusal: it never accepts a target and drops it.
+    /// The defaults of the methods below are exactly that, so a store written
+    /// before targets existed needs no change.
+    fn keeps_item_targets(&self) -> bool {
+        false
+    }
+
+    /// The targets of each named item, in the order named. An item that has
+    /// no target, or that the store does not hold, answers none.
+    async fn read_item_targets(
+        &self,
+        items: &[WorkItemRef],
+    ) -> Result<Vec<WorkItemTargets>, WorkGraphError> {
+        Ok(vec![WorkItemTargets::none(); items.len()])
+    }
+
+    /// [`Self::insert_item`] with the targets the new item starts with. The
+    /// item, its event and its targets are one write: no read sees the item
+    /// without them.
+    async fn insert_item_with_targets(
+        &self,
+        _item: WorkItem,
+        _event: WorkGraphEvent,
+        _targets: WorkItemTargets,
+    ) -> Result<WorkItem, WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
+
+    /// [`Self::insert_item_admitted`], or with a fence
+    /// [`Self::insert_item_admitted_with_fence`], with the targets the new
+    /// item starts with, in the same write. An existing admitted item is
+    /// answered as it is; its targets are not changed.
+    async fn insert_item_admitted_with_targets(
+        &self,
+        _item: WorkItem,
+        _event: WorkGraphEvent,
+        _admission: WorkItemAdmissionState,
+        _fence: Option<Arc<dyn WorkGraphAdmissionFence>>,
+        _targets: WorkItemTargets,
+    ) -> Result<WorkItemAdmissionInsert, WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
+
+    /// [`Self::insert_goal`] with the targets the goal's item starts with, in
+    /// the same write.
+    async fn insert_goal_with_targets(
+        &self,
+        _item: WorkItem,
+        _item_event: WorkGraphEvent,
+        _attention: WorkAttentionBinding,
+        _attention_event: WorkGraphEvent,
+        _targets: WorkItemTargets,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
+
+    /// [`Self::update_item_cas`] that also applies `targets` to the item's
+    /// targets, in the same write and under the same revision check: a stale
+    /// revision writes neither. Answers the item and the targets it then has.
+    async fn update_item_with_targets_cas(
+        &self,
+        _item: WorkItem,
+        _expected_previous_revision: u64,
+        _event: WorkGraphEvent,
+        _targets: WorkItemTargetsUpdate,
+    ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
 }
 
 #[derive(Default)]
@@ -769,6 +847,12 @@ pub struct MemoryWorkGraphStore {
 #[derive(Default)]
 struct MemoryWorkGraphState {
     items: BTreeMap<(String, WorkNamespace, WorkItemId), WorkItem>,
+    // The other half of an item's stored row: its targets, under the same key
+    // and the same lock. Only an item that has a target has an entry. No item
+    // write touches this map, so a rewrite of the item by any verb keeps what
+    // it holds; only the with-targets writes change it, in the same guard as
+    // the item.
+    item_targets: BTreeMap<(String, WorkNamespace, WorkItemId), WorkItemTargets>,
     attention: BTreeMap<(String, WorkNamespace, WorkAttentionBindingId), WorkAttentionBinding>,
     execution_bindings:
         BTreeMap<(String, WorkNamespace, WorkExecutionBindingId), WorkExecutionBinding>,
@@ -789,13 +873,16 @@ impl MemoryWorkGraphStore {
 
 impl MemoryWorkGraphStore {
     /// One keyed admission under the store write lock, optionally inside a
-    /// host fence that then also covers disclosure of an existing item.
+    /// host fence that then also covers disclosure of an existing item. A new
+    /// item is written with `targets` in the same guard; an existing one is
+    /// answered as it is.
     async fn insert_admitted_guarded(
         &self,
         mut item: WorkItem,
         mut event: WorkGraphEvent,
         admission: WorkItemAdmissionState,
         fence: Option<Arc<dyn WorkGraphAdmissionFence>>,
+        targets: WorkItemTargets,
     ) -> Result<WorkItemAdmissionInsert, WorkGraphError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         let (admission_key, request_digest) = admitted_identity(&item, &admission)?;
@@ -842,28 +929,20 @@ impl MemoryWorkGraphStore {
             guard
                 .item_admissions
                 .insert(admission_index, (item.id.clone(), request_digest));
+            guard.put_item_targets(key.clone(), targets);
             guard.items.insert(key, item.clone());
-            guard.append_event(event);
+            guard.append_event(event)?;
             Ok(WorkItemAdmissionInsert::Inserted(item))
         })
     }
-}
 
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-impl WorkGraphStore for MemoryWorkGraphStore {
-    fn kind(&self) -> WorkGraphStoreKind {
-        WorkGraphStoreKind::Memory
-    }
-
-    async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, WorkGraphError> {
-        Ok(Utc::now())
-    }
-
-    async fn insert_item(
+    /// One plain create under the store write lock: the item, its targets and
+    /// its event in the same guard.
+    async fn insert_item_row(
         &self,
         mut item: WorkItem,
         mut event: WorkGraphEvent,
+        targets: WorkItemTargets,
     ) -> Result<WorkItem, WorkGraphError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         let mut guard = self.inner.write().await;
@@ -881,9 +960,130 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             guard.edges.iter(),
             &mut event,
         )?;
+        guard.put_item_targets(key.clone(), targets);
         guard.items.insert(key, item.clone());
-        guard.append_event(event);
+        guard.append_event(event)?;
         Ok(item)
+    }
+
+    /// One revision-checked item update under the store write lock. `targets`
+    /// absent keeps the row's targets; present, it is applied in the same
+    /// guard as the item. A missing item or a stale revision writes neither.
+    async fn update_item_row(
+        &self,
+        mut item: WorkItem,
+        expected_previous_revision: u64,
+        mut event: WorkGraphEvent,
+        targets: Option<WorkItemTargetsUpdate>,
+    ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
+        WorkGraphMachine::validate_item_projection(&item)?;
+        let mut guard = self.inner.write().await;
+        let key = item_key(&item.realm_id, &item.namespace, &item.id);
+        let Some(current) = guard.items.get(&key) else {
+            return Err(WorkGraphError::not_found(
+                item.realm_id.clone(),
+                item.namespace.clone(),
+                item.id.clone(),
+            ));
+        };
+        if current.revision != expected_previous_revision {
+            return Err(WorkGraphError::StaleRevision {
+                id: item.id.clone(),
+                expected: expected_previous_revision,
+                actual: current.revision,
+            });
+        }
+        let previous = current.clone();
+        enrich_item_transition_facts(
+            Some(&previous),
+            &mut item,
+            guard.items.values(),
+            guard.edges.iter(),
+            &mut event,
+        )?;
+        let held = guard.item_targets.get(&key).cloned().unwrap_or_default();
+        let next = match targets {
+            Some(update) => update.applied_to(&held),
+            None => held,
+        };
+        guard.put_item_targets(key.clone(), next.clone());
+        guard.items.insert(key, item.clone());
+        guard.append_event(event)?;
+        Ok((item, next))
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl WorkGraphStore for MemoryWorkGraphStore {
+    fn kind(&self) -> WorkGraphStoreKind {
+        WorkGraphStoreKind::Memory
+    }
+
+    async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, WorkGraphError> {
+        Ok(Utc::now())
+    }
+
+    async fn insert_item(
+        &self,
+        item: WorkItem,
+        event: WorkGraphEvent,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.insert_item_row(item, event, WorkItemTargets::none())
+            .await
+    }
+
+    fn keeps_item_targets(&self) -> bool {
+        true
+    }
+
+    async fn read_item_targets(
+        &self,
+        items: &[WorkItemRef],
+    ) -> Result<Vec<WorkItemTargets>, WorkGraphError> {
+        let guard = self.inner.read().await;
+        Ok(items
+            .iter()
+            .map(|item| {
+                guard
+                    .item_targets
+                    .get(&item_key(&item.realm_id, &item.namespace, &item.item_id))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect())
+    }
+
+    async fn insert_item_with_targets(
+        &self,
+        item: WorkItem,
+        event: WorkGraphEvent,
+        targets: WorkItemTargets,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.insert_item_row(item, event, targets).await
+    }
+
+    async fn insert_item_admitted_with_targets(
+        &self,
+        item: WorkItem,
+        event: WorkGraphEvent,
+        admission: WorkItemAdmissionState,
+        fence: Option<Arc<dyn WorkGraphAdmissionFence>>,
+        targets: WorkItemTargets,
+    ) -> Result<WorkItemAdmissionInsert, WorkGraphError> {
+        self.insert_admitted_guarded(item, event, admission, fence, targets)
+            .await
+    }
+
+    async fn update_item_with_targets_cas(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+        targets: WorkItemTargetsUpdate,
+    ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
+        self.update_item_row(item, expected_previous_revision, event, Some(targets))
+            .await
     }
 
     async fn insert_item_admitted(
@@ -892,7 +1092,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         event: WorkGraphEvent,
         admission: WorkItemAdmissionState,
     ) -> Result<WorkItemAdmissionInsert, WorkGraphError> {
-        self.insert_admitted_guarded(item, event, admission, None)
+        self.insert_admitted_guarded(item, event, admission, None, WorkItemTargets::none())
             .await
     }
 
@@ -903,7 +1103,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         admission: WorkItemAdmissionState,
         fence: Arc<dyn WorkGraphAdmissionFence>,
     ) -> Result<WorkItemAdmissionInsert, WorkGraphError> {
-        self.insert_admitted_guarded(item, event, admission, Some(fence))
+        self.insert_admitted_guarded(item, event, admission, Some(fence), WorkItemTargets::none())
             .await
     }
 
@@ -939,38 +1139,13 @@ impl WorkGraphStore for MemoryWorkGraphStore {
 
     async fn update_item_cas(
         &self,
-        mut item: WorkItem,
+        item: WorkItem,
         expected_previous_revision: u64,
-        mut event: WorkGraphEvent,
+        event: WorkGraphEvent,
     ) -> Result<WorkItem, WorkGraphError> {
-        WorkGraphMachine::validate_item_projection(&item)?;
-        let mut guard = self.inner.write().await;
-        let key = item_key(&item.realm_id, &item.namespace, &item.id);
-        let Some(current) = guard.items.get(&key) else {
-            return Err(WorkGraphError::not_found(
-                item.realm_id.clone(),
-                item.namespace.clone(),
-                item.id.clone(),
-            ));
-        };
-        if current.revision != expected_previous_revision {
-            return Err(WorkGraphError::StaleRevision {
-                id: item.id.clone(),
-                expected: expected_previous_revision,
-                actual: current.revision,
-            });
-        }
-        let previous = current.clone();
-        enrich_item_transition_facts(
-            Some(&previous),
-            &mut item,
-            guard.items.values(),
-            guard.edges.iter(),
-            &mut event,
-        )?;
-        guard.items.insert(key, item.clone());
-        guard.append_event(event);
-        Ok(item)
+        self.update_item_row(item, expected_previous_revision, event, None)
+            .await
+            .map(|(item, _)| item)
     }
 
     async fn claim_item_atomically(
@@ -1045,9 +1220,9 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         )?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
-            guard.append_event(refresh_event);
+            guard.append_event(refresh_event)?;
         }
-        guard.append_event(event);
+        guard.append_event(event)?;
         Ok(Some(item))
     }
 
@@ -1122,9 +1297,9 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         )?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
-            guard.append_event(refresh_event);
+            guard.append_event(refresh_event)?;
         }
-        guard.append_event(event);
+        guard.append_event(event)?;
         Ok(Some(item))
     }
 
@@ -1211,7 +1386,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             stopped_attention.push((stopped, event));
         }
         guard.items.insert(key, terminal.clone());
-        guard.append_event(item_event);
+        guard.append_event(item_event)?;
         for (binding, event) in stopped_attention {
             let key = attention_key(
                 &binding.work_ref.realm_id,
@@ -1219,7 +1394,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 &binding.binding_id,
             );
             guard.attention.insert(key, binding);
-            guard.append_event(event);
+            guard.append_event(event)?;
         }
         Ok(Some(terminal))
     }
@@ -1379,7 +1554,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             guard.execution_recovery.insert(key.clone());
         }
         guard.execution_bindings.insert(key, binding.clone());
-        guard.append_event(event);
+        guard.append_event(event)?;
         Ok(binding)
     }
 
@@ -1466,7 +1641,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             guard.execution_recovery.insert(key.clone());
         }
         guard.execution_bindings.insert(key, binding.clone());
-        guard.append_event(event);
+        guard.append_event(event)?;
         Ok(binding)
     }
 
@@ -1566,10 +1741,28 @@ impl WorkGraphStore for MemoryWorkGraphStore {
 
     async fn insert_goal(
         &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_with_targets(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            WorkItemTargets::none(),
+        )
+        .await
+    }
+
+    async fn insert_goal_with_targets(
+        &self,
         mut item: WorkItem,
         mut item_event: WorkGraphEvent,
         attention: WorkAttentionBinding,
         attention_event: WorkGraphEvent,
+        targets: WorkItemTargets,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         let mut guard = self.inner.write().await;
@@ -1601,10 +1794,11 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             guard.edges.iter(),
             &mut item_event,
         )?;
+        guard.put_item_targets(item_key.clone(), targets);
         guard.items.insert(item_key, item.clone());
         guard.attention.insert(attention_key, attention.clone());
-        guard.append_event(item_event);
-        guard.append_event(attention_event);
+        guard.append_event(item_event)?;
+        guard.append_event(attention_event)?;
         Ok((item, attention))
     }
 
@@ -1655,7 +1849,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             return Err(active_target_conflict(&attention, &occupant));
         }
         guard.attention.insert(key, attention.clone());
-        guard.append_event(event);
+        guard.append_event(event)?;
         Ok(attention)
     }
 
@@ -1689,7 +1883,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             return Err(active_target_conflict(&attention, &occupant));
         }
         guard.attention.insert(key, attention.clone());
-        guard.append_event(event);
+        guard.append_event(event)?;
         Ok(attention)
     }
 
@@ -1745,8 +1939,8 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         }
         guard.attention.insert(previous_key, previous.clone());
         guard.attention.insert(replacement_key, replacement.clone());
-        guard.append_event(previous_event);
-        guard.append_event(replacement_event);
+        guard.append_event(previous_event)?;
+        guard.append_event(replacement_event)?;
         Ok((previous, replacement))
     }
 
@@ -1828,7 +2022,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             &mut item_event,
         )?;
         guard.items.insert(key, item.clone());
-        guard.append_event(item_event);
+        guard.append_event(item_event)?;
         for (attention, _, event) in attention_updates {
             let key = attention_key(
                 &attention.work_ref.realm_id,
@@ -1836,7 +2030,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 &attention.binding_id,
             );
             guard.attention.insert(key, attention);
-            guard.append_event(event);
+            guard.append_event(event)?;
         }
         Ok(item)
     }
@@ -1936,7 +2130,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             return Err(duplicate_edge_error(&edge));
         }
         guard.edges.push(edge.clone());
-        guard.append_event(event);
+        guard.append_event(event)?;
         Ok(edge)
     }
 
@@ -1965,7 +2159,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .collect::<Vec<_>>();
         WorkGraphMachine::validate_link(&edge, &existing_items, &existing_edges)?;
         guard.edges.push(edge.clone());
-        guard.append_event(event);
+        guard.append_event(event)?;
         Ok(edge)
     }
 
@@ -2048,10 +2242,36 @@ impl WorkGraphStore for MemoryWorkGraphStore {
 }
 
 impl MemoryWorkGraphState {
-    fn append_event(&mut self, mut event: WorkGraphEvent) {
+    /// Record `event`. An event that carries its item records the item as its
+    /// row holds it: with the targets beside the released members.
+    fn append_event(&mut self, event: WorkGraphEvent) -> Result<(), WorkGraphError> {
+        let mut event = match event.item_id.as_ref().and_then(|id| {
+            self.item_targets
+                .get(&item_key(&event.realm_id, &event.namespace, id))
+        }) {
+            Some(targets) => {
+                let targets = targets.clone();
+                event_with_item_targets(event, &targets)?
+            }
+            None => event,
+        };
         self.next_event_seq += 1;
         event.seq = Some(self.next_event_seq);
         self.events.push(event);
+        Ok(())
+    }
+
+    /// Set the targets half of an item's row. No targets removes the entry.
+    fn put_item_targets(
+        &mut self,
+        key: (String, WorkNamespace, WorkItemId),
+        targets: WorkItemTargets,
+    ) {
+        if targets.is_none() {
+            self.item_targets.remove(&key);
+        } else {
+            self.item_targets.insert(key, targets);
+        }
     }
 }
 
@@ -2801,13 +3021,16 @@ fn pre_namespace_tables_with_rows(path: &Path) -> Result<Vec<String>, WorkGraphE
 impl SqliteWorkGraphStore {
     /// One keyed admission in an IMMEDIATE transaction, optionally inside a
     /// host fence that then also covers disclosure of an existing item. A
-    /// refusing fence drops the transaction, which rolls back.
+    /// refusing fence drops the transaction, which rolls back. A new item is
+    /// written with `targets` in the same transaction; an existing one is
+    /// answered as it is.
     fn insert_admitted_guarded(
         &self,
         mut item: WorkItem,
         mut event: WorkGraphEvent,
         admission: WorkItemAdmissionState,
         fence: Option<Arc<dyn WorkGraphAdmissionFence>>,
+        targets: WorkItemTargets,
     ) -> Result<WorkItemAdmissionInsert, WorkGraphError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         let (admission_key, request_digest) = admitted_identity(&item, &admission)?;
@@ -2849,13 +3072,75 @@ impl SqliteWorkGraphStore {
                 )?;
                 let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
                 enrich_item_transition_facts(None, &mut item, items.iter(), edges.iter(), &mut event)?;
-                insert_item_tx(&tx, &item)?;
+                insert_item_row_tx(&tx, &item, &targets)?;
                 insert_item_admission_tx(&tx, &item, &admission_key, &request_digest)?;
                 insert_event_tx(&tx, &event)?;
                 tx.commit()
                     .map_err(|err| WorkGraphError::Store(err.to_string()))?;
                 Ok(WorkItemAdmissionInsert::Inserted(item))
             })
+        })
+    }
+
+    /// One revision-checked item update in an IMMEDIATE transaction.
+    /// `targets` absent keeps the row's targets; present, it is applied in the
+    /// same transaction as the item. A missing item or a stale revision
+    /// writes neither.
+    fn update_item_row(
+        &self,
+        mut item: WorkItem,
+        expected_previous_revision: u64,
+        mut event: WorkGraphEvent,
+        targets: Option<WorkItemTargetsUpdate>,
+    ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
+        WorkGraphMachine::validate_item_projection(&item)?;
+        self.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            let previous = select_item(&tx, &item.realm_id, &item.namespace, &item.id)?;
+            let items = list_sqlite_items(
+                &tx,
+                &WorkItemFilter {
+                    realm_id: Some(item.realm_id.clone()),
+                    namespace: Some(item.namespace.clone()),
+                    include_terminal: true,
+                    ..WorkItemFilter::default()
+                },
+            )?;
+            let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
+            enrich_item_transition_facts(
+                previous.as_ref(),
+                &mut item,
+                items.iter(),
+                edges.iter(),
+                &mut event,
+            )?;
+            let held = select_item_targets(&tx, &item.realm_id, &item.namespace, &item.id)?;
+            let next = match &targets {
+                Some(update) => update.applied_to(&held),
+                None => held,
+            };
+            let changed = update_item_row_tx(&tx, &item, expected_previous_revision, &next)?;
+            if changed == 0 {
+                let actual = current_revision_tx(&tx, &item.realm_id, &item.namespace, &item.id)?;
+                return match actual {
+                    Some(actual) => Err(WorkGraphError::StaleRevision {
+                        id: item.id,
+                        expected: expected_previous_revision,
+                        actual,
+                    }),
+                    None => Err(WorkGraphError::not_found(
+                        item.realm_id,
+                        item.namespace,
+                        item.id,
+                    )),
+                };
+            }
+            insert_event_tx(&tx, &event)?;
+            tx.commit()
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            Ok((item, next))
         })
     }
 }
@@ -2873,8 +3158,36 @@ impl WorkGraphStore for SqliteWorkGraphStore {
 
     async fn insert_item(
         &self,
+        item: WorkItem,
+        event: WorkGraphEvent,
+    ) -> Result<WorkItem, WorkGraphError> {
+        self.insert_item_with_targets(item, event, WorkItemTargets::none())
+            .await
+    }
+
+    fn keeps_item_targets(&self) -> bool {
+        true
+    }
+
+    async fn read_item_targets(
+        &self,
+        items: &[WorkItemRef],
+    ) -> Result<Vec<WorkItemTargets>, WorkGraphError> {
+        self.with_observation(|conn| {
+            items
+                .iter()
+                .map(|item| {
+                    select_item_targets(conn, &item.realm_id, &item.namespace, &item.item_id)
+                })
+                .collect()
+        })
+    }
+
+    async fn insert_item_with_targets(
+        &self,
         mut item: WorkItem,
         mut event: WorkGraphEvent,
+        targets: WorkItemTargets,
     ) -> Result<WorkItem, WorkGraphError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         self.with_connection(|conn| {
@@ -2892,12 +3205,33 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             )?;
             let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
             enrich_item_transition_facts(None, &mut item, items.iter(), edges.iter(), &mut event)?;
-            insert_item_tx(&tx, &item)?;
+            insert_item_row_tx(&tx, &item, &targets)?;
             insert_event_tx(&tx, &event)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(item)
         })
+    }
+
+    async fn insert_item_admitted_with_targets(
+        &self,
+        item: WorkItem,
+        event: WorkGraphEvent,
+        admission: WorkItemAdmissionState,
+        fence: Option<Arc<dyn WorkGraphAdmissionFence>>,
+        targets: WorkItemTargets,
+    ) -> Result<WorkItemAdmissionInsert, WorkGraphError> {
+        self.insert_admitted_guarded(item, event, admission, fence, targets)
+    }
+
+    async fn update_item_with_targets_cas(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+        targets: WorkItemTargetsUpdate,
+    ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
+        self.update_item_row(item, expected_previous_revision, event, Some(targets))
     }
 
     async fn insert_item_admitted(
@@ -2906,7 +3240,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         event: WorkGraphEvent,
         admission: WorkItemAdmissionState,
     ) -> Result<WorkItemAdmissionInsert, WorkGraphError> {
-        self.insert_admitted_guarded(item, event, admission, None)
+        self.insert_admitted_guarded(item, event, admission, None, WorkItemTargets::none())
     }
 
     async fn insert_item_admitted_with_fence(
@@ -2916,7 +3250,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         admission: WorkItemAdmissionState,
         fence: Arc<dyn WorkGraphAdmissionFence>,
     ) -> Result<WorkItemAdmissionInsert, WorkGraphError> {
-        self.insert_admitted_guarded(item, event, admission, Some(fence))
+        self.insert_admitted_guarded(item, event, admission, Some(fence), WorkItemTargets::none())
     }
 
     async fn observe_item_admission(
@@ -2946,54 +3280,12 @@ impl WorkGraphStore for SqliteWorkGraphStore {
 
     async fn update_item_cas(
         &self,
-        mut item: WorkItem,
+        item: WorkItem,
         expected_previous_revision: u64,
-        mut event: WorkGraphEvent,
+        event: WorkGraphEvent,
     ) -> Result<WorkItem, WorkGraphError> {
-        WorkGraphMachine::validate_item_projection(&item)?;
-        self.with_connection(|conn| {
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-            let previous = select_item(&tx, &item.realm_id, &item.namespace, &item.id)?;
-            let items = list_sqlite_items(
-                &tx,
-                &WorkItemFilter {
-                    realm_id: Some(item.realm_id.clone()),
-                    namespace: Some(item.namespace.clone()),
-                    include_terminal: true,
-                    ..WorkItemFilter::default()
-                },
-            )?;
-            let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
-            enrich_item_transition_facts(
-                previous.as_ref(),
-                &mut item,
-                items.iter(),
-                edges.iter(),
-                &mut event,
-            )?;
-            let changed = update_item_tx(&tx, &item, expected_previous_revision)?;
-            if changed == 0 {
-                let actual = current_revision_tx(&tx, &item.realm_id, &item.namespace, &item.id)?;
-                return match actual {
-                    Some(actual) => Err(WorkGraphError::StaleRevision {
-                        id: item.id,
-                        expected: expected_previous_revision,
-                        actual,
-                    }),
-                    None => Err(WorkGraphError::not_found(
-                        item.realm_id,
-                        item.namespace,
-                        item.id,
-                    )),
-                };
-            }
-            insert_event_tx(&tx, &event)?;
-            tx.commit()
-                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
-            Ok(item)
-        })
+        self.update_item_row(item, expected_previous_revision, event, None)
+            .map(|(item, _)| item)
     }
 
     async fn claim_item_atomically(
@@ -3607,10 +3899,28 @@ impl WorkGraphStore for SqliteWorkGraphStore {
 
     async fn insert_goal(
         &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_with_targets(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            WorkItemTargets::none(),
+        )
+        .await
+    }
+
+    async fn insert_goal_with_targets(
+        &self,
         mut item: WorkItem,
         mut item_event: WorkGraphEvent,
         attention: WorkAttentionBinding,
         attention_event: WorkGraphEvent,
+        targets: WorkItemTargets,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         self.with_connection(|conn| {
@@ -3637,7 +3947,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 edges.iter(),
                 &mut item_event,
             )?;
-            insert_item_tx(&tx, &item)?;
+            insert_item_row_tx(&tx, &item, &targets)?;
             insert_attention_tx(&tx, &attention)?;
             insert_event_tx(&tx, &item_event)?;
             insert_event_tx(&tx, &attention_event)?;
@@ -4423,9 +4733,42 @@ fn migration_0001_workgraph_schema(tx: &Transaction<'_>) -> Result<(), rusqlite:
     )
 }
 
+/// The one form an item row is written in: the released item and, beside it
+/// in the same object, its targets. No write site serializes a bare item
+/// into `item_json`.
 #[cfg(not(target_arch = "wasm32"))]
-fn insert_item_tx(tx: &Transaction<'_>, item: &WorkItem) -> Result<(), WorkGraphError> {
-    let json = serde_json::to_string(item).map_err(|err| WorkGraphError::Store(err.to_string()))?;
+fn stored_item_json(item: &WorkItem, targets: &WorkItemTargets) -> Result<String, WorkGraphError> {
+    serde_json::to_string(&StoredItemRow { item, targets })
+        .map_err(|err| WorkGraphError::Store(err.to_string()))
+}
+
+/// The targets half of an item's row; none when the row holds none or is
+/// absent. The released item's own reader ignores these members.
+#[cfg(not(target_arch = "wasm32"))]
+fn select_item_targets(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    id: &WorkItemId,
+) -> Result<WorkItemTargets, WorkGraphError> {
+    conn.query_row(
+        "SELECT item_json FROM workgraph_items WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3",
+        params![realm_id, namespace.as_str(), id.as_str()],
+        |row| row_json::<WorkItemTargets>(row, 0),
+    )
+    .optional()
+    .map(Option::unwrap_or_default)
+    .map_err(|err| WorkGraphError::Store(err.to_string()))
+}
+
+/// A new item's row, with the targets it starts with.
+#[cfg(not(target_arch = "wasm32"))]
+fn insert_item_row_tx(
+    tx: &Transaction<'_>,
+    item: &WorkItem,
+    targets: &WorkItemTargets,
+) -> Result<(), WorkGraphError> {
+    let json = stored_item_json(item, targets)?;
     tx.execute(
         "INSERT INTO workgraph_items (realm_id, namespace, item_id, revision, updated_at_utc, item_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -4442,13 +4785,27 @@ fn insert_item_tx(tx: &Transaction<'_>, item: &WorkItem) -> Result<(), WorkGraph
     Ok(())
 }
 
+/// A revision-checked rewrite of an item's row that keeps the targets the
+/// row holds: what every verb that does not name targets writes.
 #[cfg(not(target_arch = "wasm32"))]
 fn update_item_tx(
     tx: &Transaction<'_>,
     item: &WorkItem,
     expected_previous_revision: u64,
 ) -> Result<usize, WorkGraphError> {
-    let json = serde_json::to_string(item).map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    let held = select_item_targets(tx, &item.realm_id, &item.namespace, &item.id)?;
+    update_item_row_tx(tx, item, expected_previous_revision, &held)
+}
+
+/// A revision-checked rewrite of an item's row with the targets it then has.
+#[cfg(not(target_arch = "wasm32"))]
+fn update_item_row_tx(
+    tx: &Transaction<'_>,
+    item: &WorkItem,
+    expected_previous_revision: u64,
+    targets: &WorkItemTargets,
+) -> Result<usize, WorkGraphError> {
+    let json = stored_item_json(item, targets)?;
     tx.execute(
         "UPDATE workgraph_items
             SET revision = ?4, updated_at_utc = ?5, item_json = ?6
@@ -4466,9 +4823,15 @@ fn update_item_tx(
     .map_err(|err| WorkGraphError::Store(err.to_string()))
 }
 
+/// The row an event names for its item, as the event recorded it: used when
+/// the projection is rebuilt from the events.
 #[cfg(not(target_arch = "wasm32"))]
-fn upsert_item_tx(tx: &Transaction<'_>, item: &WorkItem) -> Result<(), WorkGraphError> {
-    let json = serde_json::to_string(item).map_err(|err| WorkGraphError::Store(err.to_string()))?;
+fn upsert_item_row_tx(
+    tx: &Transaction<'_>,
+    item: &WorkItem,
+    targets: &WorkItemTargets,
+) -> Result<(), WorkGraphError> {
+    let json = stored_item_json(item, targets)?;
     tx.execute(
         "INSERT INTO workgraph_items
             (realm_id, namespace, item_id, revision, updated_at_utc, item_json)
@@ -4968,8 +5331,21 @@ fn map_sqlite_insert_edge_error(err: rusqlite::Error, edge: &WorkEdge) -> WorkGr
     }
 }
 
+/// Record `event`. An event that carries its item records the item as its
+/// row holds it at this point of the transaction, the targets beside the
+/// released members: every write of an item row precedes its event, so the
+/// projection rebuilt from the events holds what the rows held.
 #[cfg(not(target_arch = "wasm32"))]
 fn insert_event_tx(tx: &Transaction<'_>, event: &WorkGraphEvent) -> Result<(), WorkGraphError> {
+    let recorded;
+    let event = match event.item_id.as_ref() {
+        Some(item_id) if event.payload.get("item").is_some() => {
+            let targets = select_item_targets(tx, &event.realm_id, &event.namespace, item_id)?;
+            recorded = event_with_item_targets(event.clone(), &targets)?;
+            &recorded
+        }
+        _ => event,
+    };
     let json =
         serde_json::to_string(event).map_err(|err| WorkGraphError::Store(err.to_string()))?;
     tx.execute(
@@ -5600,8 +5976,11 @@ fn replay_event_tx(tx: &Transaction<'_>, event: &WorkGraphEvent) -> Result<(), W
         | WorkGraphEventKind::Blocked
         | WorkGraphEventKind::Closed
         | WorkGraphEventKind::EvidenceAdded => {
-            let item = payload_field::<WorkItem>(event, "item")?;
-            upsert_item_tx(tx, &item)
+            // The event's item is the row as it was recorded: the released
+            // item and its targets. An event written without targets (by a
+            // build that knew none) leaves the row without them.
+            let row = payload_field::<crate::targets::WorkItemView>(event, "item")?;
+            upsert_item_row_tx(tx, &row.item, &row.targets)
         }
     }
 }
@@ -5978,7 +6357,6 @@ mod tests {
                 cancelled_child_join_policy: Default::default(),
                 labels: BTreeSet::new(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -5999,7 +6377,6 @@ mod tests {
                 cancelled_child_join_policy: Default::default(),
                 labels: BTreeSet::new(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -6042,7 +6419,6 @@ mod tests {
                 cancelled_child_join_policy: Default::default(),
                 labels: BTreeSet::new(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -6197,7 +6573,6 @@ mod tests {
                 cancelled_child_join_policy: Default::default(),
                 labels: BTreeSet::new(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -6242,7 +6617,6 @@ mod tests {
                 priority: Default::default(),
                 labels: Default::default(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -6848,7 +7222,6 @@ mod tests {
                 cancelled_child_join_policy: Default::default(),
                 labels: BTreeSet::new(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -6896,7 +7269,6 @@ mod tests {
                 completion_policy: None,
                 labels: None,
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -6966,7 +7338,6 @@ mod tests {
                 completion_policy: None,
                 labels: None,
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -7028,7 +7399,6 @@ mod tests {
                 cancelled_child_join_policy: Default::default(),
                 labels: BTreeSet::new(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -7111,7 +7481,6 @@ mod tests {
                 cancelled_child_join_policy: Default::default(),
                 labels: BTreeSet::new(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -7132,7 +7501,6 @@ mod tests {
                 cancelled_child_join_policy: Default::default(),
                 labels: BTreeSet::new(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -7209,7 +7577,6 @@ mod tests {
                 priority: Default::default(),
                 labels: Default::default(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),

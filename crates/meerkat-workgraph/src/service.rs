@@ -40,6 +40,9 @@ use crate::{
     validate_workgraph_attention_projection_current,
 };
 
+// The verbs for a work item's targets, beside the released ones below.
+mod targets;
+
 fn validate_execution_evidence(
     binding: &WorkExecutionBinding,
     kind: WorkExecutionEvidenceKind,
@@ -480,7 +483,6 @@ impl WorkGraphService {
             priority: request.priority,
             labels: request.labels,
             due_at: request.due_at,
-            finish_by: request.finish_by,
             not_before: request.not_before,
             snoozed_until: request.snoozed_until,
             external_refs: request.external_refs,
@@ -2825,7 +2827,6 @@ mod tests {
             cancelled_child_join_policy: Default::default(),
             labels: BTreeSet::new(),
             due_at: None,
-            finish_by: None,
             not_before: None,
             snoozed_until: None,
             external_refs: Vec::new(),
@@ -3099,7 +3100,6 @@ mod tests {
                 completion_policy: None,
                 labels: None,
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -4285,7 +4285,6 @@ mod tests {
                 priority: Default::default(),
                 labels: Default::default(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -4458,7 +4457,6 @@ mod tests {
                 completion_policy: None,
                 labels: None,
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -5471,7 +5469,6 @@ mod tests {
                 priority: Default::default(),
                 labels: Default::default(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),

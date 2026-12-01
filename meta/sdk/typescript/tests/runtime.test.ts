@@ -3312,6 +3312,43 @@ describe("MobHandle finish-by verification", () => {
     });
   }
 
+  for (const operation of ["create", "goal-create"] as const) {
+    it(`a host that drops finish-by on ${operation} answers the committed item without it`, async () => {
+      // A gateway of an earlier release reads past the member: it commits the
+      // item and answers it with no finish_by key. The caller learns that
+      // from the answer of its one call, which names the committed item. A
+      // read by that id shows the item without the target, and the create is
+      // sent once.
+      const { handle, calls, setResponse } = createMockRuntime();
+      const value = "2030-01-02T03:04:05Z";
+      const committed = { ...WG_ITEM_WIRE, id: "work_committed", revision: 1 };
+      assert.equal("finish_by" in committed, false);
+      setResponse(() => ({ item: committed, attention: WG_ATTENTION_WIRE }));
+      const result = operation === "create"
+        ? handle.workgraphCreate("Target", { finishBy: value })
+        : handle.workgraphGoalCreate("Target", { kind: "session", sessionId: "session_1" }, { finishBy: value });
+      let mismatch: unknown;
+      await assert.rejects(result, (error: unknown) => {
+        assert.ok(error instanceof ContractMismatchError);
+        assert.match(error.message, /may already have committed/);
+        mismatch = error;
+        return true;
+      });
+      assert.ok(mismatch instanceof ContractMismatchError);
+      const method = `meta/workgraph/${operation === "create" ? "create" : "goal/create"}`;
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].method, method);
+      assert.equal((calls[0].params as Record<string, unknown>).finish_by, value);
+      assert.equal(mismatch.returnedItemId, "work_committed");
+      assert.equal(mismatch.returnedItemRevision, 1);
+      const recovered = await handle.workgraphGet(mismatch.returnedItemId!);
+      assert.equal(recovered.id, "work_committed");
+      assert.equal(recovered.revision, 1);
+      assert.equal(recovered.finishBy, null);
+      assert.deepEqual(calls.map((call) => call.method), [method, "meta/workgraph/get"]);
+    });
+  }
+
   it("finish-by mismatch never invents or coerces a recovery identity", async () => {
     for (const item of [
       null, [], {}, { id: 42, revision: 9 }, { id: "", revision: 9 }, { id: " ", revision: 9 },

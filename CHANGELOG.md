@@ -35,13 +35,6 @@ them.
 
 ## [Unreleased]
 
-### Breaking
-
-- Rust `WorkItem`, `CreateWorkItemRequest`, `GoalCreateRequest`,
-  `PublicGoalCreateRequest` and `UpdateWorkItemRequest` gain a `finish_by` field;
-  direct struct constructors must supply it. `WorkFinishByUpdate` provides tagged
-  Set/Clear updates; omission and null retain the current value.
-
 ### Added
 
 - **An observer can tell a mob that finished from one that is quiet, stopped or closed.** Until now one observation of a mob answered a count of work in flight and `is_idle()`, which is also true for a stopped mob and for a completed mob with nothing in flight, and says nothing about what the observation did not read. The observation now also answers where the mob stands, as one word:
@@ -64,26 +57,17 @@ them.
 
 - **`mob_check_member` says where a member stands.** Its result gains `standing`, one word chosen from the typed status alone: `finished` (the member's retirement is recorded), `running`, `retiring`, `broken`, `no_run_open` (seated, no turn open), `run_state_unread` (seated, the run state could not be read) or `unknown` (the mob has no record of the member). No word says idle: the status reads whether a turn is open, not the member's queued inputs or pending operations.
 
-- Optional, nonoperative `finish_by` item data is preserved by create, read,
-  event replay, realm copying and the generated SDK types. It gates no
-  readiness, claim, order, wake or close; a keyed create's identity covers it
-  (see the keyed create entry below). It changes no attention authority.
-  Setting or clearing it advances the item revision, so an older attention
-  projection becomes stale. An item in a terminal status takes no update, so
-  its target cannot be set or cleared there. The existing `due_at` remains
-  activation eligibility; its
-  omitted/null update semantics are unchanged and existing dates cannot be
-  cleared today.
-- `rkat workgraph goal-create --finish-by <RFC3339>` sets the target; item output
-  displays it. Update APIs/tools accept `{ "op": "set", "value": "<RFC3339>" }`
-  or `{ "op": "clear" }`. Old writers/rebuilders can drop this new data and old
-  servers may ignore it. No ledger version fence is added for this nonoperative
-  field.
-- Keyed create includes the encoded `finish_by` in its request identity: an
-  equal value replays, while a changed, added or removed value conflicts without
-  a write. When an older server ignored this field and admitted the key without
-  it, replaying the same field-bearing request to a newer server conflicts;
-  the reverse also conflicts after rollback.
+- **A work item can carry a finish-by target, which gates nothing.** `finish_by` is optional item data: when the work is meant to be finished. It gates no readiness, claim, order, wake or close. An item whose target lies in the future is ready and claimable now, and one whose target has passed is not closed, reordered or reported. The existing `due_at`, `not_before` and `snoozed_until` gate exactly as before; their omitted/null update semantics are unchanged and they still cannot be cleared. The target changes no attention authority. Setting or clearing it advances the item's revision, so an older attention projection becomes stale. An item in a terminal status takes no update, so its target cannot be set or cleared there.
+
+  - Wire. The WorkGraph tools and Meta's WorkGraph methods take `finish_by` on create (and Meta's goal create) as an RFC3339 timestamp beside the request's other members. An update takes `{ "op": "set", "value": "<RFC3339>" }` or `{ "op": "clear" }`; an absent or null `finish_by` keeps the target. Every surface that answers an item (the tools, JSON-RPC `workgraph/*`, REST, Meta's methods) answers `finish_by` beside the item's own members and leaves it out when the item has none.
+  - Command line: `rkat workgraph goal-create --finish-by <RFC3339>` sets the target, and item output shows it.
+  - Rust: no released type changes. `WorkItem`, `CreateWorkItemRequest`, `UpdateWorkItemRequest`, `GoalCreateRequest` and `PublicGoalCreateRequest` are as in 0.9.19. The target is carried by new non-exhaustive types of `meerkat-workgraph`, re-exported by `meerkat`: `WorkItemTargets`, `WorkItemTargetsUpdate` and `WorkFinishByUpdate`; `WorkItemView` and `WorkGoalView`, an item with its targets, serialized as the one object above; `CreateWorkItemWithTargets`, `UpdateWorkItemWithTargets`, `GoalCreateWithTargets` and `PublicGoalCreateWithTargets`, a released request with the targets beside it, read from the same arguments; `WorkGraphItemViewsResponse` and `WorkGraphSnapshotView`. `WorkGraphService` gains `create_with_targets`, `create_idempotent_with_targets`, `create_idempotent_with_targets_and_fence`, `create_goal_with_targets` and `update_with_targets`, and the readers `get_view`, `item_view`, `item_views`, `item_targets`, `goal_view`, `goal_status_view`, `list_page_views`, `ready_page_views` and `snapshot_views`. The released `create`, `create_idempotent`, `create_goal` and `update` are unchanged: they create an item with no target and keep the target an item has.
+  - Stores: `WorkGraphStore` gains provided methods only (`keeps_item_targets`, `read_item_targets`, `insert_item_with_targets`, `insert_item_admitted_with_targets`, `insert_goal_with_targets`, `update_item_with_targets_cas`). The memory and SQLite stores keep the target with the item. SQLite holds it as one key of the item's own stored row, so there is no migration and no ledger version change; the item, its target and its event are one transaction, and every later rewrite of the item carries the target. A host's own store that does not override the provided methods reads no target and refuses a create or an update that carries one with its unsupported-backend refusal (`capability_unavailable` at the tool door) before anything is written. Without a target it works as before.
+  - A keyed create's identity covers the target: the same key with an equal target replays, and a changed, added or removed target conflicts without a write. A keyed create without a target has the identity it had.
+
+  What a caller that asks for a target gets back from the one call it made is one of three things: the committed item with its target; a refusal, with nothing written (a store that keeps no targets); or, from a host of an earlier release, the committed item without the target (the first limit below). An item is never created with its target refused.
+
+  Limits. A host of 0.9.19 or earlier reads past `finish_by` in a request: it commits the create or the update without the target and answers the item without it. A caller that needs the target compares the answer with what it asked for; the Meta SDK helpers do, and name the committed item in their error (see Meta's changelog). A keyed create admitted by such a host without the target conflicts when the same request is replayed to this release, and the reverse after a rollback. A build of 0.9.19 or earlier that rewrites an item's stored row, or rebuilds an item from an event it wrote, loses the target and keeps the rest of the item.
 
 ### Changed
 

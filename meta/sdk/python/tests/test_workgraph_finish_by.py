@@ -103,6 +103,37 @@ async def test_finish_by_mismatch_preserves_committed_item_for_read_recovery(ope
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["create", "goal_create"])
+async def test_a_host_that_drops_finish_by_answers_the_committed_item_without_it(operation):
+    """A gateway of an earlier release reads past the member: it commits the
+    item and answers it with no ``finish_by`` key. The caller learns that from
+    the answer of its one call, which names the committed item by id and
+    revision. A read by that id shows the item without the target, and the
+    create is sent once."""
+    value = "2030-01-02T03:04:05Z"
+    method = f"meta/workgraph/{'create' if operation == 'create' else 'goal/create'}"
+    committed = {"id": "work_committed", "revision": 1, "title": "Target"}
+    assert "finish_by" not in committed
+    handle, calls = make_mock_mob_handle({
+        method: {"item": committed, "attention": {}},
+        "meta/workgraph/get": {"item": committed},
+    })
+    with pytest.raises(ContractMismatchError, match="may already have committed") as caught:
+        if operation == "create":
+            await handle.workgraph_create("Target", finish_by=value)
+        else:
+            await handle.workgraph_goal_create("Target", {"kind": "session", "session_id": "session_1"}, finish_by=value)
+    assert calls[0][0] == method and calls[0][1]["finish_by"] == value  # The target was asked for.
+    assert len(calls) == 1  # One create; the mismatch sends nothing.
+    assert caught.value.returned_item_id == "work_committed"
+    assert caught.value.returned_item_revision == 1
+    recovered = await handle.workgraph_get(caught.value.returned_item_id)
+    assert (recovered.id, recovered.revision) == ("work_committed", 1)
+    assert recovered.finish_by is None  # Committed without the target.
+    assert [name for name, _ in calls] == [method, "meta/workgraph/get"]  # No second create.
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("item", [
     None, [], {},
     {"id": 42, "revision": 9}, {"id": "", "revision": 9}, {"id": " ", "revision": 9},

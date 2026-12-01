@@ -251,7 +251,7 @@ AuditJobEndRequests ==
     [input : {AuditJobEnd}, running : BOOLEAN, boundary : BOOLEAN]
 
 \* The job-end requests of the narrow space: no active turn boundary, with
-\* intent match, no active turn boundary, with and without a run in flight.
+\* and without a run in flight.
 AuditPathJobEndRequests ==
     {p \in AuditJobEndRequests : ~p.boundary}
 

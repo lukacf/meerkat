@@ -92,6 +92,47 @@ pub struct SendMessageInput {
     pub handling_mode: HandlingMode,
 }
 
+/// The arguments of `send_message`: the released [`SendMessageInput`] and,
+/// beside it, the delivery marks a sender may ask for. The released input
+/// keeps its members; what a call may say more is typed here.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SendMessageToolInput {
+    #[serde(flatten)]
+    released: SendMessageInput,
+    /// Optional. Marks this message as your latest word on a topic for this
+    /// peer: while the peer has not read your earlier brief on the same
+    /// topic, this one replaces it, so the peer reads only the latest.
+    /// Leave it out for an ordinary message.
+    #[serde(default)]
+    brief: Option<SendMessageBriefInput>,
+}
+
+/// The `brief` argument of `send_message`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SendMessageBriefInput {
+    /// What the brief is about, in your own words, at most 128 bytes, with
+    /// no control character and no white space at either end. Two briefs
+    /// are on the same topic when this text is the same.
+    topic: String,
+}
+
+impl SendMessageToolInput {
+    /// The delivery marks the call asks for. A mark that does not read
+    /// refuses the call: the message is never sent without it.
+    fn marks(&self) -> Result<meerkat_core::comms::PeerMessageMarks, CommsToolCallError> {
+        let marks = meerkat_core::comms::PeerMessageMarks::default();
+        let Some(brief) = &self.brief else {
+            return Ok(marks);
+        };
+        let topic =
+            meerkat_core::comms::PeerBriefTopic::parse(brief.topic.as_str()).map_err(|error| {
+                CommsToolCallError::InvalidArguments(format!("brief.topic: {error}"))
+            })?;
+        Ok(marks.with_brief(meerkat_core::comms::PeerBrief::new(topic)))
+    }
+}
+
 /// Reply to a peer message delivered in the current turn.
 ///
 /// Pre-addressed: the runtime minted a typed reply capability for this turn's
@@ -333,7 +374,7 @@ pub fn tools_list() -> Vec<Value> {
         json!({
             "name": "send_message",
             "description": format!("{}{}", "Send a fire-and-forget message to a peer. No response is expected.\n\nWhen to use: Use send_message for one-way collaboration - status updates, notifications, sharing results, or any case where you do not need the peer to reply with structured data. If you need a correlated reply, use send_request instead.\n\nhandling_mode:\n- \"queue\": The message is delivered at the peer's next turn boundary. Use for ordinary collaboration where you do not want to preempt the peer's current task.\n- \"steer\": The peer processes your message immediately, interrupting its current work. Use only for urgent or time-sensitive collaboration.", "\n\nExamples:\n1. Fire-and-forget collaboration:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"FYI: the database migration completed successfully.\", \"handling_mode\": \"queue\"}\n2. Send a generated image without expecting a reply:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"Here is the generated mockup.\", \"blocks\": [{\"type\":\"image_ref\",\"source\":\"blob\",\"blob_id\":\"sha256:generated-image\",\"media_type\":\"image/png\"}], \"handling_mode\": \"queue\"}\n3. Urgent preemption:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"display_name\": \"reporter\", \"body\": \"Stop before editing section 3; the requirement changed.\", \"handling_mode\": \"steer\"}\n\nFailure handling:\n- peer_not_found_or_not_trusted: The peer_id does not match a trusted peer. Call peers first to pick a peer_id.\n- peer_unreachable: The peer exists but is offline or the transport failed. Retry after a delay or inform the user.\n- message_too_large: The message, with its images, is larger than the transport to that peer carries. Nothing was sent and the same message is refused again: send less, or send it in parts."),
-            "inputSchema": schema_for::<SendMessageInput>()
+            "inputSchema": schema_for::<SendMessageToolInput>()
         }),
         json!({
             "name": "reply_to_peer",
@@ -465,8 +506,12 @@ pub async fn handle_tools_call_typed(
             dispatch(ctx, command, governed_send_origin(dispatch_context)).await
         }
         "send_message" => {
-            let input: SendMessageInput = serde_json::from_value(args.clone())
+            let input: SendMessageToolInput = serde_json::from_value(args.clone())
                 .map_err(|e| format!("Invalid arguments: {e}"))?;
+            // Read before anything is resolved or sent: a mark that does
+            // not read refuses the call.
+            let marks = input.marks()?;
+            let input = input.released;
             let to = peer_route(ctx, input.peer_id, input.display_name.as_deref())?;
             let blocks = resolve_message_blocks(&input.body, input.blocks, dispatch_context)?;
             // Single content authority: when blocks are present they own the
@@ -490,7 +535,7 @@ pub async fn handle_tools_call_typed(
                 in_reply_to: None,
             }
             .with_objective_id(objective_id_from_dispatch_context(dispatch_context)?);
-            dispatch(ctx, command, governed_send_origin(dispatch_context)).await
+            dispatch_marked(ctx, command, marks, governed_send_origin(dispatch_context)).await
         }
         "send_request" => {
             let input: SendRequestInput = serde_json::from_value(args.clone())
@@ -991,7 +1036,7 @@ async fn dispatch(
     command: CommsCommand,
     governed_origin: Option<meerkat_core::GovernedSendOrigin>,
 ) -> Result<Value, CommsToolCallError> {
-    // No tool has an argument for a mark.
+    // A send that takes no mark from its arguments.
     dispatch_marked(
         ctx,
         command,
@@ -1026,13 +1071,14 @@ async fn dispatch_marked(
             runtime
                 .send_with_governed_origin(command, governed_origin)
                 .await
+                .map(|receipt| (receipt, None))
         } else {
             runtime
                 .send_marked(command, marks, governed_origin)
                 .await
-                .map(|marked| marked.receipt)
+                .map(|marked| (marked.receipt, Some(marked.marks_delivery)))
         };
-        let receipt = sent.map_err(|error| match error {
+        let (receipt, marks_delivery) = sent.map_err(|error| match error {
             // The runtime refused a response addressed to a peer that did not
             // send the request: the call's `peer_id` is the invalid argument.
             error @ SendError::ResponseAddresseeNotRequester { .. } => {
@@ -1086,7 +1132,7 @@ async fn dispatch_marked(
             .into(),
             other => other.to_string().into(),
         })?;
-        return Ok(sent_result(&cmd_kind, receipt));
+        return Ok(sent_result(&cmd_kind, receipt, marks_delivery));
     }
 
     Ok(dispatch_without_runtime(
@@ -1160,7 +1206,7 @@ async fn dispatch_without_runtime(
             reject_runtime_less_blob_blocks(blocks.as_deref())?;
             // The per-send taint override rides to the router's stamping
             // choke point even on the runtime-less fallback path.
-            let (outcome, _took) = ctx
+            let (outcome, took) = ctx
                 .router
                 .send_with_extras(
                     dest_peer_id,
@@ -1175,7 +1221,7 @@ async fn dispatch_without_runtime(
                     },
                     content_taint,
                     governed_origin,
-                    crate::signed_extras::SignedKindExtras::marks(marks),
+                    crate::signed_extras::SignedKindExtras::marks(marks.clone()),
                 )
                 .await
                 .map_err(|e| format_router_send_error(&dest_display, e))?;
@@ -1185,6 +1231,7 @@ async fn dispatch_without_runtime(
                     envelope_id: outcome.envelope_id,
                     delivery: outcome.delivery,
                 },
+                fallback_marks_delivery(&marks, took),
             ))
         }
         CommsCommand::IncarnationFencedPeerMessage {
@@ -1197,7 +1244,7 @@ async fn dispatch_without_runtime(
             ..
         } => {
             reject_runtime_less_blob_blocks(blocks.as_deref())?;
-            let (outcome, _took) = ctx
+            let (outcome, took) = ctx
                 .router
                 .send_with_extras(
                     dest_peer_id,
@@ -1212,7 +1259,7 @@ async fn dispatch_without_runtime(
                     },
                     content_taint,
                     governed_origin,
-                    crate::signed_extras::SignedKindExtras::marks(marks),
+                    crate::signed_extras::SignedKindExtras::marks(marks.clone()),
                 )
                 .await
                 .map_err(|e| format_router_send_error(&dest_display, e))?;
@@ -1222,6 +1269,7 @@ async fn dispatch_without_runtime(
                     envelope_id: outcome.envelope_id,
                     delivery: outcome.delivery,
                 },
+                fallback_marks_delivery(&marks, took),
             ))
         }
         CommsCommand::PeerLifecycle { kind, params, .. } => {
@@ -1239,6 +1287,7 @@ async fn dispatch_without_runtime(
                     envelope_id: outcome.envelope_id,
                     delivery: outcome.delivery,
                 },
+                None,
             ))
         }
         CommsCommand::PeerRequest { .. } => Err(runtime_command_authority_unavailable_message()),
@@ -1271,12 +1320,32 @@ fn runtime_command_authority_unavailable_message() -> String {
     format!("tool_unavailable: {RUNTIME_COMMAND_AUTHORITY_UNAVAILABLE_CODE}")
 }
 
-fn sent_result(kind: &str, receipt: SendReceipt) -> Value {
-    json!({
+/// The answer of a send. `marks_delivery` is given for a marked send only
+/// and is written beside the released receipt, which keeps its form: what
+/// the receiver said it took of the marks, as far as the sender can tell.
+fn sent_result(
+    kind: &str,
+    receipt: SendReceipt,
+    marks_delivery: Option<meerkat_core::comms::PeerMessageMarksDelivery>,
+) -> Value {
+    let mut answer = json!({
         "status": "sent",
         "kind": kind,
         "receipt": CommsSendResult::from(receipt),
-    })
+    });
+    if let (Some(marks_delivery), Value::Object(answer)) = (marks_delivery, &mut answer) {
+        answer.insert("marks_delivery".to_string(), json!(marks_delivery));
+    }
+    answer
+}
+
+/// What a send without a runtime says of the marks it carried: nothing for
+/// an unmarked send, else what the receiver's acknowledgement named.
+fn fallback_marks_delivery(
+    marks: &meerkat_core::comms::PeerMessageMarks,
+    took: Option<Vec<meerkat_core::comms::PeerMessageMember>>,
+) -> Option<meerkat_core::comms::PeerMessageMarksDelivery> {
+    (!marks.is_empty()).then(|| meerkat_core::comms::PeerMessageMarksDelivery::of_sent(marks, took))
 }
 
 /// Validate a canonical [`PeerId`] against the runtime-facing trust store.

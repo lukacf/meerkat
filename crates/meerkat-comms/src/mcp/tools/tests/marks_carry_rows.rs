@@ -4,6 +4,11 @@
 //! message whose blocks are rebuilt for the transport, the receiver's queue
 //! claim, and the send without a runtime. The command, the signed kind, the
 //! interaction content and the receipt keep their released forms.
+//!
+//! The `send_message` tool takes one mark from its arguments, `brief`: the
+//! rows at the end show the argument reaching the claim, the answer's
+//! `marks_delivery` beside the released receipt, the released answer of a
+//! send without a brief, and the refusal of a brief that does not read.
 
 use super::*;
 use meerkat_core::comms::{PeerAttachment, PeerBrief, PeerBriefTopic, PeerMessageMarks};
@@ -368,4 +373,216 @@ async fn an_unmarked_send_carries_no_mark_and_only_a_peer_message_takes_one() {
 
     let refused = dispatch_marked(&ctx, lifecycle, both_marks(), None).await;
     assert!(refused.is_err(), "{refused:?}");
+}
+
+/// The arguments of a `send_message` call that marks its message as a brief
+/// on `topic`.
+fn brief_arguments(peer_id: meerkat_core::comms::PeerId, topic: &str) -> Value {
+    json!({
+        "peer_id": peer_id,
+        "body": "status: all done",
+        "handling_mode": "queue",
+        "brief": { "topic": topic },
+    })
+}
+
+/// The keys of a tool answer, sorted.
+fn answer_keys(answer: &Value) -> Vec<&str> {
+    let mut keys: Vec<&str> = answer
+        .as_object()
+        .expect("the answer is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// `send_message` takes a brief: the receiver's queue claim holds the brief
+/// mark with the topic the call named, and the answer says, beside the
+/// released receipt, that the receiver took it.
+#[tokio::test]
+async fn the_send_tool_takes_a_brief_and_the_answer_says_the_receiver_took_it() {
+    let (mut ctx, peer_id, sender, receiver, finalizer) =
+        make_runtime_less_inproc_delivery_pair().await;
+    ctx.runtime = Some(RuntimeCommsCommandHandle::new(sender));
+    let read = spawn_claim_read(receiver, finalizer);
+
+    let answer = handle_tools_call(&ctx, "send_message", &brief_arguments(peer_id, "status"))
+        .await
+        .expect("the marked send is delivered");
+
+    let (marks, candidate) = read.await.expect("claim task");
+    assert_eq!(
+        marks,
+        PeerMessageMarks::default().with_brief(PeerBrief::new(
+            PeerBriefTopic::parse("status").expect("a topic")
+        )),
+        "the claim holds the brief the call named and no other mark"
+    );
+    assert!(
+        matches!(
+            &candidate.interaction.content,
+            meerkat_core::InteractionContent::Message { body, .. } if body == "status: all done"
+        ),
+        "{:?}",
+        candidate.interaction.content
+    );
+    assert_eq!(
+        answer_keys(&answer),
+        ["kind", "marks_delivery", "receipt", "status"],
+        "{answer}"
+    );
+    assert_eq!(answer["marks_delivery"], json!({ "taken": ["brief"] }));
+    assert_eq!(answer["status"], "sent");
+    assert!(answer["receipt"].is_object(), "{answer}");
+}
+
+/// The same call from a tool context without a runtime: the brief reaches
+/// the receiver's claim and the answer says what the receiver took.
+#[tokio::test]
+async fn the_send_tool_takes_a_brief_without_a_runtime() {
+    let (ctx, peer_id, _sender, receiver, finalizer) =
+        make_runtime_less_inproc_delivery_pair().await;
+    let read = spawn_claim_read(receiver, finalizer);
+
+    let answer = handle_tools_call(&ctx, "send_message", &brief_arguments(peer_id, "status"))
+        .await
+        .expect("the marked send is delivered");
+
+    let (marks, _candidate) = read.await.expect("claim task");
+    assert_eq!(
+        marks.brief.as_ref().map(|brief| brief.topic.as_str()),
+        Some("status")
+    );
+    assert_eq!(marks.attachments, None);
+    assert_eq!(answer["marks_delivery"], json!({ "taken": ["brief"] }));
+}
+
+/// A send without a brief answers the released shape: no key beside
+/// `status`, `kind` and `receipt`, with and without a runtime.
+#[tokio::test]
+async fn a_send_without_a_brief_answers_the_released_shape() {
+    for with_runtime in [true, false] {
+        let (mut ctx, peer_id, sender, receiver, finalizer) =
+            make_runtime_less_inproc_delivery_pair().await;
+        if with_runtime {
+            ctx.runtime = Some(RuntimeCommsCommandHandle::new(sender));
+        }
+        let read = spawn_claim_read(receiver, finalizer);
+
+        let answer = handle_tools_call(
+            &ctx,
+            "send_message",
+            &json!({
+                "peer_id": peer_id,
+                "body": "status: all done",
+                "handling_mode": "queue",
+            }),
+        )
+        .await
+        .expect("the send is delivered");
+
+        let (marks, _candidate) = read.await.expect("claim task");
+        assert!(marks.is_empty(), "{marks:?}");
+        assert_eq!(
+            answer_keys(&answer),
+            ["kind", "receipt", "status"],
+            "{answer}"
+        );
+    }
+}
+
+/// A brief whose topic does not read is refused as an argument the caller
+/// can correct, and nothing is sent: not the message without its mark
+/// either.
+#[tokio::test]
+async fn a_brief_whose_topic_does_not_read_is_refused_and_nothing_is_sent() {
+    let too_long = "t".repeat(129);
+    for (topic, with_runtime) in [
+        ("", true),
+        (" status", true),
+        (too_long.as_str(), true),
+        ("", false),
+    ] {
+        let (mut ctx, peer_id, sender, receiver, _finalizer) =
+            make_runtime_less_inproc_delivery_pair().await;
+        if with_runtime {
+            ctx.runtime = Some(RuntimeCommsCommandHandle::new(sender));
+        }
+
+        let refused = handle_tools_call_typed(
+            &ctx,
+            "send_message",
+            &brief_arguments(peer_id, topic),
+            &ToolDispatchContext::default(),
+        )
+        .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(CommsToolCallError::InvalidArguments(reason)) if reason.contains("brief.topic")
+            ),
+            "topic {topic:?}: {refused:?}"
+        );
+        let claim = CoreCommsRuntime::claim_classified_inbox_interaction(receiver.as_ref())
+            .await
+            .expect("test runtime claim surface must be available");
+        assert!(
+            claim.is_none(),
+            "topic {topic:?}: nothing reached the receiver"
+        );
+    }
+}
+
+/// A `brief` that is not an object with a topic is refused as well: the
+/// call is never sent as an unmarked message.
+#[tokio::test]
+async fn a_brief_of_another_shape_is_refused_and_nothing_is_sent() {
+    for brief in [json!("status"), json!({}), json!({ "topic": 7 })] {
+        let (mut ctx, peer_id, sender, receiver, _finalizer) =
+            make_runtime_less_inproc_delivery_pair().await;
+        ctx.runtime = Some(RuntimeCommsCommandHandle::new(sender));
+        let mut arguments = brief_arguments(peer_id, "status");
+        arguments["brief"] = brief.clone();
+
+        let refused = handle_tools_call(&ctx, "send_message", &arguments).await;
+        assert!(refused.is_err(), "brief {brief}: {refused:?}");
+        let claim = CoreCommsRuntime::claim_classified_inbox_interaction(receiver.as_ref())
+            .await
+            .expect("test runtime claim surface must be available");
+        assert!(
+            claim.is_none(),
+            "brief {brief}: nothing reached the receiver"
+        );
+    }
+}
+
+/// The schema of `send_message` is the released input's schema and one more
+/// optional property, `brief`: every released property and the list of
+/// required ones are unchanged.
+#[test]
+fn the_send_tool_schema_is_the_released_one_and_an_optional_brief() {
+    let released = schema_for::<SendMessageInput>();
+    let tools = tools_list();
+    let schema = tools
+        .iter()
+        .find(|tool| tool["name"] == "send_message")
+        .map(|tool| &tool["inputSchema"])
+        .expect("the send_message tool");
+
+    let mut properties = schema["properties"]
+        .as_object()
+        .expect("properties")
+        .clone();
+    let brief = properties.remove("brief").expect("the brief property");
+    assert_eq!(
+        Value::Object(properties),
+        released["properties"],
+        "the released properties are unchanged"
+    );
+    assert_eq!(schema["required"], released["required"]);
+    assert_eq!(schema["type"], released["type"]);
+    let brief_text = brief.to_string();
+    assert!(brief_text.contains("topic"), "{brief_text}");
 }

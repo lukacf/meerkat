@@ -571,26 +571,40 @@ async fn a_plain_retirement_journals_its_session_and_no_rotation() {
     );
 }
 
+/// What the journal says of the jobs a retirement left running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RetiredJobs {
+    /// The journal holds no such `Retired` fact.
+    NoRow,
+    /// The fact says it is not known.
+    NotKnown,
+    /// The fact keeps the list its read answered, which may be empty.
+    Read(Vec<String>),
+}
+
 /// What the `Retired` fact of `name` at `generation` says of the jobs that
-/// had not ended: the outer `None` when the journal holds no such fact; the
-/// inner `None` when the fact says it is not known, `Some` with the read's
-/// list otherwise.
+/// had not ended.
 fn jobs_not_ended(
     records: &[MemberLifecycleRecord],
     name: &str,
     generation: Generation,
-) -> Option<Option<Vec<String>>> {
-    records.iter().find_map(|record| match &record.event {
-        MemberLifecycleEvent::Retired {
-            agent_identity,
-            generation: retired,
-            jobs_not_ended,
-            ..
-        } if agent_identity.as_str() == name && *retired == generation => {
-            Some(jobs_not_ended.clone())
-        }
-        _ => None,
-    })
+) -> RetiredJobs {
+    records
+        .iter()
+        .find_map(|record| match &record.event {
+            MemberLifecycleEvent::Retired {
+                agent_identity,
+                generation: retired,
+                jobs_not_ended,
+                ..
+            } if agent_identity.as_str() == name && *retired == generation => Some(
+                jobs_not_ended
+                    .clone()
+                    .map_or(RetiredJobs::NotKnown, RetiredJobs::Read),
+            ),
+            _ => None,
+        })
+        .unwrap_or(RetiredJobs::NoRow)
 }
 
 /// A retirement names the background shell jobs of its session that had not
@@ -612,7 +626,7 @@ async fn a_retirement_names_the_jobs_of_its_session_that_had_not_ended() {
     let records = mob.lifecycle().await;
     assert_eq!(
         jobs_not_ended(&records, "worker", G0),
-        Some(Some(named.clone())),
+        RetiredJobs::Read(named.clone()),
         "the retirement names the two jobs that had not ended"
     );
     assert_eq!(
@@ -623,7 +637,7 @@ async fn a_retirement_names_the_jobs_of_its_session_that_had_not_ended() {
     mob.restart().await;
     assert_eq!(
         jobs_not_ended(&mob.lifecycle().await, "worker", G0),
-        Some(Some(named)),
+        RetiredJobs::Read(named),
         "the journal row keeps the names across a restart"
     );
 }
@@ -654,15 +668,15 @@ async fn a_retirement_keeps_what_it_could_not_read_apart_from_none_left() {
         mob.retire(name).await;
     }
     let expected = [
-        ("unsaid", None),
-        ("none-left", Some(Vec::<String>::new())),
-        ("refused", None),
+        ("unsaid", RetiredJobs::NotKnown),
+        ("none-left", RetiredJobs::Read(Vec::new())),
+        ("refused", RetiredJobs::NotKnown),
     ];
     let records = mob.lifecycle().await;
     for (name, fact) in &expected {
         assert_eq!(
-            jobs_not_ended(&records, name, G0),
-            Some(fact.clone()),
+            &jobs_not_ended(&records, name, G0),
+            fact,
             "{name} is retired, and its row says what its read answered and no more"
         );
     }
@@ -670,8 +684,8 @@ async fn a_retirement_keeps_what_it_could_not_read_apart_from_none_left() {
     let records = mob.lifecycle().await;
     for (name, fact) in &expected {
         assert_eq!(
-            jobs_not_ended(&records, name, G0),
-            Some(fact.clone()),
+            &jobs_not_ended(&records, name, G0),
+            fact,
             "{name}: the stored row keeps the difference across a restart"
         );
     }
@@ -699,7 +713,7 @@ async fn a_rotation_onto_a_fresh_session_names_the_old_sessions_jobs() {
     let records = mob.lifecycle().await;
     assert_eq!(
         jobs_not_ended(&records, "rotated", G0),
-        Some(Some(vec!["job-old".to_string()])),
+        RetiredJobs::Read(vec!["job-old".to_string()]),
         "the rotation's retirement names the old session's job"
     );
 }

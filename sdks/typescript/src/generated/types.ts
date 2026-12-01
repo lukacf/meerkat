@@ -4120,6 +4120,13 @@ export interface WorkGraphEventsResponse {
   truncated?: boolean | null;
 }
 
+export interface WorkGraphFeedPage {
+  event_high_water_mark?: number | null;
+  events: WorkGraphEventRecord[];
+  next_after_seq?: number | null;
+  truncated?: boolean | null;
+}
+
 export interface WorkGraphIdParams {
   id: string;
   namespace?: string | null;
@@ -4233,6 +4240,19 @@ export interface WorkGraphEvent {
   kind: WorkGraphEventKind;
   namespace: string;
   payload?: unknown;
+  realm_id: string;
+  seq?: number | null;
+}
+
+export interface WorkGraphEventRecord {
+  actor?: WorkOwnerKey | null;
+  at: string;
+  facts?: unknown[];
+  item_id?: string | null;
+  kind: WorkGraphEventKind;
+  namespace: string;
+  payload?: unknown;
+  previous_labels?: string[] | null;
   realm_id: string;
   seq?: number | null;
 }
@@ -8792,6 +8812,17 @@ export function parseWorkGraphEventsResponse(value: unknown): WorkGraphEventsRes
   };
 }
 
+/** Fail-closed wire parser for WorkGraphFeedPage (K21): throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkGraphFeedPage(value: unknown): WorkGraphFeedPage {
+  const data = expectWireObject(value, "WorkGraphFeedPage");
+  return {
+    ...(data["event_high_water_mark"] === undefined || data["event_high_water_mark"] === null ? {} : { event_high_water_mark: expectWireInteger(data["event_high_water_mark"], "WorkGraphFeedPage.event_high_water_mark") }),
+    events: expectWireArray(requireWireField(data, "events", "WorkGraphFeedPage"), "WorkGraphFeedPage.events").map((entry) => parseWorkGraphEventRecord(entry)),
+    ...(data["next_after_seq"] === undefined || data["next_after_seq"] === null ? {} : { next_after_seq: expectWireInteger(data["next_after_seq"], "WorkGraphFeedPage.next_after_seq") }),
+    ...(data["truncated"] === undefined || data["truncated"] === null ? {} : { truncated: expectWireBoolean(data["truncated"], "WorkGraphFeedPage.truncated") }),
+  };
+}
+
 /** Fail-closed wire parser for WorkGraphSnapshot (K21): throws MeerkatError(INVALID_RESPONSE). */
 export function parseWorkGraphSnapshot(value: unknown): WorkGraphSnapshot {
   const data = expectWireObject(value, "WorkGraphSnapshot");
@@ -8939,6 +8970,23 @@ export function parseWorkEdgeKind(value: unknown): WorkEdgeKind {
 /** Fail-closed wire parser for WorkGraphEventKind (K21): throws MeerkatError(INVALID_RESPONSE). */
 export function parseWorkGraphEventKind(value: unknown): WorkGraphEventKind {
   return expectWireEnum(value, ["created", "updated", "readiness_observed", "claimed", "released", "blocked", "closed", "linked", "evidence_added", "attention_created", "attention_updated", "execution_bound", "execution_transitioned"], "WorkGraphEventKind") as WorkGraphEventKind;
+}
+
+/** Fail-closed wire parser for WorkGraphEventRecord (K21): throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkGraphEventRecord(value: unknown): WorkGraphEventRecord {
+  const data = expectWireObject(value, "WorkGraphEventRecord");
+  return {
+    ...(data["actor"] === undefined || data["actor"] === null ? {} : { actor: parseWorkOwnerKey(data["actor"]) }),
+    at: expectWireString(requireWireField(data, "at", "WorkGraphEventRecord"), "WorkGraphEventRecord.at"),
+    ...(data["facts"] === undefined || data["facts"] === null ? {} : { facts: expectWireArray(data["facts"], "WorkGraphEventRecord.facts") }),
+    ...(data["item_id"] === undefined || data["item_id"] === null ? {} : { item_id: expectWireString(data["item_id"], "WorkGraphEventRecord.item_id") }),
+    kind: parseWorkGraphEventKind(requireWireField(data, "kind", "WorkGraphEventRecord")),
+    namespace: expectWireString(requireWireField(data, "namespace", "WorkGraphEventRecord"), "WorkGraphEventRecord.namespace"),
+    ...(data["payload"] === undefined || data["payload"] === null ? {} : { payload: data["payload"] }),
+    ...(data["previous_labels"] === undefined || data["previous_labels"] === null ? {} : { previous_labels: expectWireArray(data["previous_labels"], "WorkGraphEventRecord.previous_labels").map((entry) => expectWireString(entry, "WorkGraphEventRecord.previous_labels[]")) }),
+    realm_id: expectWireString(requireWireField(data, "realm_id", "WorkGraphEventRecord"), "WorkGraphEventRecord.realm_id"),
+    ...(data["seq"] === undefined || data["seq"] === null ? {} : { seq: expectWireInteger(data["seq"], "WorkGraphEventRecord.seq") }),
+  };
 }
 
 /** Fail-closed wire parser for WorkAttentionBinding (K21): throws MeerkatError(INVALID_RESPONSE). */

@@ -114,8 +114,10 @@ import {
   HOSTED_RUNNER_EXCLUDED_TESTS,
   INTEGRATION_SUITES,
   LIVE_ONLY_FEATURES,
+  UNIT_SPLIT_PACKAGES,
   featureSuiteFilters,
   featureSuiteFlags,
+  readerSplitRows,
 } from "./ci-cargo-lanes.mjs";
 import { excludedTestsFilter, parseFilter, profileFilter } from "./ci-hook-coverage.mjs";
 import { loadNonRustReaders, readerSelectionsFor } from "./ci-non-rust-readers.mjs";
@@ -974,6 +976,37 @@ export function selectCommands({ paths, push, pr, ctx }) {
     const selectedByProfile = kind !== "test" || ctx.profileSelects(TEST_PROFILE, { kind: "test", binary: name, package: selection.package });
     if (plain && inClosure.has(selection.package) && kind !== "example" && selectedByProfile) continue;
     if (plain && kind === "test" && narrowedRun.get(selection.package)?.has(name)) continue;
+    // A reader that would build the library test binary of a package whose
+    // library tests compile in parts (the planner's UNIT_SPLIT_PACKAGES)
+    // runs the part rows the planner plans for it (readerSplitRows), so the
+    // local run builds what CI's row builds, never the whole binary. A
+    // reader in library code runs the package's test targets beside them,
+    // which build no library test. One the planner cannot place keeps the
+    // whole binary, and the notes say so.
+    if (UNIT_SPLIT_PACKAGES.some((entry) => entry.package === selection.package) && (whole || kind === "lib")) {
+      const pkg = ctx.packages.get(selection.package);
+      const planned = readerSplitRows({
+        packageName: selection.package,
+        pkg,
+        targets: whole ? libBinFlags(pkg) : targets,
+        tests: selection.tests,
+        entries: ctx.inventory.entries.filter(
+          (entry) => entry.package === selection.package && entry.target === selection.target && selection.reads.includes(entry.path),
+        ),
+      });
+      if (planned?.whole) {
+        notes.push(`reader ${selection.package} ${selection.target} keeps the whole library test binary (${planned.whole})`);
+      } else if (planned) {
+        const profile = whole ? TEST_PROFILE : ROW_PROFILE;
+        for (const row of planned.rows) {
+          readerRows.push({ package: selection.package, features: [...selection.features, ...row.features], whole: false, targets: row.targets, filter: row.filter, profile });
+        }
+        if (whole && pkg.targets.some((target) => target.kind.includes("test"))) {
+          readerRows.push({ package: selection.package, features: selection.features, whole: false, targets: ["--test", "*"], filter: null, profile });
+        }
+        continue;
+      }
+    }
     readerRows.push({
       package: selection.package,
       features: selection.features,
@@ -994,7 +1027,7 @@ export function selectCommands({ paths, push, pr, ctx }) {
       nextestCommand(ctx, {
         flags: ["-p", row.package, ...(features.length > 0 ? ["--features", features.join(",")] : [])],
         targets: row.targets,
-        profile: row.whole ? TEST_PROFILE : ROW_PROFILE,
+        profile: row.profile ?? (row.whole ? TEST_PROFILE : ROW_PROFILE),
         filter: row.filter,
         noTests: "fail",
       }),
@@ -1118,7 +1151,9 @@ export function buildContext() {
         {
           name: pkg.name,
           product: productOfPath(packageDir(pkg), products),
-          targets: pkg.targets.map((target) => ({ name: target.name, kind: target.kind })),
+          // src_path: the planner places a split library's reader rows by
+          // the library's source directory (readerSplitRows).
+          targets: pkg.targets.map((target) => ({ name: target.name, kind: target.kind, src_path: target.src_path })),
           devDependsOnFixture: pkg.dependencies.some((dep) => dep.name === FIXTURE_PACKAGE && dep.kind === "dev"),
           workspaceDeps: pkg.dependencies.filter((dep) => dep.source === null && byName.has(dep.name)).map((dep) => dep.name),
           // What testFeaturesOf reads: the package's features and metadata.

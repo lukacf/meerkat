@@ -3675,6 +3675,34 @@ pub trait SessionAgentBuilder: Send + Sync {
             "session builder cannot finalize the durable compaction stages of session {session_id} without its live agent"
         )))
     }
+
+    /// End the background work the archived session `session` started and
+    /// left running.
+    ///
+    /// The persistent service calls this seam once the archive of the
+    /// session is durable, with the session as it was archived. Nothing of
+    /// an archived session reads the result of work it started, so work
+    /// that outlives its turn (a background shell job) is ended and does
+    /// not run on without an owner. The builder owns this boundary because
+    /// it owns construction-time access to the stores such work is recorded
+    /// in. A builder whose agents start no such work has none to end, which
+    /// is the default; a builder that wraps another forwards it.
+    ///
+    /// The archive stands whatever this answers: an error says the work
+    /// could not be asked to end, and is the caller's to report. `deadline`
+    /// is the archive's own: an implementation asks no further work once it
+    /// has passed and leaves the rest untouched, since the archive must not
+    /// be held past its budget. The call is also dropped when the deadline
+    /// ends at one of its awaits, so each step of an implementation must
+    /// leave the work either asked or untouched.
+    async fn end_archived_session_background_work(
+        &self,
+        session: &meerkat_core::Session,
+        deadline: meerkat_core::time_compat::Instant,
+    ) -> Result<(), SessionError> {
+        let _ = (session, deadline);
+        Ok(())
+    }
 }
 
 /// Trait abstracting over the agent's run/cancel interface.
@@ -4924,6 +4952,21 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
     ) -> Result<Vec<Vec<meerkat_core::memory::MemoryRecord>>, SessionError> {
         self.builder
             .finalize_absent_session_compaction_stages(session_id, projections)
+            .await
+    }
+
+    /// End the background work the archived session `session` left running,
+    /// through this service's builder
+    /// ([`SessionAgentBuilder::end_archived_session_background_work`]).
+    /// The persistent service's archive is its only caller.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn end_archived_session_background_work(
+        &self,
+        session: &meerkat_core::Session,
+        deadline: meerkat_core::time_compat::Instant,
+    ) -> Result<(), SessionError> {
+        self.builder
+            .end_archived_session_background_work(session, deadline)
             .await
     }
 

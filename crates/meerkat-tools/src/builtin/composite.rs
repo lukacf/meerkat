@@ -1394,6 +1394,10 @@ impl AgentToolDispatcher for CompositeDispatcher {
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mgr) = self.job_manager {
+            // A job this session's host lost is found here, so that a run
+            // that calls no shell job tool is told of it: its end goes on
+            // the completion feed, which this boundary reads next.
+            mgr.recover_at_model_call_boundary().await;
             // Cleanup marker only. Agent-visible completion publication comes
             // from the canonical completion feed, not external update polling.
             let _ = mgr.drain_completed().await;
@@ -1533,6 +1537,10 @@ impl AgentToolDispatcher for CompositeDispatcher {
     ) -> Option<Arc<dyn meerkat_core::completion_feed::CompletionEnrichmentProvider>> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mgr) = self.job_manager {
+            // The agent that is given this manager as its completion
+            // enrichment reads the completion feed at its model-call
+            // boundaries: from here on its polls may find a lost job.
+            mgr.serve_an_agents_boundaries();
             return Some(Arc::clone(mgr)
                 as Arc<
                     dyn meerkat_core::completion_feed::CompletionEnrichmentProvider,

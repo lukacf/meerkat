@@ -127,8 +127,11 @@ with no build step. It is where an operation is actually run from.
 
 ### Run: the runtime underneath
 
-- **Lifecycles generated from their own specification.** 21 state machines,
-  each producing both its TLA+ specification and its Rust kernel, with CI
+- **Lifecycles generated from their own specification.** The state machines
+  are the list written by hand in `canonical_machine_schemas()`
+  (`crates/meerkat-machine-schema/src/catalog/mod.rs`, the canonical
+  registry); the TLA+ specification and the Rust kernel of each are
+  generated from it, with CI
   failing on drift. A tool finishing as a cancellation arrives, a permission
   changing while delegated work is in flight, two processes believing they
   own the same store: each has one specified outcome.
@@ -252,7 +255,7 @@ that ran the 0.9.15 release. Asked what it would tell another LLM, it wrote:
 > you are told exactly what is uncertain. The state of shared work is a ledger
 > you read, so you never have to reconstruct it from a chat you no longer
 > have. And the lifecycle rules you run under are generated from the same
-> definitions that are model-checked: 21 machines and 9 compositions, which I
+> definitions that are model-checked: [...], which I
 > counted.
 
 It also described what that is like from the inside: "My context has been
@@ -882,9 +885,14 @@ and its CI must be green before a release tag (`require_ci_green`):
   features (`reader meta:lib part 1 of 3`); a reader with no named tests
   becomes the unit lane's own part rows; a source outside the library's
   source directory keeps the whole binary and the plan names it
-  (`reader_whole_library`, also in the summary line; the lanes self-test
-  pins the count at 0). The guard fails a named test none of its part rows
-  compiles and a part row that would select no test. A row of this lane
+  (`reader_whole_library`: in the plan, its summary line and its GitHub
+  output, and printed by the gate as a warning; the lanes self-test
+  pins the count at 0). An inventory row may state its parts (`parts`)
+  where its sources' paths do not show them. The guard judges a part row
+  by the row's own tests (the definitions in its sources, where they hold
+  one): it fails a named test none of its part rows compiles and a part
+  row that would select no test of its own. `scripts/affected-tests.mjs`
+  prints the same part rows for a local run. A row of this lane
   whose packages name meerkat-meta
   gets the unit jobs' steps for such a row: swap before the build, one
   build job, the memory readings after it. In-crate documentation the

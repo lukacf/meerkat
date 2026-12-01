@@ -31,7 +31,7 @@ import {
   shellQuote,
   tlcSelection,
 } from "./affected-tests.mjs";
-import { INTEGRATION_SUITES, LIVE_ONLY_FEATURES } from "./ci-cargo-lanes.mjs";
+import { INTEGRATION_SUITES, LIVE_ONLY_FEATURES, UNIT_SPLIT_PACKAGES } from "./ci-cargo-lanes.mjs";
 import { parseNonRustReaders } from "./ci-non-rust-readers.mjs";
 import { loadProducts, testFeaturesOf } from "./ci-products.mjs";
 import { packageDir, readMetadata, workspacePackages } from "./rust-test-selector.mjs";
@@ -624,6 +624,59 @@ check("readers: features, live-only readers and whole packages", () => {
   const meta = selectCommands({ paths: ["meta/console/app.ts"], push: pushPlan(), pr: NO_PR, ctx: fixtureContext() });
   assert.deepEqual(lines(meta), []);
   assert.ok(meta.notes.some((note) => note.includes("under meta/ outside its crates")));
+});
+
+check("readers: a library whose tests compile in parts runs the planner's part rows", () => {
+  // Meta's library test binary compiles in parts (the planner's
+  // UNIT_SPLIT_PACKAGES): a reader of it runs the part rows the planner
+  // plans, never `-p meerkat-meta --lib` over the whole binary.
+  const split = UNIT_SPLIT_PACKAGES.find((entry) => entry.package === "meerkat-meta");
+  const inventory = parseNonRustReaders({
+    schema_version: 1,
+    paths: {
+      "meta/console/": [
+        { package: "meerkat-meta", target: "lib", scope: "target", tests: ["writes_the_console_sandbox_sources_over_stale_copies"], sources: ["meta/crates/meerkat-meta/src/mcp_apps_sandbox.rs"] },
+      ],
+      "meta/outside/": [{ package: "meerkat-meta", target: "lib", scope: "target", tests: ["reads_a_file"], sources: ["meta/crates/meerkat-meta/tests/outside_reader.rs"] }],
+      "meta/skills/": [{ package: "meerkat-meta", target: "lib", scope: "package", sources: ["meta/crates/meerkat-meta/src/mobpack.rs"] }],
+    },
+  });
+  const ctx = fixtureContext();
+  ctx.inventory = inventory;
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const metaPackage = ctx.packages.get("meerkat-meta");
+  ctx.packages.set("meerkat-meta", {
+    ...metaPackage,
+    targets: [
+      { name: "meerkat_meta", kind: ["lib"], src_path: resolve(repoRoot, "meta/crates/meerkat-meta/src/lib.rs") },
+      { name: "meta_gateway", kind: ["bin"], src_path: resolve(repoRoot, "meta/crates/meerkat-meta/src/bin/meta_gateway.rs") },
+      { name: "meta_gateway_bootstrap", kind: ["test"], src_path: resolve(repoRoot, "meta/crates/meerkat-meta/tests/meta_gateway_bootstrap.rs") },
+    ],
+  });
+  const onMeta = (rest) => `RUST_MIN_STACK=${META_STACK} ${nextest(rest)}`;
+  const partFlags = (part) => `-p meerkat-meta --features ${split.split},${split.part}${part}`;
+  const named = selectCommands({ paths: ["meta/console/app.ts"], push: pushPlan(), pr: NO_PR, ctx });
+  assert.deepEqual(lines(named, "tests"), [
+    onMeta(`${partFlags(1)} --lib --profile ${ROW_PROFILE} -E 'test(/(^|::)(writes_the_console_sandbox_sources_over_stale_copies)$/)' --no-tests=fail`),
+  ]);
+  // A reader in library code: the unit lane's part rows (the bins in the
+  // first, each later part its own modules), then the package's test
+  // targets, which build no library test.
+  const whole = lines(selectCommands({ paths: ["meta/skills/x.md"], push: pushPlan(), pr: NO_PR, ctx }), "tests");
+  assert.equal(whole.length, split.parts + 1, whole.join("\n"));
+  assert.equal(whole[0], onMeta(`${partFlags(1)} --lib --bins --profile ${TEST_PROFILE} --no-tests=fail`));
+  for (let part = 2; part <= split.parts; part += 1) {
+    assert.ok(whole[part - 1].startsWith(`RUST_MIN_STACK=${META_STACK} ./scripts/repo-cargo nextest run ${partFlags(part)} --lib --profile ${TEST_PROFILE} -E 'test(/^(`), whole[part - 1].slice(0, 200));
+  }
+  assert.equal(whole[split.parts], onMeta(`-p meerkat-meta --test '*' --profile ${TEST_PROFILE} --no-tests=fail`));
+  assert.ok(!whole.some((line) => / -p meerkat-meta (--lib|--profile)/.test(line)), "no command builds the whole library test binary");
+  // A source that cannot be placed keeps the whole binary, and says so.
+  const outside = selectCommands({ paths: ["meta/outside/x.txt"], push: pushPlan(), pr: NO_PR, ctx });
+  assert.deepEqual(lines(outside, "tests"), [onMeta(`-p meerkat-meta --lib --profile ${ROW_PROFILE} -E 'test(/(^|::)(reads_a_file)$/)' --no-tests=fail`)]);
+  assert.ok(
+    outside.notes.some((note) => note.includes("meerkat-meta lib keeps the whole library test binary") && note.includes("outside_reader.rs is outside meta/crates/meerkat-meta/src")),
+    outside.notes.join("\n"),
+  );
 });
 
 check("machine authority regenerates, then runs TLC for the touched machine", () => {

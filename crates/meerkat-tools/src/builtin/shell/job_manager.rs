@@ -284,6 +284,59 @@ pub enum CancelJobDisposition {
     Cancelled,
 }
 
+/// When a model-call boundary next reads a session's jobs to find one its
+/// host lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundaryRecovery {
+    /// The next boundary reads.
+    Owed,
+    /// The first boundary after this time (Unix milliseconds) reads: the
+    /// earliest lease end among the jobs that were running at the last read.
+    AfterLeaseEnd(u64),
+    /// No job was running at the last read: no boundary reads again until
+    /// this manager starts a job, which owes the read again.
+    Nothing,
+}
+
+/// Marks a model-call boundary's recovery pass for as long as it lives, so
+/// the mark is taken down when the pass ends, fails or is dropped.
+struct BoundaryPassMark<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> BoundaryPassMark<'a> {
+    fn set(mark: &'a std::sync::atomic::AtomicBool) -> Self {
+        mark.store(true, std::sync::atomic::Ordering::Release);
+        Self(mark)
+    }
+}
+
+impl Drop for BoundaryPassMark<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether the recovery pass has anything to do for `job`: it has not ended
+/// and is not running under a lease that still stands at `now`.
+fn owes_recovery(job: &meerkat_jobs::StoredJob, now: u64) -> bool {
+    job.terminal_result.is_none()
+        && !(job.machine_state.lifecycle_phase == JobPhase::Running
+            && job
+                .machine_state
+                .lease_expires_at_ms
+                .is_none_or(|lease_expires_at_ms| now <= lease_expires_at_ms))
+}
+
+/// When the next boundary reads, given the session's `jobs` as just read.
+fn next_boundary_recovery(jobs: &[meerkat_jobs::StoredJob]) -> BoundaryRecovery {
+    jobs.iter()
+        .filter(|job| {
+            job.terminal_result.is_none() && job.machine_state.lifecycle_phase == JobPhase::Running
+        })
+        .filter_map(|job| job.machine_state.lease_expires_at_ms)
+        .min()
+        .map_or(BoundaryRecovery::Nothing, BoundaryRecovery::AfterLeaseEnd)
+}
+
 /// Mechanical shell runner. It never derives lifecycle transitions.
 pub struct JobManager {
     config: ShellConfig,
@@ -298,6 +351,21 @@ pub struct JobManager {
     /// A manager nobody told otherwise runs recorded monitors again.
     monitor_tool_enabled: bool,
     recovery_lock: Mutex<()>,
+    /// When a model-call boundary next reads this session's jobs. A pure
+    /// cache of what the store said at this manager's last boundary read: it
+    /// decides when a boundary READS, never what is true of a job. A restart
+    /// forgets it: a new manager owes the first read again.
+    boundary_recovery: std::sync::Mutex<BoundaryRecovery>,
+    /// Set while a model-call boundary runs the recovery pass, under
+    /// `recovery_lock`. A boundary asks no monitor admission; see
+    /// `monitor_rerun_answer`.
+    boundary_pass: std::sync::atomic::AtomicBool,
+    /// Whether the owning dispatcher has handed this manager out as an
+    /// agent's completion enrichment, which an agent's build does when it
+    /// wires the agent's completion feed. Only that agent's model-call
+    /// boundaries read the feed, so only from then on does a poll recover;
+    /// see `recover_at_model_call_boundary`.
+    serves_an_agent: std::sync::atomic::AtomicBool,
     projections: Arc<Mutex<HashMap<JobId, JobProjection>>>,
     active_attempts: Arc<Mutex<HashMap<JobId, ActiveAttempt>>>,
     canonical_job_ops: Arc<std::sync::Mutex<HashMap<JobId, OperationId>>>,
@@ -336,6 +404,9 @@ impl JobManager {
             durable: None,
             monitor_tool_enabled: true,
             recovery_lock: Mutex::new(()),
+            boundary_recovery: std::sync::Mutex::new(BoundaryRecovery::Owed),
+            boundary_pass: std::sync::atomic::AtomicBool::new(false),
+            serves_an_agent: std::sync::atomic::AtomicBool::new(false),
             projections: Arc::new(Mutex::new(HashMap::new())),
             active_attempts: Arc::new(Mutex::new(HashMap::new())),
             canonical_job_ops: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -432,6 +503,16 @@ impl JobManager {
     /// Whether the origin session may start a monitor at this moment, which
     /// is what running a recorded one again amounts to.
     async fn monitor_rerun_answer(&self, durable: &DurableShellJobRuntime) -> MonitorRerunAnswer {
+        // A model-call boundary asks nothing. Its poll runs before the
+        // boundary applies a staged tool filter, so an admission read there
+        // could admit a monitor that filter refuses. The recorded monitors
+        // are left as they are for the session's next shell job call.
+        if self
+            .boundary_pass
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return MonitorRerunAnswer::NotKnown;
+        }
         if !self.monitor_tool_enabled {
             return MonitorRerunAnswer::Refused;
         }
@@ -458,6 +539,119 @@ impl JobManager {
         })
     }
 
+    /// The dispatcher that owns this manager has handed it out as an agent's
+    /// completion enrichment: that agent's model-call boundaries read the
+    /// completion feed, so from now on a poll recovers.
+    pub(crate) fn serve_an_agents_boundaries(&self) {
+        self.serves_an_agent
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The recovery owed at a model-call boundary, where the agent polls the
+    /// session's dispatcher for external updates. With it a session that
+    /// calls no shell job tool still learns of a job its host lost: the pass
+    /// ends the job and puts its end on the completion feed, which the
+    /// boundary reads next.
+    ///
+    /// An agent's build polls the same entry while it waits for its MCP
+    /// servers, before the agent exists. An end found there would sit on the
+    /// feed with no model call to carry it, and the runtime's completion wake
+    /// would act on it. So a poll recovers only once the dispatcher has
+    /// handed this manager out as an agent's completion enrichment
+    /// (`serve_an_agents_boundaries`), which a build does after that wait,
+    /// when it wires the agent's completion feed.
+    ///
+    /// A new manager owes one read of its session's jobs at its first such
+    /// poll. Where one of them has not ended and is not running under a
+    /// lease that still stands, the recovery pass runs as a shell job call
+    /// runs it, except that it asks no monitor admission, so it runs no
+    /// recorded monitor again and ends none. After that the next read is
+    /// owed only at the first poll after the earliest lease end among the
+    /// jobs still running, and with none running no poll reads again until
+    /// this manager starts a job.
+    ///
+    /// The poll does not wait for a pass another caller is running and does
+    /// not fail by a store error: either leaves the read owed at the next
+    /// poll, with nothing remembered.
+    pub(crate) async fn recover_at_model_call_boundary(&self) {
+        let Some(durable) = &self.durable else {
+            return;
+        };
+        if !self
+            .serves_an_agent
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let now = unix_time_ms();
+        let due = match *self
+            .boundary_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            BoundaryRecovery::Owed => true,
+            BoundaryRecovery::AfterLeaseEnd(lease_end_ms) => now > lease_end_ms,
+            BoundaryRecovery::Nothing => false,
+        };
+        if !due {
+            return;
+        }
+        let Ok(_guard) = self.recovery_lock.try_lock() else {
+            return;
+        };
+        match self.recover_what_a_boundary_owes(durable, now).await {
+            Ok(next) => {
+                *self
+                    .boundary_recovery
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+            }
+            Err(error) => warn!(
+                session_id = %durable.origin_session_id,
+                %error,
+                "the recovery of the session's shell jobs at a model-call boundary failed; \
+                 the next boundary tries again"
+            ),
+        }
+    }
+
+    /// Starting a job through this manager leaves whatever the last boundary
+    /// read remembered: the next poll reads again, so a job started after a
+    /// read that found none running is looked at like any other.
+    fn owe_boundary_recovery(&self) {
+        *self
+            .boundary_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = BoundaryRecovery::Owed;
+    }
+
+    /// One boundary's read, the pass where a job owes it, and when the next
+    /// boundary reads. The caller holds `recovery_lock`.
+    async fn recover_what_a_boundary_owes(
+        &self,
+        durable: &DurableShellJobRuntime,
+        now: u64,
+    ) -> Result<BoundaryRecovery, ShellError> {
+        let jobs = durable
+            .job_store
+            .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
+            .await
+            .map_err(shell_job_error)?;
+        if !jobs.iter().any(|job| owes_recovery(job, now)) {
+            return Ok(next_boundary_recovery(&jobs));
+        }
+        {
+            let _no_admission_asked = BoundaryPassMark::set(&self.boundary_pass);
+            self.reconcile_recovered_jobs().await?;
+        }
+        let jobs = durable
+            .job_store
+            .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
+            .await
+            .map_err(shell_job_error)?;
+        Ok(next_boundary_recovery(&jobs))
+    }
+
     async fn ensure_recovered(&self) -> Result<(), ShellError> {
         let _guard = self.recovery_lock.lock().await;
         self.reconcile_recovered_jobs().await
@@ -475,27 +669,7 @@ impl JobManager {
         let service = durable.service();
         let now = unix_time_ms();
         for job in &jobs {
-            if job.machine_state.lifecycle_phase == JobPhase::Running
-                && job
-                    .machine_state
-                    .lease_expires_at_ms
-                    .is_some_and(|lease_expires_at_ms| now > lease_expires_at_ms)
-            {
-                let attempt_id =
-                    job.machine_state
-                        .current_attempt_id
-                        .as_ref()
-                        .ok_or_else(|| {
-                            shell_io(format!(
-                                "running job {} has no committed attempt",
-                                job.job_id
-                            ))
-                        })?;
-                let write = AttemptWriteAuthority {
-                    attempt_id: meerkat_jobs::AttemptId::new(attempt_id)
-                        .map_err(shell_job_error)?,
-                    fence: meerkat_jobs::FenceToken::new(job.machine_state.current_fence),
-                };
+            if let Some(write) = expired_running_attempt(job, now)? {
                 service
                     .observe_lease_expired(&job.job_id, write, now)
                     .await
@@ -1296,6 +1470,7 @@ impl JobManager {
                 _task: task,
             },
         );
+        self.owe_boundary_recovery();
         info!(job_id = %public_job_id, runner = runner_label, "durable attempt started");
         Ok(public_job_id)
     }
@@ -1444,6 +1619,7 @@ impl JobManager {
                 _task: task,
             },
         );
+        self.owe_boundary_recovery();
         Ok(())
     }
 
@@ -3026,6 +3202,157 @@ async fn own_stored_job(
         }))
 }
 
+/// The write authority of the attempt that runs `job`, when its lease has
+/// expired at `now_ms`: the worker that claimed the job stopped renewing it,
+/// so no attempt is left to settle the job or to read a request for it.
+/// `None` for a job that is not running or whose lease still holds.
+///
+/// # Errors
+///
+/// The job is running without a committed attempt.
+fn expired_running_attempt(
+    job: &meerkat_jobs::StoredJob,
+    now_ms: u64,
+) -> Result<Option<AttemptWriteAuthority>, ShellError> {
+    let lease_expired = job.machine_state.lifecycle_phase == JobPhase::Running
+        && job
+            .machine_state
+            .lease_expires_at_ms
+            .is_some_and(|lease_expires_at_ms| now_ms > lease_expires_at_ms);
+    if !lease_expired {
+        return Ok(None);
+    }
+    let attempt_id = job
+        .machine_state
+        .current_attempt_id
+        .as_ref()
+        .ok_or_else(|| {
+            shell_io(format!(
+                "running job {} has no committed attempt",
+                job.job_id
+            ))
+        })?;
+    Ok(Some(AttemptWriteAuthority {
+        attempt_id: meerkat_jobs::AttemptId::new(attempt_id).map_err(shell_job_error)?,
+        fence: meerkat_jobs::FenceToken::new(job.machine_state.current_fence),
+    }))
+}
+
+/// What became of the shell jobs of a session that is over, when their end
+/// was requested ([`end_session_shell_jobs`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SessionShellJobsEnd {
+    /// Jobs no attempt was running (never claimed, waiting for a retry, or
+    /// claimed by a worker whose lease expired): each is cancelled now.
+    pub cancelled: Vec<meerkat_jobs::JobId>,
+    /// Jobs an attempt is running: each now holds a durable cancel request.
+    /// The attempt reads it on its next lease heartbeat, ends the job's
+    /// process group and commits the cancellation. Until that commit the job
+    /// is not ended: a job that keeps a cancel request without a terminal
+    /// result has an attempt that did not stop it.
+    pub cancel_requested: Vec<meerkat_jobs::JobId>,
+    /// Jobs whose request the store refused, each with the store's error.
+    /// Nothing was requested for these.
+    pub unanswered: Vec<(meerkat_jobs::JobId, String)>,
+    /// Jobs that were not asked because the caller's deadline had passed
+    /// before their turn came. They are untouched.
+    pub not_reached: Vec<meerkat_jobs::JobId>,
+}
+
+/// Request the end of every shell job and monitor whose origin is the
+/// session `origin_session_id` under the realm tag `realm_id` and that is
+/// not ended yet.
+///
+/// For a session that is over (archived): nothing of it reads a job's
+/// result any more, so a job it left running is ended instead of running on
+/// without an owner. The jobs are found as [`own_stored_job`] finds one: the
+/// same realm tag, the same origin session, a runner this module starts. A
+/// monitor an operator started for the session through the host's route is
+/// one of them: its notices have nowhere to go. A job of another session,
+/// realm tag or kind is not touched.
+///
+/// The request is the durable one a `shell_job_cancel` call makes, so it
+/// reaches an attempt whichever process runs it. A job whose worker's lease
+/// expired is first observed as lost, as a recovery of the session's jobs
+/// observes it, and the request then ends it at once: the session will not
+/// be built again, so no later recovery would. One job's refused request
+/// does not stop the others: it is listed and the rest are still asked.
+///
+/// `ask_until` is the caller's deadline (an archive's own). It is read before
+/// each job's request: once it has passed no further job is asked, and the
+/// jobs left are listed as not reached and untouched. A request in flight
+/// ends first, bounded by the store's own waits, and the listing is made
+/// whatever the deadline. A job store's calls may never yield (the SQLite
+/// store runs its statements where it is called), so a timeout around this
+/// future could not stop it between jobs; the deadline is checked here.
+///
+/// # Errors
+///
+/// The store could not list the session's jobs. Nothing was requested.
+pub async fn end_session_shell_jobs(
+    job_store: Arc<dyn DetachedJobStore>,
+    realm_id: &str,
+    origin_session_id: &SessionId,
+    ask_until: Option<Instant>,
+) -> Result<SessionShellJobsEnd, ShellError> {
+    let jobs = job_store
+        .list_for_origin(realm_id, origin_session_id, usize::MAX)
+        .await
+        .map_err(shell_job_error)?;
+    let service = DetachedJobService::new(job_store);
+    let now = unix_time_ms();
+    let mut end = SessionShellJobsEnd::default();
+    for job in jobs {
+        if job.terminal_result.is_some()
+            || !matches!(
+                job.spec.runner.name(),
+                SHELL_RUNNER_NAME | MONITOR_RUNNER_NAME
+            )
+        {
+            continue;
+        }
+        if ask_until.is_some_and(|deadline| Instant::now() >= deadline) {
+            end.not_reached.push(job.job_id);
+            continue;
+        }
+        // A job whose worker stopped renewing its lease has no attempt to
+        // read a request. As a recovery of the session's jobs does, the loss
+        // is observed first, so that the request ends the job at once. An
+        // observation that is refused (the worker renewed after all) leaves
+        // the plain request, which a live attempt reads.
+        match expired_running_attempt(&job, now) {
+            Ok(Some(write)) => {
+                if let Err(error) = service.observe_lease_expired(&job.job_id, write, now).await {
+                    debug!(
+                        job_id = %job.job_id,
+                        %error,
+                        "the expired lease of an ended session's job was not observed"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                debug!(
+                    job_id = %job.job_id,
+                    %error,
+                    "the attempt of an ended session's job could not be read"
+                );
+            }
+        }
+        match service.request_cancel(&job.job_id).await {
+            Ok(snapshot) => match snapshot.terminal_result {
+                Some(JobTerminalResult::Cancelled) => end.cancelled.push(job.job_id),
+                // The job ended by itself between the listing and the request.
+                Some(_) => {}
+                None => end.cancel_requested.push(job.job_id),
+            },
+            Err(error) => end.unanswered.push((job.job_id, error.to_string())),
+        }
+    }
+    Ok(end)
+}
+
 async fn hydrate_job(
     durable: &DurableShellJobRuntime,
     stored: meerkat_jobs::StoredJob,
@@ -3589,6 +3916,7 @@ impl CompletionEnrichmentProvider for JobManager {
 #[allow(clippy::panic)]
 mod durable_tests {
     use super::*;
+    use meerkat_core::AgentToolDispatcher as _;
     use meerkat_core::{BlobRef, BlobStoreError};
     use meerkat_jobs::{
         DetachedJobService, InsertJobOutcome, JobOutboxEntry, SqliteDetachedJobStore, StoredJob,
@@ -3672,6 +4000,10 @@ mod durable_tests {
         non_cancel_terminal_paused_once: AtomicBool,
         cancel_request_pause_armed: AtomicBool,
         cancel_request_paused_once: AtomicBool,
+        /// How many times a session's own jobs were listed.
+        origin_list_reads: AtomicUsize,
+        /// The next listing of a session's own jobs fails.
+        fail_next_origin_list: AtomicBool,
         heartbeat_entered: Notify,
         heartbeat_release: Notify,
         non_cancel_terminal_entered: Notify,
@@ -3697,6 +4029,8 @@ mod durable_tests {
                 non_cancel_terminal_paused_once: AtomicBool::new(false),
                 cancel_request_pause_armed: AtomicBool::new(false),
                 cancel_request_paused_once: AtomicBool::new(false),
+                origin_list_reads: AtomicUsize::new(0),
+                fail_next_origin_list: AtomicBool::new(false),
                 heartbeat_entered: Notify::new(),
                 heartbeat_release: Notify::new(),
                 non_cancel_terminal_entered: Notify::new(),
@@ -3869,6 +4203,12 @@ mod durable_tests {
             origin_session_id: &SessionId,
             limit: usize,
         ) -> Result<Vec<StoredJob>, DetachedJobError> {
+            self.origin_list_reads.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next_origin_list.swap(false, Ordering::SeqCst) {
+                return Err(DetachedJobError::Store(
+                    "the listing was made to fail".to_string(),
+                ));
+            }
             self.inner
                 .list_for_origin(realm_id, origin_session_id, limit)
                 .await
@@ -4775,6 +5115,585 @@ mod durable_tests {
             Some(&claimed.attempt_id)
         );
         assert_eq!(recovered.current_fence, claimed.fence);
+    }
+
+    /// The dispatcher a session's tools are served by, over this durable
+    /// shell. The agent loop calls its `poll_external_updates` before every
+    /// model call of a run; the rows below call nothing else on it, so no
+    /// shell job tool runs.
+    fn session_dispatcher(
+        temp: &TempDir,
+        session_id: &SessionId,
+        registry: Arc<RuntimeOpsLifecycleRegistry>,
+        runtime: DurableShellJobRuntime,
+        config: ShellConfig,
+    ) -> crate::builtin::CompositeDispatcher {
+        session_dispatcher_with(
+            temp,
+            session_id,
+            registry,
+            runtime,
+            config,
+            &crate::builtin::BuiltinToolConfig::default(),
+        )
+    }
+
+    /// [`session_dispatcher`] under the tool policy `tools`.
+    fn session_dispatcher_with(
+        temp: &TempDir,
+        session_id: &SessionId,
+        registry: Arc<RuntimeOpsLifecycleRegistry>,
+        runtime: DurableShellJobRuntime,
+        config: ShellConfig,
+        tools: &crate::builtin::BuiltinToolConfig,
+    ) -> crate::builtin::CompositeDispatcher {
+        let dispatcher =
+            dispatcher_no_agent_took_yet(temp, session_id, registry, runtime, config, tools);
+        // An agent's build takes the dispatcher's completion enrichment when
+        // it wires the agent's completion feed; from then on the agent's
+        // boundaries poll it.
+        let _ = dispatcher.completion_enrichment();
+        dispatcher
+    }
+
+    /// The dispatcher as an agent's build holds it before it wires the
+    /// agent's completion feed: bound to the session and its registry, with
+    /// its completion enrichment not yet taken.
+    fn dispatcher_no_agent_took_yet(
+        temp: &TempDir,
+        session_id: &SessionId,
+        registry: Arc<RuntimeOpsLifecycleRegistry>,
+        runtime: DurableShellJobRuntime,
+        mut config: ShellConfig,
+        tools: &crate::builtin::BuiltinToolConfig,
+    ) -> crate::builtin::CompositeDispatcher {
+        config.enabled = true;
+        crate::builtin::CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
+            Arc::new(crate::builtin::MemoryTaskStore::new()),
+            tools,
+            Some(temp.path().to_path_buf()),
+            Some(config),
+            None,
+            Some(session_id.to_string()),
+            Some(registry),
+            Some(runtime),
+        )
+        .expect("composite dispatcher")
+    }
+
+    /// A shell job of the session that a worker of an earlier host claimed
+    /// under a lease ending at `lease_expires_at_ms`. Nothing runs it.
+    async fn job_an_earlier_host_left_running(
+        service: &DetachedJobService,
+        session_id: SessionId,
+        claimed_at_ms: u64,
+        lease_expires_at_ms: u64,
+    ) -> meerkat_jobs::JobId {
+        let receipt = service
+            .submit(test_job_spec(session_id))
+            .await
+            .expect("submit");
+        service
+            .claim_attempt(
+                &receipt.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-of-an-earlier-host").expect("worker"),
+                    claimed_at_ms,
+                    lease_expires_at_ms,
+                    RunnerHandleRef::new("pid-of-an-earlier-host").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        receipt.job_id
+    }
+
+    async fn phase_of(service: &DetachedJobService, job_id: &meerkat_jobs::JobId) -> JobPhase {
+        service.get(job_id).await.expect("read").expect("job").phase
+    }
+
+    /// A session whose host died while its shell job ran, resumed on a new
+    /// host, running a turn that calls no shell job tool: the first model
+    /// call of that run finds the job lost and its end is in the session's
+    /// completion feed, where the ordinary notice is made from. Once: later
+    /// model calls, and a later host with the session's registry, add
+    /// nothing.
+    #[tokio::test]
+    async fn a_model_call_boundary_tells_the_job_an_earlier_host_left_running() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store);
+        let job_id =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let feed = registry.completion_feed_handle();
+        let dispatcher = session_dispatcher(
+            &temp,
+            &session_id,
+            registry.clone(),
+            runtime.clone(),
+            config.clone(),
+        );
+
+        dispatcher.poll_external_updates().await;
+
+        assert_eq!(
+            phase_of(&service, &job_id).await,
+            JobPhase::WorkerLost,
+            "the model call of a run that calls no shell job tool finds the lost job"
+        );
+        let told = feed.list_since(0).entries;
+        assert_eq!(told.len(), 1, "the job's end is in the feed once: {told:?}");
+        assert_eq!(
+            told[0].operation_id,
+            operation_id_for_job(&JobId::from_string(job_id.as_str()))
+        );
+
+        // Later model calls of this run and of later runs.
+        dispatcher.poll_external_updates().await;
+        dispatcher.poll_external_updates().await;
+        // A later host that serves the session again, with its registry.
+        let later_host = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        later_host.poll_external_updates().await;
+        later_host.poll_external_updates().await;
+
+        assert_eq!(feed.list_since(0).entries.len(), 1, "the end is told once");
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::WorkerLost);
+    }
+
+    /// A run that starts before the job's lease has run out leaves the job
+    /// running and is told nothing; the first model call after the lease's
+    /// end, here of the same dispatcher, tells it.
+    #[tokio::test]
+    async fn a_model_call_before_the_lease_end_leaves_the_job_running_and_a_later_one_tells_it() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store);
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let feed = registry.completion_feed_handle();
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        let claimed_at_ms = unix_time_ms();
+        let lease_expires_at_ms = claimed_at_ms + 2_000;
+        let job_id = job_an_earlier_host_left_running(
+            &service,
+            session_id,
+            claimed_at_ms,
+            lease_expires_at_ms,
+        )
+        .await;
+
+        dispatcher.poll_external_updates().await;
+        dispatcher.poll_external_updates().await;
+
+        assert!(
+            unix_time_ms() < lease_expires_at_ms,
+            "the row's two early model calls came before the lease's end"
+        );
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::Running);
+        assert!(
+            feed.list_since(0).entries.is_empty(),
+            "nothing is told while the lease holds"
+        );
+
+        // A runner that is alive after all renews the lease after the
+        // dispatcher remembered its end: the job is read again late and
+        // judged by the store, never marked on the remembered time.
+        let claimed = service.get(&job_id).await.expect("read").expect("job");
+        let renewed_until_ms = lease_expires_at_ms + 1_500;
+        service
+            .renew_lease(
+                &job_id,
+                AttemptWriteAuthority {
+                    attempt_id: claimed.current_attempt_id.clone().expect("attempt"),
+                    fence: claimed.current_fence,
+                },
+                unix_time_ms(),
+                renewed_until_ms,
+            )
+            .await
+            .expect("renew the lease");
+        tokio::time::sleep(Duration::from_millis(
+            lease_expires_at_ms
+                .saturating_sub(unix_time_ms())
+                .saturating_add(25),
+        ))
+        .await;
+        dispatcher.poll_external_updates().await;
+        assert!(
+            unix_time_ms() < renewed_until_ms,
+            "the row's model call after the remembered end came before the renewed one"
+        );
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::Running);
+        assert!(feed.list_since(0).entries.is_empty());
+
+        tokio::time::sleep(Duration::from_millis(
+            renewed_until_ms
+                .saturating_sub(unix_time_ms())
+                .saturating_add(25),
+        ))
+        .await;
+        dispatcher.poll_external_updates().await;
+
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::WorkerLost);
+        assert_eq!(feed.list_since(0).entries.len(), 1);
+    }
+
+    /// A store that cannot be read at a model call: the boundary returns
+    /// (the model call goes out), nothing is marked, and the next model
+    /// call finds the lost job.
+    #[tokio::test]
+    async fn a_model_call_whose_list_read_fails_marks_nothing_and_the_next_one_tells_the_job() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let job_id =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let feed = registry.completion_feed_handle();
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+
+        store.fail_next_origin_list.store(true, Ordering::SeqCst);
+        dispatcher.poll_external_updates().await;
+
+        assert!(
+            !store.fail_next_origin_list.load(Ordering::SeqCst),
+            "the boundary made the read that failed"
+        );
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::Running);
+        assert!(feed.list_since(0).entries.is_empty());
+
+        dispatcher.poll_external_updates().await;
+
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::WorkerLost);
+        assert_eq!(feed.list_since(0).entries.len(), 1);
+    }
+
+    /// At a model call no recorded monitor is run again and none is ended:
+    /// whether the session may still start a monitor is not asked there. A
+    /// lost shell job beside the monitor is told all the same. The monitor
+    /// waits, as before, for the session's next shell job call, which asks
+    /// and then runs it again or ends it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_model_call_boundary_runs_no_recorded_monitor_again_and_ends_none() {
+        for (lost, may_start) in [(true, true), (false, true), (true, false), (false, false)] {
+            let temp = TempDir::new().expect("tempdir");
+            let session = SessionId::new();
+            let (runtime, store, config) = strict_durable_fixture(&temp, session.clone());
+            let service = DetachedJobService::new(store);
+            let monitor =
+                plant_replayable_monitor(&temp, &service, session.clone(), lost, true).await;
+            let mut shell_spec = test_job_spec(session.clone());
+            shell_spec.submission_key =
+                JobSubmissionKey::new("lost-shell-job-beside-the-monitor").expect("submission");
+            let shell_job = service.submit(shell_spec).await.expect("submit").job_id;
+            service
+                .claim_attempt(
+                    &shell_job,
+                    AttemptClaim::new(
+                        WorkerId::new("worker-of-an-earlier-host").expect("worker"),
+                        10,
+                        10_000,
+                        RunnerHandleRef::new("pid-of-an-earlier-host").expect("handle"),
+                    ),
+                )
+                .await
+                .expect("claim");
+            let attempts_before = service
+                .get(&monitor)
+                .await
+                .expect("read")
+                .expect("job")
+                .attempt_count;
+            // The session may start a monitor where its dispatcher enables
+            // the tool and its admission admits; otherwise it may not.
+            let tools = crate::builtin::BuiltinToolConfig {
+                policy: if may_start {
+                    crate::builtin::ToolPolicyLayer::new().enable_tool("monitor_start")
+                } else {
+                    crate::builtin::ToolPolicyLayer::new()
+                },
+                ..Default::default()
+            };
+            let dispatcher = session_dispatcher_with(
+                &temp,
+                &session,
+                Arc::new(RuntimeOpsLifecycleRegistry::new()),
+                runtime.with_monitor_rerun_admission(Arc::new(FixedMonitorAdmission(
+                    if may_start {
+                        MonitorRerunAnswer::Admitted
+                    } else {
+                        MonitorRerunAnswer::Refused
+                    },
+                ))),
+                config,
+                &tools,
+            );
+
+            dispatcher.poll_external_updates().await;
+            dispatcher.poll_external_updates().await;
+
+            let case = format!("lost {lost}, may start {may_start}");
+            assert_eq!(
+                phase_of(&service, &shell_job).await,
+                JobPhase::WorkerLost,
+                "{case}: the lost shell job is found"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let after = service.get(&monitor).await.expect("read").expect("job");
+            assert!(
+                after.terminal_result.is_none(),
+                "{case}: the monitor is not ended at a model call: {:?}",
+                after.terminal_result
+            );
+            assert_eq!(
+                after.attempt_count, attempts_before,
+                "{case}: the monitor is not claimed again at a model call"
+            );
+            assert!(
+                !temp.path().join("monitor-ran").exists(),
+                "{case}: the monitor's script did not run"
+            );
+
+            // The session's next shell job call asks and decides: this is
+            // the recovery every such call runs first.
+            dispatcher
+                .shell_job_manager()
+                .expect("the dispatcher's job manager")
+                .ensure_recovered()
+                .await
+                .expect("the shell job call's recovery");
+            let terminal = terminal_of(&service, &monitor, Duration::from_secs(15)).await;
+            if may_start {
+                assert!(
+                    matches!(terminal, Some(JobTerminalResult::Succeeded { .. })),
+                    "{case}: {terminal:?}"
+                );
+                assert!(temp.path().join("monitor-ran").exists(), "{case}");
+            } else {
+                assert!(is_not_permitted(terminal.as_ref()), "{case}: {terminal:?}");
+            }
+        }
+    }
+
+    /// What the boundary costs a session that has no running job: one read
+    /// of its own jobs at the first model call a dispatcher serves, and no
+    /// read at any later one. The session here has one job, long ended.
+    #[tokio::test]
+    async fn a_session_without_a_running_job_costs_one_list_read_and_then_none() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let ended =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let claimed = service.get(&ended).await.expect("read").expect("job");
+        service
+            .observe_lease_expired(
+                &ended,
+                AttemptWriteAuthority {
+                    attempt_id: claimed.current_attempt_id.clone().expect("attempt"),
+                    fence: claimed.current_fence,
+                },
+                20_000,
+            )
+            .await
+            .expect("observe lease loss");
+        service
+            .classify_worker_loss(&ended, 20_001)
+            .await
+            .expect("classify loss");
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        let reads_before = store.origin_list_reads.load(Ordering::SeqCst);
+
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
+            1,
+            "the first model call reads the session's jobs once"
+        );
+        for _ in 0..3 {
+            dispatcher.poll_external_updates().await;
+        }
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
+            1,
+            "later model calls read nothing"
+        );
+        assert!(
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .is_empty(),
+            "a job that ended before is not told by the boundary"
+        );
+    }
+
+    /// A dispatcher is polled before any agent can be told: an agent's build
+    /// polls it while it waits for its MCP servers. Such a poll reads nothing
+    /// and leaves the lost job as it is; an end found there would be on the
+    /// completion feed with no model call to carry it. The recovery is owed
+    /// from the moment the dispatcher hands its job manager out as an
+    /// agent's completion enrichment, which a build does when it wires the
+    /// agent's completion feed: the next poll, a model call's, tells the job.
+    #[tokio::test]
+    async fn a_poll_before_an_agent_takes_the_completion_feed_reads_nothing_and_a_later_one_tells_the_job()
+     {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let store = Arc::new(PausingHeartbeatStore::open(temp.path().join("jobs.db")));
+        let (runtime, job_store, config) = durable_fixture_with_store_and_projector(
+            &temp,
+            session_id.clone(),
+            store.clone(),
+            Arc::new(NoopDeliveryProjector),
+        );
+        let service = DetachedJobService::new(job_store);
+        let job_id =
+            job_an_earlier_host_left_running(&service, session_id.clone(), 10, 10_000).await;
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = dispatcher_no_agent_took_yet(
+            &temp,
+            &session_id,
+            registry.clone(),
+            runtime,
+            config,
+            &crate::builtin::BuiltinToolConfig::default(),
+        );
+        let reads_before = store.origin_list_reads.load(Ordering::SeqCst);
+
+        // The build's polls.
+        dispatcher.poll_external_updates().await;
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            store.origin_list_reads.load(Ordering::SeqCst) - reads_before,
+            0,
+            "a poll before an agent takes the completion feed reads nothing"
+        );
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::Running);
+        assert!(
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .is_empty()
+        );
+
+        // The build wires the agent's completion feed; the agent's first
+        // model call polls.
+        let _ = dispatcher.completion_enrichment();
+        dispatcher.poll_external_updates().await;
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::WorkerLost);
+        assert_eq!(
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .len(),
+            1,
+            "the model call tells the job"
+        );
+    }
+
+    /// A read that found no job running does not stand for a job the same
+    /// manager starts afterwards. Here the session's first model call finds
+    /// none; then its manager starts a background job, and that job's worker
+    /// is lost while the process lives: its runner's task ends without
+    /// settling the job, so its lease is renewed no more and runs out. The
+    /// first model call after the lease end finds the job and tells it,
+    /// once; one before it leaves the job running.
+    ///
+    /// The row takes a minute: the shortest lease a started job holds is its
+    /// one-second timeout plus the minute's margin, the store refuses to
+    /// move a lease back, and the recovery reads the real clock.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_started_after_a_boundary_found_none_running_is_told_when_its_worker_is_lost() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store.clone());
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+
+        // The first model call: the session has no job.
+        dispatcher.poll_external_updates().await;
+
+        let manager = dispatcher
+            .shell_job_manager()
+            .expect("the dispatcher's job manager");
+        let started = manager
+            .spawn_job_for_call("sleep 90", None, 1, "call-after-the-first-boundary")
+            .await
+            .expect("start a background job");
+        let job_id = meerkat_jobs::JobId::new(started.to_string()).expect("domain job id");
+
+        // The worker is lost while the process lives: its task ends, and
+        // with it the renewals of the job's lease.
+        let attempt = manager
+            .active_attempts
+            .lock()
+            .await
+            .remove(&started)
+            .expect("the manager runs the attempt");
+        attempt._task.abort();
+        let _ = attempt._task.await;
+        let lease_expires_at_ms = job_store
+            .get(&job_id)
+            .await
+            .expect("read")
+            .expect("job")
+            .machine_state
+            .lease_expires_at_ms
+            .expect("the started job holds a lease");
+
+        // A model call while the lease stands leaves the job running.
+        dispatcher.poll_external_updates().await;
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::Running);
+
+        tokio::time::sleep(Duration::from_millis(
+            lease_expires_at_ms
+                .saturating_sub(unix_time_ms())
+                .saturating_add(50),
+        ))
+        .await;
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            phase_of(&service, &job_id).await,
+            JobPhase::WorkerLost,
+            "the first model call after the lease end finds the job this manager started"
+        );
+        let operation_id = operation_id_for_job(&started);
+        let told = |registry: &RuntimeOpsLifecycleRegistry| {
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .iter()
+                .filter(|entry| entry.operation_id == operation_id)
+                .count()
+        };
+        assert_eq!(told(&registry), 1, "the lost job is told");
+        dispatcher.poll_external_updates().await;
+        dispatcher.poll_external_updates().await;
+        assert_eq!(told(&registry), 1, "and told once");
     }
 
     #[tokio::test]
@@ -7651,5 +8570,85 @@ mod durable_tests {
                 assert!(ran.exists(), "the host's route started the script");
             }
         }
+    }
+
+    /// The end of a session's shell jobs reads its caller's deadline before
+    /// each job's request and asks no further job once it has passed. The
+    /// SQLite job store runs its statements where it is called, so a timeout
+    /// around the step could not stop it between jobs: without the check a
+    /// step whose deadline had passed still asked every job. With a deadline
+    /// that has passed no job is asked and each is listed as not reached;
+    /// with one that holds every job is asked; a step without a deadline
+    /// then finds nothing left to ask.
+    #[tokio::test]
+    async fn the_end_of_a_sessions_jobs_asks_no_job_once_its_deadline_has_passed() {
+        let temp = TempDir::new().expect("tempdir");
+        let store: Arc<dyn DetachedJobStore> = Arc::new(
+            SqliteDetachedJobStore::open(temp.path().join("jobs.db"))
+                .expect("open detached job store"),
+        );
+        let service = DetachedJobService::new(store.clone());
+        let session = SessionId::new();
+        let mut job_ids = Vec::new();
+        for index in 0..3 {
+            let mut spec = test_job_spec(session.clone());
+            spec.execution_intent_id =
+                ExecutionIntentId::from_string(format!("deadline-intent-{index}")).expect("intent");
+            spec.submission_key =
+                JobSubmissionKey::new(format!("deadline-submission-{index}")).expect("submission");
+            job_ids.push(service.submit(spec).await.expect("submit").job_id);
+        }
+
+        let passed = Instant::now();
+        let end = end_session_shell_jobs(store.clone(), "test-realm", &session, Some(passed))
+            .await
+            .expect("the step answers");
+        let mut not_reached = end.not_reached.clone();
+        not_reached.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        let mut expected = job_ids.clone();
+        expected.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        assert_eq!(
+            (
+                end.cancelled.len(),
+                end.cancel_requested.len(),
+                end.unanswered.len(),
+                not_reached
+            ),
+            (0, 0, 0, expected),
+            "a step whose deadline has passed asks no job and lists each as not reached"
+        );
+        for job_id in &job_ids {
+            let job = service.get(job_id).await.expect("read").expect("job");
+            assert!(
+                job.terminal_result.is_none() && !job.cancel_requested,
+                "a job that was not reached is untouched: terminal {:?}, cancel requested: {}",
+                job.terminal_result,
+                job.cancel_requested
+            );
+        }
+
+        let holds = Instant::now() + Duration::from_mins(1);
+        let end = end_session_shell_jobs(store.clone(), "test-realm", &session, Some(holds))
+            .await
+            .expect("end the session's jobs");
+        assert_eq!(
+            (
+                end.cancelled.len(),
+                end.cancel_requested.len(),
+                end.unanswered.len(),
+                end.not_reached.len()
+            ),
+            (3, 0, 0, 0),
+            "under a deadline that holds every unclaimed job of the session is cancelled: {end:?}"
+        );
+
+        let again = end_session_shell_jobs(store, "test-realm", &session, None)
+            .await
+            .expect("ask again");
+        assert_eq!(
+            again,
+            SessionShellJobsEnd::default(),
+            "a second step finds nothing left to ask"
+        );
     }
 }

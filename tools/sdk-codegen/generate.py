@@ -689,6 +689,7 @@ WORKGRAPH_RPC_CONTRACT_TYPES = [
     "WorkAttentionBinding",
     "WorkGraphEventFilter",
     "WorkGraphEventsResponse",
+    "WorkGraphFeedPage",
     "WorkGraphIdParams",
     "WorkGraphItemsResponse",
     "WorkGraphSnapshot",
@@ -716,6 +717,7 @@ WORKGRAPH_RPC_CONTRACT_HELPER_TYPES = [
     "WorkEdge",
     "WorkEvidenceRef",
     "WorkGraphEvent",
+    "WorkGraphEventRecord",
     "WorkOwnerKey",
 ]
 
@@ -1959,6 +1961,7 @@ WORKGRAPH_PARSER_ROOT_TYPES = [
     "WorkGraphEvent",
     "WorkGraphItemsResponse",
     "WorkGraphEventsResponse",
+    "WorkGraphFeedPage",
     "WorkGraphSnapshot",
     "WorkItemsResult",
     "WorkEventsResult",

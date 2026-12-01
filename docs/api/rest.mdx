@@ -279,7 +279,9 @@ authority.
 the page fields of the matching RPC methods: a response that ended early has
 `truncated: true` and a `next_cursor` to pass back as the `cursor` query
 parameter (a malformed or foreign cursor is a 400). `GET /workgraph/events`
-reports `truncated` and `next_after_seq` for `after_seq`.
+reports `truncated` and `next_after_seq` for `after_seq`, and each event with
+the `actor` and the `previous_labels` the store recorded beside it, as the RPC
+method does.
 </Note>
 
 ## Request cancellation

@@ -100,8 +100,13 @@ function judge(signatures, ownEntries, contractsEntries) {
   return { fresh, known, elsewhere, paid };
 }
 
-/** The program of one project directory and its diagnostics' signatures. */
-async function diagnose(project) {
+/**
+ * The files of one project directory's program: the root its vitest
+ * configuration names, the parsed compiler configuration, and the vitest
+ * files (the include list's) apart from the setup files. Reads the
+ * configuration and the tree; compiles nothing.
+ */
+async function programFiles(project) {
   const vitest = (await import(pathToFileURL(path.join(project, VITEST_CONFIG)).href)).default;
   // Settings that would give the pass files beyond its include list. This
   // check reads the include list and the setup files only, so a
@@ -122,6 +127,13 @@ async function diagnose(project) {
   const loaded = ts.readConfigFile(configPath, ts.sys.readFile);
   const parsed = ts.parseJsonConfigFileContent(
     { ...loaded.config, files: setupFiles, include: include.map(fromProject) }, ts.sys, project, undefined, configPath);
+  const setup = new Set(setupFiles.map((file) => path.resolve(project, file).split(path.sep).join("/")));
+  return { root, loaded, parsed, files: parsed.fileNames.filter((file) => !setup.has(file)), setupFiles: setupFiles.length };
+}
+
+/** The program of one project directory and its diagnostics' signatures. */
+async function diagnose(project) {
+  const { root, loaded, parsed, files, setupFiles } = await programFiles(project);
   const program = ts.createProgram(parsed.fileNames, parsed.options);
   const diagnostics = [...(loaded.error ? [loaded.error] : []), ...parsed.errors, ...ts.getPreEmitDiagnostics(program)];
   const signatures = diagnostics.map((diagnostic) => ({
@@ -129,7 +141,7 @@ async function diagnose(project) {
     code: diagnostic.code,
     message: ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"),
   }));
-  return { root, diagnostics, signatures, files: parsed.fileNames.length - setupFiles.length, setupFiles: setupFiles.length };
+  return { root, diagnostics, signatures, files: files.length, setupFiles };
 }
 
 async function main(project) {
@@ -152,7 +164,7 @@ async function main(project) {
   return fresh.length || gone ? 1 : 0;
 }
 
-module.exports = { diagnose, includePatterns, judge };
+module.exports = { diagnose, includePatterns, judge, programFiles };
 
 if (require.main === module) {
   const flag = process.argv.indexOf("--project");

@@ -6614,6 +6614,199 @@ async fn a_pass_that_read_core_before_a_seat_and_published_after_it_reads_the_en
     );
 }
 
+/// A runtime whose roster pass settled `personal:alice` broken because she
+/// awaits her host's preparation, with the lifecycle projection bound and at
+/// the head of Core's journal: the runtime, its Core and the identity.
+async fn a_pass_left_an_unseated_identity_broken()
+-> (Arc<IdentityRuntime>, Arc<SeatCore>, AgentIdentity) {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    core.core.keep_journal();
+    let runtime = runtime_over(None, &core);
+    runtime.bind_lifecycle_projection(None);
+    // Registered as a pass registers an identity whose record is its row:
+    // nothing is declared to Core, which holds no member of it.
+    runtime.register_locked(spec(&alice)).await;
+    lock(&core.unseated).insert(
+        alice.clone(),
+        meerkat_mob::UnseatedEntryCause::PreparationPending,
+    );
+    runtime.settle_lifecycle_projection().await;
+    install_a_pass_over(&runtime, &alice, None).await;
+    assert_eq!(
+        bootstrap_entry_of(&runtime, &alice).0,
+        super::IdentityBootstrapState::Broken,
+        "the pass settles the unseated identity broken"
+    );
+    (runtime, core, alice)
+}
+
+/// Core ends `identity`'s wait and seats its member in a step of its own,
+/// and the lifecycle projection runs that seat's side effects.
+async fn core_seats_and_the_projection_reaches_it(
+    runtime: &IdentityRuntime,
+    core: &SeatCore,
+    identity: &AgentIdentity,
+) {
+    lock(&core.unseated).remove(identity);
+    bind_live(
+        &core.core,
+        identity,
+        &spec(identity).profile,
+        0,
+        Some(SessionId::new()),
+    )
+    .expect("Core seats the identity's member");
+    runtime.settle_lifecycle_projection().await;
+}
+
+/// While a new pass is pending, no seat raises an entry: the pending step
+/// drops the head the previous pass read, so a seat Core makes before the
+/// new pass has read anything is not judged against the earlier pass. The
+/// new pass settles the identity itself.
+#[tokio::test]
+async fn a_seat_during_a_pending_pass_raises_nothing() {
+    let (runtime, core, alice) = a_pass_left_an_unseated_identity_broken().await;
+    let _pending_generation =
+        runtime.begin_identity_bootstrap_pending(super::IdentityBootstrapMode::EagerMaterialize);
+    let pending = bootstrap_entry_of(&runtime, &alice);
+
+    core_seats_and_the_projection_reaches_it(&runtime, &core, &alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (bootstrap_entry_of(&runtime, &alice), status.complete),
+        (pending, false),
+        "a seat raised an entry of a pending pass: {status:?}"
+    );
+}
+
+/// A pass that fails before its reads of Core stamps the entries that are
+/// not active with its failure. No seat raises an entry of that snapshot:
+/// the failed pass read no head, and it keeps none of the pass before it.
+#[tokio::test]
+async fn a_seat_after_a_pass_that_failed_before_its_reads_raises_nothing() {
+    let (runtime, core, alice) = a_pass_left_an_unseated_identity_broken().await;
+    let generation =
+        runtime.begin_identity_bootstrap_pending(super::IdentityBootstrapMode::EagerMaterialize);
+    runtime.fail_identity_bootstrap(
+        generation,
+        &IdentityRuntimeError::Internal("the roster provider failed".into()),
+    );
+    let stamped = bootstrap_entry_of(&runtime, &alice);
+    assert_eq!(
+        stamped.0,
+        super::IdentityBootstrapState::Broken,
+        "the failed pass stamps the identity: {stamped:?}"
+    );
+
+    core_seats_and_the_projection_reaches_it(&runtime, &core, &alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (bootstrap_entry_of(&runtime, &alice), status.ready),
+        (stamped, false),
+        "a seat raised an entry a failed pass stamped: {status:?}"
+    );
+}
+
+/// A pass whose read of the head of Core's journal fails keeps no head, so
+/// no seat raises an entry of its snapshot: the entry waits for the next
+/// pass.
+#[tokio::test]
+async fn a_seat_after_a_pass_whose_journal_head_did_not_read_raises_nothing() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    core.core.keep_journal();
+    let runtime = runtime_over(None, &core);
+    runtime.bind_lifecycle_projection(None);
+    // Registered as a pass registers an identity whose record is its row:
+    // nothing is declared to Core, which holds no member of it.
+    runtime.register_locked(spec(&alice)).await;
+    lock(&core.unseated).insert(
+        alice.clone(),
+        meerkat_mob::UnseatedEntryCause::PreparationPending,
+    );
+    runtime.settle_lifecycle_projection().await;
+    core.journal_head_failures.store(1, Ordering::SeqCst);
+    install_a_pass_over(&runtime, &alice, None).await;
+    assert_eq!(
+        core.journal_head_failures.load(Ordering::SeqCst),
+        0,
+        "the pass's read of the journal's head failed"
+    );
+    let settled = bootstrap_entry_of(&runtime, &alice);
+    assert_eq!(
+        settled.0,
+        super::IdentityBootstrapState::Broken,
+        "the pass settles the unseated identity broken: {settled:?}"
+    );
+
+    core_seats_and_the_projection_reaches_it(&runtime, &core, &alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (bootstrap_entry_of(&runtime, &alice), status.ready),
+        (settled, false),
+        "a seat raised an entry of a pass that read no journal head: {status:?}"
+    );
+}
+
+/// Where Core's entry of the identity cannot be read at its member's seat,
+/// the seat raises nothing: a member Core may hold Broken is never read
+/// active on a read that could not tell.
+#[tokio::test]
+async fn a_seat_whose_entry_read_fails_raises_nothing() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore {
+        entry_read_fails: true,
+        ..SeatCore::default()
+    });
+    core.core.keep_journal();
+    let runtime = runtime_over(None, &core);
+    runtime.bind_lifecycle_projection(None);
+    // Registered as a pass registers an identity whose record is its row:
+    // nothing is declared to Core, which holds no member of it.
+    runtime.register_locked(spec(&alice)).await;
+    runtime.settle_lifecycle_projection().await;
+    install_a_pass_over(&runtime, &alice, None).await;
+    let settled = bootstrap_entry_of(&runtime, &alice);
+    assert_eq!(
+        settled.0,
+        super::IdentityBootstrapState::Broken,
+        "the pass settles the identity it could not read broken: {settled:?}"
+    );
+
+    core_seats_and_the_projection_reaches_it(&runtime, &core, &alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (bootstrap_entry_of(&runtime, &alice), status.ready),
+        (settled, false),
+        "a seat raised an entry although Core's entry did not read: {status:?}"
+    );
+}
+
+/// Which seats are news to a snapshot: one past the journal head its pass
+/// read, in the same journal. A seat at or below that head is not, and
+/// neither is a seat of another journal (the mob was made again between the
+/// two reads): the next pass reads that journal's head.
+#[tokio::test]
+async fn only_a_later_seat_of_the_same_journal_is_news_to_a_snapshot() {
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+    *lock(&runtime.bootstrap_seen_through) = Some(MemberLifecycleJournalHead::new("one", 3));
+    assert!(
+        !runtime.seat_is_news_to_the_bootstrap("another", 9),
+        "a seat of another journal is not news"
+    );
+    assert_eq!(
+        [2, 3, 4].map(|cursor| runtime.seat_is_news_to_the_bootstrap("one", cursor)),
+        [false, false, true],
+        "only a seat past the head the pass read is news"
+    );
+}
+
 /// A materialization or warm of a member Core already holds, which Core
 /// answers with its Broken verdict carrying a durable resume hold, answers
 /// the held refusal on the session Core names, and the identity records it.

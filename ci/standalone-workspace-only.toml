@@ -660,6 +660,8 @@ target = "src/lib.rs"
 reason = "needs meerkat-runtime, which depends on this crate"
 modules = [
     "inproc::wake_route_tests",
+    "io_task::tests::marks_rows",
+    "mcp::tools::tests::marks_carry_rows",
     "plain_listener",
 ]
 tests = [

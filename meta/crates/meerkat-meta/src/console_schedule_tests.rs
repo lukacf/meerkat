@@ -3076,12 +3076,12 @@ async fn assert_the_overtaken_write_is_a_conflict(
 
 /// An update writes at the revision it read. Here another writer commits a
 /// change of the schedule between the schedule service's read and its
-/// commit, before every commit the update makes of the schedule (one, while
-/// the service applies an update once), so the store refuses the update's
-/// write as made from a schedule that has been written since. The door
-/// answers the conflict it answers for a revision the schedule moved past,
-/// also when the other change was no new revision, and nothing of the
-/// update is written.
+/// commit, before every commit the update makes of the schedule, however
+/// many the service makes (the row does not count them), so the store
+/// refuses the update's write as made from a schedule that has been written
+/// since. The door answers the conflict it answers for a revision the
+/// schedule moved past, also when the other change was no new revision, and
+/// nothing of the update is written.
 async fn an_update_another_writer_overtook_is_a_conflict(
     mob_id: &str,
     inner: Arc<dyn ScheduleStore>,
@@ -3380,7 +3380,8 @@ async fn overtaken_as_it_is(
 /// refuses its commit as overtaken by another writer. Here another writer
 /// renames the schedule between the service's read and its commit, once.
 /// The door answers the operation, made on the schedule that writer left:
-/// the rename is kept, and the answer names it.
+/// the store keeps the rename, and the answer of a pause and of a resume
+/// names it (a delete's answer names no schedule).
 async fn an_operation_overtaken_once_acts_on_what_the_other_writer_left(
     mob_id: &str,
     inner: Arc<dyn ScheduleStore>,
@@ -3509,8 +3510,10 @@ async fn sqlite_a_resume_overtaken_once_at_its_second_write_resumes_what_the_oth
 /// that resumes a bounded number of times. Here another writer renames the
 /// schedule before every commit of the operation. The door answers what it
 /// answers today for the store's refusal of the last one, its internal
-/// error, and nothing of the operation is written: the store holds what the
-/// other writer left last.
+/// error, and nothing of the overtaken write is written: the store holds
+/// what the other writer left last. A resume's first write, which records
+/// the sender and is not overtaken here, was committed before; the row
+/// judges only that the schedule is still paused.
 async fn an_operation_overtaken_at_every_attempt_answers_the_refusal(
     mob_id: &str,
     inner: Arc<dyn ScheduleStore>,
@@ -3544,7 +3547,7 @@ async fn an_operation_overtaken_at_every_attempt_answers_the_refusal(
     assert_eq!(
         held_in(&inner, &overtaken.id).await,
         left,
-        "the store holds what the other writer left: nothing of the operation was written"
+        "the store holds what the other writer left: nothing of the overtaken write was written"
     );
     assert_eq!(
         left.0.phase, overtaken.before.0.phase,

@@ -2277,9 +2277,10 @@ enum WakeAnswer {
 /// read made just before the wake was asked: whether an owner's entry named
 /// the session then (the mob's actor publishes it when it starts). The row
 /// judges the answers given while no entry named the session: no owner
-/// before the launch states anything, then the refusal for now. What the
-/// mob's actor answers once it has published the session is the mob's own
-/// and is printed, not judged.
+/// before the launch states anything, then the refusal for now, and from
+/// that first refusal on never "no owner" again. What the mob's actor
+/// answers once it has published the session is the mob's own and is
+/// printed, not judged.
 #[tokio::test]
 async fn a_wake_by_session_of_the_launchs_own_mob_is_refused_until_the_launch_served_it() {
     use meerkat_core::session_owner_wake::{SessionOwnerWakeOutcome, SessionOwnerWakeRegistry};
@@ -2371,6 +2372,18 @@ async fn a_wake_by_session_of_the_launchs_own_mob_is_refused_until_the_launch_se
             .take(first_refusal.unwrap_or_default())
             .all(|answer| *answer == WakeAnswer::NoOwner),
         "before the launch's set answers, no owner holds the session: {unnamed:?}"
+    );
+    // The window is closed whole: from the first refusal on, a wake that
+    // finds no owner's entry is refused for now, or answered by the mob
+    // itself when the wait ends while the wake is asked, and is never again
+    // told that no owner holds the session.
+    assert!(
+        !unnamed
+            .iter()
+            .skip(first_refusal.unwrap_or(unnamed.len()))
+            .any(|answer| *answer == WakeAnswer::NoOwner),
+        "from its first refusal on, a wake that finds no owner's entry is never again told \
+         that no owner holds the session: {unnamed:?}"
     );
     shut_down(&relaunched, &[]).await;
 }

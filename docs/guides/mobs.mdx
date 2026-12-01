@@ -2288,8 +2288,12 @@ owns the default mob like every mob it hosts:
   not wait either: on a host that states that its set answers the wake of
   a member's session (`answer_wakes_of_unserved_member_sessions`), such an
   operation on a session whose stored member binding names the default mob
-  is refused as busy, retryably, until the launch's first serve has ended;
-  after it the mob answers for the session itself. A default mob in memory
+  is refused as busy, retryably, for as long as this wait is on (a serve
+  refused on its arguments does not end it). Once the wait has ended the
+  set answers as for every other mob: a loaded mob answers for the session
+  itself, and a store the serve left quarantined refuses the operation as
+  any quarantined mob's does. A set that has stood down hosts no mob and
+  answers for no session. A default mob in memory
   is held the same way: a lookup of it waits for the launch's first serve,
   which creates it.
 - A store that cannot be opened or read, that holds another mob, or whose

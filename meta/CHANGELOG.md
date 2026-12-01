@@ -218,7 +218,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   for now (the retryable busy answer). It was answered as a session no mob
   holds, and the asker then attached the member's session by itself, past
   everything the mob's own wake refuses (a broken member, a retiring one, a
-  stopped mob). After the serve the mob answers for the session, as
+  stopped mob). Once the launch has served its mob, the mob answers for
+  the session, as before; a launch that is refused before its serve stands
+  its set down, and a set that has stood down answers for no session, as
   before. The change is in the mob set (`meerkat-mob-mcp`; the root
   changelog has the whole of it) and is shown here through a launch over a
   declared store. Which requests of a gateway can arrive in that window

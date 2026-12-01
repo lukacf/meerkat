@@ -7904,6 +7904,8 @@ impl MobMcpState {
     /// from the session's metadata, without the session's body and without
     /// opening any mob store:
     ///
+    /// - a state that has stood down: not this set's (`NotOwned`), for
+    ///   every session. It hosts no mob any more;
     /// - no binding, or a binding that names a mob this set does not know:
     ///   not this set's (`NotOwned`), and nothing is loaded;
     /// - the host's default mob, while it awaits its launch's first serve
@@ -7913,8 +7915,9 @@ impl MobMcpState {
     ///   the road must not go on as if no mob held the session. The wake
     ///   neither waits for the launch's serve (it may come from inside it)
     ///   nor loads the mob, opens no store and asks the composition for
-    ///   nothing. Once that wait has ended, the default mob is answered for
-    ///   like every other mob of the set, as follows;
+    ///   nothing. The wait is the declared record's: a serve refused on its
+    ///   arguments does not end it. Once it has ended, the default mob is
+    ///   answered for like every other mob of the set, as follows;
     /// - a mob that is served: the wake is handed to the entry the mob's
     ///   actor published for the session, once the actor has answered one
     ///   question (it publishes its members' sessions before it serves a
@@ -10925,9 +10928,10 @@ impl MobMcpState {
     /// and not loaded ([`MobInventory::dormant`]) from the first verb on.
     /// The wake of a session by its id does not wait either: for a session
     /// whose stored binding names the default mob it is refused in the
-    /// retryable form until the launch has served, and never answered as a
-    /// session no mob holds
-    /// ([`Self::answer_wakes_of_unserved_member_sessions`]).
+    /// retryable form for as long as that wait is on
+    /// ([`Self::answer_wakes_of_unserved_member_sessions`]). A state that
+    /// has stood down hosts no mob: it answers such a wake as not owned,
+    /// during the wait as after it.
     /// A stand-down releases the waiters with its own error.
     ///
     /// Declare it at construction, before the state is shared.

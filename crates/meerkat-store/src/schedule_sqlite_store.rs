@@ -3964,7 +3964,8 @@ mod tests {
 /// The store's own rule on new occurrences: one schedule revision holds one
 /// occurrence for one due time. The in-memory store has the same two first
 /// rows in its own crate; the third is this store's: a file written before
-/// the rule.
+/// the rule. The fourth is the planner's side on this store: a refill the
+/// rule refused plans again from what the store holds.
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod one_occurrence_per_due_time_tests {
@@ -4325,6 +4326,120 @@ mod one_occurrence_per_due_time_tests {
         assert_refused(
             "commit_occurrence_write",
             store.commit_occurrence_write(third).await,
+        );
+    }
+
+    /// The planner's side of the rule on this store. A refill plans from a
+    /// schedule's pending occurrences and its planning cursor; an occurrence
+    /// of the revision that is beyond the cursor and no longer pending is
+    /// outside that. Here another writer wrote the due time after the
+    /// cursor straight through the store, and it was claimed. The refill's
+    /// first plan is that due time and the store refuses it; the refill then
+    /// reads what the revision holds from the walk's start on, of every
+    /// phase, and plans the due time after it.
+    #[tokio::test]
+    async fn a_refused_refill_plans_again_from_what_this_store_holds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open(&dir.path().join("schedule.sqlite3"));
+        let service = ScheduleService::new(Arc::clone(&store));
+        // Every ten seconds, started far enough back that the due times of
+        // this row are in the past and inside the catch-up window.
+        let start_at_utc = whole_milliseconds(Utc::now() - chrono::Duration::seconds(100));
+        let created = service
+            .create(CreateScheduleRequest {
+                name: Some("every-ten-seconds".to_string()),
+                trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                    start_at_utc,
+                    every_seconds: 10,
+                    end_at_utc: None,
+                }),
+                ..hourly(start_at_utc)
+            })
+            .await
+            .expect("create the schedule");
+        let (schedule, occurrences) = held(&store, &created.schedule_id).await;
+        assert_eq!(occurrences.len(), 1);
+        let first_due_utc = occurrences[0].due_at_utc;
+        assert_eq!(schedule.planning_cursor_utc, Some(first_due_utc));
+
+        let held_due_utc = first_due_utc + chrono::Duration::seconds(10);
+        let foreign = Occurrence::planned_write_from_schedule(
+            &schedule,
+            schedule.next_occurrence_ordinal,
+            held_due_utc,
+        )
+        .expect("a planned occurrence");
+        let held_id = foreign.occurrence().occurrence_id.clone();
+        let _written = store
+            .commit_occurrence_write(foreign)
+            .await
+            .expect("the next due time's first occurrence is written");
+
+        // Both due times are claimed: the schedule holds no pending
+        // occurrence, and its planning cursor still stands at the first.
+        let executor_lease = match store
+            .acquire_executor_lease(AcquireScheduleExecutorLeaseRequest {
+                owner_id: "refused-refill-executor".into(),
+                lease_duration: chrono::Duration::minutes(5),
+            })
+            .await
+            .expect("acquire executor lease")
+        {
+            AcquireScheduleExecutorLeaseOutcome::Acquired(lease) => lease,
+            AcquireScheduleExecutorLeaseOutcome::Busy { .. } => unreachable!(),
+        };
+        let claimed = store
+            .claim_due_occurrences(
+                &executor_lease,
+                ClaimDueRequest {
+                    owner_id: "refused-refill".to_string(),
+                    limit: 16,
+                    lease_duration: chrono::Duration::seconds(30),
+                },
+            )
+            .await
+            .expect("claim due occurrences");
+        assert!(claimed.row_faults.is_empty(), "{:?}", claimed.row_faults);
+        assert_eq!(claimed.transitions.len(), 2, "both due times are claimed");
+        let (schedule, _) = held(&store, &created.schedule_id).await;
+        assert_eq!(schedule.planning_cursor_utc, Some(first_due_utc));
+
+        let planned = service
+            .refill_horizon(&created.schedule_id)
+            .await
+            .expect("a refused first plan is planned again from the store");
+        assert_eq!(
+            planned
+                .iter()
+                .map(|occurrence| occurrence.due_at_utc)
+                .collect::<Vec<_>>(),
+            [held_due_utc + chrono::Duration::seconds(10)],
+            "the due time after the held one is planned"
+        );
+        let (schedule, occurrences) = held(&store, &created.schedule_id).await;
+        assert_eq!(
+            schedule.planning_cursor_utc,
+            Some(held_due_utc + chrono::Duration::seconds(10)),
+            "the planning cursor is past the held due time"
+        );
+        assert_eq!(
+            occurrences
+                .iter()
+                .map(|occurrence| (occurrence.due_at_utc, occurrence.phase))
+                .collect::<Vec<_>>(),
+            [
+                (first_due_utc, OccurrencePhase::Claimed),
+                (held_due_utc, OccurrencePhase::Claimed),
+                (
+                    held_due_utc + chrono::Duration::seconds(10),
+                    OccurrencePhase::Pending
+                ),
+            ],
+            "one occurrence for each due time"
+        );
+        assert_eq!(
+            occurrences[1].occurrence_id, held_id,
+            "the held due time keeps the occurrence it had"
         );
     }
 }

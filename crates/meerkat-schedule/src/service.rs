@@ -69,6 +69,28 @@ impl ExpectedScheduleTransition {
     }
 }
 
+/// The newest due time of the schedule's revision that was planned: the
+/// later of the newest occurrence in `existing` and the schedule's recorded
+/// planning cursor. The occurrences a planner reads are the pending ones,
+/// so when every pending one is older than the cursor (an occurrence was
+/// claimed and went back to pending while later ones fired) the cursor is
+/// the newest planned due time. `None` for a revision that has planned
+/// nothing. The cursor is the schedule revision's own: a revise clears it.
+fn newest_planned_due_utc(
+    schedule: &Schedule,
+    existing: &[Occurrence],
+) -> Option<chrono::DateTime<Utc>> {
+    let newest_pending_utc = existing
+        .iter()
+        .filter(|occurrence| occurrence.schedule_revision == schedule.revision)
+        .map(|occurrence| occurrence.due_at_utc)
+        .max();
+    match (newest_pending_utc, schedule.planning_cursor_utc) {
+        (Some(pending), Some(recorded)) => Some(pending.max(recorded)),
+        (pending, recorded) => pending.or(recorded),
+    }
+}
+
 impl ScheduleService {
     fn observe_effectless_occurrence_commit(
         commit: crate::OccurrenceTransitionCommit,
@@ -752,6 +774,10 @@ impl ScheduleService {
             .map_err(Into::into)
     }
 
+    /// Plan and write the schedule's next occurrences. A first batch the
+    /// store refuses as a failed precondition is planned once more from the
+    /// store ([`Self::plan_refill_from_store`]); a refusal of that second
+    /// batch is the call's error.
     pub async fn refill_horizon(
         &self,
         schedule_id: &ScheduleId,
@@ -760,6 +786,89 @@ impl ScheduleService {
         let schedule = self.get(schedule_id).await?;
         let store_now = self.store.get_store_time_utc().await?;
         let planned = self.plan_schedule_occurrences(&schedule, store_now).await?;
+        let mut writes = planned.schedule_mutator.is_some();
+        let mut refill = self.commit_planned_refill(planned).await;
+        if Self::refused_by_the_store(&refill) {
+            let (_schedule, planned) = self.plan_refill_from_store(schedule_id).await?;
+            writes = planned.schedule_mutator.is_some();
+            refill = self.commit_planned_refill(planned).await;
+        }
+        let occurrences = refill?;
+        if writes {
+            self.notify_mutation();
+        }
+        Ok(occurrences)
+    }
+
+    /// Refill one store-selected durable candidate without re-reading its
+    /// schedule, store clock, or Pending set through separate connections.
+    ///
+    /// That holds for the first plan. When the store refuses its batch as a
+    /// failed precondition, the candidate no longer describes the store
+    /// (another writer changed the schedule, or the revision holds a due
+    /// time the candidate's pending occurrences do not show), and the
+    /// refill reads the store once and plans once more
+    /// ([`Self::plan_refill_from_store`]). A refusal of that second batch is
+    /// the call's error: the driver reports it as the schedule's refill
+    /// fault and the next tick starts from a fresh candidate.
+    pub(crate) async fn refill_candidate(
+        &self,
+        candidate: ScheduleRefillCandidate,
+        store_now_utc: chrono::DateTime<Utc>,
+    ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
+        let _planning_guard = self.planning_lock.lock().await;
+        let planned = self.plan_schedule_occurrences_from_snapshot(
+            &candidate.schedule,
+            store_now_utc,
+            &candidate.pending_occurrences,
+        )?;
+        if planned.schedule_mutator.is_none() {
+            self.store
+                .record_refill_deadline_if_current(
+                    &candidate.schedule.schedule_id,
+                    candidate.schedule.revision,
+                    candidate.refill_at_utc,
+                    planned.next_refill_at_utc,
+                )
+                .await?;
+            return Ok(planned
+                .occurrences
+                .iter()
+                .map(|write| write.occurrence().clone())
+                .collect());
+        }
+        let refill = self.commit_planned_refill(planned).await;
+        if !Self::refused_by_the_store(&refill) {
+            return refill;
+        }
+        let (schedule, planned) = self
+            .plan_refill_from_store(&candidate.schedule.schedule_id)
+            .await?;
+        // With nothing to plan, the refill deadline is recorded against the
+        // candidate's own deadline only where nobody wrote the schedule
+        // since the candidate was read. A writer of the schedule set the
+        // deadline in its own commit, and the candidate's is no longer the
+        // store's.
+        if planned.schedule_mutator.is_none() && schedule == candidate.schedule {
+            self.store
+                .record_refill_deadline_if_current(
+                    &schedule.schedule_id,
+                    schedule.revision,
+                    candidate.refill_at_utc,
+                    planned.next_refill_at_utc,
+                )
+                .await?;
+        }
+        self.commit_planned_refill(planned).await
+    }
+
+    /// Write a planned batch with its planning window in one store commit,
+    /// and answer the occurrences of the batch. A plan without a planning
+    /// window holds no occurrence and writes nothing.
+    async fn commit_planned_refill(
+        &self,
+        planned: PlannedScheduleOccurrences,
+    ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
         let occurrences = planned
             .occurrences
             .iter()
@@ -776,51 +885,67 @@ impl ScheduleService {
                 )
                 .await?;
             let _schedule = Self::observe_schedule_commit(committed, expected)?;
-            self.notify_mutation();
         }
         Ok(occurrences)
     }
 
-    /// Refill one store-selected durable candidate without re-reading its
-    /// schedule, store clock, or Pending set through separate connections.
-    pub(crate) async fn refill_candidate(
+    /// Whether the store refused a refill's commit as a failed precondition
+    /// ([`ScheduleStoreError::Concurrency`]): the schedule write's own
+    /// precondition, an occurrence write's, or the store's rule of one
+    /// occurrence per due time. Any other error is not a refusal.
+    fn refused_by_the_store(refill: &Result<Vec<Occurrence>, ScheduleDomainError>) -> bool {
+        matches!(
+            refill,
+            Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
+                _
+            )))
+        )
+    }
+
+    /// What a refill plans after the store refused its first batch: the
+    /// schedule as the store holds it now, planned from its pending
+    /// occurrences and from every occurrence of any phase that is due at or
+    /// after the newest due time the first plan could see
+    /// ([`newest_planned_due_utc`] of the pending ones). A plan reads the
+    /// pending occurrences only, so an occurrence of the revision that is
+    /// beyond the planning cursor and no longer pending is outside it; this
+    /// read brings those in, and the walk then starts after the newest of
+    /// them. The read is bounded by its due time: a schedule's history
+    /// before the walk's start is not read.
+    async fn plan_refill_from_store(
         &self,
-        candidate: ScheduleRefillCandidate,
-        store_now_utc: chrono::DateTime<Utc>,
-    ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
-        let _planning_guard = self.planning_lock.lock().await;
-        let planned = self.plan_schedule_occurrences_from_snapshot(
-            &candidate.schedule,
-            store_now_utc,
-            &candidate.pending_occurrences,
-        )?;
-        let occurrences: Vec<Occurrence> = planned
-            .occurrences
-            .iter()
-            .map(|write| write.occurrence().clone())
-            .collect();
-        if let Some(planning_mutator) = planned.schedule_mutator {
-            let expected = ExpectedScheduleTransition::from_mutator(&planning_mutator);
-            let committed = self
-                .store
-                .commit_schedule_refill(
-                    planning_mutator.into_authorized_write(),
-                    planned.occurrences,
-                    planned.next_refill_at_utc,
-                )
-                .await?;
-            let _schedule = Self::observe_schedule_commit(committed, expected)?;
-        } else {
-            self.store
-                .record_refill_deadline_if_current(
-                    &candidate.schedule.schedule_id,
-                    candidate.schedule.revision,
-                    candidate.refill_at_utc,
-                    planned.next_refill_at_utc,
-                )
-                .await?;
-        }
-        Ok(occurrences)
+        schedule_id: &ScheduleId,
+    ) -> Result<(Schedule, PlannedScheduleOccurrences), ScheduleDomainError> {
+        let schedule = self.get(schedule_id).await?;
+        let store_now_utc = self.store.get_store_time_utc().await?;
+        let mut held = self
+            .store
+            .list_occurrences(OccurrenceFilter {
+                schedule_id: Some(schedule.schedule_id.clone()),
+                include_terminal: false,
+                phase: Some(OccurrencePhase::Pending),
+                ..OccurrenceFilter::default()
+            })
+            .await?;
+        let walk_start_utc = newest_planned_due_utc(&schedule, &held)
+            .unwrap_or_else(|| store_now_utc - Duration::minutes(1));
+        let from_the_walk_start = self
+            .store
+            .list_occurrences(OccurrenceFilter {
+                schedule_id: Some(schedule.schedule_id.clone()),
+                include_terminal: true,
+                due_after_utc: Some(walk_start_utc),
+                ..OccurrenceFilter::default()
+            })
+            .await?;
+        held.extend(
+            from_the_walk_start
+                .into_iter()
+                .filter(|occurrence| occurrence.phase != OccurrencePhase::Pending),
+        );
+        let planned =
+            self.plan_schedule_occurrences_from_snapshot(&schedule, store_now_utc, &held)?;
+        Ok((schedule, planned))
     }
 
     pub async fn sync_occurrence_target_with_schedule(
@@ -1007,25 +1132,11 @@ impl ScheduleService {
         }
 
         let remaining = desired_count.saturating_sub(future_pending_count);
-        // The walk starts after the newest due time that was planned: the
-        // later of the newest pending occurrence and the schedule's recorded
-        // planning cursor. The occurrences read here are the pending ones,
-        // so when every pending one is older than the cursor (an occurrence
-        // was claimed and went back to pending while later ones fired), a
-        // walk from the older one would plan due times that already have an
-        // occurrence. The cursor is the schedule revision's own: a revise
-        // clears it.
-        let newest_pending_utc = existing
-            .iter()
-            .filter(|occurrence| occurrence.schedule_revision == schedule.revision)
-            .map(|occurrence| occurrence.due_at_utc)
-            .max();
-        let cursor = match (newest_pending_utc, schedule.planning_cursor_utc) {
-            (Some(pending), Some(recorded)) => pending.max(recorded),
-            (pending, recorded) => pending
-                .or(recorded)
-                .unwrap_or_else(|| store_now_utc - Duration::minutes(1)),
-        };
+        // The walk starts after the newest due time that was planned
+        // (`newest_planned_due_utc`): a walk from an older pending
+        // occurrence would plan due times that already have an occurrence.
+        let cursor = newest_planned_due_utc(schedule, existing)
+            .unwrap_or_else(|| store_now_utc - Duration::minutes(1));
 
         let due_times = occurrences_for_horizon(
             &schedule.trigger,

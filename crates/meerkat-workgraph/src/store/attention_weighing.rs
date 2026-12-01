@@ -1833,6 +1833,53 @@ fn moved_row_for_own_write(
     Ok(Some(next_row(binding, Some(row), weighing, ledger_epoch)))
 }
 
+/// What the machine answers of the start of an owed turn.
+enum OwedStart {
+    /// The start is taken: the record as the start leaves it, standing at
+    /// the depth the owed turn had, with nothing owed by a chain any more.
+    Taken(AttentionWeighing),
+    /// The start is refused, and a cause the record itself carries is all
+    /// that refuses it.
+    Held(AttentionTurnNotStartedCause),
+    /// The start is refused for a reason that is not the record's own
+    /// cause.
+    Refused(WeighingRefusal),
+}
+
+/// The start of an owed turn, asked of the machine and written nowhere: the
+/// questions the decision asks, in its order, so that the decision and a
+/// read that shows a held turn (`owed_turn_held_if_carried`) cannot answer
+/// differently. First the start at the depth the owed turn has in a chain
+/// (`exchange_owed_depth`). When the machine refuses that one past depth 0:
+/// was it the exchange limit, and nothing else, that refused? The machine
+/// says: the same start, over the same record, asked as a turn that stands
+/// in no chain. The depth is compared nowhere but in the machine's arms.
+/// Where that start is refused as well, its refusal is the one that says
+/// why no turn starts.
+fn ask_owed_start(
+    scene: &WeighingScene,
+    weighing: AttentionWeighing,
+    offer: &AttentionTurnStartOffer,
+) -> OwedStart {
+    let binding = &scene.binding;
+    let owed_depth = weighing.exchange_owed_depth;
+    match apply_weighing(binding, weighing, start_input(scene, owed_depth, offer)) {
+        Ok((started, _)) => OwedStart::Taken(AttentionWeighing {
+            exchange_depth: owed_depth,
+            exchange_owed_depth: 0,
+            ..started
+        }),
+        Err(refusal) if owed_depth == 0 => OwedStart::Refused(refusal),
+        Err(_) => match apply_weighing(binding, weighing, start_input(scene, 0, offer)) {
+            Ok(_) => OwedStart::Held(AttentionTurnNotStartedCause::ExchangeLimit {
+                starts: owed_depth,
+                limit: ATTENTION_EXCHANGE_START_LIMIT,
+            }),
+            Err(refusal) => OwedStart::Refused(refusal),
+        },
+    }
+}
+
 /// The decision, and the only writer of a start. The observation, the
 /// verdict and the committed start are taken from one reading of the
 /// binding, the item, the record, the ledger and the clock. A start the
@@ -1873,53 +1920,31 @@ fn decide_in(
     }
     let decision = match verdict {
         attention_dsl::AttentionWeighingVerdict::Owed => {
-            let owed_depth = weighing.exchange_owed_depth;
-            match apply_weighing(binding, weighing, start_input(scene, owed_depth, offer)) {
-                Ok((started, _)) => {
-                    // The exchange: the start stands at the depth the owed
-                    // turn had, and nothing is owed by a chain any more.
-                    let started = AttentionWeighing {
-                        exchange_depth: owed_depth,
-                        exchange_owed_depth: 0,
-                        ..started
-                    };
+            match ask_owed_start(scene, weighing, offer) {
+                OwedStart::Taken(started) => {
                     written = Some(started);
                     AttentionTurnStartDecision::Started {
                         starts: started.starts,
                     }
                 }
-                Err(refusal) if owed_depth == 0 => AttentionTurnStartDecision::Refused { refusal },
-                Err(_) => {
-                    // Was it the exchange limit, and nothing else, that
-                    // refused? The machine says: the same start, over the
-                    // same record, asked as a turn that stands in no
-                    // chain. The depth is compared nowhere but in its
-                    // arms. Where that start is refused as well, its
-                    // refusal is the one that says why no turn starts.
-                    match apply_weighing(binding, weighing, start_input(scene, 0, offer)) {
-                        Ok(_) => {
-                            // The line names the binding the decision was
-                            // asked for and the depth, and nothing of
-                            // another member, a session or the item. It is
-                            // written at every decision so answered: the
-                            // decision writes nothing and cannot know a
-                            // first time, so a caller that asks again
-                            // before the item is written gets it again.
-                            tracing::warn!(
-                                binding_id = %binding.binding_id,
-                                depth = owed_depth,
-                                "an exchange of pursuers reached its limit; the owed turn is not started"
-                            );
-                            AttentionTurnStartDecision::NotStarted {
-                                cause: AttentionTurnNotStartedCause::ExchangeLimit {
-                                    starts: owed_depth,
-                                    limit: ATTENTION_EXCHANGE_START_LIMIT,
-                                },
-                            }
-                        }
-                        Err(refusal) => AttentionTurnStartDecision::Refused { refusal },
-                    }
+                OwedStart::Held(cause) => {
+                    // The line names the binding the decision was asked
+                    // for and the depth, and nothing of another member, a
+                    // session or the item. It is written at every decision
+                    // so answered: the decision writes nothing and cannot
+                    // know a first time, so a caller that asks again
+                    // before the item is written gets it again. A read
+                    // that is shown the same cause
+                    // (`owed_turn_held_if_carried`) writes no line.
+                    let AttentionTurnNotStartedCause::ExchangeLimit { starts: depth, .. } = cause;
+                    tracing::warn!(
+                        binding_id = %binding.binding_id,
+                        depth,
+                        "an exchange of pursuers reached its limit; the owed turn is not started"
+                    );
+                    AttentionTurnStartDecision::NotStarted { cause }
                 }
+                OwedStart::Refused(refusal) => AttentionTurnStartDecision::Refused { refusal },
             }
         }
         attention_dsl::AttentionWeighingVerdict::UpToDate => AttentionTurnStartDecision::UpToDate,
@@ -1967,6 +1992,57 @@ fn decide_in(
         }
     };
     Ok((decision, written))
+}
+
+/// Whether the record's owed turn is held, and by what: the cause the
+/// start entry answers in place of a start, for a read that shows the
+/// record. It is the start entry's own answer, taken as the record's own
+/// verdict is taken for a read (`record_verdict_if_carried`): on a carried
+/// ledger with the host's switch on, and offered from this very reading
+/// (the binding's revision, the item's revision and the record's count as
+/// they stand), so a host that starts no turns is shown what a host that
+/// starts them would be answered. The machine is asked the same questions
+/// in the same order (`ask_owed_start`) and nothing is written: no start,
+/// no claim bind, and no line in the log.
+///
+/// `None` says that no cause of the record holds a turn: no turn is owed,
+/// the owed start would be taken, or the machine refuses it for a reason
+/// that is not the record's own cause. It never says that a turn will
+/// start.
+fn owed_turn_held_if_carried(
+    scene: &WeighingScene,
+) -> Result<Option<AttentionTurnNotStartedCause>, WorkGraphError> {
+    let assumed = ContinuityObservation::carried_at(scene.evidence.ledger_epoch);
+    let carried = scene.clone().with_continuity(assumed)?;
+    let offer = AttentionTurnStartOffer {
+        expected_binding_revision: carried.binding.machine_state.revision,
+        projected_item_revision: carried.item_revision,
+        offered_starts: carried.weighing.starts,
+        // Whom a turn would be handed to decides nothing at a start.
+        handover_target: String::new(),
+        turn_starts_enabled: true,
+    };
+    let mut weighing = carried.weighing;
+    let mut verdict = classify_weighing(&carried, weighing, offer.turn_starts_enabled)?;
+    if verdict == attention_dsl::AttentionWeighingVerdict::ClaimChanged {
+        // The decision binds the record to the changed claim and takes the
+        // verdict once more. The same is asked here of a copy; the stored
+        // record keeps the claim it has. A bind the machine refuses is no
+        // cause of the record.
+        let Ok((bound, _)) = apply_weighing(&carried.binding, weighing, bind_input(&carried))
+        else {
+            return Ok(None);
+        };
+        weighing = bound;
+        verdict = classify_weighing(&carried, weighing, offer.turn_starts_enabled)?;
+    }
+    if verdict != attention_dsl::AttentionWeighingVerdict::Owed {
+        return Ok(None);
+    }
+    Ok(match ask_owed_start(&carried, weighing, &offer) {
+        OwedStart::Held(cause) => Some(cause),
+        OwedStart::Taken(_) | OwedStart::Refused(_) => None,
+    })
 }
 
 /// The completion of a started turn. It takes no claim observation and no
@@ -25185,6 +25261,298 @@ pub(super) mod tests {
                     "{}: the line names nothing of another member, a session or the item: {line}",
                     kept.name()
                 );
+            }
+        }
+    }
+
+    // WHAT A READ IS SHOWN OF A HELD TURN. The start entry answers a held
+    // exchange only to the caller that asked for a start. A read of the
+    // record asks the machine the same questions over the record as it is
+    // stored, writes nothing and is shown the same cause.
+
+    /// The cause a start past the limit is not made for.
+    fn held_cause() -> AttentionTurnNotStartedCause {
+        AttentionTurnNotStartedCause::ExchangeLimit {
+            starts: ATTENTION_EXCHANGE_START_LIMIT + 1,
+            limit: ATTENTION_EXCHANGE_START_LIMIT,
+        }
+    }
+
+    /// What a read is shown of a held turn, from a binding, its item, its
+    /// row and the ledger's epoch as a read takes them from a store: no
+    /// witness is asked and no offer is made.
+    fn shown_of(
+        binding: &WorkAttentionBinding,
+        item: &WorkItem,
+        row: &AttentionLedgerRow,
+        ledger_epoch: u64,
+    ) -> Option<AttentionTurnNotStartedCause> {
+        let scene = super::weighing_scene(binding, item, Some(row), ledger_epoch, Utc::now())
+            .expect("the reading");
+        super::owed_turn_held_if_carried(&scene).expect("what the read is shown")
+    }
+
+    /// What a read of the binding's record is shown of a held turn, on
+    /// either store, from what the store holds now.
+    async fn shown_held(
+        kept: &Kept,
+        binding: &WorkAttentionBinding,
+    ) -> Option<AttentionTurnNotStartedCause> {
+        let binding = kept.binding_now(binding).await;
+        let item = kept
+            .service()
+            .get(None, None, binding.work_ref.item_id.clone())
+            .await
+            .expect("the item");
+        let row = kept.row(&binding).await;
+        let ledger_epoch = match kept {
+            Kept::Durable(scene) => scene.store.attention_ledger_head().expect("the head").epoch,
+            Kept::Memory { store, .. } => {
+                store.attention_ledger_head().await.expect("the head").epoch
+            }
+        };
+        shown_of(&binding, &item, &row, ledger_epoch)
+    }
+
+    /// The start entry of a host whose switch is off, asked for the
+    /// binding's next start.
+    async fn decided_with_the_switch_off(
+        kept: &Kept,
+        binding: &WorkAttentionBinding,
+        item: &WorkItem,
+    ) -> AttentionTurnStartDecision {
+        let offer = AttentionTurnStartOffer {
+            expected_binding_revision: binding.machine_state.revision,
+            projected_item_revision: item.revision,
+            offered_starts: kept.row(binding).await.weighing.starts,
+            turn_starts_enabled: false,
+            handover_target: TARGET.to_string(),
+        };
+        match kept {
+            Kept::Durable(scene) => scene
+                .store
+                .decide_attention_turn_start_at(
+                    &binding.work_ref.realm_id,
+                    &binding.work_ref.namespace,
+                    &binding.binding_id,
+                    offer,
+                    Utc::now(),
+                )
+                .expect("decision"),
+            Kept::Memory { store, .. } => store
+                .decide_attention_turn_start(
+                    &binding.work_ref.realm_id,
+                    &binding.work_ref.namespace,
+                    &binding.binding_id,
+                    offer,
+                )
+                .await
+                .expect("decision"),
+        }
+    }
+
+    /// A READ IS SHOWN THE HELD TURN. While the links of a chain start, a
+    /// read of the record that owes the next link is shown no held turn.
+    /// After the write that makes the link past the limit owed, a read of
+    /// that record is shown the cause the start entry answers, with the
+    /// same depth and limit, and a read of the other record, which owes
+    /// nothing, is shown none. The read writes nothing and leaves no line
+    /// of a start in the log: asked before the start entry or after it,
+    /// the record is the same and both answers are the same.
+    #[tokio::test]
+    async fn attention_exchange_read_is_shown_a_held_turn_with_its_link_and_limit() {
+        for kept in Kept::both().await {
+            let (item, first) = kept.goal("a read of a held turn", None).await;
+            let second = another_pursuer(&kept, &item).await;
+            let item = kept.item(&item).await;
+            let mut item = kept.written(&item, written_by(member_of(&first))).await;
+            for link in 1..=ATTENTION_EXCHANGE_START_LIMIT {
+                let turn_of = if link % 2 == 1 { &second } else { &first };
+                assert_eq!(
+                    shown_held(&kept, turn_of).await,
+                    None,
+                    "{}: link {link} is owed and starts: no held turn is shown",
+                    kept.name()
+                );
+                item = turn_that_writes(&kept, turn_of, &item).await;
+            }
+
+            // The write of the last link's turn owes the link past the limit.
+            let held = kept.row(&second).await;
+            let lines = CapturedLines::default();
+            let capturing = tracing::subscriber::set_default(lines.clone());
+            let shown = shown_held(&kept, &second).await;
+            drop(capturing);
+            assert_eq!(
+                shown,
+                Some(held_cause()),
+                "{}: the read is shown the held turn, its link and the limit",
+                kept.name()
+            );
+            assert_eq!(
+                lines.with("reached its limit"),
+                Vec::<String>::new(),
+                "{}: the read leaves no line of a start in the log",
+                kept.name()
+            );
+            assert_eq!(
+                kept.row(&second).await,
+                held,
+                "{}: the read wrote nothing",
+                kept.name()
+            );
+            assert_eq!(
+                decided(&kept, &second, &item).await,
+                held_past_the_limit(),
+                "{}: the start entry answers the same cause",
+                kept.name()
+            );
+            assert_eq!(
+                shown_held(&kept, &second).await,
+                Some(held_cause()),
+                "{}: after the start entry was asked, the read is shown the same",
+                kept.name()
+            );
+            assert_eq!(kept.row(&second).await, held);
+            assert_eq!(
+                shown_held(&kept, &first).await,
+                None,
+                "{}: the first, whose own write was the last, owes nothing: no held turn",
+                kept.name()
+            );
+        }
+    }
+
+    /// A READ IS SHOWN NO HELD TURN ONCE A WRITE OUTSIDE THE CHAIN OWES
+    /// THE TURN. The host's operator, who pursues nothing, writes the
+    /// item: the turn that write owes stands in no chain. From then on a
+    /// read is shown no held turn: while the turn is owed, while its start
+    /// stands and after it completed.
+    #[tokio::test]
+    async fn attention_exchange_read_is_shown_no_held_turn_after_a_write_outside_the_chain() {
+        for kept in Kept::both().await {
+            let (item, _first, second) =
+                chain_to_the_limit(&kept, "a held turn and the operator's write").await;
+            assert_eq!(shown_held(&kept, &second).await, Some(held_cause()));
+            let item = kept.written(&item, written_by(operator())).await;
+            assert_eq!(depths(&kept, &second).await, (0, 0));
+            assert_eq!(
+                shown_held(&kept, &second).await,
+                None,
+                "{}: the turn the operator's write owes is owed and not held",
+                kept.name()
+            );
+            let at = started(&kept, &second, &item).await;
+            assert_eq!(
+                shown_held(&kept, &second).await,
+                None,
+                "{}: while the start stands no held turn is shown",
+                kept.name()
+            );
+            completed(&kept, &second, at).await;
+            assert_eq!(
+                shown_held(&kept, &second).await,
+                None,
+                "{}: and none after the turn completed",
+                kept.name()
+            );
+        }
+    }
+
+    /// A READ IS SHOWN THE SAME HELD TURN AFTER A RESTART. A store value
+    /// opened again over the same file reads the same record and its read
+    /// is shown the same cause; opening it started nothing.
+    #[tokio::test]
+    async fn attention_exchange_read_is_shown_the_same_held_turn_after_a_restart() {
+        for kept in Kept::both().await {
+            let (item, _first, second) =
+                chain_to_the_limit(&kept, "a held turn read after a restart").await;
+            assert_eq!(shown_held(&kept, &second).await, Some(held_cause()));
+            let held = kept.row(&second).await;
+            let kept = kept.reopened();
+            assert_eq!(
+                shown_held(&kept, &second).await,
+                Some(held_cause()),
+                "{}: opened again, the read is shown the same held turn",
+                kept.name()
+            );
+            assert_eq!(
+                kept.row(&second).await,
+                held,
+                "{}: and neither the opening nor the read wrote the record",
+                kept.name()
+            );
+            assert_eq!(
+                decided(&kept, &second, &item).await,
+                held_past_the_limit(),
+                "{}: the start entry still answers the same cause",
+                kept.name()
+            );
+        }
+    }
+
+    /// A READ ON A HOST THAT STARTS NO TURNS IS SHOWN THE SAME HELD TURN.
+    /// The start entry of a host whose switch is off answers that it has
+    /// not opted in and writes nothing; its read of the record is shown
+    /// the held turn all the same. So is the read of a store value over
+    /// the same file that holds no witness at all: what is shown is the
+    /// record's own cause, whatever the reading host starts.
+    #[tokio::test]
+    async fn attention_exchange_read_on_a_host_that_starts_no_turns_is_shown_the_held_turn() {
+        for kept in Kept::both().await {
+            let (item, _first, second) =
+                chain_to_the_limit(&kept, "a held turn read where no turn starts").await;
+            let held = kept.row(&second).await;
+            assert_eq!(
+                decided_with_the_switch_off(&kept, &second, &item).await,
+                AttentionTurnStartDecision::OptedOut,
+                "{}: the start entry of a host whose switch is off",
+                kept.name()
+            );
+            assert_eq!(kept.row(&second).await, held);
+            assert_eq!(
+                shown_held(&kept, &second).await,
+                Some(held_cause()),
+                "{}: its read is shown the held turn",
+                kept.name()
+            );
+
+            if let Kept::Durable(scene) = &kept {
+                let bare = Arc::new(
+                    SqliteWorkGraphStore::open(Durable::path(&scene.dir))
+                        .expect("a store value that holds no witness"),
+                );
+                assert!(!bare.holds_attention_continuity_witness());
+                let service =
+                    WorkGraphService::with_scope(bare.clone(), "realm", WorkNamespace::default());
+                let binding = service
+                    .attention_binding(AttentionBindingRequest {
+                        binding_id: second.binding_id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                    })
+                    .await
+                    .expect("the binding")
+                    .attention;
+                let item = service
+                    .get(None, None, binding.work_ref.item_id.clone())
+                    .await
+                    .expect("the item");
+                let row = bare
+                    .attention_ledger_row(
+                        &binding.work_ref.realm_id,
+                        &binding.work_ref.namespace,
+                        &binding.binding_id,
+                    )
+                    .expect("the row is read")
+                    .expect("the row");
+                let ledger_epoch = bare.attention_ledger_head().expect("the head").epoch;
+                assert_eq!(
+                    shown_of(&binding, &item, &row, ledger_epoch),
+                    Some(held_cause()),
+                    "a store value that holds no witness: its read is shown the held turn"
+                );
+                assert_eq!(kept.row(&second).await, held);
             }
         }
     }

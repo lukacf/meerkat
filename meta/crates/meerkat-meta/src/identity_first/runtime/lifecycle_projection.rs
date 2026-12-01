@@ -35,8 +35,10 @@
 //! identity's entry of the bootstrap status to active
 //! (`IdentityRuntime::raise_bootstrap_entry_at_core_seat`), when all of this
 //! holds. Core journaled the seat after the reads of the pass that published
-//! the snapshot: an earlier seat told that pass nothing new, and must not
-//! undo what the pass settled for a wake it met refused. Core's entry of the
+//! the snapshot, in the journal whose head that pass read: an earlier seat
+//! told that pass nothing new, and must not undo what the pass settled for a
+//! wake it met refused; while a pass is pending, or failed before it
+//! published, no seat raises. Core's entry of the
 //! identity, read at the side effect, can be read and does not read broken
 //! (Core holds the member Broken, or refused the identity's declaration for
 //! good); an entry that shows no member yet is Core's published state

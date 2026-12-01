@@ -3828,10 +3828,12 @@ pub struct IdentityRuntime {
     /// published the current bootstrap snapshot read before it read Core's
     /// entries. A seat Core journaled at or below it told that pass nothing
     /// new; a seat above it is one Core made after the pass's reads
-    /// ([`Self::raise_bootstrap_entry_at_core_seat`]). `None` while the
-    /// snapshot is a pass's pending one, and for a pass whose read of the
-    /// head failed: no seat raises an entry of such a snapshot. Set with the
-    /// snapshot, under the generation's lock.
+    /// ([`Self::raise_bootstrap_entry_at_core_seat`]). `None` from the
+    /// moment a pass is pending until it publishes its snapshot (so also
+    /// after a pass that failed before it published), and for a pass whose
+    /// read of the head failed: no seat raises an entry of such a snapshot.
+    /// Set with the snapshot, and dropped by the pending step, under the
+    /// generation's lock.
     bootstrap_seen_through: StdMutex<Option<super::bridge::MemberLifecycleJournalHead>>,
     bootstrap_controller: Mutex<()>,
     /// The held bootstrap pass in progress, if any: fresh creations of its
@@ -5203,6 +5205,14 @@ impl IdentityRuntime {
             *generation = 1;
         }
         let current_generation = *generation;
+        // The head the previous pass read goes with that pass's standing:
+        // from here until this pass publishes its own snapshot, no seat
+        // raises an entry. A pass that fails before its reads so keeps no
+        // earlier head beside its failure stamps.
+        *self
+            .bootstrap_seen_through
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.bootstrap_status.send_modify(|snapshot| {
             snapshot.mode = mode;
             snapshot.complete = false;
@@ -9891,16 +9901,18 @@ impl IdentityRuntime {
 
     /// Whether the seat at `cursor` of Core's member lifecycle journal
     /// `incarnation` is one Core made after the reads of the pass that
-    /// published the current bootstrap snapshot: its cursor lies past the
-    /// journal's head that pass read first, or the journal is another one
-    /// (the mob was made again). Never while the snapshot carries no such
-    /// head: a pending snapshot, or a pass whose read of the head failed.
+    /// published the current bootstrap snapshot: it is a seat of the journal
+    /// whose head that pass read first, and its cursor lies past that head.
+    /// A seat of another journal (the mob was made again between the two
+    /// reads) is not: the next pass reads that journal's head. Never while
+    /// the snapshot carries no head: a pass is pending or failed before it
+    /// published, or the pass's read of the head failed.
     fn seat_is_news_to_the_bootstrap(&self, incarnation: &str, cursor: u64) -> bool {
         self.bootstrap_seen_through
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .is_some_and(|head| head.incarnation != incarnation || cursor > head.cursor)
+            .is_some_and(|head| head.incarnation == incarnation && cursor > head.cursor)
     }
 
     /// Whether the bootstrap snapshot tracks `identity` with an entry that

@@ -257,21 +257,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   member of it: a seat Core made between the pass's read and its
   publication is then seen.
 
-  Limits. Where the lifecycle projection is off (`/healthz` says so) no
-  seat raises anything, and the entry reads `active` at the next roster
-  pass, as before. Core's entry is the state
-  Core last published, which can trail its journal by the step it is
-  committing: a pass whose second read falls inside that one step, after
-  the projection already ran the seat, leaves the entry `broken` until the
-  next roster pass (a host's roster refresh, `meta/reconcile_identity`, or
-  a restart). The second read is made only for an identity Core held no
-  member of; an identity whose wake the pass met refused is not read again.
+  Limits, each of which ends at the next roster pass (a host's roster
+  refresh, `meta/reconcile_identity`, or a restart):
+
+  - Where the lifecycle projection is off (`/healthz` says so) no seat
+    raises anything, as before.
+  - A pass reads the head of Core's journal when it settles, after its
+    wakes. A seat Core journals between a pass's refused wake and that
+    pass's settle does not raise in that pass, and the settle prefers the
+    refusal over a view that reads active. With no warm (the eager and lazy
+    modes), or a refusal that does not clear by itself, that entry stays
+    `broken` although Core seated the member after the refusal. This is no
+    regression against the released behaviour.
+  - A pass whose read of the journal's head fails keeps no head: no seat
+    raises an entry of its snapshot. The same holds while a pass is
+    pending, and after a pass that failed before its reads.
+  - A seat of another journal than the one whose head the pass read (the
+    mob was made again between the two reads) raises nothing.
+  - An entry Core shows with no member raises too, because Core's published
+    state can trail the journal's seat by the step Core is committing. So
+    an identity whose member ended right after its seat reads `active`
+    until the next pass.
+  - For the same reason a pass whose second read falls inside that one
+    step, after the projection already ran the seat, leaves the entry
+    `broken`. The second read is made only for an identity Core held no
+    member of; an identity whose wake the pass met refused is not read
+    again.
+  - An identity the pass's second read raises is not warmed by that pass:
+    the warm's list is the pass's own.
+  - On a host that composes no customizer, a seat of an identity whose
+    entry does not read `active` now makes the page's reads of Core (its
+    member history, the member's standing) and can wait behind what a
+    stopped predecessor still owes that identity, as a seat on a host with
+    a customizer always did. It lasts only while the entry is not `active`.
 
   No field, state name or wire shape changes. Shown by tests: over a real
   Core mob, a created agent whose preparation its host settles reads
-  `active` with no further pass and no message to it; the seat Core owed,
-  the pass that crosses a seat, and the two cases that must not raise, on
-  the runtime with a Core double. No gateway and no SDK was run.
+  `active` with no further pass and no message to it; on the runtime with
+  a Core double, the seat Core owed, the pass that crosses a seat, and the
+  cases that must not raise (a member Core holds Broken, a seat from before
+  the pass, a pending pass, a pass that failed before its reads, a head or
+  an entry that does not read, another journal). Not shown by a test: a
+  seat of a member with no session of its own, and a `warming` entry at a
+  seat. No gateway and no SDK was run.
 - Identity calls (`meta/identity/*`, and an agent's identity tools) no
   longer treat the members of a mob the host loaded a moment ago as private
   to a person until the host has read who they are private to. The host

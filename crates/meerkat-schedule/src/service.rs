@@ -775,9 +775,11 @@ impl ScheduleService {
     }
 
     /// Plan and write the schedule's next occurrences. A first batch the
-    /// store refuses as a failed precondition is planned once more from the
-    /// store ([`Self::plan_refill_from_store`]); a refusal of that second
-    /// batch is the call's error.
+    /// store refuses as a failed precondition
+    /// ([`ScheduleStoreError::Concurrency`]) is planned once more from what
+    /// the store holds: the schedule, its pending occurrences, and the
+    /// revision's occurrences of every phase that are due from the walk's
+    /// start on. A refusal of that second batch is the call's error.
     pub async fn refill_horizon(
         &self,
         schedule_id: &ScheduleId,

@@ -812,7 +812,12 @@ impl ScheduleService {
     /// Refill one store-selected durable candidate without re-reading its
     /// schedule, store clock, or Pending set through separate connections.
     ///
-    /// That holds for the first plan. When the store refuses its batch with
+    /// That holds for the first plan of a revision that has planned a due
+    /// time. A revision that has planned nothing (after a revise, for one)
+    /// starts its walk one minute before now, and the first plan then reads
+    /// the due times an earlier revision fired in that minute
+    /// ([`Self::due_times_fired_by_earlier_revisions`]), so that none of
+    /// them is planned again. When the store refuses its batch with
     /// [`ScheduleStoreError::Concurrency`], the candidate no longer
     /// describes the store (the revision holds a due time the candidate's
     /// pending occurrences do not show, or, on a store that answers a
@@ -828,10 +833,18 @@ impl ScheduleService {
         store_now_utc: chrono::DateTime<Utc>,
     ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        let planned = self.plan_schedule_occurrences_from_snapshot(
+        let fired_earlier = self
+            .due_times_fired_by_earlier_revisions(
+                &candidate.schedule,
+                store_now_utc,
+                &candidate.pending_occurrences,
+            )
+            .await?;
+        let planned = self.plan_schedule_occurrences_from_snapshot_skipping(
             &candidate.schedule,
             store_now_utc,
             &candidate.pending_occurrences,
+            &fired_earlier,
         )?;
         if planned.schedule_mutator.is_none() {
             self.settle_refill_with_nothing_planned(
@@ -974,8 +987,15 @@ impl ScheduleService {
                 .into_iter()
                 .filter(|occurrence| occurrence.phase != OccurrencePhase::Pending),
         );
-        let planned =
-            self.plan_schedule_occurrences_from_snapshot(&schedule, store_now_utc, &held)?;
+        let fired_earlier = self
+            .due_times_fired_by_earlier_revisions(&schedule, store_now_utc, &held)
+            .await?;
+        let planned = self.plan_schedule_occurrences_from_snapshot_skipping(
+            &schedule,
+            store_now_utc,
+            &held,
+            &fired_earlier,
+        )?;
         Ok((schedule, planned))
     }
 
@@ -1126,14 +1146,95 @@ impl ScheduleService {
                 ..OccurrenceFilter::default()
             })
             .await?;
-        self.plan_schedule_occurrences_from_snapshot(schedule, store_now_utc, &existing)
+        let fired_earlier = self
+            .due_times_fired_by_earlier_revisions(schedule, store_now_utc, &existing)
+            .await?;
+        self.plan_schedule_occurrences_from_snapshot_skipping(
+            schedule,
+            store_now_utc,
+            &existing,
+            &fired_earlier,
+        )
     }
 
+    /// The due times a plan of `schedule` must leave out because an earlier
+    /// revision already fired them: the due times, from the walk's fallback
+    /// start on (one minute before `store_now_utc`), at which an occurrence
+    /// of an earlier revision of the schedule had a delivery started
+    /// (`dispatched_at_utc` is set).
+    ///
+    /// A revise clears the planning cursor, so the new revision's first walk
+    /// starts at that fallback and reaches due times of the last minute. One
+    /// the old revision already delivered is not planned again; one whose
+    /// old occurrence was still pending at the revise (superseded with no
+    /// delivery started) is not in this set, and the new revision plans it.
+    ///
+    /// The store is read only when the walk will start at the fallback: the
+    /// schedule is active and its revision has planned nothing
+    /// ([`newest_planned_due_utc`] of `existing` is `None`). A walk from a
+    /// planned due time answers the empty set without a read. The read is
+    /// bounded by its due time: a schedule's history before the fallback
+    /// start is not read.
+    async fn due_times_fired_by_earlier_revisions(
+        &self,
+        schedule: &Schedule,
+        store_now_utc: chrono::DateTime<Utc>,
+        existing: &[Occurrence],
+    ) -> Result<BTreeSet<chrono::DateTime<Utc>>, ScheduleDomainError> {
+        if schedule.phase != SchedulePhase::Active
+            || newest_planned_due_utc(schedule, existing).is_some()
+        {
+            return Ok(BTreeSet::new());
+        }
+        let from_the_fallback_start = self
+            .store
+            .list_occurrences(OccurrenceFilter {
+                schedule_id: Some(schedule.schedule_id.clone()),
+                include_terminal: true,
+                due_after_utc: Some(store_now_utc - Duration::minutes(1)),
+                ..OccurrenceFilter::default()
+            })
+            .await?;
+        Ok(from_the_fallback_start
+            .into_iter()
+            .filter(|occurrence| {
+                occurrence.schedule_revision < schedule.revision
+                    && occurrence.dispatched_at_utc.is_some()
+            })
+            .map(|occurrence| occurrence.due_at_utc)
+            .collect())
+    }
+
+    /// The plan from a snapshot alone, with no due time of an earlier
+    /// revision to leave out. The planners pass that set
+    /// ([`Self::plan_schedule_occurrences_from_snapshot_skipping`]); this
+    /// form is what this module's rows of the walk call.
+    #[cfg(test)]
     fn plan_schedule_occurrences_from_snapshot(
         &self,
         schedule: &Schedule,
         store_now_utc: chrono::DateTime<Utc>,
         existing: &[Occurrence],
+    ) -> Result<PlannedScheduleOccurrences, ScheduleDomainError> {
+        self.plan_schedule_occurrences_from_snapshot_skipping(
+            schedule,
+            store_now_utc,
+            existing,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// The walk: the occurrences to plan for `schedule` from a snapshot of
+    /// what its revision holds (`existing`). It leaves out the due times
+    /// `existing` holds and the due times in `fired_earlier`, which an
+    /// earlier revision of the schedule already fired
+    /// ([`Self::due_times_fired_by_earlier_revisions`]).
+    fn plan_schedule_occurrences_from_snapshot_skipping(
+        &self,
+        schedule: &Schedule,
+        store_now_utc: chrono::DateTime<Utc>,
+        existing: &[Occurrence],
+        fired_earlier: &BTreeSet<chrono::DateTime<Utc>>,
     ) -> Result<PlannedScheduleOccurrences, ScheduleDomainError> {
         if schedule.phase != SchedulePhase::Active {
             return Ok(PlannedScheduleOccurrences::default());
@@ -1173,13 +1274,18 @@ impl ScheduleService {
             &schedule.trigger,
             Some(cursor),
             horizon_end_utc,
-            remaining.saturating_add(existing_due.len()),
+            remaining
+                .saturating_add(existing_due.len())
+                .saturating_add(fired_earlier.len()),
         )?;
 
         let mut planned = Vec::new();
         let mut next_occurrence_ordinal = schedule.next_occurrence_ordinal;
         for due_at_utc in due_times {
             if existing_due.contains(&due_at_utc) {
+                continue;
+            }
+            if fired_earlier.contains(&due_at_utc) {
                 continue;
             }
             let occurrence = Occurrence::planned_write_from_schedule(

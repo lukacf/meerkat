@@ -1056,6 +1056,16 @@ pub enum MemberLifecycleEvent {
     /// entry; none for any other end. `rotation` is set when a rotation's
     /// terminal step retired it and seated the identity's next incarnation
     /// in the same step ([`RetiredRotation`]); such an end has no cause.
+    /// `jobs_not_ended` names, by job id, the background shell jobs of that
+    /// session that had not ended when the retirement recorded its row: jobs
+    /// the session's archive asked to end whose end was not yet recorded,
+    /// and jobs it did not reach. A job named here may have ended since (its
+    /// own read says). It is `Some` when the retirement's read of the
+    /// archived session answered, and an empty list is then that read's
+    /// word that none was left; it is `None` when nothing is known: the
+    /// retirement archived no session, the session service could not say or
+    /// refused the read, or the row was written by an earlier release.
+    /// `None` is never "no job was left".
     #[non_exhaustive]
     Retired {
         agent_identity: AgentIdentity,
@@ -1065,6 +1075,7 @@ pub enum MemberLifecycleEvent {
         identity_entry: Option<IdentityEntryOrigin>,
         cause: Option<MemberRetirementCause>,
         rotation: Option<RetiredRotation>,
+        jobs_not_ended: Option<Vec<String>>,
     },
     /// A legacy member reset carried the member to its next generation.
     #[non_exhaustive]
@@ -1479,6 +1490,7 @@ fn member_lifecycle_event(kind: &MobEventKind) -> Option<MemberLifecycleEvent> {
             identity_entry: facts.identity_entry,
             cause: facts.cause,
             rotation: facts.rotation.clone(),
+            jobs_not_ended: facts.jobs_not_ended.clone(),
         }),
         MobEventKind::MemberReset {
             agent_identity,
@@ -2619,6 +2631,7 @@ mod tests {
                         unknown_identity_entry: None,
                         rotation: Some(rotation.clone()),
                         identity_ended: false,
+                        jobs_not_ended: Some(vec!["job-a".to_string()]),
                     },
                 ),
             ),
@@ -2642,6 +2655,7 @@ mod tests {
                     identity_entry: Some(IdentityEntryOrigin::Declared),
                     cause: None,
                     rotation: Some(rotation),
+                    jobs_not_ended: Some(vec!["job-a".to_string()]),
                 },
                 MemberLifecycleEvent::Spawned {
                     agent_identity: identity.clone(),
@@ -2663,6 +2677,7 @@ mod tests {
                     identity_entry: None,
                     cause: None,
                     rotation: None,
+                    jobs_not_ended: None,
                 },
             ],
             "the read answers the facts each row records"

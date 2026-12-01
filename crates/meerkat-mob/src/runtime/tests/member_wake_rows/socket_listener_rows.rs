@@ -53,7 +53,10 @@ async fn socket_member_fixture_wrapping(
 ) -> (WakeFixture, tempfile::TempDir) {
     let sockets = tempfile::Builder::new()
         .prefix("mk-sock-")
-        .tempdir()
+        // Under /tmp, whatever the process's temp directory is: a Unix
+        // socket path is short (107 bytes on Linux, 103 on macOS), and a
+        // long temp directory plus a relay's socket name passes it.
+        .tempdir_in("/tmp")
         .expect("a directory for the row's sockets");
     let address = member_socket(sockets.path())
         .to_str()

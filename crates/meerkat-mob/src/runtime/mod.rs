@@ -550,9 +550,10 @@ pub use handle::{
     GovernedInputCustody, HELPER_RESULT_TRUNCATION_MARKER, HelperOptions, HelperResult,
     HostBindReport, HostBindRequest, HostCapabilityReport, HostRevokeReport,
     InitializeAdaptiveRunRequest, MEMBER_ADMISSION_LANE_CAPACITY, MEMBER_RELOAD_TOTAL_TIMEOUT,
-    MemberAdmissionBacklogGauge, MemberAdmissionBacklogSnapshot, MemberBoundedTurnResult,
-    MemberDeliveryReceipt, MemberHandle, MemberInputAdmission, MemberLifecycleSettlement,
-    MemberPreviewUnavailable, MemberReloadDisposition, MemberReloadOutcome, MemberReloadRefusal,
+    MemberAdmissionBacklogGauge, MemberAdmissionBacklogSnapshot, MemberAdmissionLimits,
+    MemberBoundedTurnResult, MemberDeliveryReceipt, MemberHandle, MemberHealthClass,
+    MemberInputAdmission, MemberLifecycleSettlement, MemberPreviewUnavailable, MemberProgressEvent,
+    MemberProgressSnapshot, MemberReloadDisposition, MemberReloadOutcome, MemberReloadRefusal,
     MemberRespawnReceipt, MemberRunState, MemberTargetAbsence, MemberTurnEventSender,
     MemberTurnHandle, MemberTurnOptions, MobActorTaskWait, MobActorTaskWatch, MobDestroyError,
     MobDestroyMemberRefusal, MobDestroyReport, MobEventsSubscription, MobEventsSubscriptionConfig,
@@ -605,7 +606,8 @@ pub use member_build_preparer::{
 pub use member_history_proxy::MemberHistoryPageDomain;
 pub use member_inbox::{
     MemberInboxArriving, MemberInboxCompleteness, MemberInboxDelivered, MemberInboxInput,
-    MemberInboxRead, MemberInboxSender, MemberInboxSenderCounts, MemberInboxUnread,
+    MemberInboxRead, MemberInboxSender, MemberInboxSenderCounts, MemberInboxSight,
+    MemberInboxUnread,
 };
 pub use member_live_proxy::MemberLiveStatusDomain;
 pub use member_wake_config::MemberWakeRetryBackoff;

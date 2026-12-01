@@ -97,6 +97,14 @@ fn newest_planned_due_utc(
 /// occurrences may have fired.
 const FIRST_SCHEDULE_REVISION: ScheduleRevision = ScheduleRevision(1);
 
+/// How many more times an operation that acts on the schedule as it is (a
+/// pause, a resume or a delete) is applied after the store refused its
+/// commit as overtaken by another writer. Each further time needs another
+/// writer's commit between this operation's read and its commit, and the
+/// service's own operations wait for one another, so a few cover the
+/// writers of another process; a refusal of the last one is the answer.
+const AS_IT_IS_FURTHER_ATTEMPTS: usize = 3;
+
 impl ScheduleService {
     fn observe_effectless_occurrence_commit(
         commit: crate::OccurrenceTransitionCommit,
@@ -560,8 +568,66 @@ impl ScheduleService {
         Self::observe_schedule_commit(committed, expected)
     }
 
+    /// Run an operation that acts on the schedule as it is: a pause, a
+    /// resume or a delete, by name or for the schedule's target. Such an
+    /// operation names no revision, so it has no state of the schedule to
+    /// lose. Its commit carries the state the schedule had when the
+    /// operation read it, and a store that finds another writer's commit in
+    /// between refuses the write ([`ScheduleStoreError::Concurrency`]). The
+    /// refusal is then not the caller's answer: `attempt` runs again, from
+    /// its read of the schedule, and so answers for the schedule the other
+    /// writer left. An operation the other writer already made (it paused
+    /// the schedule, or deleted it) answers what the operation answers for
+    /// that state.
+    ///
+    /// The operation runs once and at most [`AS_IT_IS_FURTHER_ATTEMPTS`]
+    /// more times; a refusal of the last one is its answer. The caller
+    /// holds the planning lock across all of them. Every refusal the store
+    /// answers as `Concurrency` is taken this way, also one that is not
+    /// about another writer (the store's rule of one occurrence for one due
+    /// time, for a resume's planned occurrences): that one is refused again
+    /// each time and is the answer at the bound.
+    async fn act_on_the_schedule_as_it_is<T, Attempt, Running>(
+        schedule_id: &ScheduleId,
+        operation: &'static str,
+        mut attempt: Attempt,
+    ) -> Result<T, ScheduleDomainError>
+    where
+        Attempt: FnMut() -> Running,
+        Running: std::future::Future<Output = Result<T, ScheduleDomainError>>,
+    {
+        let mut overtaken = 0usize;
+        loop {
+            match attempt().await {
+                Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(detail)))
+                    if overtaken < AS_IT_IS_FURTHER_ATTEMPTS =>
+                {
+                    overtaken += 1;
+                    tracing::debug!(
+                        schedule_id = %schedule_id,
+                        operation,
+                        overtaken,
+                        detail = %detail,
+                        "the store refused the schedule write as overtaken; the operation is applied again to the schedule as it is now"
+                    );
+                }
+                answer => return answer,
+            }
+        }
+    }
+
+    /// Pause the schedule as it is. A pause whose commit another writer
+    /// overtook (the store refuses it as a concurrent write) is applied
+    /// again, a small bounded number of times, to the schedule that writer
+    /// left; a schedule that writer paused answers as a pause of a paused
+    /// schedule does. Only a refusal of the last time is the answer.
     pub async fn pause(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
+        Self::act_on_the_schedule_as_it_is(schedule_id, "pause", || self.pause_once(schedule_id))
+            .await
+    }
+
+    async fn pause_once(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let current = self.get(schedule_id).await?;
         let mutator = Schedule::apply(
             Some(current),
@@ -579,8 +645,18 @@ impl ScheduleService {
         Self::observe_schedule_transition(committed, expected)
     }
 
+    /// Resume the schedule as it is and plan its occurrences. A resume
+    /// whose commit another writer overtook (the store refuses it as a
+    /// concurrent write) is applied again, and plans again from the store,
+    /// a small bounded number of times, for the schedule that writer left.
+    /// Only a refusal of the last time is the answer.
     pub async fn resume(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
+        Self::act_on_the_schedule_as_it_is(schedule_id, "resume", || self.resume_once(schedule_id))
+            .await
+    }
+
+    async fn resume_once(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let current = self.get(schedule_id).await?;
         let mut mutator = Schedule::apply(
             Some(current),
@@ -628,11 +704,24 @@ impl ScheduleService {
     /// target (whom it names, or what it sends: its prompt, for one) makes
     /// the pause a pause by name: [`Self::resume_for_target`] then leaves
     /// the schedule paused, and somebody resumes it by name.
+    ///
+    /// A commit another writer overtook is applied again to the schedule
+    /// that writer left, as for [`Self::pause`].
     pub async fn pause_for_target(
         &self,
         schedule_id: &ScheduleId,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
+        Self::act_on_the_schedule_as_it_is(schedule_id, "pause for target", || {
+            self.pause_for_target_once(schedule_id)
+        })
+        .await
+    }
+
+    async fn pause_for_target_once(
+        &self,
+        schedule_id: &ScheduleId,
+    ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let current = self.get(schedule_id).await?;
         let mutator = Schedule::apply(
             Some(current.clone()),
@@ -661,11 +750,25 @@ impl ScheduleService {
     /// unchanged and nothing is written, so the call can be made again.
     /// The answer is the schedule as it is after the call and whether this
     /// call changed it.
+    ///
+    /// A commit another writer overtook is applied again, and plans again
+    /// from the store, for the schedule that writer left, as for
+    /// [`Self::resume`].
     pub async fn resume_for_target(
         &self,
         schedule_id: &ScheduleId,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
+        Self::act_on_the_schedule_as_it_is(schedule_id, "resume for target", || {
+            self.resume_for_target_once(schedule_id)
+        })
+        .await
+    }
+
+    async fn resume_for_target_once(
+        &self,
+        schedule_id: &ScheduleId,
+    ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let current = self.get(schedule_id).await?;
         let mut mutator = Schedule::apply(
             Some(current.clone()),
@@ -700,8 +803,18 @@ impl ScheduleService {
         Self::observe_schedule_commit(committed, expected).map(|schedule| (schedule, true))
     }
 
+    /// Delete the schedule as it is. A delete whose commit another writer
+    /// overtook (the store refuses it as a concurrent write) is applied
+    /// again, a small bounded number of times, to the schedule that writer
+    /// left; a schedule that writer deleted answers as a delete of a
+    /// deleted schedule does. Only a refusal of the last time is the answer.
     pub async fn delete(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
+        Self::act_on_the_schedule_as_it_is(schedule_id, "delete", || self.delete_once(schedule_id))
+            .await
+    }
+
+    async fn delete_once(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let current = self.get(schedule_id).await?;
         let store_now = self.store.get_store_time_utc().await?;
         let mutator = Schedule::apply(

@@ -16,11 +16,12 @@
 
 use super::send_size_tests::{
     LIMIT, Pair, assert_answered_as_too_large, sender_and_listening_receiver,
-    sender_and_receiver_of_one_process,
+    sender_and_listening_receiver_on_a_host, sender_and_receiver_of_one_process,
 };
 use super::*;
 use crate::mcp::tools::{
-    SendMessageInput, comms_tool_operation_target, handle_tools_call_with_context, tools_list,
+    CommsToolCallError, SendMessageInput, comms_tool_operation_target, handle_tools_call_typed,
+    handle_tools_call_with_context, tools_list,
 };
 use meerkat_core::comms::{
     COMMS_PEER_REPLY_DISPATCH_CONTEXT_KEY, PeerAttachment, PeerMessageMarks, PeerReplyCapability,
@@ -32,6 +33,7 @@ use serde_json::{Value, json};
 const SMALL_IMAGE: &str = "sha256:attachment-small-image";
 const BIG_IMAGE: &str = "sha256:attachment-big-image";
 const HALF_IMAGE: &str = "sha256:attachment-half-image";
+const BAND_IMAGE: &str = "sha256:attachment-band-image";
 const DOCUMENT: &str = "sha256:attachment-document";
 const BIG_DOCUMENT: &str = "sha256:attachment-big-document";
 
@@ -50,19 +52,30 @@ fn data_of_more_than_half_a_message() -> String {
     "A".repeat(LIMIT / 10 * 6 / 4 * 4)
 }
 
+/// Base64 text as long as the bound: a blob whose own size, three quarters
+/// of that, is under the bound, and that no message carries as this text.
+fn data_under_the_bound_as_a_file_and_over_it_as_carried() -> String {
+    "A".repeat(LIMIT / 4 * 4)
+}
+
 /// The size of the bytes `data` encodes.
 fn decoded_len(data: &str) -> u64 {
     let padding = data.bytes().rev().take_while(|byte| *byte == b'=').count();
     u64::try_from(data.len() / 4 * 3 - padding).expect("a size")
 }
 
-/// The sender's blob store with the five blobs the rows attach.
+/// The sender's blob store with the six blobs the rows attach.
 fn senders_store() -> Arc<dyn BlobStore> {
     let store = TestBlobStore::default();
     for (id, media_type, data) in [
         (SMALL_IMAGE, "image/png", SMALL_DATA.to_string()),
         (BIG_IMAGE, "image/png", data_over_the_bound()),
         (HALF_IMAGE, "image/png", data_of_more_than_half_a_message()),
+        (
+            BAND_IMAGE,
+            "image/png",
+            data_under_the_bound_as_a_file_and_over_it_as_carried(),
+        ),
         (DOCUMENT, "application/pdf", DOCUMENT_DATA.to_string()),
         (BIG_DOCUMENT, "application/pdf", data_over_the_bound()),
     ] {
@@ -107,9 +120,9 @@ impl BlobStore for UnreadableStore {
     }
 }
 
-/// The agent's `send_message` call to the pair's receiver with `extra`
-/// arguments beside the peer, the body and the queue handling mode.
-async fn send(pair: &Pair, body: &str, extra: Value) -> Result<Value, String> {
+/// The arguments of a `send_message` call to the pair's receiver: the peer,
+/// the body and the queue handling mode, and `extra` beside them.
+fn send_arguments(pair: &Pair, body: &str, extra: Value) -> Value {
     let mut args = json!({
         "peer_id": pair.receiver_peer_id(),
         "body": body,
@@ -118,10 +131,43 @@ async fn send(pair: &Pair, body: &str, extra: Value) -> Result<Value, String> {
     for (key, value) in extra.as_object().expect("extra arguments are a map") {
         args[key] = value.clone();
     }
+    args
+}
+
+/// The agent's `send_message` call to the pair's receiver with `extra`
+/// arguments beside the peer, the body and the queue handling mode.
+async fn send(pair: &Pair, body: &str, extra: Value) -> Result<Value, String> {
     handle_tools_call_with_context(
         &pair.context,
         "send_message",
-        &args,
+        &send_arguments(pair, body, extra),
+        &ToolDispatchContext::default(),
+    )
+    .await
+}
+
+/// The words of the refusal of `tool` called with `args`, which the tool
+/// refuses as invalid arguments: the class a dispatcher reports for a call
+/// whose arguments name something the tool does not take.
+async fn refused_as_invalid_arguments(
+    pair: &Pair,
+    tool: &str,
+    args: &Value,
+    context: &ToolDispatchContext,
+) -> String {
+    match handle_tools_call_typed(&pair.context, tool, args, context).await {
+        Err(CommsToolCallError::InvalidArguments(reason)) => reason,
+        other => panic!("the call is refused as invalid arguments: {other:?}"),
+    }
+}
+
+/// [`refused_as_invalid_arguments`] for a `send_message` call to the pair's
+/// receiver with `extra` arguments.
+async fn send_refused_as_invalid_arguments(pair: &Pair, body: &str, extra: Value) -> String {
+    refused_as_invalid_arguments(
+        pair,
+        "send_message",
+        &send_arguments(pair, body, extra),
         &ToolDispatchContext::default(),
     )
     .await
@@ -226,6 +272,53 @@ async fn a_reference_travels_with_the_type_and_size_the_senders_store_holds() {
             BlobId::from(DOCUMENT.to_string()),
         )])
     );
+}
+
+/// From the tool call to what the receiving agent is shown, in one row. A
+/// queued message that attaches a file of the sender's store crosses the
+/// socket, the receiver's runtime takes it, and the receiving machine holds
+/// the host's lines to show before it. A receiving host whose own blob store
+/// holds the blob names it; one whose store does not shows that it is not
+/// readable there, without the blob id.
+#[tokio::test]
+async fn an_attached_file_is_delivered_on_a_queued_message_and_shown_to_the_receiver() {
+    const HEAD_LINE: &str = "Attachments of the peer message that follows, stated by this host (a name in quotes is the sender's own word):";
+    let hosts: [(&str, Arc<dyn BlobStore>, String); 2] = [
+        (
+            "the receiving host holds the blob",
+            senders_store(),
+            format!(
+                "[attachment: \"report.pdf\", application/pdf, 5 bytes, stored as blob {DOCUMENT}]"
+            ),
+        ),
+        (
+            "the receiving host does not hold the blob",
+            Arc::new(TestBlobStore::default()),
+            "[attachment: \"report.pdf\", application/pdf, 5 bytes, not readable here]".to_string(),
+        ),
+    ];
+    for (case, host_store, line) in hosts {
+        let pair =
+            sender_and_listening_receiver_on_a_host(Some(senders_store()), Some(host_store)).await;
+
+        let received = receive(&pair);
+        send(
+            &pair,
+            "the report is attached",
+            json!({ "attachments": [{ "blob_id": DOCUMENT, "name": "report.pdf" }] }),
+        )
+        .await
+        .expect("the message is sent");
+        let (_, body, _) = taken(received).await;
+        assert_eq!(body, "the report is attached", "{case}");
+
+        let shown = pair
+            .finalizer
+            .host_context_of_waiting_peer_messages()
+            .await
+            .expect("the receiving machine's rows");
+        assert_eq!(shown, vec![vec![format!("{HEAD_LINE}\n{line}")]], "{case}");
+    }
 }
 
 /// A reference is a few bytes whatever the blob's size: a blob larger than
@@ -396,6 +489,36 @@ async fn two_inline_images_that_fit_alone_and_not_together_refuse_the_message_wh
     assert_eq!(pair.receiver_queue_depth().await, 0);
 }
 
+/// An image is carried as base64 text, about a third larger than the file.
+/// One whose own size is under the bound and that is over it as carried is
+/// not left out: the fact would state a size under its own limit. The
+/// message is refused whole as too large, the refusal names the image, no
+/// fact is produced and nothing is sent.
+#[tokio::test]
+async fn an_inline_image_under_the_bound_as_a_file_and_over_it_as_carried_refuses_the_message_whole()
+ {
+    let pair = sender_and_listening_receiver(Some(senders_store())).await;
+    assert!(
+        decoded_len(&data_under_the_bound_as_a_file_and_over_it_as_carried())
+            < u64::try_from(LIMIT).expect("the bound"),
+        "the image's own size is under the bound"
+    );
+
+    let answer = send(
+        &pair,
+        "here is the capture",
+        json!({ "attachments": [{ "blob_id": BAND_IMAGE, "name": "capture.png", "inline": true }] }),
+    )
+    .await;
+
+    let refusal = assert_answered_as_too_large(answer);
+    assert!(
+        refusal.contains("image/png"),
+        "the refusal names what made the message too large: {refusal}"
+    );
+    assert_eq!(pair.receiver_queue_depth().await, 0);
+}
+
 /// A message whose text is too large is refused in the released words with
 /// a reference beside it too: a reference changes nothing of that answer.
 #[tokio::test]
@@ -430,13 +553,12 @@ async fn a_blob_the_senders_store_does_not_hold_or_cannot_read_refuses_the_call_
     for (case, store) in stores {
         for inline in [false, true] {
             let pair = sender_and_receiver_of_one_process(store.clone()).await;
-            let refusal = send(
+            let refusal = send_refused_as_invalid_arguments(
                 &pair,
                 "the report is attached",
                 json!({ "attachments": [{ "blob_id": DOCUMENT, "inline": inline }] }),
             )
-            .await
-            .expect_err("the call is refused");
+            .await;
             assert_eq!(pair.receiver_queue_depth().await, 0, "{case}");
             refusals.push((case, inline, refusal));
         }
@@ -448,6 +570,69 @@ async fn a_blob_the_senders_store_does_not_hold_or_cannot_read_refuses_the_call_
             "{case}, inline {inline}"
         );
     }
+}
+
+/// A blob that is not readable refuses the call whatever another entry
+/// asks: with a document that asks to be inline before it, which is refused
+/// for its own reason when every blob is readable, the answer is the blob's.
+#[tokio::test]
+async fn a_blob_that_is_not_readable_answers_before_any_other_entry_is_judged() {
+    let pair = sender_and_receiver_of_one_process(Some(senders_store())).await;
+
+    let refusal = send_refused_as_invalid_arguments(
+        &pair,
+        "the reports",
+        json!({ "attachments": [
+            { "blob_id": DOCUMENT, "inline": true },
+            { "blob_id": "sha256:attachment-not-held" },
+        ] }),
+    )
+    .await;
+
+    assert_eq!(
+        refusal,
+        "attachment_not_readable: attachment 1 is not readable here; nothing was sent"
+    );
+    assert_eq!(pair.receiver_queue_depth().await, 0);
+}
+
+/// A name is at most 255 bytes, for every entry and whatever the route: an
+/// entry with a longer one refuses the call, at its own place in the call's
+/// list, and nothing is sent. An image that would travel in the message is
+/// held to it as a reference is.
+#[tokio::test]
+async fn a_name_longer_than_an_attachment_may_state_refuses_the_call_at_its_own_place() {
+    let pair = sender_and_listening_receiver(Some(senders_store())).await;
+    let long_name = "n".repeat(300);
+
+    // The receiver stands ready, so a call that is not refused is delivered
+    // and answers as sent.
+    let _received = receive(&pair);
+    let an_inline_image = send_refused_as_invalid_arguments(
+        &pair,
+        "here is the mockup",
+        json!({ "attachments": [{ "blob_id": SMALL_IMAGE, "name": long_name, "inline": true }] }),
+    )
+    .await;
+    assert_eq!(
+        an_inline_image,
+        "invalid attachments: attachment 0: its name is 300 bytes, at most 255; nothing was sent"
+    );
+
+    let a_reference_after_an_image = send_refused_as_invalid_arguments(
+        &pair,
+        "here is the mockup",
+        json!({ "attachments": [
+            { "blob_id": SMALL_IMAGE, "inline": true },
+            { "blob_id": DOCUMENT, "name": long_name },
+        ] }),
+    )
+    .await;
+    assert_eq!(
+        a_reference_after_an_image,
+        "invalid attachments: attachment 1: its name is 300 bytes, at most 255; nothing was sent"
+    );
+    assert_eq!(pair.receiver_queue_depth().await, 0);
 }
 
 /// The size and the media type are the store's. An entry that states either
@@ -477,13 +662,12 @@ async fn an_entry_cannot_state_its_size_or_its_media_type() {
 async fn only_an_image_can_ask_to_be_carried_in_the_message() {
     let pair = sender_and_receiver_of_one_process(Some(senders_store())).await;
 
-    let refusal = send(
+    let refusal = send_refused_as_invalid_arguments(
         &pair,
         "the report",
         json!({ "attachments": [{ "blob_id": DOCUMENT, "inline": true }] }),
     )
-    .await
-    .expect_err("the call is refused");
+    .await;
 
     assert_eq!(
         refusal,
@@ -493,15 +677,19 @@ async fn only_an_image_can_ask_to_be_carried_in_the_message() {
 }
 
 /// A message names at most sixteen attachments. A call that names more is
-/// refused before the store is read, and nothing is sent.
+/// refused before the store is read: the sender's store here holds none of
+/// the blobs, and the answer is the count's, not a blob's. Nothing is sent.
 #[tokio::test]
 async fn a_call_that_names_more_attachments_than_a_message_may_is_refused() {
-    let pair = sender_and_receiver_of_one_process(Some(senders_store())).await;
+    let pair = sender_and_receiver_of_one_process(Some(Arc::new(TestBlobStore::default()))).await;
     let attachments: Vec<Value> = (0..17).map(|_| json!({ "blob_id": DOCUMENT })).collect();
 
-    let refusal = send(&pair, "the reports", json!({ "attachments": attachments }))
-        .await
-        .expect_err("the call is refused");
+    let refusal = send_refused_as_invalid_arguments(
+        &pair,
+        "the reports",
+        json!({ "attachments": attachments }),
+    )
+    .await;
 
     assert_eq!(
         refusal,
@@ -511,26 +699,26 @@ async fn a_call_that_names_more_attachments_than_a_message_may_is_refused() {
 }
 
 /// Attachments travel with a queued message. Both tools refuse them with a
-/// steered message in words that say what to do and that name no peer, and
-/// nothing is sent.
+/// steered message as invalid arguments, in words that say what to do and
+/// that name no peer, and nothing is sent.
 #[tokio::test]
 async fn attachments_with_a_steered_message_are_refused_by_both_tools() {
     let pair = sender_and_receiver_of_one_process(Some(senders_store())).await;
     let attachments = json!([{ "blob_id": DOCUMENT }]);
 
-    let from_send = send(
+    let from_send = send_refused_as_invalid_arguments(
         &pair,
         "urgent",
         json!({ "attachments": attachments, "handling_mode": "steer" }),
     )
-    .await
-    .expect_err("send_message refuses the call");
-    let from_reply = reply(
+    .await;
+    let from_reply = refused_as_invalid_arguments(
         &pair,
-        json!({ "body": "urgent", "handling_mode": "steer", "attachments": attachments }),
+        "reply_to_peer",
+        &json!({ "body": "urgent", "handling_mode": "steer", "attachments": attachments }),
+        &reply_context(&pair),
     )
-    .await
-    .expect_err("reply_to_peer refuses the call");
+    .await;
 
     for refusal in [&from_send, &from_reply] {
         assert_eq!(

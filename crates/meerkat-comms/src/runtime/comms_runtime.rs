@@ -6103,6 +6103,21 @@ mod tests {
         Arc::new(finalizer)
     }
 
+    /// [`install_test_peer_ingress_runtime`] whose machine has `blob_store`
+    /// as its own blob store.
+    #[cfg(feature = "workspace-tests")]
+    fn install_test_peer_ingress_runtime_with_blob_store(
+        runtime: &CommsRuntime,
+        blob_store: Arc<dyn BlobStore>,
+    ) -> Arc<meerkat_runtime::TestPeerIngressRuntimeFinalizer> {
+        let (peer_comms_handle, finalizer) =
+            meerkat_runtime::test_peer_comms_handle_and_runtime_finalizer_with_blob_store(
+                blob_store,
+            );
+        runtime.install_peer_comms_handle(peer_comms_handle);
+        Arc::new(finalizer)
+    }
+
     #[cfg(feature = "workspace-tests")]
     fn spawn_runtime_finalization(
         runtime: Arc<CommsRuntime>,

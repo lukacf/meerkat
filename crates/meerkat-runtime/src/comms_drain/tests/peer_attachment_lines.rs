@@ -71,7 +71,7 @@ impl BlobStore for HostBlobStore {
 }
 
 /// A machine over its own runtime store whose blob store is `blob_store`.
-fn machine_with_blob_store(blob_store: HostBlobStore) -> Arc<MeerkatMachine> {
+fn machine_with_blob_store(blob_store: impl BlobStore + 'static) -> Arc<MeerkatMachine> {
     Arc::new(
         MeerkatMachine::persistent(
             Arc::new(crate::store::InMemoryRuntimeStore::new()),
@@ -79,6 +79,65 @@ fn machine_with_blob_store(blob_store: HostBlobStore) -> Arc<MeerkatMachine> {
         )
         .expect("persistent machine"),
     )
+}
+
+/// The first line of the host context: whose statement the lines are, and
+/// that a name in them is the sender's word.
+const HEAD_LINE: &str = "Attachments of the peer message that follows, stated by this host (a name in quotes is the sender's own word):";
+
+/// A blob store that holds `held` as a large blob and counts every read of
+/// a blob whole. Asked for a blob within a size, it answers that `held` is
+/// larger without reading it, as a store on disk does from the file's size.
+struct LargeBlobStore {
+    held: BlobId,
+    whole_reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for LargeBlobStore {
+    async fn put_image(&self, _media_type: &str, _data: &str) -> Result<BlobRef, BlobStoreError> {
+        Err(BlobStoreError::Unsupported(
+            "a row's blob store takes no write".to_string(),
+        ))
+    }
+
+    async fn get(&self, blob_id: &BlobId) -> Result<BlobPayload, BlobStoreError> {
+        self.whole_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if &self.held == blob_id {
+            return Ok(BlobPayload {
+                blob_id: blob_id.clone(),
+                media_type: "application/pdf".to_string(),
+                data: "JVBERi0=".to_string(),
+            });
+        }
+        Err(BlobStoreError::NotFound(blob_id.clone()))
+    }
+
+    async fn get_with_encoded_limit(
+        &self,
+        blob_id: &BlobId,
+        max_encoded_bytes: usize,
+    ) -> Result<BlobPayload, BlobStoreError> {
+        if &self.held == blob_id {
+            return Err(BlobStoreError::ReadLimitExceeded {
+                blob_id: blob_id.clone(),
+                max_encoded_bytes,
+                actual_encoded_bytes: None,
+            });
+        }
+        Err(BlobStoreError::NotFound(blob_id.clone()))
+    }
+
+    async fn delete(&self, _blob_id: &BlobId) -> Result<(), BlobStoreError> {
+        Err(BlobStoreError::Unsupported(
+            "a row's blob store takes no delete".to_string(),
+        ))
+    }
+
+    fn is_persistent(&self) -> bool {
+        true
+    }
 }
 
 /// The host context the runtime shows before the message's own notice: the
@@ -132,10 +191,36 @@ async fn the_receiving_agent_is_shown_one_line_for_each_attachment_before_the_me
     assert_eq!(
         shown,
         vec![format!(
-            "Attachments of the peer message that follows, stated by this host:\n\
+            "{HEAD_LINE}\n\
              [attachment: \"report.pdf\", application/pdf, 48213 bytes, stored as blob sha256:report]\n\
              {LEFT_OUT_LINE}"
         )]
+    );
+}
+
+/// The host asks its store whether it holds the blob and does not read the
+/// blob whole: what a sender names costs the receiving host no read of the
+/// file's bytes, whatever its size.
+#[tokio::test]
+async fn a_blob_this_host_holds_is_named_without_reading_it_whole() {
+    let whole_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let adapter = machine_with_blob_store(LargeBlobStore {
+        held: BlobId::new("sha256:report"),
+        whole_reads: Arc::clone(&whole_reads),
+    });
+
+    let shown = shown_for_the_two_attachments(&adapter).await;
+
+    assert_eq!(
+        whole_reads.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the host read no blob whole"
+    );
+    assert!(
+        shown.iter().any(|text| text.contains(
+            "[attachment: \"report.pdf\", application/pdf, 48213 bytes, stored as blob sha256:report]"
+        )),
+        "the blob the host holds is named: {shown:?}"
     );
 }
 
@@ -287,7 +372,7 @@ async fn a_blob_this_host_does_not_hold_and_one_it_cannot_read_are_shown_and_log
     assert_eq!(
         first_shown,
         &vec![format!(
-            "Attachments of the peer message that follows, stated by this host:\n\
+            "{HEAD_LINE}\n\
              [attachment: \"report.pdf\", application/pdf, 48213 bytes, not readable here]\n\
              {LEFT_OUT_LINE}"
         )],

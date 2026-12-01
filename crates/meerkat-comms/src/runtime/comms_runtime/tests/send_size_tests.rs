@@ -48,15 +48,22 @@ pub(super) struct Pair {
 
 impl Pair {
     /// `sender` and `receiver` trusting each other, the sender reaching the
-    /// receiver at `receiver_address`.
+    /// receiver at `receiver_address`. The receiver's runtime is a machine
+    /// with `receiver_host_store` as its own blob store, or one with none.
     async fn trusting(
         sender: CommsRuntime,
         receiver: CommsRuntime,
         receiver_address: &str,
+        receiver_host_store: Option<Arc<dyn BlobStore>>,
     ) -> Self {
         let sender_name = sender.participant_name().to_string();
         let receiver_name = receiver.participant_name().to_string();
-        let finalizer = install_test_peer_ingress_runtime(&receiver);
+        let finalizer = match receiver_host_store {
+            Some(blob_store) => {
+                install_test_peer_ingress_runtime_with_blob_store(&receiver, blob_store)
+            }
+            None => install_test_peer_ingress_runtime(&receiver),
+        };
         add_trusted_peer_with_generated_authority(
             &sender,
             trusted_descriptor(&receiver_name, receiver.public_key(), receiver_address),
@@ -182,6 +189,15 @@ fn runtimes(blob_store: Option<Arc<dyn BlobStore>>) -> (CommsRuntime, CommsRunti
 /// A sender whose peer listens on a loopback TCP socket of its own: the
 /// message crosses the stream transport, and the peer is there to take it.
 pub(super) async fn sender_and_listening_receiver(blob_store: Option<Arc<dyn BlobStore>>) -> Pair {
+    sender_and_listening_receiver_on_a_host(blob_store, None).await
+}
+
+/// [`sender_and_listening_receiver`] whose receiving runtime is a machine
+/// with `receiver_host_store` as its own blob store, or one with none.
+pub(super) async fn sender_and_listening_receiver_on_a_host(
+    blob_store: Option<Arc<dyn BlobStore>>,
+    receiver_host_store: Option<Arc<dyn BlobStore>>,
+) -> Pair {
     let (sender, mut receiver) = runtimes(blob_store);
     receiver
         .set_listen_tcp_for_unstarted_runtime(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -193,7 +209,13 @@ pub(super) async fn sender_and_listening_receiver(blob_store: Option<Arc<dyn Blo
     let listener = receiver
         .bound_tcp_listener_address()
         .expect("the receiver's TCP listener is bound");
-    Pair::trusting(sender, receiver, &format!("tcp://{listener}")).await
+    Pair::trusting(
+        sender,
+        receiver,
+        &format!("tcp://{listener}"),
+        receiver_host_store,
+    )
+    .await
 }
 
 /// A sender whose peer is in its own process.
@@ -202,7 +224,7 @@ pub(super) async fn sender_and_receiver_of_one_process(
 ) -> Pair {
     let (sender, receiver) = runtimes(blob_store);
     let address = format!("inproc://{}", receiver.participant_name());
-    Pair::trusting(sender, receiver, &address).await
+    Pair::trusting(sender, receiver, &address, None).await
 }
 
 /// The refusal a send over the limit answers: its own code, the limit, and

@@ -280,6 +280,13 @@ async fn a_reference_travels_with_the_type_and_size_the_senders_store_holds() {
 /// the host's lines to show before it. A receiving host whose own blob store
 /// holds the blob names it; one whose store does not shows that it is not
 /// readable there, without the blob id.
+///
+/// What the row is: a peer on a socket; not a Meta gateway, not an external
+/// adapter. The receiver is a real machine behind the runtime's test
+/// finalizer, so the message goes through the machine's accept entry and a
+/// test copy of the drain's sequence, not through the drain task itself;
+/// the drain is shown from a queue claim by the runtime's own rows. What is
+/// read back is the receiving machine's stored input.
 #[tokio::test]
 async fn an_attached_file_is_delivered_on_a_queued_message_and_shown_to_the_receiver() {
     const HEAD_LINE: &str = "Attachments of the peer message that follows, stated by this host (a name in quotes is the sender's own word):";
@@ -636,7 +643,8 @@ async fn a_name_longer_than_an_attachment_may_state_refuses_the_call_at_its_own_
 }
 
 /// The size and the media type are the store's. An entry that states either
-/// is refused as an invalid argument, and nothing is sent.
+/// names a member an entry does not have: the call does not read, as any
+/// call with arguments that do not read, and nothing is sent.
 #[tokio::test]
 async fn an_entry_cannot_state_its_size_or_its_media_type() {
     let pair = sender_and_receiver_of_one_process(Some(senders_store())).await;

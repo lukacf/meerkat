@@ -16,6 +16,7 @@ use super::peer_message_marks::{
 use super::*;
 use meerkat_core::PeerIngressSenderAuthentication;
 use meerkat_core::blob::{BlobId, BlobPayload, BlobRef, BlobStore, BlobStoreError};
+use meerkat_core::comms::{PeerAttachment, PeerMessageMarks};
 use meerkat_core::types::ContentInput;
 use std::sync::Mutex as StdMutex;
 
@@ -159,6 +160,12 @@ fn shown_before_the_message(row: &crate::input_state::StoredInputState) -> Vec<S
 /// (a stored blob and one left out as too large) and returns what the host
 /// shows before it.
 async fn shown_for_the_two_attachments(adapter: &Arc<MeerkatMachine>) -> Vec<String> {
+    shown_for(adapter, marks_with_two_attachments()).await
+}
+
+/// `adapter`'s session takes a verified peer message with `marks` and
+/// returns what the host shows before it.
+async fn shown_for(adapter: &Arc<MeerkatMachine>, marks: PeerMessageMarks) -> Vec<String> {
     let session_id = SessionId::new();
     adapter
         .register_session(session_id.clone())
@@ -168,10 +175,147 @@ async fn shown_for_the_two_attachments(adapter: &Arc<MeerkatMachine>) -> Vec<Str
         adapter,
         &session_id,
         PeerIngressSenderAuthentication::SignatureVerified,
-        marks_with_two_attachments(),
+        marks,
     )
     .await;
     shown_before_the_message(&row(adapter, &session_id, &input_id).await)
+}
+
+/// The marks of a message that references each of `blobs`, by the name
+/// given, as a document of five bytes.
+fn marks_referencing(blobs: &[(&str, &BlobId)]) -> PeerMessageMarks {
+    PeerMessageMarks::default().with_attachments(
+        blobs
+            .iter()
+            .map(|(name, blob_id)| {
+                PeerAttachment::blob(
+                    Some((*name).to_string()),
+                    "application/pdf",
+                    5,
+                    (*blob_id).clone(),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The line of a referenced document named `name`: with the id of the blob
+/// the host's store holds, or as not readable here.
+fn reference_line(name: &str, held: Option<&BlobId>) -> String {
+    match held {
+        Some(blob_id) => format!(
+            "[attachment: \"{name}\", application/pdf, 5 bytes, stored as blob {}]",
+            blob_id.as_str()
+        ),
+        None => format!("[attachment: \"{name}\", application/pdf, 5 bytes, not readable here]"),
+    }
+}
+
+/// A blob id of the canonical form that no store of a row has written.
+fn canonical_blob_id(pair_of_hex_digits: &str) -> BlobId {
+    BlobId::new(format!("sha256:{}", pair_of_hex_digits.repeat(32)))
+}
+
+/// The check against the stores a host really has: the disk store and the
+/// memory store.
+///
+/// Each names a blob it holds, also an empty one, and shows a blob it does
+/// not hold as not readable here. On disk, a small file that is not a
+/// stored blob is read, does not parse, and is not readable here. A file
+/// over 64 KiB that is not a stored blob is named: the store answers for a
+/// file of that size from its size alone, without reading it. The host says
+/// whether its store holds a blob of that id; it does not vouch for what
+/// the blob holds.
+#[tokio::test]
+async fn the_disk_store_and_the_memory_store_answer_whether_they_hold_a_blob() {
+    let absent = canonical_blob_id("ab");
+
+    let root = tempfile::tempdir().expect("blob root");
+    let disk = meerkat_store::FsBlobStore::new(root.path().to_path_buf());
+    let held = disk
+        .put_image("application/pdf", "JVBERi0=")
+        .await
+        .expect("the disk store takes a blob")
+        .blob_id;
+    let empty = disk
+        .put_image("application/pdf", "")
+        .await
+        .expect("the disk store takes an empty blob")
+        .blob_id;
+    let small_file = canonical_blob_id("cd");
+    let large_file = canonical_blob_id("ef");
+    for (blob_id, bytes) in [
+        (&small_file, b"{not a stored blob".to_vec()),
+        (&large_file, vec![b'x'; 64 * 1024 + 2]),
+    ] {
+        let key = blob_id.as_str().trim_start_matches("sha256:");
+        let shard = root.path().join(&key[..2]);
+        std::fs::create_dir_all(&shard).expect("the shard directory");
+        std::fs::write(shard.join(format!("{key}.json")), bytes)
+            .expect("a file at a blob's place that is not a stored blob");
+    }
+
+    let shown = shown_for(
+        &machine_with_blob_store(disk),
+        marks_referencing(&[
+            ("held.pdf", &held),
+            ("empty.pdf", &empty),
+            ("absent.pdf", &absent),
+            ("small-file.pdf", &small_file),
+            ("large-file.pdf", &large_file),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        shown,
+        vec![
+            [
+                HEAD_LINE.to_string(),
+                reference_line("held.pdf", Some(&held)),
+                reference_line("empty.pdf", Some(&empty)),
+                reference_line("absent.pdf", None),
+                reference_line("small-file.pdf", None),
+                reference_line("large-file.pdf", Some(&large_file)),
+            ]
+            .join("\n")
+        ],
+        "the disk store"
+    );
+
+    let memory = meerkat_store::MemoryBlobStore::new();
+    let held = memory
+        .put_image("application/pdf", "JVBERi0=")
+        .await
+        .expect("the memory store takes a blob")
+        .blob_id;
+    let empty = memory
+        .put_image("application/pdf", "")
+        .await
+        .expect("the memory store takes an empty blob")
+        .blob_id;
+
+    let shown = shown_for(
+        &machine_with_blob_store(memory),
+        marks_referencing(&[
+            ("held.pdf", &held),
+            ("empty.pdf", &empty),
+            ("absent.pdf", &absent),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        shown,
+        vec![
+            [
+                HEAD_LINE.to_string(),
+                reference_line("held.pdf", Some(&held)),
+                reference_line("empty.pdf", Some(&empty)),
+                reference_line("absent.pdf", None),
+            ]
+            .join("\n")
+        ],
+        "the memory store"
+    );
 }
 
 const LEFT_OUT_LINE: &str = "[attachment left out, too large: \"capture.mov\", video/quicktime, 9000000 bytes; a message to you carries at most 1048576 bytes]";
@@ -198,11 +342,13 @@ async fn the_receiving_agent_is_shown_one_line_for_each_attachment_before_the_me
     );
 }
 
-/// The host asks its store whether it holds the blob and does not read the
-/// blob whole: what a sender names costs the receiving host no read of the
-/// file's bytes, whatever its size.
+/// The host asks its store for a referenced blob within a size of nothing,
+/// and never for the blob whole. A store that knows what it holds without
+/// reading it, as the stand-in here does, is so never made to read a blob
+/// at a sender's word. What a real store then reads is its own answer to
+/// that ask (the row of the disk store and the memory store).
 #[tokio::test]
-async fn a_blob_this_host_holds_is_named_without_reading_it_whole() {
+async fn the_host_asks_its_store_for_a_blob_within_no_size_and_never_for_it_whole() {
     let whole_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let adapter = machine_with_blob_store(LargeBlobStore {
         held: BlobId::new("sha256:report"),
@@ -214,7 +360,7 @@ async fn a_blob_this_host_holds_is_named_without_reading_it_whole() {
     assert_eq!(
         whole_reads.load(std::sync::atomic::Ordering::SeqCst),
         0,
-        "the host read no blob whole"
+        "the host asked for no blob whole"
     );
     assert!(
         shown.iter().any(|text| text.contains(

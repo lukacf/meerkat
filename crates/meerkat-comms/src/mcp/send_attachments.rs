@@ -158,6 +158,22 @@ pub(super) async fn attach(
             media_type: payload.media_type,
         });
     }
+    // What an attachment states is held to its bounds for every entry, at
+    // the entry's place in the call's list and whatever the route: an image
+    // that will travel in the message is held to them as a reference is.
+    let stated: Vec<PeerAttachment> = stored
+        .iter()
+        .map(|stored| {
+            PeerAttachment::blob(
+                stored.entry.name.clone(),
+                stored.media_type.clone(),
+                stored.size_bytes,
+                stored.entry.blob_id.clone(),
+            )
+        })
+        .collect();
+    check_peer_attachments(&stated)
+        .map_err(|refusal| refused(format!("invalid attachments: {refusal}; nothing was sent")))?;
     if let Some(index) = stored
         .iter()
         .position(|stored| stored.entry.inline && !carried_inline(&stored.media_type))
@@ -203,8 +219,6 @@ pub(super) async fn attach(
     if named.is_empty() {
         return Ok(marks);
     }
-    check_peer_attachments(&named)
-        .map_err(|refusal| refused(format!("invalid attachments: {refusal}; nothing was sent")))?;
     Ok(marks.with_attachments(named))
 }
 

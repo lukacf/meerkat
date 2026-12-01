@@ -557,25 +557,37 @@ base64 text, about a third larger than the file).
 
 The receiving host shows its agent one line for each attachment, before the
 message. The host derives each line from the typed fact; nothing is read
-back from the text.
+back from the text. The media type, the size and where the bytes are come
+from the fact as the sending host stated it. A name in quotes is the
+sender's own word, and the first line says so.
 
 ```text
-Attachments of the peer message that follows, stated by this host:
+Attachments of the peer message that follows, stated by this host (a name in quotes is the sender's own word):
 [attachment: "report.pdf", application/pdf, 48213 bytes, stored as blob sha256:...]
 [attachment left out, too large: "capture.png", image/png, 1051647 bytes; a message to you carries at most 1048576 bytes]
 ```
 
-A reference whose blob is not readable in the receiving host's blob store is
-shown without its blob id:
+For a reference the host asks its own blob store whether it holds a blob of
+that id. It asks for the blob within a size of nothing, never for the blob
+whole, and what is read to answer depends on the store: the memory store
+reads nothing; the disk store answers for a file over 64 KiB from the
+file's size and reads a file of 64 KiB or less; a store without a bounded
+read of its own reads the blob to answer. The host says whether its store
+holds a blob of that id and does not vouch for its content. A reference
+whose blob is not readable in the receiving host's blob store is shown
+without its blob id:
 
 ```text
 [attachment: "report.pdf", application/pdf, 48213 bytes, not readable here]
 ```
 
-That line is the same for a blob the store does not hold, a blob the store
-cannot read and a host with no blob store. The line of an attachment that
-was left out states its name, media type, size and the limit, and nothing of
-the blob's id or the sender's store.
+That line is the same for a blob the store does not hold, a store that
+cannot answer and a host with no blob store. The store asked is the
+receiving runtime's own: a persistent runtime has the blob store it was
+built with, and an ephemeral runtime has none, so every reference a session
+of an ephemeral runtime receives is shown as not readable here. The line of
+an attachment that was left out states its name, media type, size and the
+limit, and nothing of the blob's id or the sender's store.
 
 Attachments are delivery marks, so they are read only from an authenticated
 sender, and a receiver on a release that does not know delivery marks reads

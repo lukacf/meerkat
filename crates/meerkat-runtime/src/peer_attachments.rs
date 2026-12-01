@@ -10,11 +10,14 @@
 //! the input's row ([`crate::input_state::InputState::message_marks`]).
 //!
 //! A reference to a stored blob is checked against the blob store this host
-//! has. The check has two answers and no more: the blob is readable here, or
-//! it is not. A blob the store does not hold, a blob the store cannot read
-//! and a host with no blob store at all are the second answer, in one line
-//! shown to the agent and one log line, so the receiver learns nothing about
-//! a store it may not read.
+//! has. The check has two answers and no more: the store holds a blob of
+//! that id, or it is not readable here. A blob the store does not hold, a
+//! store that cannot answer and a host with no blob store at all are the
+//! second answer, in one line shown to the agent and one log line, so the
+//! receiver learns nothing about a store it may not read. The host asks for
+//! the blob within a size of nothing and never for the blob whole; what the
+//! store reads to answer is the store's (see `readable_here`). The answer
+//! is about the id: the host does not vouch for what the blob holds.
 //!
 //! The lines are shown for a queued message. A steered message keeps its
 //! attachments on its row and is shown no line (see
@@ -22,18 +25,20 @@
 
 use std::sync::Arc;
 
-use meerkat_core::BlobStore;
 use meerkat_core::comms::{
     MAX_PEER_ATTACHMENTS, PeerAttachment, PeerAttachmentContent, PeerMessageMarks,
     peer_attachment_notice_lines,
 };
 use meerkat_core::types::{ContentInput, HandlingMode};
+use meerkat_core::{BlobStore, BlobStoreError};
 
 use crate::input::Input;
 
 /// The first line of the host context: it says whose statement the lines
-/// under it are.
-const HEAD_LINE: &str = "Attachments of the peer message that follows, stated by this host:";
+/// under it are, and that a name in them is the sender's word. The facts
+/// are this host's reading of the message's marks; a name is what the
+/// sender called the attachment.
+const HEAD_LINE: &str = "Attachments of the peer message that follows, stated by this host (a name in quotes is the sender's own word):";
 
 /// Attach to the peer message `input` the lines this host shows for what
 /// `marks` say the message attaches, as one more entry of the input's host
@@ -87,8 +92,18 @@ pub(crate) async fn attach_notice_lines(
 }
 
 /// Whether `attachment` needs no blob of this host or names one its blob
-/// store can read. Every failure of the read, and a host without a blob
-/// store, is `false`.
+/// store holds. Every failure of the store's answer, and a host without a
+/// blob store, is `false`.
+///
+/// The store is asked for the blob within a size of nothing, never for the
+/// blob whole. A store that holds a blob larger than nothing answers that
+/// it is larger, and a blob of no bytes is handed back. What the store
+/// reads to give that answer is its own: the memory store reads nothing;
+/// the disk store answers for a file over 64 KiB from the file's size and
+/// reads a file of 64 KiB or less; a store without a bounded read of its
+/// own reads the blob to answer. The answer says that the store holds a
+/// blob of that id, not that its content is sound: the disk store names a
+/// file over 64 KiB that is not a stored blob.
 async fn readable_here(
     blob_store: Option<&Arc<dyn BlobStore>>,
     attachment: &PeerAttachment,
@@ -97,7 +112,10 @@ async fn readable_here(
         return true;
     };
     match blob_store {
-        Some(store) => matches!(store.exists(blob_id).await, Ok(true)),
+        Some(store) => matches!(
+            store.get_with_encoded_limit(blob_id, 0).await,
+            Ok(_) | Err(BlobStoreError::ReadLimitExceeded { .. })
+        ),
         None => false,
     }
 }

@@ -1320,6 +1320,7 @@ async fn a_reopen_keeps_every_replay_only_event_field() {
                     ProfileName::from("lead"),
                 )),
                 identity_ended: true,
+                jobs_not_ended: vec!["job-a".to_string()],
             },
         },
         MobEventKind::RespawnTopologyAbandoned {

@@ -3703,6 +3703,30 @@ pub trait SessionAgentBuilder: Send + Sync {
         let _ = (session, deadline);
         Ok(())
     }
+
+    /// The background work the archived session `session` started that has
+    /// not ended, each named by the id its own read takes (a background
+    /// shell job's job id).
+    ///
+    /// It reads and ends nothing. Asked after
+    /// [`Self::end_archived_session_background_work`] it names the work that
+    /// was asked to end and has not ended yet, and the work that call did
+    /// not reach. Work named here may end a moment later; whether it has is
+    /// read from the work itself. A builder whose agents start no such work
+    /// names none, which is the default; a builder that wraps another
+    /// forwards it.
+    ///
+    /// # Errors
+    ///
+    /// The record of the session's work could not be read: nothing is known
+    /// of it, which is not the same as none.
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session: &meerkat_core::Session,
+    ) -> Result<Vec<String>, SessionError> {
+        let _ = session;
+        Ok(Vec::new())
+    }
 }
 
 /// Trait abstracting over the agent's run/cancel interface.
@@ -4967,6 +4991,19 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
     ) -> Result<(), SessionError> {
         self.builder
             .end_archived_session_background_work(session, deadline)
+            .await
+    }
+
+    /// The background work of the archived session `session` that has not
+    /// ended, through this service's builder
+    /// ([`SessionAgentBuilder::archived_session_background_work_not_ended`]).
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn archived_session_background_work_not_ended(
+        &self,
+        session: &meerkat_core::Session,
+    ) -> Result<Vec<String>, SessionError> {
+        self.builder
+            .archived_session_background_work_not_ended(session)
             .await
     }
 

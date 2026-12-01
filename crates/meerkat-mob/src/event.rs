@@ -1733,6 +1733,14 @@ pub struct MemberRetiredFacts {
     /// retirement), as the terminal step read it: the replay moves the
     /// identity's life marker again for such a row. Stored only when true.
     pub(crate) identity_ended: bool,
+    /// The background shell jobs of the retired incarnation's session that
+    /// had not ended when its retirement recorded this row, each by its job
+    /// id: jobs that were asked to end at the session's archive and whose
+    /// end was not yet recorded, and jobs that archive did not reach. A job
+    /// named here may have ended since; its own read says. Empty when none
+    /// was left, when the session service could not say, and for a row
+    /// written before this fact. Stored only when not empty.
+    pub(crate) jobs_not_ended: Vec<String>,
 }
 
 impl MemberRetiredFacts {
@@ -1749,6 +1757,7 @@ impl MemberRetiredFacts {
             unknown_identity_entry: None,
             rotation,
             identity_ended: false,
+            jobs_not_ended: Vec::new(),
         }
     }
 
@@ -1757,6 +1766,14 @@ impl MemberRetiredFacts {
     #[must_use]
     pub(crate) fn with_identity_ended(mut self, identity_ended: bool) -> Self {
         self.identity_ended = identity_ended;
+        self
+    }
+
+    /// These facts, recording the background shell jobs of the retired
+    /// session that had not ended.
+    #[must_use]
+    pub(crate) fn with_jobs_not_ended(mut self, jobs_not_ended: Vec<String>) -> Self {
+        self.jobs_not_ended = jobs_not_ended;
         self
     }
 }
@@ -1815,6 +1832,18 @@ impl MemberRetiredFacts {
         if self.identity_ended {
             kind.insert("retired_identity_ended".to_string(), Value::Bool(true));
         }
+        if !self.jobs_not_ended.is_empty() {
+            kind.insert(
+                "retired_jobs_not_ended".to_string(),
+                Value::Array(
+                    self.jobs_not_ended
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
         Ok(())
     }
 
@@ -1847,6 +1876,13 @@ impl MemberRetiredFacts {
             .remove("retired_identity_ended")
             .and_then(|ended| ended.as_bool())
             .unwrap_or(false);
+        // A list this build cannot read whole (not an array, or an element
+        // that is not a string) reads as absent: a part of it would name
+        // some jobs as if they were all.
+        let jobs_not_ended = kind
+            .remove("retired_jobs_not_ended")
+            .and_then(|jobs| serde_json::from_value::<Vec<String>>(jobs).ok())
+            .unwrap_or_default();
         Self {
             session_id,
             cause,
@@ -1854,6 +1890,7 @@ impl MemberRetiredFacts {
             unknown_identity_entry,
             rotation,
             identity_ended,
+            jobs_not_ended,
         }
     }
 }
@@ -4314,6 +4351,7 @@ mod tests {
                         ProfileName::from("lead"),
                     )),
                     identity_ended: true,
+                    jobs_not_ended: vec!["job-a".to_string(), "job-b".to_string()],
                 },
             },
         };
@@ -4325,6 +4363,7 @@ mod tests {
             "retired_entry",
             "retired_rotation",
             "retired_identity_ended",
+            "retired_jobs_not_ended",
         ] {
             assert!(
                 public["kind"].get(key).is_none(),
@@ -4349,6 +4388,11 @@ mod tests {
             stored["event"]["kind"]["retired_identity_ended"],
             json!(true),
             "the stored row carries the end of the identity"
+        );
+        assert_eq!(
+            stored["event"]["kind"]["retired_jobs_not_ended"],
+            json!(["job-a", "job-b"]),
+            "the stored row names the jobs that had not ended"
         );
         let decoded = decode_stored_mob_event(&encoded).expect("decode");
         assert_eq!(
@@ -4384,12 +4428,32 @@ mod tests {
                     "retired_entry",
                     "retired_rotation",
                     "retired_identity_ended",
+                    "retired_jobs_not_ended",
                 ] {
                     kind.remove(key);
                 }
             }),
             MemberRetiredFacts::default(),
             "a row written before the facts decodes them as absent"
+        );
+        assert!(
+            decode_variant(&|kind| {
+                kind.insert(
+                    "retired_jobs_not_ended".to_string(),
+                    json!(["job-a", 7, "job-b"]),
+                );
+            })
+            .jobs_not_ended
+            .is_empty(),
+            "a list that cannot be read whole names no job: a part of it would read as all"
+        );
+        assert!(
+            decode_variant(&|kind| {
+                kind.insert("retired_jobs_not_ended".to_string(), json!("job-a"));
+            })
+            .jobs_not_ended
+            .is_empty(),
+            "a value that is not a list names no job"
         );
         let later = decode_variant(&|kind| {
             kind.insert("retired_cause".to_string(), json!("a_later_cause"));

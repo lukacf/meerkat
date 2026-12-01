@@ -3157,6 +3157,44 @@ pub async fn end_session_shell_jobs(
     Ok(end)
 }
 
+/// The shell jobs and monitors whose origin is the session
+/// `origin_session_id` under the realm tag `realm_id` and that have not
+/// ended: no terminal result is recorded for them.
+///
+/// It reads and changes nothing. The jobs are found as
+/// [`end_session_shell_jobs`] finds them (the same realm tag, the same origin
+/// session, a runner this module starts), so after that call for an archived
+/// session this names the jobs that were asked and have not ended yet, and
+/// the jobs it did not reach or whose request the store refused. A job named
+/// here may end a moment later: a running job is ended by its attempt on its
+/// next lease heartbeat. Whether a named job has ended since is read from the
+/// job itself.
+///
+/// # Errors
+///
+/// The store could not list the session's jobs.
+pub async fn session_shell_jobs_not_ended(
+    job_store: Arc<dyn DetachedJobStore>,
+    realm_id: &str,
+    origin_session_id: &SessionId,
+) -> Result<Vec<meerkat_jobs::JobId>, ShellError> {
+    let jobs = job_store
+        .list_for_origin(realm_id, origin_session_id, usize::MAX)
+        .await
+        .map_err(shell_job_error)?;
+    Ok(jobs
+        .into_iter()
+        .filter(|job| {
+            job.terminal_result.is_none()
+                && matches!(
+                    job.spec.runner.name(),
+                    SHELL_RUNNER_NAME | MONITOR_RUNNER_NAME
+                )
+        })
+        .map(|job| job.job_id)
+        .collect())
+}
+
 async fn hydrate_job(
     durable: &DurableShellJobRuntime,
     stored: meerkat_jobs::StoredJob,

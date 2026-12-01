@@ -19737,6 +19737,38 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
     }
 
+    /// The background work of the archived session `id` that has not ended,
+    /// as the builder reads it for the session the store holds
+    /// ([`SessionAgentBuilder::archived_session_background_work_not_ended`]):
+    /// each a name its own read takes (a background shell job's job id).
+    ///
+    /// `None` says nothing is known: the store holds no such session, or its
+    /// own authority does not say the session is archived (a session that is
+    /// not archived keeps its work, and none of it was asked to end).
+    /// `Some` of an empty list says the session is archived and none of its
+    /// work is left. It reads and ends nothing, and work it names may end a
+    /// moment later.
+    ///
+    /// # Errors
+    ///
+    /// The session, its archive state or the record of its work could not be
+    /// read.
+    pub async fn archived_session_background_work_not_ended(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        let Some(session) = self.load_persisted_session_for_archive(id).await? else {
+            return Ok(None);
+        };
+        if !self.session_archived_by_authority(id, &session).await? {
+            return Ok(None);
+        }
+        self.inner
+            .archived_session_background_work_not_ended(&session)
+            .await
+            .map(Some)
+    }
+
     /// Apply a live hard cancel from a `MeerkatMachine` executor handle.
     ///
     /// Public session-service control paths are blocked below so user-visible

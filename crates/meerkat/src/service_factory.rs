@@ -2107,6 +2107,45 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
         let _ = (session, deadline);
         Ok(())
     }
+
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session: &Session,
+    ) -> Result<Vec<String>, SessionError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // The same store and the same realm tag the end of the session's
+            // jobs reads: where either is absent no build of the session
+            // recorded a job, so none is left.
+            let Some(job_store) = self.session_detached_job_store() else {
+                return Ok(Vec::new());
+            };
+            let Some(realm_id) = session
+                .session_metadata()
+                .and_then(|metadata| metadata.realm_id)
+            else {
+                return Ok(Vec::new());
+            };
+            let session_id = session.id();
+            let jobs = meerkat_tools::builtin::shell::session_shell_jobs_not_ended(
+                job_store,
+                realm_id.as_str(),
+                session_id,
+            )
+            .await
+            .map_err(|error| {
+                SessionError::Agent(meerkat_core::error::AgentError::InternalError(format!(
+                    "the background shell jobs of archived session {session_id} could not be listed: {error}"
+                )))
+            })?;
+            Ok(jobs.iter().map(ToString::to_string).collect())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = session;
+            Ok(Vec::new())
+        }
+    }
 }
 
 impl FactoryAgentBuilder {

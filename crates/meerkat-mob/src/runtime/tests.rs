@@ -2164,6 +2164,10 @@ struct MockSessionService {
     /// How many member sessions each operator-instruction read asked for,
     /// one entry per read call.
     member_instruction_reads: std::sync::Mutex<Vec<usize>>,
+    /// What this mock answers for the background work of an archived session
+    /// that has not ended: the job ids a row set for the session, or the
+    /// refusal it set. A session a row set nothing for answers `None`.
+    background_work_not_ended: std::sync::Mutex<HashMap<SessionId, Result<Vec<String>, String>>>,
     /// The spawner restrictions handed to the build of each session this
     /// mock created, as a session owner records them.
     tool_restrictions: std::sync::Mutex<
@@ -2534,6 +2538,26 @@ struct MockSessionService {
 }
 
 impl MockSessionService {
+    /// Answer the read of `session_id`'s background work that has not ended
+    /// with these job ids, once the session is archived.
+    fn set_background_work_not_ended(&self, session_id: &SessionId, jobs: &[&str]) {
+        self.background_work_not_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                session_id.clone(),
+                Ok(jobs.iter().map(ToString::to_string).collect()),
+            );
+    }
+
+    /// Refuse the read of `session_id`'s background work that has not ended.
+    fn refuse_background_work_not_ended(&self, session_id: &SessionId, error: &str) {
+        self.background_work_not_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), Err(error.to_string()));
+    }
+
     /// The mob deliveries this mock answered, in order: (session,
     /// generation, wrote).
     fn instruction_records(&self) -> Vec<(SessionId, u64, bool)> {
@@ -2653,6 +2677,7 @@ impl MockSessionService {
             instruction_record_gate: std::sync::Mutex::new(None),
             instruction_release_faults: std::sync::Mutex::new(VecDeque::new()),
             member_instruction_reads: std::sync::Mutex::new(Vec::new()),
+            background_work_not_ended: std::sync::Mutex::new(HashMap::new()),
             actor_registry: meerkat_session::LiveSessionActorRegistry::default(),
             live_session_data: RwLock::new(HashMap::new()),
             tool_restrictions: std::sync::Mutex::new(HashMap::new()),
@@ -7644,6 +7669,23 @@ impl MobSessionService for MockSessionService {
 
     async fn rearm_all_checkpointers(&self) {
         self.checkpointers_armed.store(true, Ordering::Release);
+    }
+
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        let answer = self
+            .background_work_not_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        match answer {
+            None => Ok(None),
+            Some(Ok(jobs)) => Ok(Some(jobs)),
+            Some(Err(error)) => Err(SessionError::Unsupported(error)),
+        }
     }
 }
 

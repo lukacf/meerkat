@@ -33,6 +33,31 @@ guides give the conditional wording for Connect 0.9.14.
 
 ## [Unreleased]
 
+### Fixed
+
+- A member recorded on an earlier runtime builds on a later one. An
+  installed host checks every member it builds against the tool surface it
+  recorded for that member: when the member's application was completed, or,
+  for a member admitted later, when it was first built. A runtime that mounts
+  one native tool more than that record names built a member the host
+  refused (`prepared tool has no selected installed-artifact association`
+  for an installed member; a dynamically admitted member was refused at its
+  next wake), so an upgrade of the runtime could stop every member of an
+  installed application until the application was completed again. The
+  installed host now tells the runtime which native tools its record names,
+  and the member is built without the runtime's other native tools: a
+  native tool a later runtime adds is absent for that member, and it gets
+  the tool when its application is completed again (a member admitted on
+  the later runtime records it at its first build). The host's two checks
+  are unchanged, and a tool the host itself supplies is never left out. A
+  member whose record holds a native tool's name for a tool of another kind
+  is refused as before.
+
+  To know: a member built without native tools its profile mounts logs one
+  warning (target `meerkat::tools::left_out`) with its session and the names
+  left out. The member's system prompt still describes every comms tool its
+  profile mounts.
+
 ### Security
 
 - `cookie` is updated from 0.18.2 to 0.18.3 for RUSTSEC-2026-0594.

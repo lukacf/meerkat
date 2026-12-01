@@ -15834,45 +15834,47 @@ impl MobMcpState {
         })
     }
 
-    /// Ask this mob's gate whether the caller may read a member's history:
-    /// `ReadHistory`, asked in the actor's own step, as the member's
-    /// transcript page asks it. A mob this state does not hold answers as
-    /// any call on it does. Nothing is read and no member is woken: a
-    /// surface asks this before it looks up anything that belongs to a
-    /// member.
-    pub async fn mob_admit_member_history_read(&self, mob_id: &MobId) -> Result<(), MobError> {
-        self.handle_for(mob_id)
-            .await?
-            .admit_control_scope(ControlScope::ReadHistory)
-            .await
+    /// Ask this mob's gate, before anything is read, for every scope the
+    /// read of one member's durable job needs, and hand back the handle it
+    /// admitted: `ReadHistory`, as the member's transcript page asks it, and
+    /// `SubscribeEvents`, which the journal read that finds the member's
+    /// sessions asks. Both are asked in the actor's own step, and both are
+    /// asked whatever the first answers, so that a refusal at either leaves
+    /// the same trace as an admission. A mob this state does not hold
+    /// answers as any call on it does. Nothing is read and no member is
+    /// woken: a surface asks this first, so that a caller that lacks either
+    /// scope causes no store read at all.
+    pub async fn mob_admit_member_job_read(&self, mob_id: &MobId) -> Result<MobHandle, MobError> {
+        let handle = self.handle_for(mob_id).await?;
+        let history = handle.admit_control_scope(ControlScope::ReadHistory).await;
+        let events = handle
+            .admit_control_scope(ControlScope::SubscribeEvents)
+            .await;
+        history?;
+        events?;
+        Ok(handle)
     }
 
-    /// The sessions this mob's own records hold for `identity`: every
-    /// session a seat or a retirement of that identity names in the mob's
-    /// member lifecycle journal, in journal order, each once. The session a
-    /// member is seated on now is one of them (its seat's row names it), and
-    /// so is the session of an incarnation that was retired since. A member
-    /// bound to no session of its own names none. A mob reset ends the
-    /// list: no member before it is a member after it, so the sessions of
-    /// the members before it are not answered.
+    /// The sessions the mob `handle` serves holds, in its own records, for
+    /// `identity`: every session a seat or a retirement of that identity
+    /// names in the mob's member lifecycle journal, in journal order, each
+    /// once. The session a member is seated on now is one of them (its
+    /// seat's row names it), and so is the session of an incarnation that
+    /// was retired since. A member bound to no session of its own names
+    /// none. A mob reset ends the list: no member before it is a member
+    /// after it, so the sessions of the members before it are not answered.
     ///
     /// The list is the mob's record, never a name a caller supplies: a host
     /// reads a member's durable job by member only when the job's origin
     /// session is in it.
     ///
-    /// `ReadHistory`-gated in the actor's own step, before the journal is
-    /// read, as the member's transcript page is; the journal read then asks
-    /// its own scope (`SubscribeEvents`). A store read after that: no
-    /// member is woken.
-    pub async fn mob_member_recorded_sessions(
-        &self,
-        mob_id: &MobId,
+    /// `handle` is one [`Self::mob_admit_member_job_read`] admitted. The
+    /// journal read asks its own scope (`SubscribeEvents`) again; no actor
+    /// command is sent and no member is woken.
+    pub async fn mob_member_recorded_sessions_on(
+        handle: &MobHandle,
         identity: &AgentIdentity,
     ) -> Result<Vec<SessionId>, MobError> {
-        let handle = self.handle_for(mob_id).await?;
-        handle
-            .admit_control_scope(ControlScope::ReadHistory)
-            .await?;
         let mut sessions: Vec<SessionId> = Vec::new();
         let mut after = meerkat_mob::MobJournalCursor::START;
         loop {
@@ -38275,12 +38277,21 @@ mod tests {
                 .expect("the member is seated on a session");
             seated.push(SessionId::parse(&session).expect("session id"));
         }
+        // The read as a surface makes it: the gate first, then the journal
+        // on the handle the gate admitted.
+        async fn recorded_sessions(
+            state: &MobMcpState,
+            mob_id: &MobId,
+            name: &str,
+        ) -> Result<Vec<SessionId>, MobError> {
+            let handle = state.mob_admit_member_job_read(mob_id).await?;
+            MobMcpState::mob_member_recorded_sessions_on(&handle, &AgentIdentity::from(name)).await
+        }
         let recorded = |name: &'static str| {
             let owner = &owner;
             let mob_id = &mob_id;
             async move {
-                owner
-                    .mob_member_recorded_sessions(mob_id, &AgentIdentity::from(name))
+                recorded_sessions(owner, mob_id, name)
                     .await
                     .expect("the owner reads the recorded sessions")
             }
@@ -38318,8 +38329,7 @@ mod tests {
                 owner.handle_for(&mob_id).await.expect("owner handle"),
             )
             .await;
-        let denied = viewer
-            .mob_member_recorded_sessions(&mob_id, &AgentIdentity::from("worker-2"))
+        let denied = recorded_sessions(&viewer, &mob_id, "worker-2")
             .await
             .expect_err("a principal without ReadHistory does not read the sessions");
         assert!(
@@ -38336,8 +38346,7 @@ mod tests {
             )
             .await
             .expect("owner grants ReadHistory");
-        let denied = viewer
-            .mob_member_recorded_sessions(&mob_id, &AgentIdentity::from("worker-2"))
+        let denied = recorded_sessions(&viewer, &mob_id, "worker-2")
             .await
             .expect_err("the journal read asks its own scope too");
         assert!(
@@ -38359,8 +38368,7 @@ mod tests {
             .await
             .expect("owner grants SubscribeEvents");
         assert_eq!(
-            viewer
-                .mob_member_recorded_sessions(&mob_id, &AgentIdentity::from("worker-2"))
+            recorded_sessions(&viewer, &mob_id, "worker-2")
                 .await
                 .expect("a principal that holds both scopes reads the sessions"),
             vec![seated[1].clone()]

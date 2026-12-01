@@ -3837,7 +3837,9 @@ export class MeerkatClient {
    * other case (an unknown job, a job of another member or another mob, a
    * member or a mob that does not exist, a caller the mob does not let read
    * the member's history) rejects with the same `MeerkatError` that
-   * {@link jobsGet} rejects with for an unknown job id. A server of an
+   * {@link jobsGet} rejects with for an unknown job id. The caller's
+   * principal must hold the mob's `ReadHistory` and `SubscribeEvents`
+   * scopes. A server of an
    * earlier release answers it as an unknown method.
    */
   async mobMemberJob(memberRef: MobMemberRef, jobId: string): Promise<JobsGetResult> {

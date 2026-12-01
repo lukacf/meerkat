@@ -4469,6 +4469,8 @@ class MeerkatClient:
         another mob, a member or a mob that does not exist, a caller the mob
         does not let read the member's history) raises the same
         ``MeerkatError`` that :meth:`jobs_get` raises for an unknown job id.
+        The caller's principal must hold the mob's ``ReadHistory`` and
+        ``SubscribeEvents`` scopes.
         A server of an earlier release answers it as an unknown method.
         """
         params = MobMemberJobParams(member_ref=member_ref, job_id=job_id)

@@ -140,7 +140,8 @@ pub async fn handle_member_job(
         Ok(job_id) => job_id,
         Err(error) => return response_error(id, error),
     };
-    match member_job(&params.member_ref, &job_id, state, runtime).await {
+    let jobs = runtime.detached_job_service();
+    match member_job(&params.member_ref, &job_id, state, &jobs).await {
         Some(job) => RpcResponse::success(id, JobsGetResult { job }),
         None => {
             // One line for every miss, with no id and no reason: the answer
@@ -153,26 +154,69 @@ pub async fn handle_member_job(
     }
 }
 
+/// The job store reads the member job read makes, behind one seam so that a
+/// row can count them: none is made for a caller the mob's gate refuses.
+#[cfg(feature = "mob")]
+#[async_trait::async_trait]
+pub(crate) trait MemberJobReads: Send + Sync {
+    /// The job `job_id` when the realm tag `realm_id` holds it.
+    async fn describe_for_realm(
+        &self,
+        realm_id: &str,
+        job_id: &JobId,
+    ) -> Result<Option<meerkat::JobDescription>, DetachedJobError>;
+
+    /// Whether the session `session_id` started the job `reference` names.
+    async fn started_by(
+        &self,
+        reference: &meerkat::JobReference,
+        session_id: &meerkat_core::SessionId,
+    ) -> Result<bool, DetachedJobError>;
+}
+
+#[cfg(feature = "mob")]
+#[async_trait::async_trait]
+impl MemberJobReads for meerkat::DetachedJobService {
+    async fn describe_for_realm(
+        &self,
+        realm_id: &str,
+        job_id: &JobId,
+    ) -> Result<Option<meerkat::JobDescription>, DetachedJobError> {
+        meerkat::DetachedJobService::describe_for_realm(self, realm_id, job_id).await
+    }
+
+    async fn started_by(
+        &self,
+        reference: &meerkat::JobReference,
+        session_id: &meerkat_core::SessionId,
+    ) -> Result<bool, DetachedJobError> {
+        match self.get_authorized_for_session(reference, session_id).await {
+            Ok(_) => Ok(true),
+            Err(DetachedJobError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// The job `job_id` when it is a job of the member `member_ref` names, and
 /// nothing in every other case (see [`handle_member_job`]). It writes no
 /// log line that names the request: a store that could not be read is one
 /// constant warning.
 #[cfg(feature = "mob")]
-async fn member_job(
+pub(crate) async fn member_job(
     member_ref: &meerkat_contracts::WireMemberRef,
     job_id: &JobId,
     state: &Arc<meerkat_mob_mcp::MobMcpState>,
-    runtime: &SessionRuntime,
+    jobs: &dyn MemberJobReads,
 ) -> Option<meerkat_contracts::JobSummary> {
     let (mob_id, identity) = member_ref.decode().ok()?;
     let realm_tag = meerkat_core::mob_realm_id(&mob_id).ok()?;
     let mob_id = meerkat_mob::MobId::from(mob_id);
     let identity = meerkat_mob::AgentIdentity::from(identity);
-    // The mob's gate first, before any job is looked up: a mob that does
-    // not exist and a caller the mob does not let read a member's history
-    // end here.
-    state.mob_admit_member_history_read(&mob_id).await.ok()?;
-    let jobs = runtime.detached_job_service();
+    // The mob's gate first, for every scope the read needs, before any job
+    // is looked up: a mob that does not exist and a caller that lacks
+    // either scope end here, and no store was read for them.
+    let admitted = state.mob_admit_member_job_read(&mob_id).await.ok()?;
     // Then the job: an id no job of this mob's realm tag holds costs no read
     // of the mob's journal.
     let description = match jobs.describe_for_realm(realm_tag.as_str(), job_id).await {
@@ -182,19 +226,17 @@ async fn member_job(
             return None;
         }
     };
-    // Then the mob's word on whose session started it.
-    let sessions = state
-        .mob_member_recorded_sessions(&mob_id, &identity)
-        .await
-        .ok()?;
+    // Then the mob's word on whose session started it, read on the handle
+    // the gate admitted.
+    let sessions =
+        meerkat_mob_mcp::MobMcpState::mob_member_recorded_sessions_on(&admitted, &identity)
+            .await
+            .ok()?;
     let reference = meerkat::JobReference::new(realm_tag.as_str(), job_id.clone()).ok()?;
     for session_id in &sessions {
-        match jobs
-            .get_authorized_for_session(&reference, session_id)
-            .await
-        {
-            Ok(_) => return Some(meerkat::project_job_description(description)),
-            Err(DetachedJobError::NotFound(_)) => {}
+        match jobs.started_by(&reference, session_id).await {
+            Ok(true) => return Some(meerkat::project_job_description(description)),
+            Ok(false) => {}
             Err(_) => {
                 tracing::warn!("mob/member_job: the job store could not be read");
                 return None;

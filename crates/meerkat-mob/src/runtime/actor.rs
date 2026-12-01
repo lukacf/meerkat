@@ -56845,6 +56845,13 @@ impl MobActor {
             .member_placement
             .contains_key(&dsl_identity);
         let is_peer_only = Self::runtime_binding_for_entry(&ctx.entry).is_some() && !is_placed;
+        // The session this retirement archives, where it archives one: the
+        // idle scan's marks of that session end once the terminal below is
+        // committed.
+        let archived_session = (!is_peer_only
+            && disposal == mob_dsl::MemberSessionDisposal::Archived)
+            .then(|| session_id.clone())
+            .flatten();
         let terminal_signal = if is_peer_only {
             mob_dsl::MobMachineSignal::ObserveRemoteMemberRetirementArchivedAndSupervisorRevoked {
                 agent_identity: dsl_identity,
@@ -56961,6 +56968,16 @@ impl MobActor {
                 "MemberRetired journal committed for '{}' but final machine publication failed; actor is fail-stopping for cold recovery: {error}",
                 ctx.agent_identity
             ))));
+        }
+        // The terminal is committed and it archived the member's session:
+        // the marks that end on "no registration of the session" end with
+        // it (`idle_marks`). A disposal that only released the runtime, and
+        // a peer-only member, end none.
+        if let Some(session) = archived_session
+            && let Ok(session) = meerkat_core::types::SessionId::parse(&session.0)
+        {
+            self.idle_marks
+                .note_session_archived_by_retirement(&session);
         }
         Ok(())
     }

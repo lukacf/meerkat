@@ -2926,7 +2926,12 @@ as what they name stays.
   through a member hosted in this process. While the mob hosts no member
   here, such a mark stands: `aborted_task_left_work`,
   `previous_attachment_cleanup`, `inputs_owed_to_no_registration`, and
-  `peer_delivery_unconfirmed` once the marked inbox is gone.
+  `peer_delivery_unconfirmed` once the marked inbox is gone. One case
+  needs no such answer: the marks of a member this mob retired end when
+  that retirement has archived the member's session, so a mob whose last
+  member was retired (a delegation's mob after its helper, for one) does
+  not keep them. A retirement that only released the member's runtime,
+  and one that has not ended, end no mark.
 
 The same answer is on the wire as `mob/standing` (`mob_standing` in the Python
 SDK, `mobStanding` in the TypeScript SDK), which needs the console owner and

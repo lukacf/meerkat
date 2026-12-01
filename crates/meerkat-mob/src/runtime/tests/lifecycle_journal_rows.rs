@@ -571,6 +571,153 @@ async fn a_plain_retirement_journals_its_session_and_no_rotation() {
     );
 }
 
+/// What the journal says of the jobs a retirement left running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RetiredJobs {
+    /// The journal holds no such `Retired` fact.
+    NoRow,
+    /// The fact says it is not known.
+    NotKnown,
+    /// The fact keeps the list its read answered, which may be empty.
+    Read(Vec<String>),
+}
+
+/// What the `Retired` fact of `name` at `generation` says of the jobs that
+/// had not ended.
+fn jobs_not_ended(
+    records: &[MemberLifecycleRecord],
+    name: &str,
+    generation: Generation,
+) -> RetiredJobs {
+    records
+        .iter()
+        .find_map(|record| match &record.event {
+            MemberLifecycleEvent::Retired {
+                agent_identity,
+                generation: retired,
+                jobs_not_ended,
+                ..
+            } if agent_identity.as_str() == name && *retired == generation => Some(
+                jobs_not_ended
+                    .clone()
+                    .map_or(RetiredJobs::NotKnown, RetiredJobs::Read),
+            ),
+            _ => None,
+        })
+        .unwrap_or(RetiredJobs::NoRow)
+}
+
+/// A retirement names the background shell jobs of its session that had not
+/// ended when it recorded its row: it reads them from the session service
+/// once the session's archive is done, and its journal row keeps them, so
+/// the journal read names them after a restart too. The retire answer is
+/// what it was.
+///
+/// RED (before the retirement reads them): the row names no job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retirement_names_the_jobs_of_its_session_that_had_not_ended() {
+    let mut mob = JournalMob::new("retirement-names-jobs").await;
+    mob.spawn_worker("worker").await;
+    let session = mob.session("worker").await;
+    mob.service
+        .set_background_work_not_ended(&session, &["job-1", "job-2"]);
+    mob.retire("worker").await;
+    let named = vec!["job-1".to_string(), "job-2".to_string()];
+    let records = mob.lifecycle().await;
+    assert_eq!(
+        jobs_not_ended(&records, "worker", G0),
+        RetiredJobs::Read(named.clone()),
+        "the retirement names the two jobs that had not ended"
+    );
+    assert_eq!(
+        retired(&records, "worker", G0).map(|(_, facts)| facts),
+        Some(RetiredFacts::plain(Some(session))),
+        "its other facts are what they were"
+    );
+    mob.restart().await;
+    assert_eq!(
+        jobs_not_ended(&mob.lifecycle().await, "worker", G0),
+        RetiredJobs::Read(named),
+        "the journal row keeps the names across a restart"
+    );
+}
+
+/// A retirement keeps what it could not read apart from "none was left".
+/// A session service that answers that none is left gives a row that says
+/// so: an empty list, the read's own word. One that answers nothing for the
+/// session (the default of a service without such work) and one whose read
+/// is refused give a row that says it is not known. All three retire all
+/// the same: the fact is a record beside the retirement, never a condition
+/// of it. The difference survives a restart, so it is in the stored row.
+///
+/// RED (while an unread answer and "none left" were one empty list): the
+/// rows of the service that cannot say and of the refused read read as
+/// "none left".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retirement_keeps_what_it_could_not_read_apart_from_none_left() {
+    let mut mob = JournalMob::new("retirement-names-no-job").await;
+    for name in ["unsaid", "none-left", "refused"] {
+        mob.spawn_worker(name).await;
+    }
+    let none_left = mob.session("none-left").await;
+    mob.service.set_background_work_not_ended(&none_left, &[]);
+    let refused = mob.session("refused").await;
+    mob.service
+        .refuse_background_work_not_ended(&refused, "the job store is not readable");
+    for name in ["unsaid", "none-left", "refused"] {
+        mob.retire(name).await;
+    }
+    let expected = [
+        ("unsaid", RetiredJobs::NotKnown),
+        ("none-left", RetiredJobs::Read(Vec::new())),
+        ("refused", RetiredJobs::NotKnown),
+    ];
+    let records = mob.lifecycle().await;
+    for (name, fact) in &expected {
+        assert_eq!(
+            &jobs_not_ended(&records, name, G0),
+            fact,
+            "{name} is retired, and its row says what its read answered and no more"
+        );
+    }
+    mob.restart().await;
+    let records = mob.lifecycle().await;
+    for (name, fact) in &expected {
+        assert_eq!(
+            &jobs_not_ended(&records, name, G0),
+            fact,
+            "{name}: the stored row keeps the difference across a restart"
+        );
+    }
+}
+
+/// A rotation onto a fresh session archives the old session, so its
+/// retirement names the old session's jobs that had not ended, like a plain
+/// retirement's. What the service answers for any other session, the new
+/// one included (set before the rotation, for every session but the old
+/// one), is not the retired incarnation's and is not named.
+///
+/// Not run red on its own: the rotation's terminal step makes the same read
+/// as the plain retirement, whose row was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotation_onto_a_fresh_session_names_the_old_sessions_jobs() {
+    let mob = JournalMob::new("rotation-names-jobs").await;
+    mob.spawn_worker("rotated").await;
+    let old = mob.session("rotated").await;
+    mob.service
+        .set_background_work_not_ended(&old, &["job-old"]);
+    mob.service
+        .set_default_background_work_not_ended(&["job-of-another-session"]);
+    let new = mob.rotate(worker_spec("rotated")).await;
+    assert_ne!(old, new, "the rotation moves the member onto a new session");
+    let records = mob.lifecycle().await;
+    assert_eq!(
+        jobs_not_ended(&records, "rotated", G0),
+        RetiredJobs::Read(vec!["job-old".to_string()]),
+        "the rotation's retirement names the old session's job"
+    );
+}
+
 /// A peer-only member is bound to no session of its own: its retirement and
 /// its seat name none.
 ///

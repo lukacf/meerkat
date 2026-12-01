@@ -839,24 +839,40 @@ impl SessionRuntimeLlmReconfigureHostBlueprint {
         ))
     }
 
+    /// Install the canonical reconfigure host of `service` on
+    /// `runtime_adapter`.
+    ///
+    /// The machine holds one host. When one already stands there (a host
+    /// process that composes a second service over the bundle of its first),
+    /// the hosts of both are kept: each service holds its own live session
+    /// actors, and a session's reconfiguration is carried out by the host
+    /// whose service holds the session. A host these installs add is kept
+    /// only while its service lives; the host that stood on the machine
+    /// first leaves when a call finds its service gone. The services
+    /// composed over one machine must stand on one persistence bundle, and
+    /// a session is taken to be live in one of them at a time.
+    ///
+    /// These installs wait for one another, so two on one machine lose
+    /// neither host. A host set on the machine directly
+    /// (`MeerkatMachine::set_session_llm_reconfigure_host`) replaces
+    /// whatever stands.
     pub fn install(
         self,
         runtime_adapter: &Arc<meerkat_runtime::MeerkatMachine>,
         service: Arc<dyn SessionRuntimeLlmReconfigureService>,
     ) {
         let config_runtime = self.config_runtime();
-        runtime_adapter.set_session_llm_reconfigure_host(Arc::new(
-            SessionRuntimeLlmReconfigureHost {
-                service: Arc::downgrade(&service),
-                staged_sessions: Arc::new(StagedSessionRegistry::new()),
-                factory: self.factory,
-                auth_lease: runtime_adapter.generated_auth_lease_handle(),
-                default_llm_client: self.default_llm_client,
-                agent_llm_client_decorator: self.agent_llm_client_decorator,
-                config_runtime: Arc::new(std::sync::RwLock::new(Some(config_runtime))),
-                realm_inheritance: self.realm_inheritance,
-            },
-        ));
+        let own = SessionRuntimeLlmReconfigureHost {
+            service: Arc::downgrade(&service),
+            staged_sessions: Arc::new(StagedSessionRegistry::new()),
+            factory: self.factory,
+            auth_lease: runtime_adapter.generated_auth_lease_handle(),
+            default_llm_client: self.default_llm_client,
+            agent_llm_client_decorator: self.agent_llm_client_decorator,
+            config_runtime: Arc::new(std::sync::RwLock::new(Some(config_runtime))),
+            realm_inheritance: self.realm_inheritance,
+        };
+        SessionRoutedLlmReconfigureHost::install(runtime_adapter, own);
     }
 }
 
@@ -1700,6 +1716,400 @@ impl SessionLlmReconfigureHost for SessionRuntimeLlmReconfigureHost {
     }
 }
 
+/// The host a later [`SessionRuntimeLlmReconfigureHostBlueprint::install`]
+/// puts in a machine's one host slot when a host already stands there: the
+/// hosts of the services composed over that machine, newest first.
+///
+/// Each service holds its own live session actors, so what the machine asks
+/// about a session is answered by the host whose service holds it:
+///
+/// - the newest kept host whose service holds a live actor for the session,
+///   or stages it;
+/// - when none holds it, the oldest kept host;
+/// - when that host answers the typed [`RuntimeDriverError::Destroyed`], it
+///   is dropped and the choice is made again; the last host left answers
+///   for itself, as a host that stands alone does.
+///
+/// A host is kept only while its service lives. Every install and every
+/// call drops the canonical hosts whose service is gone, so a process that
+/// composes a service for each piece of work, and drops it after, keeps the
+/// hosts of the services that live. When no service is left, one host stays
+/// and answers `Destroyed`.
+///
+/// The host that stood on the machine before the first of these installs is
+/// kept as the oldest. This module cannot read its type (it is the first
+/// install's own canonical host, or a host another crate set), so it is
+/// never asked whether it holds a session, and it is dropped only by its own
+/// `Destroyed`.
+///
+/// The one call that names no session,
+/// [`SessionLlmReconfigureHost::resolve_target_session_llm_identity`], is
+/// answered by the newest kept host.
+///
+/// Two limits. The kept hosts must stand on one persistence bundle: a
+/// session no live service holds is answered by the oldest kept host, and
+/// a host over another store would answer the read of the committed
+/// model-routing log from that store. The facade's own surface compositions
+/// build only so. And a session is taken to be live in
+/// one service of the machine at a time. The session hosting claim does not
+/// refuse a second service of the same machine a live copy (it is scoped to
+/// the machine), and a session made live in a second service while a
+/// reconfiguration of the first runs can have that transaction's calls
+/// answered by two hosts.
+///
+/// Every method of the trait is forwarded, the provided ones too: a provided
+/// method left to its default here would pass by what the host it is handed
+/// to implements for it.
+struct SessionRoutedLlmReconfigureHost {
+    /// Newest first. It holds a host for as long as this one is installed.
+    kept: std::sync::RwLock<Vec<Arc<KeptHost>>>,
+}
+
+/// One host a [`SessionRoutedLlmReconfigureHost`] keeps.
+enum KeptHost {
+    /// The host of one of the installs: its service is read here.
+    Canonical(SessionRuntimeLlmReconfigureHost),
+    /// The host that stood on the machine before the first of them.
+    Standing(Arc<dyn SessionLlmReconfigureHost>),
+}
+
+impl KeptHost {
+    fn host(&self) -> &dyn SessionLlmReconfigureHost {
+        match self {
+            Self::Canonical(host) => host,
+            Self::Standing(host) => host.as_ref(),
+        }
+    }
+
+    /// Whether the host's service is not known to be gone.
+    fn may_be_alive(&self) -> bool {
+        match self {
+            Self::Canonical(host) => host.service.strong_count() > 0,
+            Self::Standing(_) => true,
+        }
+    }
+
+    /// Whether the host's service holds `session_id`: a live actor, or a
+    /// session the host stages. A service that is gone holds nothing. A
+    /// read that fails with anything but the typed not-found is this host's
+    /// to answer, as it is for a host that stands alone.
+    async fn holds(&self, session_id: &SessionId) -> bool {
+        let Self::Canonical(host) = self else {
+            return false;
+        };
+        let Ok(service) = host.service() else {
+            return false;
+        };
+        if !matches!(
+            service.live_llm_identity(session_id).await,
+            Err(SessionError::NotFound { .. })
+        ) {
+            return true;
+        }
+        host.staged_sessions.contains(session_id).await
+    }
+}
+
+/// Every routed host of this process that is still installed, held weakly.
+///
+/// [`SessionLlmReconfigureHost`] has no downcast, so an install finds out
+/// here, by address, whether the host that stands on its machine is a routed
+/// host, and then adds its own host to that one's list in place of a second
+/// routed host around it. The list holds weak pointers only: it keeps no
+/// host, service, factory or configuration reader alive, and every install
+/// drops the entries whose host is gone. Its lock also makes the installs of
+/// this module wait for one another, so two of them on one machine lose
+/// neither host.
+static ROUTED_HOSTS: std::sync::Mutex<Vec<std::sync::Weak<SessionRoutedLlmReconfigureHost>>> =
+    std::sync::Mutex::new(Vec::new());
+
+impl SessionRoutedLlmReconfigureHost {
+    /// Put `own` on `machine`: alone when no host stands there, as the
+    /// newest host of the routed host that stands there, or in a new routed
+    /// host in front of the host that does.
+    fn install(
+        machine: &Arc<meerkat_runtime::MeerkatMachine>,
+        own: SessionRuntimeLlmReconfigureHost,
+    ) {
+        let mut routed_hosts = ROUTED_HOSTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        routed_hosts.retain(|routed| routed.strong_count() > 0);
+        let Some(standing) = machine.session_llm_reconfigure_host() else {
+            machine.set_session_llm_reconfigure_host(Arc::new(own));
+            return;
+        };
+        let known = routed_hosts
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|routed| std::ptr::addr_eq(Arc::as_ptr(routed), Arc::as_ptr(&standing)));
+        if let Some(routed) = known {
+            routed.keep_newest(own);
+            return;
+        }
+        let routed = Arc::new(Self {
+            kept: std::sync::RwLock::new(vec![
+                Arc::new(KeptHost::Canonical(own)),
+                Arc::new(KeptHost::Standing(standing)),
+            ]),
+        });
+        routed_hosts.push(Arc::downgrade(&routed));
+        machine.set_session_llm_reconfigure_host(routed);
+    }
+
+    /// Keep `own` as the newest host and drop the hosts whose service is
+    /// gone.
+    fn keep_newest(&self, own: SessionRuntimeLlmReconfigureHost) {
+        let mut kept = self
+            .kept
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.insert(0, Arc::new(KeptHost::Canonical(own)));
+        Self::drop_the_gone(&mut kept);
+    }
+
+    /// Drop the hosts whose service is gone. When none would be left, the
+    /// newest stays to answer that its service is gone.
+    fn drop_the_gone(kept: &mut Vec<Arc<KeptHost>>) {
+        let newest = kept.first().cloned();
+        kept.retain(|host| host.may_be_alive());
+        if kept.is_empty()
+            && let Some(newest) = newest
+        {
+            kept.push(newest);
+        }
+    }
+
+    /// The kept hosts, newest first, after dropping those whose service is
+    /// gone.
+    fn kept(&self) -> Vec<Arc<KeptHost>> {
+        {
+            let kept = self
+                .kept
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if kept.iter().all(|host| host.may_be_alive()) {
+                return kept.clone();
+            }
+        }
+        let mut kept = self
+            .kept
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::drop_the_gone(&mut kept);
+        kept.clone()
+    }
+
+    /// The host that answers for `session_id`, and whether it is the last
+    /// one left: the newest that holds the session, else the oldest.
+    async fn holder(&self, session_id: &SessionId) -> Option<(Arc<KeptHost>, bool)> {
+        let kept = self.kept();
+        let last = kept.len() <= 1;
+        for host in &kept {
+            if host.holds(session_id).await {
+                return Some((Arc::clone(host), last));
+            }
+        }
+        kept.last().map(|oldest| (Arc::clone(oldest), last))
+    }
+
+    /// Drop `gone`, which answered that its service is gone, unless it is
+    /// the last host left.
+    fn forget(&self, gone: &Arc<KeptHost>) {
+        let mut kept = self
+            .kept
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.len() > 1 {
+            kept.retain(|host| !Arc::ptr_eq(host, gone));
+        }
+    }
+}
+
+/// Make `$call` on the host that holds `$session_id`
+/// ([`SessionRoutedLlmReconfigureHost`]); `$host` names that host in `$call`.
+/// A host that answers that its service is gone is dropped, and the call is
+/// made again on the host chosen then.
+macro_rules! ask_holder {
+    ($routed:expr, $session_id:expr, |$host:ident| $call:expr) => {
+        loop {
+            let Some((kept, last)) = $routed.holder($session_id).await else {
+                break Err(RuntimeDriverError::Destroyed);
+            };
+            let $host = kept.host();
+            match $call.await {
+                Err(RuntimeDriverError::Destroyed) if !last => $routed.forget(&kept),
+                answer => break answer,
+            }
+        }
+    };
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+impl SessionLlmReconfigureHost for SessionRoutedLlmReconfigureHost {
+    async fn acquire_turn_finalization_boundary(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        Box<dyn meerkat_core::lifecycle::CoreExecutorTurnFinalizationGuard>,
+        RuntimeDriverError,
+    > {
+        ask_holder!(self, session_id, |host| host
+            .acquire_turn_finalization_boundary(session_id))
+    }
+
+    async fn hydrate_session_llm_state(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<HydratedSessionLlmState, RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .hydrate_session_llm_state(session_id))
+    }
+
+    /// Names no session, so it cannot be handed to a holder: the newest
+    /// kept host resolves it.
+    async fn resolve_target_session_llm_identity(
+        &self,
+        request: &SessionLlmReconfigureRequest,
+        current_identity: &SessionLlmIdentity,
+    ) -> Result<ResolvedSessionLlmReconfigure, RuntimeDriverError> {
+        let Some(newest) = self.kept().into_iter().next() else {
+            return Err(RuntimeDriverError::Destroyed);
+        };
+        newest
+            .host()
+            .resolve_target_session_llm_identity(request, current_identity)
+            .await
+    }
+
+    async fn resolve_target_session_llm_identity_for_session(
+        &self,
+        session_id: &SessionId,
+        request: &SessionLlmReconfigureRequest,
+        current_identity: &SessionLlmIdentity,
+    ) -> Result<ResolvedSessionLlmReconfigure, RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .resolve_target_session_llm_identity_for_session(
+                session_id,
+                request,
+                current_identity
+            ))
+    }
+
+    async fn preflight_target_session_llm_identity(
+        &self,
+        session_id: &SessionId,
+        target_identity: &SessionLlmIdentity,
+    ) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .preflight_target_session_llm_identity(session_id, target_identity))
+    }
+
+    async fn judge_requested_target_session_llm_identity(
+        &self,
+        session_id: &SessionId,
+        target_identity: &SessionLlmIdentity,
+    ) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .judge_requested_target_session_llm_identity(
+                session_id,
+                target_identity
+            ))
+    }
+
+    async fn inspect_target_session_llm_identity(
+        &self,
+        session_id: &SessionId,
+        target_identity: &SessionLlmIdentity,
+    ) -> Result<TargetSessionLlmInspection, RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .inspect_target_session_llm_identity(session_id, target_identity))
+    }
+
+    async fn switch_target_carries_session_transcript(
+        &self,
+        session_id: &SessionId,
+        target_model: &str,
+    ) -> Result<bool, RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .switch_target_carries_session_transcript(session_id, target_model))
+    }
+
+    async fn apply_live_session_llm_identity(
+        &self,
+        session_id: &SessionId,
+        identity: &SessionLlmIdentity,
+        capability_surface: Option<&SessionLlmCapabilitySurface>,
+    ) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .apply_live_session_llm_identity(
+                session_id,
+                identity,
+                capability_surface
+            ))
+    }
+
+    async fn apply_live_session_llm_identity_effective(
+        &self,
+        session_id: &SessionId,
+        identity: &SessionLlmIdentity,
+        capability_surface: Option<&SessionLlmCapabilitySurface>,
+    ) -> Result<SessionLlmIdentity, RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .apply_live_session_llm_identity_effective(
+                session_id,
+                identity,
+                capability_surface
+            ))
+    }
+
+    async fn apply_live_session_tool_visibility_state(
+        &self,
+        session_id: &SessionId,
+        visibility_state: Option<SessionToolVisibilityState>,
+    ) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .apply_live_session_tool_visibility_state(
+                session_id,
+                visibility_state.clone()
+            ))
+    }
+
+    async fn persist_live_session(&self, session_id: &SessionId) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .persist_live_session(session_id))
+    }
+
+    async fn load_live_session_model_routing_control_history(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        meerkat_core::session::model_routing_control::SessionModelRoutingControlHistory,
+        RuntimeDriverError,
+    > {
+        ask_holder!(self, session_id, |host| host
+            .load_live_session_model_routing_control_history(session_id))
+    }
+
+    async fn commit_session_model_routing_control_record_durable_first(
+        &self,
+        session_id: &SessionId,
+        record: meerkat_core::session::model_routing_control::SessionModelRoutingControlRecord,
+    ) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .commit_session_model_routing_control_record_durable_first(
+                session_id,
+                record.clone()
+            ))
+    }
+
+    async fn discard_live_session(&self, session_id: &SessionId) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .discard_live_session(session_id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2519,6 +2929,481 @@ mod tests {
                 .await
                 .err()
                 .is_some_and(destroyed)
+        );
+    }
+
+    /// The calls services made for a host, in order: the service's name and
+    /// the call.
+    type AskedCalls = Arc<std::sync::Mutex<Vec<(&'static str, &'static str)>>>;
+
+    /// A reconfigure service that holds the live session actors of `held`
+    /// and writes its `name` into `asked` at every call a host makes to it
+    /// for a session, except the read that says whether it holds the session.
+    /// It keeps the values a host handed it.
+    struct RoutingRowService {
+        name: &'static str,
+        held: Vec<SessionId>,
+        asked: AskedCalls,
+        visibility_states: std::sync::Mutex<Vec<Option<SessionToolVisibilityState>>>,
+        routing_records: std::sync::Mutex<
+            Vec<meerkat_core::session::model_routing_control::SessionModelRoutingControlRecord>,
+        >,
+    }
+
+    impl RoutingRowService {
+        fn note(&self, call: &'static str) {
+            self.asked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((self.name, call));
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SessionRuntimeLlmReconfigureService for RoutingRowService {
+        async fn acquire_runtime_turn_finalization_guard(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<Box<dyn meerkat_core::lifecycle::CoreExecutorTurnFinalizationGuard>, SessionError>
+        {
+            self.note("boundary");
+            Ok(Box::new(()))
+        }
+
+        async fn synchronize_live_session_from_durable_authority(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<(), SessionError> {
+            unreachable!("the routing rows do not hydrate a session")
+        }
+
+        async fn live_llm_identity(
+            &self,
+            session_id: &SessionId,
+        ) -> Result<SessionLlmIdentity, SessionError> {
+            if self.held.contains(session_id) {
+                Ok(anthropic_identity())
+            } else {
+                Err(SessionError::NotFound {
+                    id: session_id.clone(),
+                })
+            }
+        }
+
+        async fn live_session_has_instruction_activations(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<bool, SessionError> {
+            unreachable!("the routing rows do not inspect the transcript")
+        }
+
+        async fn live_session_own_operator_instruction_entry_placement(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<meerkat_core::InstructionEntryPlacement, SessionError> {
+            unreachable!("the routing rows do not inspect the transcript")
+        }
+
+        async fn live_realm_id(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<Option<RealmId>, SessionError> {
+            unreachable!("the routing rows do not select a realm")
+        }
+
+        async fn live_tool_visibility_state(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<Option<SessionToolVisibilityState>, SessionError> {
+            unreachable!("the routing rows do not read tool visibility")
+        }
+
+        async fn live_web_search_override(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<meerkat_core::ToolCategoryOverride, SessionError> {
+            unreachable!("the routing rows do not read web-search policy")
+        }
+
+        async fn live_tool_scope_snapshot(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<Option<meerkat_core::ToolScopeSnapshot>, SessionError> {
+            unreachable!("the routing rows do not read the tool scope")
+        }
+
+        async fn apply_live_llm_identity_under_runtime_turn_boundary(
+            &self,
+            _session_id: &SessionId,
+            _client: Arc<dyn AgentLlmClient>,
+            _identity: SessionLlmIdentity,
+            _request_policy: meerkat_core::SessionLlmRequestPolicy,
+        ) -> Result<(), SessionError> {
+            unreachable!("the routing rows do not apply an identity")
+        }
+
+        async fn apply_live_tool_visibility_state_under_runtime_turn_boundary(
+            &self,
+            _session_id: &SessionId,
+            state: Option<SessionToolVisibilityState>,
+        ) -> Result<(), SessionError> {
+            self.note("visibility");
+            self.visibility_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(state);
+            Ok(())
+        }
+
+        async fn persist_live_under_runtime_turn_boundary(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<(), SessionError> {
+            self.note("persist");
+            Ok(())
+        }
+
+        async fn discard_live_under_runtime_turn_boundary(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<(), SessionError> {
+            self.note("discard");
+            Ok(())
+        }
+
+        async fn live_model_routing_control_history(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<
+            meerkat_core::session::model_routing_control::SessionModelRoutingControlHistory,
+            SessionError,
+        > {
+            self.note("history");
+            Ok(Default::default())
+        }
+
+        async fn commit_model_routing_control_record_durable_first(
+            self: Arc<Self>,
+            _session_id: &SessionId,
+            record: meerkat_core::session::model_routing_control::SessionModelRoutingControlRecord,
+        ) -> Result<(), SessionError> {
+            self.note("commit");
+            self.routing_records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(record);
+            Ok(())
+        }
+    }
+
+    /// The default client slot a blueprint is made with, which the host it
+    /// installs holds.
+    type ClientSlot = Arc<std::sync::RwLock<Option<Arc<dyn LlmClient>>>>;
+
+    /// One machine, the canonical hosts installed on it one after another,
+    /// and the calls their services were asked.
+    struct RoutingRows {
+        machine: Arc<meerkat_runtime::MeerkatMachine>,
+        asked: AskedCalls,
+        /// The client slot of every install, in order.
+        slots: std::sync::Mutex<Vec<ClientSlot>>,
+        directory: tempfile::TempDir,
+    }
+
+    impl RoutingRows {
+        fn new() -> Self {
+            Self {
+                machine: Arc::new(meerkat_runtime::MeerkatMachine::ephemeral()),
+                asked: Arc::default(),
+                slots: std::sync::Mutex::default(),
+                directory: tempfile::tempdir().expect("temporary config-runtime state root"),
+            }
+        }
+
+        /// Install, as a composition does, the canonical host of a new
+        /// service named `name` that holds the live actors of `held`. The
+        /// returned service is its only owner.
+        fn install(&self, name: &'static str, held: &[&SessionId]) -> Arc<RoutingRowService> {
+            let service = Arc::new(RoutingRowService {
+                name,
+                held: held
+                    .iter()
+                    .map(|session_id| (*session_id).clone())
+                    .collect(),
+                asked: Arc::clone(&self.asked),
+                visibility_states: std::sync::Mutex::default(),
+                routing_records: std::sync::Mutex::default(),
+            });
+            let slot = ClientSlot::default();
+            self.slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(Arc::clone(&slot));
+            let builder = FactoryAgentBuilder::new(AgentFactory::minimal(), Config::default());
+            SessionRuntimeLlmReconfigureHostBlueprint::new(
+                &builder,
+                self.directory.path().join(format!("{name}.json")),
+                slot,
+            )
+            .install(
+                &self.machine,
+                Arc::clone(&service) as Arc<dyn SessionRuntimeLlmReconfigureService>,
+            );
+            service
+        }
+
+        /// How many of the installed hosts the machine still keeps: each
+        /// host holds the client slot of its install, and these rows hold
+        /// the only other reference to it.
+        fn kept_hosts(&self) -> usize {
+            self.slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|slot| Arc::strong_count(slot) > 1)
+                .count()
+        }
+
+        /// The host the machine asks.
+        fn host(&self) -> Arc<dyn SessionLlmReconfigureHost> {
+            self.machine
+                .session_llm_reconfigure_host()
+                .expect("a host is installed")
+        }
+
+        /// The calls made since the last read.
+        fn take_asked(&self) -> Vec<(&'static str, &'static str)> {
+            std::mem::take(
+                &mut *self
+                    .asked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        }
+    }
+
+    /// The machine holds one host and every composition over it installs
+    /// one. Each service holds its own live session actors, so the session's
+    /// reconfiguration is carried out by the host whose service holds it,
+    /// whichever was installed last.
+    #[tokio::test]
+    async fn every_session_is_handed_to_the_host_whose_service_holds_it() {
+        let rows = RoutingRows::new();
+        let (one, two, three) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let _first = rows.install("first", &[&one]);
+        let _second = rows.install("second", &[&two]);
+        let _third = rows.install("third", &[&three]);
+        let host = rows.host();
+        for (session_id, holder) in [(&one, "first"), (&two, "second"), (&three, "third")] {
+            let boundary = host
+                .acquire_turn_finalization_boundary(session_id)
+                .await
+                .expect("the holder's boundary");
+            host.load_live_session_model_routing_control_history(session_id)
+                .await
+                .expect("the holder reads the handoff log");
+            host.persist_live_session(session_id)
+                .await
+                .expect("the holder persists");
+            host.discard_live_session(session_id)
+                .await
+                .expect("the holder discards");
+            drop(boundary);
+            assert_eq!(
+                rows.take_asked(),
+                vec![
+                    (holder, "boundary"),
+                    (holder, "history"),
+                    (holder, "persist"),
+                    (holder, "discard"),
+                ],
+                "the session {holder}'s service holds is that service's to reconfigure"
+            );
+        }
+    }
+
+    /// A later host answers itself when the earlier service is gone: the
+    /// earlier host then answers the typed `Destroyed` to every call, also
+    /// to the read of the handoff log, which the runtime loop makes on every
+    /// lap and which needs no live actor.
+    #[tokio::test]
+    async fn a_later_host_answers_itself_when_the_earlier_service_is_gone() {
+        let rows = RoutingRows::new();
+        let unheld = SessionId::new();
+        let first = rows.install("first", &[]);
+        let _second = rows.install("second", &[]);
+        drop(first);
+        let host = rows.host();
+        host.load_live_session_model_routing_control_history(&unheld)
+            .await
+            .expect("the later host reads the handoff log itself");
+        host.persist_live_session(&unheld)
+            .await
+            .expect("the later host answers itself");
+        assert_eq!(
+            rows.take_asked(),
+            vec![("second", "history"), ("second", "persist")]
+        );
+    }
+
+    /// A host whose own service is gone holds nothing and hands every
+    /// session to the earlier host; when no service is left, the answer is
+    /// the typed `Destroyed`.
+    #[tokio::test]
+    async fn a_host_whose_own_service_is_gone_hands_every_session_to_the_earlier_host() {
+        let rows = RoutingRows::new();
+        let (held, unheld) = (SessionId::new(), SessionId::new());
+        let first = rows.install("first", &[&held]);
+        let second = rows.install("second", &[]);
+        drop(second);
+        let host = rows.host();
+        host.persist_live_session(&held)
+            .await
+            .expect("the earlier host persists the session its service holds");
+        host.load_live_session_model_routing_control_history(&unheld)
+            .await
+            .expect("the earlier host reads the handoff log");
+        assert_eq!(
+            rows.take_asked(),
+            vec![("first", "persist"), ("first", "history")]
+        );
+
+        drop(first);
+        assert!(matches!(
+            host.load_live_session_model_routing_control_history(&unheld)
+                .await,
+            Err(RuntimeDriverError::Destroyed)
+        ));
+        assert_eq!(rows.take_asked(), Vec::new());
+    }
+
+    /// A session that no live service holds is answered by the oldest host
+    /// whose service is alive, not by the one installed last.
+    #[tokio::test]
+    async fn a_session_no_live_service_holds_is_answered_by_the_oldest_live_host() {
+        let rows = RoutingRows::new();
+        let unheld = SessionId::new();
+        let first = rows.install("first", &[]);
+        let _second = rows.install("second", &[]);
+        let _third = rows.install("third", &[]);
+        let host = rows.host();
+        host.load_live_session_model_routing_control_history(&unheld)
+            .await
+            .expect("the oldest host reads the handoff log");
+        assert_eq!(rows.take_asked(), vec![("first", "history")]);
+
+        drop(first);
+        host.load_live_session_model_routing_control_history(&unheld)
+            .await
+            .expect("the oldest live host reads the handoff log");
+        assert_eq!(rows.take_asked(), vec![("second", "history")]);
+    }
+
+    /// A call that hands its value over reaches the later host's service
+    /// with that value when the earlier service is gone: the earlier host
+    /// was asked first and took nothing.
+    #[tokio::test]
+    async fn a_call_with_a_value_reaches_the_later_service_whole_when_the_earlier_is_gone() {
+        use meerkat_core::image_generation::{
+            SwitchTurnDuration, SwitchTurnIntent, SwitchTurnOrigin,
+            SwitchTurnReasonTextDisposition, SwitchTurnRequestId,
+        };
+        use meerkat_core::session::model_routing_control::SessionModelRoutingControlRecord;
+
+        let rows = RoutingRows::new();
+        let unheld = SessionId::new();
+        let first = rows.install("first", &[]);
+        let second = rows.install("second", &[]);
+        drop(first);
+        let host = rows.host();
+
+        let visibility = SessionToolVisibilityState {
+            active_revision: 7,
+            ..Default::default()
+        };
+        let record = SessionModelRoutingControlRecord::request(
+            SwitchTurnRequestId::new(uuid::Uuid::from_u128(7)),
+            meerkat_core::lifecycle::RunId::new(),
+            SwitchTurnIntent {
+                target_model: meerkat_core::lifecycle::run_primitive::ModelId::new("gpt-5.5"),
+                duration: SwitchTurnDuration::UntilChanged,
+                origin: SwitchTurnOrigin::Model {
+                    reason: SwitchTurnReasonTextDisposition::NotProvided,
+                },
+            },
+        )
+        .expect("the request record of a committed model change");
+
+        host.apply_live_session_tool_visibility_state(&unheld, Some(visibility.clone()))
+            .await
+            .expect("the later host applies the visibility state itself");
+        host.commit_session_model_routing_control_record_durable_first(&unheld, record.clone())
+            .await
+            .expect("the later host commits the record itself");
+
+        assert_eq!(
+            rows.take_asked(),
+            vec![("second", "visibility"), ("second", "commit")]
+        );
+        assert_eq!(
+            *second
+                .visibility_states
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![Some(visibility)]
+        );
+        assert_eq!(
+            *second
+                .routing_records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![record]
+        );
+    }
+
+    /// A host is kept only while its service lives. A process that composes
+    /// a service for each piece of work over the machine of a longer-lived
+    /// one, and drops it when the work ends, keeps the base service's host
+    /// and the hosts of the work still running, however many came and went:
+    /// the next call finds the session's holder among those. When no service
+    /// is left, one host stays to answer that its service is gone.
+    #[tokio::test]
+    async fn a_host_is_kept_only_while_its_service_lives() {
+        let rows = RoutingRows::new();
+        let held = SessionId::new();
+        let base = rows.install("base", &[&held]);
+        for _ in 0..8 {
+            drop(rows.install("ended work", &[]));
+        }
+        let running = rows.install("running work", &[]);
+        let host = rows.host();
+
+        host.persist_live_session(&held)
+            .await
+            .expect("the base service persists its session");
+        assert_eq!(rows.take_asked(), vec![("base", "persist")]);
+        assert_eq!(
+            rows.kept_hosts(),
+            2,
+            "the hosts of the eight ended services are not kept"
+        );
+
+        drop(running);
+        host.persist_live_session(&held)
+            .await
+            .expect("the base service persists its session");
+        assert_eq!(rows.take_asked(), vec![("base", "persist")]);
+        assert_eq!(rows.kept_hosts(), 1, "only the base service's host is kept");
+
+        drop(base);
+        assert!(matches!(
+            host.persist_live_session(&held).await,
+            Err(RuntimeDriverError::Destroyed)
+        ));
+        assert_eq!(
+            rows.kept_hosts(),
+            1,
+            "one host stays to answer that its service is gone"
         );
     }
 

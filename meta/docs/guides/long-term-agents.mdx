@@ -304,8 +304,8 @@ takes a system instruction only ahead of the conversation, a changed
 instruction reaches an agent that already has a conversation only when that
 conversation is compacted at the start of a run. Those models are every
 Gemini model, the Anthropic models up to and including `claude-opus-4-7`,
-`claude-sonnet-5` and `claude-haiku-4-5`, and the OpenAI models `gpt-live-1`
-and `gpt-live-1-codex`. Newer Anthropic models and the other OpenAI models
+`claude-sonnet-5` and `claude-haiku-4-5`, and the OpenAI models
+`gpt-live-1.1`, `gpt-live-1` and `gpt-live-1-codex`. Newer Anthropic models and the other OpenAI models
 take a changed instruction in mid-conversation, except an OpenAI model
 served through the ChatGPT backend (`chatgpt_backend`), whose requests carry
 no system instruction besides the prompt: there a change applies only from a

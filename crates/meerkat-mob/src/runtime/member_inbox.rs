@@ -1030,7 +1030,7 @@ mod tests {
                 .map(|counts| counts.delivered_kept.clone())
         };
         assert_eq!(
-            kept_of(&MemberInboxSender::Member(seen)),
+            kept_of(&MemberInboxSender::Member(seen.clone())),
             Some(Observed::Observed { value: 0 }),
             "the queue keeps nothing of the seen sender"
         );

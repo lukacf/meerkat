@@ -18,14 +18,14 @@ const SCRIPT = path.join(__dirname, "typecheck-vitest.cjs");
 const UNSOUND = { file: "tests/unsound.vitest.test.ts", code: 2322, message: "Type 'string' is not assignable to type 'number'." };
 
 /** A project with one sound test file, one with a type error, and a setup file. */
-function project(t, { baseline, contracts, include = ["tests/**/*.vitest.test.{ts,tsx}"] }) {
+function project(t, { baseline, contracts, include = ["tests/**/*.vitest.test.{ts,tsx}"], settings = {} }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typecheck-vitest-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const write = (name, text) => {
     fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
     fs.writeFileSync(path.join(dir, name), text);
   };
-  write("vitest.config.mjs", `export default { root: ".", test: { include: ${JSON.stringify(include)}, setupFiles: ["setup.ts"] } };\n`);
+  write("vitest.config.mjs", `export default { root: ".", test: ${JSON.stringify({ include, setupFiles: ["setup.ts"], ...settings })} };\n`);
   write("tsconfig.vitest.json", JSON.stringify({ compilerOptions: {
     target: "ES2022", module: "ESNext", moduleResolution: "Bundler", strict: false, noEmit: true, skipLibCheck: true, types: [],
   } }));
@@ -81,6 +81,25 @@ test("a file vitest's list names and the tree does not hold is refused", (t) => 
   const result = check(project(t, { baseline: [], include: ["tests/**/*.vitest.test.ts", "tests/absent.test.ts"] }));
   assert.equal(result.status, 2);
   assert.match(result.stderr, /named in vitest\.config\.mjs and not found: tests\/absent\.test\.ts/);
+});
+
+test("a vitest setting that gives the pass files beyond its include list is refused", (t) => {
+  for (const setting of ["projects", "workspace", "includeSource", "dir"]) {
+    const result = check(project(t, { baseline: [], settings: { [setting]: ["tests/**/*.ts"] } }));
+    assert.equal(result.status, 2, setting);
+    assert.match(result.stderr, new RegExp(`vitest\\.config\\.mjs sets test\\.${setting}: files this check does not read`));
+  }
+});
+
+test("a baseline entry without a positive whole count is refused", (t) => {
+  for (const count of [0, 1.5, -1, "1", undefined]) {
+    const result = check(project(t, { baseline: [{ ...UNSOUND, count }] }));
+    assert.equal(result.status, 2, String(count));
+    assert.match(result.stderr, /typecheck-vitest-baseline\.json entry 1 is not a file, a code, a message and a positive whole count/);
+  }
+  const contracts = check(project(t, { baseline: [], contracts: [{ ...UNSOUND, count: 0 }] }));
+  assert.equal(contracts.status, 2);
+  assert.match(contracts.stderr, /typecheck-contracts-baseline\.json entry 1 is not a file/);
 });
 
 test("the baseline counts: one more copy of a documented error is new, one fewer is an entry left", () => {

@@ -33,6 +33,24 @@ const CONFIG = "tsconfig.vitest.json";
 const VITEST_CONFIG = "vitest.config.mjs";
 const BASELINE = "typecheck-vitest-baseline.json";
 const CONTRACTS_BASELINE = "typecheck-contracts-baseline.json";
+const UNREAD_SETTINGS = ["projects", "workspace", "includeSource", "dir"];
+
+/**
+ * A baseline file's entries. Each must be whole: a file (or null), a code,
+ * the message, and a count that is a positive integer. A count of zero
+ * would be an entry nobody reports, and a fraction would allow one more
+ * diagnostic than it says.
+ */
+function entriesOf(name, baseline) {
+  const entries = baseline && baseline.diagnostics;
+  if (!Array.isArray(entries)) throw new Error(`${name} holds no diagnostics list`);
+  entries.forEach((entry, index) => {
+    const whole = entry && (entry.file === null || typeof entry.file === "string") && Number.isInteger(entry.code)
+      && typeof entry.message === "string" && Number.isInteger(entry.count) && entry.count > 0;
+    if (!whole) throw new Error(`${name} entry ${index + 1} is not a file, a code, a message and a positive whole count`);
+  });
+  return entries;
+}
 
 /**
  * One pattern of vitest's include list as the patterns a tsconfig include
@@ -85,6 +103,11 @@ function judge(signatures, ownEntries, contractsEntries) {
 /** The program of one project directory and its diagnostics' signatures. */
 async function diagnose(project) {
   const vitest = (await import(pathToFileURL(path.join(project, VITEST_CONFIG)).href)).default;
+  // Settings that would give the pass files beyond its include list. This
+  // check reads the include list and the setup files only, so a
+  // configuration that sets one is refused until the check reads it too.
+  const unread = UNREAD_SETTINGS.filter((setting) => vitest.test?.[setting] !== undefined);
+  if (unread.length) throw new Error(`${VITEST_CONFIG} sets ${unread.map((setting) => `test.${setting}`).join(", ")}: files this check does not read`);
   const root = path.resolve(project, vitest.root || ".");
   const fromProject = (file) => path.relative(project, path.resolve(root, file)).split(path.sep).join("/");
   const include = (vitest.test?.include || []).flatMap(includePatterns);
@@ -110,7 +133,7 @@ async function diagnose(project) {
 }
 
 async function main(project) {
-  const read = (name) => JSON.parse(fs.readFileSync(path.join(project, name), "utf8")).diagnostics;
+  const read = (name) => entriesOf(name, JSON.parse(fs.readFileSync(path.join(project, name), "utf8")));
   const own = read(BASELINE);
   const contracts = fs.existsSync(path.join(project, CONTRACTS_BASELINE)) ? read(CONTRACTS_BASELINE) : [];
   const contractsKeys = new Set(contracts.map(keyOf));

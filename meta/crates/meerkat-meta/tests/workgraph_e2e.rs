@@ -750,16 +750,24 @@ const RESTART_WAIT: Duration = Duration::from_secs(30);
 
 /// End the first launch of a row that starts a second runtime on the same
 /// state directory: shut it down, require that the shutdown settled its
-/// mob, drop the runtime, and wait until the directory admits a successor.
+/// mob, drop the runtime, and wait until the probe every start runs
+/// (`refuse_unready_state_dir`) admits a second start on the directory.
 ///
 /// A start refuses a directory whose `runtime.sqlite` is still under Core's
 /// execution custody once the runtime store of the launch that held it has
-/// dropped (`RuntimeInUse`). The last holder releases that custody after
-/// the shutdown has answered, when the runtime and what it handed to its
-/// tasks have dropped. The row waits on that fact, read by the probe every
-/// start runs, never on the time that passed. A refusal of any other kind,
-/// or one that outlasts the wait, fails the row with the refusal and the
-/// first launch's shutdown report.
+/// dropped (`RuntimeInUse`). What the helper waits for is the probe's
+/// admission, once, not the release of that custody: the probe also admits
+/// while the custody is still held and a runtime store this process
+/// recorded is alive. So the second build can in principle still be
+/// refused, and the row then fails at its own build. It waits on what the
+/// probe answers, never on the time that passed.
+///
+/// A refusal of any other kind, or one that outlasts the wait, fails the
+/// row with the refusal and the first launch's shutdown report. When the
+/// probe admits, the helper prints how many times it refused first, with
+/// the last refusal, beside that report: a settled first launch whose
+/// successor was still refused is a fact about the shutdown, and a count of
+/// zero says the wait was not needed on that run.
 async fn end_launch_for_a_restart(runtime: UnifiedRuntime, state_dir: &Path) {
     let report = runtime.shutdown().await;
     assert!(
@@ -772,20 +780,29 @@ async fn end_launch_for_a_restart(runtime: UnifiedRuntime, state_dir: &Path) {
     );
     drop(runtime);
     let deadline = std::time::Instant::now() + RESTART_WAIT;
+    let mut refused = 0_u32;
+    let mut last_refusal = None;
     loop {
         match refuse_unready_state_dir(state_dir, None).await {
-            Ok(()) => return,
-            Err(StorageLayoutError::RuntimeInUse { .. })
+            Ok(()) => break,
+            Err(refusal @ StorageLayoutError::RuntimeInUse { .. })
                 if std::time::Instant::now() < deadline =>
             {
+                refused += 1;
+                last_refusal = Some(refusal.to_string());
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Err(refusal) => panic!(
-                "the state directory does not admit a second launch: {refusal}; the first \
-                 launch's shutdown report: {report:#?}"
+                "the state directory does not admit a second launch (after {refused} refusals \
+                 that were waited on): {refusal}; the first launch's shutdown report: {report:#?}"
             ),
         }
     }
+    eprintln!(
+        "end_launch_for_a_restart: the start probe refused the state directory {refused} times \
+         before it admitted a second start; last refusal: {last_refusal:?}; the first launch's \
+         shutdown report: {report:?}"
+    );
 }
 
 /// A member bound to a goal may move the goal's attention with its own

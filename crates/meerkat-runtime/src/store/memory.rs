@@ -772,6 +772,30 @@ impl std::fmt::Debug for SelfFenceForTest {
     }
 }
 
+/// Test support: one machine lifecycle commit held where it starts
+/// ([`InMemoryRuntimeStore::hold_next_machine_lifecycle_commit`]).
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct HeldMachineLifecycleCommit {
+    reached: Arc<crate::tokio::sync::Semaphore>,
+    release: Arc<crate::tokio::sync::Semaphore>,
+}
+
+#[cfg(test)]
+impl HeldMachineLifecycleCommit {
+    /// Wait until the held commit has started.
+    pub(crate) async fn reached(&self) {
+        if let Ok(permit) = self.reached.acquire().await {
+            permit.forget();
+        }
+    }
+
+    /// Let the held commit go on.
+    pub(crate) fn release(&self) {
+        self.release.add_permits(1);
+    }
+}
+
 /// In-memory runtime store. Thread-safe via `tokio::sync::Mutex`, except the
 /// ops lifecycle state, which is behind its own std mutex (see
 /// `OpsLifecycleState`).
@@ -841,6 +865,10 @@ pub struct InMemoryRuntimeStore {
     machine_lifecycle_commit_errors_remaining: Arc<AtomicUsize>,
     #[cfg(test)]
     machine_lifecycle_commit_ack_losses_remaining: Arc<AtomicUsize>,
+    #[cfg(test)]
+    machine_lifecycle_commit_hold: Arc<StdMutex<Option<HeldMachineLifecycleCommit>>>,
+    #[cfg(test)]
+    machine_lifecycle_commit_fail_after: Arc<StdMutex<Option<usize>>>,
     #[cfg(any(test, feature = "test-support"))]
     direct_member_high_water_before: Arc<StdMutex<Option<InputStateBatchCasTestBlock>>>,
     /// Candidate bytes shipped into the snapshot byte-equality compare.
@@ -1225,6 +1253,10 @@ impl InMemoryRuntimeStore {
             machine_lifecycle_commit_errors_remaining: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             machine_lifecycle_commit_ack_losses_remaining: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            machine_lifecycle_commit_hold: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            machine_lifecycle_commit_fail_after: Arc::new(StdMutex::new(None)),
             #[cfg(any(test, feature = "test-support"))]
             direct_member_high_water_before: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -1371,6 +1403,36 @@ impl InMemoryRuntimeStore {
     pub(crate) fn lose_next_machine_lifecycle_commit_acknowledgement(&self) {
         self.machine_lifecycle_commit_ack_losses_remaining
             .fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Test support: hold the store's next machine lifecycle commit where
+    /// it starts, with nothing written, until the returned hold is
+    /// released. A failure armed with
+    /// [`Self::fail_next_machine_lifecycle_commit`] is judged after the
+    /// hold.
+    #[cfg(test)]
+    pub(crate) fn hold_next_machine_lifecycle_commit(&self) -> HeldMachineLifecycleCommit {
+        let held = HeldMachineLifecycleCommit {
+            reached: Arc::new(crate::tokio::sync::Semaphore::new(0)),
+            release: Arc::new(crate::tokio::sync::Semaphore::new(0)),
+        };
+        *self
+            .machine_lifecycle_commit_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(held.clone());
+        held
+    }
+
+    /// Test support: let the store's next `landing` machine lifecycle
+    /// commits land and fail the one after them with a write failure,
+    /// writing nothing for it. Judged after a hold and before a failure
+    /// armed with [`Self::fail_next_machine_lifecycle_commit`].
+    #[cfg(test)]
+    pub(crate) fn fail_machine_lifecycle_commit_after(&self, landing: usize) {
+        *self
+            .machine_lifecycle_commit_fail_after
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(landing);
     }
 
     async fn commit_session_snapshot_inner(
@@ -4878,6 +4940,42 @@ impl RuntimeStore for InMemoryRuntimeStore {
         commit: MachineLifecycleCommit,
         input_states: &[InputStatePersistenceRecord],
     ) -> Result<(), RuntimeStoreError> {
+        #[cfg(test)]
+        {
+            let held = self
+                .machine_lifecycle_commit_hold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(held) = held {
+                held.reached.add_permits(1);
+                if let Ok(permit) = held.release.acquire().await {
+                    permit.forget();
+                }
+            }
+            let fails_now = {
+                let mut fail_after = self
+                    .machine_lifecycle_commit_fail_after
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match *fail_after {
+                    Some(0) => {
+                        *fail_after = None;
+                        true
+                    }
+                    Some(landing) => {
+                        *fail_after = Some(landing - 1);
+                        false
+                    }
+                    None => false,
+                }
+            };
+            if fails_now {
+                return Err(RuntimeStoreError::WriteFailed(
+                    "synthetic machine lifecycle commit failure".to_string(),
+                ));
+            }
+        }
         #[cfg(any(test, feature = "test-support"))]
         if self
             .machine_lifecycle_commit_errors_remaining

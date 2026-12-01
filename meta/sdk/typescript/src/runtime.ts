@@ -502,6 +502,40 @@ export type AnnouncementMemberParam =
   | AnnouncementMember
   | { readonly mob_id: string; readonly identity: string };
 
+/**
+ * Confirm, by presence and type alone, that the gateway applied a finish-by
+ * request. A gateway that knows the field returns the target it stored; an
+ * older one returns none. The target's text is the gateway's: it is not read
+ * here, and no instant is compared.
+ */
+function verifyFinishBy(requested: unknown, returnedItem: unknown, update = false): void {
+  if (requested === undefined || (update && requested === null)) return;
+  const item = asWireRecord(returnedItem);
+  const returned = item.finish_by;
+  const revision = item.revision;
+  // Preserve only an intact identity pair, without coercion or precision loss.
+  const context = typeof item.id === "string" && item.id.trim().length > 0
+    && typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0
+    ? { returnedItemId: item.id, returnedItemRevision: revision }
+    : undefined;
+  let expected: unknown = requested;
+  if (update) {
+    const operation = asWireRecord(requested);
+    if (operation.op === "clear" && Object.keys(operation).length === 1) expected = null;
+    else if (operation.op === "set" && Object.keys(operation).length === 2 && "value" in operation) expected = operation.value;
+    else throw new ContractMismatchError("WorkGraph finish_by response cannot confirm the requested operation; the operation may already have committed", context);
+  }
+  const matches = expected === null
+    ? returned === undefined || returned === null
+    : typeof expected === "string" && typeof returned === "string";
+  if (!matches) {
+    throw new ContractMismatchError(
+      "WorkGraph finish_by was not confirmed by the gateway response; the operation may already have committed",
+      context,
+    );
+  }
+}
+
 function announcementMemberToWire(member: AnnouncementMemberParam): Record<string, string> {
   return "mobId" in member
     ? { mob_id: member.mobId, identity: member.identity }
@@ -5600,6 +5634,8 @@ export class MobHandle {
     );
   }
 
+  /** On finish-by mismatch, read the error's returnedItemId with workgraphGet;
+   * the create may already have committed and must not be blindly repeated. */
   async workgraphCreate(
     title: string,
     options?: WorkGraphCreateOptions,
@@ -5607,9 +5643,16 @@ export class MobHandle {
     const params = workGraphCreateOptionsToDict(options);
     params.title = title;
     const raw = await this._runtime._rpc("meta/workgraph/create", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    const item = asWireRecord(raw).item;
+    verifyFinishBy(params.finish_by, item);
+    return parseWorkGraphItem(item);
   }
 
+  /** A finish-by mismatch preserves a valid returned item id/revision on the
+   * error; use workgraphGet to inspect the possibly committed update.
+   * The helper checks presence and type only: a target after a set, none
+   * after a clear; it reads no timestamp.
+   * The gateway refuses updates to terminal items before this check. */
   async workgraphUpdate(
     id: string,
     expectedRevision: number,
@@ -5619,7 +5662,9 @@ export class MobHandle {
     params.id = id;
     params.expected_revision = expectedRevision;
     const raw = await this._runtime._rpc("meta/workgraph/update", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    const item = asWireRecord(raw).item;
+    verifyFinishBy(params.finish_by, item, true);
+    return parseWorkGraphItem(item);
   }
 
   async workgraphClaim(
@@ -5732,6 +5777,8 @@ export class MobHandle {
     return parseWorkGraphItem(asWireRecord(raw).item);
   }
 
+  /** On finish-by mismatch, read the error's returnedItemId with workgraphGet;
+   * the item and attention binding may already exist, so do not repeat create. */
   async workgraphGoalCreate(
     title: string,
     target: WorkGraphGoalTarget,
@@ -5740,9 +5787,9 @@ export class MobHandle {
     const params = workGraphGoalCreateOptionsToDict(options);
     params.title = title;
     params.target = workGraphGoalTargetToDict(target);
-    return parseWorkGraphGoalResult(
-      await this._runtime._rpc("meta/workgraph/goal/create", params),
-    );
+    const raw = await this._runtime._rpc("meta/workgraph/goal/create", params);
+    verifyFinishBy(params.finish_by, asWireRecord(raw).item);
+    return parseWorkGraphGoalResult(raw);
   }
 
   async workgraphGoalConfirm(

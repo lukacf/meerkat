@@ -91,6 +91,12 @@ type FloorChange = Option<Option<std::num::NonZeroU64>>;
 /// compaction floor change.
 type SuccessorAsked = (AgentIdentity, Option<AgentBuildDraft>, FloorChange);
 
+/// A hold on one read of Core's entry of a name: the reads counted here are
+/// answered at once, the next one's answer is taken, and that read then
+/// signals on the sender and waits for the receiver's release before it
+/// hands the answer back.
+type EntryGate = (usize, oneshot::Sender<()>, oneshot::Receiver<()>);
+
 /// A Core that seats, rotates and releases members over a
 /// [`CoreTestMembers`] history, and counts every other Core step a seat
 /// must never take: a create, a resume, a wake. It keeps Core's residency
@@ -114,11 +120,9 @@ struct SeatCore {
     /// Core holds these identities as entries no member holds, each for
     /// this cause, until it seats a member of the identity.
     unseated: StdMutex<BTreeMap<AgentIdentity, meerkat_mob::UnseatedEntryCause>>,
-    /// Holds one read of Core's entry of a name once Core answered it: the
-    /// reads counted here are answered at once, the next one's answer is
-    /// taken, and the read then signals that and waits for the release
-    /// before it hands the answer back.
-    entry_gate: StdMutex<Option<(usize, oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// Holds one read of Core's entry of a name once Core answered it
+    /// ([`EntryGate`]).
+    entry_gate: StdMutex<Option<EntryGate>>,
     /// Core admits a delivery to a live member onto the member's session
     /// and records it; otherwise it delivers nothing.
     admits_deliveries: bool,

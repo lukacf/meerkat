@@ -5020,6 +5020,132 @@ mod tests {
         handle.abort();
     }
 
+    /// One `read_file` call streamed in two argument deltas, whole once both
+    /// have arrived.
+    const READ_FILE_CALL_DELTAS: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"/tmp/a\\\"}\"}}]}}]}\n\n",
+    );
+
+    fn chat_finish_chunk(finish_reason: &str) -> String {
+        format!(
+            "data: {{\"choices\":[{{\"finish_reason\":\"{finish_reason}\"}}]}}\n\ndata: [DONE]\n\n"
+        )
+    }
+
+    /// One Chat Completions stream read through the client and the stream
+    /// adapter: the response as the agent loop is handed it.
+    async fn chat_stream_adapter_result(payload: &str) -> meerkat_core::LlmStreamResult {
+        use meerkat_core::AgentLlmClient as _;
+        let (base_url, handle) = spawn_chat_stub_server(payload.to_string()).await;
+        let client = OpenAiCompatibleClient::new_with_options(
+            OpenAiCompatibleMode::ChatCompletions,
+            "remote-model".to_string(),
+            base_url,
+            None,
+            options(true, false, false, false),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let adapter = Arc::new(meerkat_llm_core::LlmClientAdapter::with_event_channel(
+            Arc::new(client),
+            "remote-model".to_string(),
+            tx,
+        ));
+        let turn_id: meerkat_core::AssistantMessageId =
+            serde_json::from_value(serde_json::json!("0190f5c2-4a1e-7c3d-8e2f-00000000cc03"))
+                .unwrap();
+        let attempt = adapter
+            .prepare_request_attempt(
+                Arc::new(vec![Message::User(UserMessage::text("hello".to_string()))]),
+                Arc::from([]),
+                1024,
+                None,
+                None,
+            )
+            .expect("attempt");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            attempt.stream_response(turn_id),
+        )
+        .await
+        .expect("chat completions stream must terminate")
+        .expect("stream");
+        handle.abort();
+        result
+    }
+
+    fn handed_tool_calls(result: &meerkat_core::LlmStreamResult) -> Vec<(String, String, Value)> {
+        result
+            .blocks()
+            .iter()
+            .filter_map(|block| match block {
+                AssistantBlock::ToolUse { id, name, args, .. } => Some((
+                    id.clone(),
+                    name.clone(),
+                    serde_json::from_str(args.get()).expect("tool call arguments"),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn read_file_call() -> (String, String, Value) {
+        (
+            "call_1".to_string(),
+            "read_file".to_string(),
+            serde_json::json!({"path": "/tmp/a"}),
+        )
+    }
+
+    #[tokio::test]
+    async fn chat_natural_stop_finish_beside_a_whole_tool_call_hands_the_loop_the_call() {
+        // The response finishes with a natural-stop reason instead of
+        // `tool_calls`, and its tool call arrived whole: the loop must be
+        // handed the call, and the response stops as a tool round.
+        for finish_reason in ["stop", "eos", "eos_token"] {
+            let payload = format!(
+                "{READ_FILE_CALL_DELTAS}{}",
+                chat_finish_chunk(finish_reason)
+            );
+            let result = chat_stream_adapter_result(&payload).await;
+            assert_eq!(
+                handed_tool_calls(&result),
+                vec![read_file_call()],
+                "finish_reason {finish_reason}: the whole call is handed on"
+            );
+            assert_eq!(
+                result.stop_reason(),
+                StopReason::ToolUse,
+                "finish_reason {finish_reason}: a response with a call stops as a tool round"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_tool_calls_finish_hands_the_loop_the_call() {
+        // Control: the same deltas under the documented `tool_calls` finish.
+        let payload = format!("{READ_FILE_CALL_DELTAS}{}", chat_finish_chunk("tool_calls"));
+        let result = chat_stream_adapter_result(&payload).await;
+        assert_eq!(handed_tool_calls(&result), vec![read_file_call()]);
+        assert_eq!(result.stop_reason(), StopReason::ToolUse);
+    }
+
+    #[tokio::test]
+    async fn chat_stop_finish_with_text_only_hands_the_loop_an_end_of_turn() {
+        // Control: a `stop` finish with no tool call stays an end of turn.
+        let result = chat_stream_adapter_result(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ))
+        .await;
+        assert!(handed_tool_calls(&result).is_empty());
+        assert!(
+            matches!(result.blocks(), [AssistantBlock::Text { text, .. }] if text == "ok"),
+            "the text is the whole response"
+        );
+        assert_eq!(result.stop_reason(), StopReason::EndTurn);
+    }
+
     #[tokio::test]
     async fn adapter_attempt_stamps_chat_completions_live_events_and_keeps_request_bytes() {
         use meerkat_core::AgentLlmClient as _;

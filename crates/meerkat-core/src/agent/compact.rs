@@ -4803,6 +4803,100 @@ mod tests {
         );
     }
 
+    /// A summary row's block that holds a member this version does not know
+    /// goes through a fold as it was read: the next summary row holds the
+    /// same block, byte for byte, in memory and as stored. What this version
+    /// reads of it, it uses: the row's handover reads with its known
+    /// members, and a call the next fold folds replaces the member it names
+    /// in that block and leaves the rest of the block as it was read.
+    #[test]
+    fn a_block_with_a_member_this_version_does_not_know_goes_through_a_fold_unchanged() {
+        let run = crate::lifecycle::RunId::new();
+        let block = crate::types::ContentBlock::structured(&serde_json::json!({
+            "handover": {
+                "obligations": ["Answer the release owner."],
+                "ids": [{"label": "work item", "id": "work_1", "url": "https://example.test/work_1"}],
+                "risks": ["a member of a later version"],
+            },
+            "written_by": "a later version",
+        }))
+        .unwrap();
+        let Message::User(mut summary) = summary_row("the summary") else {
+            panic!("a summary row is a user row");
+        };
+        summary.content.push(block.clone());
+        let messages = vec![
+            Message::User(summary),
+            user("next"),
+            answer_row(Some(&run), "ok"),
+        ];
+        // A rebuild that folds every row into the one summary row.
+        let rebuild = |messages: &[Message]| CompactionResult {
+            messages: vec![summary_row("the next summary")],
+            summary: CompactionSummary::new(0, summary_row("the next summary")),
+            retained: Vec::new(),
+            discarded: discard_all_but(messages, &[]),
+        };
+        let content_of = |message: &Message| match message {
+            Message::User(row) => row.content.clone(),
+            other => panic!("the summary row is a user row: {other:?}"),
+        };
+
+        let carried = carry_handover(&messages, rebuild(&messages)).unwrap();
+        let next = content_of(&carried.messages[0]);
+        assert_eq!(next.len(), 2, "the text and the block: {next:?}");
+        // Byte for byte, in memory and as stored.
+        assert_eq!(
+            next[1].structured_data().map(|data| data.get()),
+            block.structured_data().map(|data| data.get())
+        );
+        assert_eq!(
+            serde_json::to_string(&next[1]).unwrap(),
+            serde_json::to_string(&block).unwrap()
+        );
+        assert_eq!(content_of(&carried.summary.message), next);
+
+        // Its known members are read.
+        let read = crate::compact::CompactionHandover::of_summary_row(&carried.messages[0])
+            .expect("the next summary row carries the handover");
+        assert_eq!(read.obligations, ["Answer the release owner."]);
+        assert_eq!(
+            read.ids
+                .iter()
+                .map(|id| (id.label.as_str(), id.id.as_str()))
+                .collect::<Vec<_>>(),
+            [("work item", "work_1")]
+        );
+
+        // A call the next fold folds replaces the member it names in that
+        // block; the rest of the block is as it was read.
+        let later = vec![
+            carried.messages[0].clone(),
+            handover_call_row(&run, "h1"),
+            handover_receipt_row(
+                "h1",
+                serde_json::json!({"obligations": ["Tell the owner the legs are green."]}),
+            ),
+            answer_row(Some(&run), "noted"),
+        ];
+        let carried = carry_handover(&later, rebuild(&later)).unwrap();
+        let last = content_of(&carried.messages[0]);
+        assert_eq!(last.len(), 2, "the text and the block: {last:?}");
+        assert_eq!(
+            last[1]
+                .structured_data()
+                .map(|data| serde_json::from_str::<serde_json::Value>(data.get()).unwrap()),
+            Some(serde_json::json!({
+                "handover": {
+                    "obligations": ["Tell the owner the legs are green."],
+                    "ids": [{"label": "work item", "id": "work_1", "url": "https://example.test/work_1"}],
+                    "risks": ["a member of a later version"],
+                },
+                "written_by": "a later version",
+            }))
+        );
+    }
+
     /// The summary row of a rebuild holds its text alone when the fold
     /// carries no handover, and its text followed by exactly the handover's
     /// block when it does. The rebuild's summary and its row in the rebuilt

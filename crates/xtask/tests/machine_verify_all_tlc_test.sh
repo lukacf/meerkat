@@ -1716,11 +1716,11 @@ fi
 # after it is tracked, its acceptance, SupersedeInput in both directions, a
 # run taking a message and giving it back, the live-boundary join and the
 # abandonment of a message, for two messages and for a chain of three, under
-# every generated invariant plus seven step properties and two state
+# every generated invariant plus eight step properties and two state
 # invariants. It requires sixteen witnesses reached, three stated limits
 # among them (a replaced message stays ended when its replacer ends
 # undelivered, also along a chain of three; a run takes the later message of
-# a key first, for each pair of lanes), and refuses eleven seeded defects
+# a key first, for each pair of lanes), and refuses thirteen seeded defects
 # with three controls (--mutants). 14 steps reach every witness but the
 # chain's, which the runner makes at 15.
 peer_message_supersede_audit="${workspace_root}/specs/machines/meerkat_machine/peer_message_supersede_audit.sh"
@@ -1876,9 +1876,9 @@ run_machine_verify() {
 # stays one, and if its first hosted run passes 720 s the seeded defects are
 # cut over two shards; that run replaces the estimate;
 # audits-az = the peer message supersede audit with --mutants, alone:
-# thirty-seven TLC runs, 323-356 s locally with 8 TLC workers on a loaded
+# thirty-nine TLC runs, 358-363 s locally with 8 TLC workers on a loaded
 # host. It has not run on a hosted runner. An estimate, not a measurement:
-# about 355-660 s at that 1.1-1.85x. If its first hosted run passes 720 s
+# about 395-670 s at that 1.1-1.85x. If its first hosted run passes 720 s
 # the seeded defects move to a shard of their own; that run replaces the
 # estimate;
 # audits-ba = the durable in-turn steer audit's safety run that admits the

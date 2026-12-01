@@ -24,11 +24,14 @@
 #     only for a peer message (AuditPlanOnlyForUnreadTracked); no plan is
 #     written or stands for an input that is already tracked
 #     (AuditNoPlanWrittenForTracked, AuditNoPlanForTracked); an input ends
-#     as Superseded only under such a plan (AuditSupersedeOnlyPlanned), never
-#     once a run has taken it (AuditTakenNeverSuperseded), only in the step
-#     that makes its superseder tracked (AuditSupersededOnlyAtAccept) and
-#     only by an input that is then live or delivered
-#     (AuditSupersederLiveAtStep); a Superseded input keeps its terminal kind
+#     as Superseded only while it waits in a lane under such a plan
+#     (AuditSupersedeOnlyPlanned), never once a run has taken it
+#     (AuditTakenNeverSuperseded) or a live boundary has joined it
+#     (AuditJoinedNeverSuperseded), only in the step that makes tracked the
+#     input whose plan named it and that it then names as its superseder
+#     (AuditSupersededOnlyAtAccept) and only by an input that is then live
+#     or delivered (AuditSupersederLiveAtStep); a Superseded input keeps its
+#     terminal kind
 #     and the input that superseded it (AuditSupersededEndsWhole), and no
 #     tracked input is dropped (AuditNeverDropped); a request and a message
 #     of another key supersede nothing (AuditNothingSuperseded), and a
@@ -53,12 +56,17 @@
 #     test of the offer (another key's input is planned), and without the
 #     test that the admitted id is not yet tracked (a tracked input is
 #     planned again). In the acceptance: without its lane test (a taken
-#     input is superseded), without its lane and live-boundary tests (a
-#     joined input is superseded), without its lane and tracked tests under
+#     input is superseded), with its lane test loosened to a test that no
+#     run has taken the input (an input that ended while the later message
+#     waited for its acceptance is superseded), without its lane and
+#     live-boundary tests (a joined input is superseded), without its lane
+#     and tracked tests under
 #     arms that planned an id never admitted (that id gets a phase), without
 #     its batch key test under arms that planned another key's input (it is
-#     superseded), and without the removal of the plan (a plan outlives its
-#     planner's acceptance). A test that a waiting input implies (tracked,
+#     superseded), without the removal of the plan (a plan outlives its
+#     planner's acceptance), and with another message of a chain of three
+#     recorded as the superseder (a superseded input names a message that
+#     did not supersede it). A test that a waiting input implies (tracked,
 #     not joined) or that the arms already made (the batch key) changes an
 #     outcome only with the other test gone, so each of those defects has a
 #     control: the same copy with that one test left standing must pass.
@@ -105,6 +113,7 @@ base_properties="
   AuditPlanOnlyForUnreadTracked
   AuditSupersedeOnlyPlanned
   AuditTakenNeverSuperseded
+  AuditJoinedNeverSuperseded
   AuditSupersederLiveAtStep
   AuditSupersededOnlyAtAccept
   AuditNoPlanWrittenForTracked
@@ -443,11 +452,43 @@ if [[ "${run_mutants}" == "true" ]]; then
   AuditNeverDropped"
   only_planned="
   AuditSupersedeOnlyPlanned"
+  only_joined="
+  AuditJoinedNeverSuperseded"
 
   # An input a run has taken is superseded: the acceptance without its lane
   # test (the arm planned it while it still waited).
   CUT_LANE=1 mutate accept-lane-test-removed "${same_key_queue}" "" \
-    'AuditTakenNeverSuperseded' "${cut_accept_tests}" "$@"
+    'AuditTakenNeverSuperseded|AuditSupersedeOnlyPlanned' "${cut_accept_tests}" "$@"
+
+  # An input that ended while the later message waited for its acceptance is
+  # superseded: the acceptance with its lane test loosened to a test that no
+  # run has taken the planned input (Staged, Applied or
+  # AppliedPendingConsumption). An input that was abandoned or delivered
+  # after the arm planned it waits in no lane, and only the lane test keeps
+  # its end.
+  loosen_accept_lane_test='
+    function swap(text, piece, by,   at) {
+      at = index(text, piece)
+      if (at == 0) { missing++; return text }
+      edits++
+      return substr(text, 1, at - 1) by substr(text, at + length(piece))
+    }
+    $0 ~ ENVIRON["ACCEPTS"] {
+      in_accept = 1; forms++
+      lane = (index($0, "Queue") == 1) ? ENVIRON["LANE_QUEUE"] : ENVIRON["LANE_STEER"]
+    }
+    in_accept && /^$/ { in_accept = 0 }
+    in_accept && index($0, ENVIRON["PLANNED"]) > 0 {
+      $0 = swap($0, lane, ENVIRON["NOT_TAKEN"])
+      lines++
+    }
+    { print }
+    END { exit (forms == 10 && lines == 110 && missing == 0 && edits == 110) ? 0 : 1 }
+  '
+  PROPS="${only_planned}" \
+    NOT_TAKEN="(IF (${planned} \\in DOMAIN input_phases) THEN (input_phases[${planned}] \\notin {\"Staged\", \"Applied\", \"AppliedPendingConsumption\"}) ELSE FALSE) /\\ " \
+    mutate accept-lane-test-loosened "${idle_no_key}" "" \
+    'AuditSupersedeOnlyPlanned' "${loosen_accept_lane_test}" "$@"
 
   # An input joined to a live boundary is superseded: the acceptance without
   # its lane and live-boundary tests. A joined input waits in no lane, so the
@@ -455,10 +496,10 @@ if [[ "${run_mutants}" == "true" ]]; then
   # the control cuts the lane test alone and no joined input is superseded.
   # The generated model's own invariant on a published join may refuse the
   # pair before the audit's property does.
-  PROPS="${only_planned}" MUST=green CUT_LANE=1 mutate accept-live-boundary-test-control \
-    "${same_key_steer}" "" 'AuditSupersedeOnlyPlanned' "${cut_accept_tests}" "$@"
-  PROPS="${only_planned}" CUT_LANE=1 CUT_JOIN=1 mutate accept-lane-and-live-boundary-tests-removed \
-    "${same_key_steer}" "" 'AuditSupersedeOnlyPlanned|live_boundary_published_join_is_recoverable' \
+  PROPS="${only_joined}" MUST=green CUT_LANE=1 mutate accept-live-boundary-test-control \
+    "${same_key_steer}" "" 'AuditJoinedNeverSuperseded' "${cut_accept_tests}" "$@"
+  PROPS="${only_joined}" CUT_LANE=1 CUT_JOIN=1 mutate accept-lane-and-live-boundary-tests-removed \
+    "${same_key_steer}" "" 'AuditJoinedNeverSuperseded|live_boundary_published_join_is_recoverable' \
     "${cut_accept_tests}" "$@"
 
   # An id the machine never admitted gets a phase: the acceptance without its
@@ -500,6 +541,31 @@ if [[ "${run_mutants}" == "true" ]]; then
     }
     { print }
     END { exit (forms == 10 && edits == 20) ? 0 : 1 }
+  ' "$@"
+
+  # A superseded input names a message that did not supersede it: the
+  # acceptance of the newest of three messages, which supersedes the earliest,
+  # records the middle one as its superseder while that one is tracked and
+  # waits (so it is live and of the same key).
+  only_at_accept="
+  AuditSupersededOnlyAtAccept"
+  PROPS="${only_at_accept}" mutate accept-records-another-superseder \
+    "idle Queue key_a key_a PeerMessage queue any three" "" \
+    'AuditSupersededOnlyAtAccept' '
+    $0 ~ ENVIRON["ACCEPTS"] { in_accept = 1; forms++ }
+    in_accept && /^$/ { in_accept = 0 }
+    in_accept && index($0, "    /\\ input_superseded_by'"'"' = IF ") == 1 {
+      piece = "MapSet(input_superseded_by, " ENVIRON["PLANNED"] ", input_id)"
+      at = index($0, piece)
+      if (at == 0) {
+        missing++
+      } else {
+        edits++
+        $0 = substr($0, 1, at - 1) "MapSet(input_superseded_by, " ENVIRON["PLANNED"] ", (IF ((input_id = \"input_newest\") /\\ (\"input_late\" \\in DOMAIN input_phases) /\\ (input_phases[\"input_late\"] = \"Queued\") /\\ (" ENVIRON["PLANNED"] " # \"input_late\")) THEN \"input_late\" ELSE input_id))" substr($0, at + length(piece))
+      }
+    }
+    { print }
+    END { exit (forms == 10 && edits == 10 && missing == 0) ? 0 : 1 }
   ' "$@"
 fi
 

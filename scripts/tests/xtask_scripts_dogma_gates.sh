@@ -472,9 +472,10 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # AuditLateNeverBesideJoinedEarly, AuditLateNeverQueued twice,
 # AuditNeverBothLost, AuditChainNeverAllLost and
 # AuditLateNeverTakenBesideWaitingEarly four times) violated, and with
-# --mutants each of its eleven seeded defects' invariant or action property
+# --mutants each of its thirteen seeded defects' invariant or action property
 # violated (AuditPlanOnlyForUnreadTracked, AuditNoPlanForTracked,
 # AuditTakenNeverSuperseded, AuditSupersedeOnlyPlanned,
+# AuditJoinedNeverSuperseded, AuditSupersededOnlyAtAccept,
 # AuditGhostNeverTracked, AuditNothingSuperseded).
 printf '%s\n' \
   '#!/bin/sh' \
@@ -511,6 +512,8 @@ printf '%s\n' \
   'echo "Error: Invariant AuditNoPlanForTracked is violated."' \
   'echo "Error: Action property AuditTakenNeverSuperseded is violated."' \
   'echo "Error: Action property AuditSupersedeOnlyPlanned is violated."' \
+  'echo "Error: Action property AuditJoinedNeverSuperseded is violated."' \
+  'echo "Error: Action property AuditSupersededOnlyAtAccept is violated."' \
   'echo "Error: Invariant AuditGhostNeverTracked is violated."' \
   'echo "Error: Invariant AuditNothingSuperseded is violated."' \
   'echo "Error: Invariant AuditNeverReopensAfterFailedRealization is violated."' \

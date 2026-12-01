@@ -53,20 +53,25 @@
 \*     that is already tracked, and no such plan stands for a tracked input
 \*     (the plan lives only between the arm and the acceptance);
 \*   - AuditSupersedeOnlyPlanned (action property): a step that ends an input
-\*     as Superseded finds it tracked and not joined to a live boundary,
-\*     under a Supersede plan that names it;
-\*   - AuditTakenNeverSuperseded (action property): a step never ends as
-\*     Superseded an input a run has taken;
+\*     as Superseded finds it tracked, waiting in a lane and not joined to a
+\*     live boundary, under a Supersede plan of another input that names it;
+\*   - AuditTakenNeverSuperseded and AuditJoinedNeverSuperseded (action
+\*     properties): a step never ends as Superseded an input a run has
+\*     taken, nor one joined to a live boundary;
 \*   - AuditSupersederLiveAtStep (action property): the input that supersedes
 \*     is, after the step, live or delivered and of the same batch key;
 \*   - AuditSupersededOnlyAtAccept (action property): an input ends as
-\*     Superseded only in the step that makes its superseder tracked, so
+\*     Superseded only in the step that makes tracked the input whose plan
+\*     named it, and it then names that input as its superseder, so
 \*     SupersedeInput, offered at every step, never changes a state;
 \*   - AuditSupersededEndsWhole: a Superseded input has the terminal kind
 \*     Superseded, names the input that superseded it and waits in no lane;
 \*   - AuditNeverDropped (action property): a tracked input stays tracked;
 \*   - AuditNothingSuperseded, where the later input is a peer request or has
 \*     another batch key: no message is ever Superseded;
+\*   - AuditLateNeverAdmitted, where the later input has another batch key
+\*     and offers the earlier input: its admission is refused, so it never
+\*     gets an admitted lane;
 \*   - witnesses (reachability, TLC must report the goal violated): a later
 \*     message supersedes an unread earlier one through each arm, idle and
 \*     running; a later message is admitted beside an earlier one a run has
@@ -285,13 +290,16 @@ AuditPlanOnlyForUnreadTrackedStep ==
 AuditPlanOnlyForUnreadTracked == [][AuditPlanOnlyForUnreadTrackedStep]_vars
 
 \* Safety (action property): a step that ends an input as Superseded finds
-\* it tracked and not joined to a live boundary, under a Supersede plan of
-\* another input that names it.
+\* it tracked, waiting in a lane and not joined to a live boundary, under a
+\* Supersede plan of another input that names it. An input that ended
+\* another way (delivered or abandoned) waits in no lane, so it keeps its
+\* end.
 AuditSupersedeOnlyPlannedStep ==
     \A input \in AuditMessages :
         ( /\ ~AuditPhaseIs(input, "Superseded")
           /\ AuditPhaseIs(input, "Superseded")' )
             => /\ input \in DOMAIN input_phases
+               /\ input \in DOMAIN input_lane
                /\ input \notin DOMAIN input_live_boundary_join_run
                /\ \E by \in AuditMessages :
                     /\ by # input
@@ -309,6 +317,16 @@ AuditTakenNeverSupersededStep ==
             => ~AuditTaken(input)
 
 AuditTakenNeverSuperseded == [][AuditTakenNeverSupersededStep]_vars
+
+\* Safety (action property): a step never ends as Superseded an input that
+\* is joined to a live boundary before the step.
+AuditJoinedNeverSupersededStep ==
+    \A input \in AuditMessages :
+        ( /\ ~AuditPhaseIs(input, "Superseded")
+          /\ AuditPhaseIs(input, "Superseded")' )
+            => input \notin DOMAIN input_live_boundary_join_run
+
+AuditJoinedNeverSuperseded == [][AuditJoinedNeverSupersededStep]_vars
 
 \* Safety: a Superseded input keeps its terminal outcome whole.
 AuditSupersededEndsWhole ==
@@ -361,9 +379,10 @@ AuditSupersederLiveAtStepStep ==
 AuditSupersederLiveAtStep == [][AuditSupersederLiveAtStepStep]_vars
 
 \* Safety (action property): an input ends as Superseded only in the step
-\* that makes the input that supersedes it tracked (its acceptance). No
-\* later step supersedes: SupersedeInput, which the audit offers in both
-\* directions at every step, never changes a state.
+\* that makes tracked (its acceptance) the input whose Supersede plan named
+\* it, and after the step it names that input as the one that superseded
+\* it. No later step supersedes: SupersedeInput, which the audit offers in
+\* both directions at every step, never changes a state.
 AuditSupersededOnlyAtAcceptStep ==
     \A input \in AuditMessages :
         ( /\ ~AuditPhaseIs(input, "Superseded")
@@ -372,6 +391,10 @@ AuditSupersededOnlyAtAcceptStep ==
                 /\ by # input
                 /\ by \notin DOMAIN input_phases
                 /\ (by \in DOMAIN input_phases)'
+                /\ AuditPlansSupersede(by)
+                /\ AuditPlanTarget(by) = Some(input)
+                /\ (input \in DOMAIN input_superseded_by)'
+                /\ input_superseded_by'[input] = by
 
 AuditSupersededOnlyAtAccept == [][AuditSupersededOnlyAtAcceptStep]_vars
 

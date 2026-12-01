@@ -103770,6 +103770,359 @@
     "title": "ContractVersion",
     "type": "object"
   },
+  "CreateWorkItemWithTargets": {
+    "$defs": {
+      "CancelledChildJoinPolicy": {
+        "description": "Policy applied when a direct child linked by a `parent` edge is cancelled.",
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "ExternalWorkRef": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "FailedChildJoinPolicy": {
+        "description": "Policy applied when a direct child linked by a `parent` edge fails.",
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "WorkCompletionPolicy": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "self_attest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "host_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "principal_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "supervisor",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "reviewer_quorum",
+                "type": "string"
+              },
+              "threshold": {
+                "format": "uint16",
+                "maximum": 64,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "threshold"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkEvidenceKind": {
+        "description": "Typed classification of confirmation evidence.\n\nThis is the canonical signal the `WorkGraphLifecycleMachine` consumes to\ndecide completion-policy satisfaction. The producer\n(`confirmation_evidence_for_policy`) sets this field; the raw\n[`WorkEvidenceRef::kind`] string remains only as opaque provenance/display\nand is never re-read to classify evidence for the satisfaction decision.",
+        "oneOf": [
+          {
+            "enum": [
+              "host_confirmation",
+              "principal_confirmation",
+              "supervisor_confirmation",
+              "reviewer_confirmation"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "self_attest",
+            "description": "Generic / self-attested evidence that does not satisfy any\nconfirmation policy on its own.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkEvidenceRef": {
+        "description": "A typed pointer to evidence for a work item. Evidence is append-only:\nnothing edits or removes a ref, and a later ref can withdraw earlier ones\nby listing their ids in `withdraws`.",
+        "properties": {
+          "confirmation_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkEvidenceKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed confirmation classification set by the trusted producer. Drives the\nmachine-owned completion-policy satisfaction decision. Generic evidence\nleaves this unset (treated as `SelfAttest`)."
+          },
+          "confirming_owner_key": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkOwnerKey"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed identity of the confirming owner for supervisor/reviewer\nconfirmations. Set by the trusted producer; the machine records distinct\nowners per confirmation kind."
+          },
+          "execution_binding_id": {
+            "description": "Typed execution provenance stamped only by the execution bridge. The\nopaque `id` remains a display/dedup projection and is never interpreted\nas mutation authority.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "Opaque provenance/display label for the evidence. It is parsed into the\ntyped confirmation classification at the ingress boundary only; no\ncompletion-policy satisfaction decision re-reads this string. The typed\n[`WorkEvidenceRef::confirmation_kind`] is the authoritative carrier.",
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "withdraws": {
+            "description": "Ids of earlier evidence refs on the same item that this ref withdraws.\nA ref is withdrawn when a later ref on the item lists its id; nothing\nis edited or removed. A withdrawal names only earlier refs, never its\nown id or another withdrawal; confirmation and execution evidence can\nneither be withdrawn nor withdraw. Omitted when empty, so a ref without\nwithdrawals keeps its encoding.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      },
+      "WorkPriority": {
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "type": "string"
+      },
+      "WorkStatus": {
+        "enum": [
+          "open",
+          "in_progress",
+          "blocked",
+          "completed",
+          "cancelled",
+          "failed"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "[`CreateWorkItemRequest`] and the targets the new item starts with.",
+    "properties": {
+      "cancelled_child_join_policy": {
+        "$ref": "#/$defs/CancelledChildJoinPolicy",
+        "default": "require_success"
+      },
+      "completion_policy": {
+        "$ref": "#/$defs/WorkCompletionPolicy",
+        "default": {
+          "kind": "self_attest"
+        }
+      },
+      "description": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "due_at": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "evidence_refs": {
+        "items": {
+          "$ref": "#/$defs/WorkEvidenceRef"
+        },
+        "type": "array"
+      },
+      "external_refs": {
+        "items": {
+          "$ref": "#/$defs/ExternalWorkRef"
+        },
+        "type": "array"
+      },
+      "failed_child_join_policy": {
+        "$ref": "#/$defs/FailedChildJoinPolicy",
+        "default": "require_success"
+      },
+      "finish_by": {
+        "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "labels": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array",
+        "uniqueItems": true
+      },
+      "namespace": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "not_before": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "priority": {
+        "$ref": "#/$defs/WorkPriority",
+        "default": "medium"
+      },
+      "realm_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "snoozed_until": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "status": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkStatus"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "title": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "title"
+    ],
+    "title": "CreateWorkItemWithTargets",
+    "type": "object"
+  },
   "DecisionListResult": {
     "$defs": {
       "WireAskUserAnswer": {
@@ -117414,6 +117767,453 @@
       "attention"
     ],
     "title": "GoalCreateResult",
+    "type": "object"
+  },
+  "GoalCreateWithTargets": {
+    "$defs": {
+      "AttentionDelegatedAuthority": {
+        "enum": [
+          "add_evidence",
+          "close_own_review_item",
+          "request_closure",
+          "close_if_policy_allows"
+        ],
+        "type": "string"
+      },
+      "AttentionProjectionPolicy": {
+        "properties": {
+          "include_parent_context": {
+            "default": true,
+            "type": "boolean"
+          },
+          "max_text_chars": {
+            "default": 4096,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "CancelledChildJoinPolicy": {
+        "description": "Policy applied when a direct child linked by a `parent` edge is cancelled.",
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "ExternalWorkRef": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "FailedChildJoinPolicy": {
+        "description": "Policy applied when a direct child linked by a `parent` edge fails.",
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "GoalAttentionTarget": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "session",
+                "type": "string"
+              },
+              "session_id": {
+                "$ref": "#/$defs/SessionId"
+              }
+            },
+            "required": [
+              "kind",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "owner",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SessionId": {
+        "description": "Unique identifier for a session (UUID v7 for time-ordering)",
+        "type": "string"
+      },
+      "WorkAttentionMode": {
+        "enum": [
+          "pursue",
+          "coordinate",
+          "review",
+          "falsify",
+          "judge",
+          "observe"
+        ],
+        "type": "string"
+      },
+      "WorkCompletionPolicy": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "self_attest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "host_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "principal_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "supervisor",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "reviewer_quorum",
+                "type": "string"
+              },
+              "threshold": {
+                "format": "uint16",
+                "maximum": 64,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "threshold"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkEvidenceKind": {
+        "description": "Typed classification of confirmation evidence.\n\nThis is the canonical signal the `WorkGraphLifecycleMachine` consumes to\ndecide completion-policy satisfaction. The producer\n(`confirmation_evidence_for_policy`) sets this field; the raw\n[`WorkEvidenceRef::kind`] string remains only as opaque provenance/display\nand is never re-read to classify evidence for the satisfaction decision.",
+        "oneOf": [
+          {
+            "enum": [
+              "host_confirmation",
+              "principal_confirmation",
+              "supervisor_confirmation",
+              "reviewer_confirmation"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "self_attest",
+            "description": "Generic / self-attested evidence that does not satisfy any\nconfirmation policy on its own.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkEvidenceRef": {
+        "description": "A typed pointer to evidence for a work item. Evidence is append-only:\nnothing edits or removes a ref, and a later ref can withdraw earlier ones\nby listing their ids in `withdraws`.",
+        "properties": {
+          "confirmation_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkEvidenceKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed confirmation classification set by the trusted producer. Drives the\nmachine-owned completion-policy satisfaction decision. Generic evidence\nleaves this unset (treated as `SelfAttest`)."
+          },
+          "confirming_owner_key": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkOwnerKey"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed identity of the confirming owner for supervisor/reviewer\nconfirmations. Set by the trusted producer; the machine records distinct\nowners per confirmation kind."
+          },
+          "execution_binding_id": {
+            "description": "Typed execution provenance stamped only by the execution bridge. The\nopaque `id` remains a display/dedup projection and is never interpreted\nas mutation authority.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "Opaque provenance/display label for the evidence. It is parsed into the\ntyped confirmation classification at the ingress boundary only; no\ncompletion-policy satisfaction decision re-reads this string. The typed\n[`WorkEvidenceRef::confirmation_kind`] is the authoritative carrier.",
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "withdraws": {
+            "description": "Ids of earlier evidence refs on the same item that this ref withdraws.\nA ref is withdrawn when a later ref on the item lists its id; nothing\nis edited or removed. A withdrawal names only earlier refs, never its\nown id or another withdrawal; confirmation and execution evidence can\nneither be withdrawn nor withdraw. Omitted when empty, so a ref without\nwithdrawals keeps its encoding.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      },
+      "WorkPriority": {
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "type": "string"
+      },
+      "WorkStatus": {
+        "enum": [
+          "open",
+          "in_progress",
+          "blocked",
+          "completed",
+          "cancelled",
+          "failed"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "[`GoalCreateRequest`] and the targets the goal's item starts with.",
+    "properties": {
+      "cancelled_child_join_policy": {
+        "$ref": "#/$defs/CancelledChildJoinPolicy",
+        "default": "require_success"
+      },
+      "completion_policy": {
+        "$ref": "#/$defs/WorkCompletionPolicy",
+        "default": {
+          "kind": "self_attest"
+        }
+      },
+      "delegated_authority": {
+        "$ref": "#/$defs/AttentionDelegatedAuthority",
+        "default": "add_evidence"
+      },
+      "description": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "due_at": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "evidence_refs": {
+        "items": {
+          "$ref": "#/$defs/WorkEvidenceRef"
+        },
+        "type": "array"
+      },
+      "external_refs": {
+        "items": {
+          "$ref": "#/$defs/ExternalWorkRef"
+        },
+        "type": "array"
+      },
+      "failed_child_join_policy": {
+        "$ref": "#/$defs/FailedChildJoinPolicy",
+        "default": "require_success"
+      },
+      "finish_by": {
+        "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "labels": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array",
+        "uniqueItems": true
+      },
+      "mode": {
+        "$ref": "#/$defs/WorkAttentionMode",
+        "default": "pursue"
+      },
+      "namespace": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "not_before": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "priority": {
+        "$ref": "#/$defs/WorkPriority",
+        "default": "medium"
+      },
+      "projection_policy": {
+        "$ref": "#/$defs/AttentionProjectionPolicy",
+        "default": {
+          "include_parent_context": true,
+          "max_text_chars": 4096
+        }
+      },
+      "realm_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "snoozed_until": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "status": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkStatus"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "target": {
+        "$ref": "#/$defs/GoalAttentionTarget"
+      },
+      "title": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "title",
+      "target"
+    ],
+    "title": "GoalCreateWithTargets",
     "type": "object"
   },
   "GoalRequestCloseRequest": {
@@ -155684,6 +156484,394 @@
     "title": "PublicGoalCreateRequest",
     "type": "object"
   },
+  "PublicGoalCreateWithTargets": {
+    "$defs": {
+      "AttentionDelegatedAuthority": {
+        "enum": [
+          "add_evidence",
+          "close_own_review_item",
+          "request_closure",
+          "close_if_policy_allows"
+        ],
+        "type": "string"
+      },
+      "AttentionProjectionPolicy": {
+        "properties": {
+          "include_parent_context": {
+            "default": true,
+            "type": "boolean"
+          },
+          "max_text_chars": {
+            "default": 4096,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "CancelledChildJoinPolicy": {
+        "description": "Policy applied when a direct child linked by a `parent` edge is cancelled.",
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "ExternalWorkRef": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "FailedChildJoinPolicy": {
+        "description": "Policy applied when a direct child linked by a `parent` edge fails.",
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "GoalAttentionTarget": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "session",
+                "type": "string"
+              },
+              "session_id": {
+                "$ref": "#/$defs/SessionId"
+              }
+            },
+            "required": [
+              "kind",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "owner",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "PublicGoalCompletionPolicy": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "self_attest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SessionId": {
+        "description": "Unique identifier for a session (UUID v7 for time-ordering)",
+        "type": "string"
+      },
+      "WorkAttentionMode": {
+        "enum": [
+          "pursue",
+          "coordinate",
+          "review",
+          "falsify",
+          "judge",
+          "observe"
+        ],
+        "type": "string"
+      },
+      "WorkEvidenceKind": {
+        "description": "Typed classification of confirmation evidence.\n\nThis is the canonical signal the `WorkGraphLifecycleMachine` consumes to\ndecide completion-policy satisfaction. The producer\n(`confirmation_evidence_for_policy`) sets this field; the raw\n[`WorkEvidenceRef::kind`] string remains only as opaque provenance/display\nand is never re-read to classify evidence for the satisfaction decision.",
+        "oneOf": [
+          {
+            "enum": [
+              "host_confirmation",
+              "principal_confirmation",
+              "supervisor_confirmation",
+              "reviewer_confirmation"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "self_attest",
+            "description": "Generic / self-attested evidence that does not satisfy any\nconfirmation policy on its own.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkEvidenceRef": {
+        "description": "A typed pointer to evidence for a work item. Evidence is append-only:\nnothing edits or removes a ref, and a later ref can withdraw earlier ones\nby listing their ids in `withdraws`.",
+        "properties": {
+          "confirmation_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkEvidenceKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed confirmation classification set by the trusted producer. Drives the\nmachine-owned completion-policy satisfaction decision. Generic evidence\nleaves this unset (treated as `SelfAttest`)."
+          },
+          "confirming_owner_key": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkOwnerKey"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed identity of the confirming owner for supervisor/reviewer\nconfirmations. Set by the trusted producer; the machine records distinct\nowners per confirmation kind."
+          },
+          "execution_binding_id": {
+            "description": "Typed execution provenance stamped only by the execution bridge. The\nopaque `id` remains a display/dedup projection and is never interpreted\nas mutation authority.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "Opaque provenance/display label for the evidence. It is parsed into the\ntyped confirmation classification at the ingress boundary only; no\ncompletion-policy satisfaction decision re-reads this string. The typed\n[`WorkEvidenceRef::confirmation_kind`] is the authoritative carrier.",
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "withdraws": {
+            "description": "Ids of earlier evidence refs on the same item that this ref withdraws.\nA ref is withdrawn when a later ref on the item lists its id; nothing\nis edited or removed. A withdrawal names only earlier refs, never its\nown id or another withdrawal; confirmation and execution evidence can\nneither be withdrawn nor withdraw. Omitted when empty, so a ref without\nwithdrawals keeps its encoding.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      },
+      "WorkPriority": {
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "type": "string"
+      },
+      "WorkStatus": {
+        "enum": [
+          "open",
+          "in_progress",
+          "blocked",
+          "completed",
+          "cancelled",
+          "failed"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "[`PublicGoalCreateRequest`] and the targets the goal's item starts with.",
+    "properties": {
+      "cancelled_child_join_policy": {
+        "$ref": "#/$defs/CancelledChildJoinPolicy",
+        "default": "require_success"
+      },
+      "completion_policy": {
+        "$ref": "#/$defs/PublicGoalCompletionPolicy",
+        "default": {
+          "kind": "self_attest"
+        }
+      },
+      "delegated_authority": {
+        "$ref": "#/$defs/AttentionDelegatedAuthority",
+        "default": "add_evidence"
+      },
+      "description": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "due_at": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "evidence_refs": {
+        "items": {
+          "$ref": "#/$defs/WorkEvidenceRef"
+        },
+        "type": "array"
+      },
+      "external_refs": {
+        "items": {
+          "$ref": "#/$defs/ExternalWorkRef"
+        },
+        "type": "array"
+      },
+      "failed_child_join_policy": {
+        "$ref": "#/$defs/FailedChildJoinPolicy",
+        "default": "require_success"
+      },
+      "finish_by": {
+        "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "labels": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array",
+        "uniqueItems": true
+      },
+      "mode": {
+        "$ref": "#/$defs/WorkAttentionMode",
+        "default": "pursue"
+      },
+      "namespace": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "not_before": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "priority": {
+        "$ref": "#/$defs/WorkPriority",
+        "default": "medium"
+      },
+      "projection_policy": {
+        "$ref": "#/$defs/AttentionProjectionPolicy",
+        "default": {
+          "include_parent_context": true,
+          "max_text_chars": 4096
+        }
+      },
+      "realm_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "snoozed_until": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "status": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkStatus"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "target": {
+        "$ref": "#/$defs/GoalAttentionTarget"
+      },
+      "title": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "title",
+      "target"
+    ],
+    "title": "PublicGoalCreateWithTargets",
+    "type": "object"
+  },
   "PublicGoalRequestCloseRequest": {
     "$defs": {
       "GoalTerminalStatus": {
@@ -172613,6 +173801,285 @@
     "description": "Exact, opaque trust-domain namespace for a qualified principal id.\n\nDomain ids are not inferred from hostnames or normalized. Constructing one\nvalidates its syntax, not the caller's authority to assert that domain.",
     "title": "TrustDomainId",
     "type": "string"
+  },
+  "UpdateWorkItemWithTargets": {
+    "$defs": {
+      "ExternalWorkRef": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkCompletionPolicy": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "self_attest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "host_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "principal_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "supervisor",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "reviewer_quorum",
+                "type": "string"
+              },
+              "threshold": {
+                "format": "uint16",
+                "maximum": 64,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "threshold"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkFinishByUpdate": {
+        "description": "Explicit update to the optional, nonoperative finish-by item data.\nAt the request field, absence and JSON null both mean Keep.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "set",
+                "type": "string"
+              },
+              "value": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "clear",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      },
+      "WorkPriority": {
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "[`UpdateWorkItemRequest`] and what the update does to the item's targets.",
+    "properties": {
+      "completion_policy": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkCompletionPolicy"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "description": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "due_at": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "expected_revision": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "external_refs": {
+        "items": {
+          "$ref": "#/$defs/ExternalWorkRef"
+        },
+        "type": "array"
+      },
+      "finish_by": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkFinishByUpdate"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Absent/null keeps the target; an explicit operation sets or clears it."
+      },
+      "id": {
+        "type": "string"
+      },
+      "labels": {
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "array",
+          "null"
+        ],
+        "uniqueItems": true
+      },
+      "namespace": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "not_before": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "priority": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkPriority"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "realm_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "snoozed_until": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "title": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "id",
+      "expected_revision"
+    ],
+    "title": "UpdateWorkItemWithTargets",
+    "type": "object"
   },
   "VisibilityClass": {
     "$defs": {
@@ -227865,6 +229332,800 @@
     "title": "WorkEventsResult",
     "type": "object"
   },
+  "WorkFinishByUpdate": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Explicit update to the optional, nonoperative finish-by item data.\nAt the request field, absence and JSON null both mean Keep.",
+    "oneOf": [
+      {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "set",
+            "type": "string"
+          },
+          "value": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "value"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "clear",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "WorkFinishByUpdate"
+  },
+  "WorkGoalView": {
+    "$defs": {
+      "AttentionDelegatedAuthority": {
+        "enum": [
+          "add_evidence",
+          "close_own_review_item",
+          "request_closure",
+          "close_if_policy_allows"
+        ],
+        "type": "string"
+      },
+      "AttentionProjectionPolicy": {
+        "properties": {
+          "include_parent_context": {
+            "default": true,
+            "type": "boolean"
+          },
+          "max_text_chars": {
+            "default": 4096,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "SessionId": {
+        "description": "Unique identifier for a session (UUID v7 for time-ordering)",
+        "type": "string"
+      },
+      "WorkAttentionBinding": {
+        "properties": {
+          "binding_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "delegated_authority": {
+            "$ref": "#/$defs/AttentionDelegatedAuthority"
+          },
+          "machine_state": {
+            "$ref": "#/$defs/WorkAttentionMachineStateSchema",
+            "default": {
+              "lifecycle_phase": "active",
+              "paused_until_utc_ms": null,
+              "revision": 1,
+              "superseded_by_binding_key": null,
+              "terminal_at_utc_ms": null
+            }
+          },
+          "mode": {
+            "$ref": "#/$defs/WorkAttentionMode"
+          },
+          "projection_policy": {
+            "$ref": "#/$defs/AttentionProjectionPolicy",
+            "default": {
+              "include_parent_context": true,
+              "max_text_chars": 4096
+            }
+          },
+          "status": {
+            "$ref": "#/$defs/WorkAttentionStatus"
+          },
+          "target": {
+            "$ref": "#/$defs/WorkAttentionTarget"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "work_ref": {
+            "$ref": "#/$defs/WorkItemRef"
+          }
+        },
+        "required": [
+          "binding_id",
+          "work_ref",
+          "target",
+          "mode",
+          "status",
+          "delegated_authority",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "WorkAttentionMachineStateSchema": {
+        "properties": {
+          "lifecycle_phase": {
+            "type": "string"
+          },
+          "paused_until_utc_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "superseded_by_binding_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "terminal_at_utc_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "lifecycle_phase",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "WorkAttentionMode": {
+        "enum": [
+          "pursue",
+          "coordinate",
+          "review",
+          "falsify",
+          "judge",
+          "observe"
+        ],
+        "type": "string"
+      },
+      "WorkAttentionStatus": {
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "const": "active",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "paused",
+                "type": "string"
+              },
+              "until": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "superseded",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "stopped",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkAttentionTarget": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "session",
+                "type": "string"
+              },
+              "session_id": {
+                "$ref": "#/$defs/SessionId"
+              }
+            },
+            "required": [
+              "kind",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "lowered_owner",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkItemRef": {
+        "properties": {
+          "item_id": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "realm_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "realm_id",
+          "namespace",
+          "item_id"
+        ],
+        "type": "object"
+      },
+      "WorkItemView": {
+        "description": "A work item with its targets: what a surface answers with, and what a\nreader of a target asks for. On the wire it is one object: the released\nitem members and, beside them, each target that is set.",
+        "properties": {
+          "cancelled_child_join_policy": {
+            "enum": [
+              "require_success",
+              "propagate",
+              "accept"
+            ],
+            "type": "string"
+          },
+          "claim": {
+            "anyOf": [
+              {
+                "properties": {
+                  "claimed_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "expiry_observed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "lease_expires_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "owner": {
+                    "properties": {
+                      "display_name": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "key": {
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "enum": [
+                              "principal",
+                              "agent",
+                              "session",
+                              "mob",
+                              "label"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "id"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "key"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "owner",
+                  "claimed_at"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "completion_policy": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "self_attest",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "host_confirmed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "principal_confirmed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "supervisor",
+                    "type": "string"
+                  },
+                  "owner_key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "owner_key"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "reviewer_quorum",
+                    "type": "string"
+                  },
+                  "threshold": {
+                    "format": "uint16",
+                    "maximum": 64,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "threshold"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "due_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence_refs": {
+            "items": {
+              "properties": {
+                "confirmation_kind": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "enum": [
+                            "host_confirmation",
+                            "principal_confirmation",
+                            "supervisor_confirmation",
+                            "reviewer_confirmation"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "const": "self_attest",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "confirming_owner_key": {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "enum": [
+                            "principal",
+                            "agent",
+                            "session",
+                            "mob",
+                            "label"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "execution_binding_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "summary": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "withdraws": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "external_refs": {
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "failed_child_join_policy": {
+            "enum": [
+              "require_success",
+              "propagate",
+              "accept"
+            ],
+            "type": "string"
+          },
+          "finish_by": {
+            "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "machine_state": {
+            "description": "Catalog-generated WorkGraphLifecycleMachine state projection.",
+            "type": "object"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "not_before": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "properties": {
+                  "display_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "key"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "priority": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "realm_id": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snoozed_until": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "open",
+              "in_progress",
+              "blocked",
+              "completed",
+              "cancelled",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "terminal_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "realm_id",
+          "namespace",
+          "title",
+          "status",
+          "completion_policy",
+          "failed_child_join_policy",
+          "cancelled_child_join_policy",
+          "priority",
+          "machine_state",
+          "revision",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "A goal's item, with its targets, and the attention binding a goal verb\nanswers with.",
+    "properties": {
+      "attention": {
+        "$ref": "#/$defs/WorkAttentionBinding"
+      },
+      "item": {
+        "$ref": "#/$defs/WorkItemView"
+      }
+    },
+    "required": [
+      "item",
+      "attention"
+    ],
+    "title": "WorkGoalView",
+    "type": "object"
+  },
   "WorkGraphEventsResponse": {
     "$defs": {
       "WorkGraphEvent": {
@@ -228307,6 +230568,519 @@
       "events"
     ],
     "title": "WorkGraphFeedPage",
+    "type": "object"
+  },
+  "WorkGraphItemViewsResponse": {
+    "$defs": {
+      "WorkItemView": {
+        "description": "A work item with its targets: what a surface answers with, and what a\nreader of a target asks for. On the wire it is one object: the released\nitem members and, beside them, each target that is set.",
+        "properties": {
+          "cancelled_child_join_policy": {
+            "enum": [
+              "require_success",
+              "propagate",
+              "accept"
+            ],
+            "type": "string"
+          },
+          "claim": {
+            "anyOf": [
+              {
+                "properties": {
+                  "claimed_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "expiry_observed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "lease_expires_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "owner": {
+                    "properties": {
+                      "display_name": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "key": {
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "enum": [
+                              "principal",
+                              "agent",
+                              "session",
+                              "mob",
+                              "label"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "id"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "key"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "owner",
+                  "claimed_at"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "completion_policy": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "self_attest",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "host_confirmed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "principal_confirmed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "supervisor",
+                    "type": "string"
+                  },
+                  "owner_key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "owner_key"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "reviewer_quorum",
+                    "type": "string"
+                  },
+                  "threshold": {
+                    "format": "uint16",
+                    "maximum": 64,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "threshold"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "due_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence_refs": {
+            "items": {
+              "properties": {
+                "confirmation_kind": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "enum": [
+                            "host_confirmation",
+                            "principal_confirmation",
+                            "supervisor_confirmation",
+                            "reviewer_confirmation"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "const": "self_attest",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "confirming_owner_key": {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "enum": [
+                            "principal",
+                            "agent",
+                            "session",
+                            "mob",
+                            "label"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "execution_binding_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "summary": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "withdraws": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "external_refs": {
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "failed_child_join_policy": {
+            "enum": [
+              "require_success",
+              "propagate",
+              "accept"
+            ],
+            "type": "string"
+          },
+          "finish_by": {
+            "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "machine_state": {
+            "description": "Catalog-generated WorkGraphLifecycleMachine state projection.",
+            "type": "object"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "not_before": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "properties": {
+                  "display_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "key"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "priority": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "realm_id": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snoozed_until": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "open",
+              "in_progress",
+              "blocked",
+              "completed",
+              "cancelled",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "terminal_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "realm_id",
+          "namespace",
+          "title",
+          "status",
+          "completion_policy",
+          "failed_child_join_policy",
+          "cancelled_child_join_policy",
+          "priority",
+          "machine_state",
+          "revision",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "One page of work items with their targets: [`WorkGraphItemsResponse`] with\neach item answered as a [`WorkItemView`].",
+    "properties": {
+      "anchor_event_seq": {
+        "format": "int64",
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "changed_since_anchor": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "items": {
+        "items": {
+          "$ref": "#/$defs/WorkItemView"
+        },
+        "type": "array"
+      },
+      "next_cursor": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "total_items": {
+        "format": "uint",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "truncated": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "items"
+    ],
+    "title": "WorkGraphItemViewsResponse",
     "type": "object"
   },
   "WorkGraphItemsResponse": {
@@ -229690,6 +232464,883 @@
     "title": "WorkGraphSnapshot",
     "type": "object"
   },
+  "WorkGraphSnapshotView": {
+    "$defs": {
+      "AttentionDelegatedAuthority": {
+        "enum": [
+          "add_evidence",
+          "close_own_review_item",
+          "request_closure",
+          "close_if_policy_allows"
+        ],
+        "type": "string"
+      },
+      "AttentionProjectionPolicy": {
+        "properties": {
+          "include_parent_context": {
+            "default": true,
+            "type": "boolean"
+          },
+          "max_text_chars": {
+            "default": 4096,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "SessionId": {
+        "description": "Unique identifier for a session (UUID v7 for time-ordering)",
+        "type": "string"
+      },
+      "WorkAttentionBinding": {
+        "properties": {
+          "binding_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "delegated_authority": {
+            "$ref": "#/$defs/AttentionDelegatedAuthority"
+          },
+          "machine_state": {
+            "$ref": "#/$defs/WorkAttentionMachineStateSchema",
+            "default": {
+              "lifecycle_phase": "active",
+              "paused_until_utc_ms": null,
+              "revision": 1,
+              "superseded_by_binding_key": null,
+              "terminal_at_utc_ms": null
+            }
+          },
+          "mode": {
+            "$ref": "#/$defs/WorkAttentionMode"
+          },
+          "projection_policy": {
+            "$ref": "#/$defs/AttentionProjectionPolicy",
+            "default": {
+              "include_parent_context": true,
+              "max_text_chars": 4096
+            }
+          },
+          "status": {
+            "$ref": "#/$defs/WorkAttentionStatus"
+          },
+          "target": {
+            "$ref": "#/$defs/WorkAttentionTarget"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "work_ref": {
+            "$ref": "#/$defs/WorkItemRef"
+          }
+        },
+        "required": [
+          "binding_id",
+          "work_ref",
+          "target",
+          "mode",
+          "status",
+          "delegated_authority",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "WorkAttentionMachineStateSchema": {
+        "properties": {
+          "lifecycle_phase": {
+            "type": "string"
+          },
+          "paused_until_utc_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "superseded_by_binding_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "terminal_at_utc_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "lifecycle_phase",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "WorkAttentionMode": {
+        "enum": [
+          "pursue",
+          "coordinate",
+          "review",
+          "falsify",
+          "judge",
+          "observe"
+        ],
+        "type": "string"
+      },
+      "WorkAttentionStatus": {
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "const": "active",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "paused",
+                "type": "string"
+              },
+              "until": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "superseded",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "stopped",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkAttentionTarget": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "session",
+                "type": "string"
+              },
+              "session_id": {
+                "$ref": "#/$defs/SessionId"
+              }
+            },
+            "required": [
+              "kind",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "lowered_owner",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkEdge": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "from_id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkEdgeKind"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "realm_id": {
+            "type": "string"
+          },
+          "to_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "realm_id",
+          "namespace",
+          "kind",
+          "from_id",
+          "to_id",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "WorkEdgeKind": {
+        "enum": [
+          "blocks",
+          "parent",
+          "related",
+          "supersedes",
+          "derived_from"
+        ],
+        "type": "string"
+      },
+      "WorkItemRef": {
+        "properties": {
+          "item_id": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "realm_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "realm_id",
+          "namespace",
+          "item_id"
+        ],
+        "type": "object"
+      },
+      "WorkItemView": {
+        "description": "A work item with its targets: what a surface answers with, and what a\nreader of a target asks for. On the wire it is one object: the released\nitem members and, beside them, each target that is set.",
+        "properties": {
+          "cancelled_child_join_policy": {
+            "enum": [
+              "require_success",
+              "propagate",
+              "accept"
+            ],
+            "type": "string"
+          },
+          "claim": {
+            "anyOf": [
+              {
+                "properties": {
+                  "claimed_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "expiry_observed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "lease_expires_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "owner": {
+                    "properties": {
+                      "display_name": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "key": {
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "enum": [
+                              "principal",
+                              "agent",
+                              "session",
+                              "mob",
+                              "label"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "id"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "key"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "owner",
+                  "claimed_at"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "completion_policy": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "self_attest",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "host_confirmed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "principal_confirmed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "supervisor",
+                    "type": "string"
+                  },
+                  "owner_key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "owner_key"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "reviewer_quorum",
+                    "type": "string"
+                  },
+                  "threshold": {
+                    "format": "uint16",
+                    "maximum": 64,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "threshold"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "due_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence_refs": {
+            "items": {
+              "properties": {
+                "confirmation_kind": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "enum": [
+                            "host_confirmation",
+                            "principal_confirmation",
+                            "supervisor_confirmation",
+                            "reviewer_confirmation"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "const": "self_attest",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "confirming_owner_key": {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "enum": [
+                            "principal",
+                            "agent",
+                            "session",
+                            "mob",
+                            "label"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "execution_binding_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "summary": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "withdraws": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "external_refs": {
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "failed_child_join_policy": {
+            "enum": [
+              "require_success",
+              "propagate",
+              "accept"
+            ],
+            "type": "string"
+          },
+          "finish_by": {
+            "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "machine_state": {
+            "description": "Catalog-generated WorkGraphLifecycleMachine state projection.",
+            "type": "object"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "not_before": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "properties": {
+                  "display_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "key"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "priority": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "realm_id": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snoozed_until": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "open",
+              "in_progress",
+              "blocked",
+              "completed",
+              "cancelled",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "terminal_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "realm_id",
+          "namespace",
+          "title",
+          "status",
+          "completion_policy",
+          "failed_child_join_policy",
+          "cancelled_child_join_policy",
+          "priority",
+          "machine_state",
+          "revision",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "[`WorkGraphSnapshot`] with each item answered as a [`WorkItemView`].",
+    "properties": {
+      "all_namespaces": {
+        "type": "boolean"
+      },
+      "anchor_event_seq": {
+        "format": "int64",
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "attention": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/WorkAttentionBinding"
+        },
+        "type": "array"
+      },
+      "captured_at": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "changed_since_anchor": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "edges": {
+        "items": {
+          "$ref": "#/$defs/WorkEdge"
+        },
+        "type": "array"
+      },
+      "event_high_water_mark": {
+        "format": "int64",
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "items": {
+        "items": {
+          "$ref": "#/$defs/WorkItemView"
+        },
+        "type": "array"
+      },
+      "namespace": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "next_cursor": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "ready_item_ids": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "realm_id": {
+        "type": "string"
+      },
+      "total_items": {
+        "format": "uint",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "truncated": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "realm_id",
+      "all_namespaces",
+      "captured_at",
+      "items",
+      "edges",
+      "ready_item_ids"
+    ],
+    "title": "WorkGraphSnapshotView",
+    "type": "object"
+  },
   "WorkItem": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "properties": {
@@ -230163,6 +233814,542 @@
       "item_id"
     ],
     "title": "WorkItemRef",
+    "type": "object"
+  },
+  "WorkItemTargets": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "The targets a work item carries beside its released members.\n\nA target is item data only: it does not gate readiness, a claim or a\nclose, and no machine holds it.",
+    "properties": {
+      "finish_by": {
+        "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "title": "WorkItemTargets",
+    "type": "object"
+  },
+  "WorkItemTargetsUpdate": {
+    "$defs": {
+      "WorkFinishByUpdate": {
+        "description": "Explicit update to the optional, nonoperative finish-by item data.\nAt the request field, absence and JSON null both mean Keep.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "set",
+                "type": "string"
+              },
+              "value": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "clear",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "What an update does to an item's targets. Each member absent keeps that\ntarget as it is.",
+    "properties": {
+      "finish_by": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkFinishByUpdate"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Absent/null keeps the target; an explicit operation sets or clears it."
+      }
+    },
+    "title": "WorkItemTargetsUpdate",
+    "type": "object"
+  },
+  "WorkItemView": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "A work item with its targets: what a surface answers with, and what a\nreader of a target asks for. On the wire it is one object: the released\nitem members and, beside them, each target that is set.",
+    "properties": {
+      "cancelled_child_join_policy": {
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "claim": {
+        "anyOf": [
+          {
+            "properties": {
+              "claimed_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "expiry_observed_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "lease_expires_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "owner": {
+                "properties": {
+                  "display_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "key"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "owner",
+              "claimed_at"
+            ],
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "completion_policy": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "self_attest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "host_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "principal_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "supervisor",
+                "type": "string"
+              },
+              "owner_key": {
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": [
+                      "principal",
+                      "agent",
+                      "session",
+                      "mob",
+                      "label"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "reviewer_quorum",
+                "type": "string"
+              },
+              "threshold": {
+                "format": "uint16",
+                "maximum": 64,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "threshold"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "created_at": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "description": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "due_at": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "evidence_refs": {
+        "items": {
+          "properties": {
+            "confirmation_kind": {
+              "anyOf": [
+                {
+                  "oneOf": [
+                    {
+                      "enum": [
+                        "host_confirmation",
+                        "principal_confirmation",
+                        "supervisor_confirmation",
+                        "reviewer_confirmation"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "const": "self_attest",
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "confirming_owner_key": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "enum": [
+                        "principal",
+                        "agent",
+                        "session",
+                        "mob",
+                        "label"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "execution_binding_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "withdraws": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "external_refs": {
+        "items": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "failed_child_join_policy": {
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "finish_by": {
+        "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "id": {
+        "type": "string"
+      },
+      "labels": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array",
+        "uniqueItems": true
+      },
+      "machine_state": {
+        "description": "Catalog-generated WorkGraphLifecycleMachine state projection.",
+        "type": "object"
+      },
+      "namespace": {
+        "type": "string"
+      },
+      "not_before": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "owner": {
+        "anyOf": [
+          {
+            "properties": {
+              "display_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "key": {
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": [
+                      "principal",
+                      "agent",
+                      "session",
+                      "mob",
+                      "label"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "priority": {
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "type": "string"
+      },
+      "realm_id": {
+        "type": "string"
+      },
+      "revision": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "snoozed_until": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "status": {
+        "enum": [
+          "open",
+          "in_progress",
+          "blocked",
+          "completed",
+          "cancelled",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "terminal_at": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "title": {
+        "type": "string"
+      },
+      "updated_at": {
+        "format": "date-time",
+        "type": "string"
+      }
+    },
+    "required": [
+      "id",
+      "realm_id",
+      "namespace",
+      "title",
+      "status",
+      "completion_policy",
+      "failed_child_join_policy",
+      "cancelled_child_join_policy",
+      "priority",
+      "machine_state",
+      "revision",
+      "created_at",
+      "updated_at"
+    ],
+    "title": "WorkItemView",
     "type": "object"
   },
   "WorkItemsResult": {

@@ -5740,6 +5740,70 @@ class WorkItemRef:
 
 
 @dataclass
+class WorkItemView:
+    """A work item with its targets: what a surface answers with, and what a
+reader of a target asks for. On the wire it is one object: the released
+item members and, beside them, each target that is set."""
+    cancelled_child_join_policy: Literal['require_success', 'propagate', 'accept']
+    completion_policy: WorkCompletionPolicy
+    created_at: str
+    failed_child_join_policy: Literal['require_success', 'propagate', 'accept']
+    id: str
+    machine_state: dict[str, Any]
+    namespace: str
+    priority: Literal['low', 'medium', 'high']
+    realm_id: str
+    revision: int
+    status: Literal['open', 'in_progress', 'blocked', 'completed', 'cancelled', 'failed']
+    title: str
+    updated_at: str
+    claim: Optional[WorkItemClaim] = None
+    description: Optional[str] = None
+    due_at: Optional[str] = None
+    evidence_refs: Optional[list[WorkEvidenceRef]] = None
+    external_refs: Optional[list[WorkItemExternalRef]] = None
+    finish_by: Optional[str] = None
+    labels: Optional[list[str]] = None
+    not_before: Optional[str] = None
+    owner: Optional[WorkItemOwner] = None
+    snoozed_until: Optional[str] = None
+    terminal_at: Optional[str] = None
+
+    @classmethod
+    def from_wire(cls, value: Any) -> "WorkItemView":
+        """Fail-closed wire parser (K21): raises MeerkatError
+        (INVALID_RESPONSE) on missing or mistyped fields.
+        """
+        data = _expect_wire_object(value, 'WorkItemView')
+        return cls(
+            cancelled_child_join_policy=_expect_wire_enum(_require_wire_field(data, 'cancelled_child_join_policy', 'WorkItemView'), ('require_success', 'propagate', 'accept',), 'WorkItemView.cancelled_child_join_policy'),
+            claim=(WorkItemClaim.from_wire(data['claim']) if data.get('claim') is not None else None),
+            completion_policy=parse_work_completion_policy(_require_wire_field(data, 'completion_policy', 'WorkItemView')),
+            created_at=_expect_wire_str(_require_wire_field(data, 'created_at', 'WorkItemView'), 'WorkItemView.created_at'),
+            description=(_expect_wire_str(data['description'], 'WorkItemView.description') if data.get('description') is not None else None),
+            due_at=(_expect_wire_str(data['due_at'], 'WorkItemView.due_at') if data.get('due_at') is not None else None),
+            evidence_refs=([WorkEvidenceRef.from_wire(_item) for _item in _expect_wire_list(data['evidence_refs'], 'WorkItemView.evidence_refs')] if data.get('evidence_refs') is not None else None),
+            external_refs=([WorkItemExternalRef.from_wire(_item) for _item in _expect_wire_list(data['external_refs'], 'WorkItemView.external_refs')] if data.get('external_refs') is not None else None),
+            failed_child_join_policy=_expect_wire_enum(_require_wire_field(data, 'failed_child_join_policy', 'WorkItemView'), ('require_success', 'propagate', 'accept',), 'WorkItemView.failed_child_join_policy'),
+            finish_by=(_expect_wire_str(data['finish_by'], 'WorkItemView.finish_by') if data.get('finish_by') is not None else None),
+            id=_expect_wire_str(_require_wire_field(data, 'id', 'WorkItemView'), 'WorkItemView.id'),
+            labels=([_expect_wire_str(_item, 'WorkItemView.labels[]') for _item in _expect_wire_list(data['labels'], 'WorkItemView.labels')] if data.get('labels') is not None else None),
+            machine_state=_expect_wire_object(_require_wire_field(data, 'machine_state', 'WorkItemView'), 'WorkItemView.machine_state'),
+            namespace=_expect_wire_str(_require_wire_field(data, 'namespace', 'WorkItemView'), 'WorkItemView.namespace'),
+            not_before=(_expect_wire_str(data['not_before'], 'WorkItemView.not_before') if data.get('not_before') is not None else None),
+            owner=(WorkItemOwner.from_wire(data['owner']) if data.get('owner') is not None else None),
+            priority=_expect_wire_enum(_require_wire_field(data, 'priority', 'WorkItemView'), ('low', 'medium', 'high',), 'WorkItemView.priority'),
+            realm_id=_expect_wire_str(_require_wire_field(data, 'realm_id', 'WorkItemView'), 'WorkItemView.realm_id'),
+            revision=_expect_wire_int(_require_wire_field(data, 'revision', 'WorkItemView'), 'WorkItemView.revision'),
+            snoozed_until=(_expect_wire_str(data['snoozed_until'], 'WorkItemView.snoozed_until') if data.get('snoozed_until') is not None else None),
+            status=_expect_wire_enum(_require_wire_field(data, 'status', 'WorkItemView'), ('open', 'in_progress', 'blocked', 'completed', 'cancelled', 'failed',), 'WorkItemView.status'),
+            terminal_at=(_expect_wire_str(data['terminal_at'], 'WorkItemView.terminal_at') if data.get('terminal_at') is not None else None),
+            title=_expect_wire_str(_require_wire_field(data, 'title', 'WorkItemView'), 'WorkItemView.title'),
+            updated_at=_expect_wire_str(_require_wire_field(data, 'updated_at', 'WorkItemView'), 'WorkItemView.updated_at'),
+        )
+
+
+@dataclass
 class WorkEdge:
     """Wire payload for WorkEdge."""
     created_at: str

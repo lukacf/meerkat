@@ -12521,6 +12521,8 @@ impl MobBuilder {
                 inline_step_watchdog: super::actor::ActorInlineStepWatchdog::new(),
                 pending_resume_lifecycle: None,
                 explicit_resume_boot_dispatch: None,
+                #[cfg(feature = "runtime-adapter")]
+                explicit_resume_held_listeners: RestoredMemberListeners::default(),
                 pending_resume_controls: std::collections::VecDeque::new(),
                 retained_resume_cleanup: Vec::new(),
                 unproven_resume_cleanup: Vec::new(),
@@ -13666,40 +13668,63 @@ fn member_restore_reapplied<T>(
 /// left with listeners that are bound and never accept. (A member whose
 /// provision is still in flight when the resume is dropped has not been
 /// handed over.) A runtime with no held listener is left as it is.
+///
+/// The actor's rebuilds use the same guard where the step that restores a
+/// rebuilt member's trust rows is not the one that built its session: an
+/// explicit Resume holds one for its attempt, a registration reload one for
+/// its revival, and a spawn's activation one for the session its spawn
+/// built. Each releases it by name ([`Self::release`]) once the rows are in,
+/// and drops it on every other way out.
+///
+/// The guard does not keep a runtime alive. A session's comms runtime ends
+/// its listeners when the session drops it, and a later session of the same
+/// member binds the same address: a guard that held the runtime itself
+/// would keep a dead session's listener bound until the guard went. It holds
+/// a weak reference, and a runtime that is gone by the release has nothing
+/// left to release.
 #[cfg(feature = "runtime-adapter")]
 #[derive(Default)]
 pub(super) struct RestoredMemberListeners(
-    std::sync::Mutex<Vec<Arc<dyn meerkat_core::agent::CommsRuntime>>>,
+    std::sync::Mutex<Vec<std::sync::Weak<dyn meerkat_core::agent::CommsRuntime>>>,
 );
 
 #[cfg(feature = "runtime-adapter")]
 impl RestoredMemberListeners {
     /// Take the comms runtime of the member a restore just provisioned.
-    pub(super) async fn take(&self, provisioner: &MultiBackendProvisioner, member_ref: &MemberRef) {
-        if let Some(comms) = MobProvisioner::comms_runtime(provisioner, member_ref).await {
+    pub(super) async fn take(&self, provisioner: &dyn MobProvisioner, member_ref: &MemberRef) {
+        if let Some(comms) = provisioner.comms_runtime(member_ref).await {
             self.hold(comms);
         }
     }
 
-    /// Hold `comms` until this guard is dropped.
+    /// Remember `comms` until this guard is released or dropped.
     pub(super) fn hold(&self, comms: Arc<dyn meerkat_core::agent::CommsRuntime>) {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(comms);
+            .push(Arc::downgrade(&comms));
+    }
+
+    /// Release the listeners of every runtime taken so far that still
+    /// lives. The guard remembers none of them afterwards and can take
+    /// others.
+    pub(super) fn release(&self) {
+        let runtimes = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for comms in runtimes.iter().filter_map(std::sync::Weak::upgrade) {
+            comms.release_held_listeners();
+        }
     }
 }
 
 #[cfg(feature = "runtime-adapter")]
 impl Drop for RestoredMemberListeners {
     fn drop(&mut self) {
-        let runtimes = self
-            .0
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for comms in runtimes.drain(..) {
-            comms.release_held_listeners();
-        }
+        self.release();
     }
 }
 

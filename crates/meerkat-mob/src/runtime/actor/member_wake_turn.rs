@@ -2091,8 +2091,10 @@ impl MobActor {
 /// own result), it releases them here for the session it can name, so they
 /// accept as a session built without the hold does. A session a restore
 /// step was still building when the step ended without its result has no
-/// name here and keeps its listeners held until it ends.
-async fn release_listeners_of(provisioner: &dyn MobProvisioner, member_ref: &MemberRef) {
+/// name here and keeps its listeners held until it ends. The actor's other
+/// rebuilds (an explicit Resume, a registration reload) release through it
+/// where a rollback of theirs does not settle.
+pub(super) async fn release_listeners_of(provisioner: &dyn MobProvisioner, member_ref: &MemberRef) {
     if let Some(comms) = provisioner.comms_runtime(member_ref).await {
         comms.release_held_listeners();
     }

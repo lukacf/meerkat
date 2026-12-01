@@ -516,7 +516,13 @@ fn sized_body() -> String {
 
 /// One send of [`sized_body`] over TCP, from a router whose frame limit
 /// is `limit`, to a receiver that authenticates: the router's answer, and
-/// whether the receiver saw a connection at all.
+/// whether the send opened a connection to the receiver's listener.
+///
+/// The listener stays with this function. A connection that arrives while
+/// the send runs is served. After a send that was served nothing, the
+/// listener is asked once more: a dial the send had completed is in the
+/// listener's queue by then, so that accept returns it; only a send that
+/// opened no connection lets the accept run out.
 async fn send_under_frame_limit(
     limit: u64,
     marks: PeerMessageMarks,
@@ -524,8 +530,6 @@ async fn send_under_frame_limit(
     Result<(crate::router::SendOutcome, Option<Vec<PeerMessageMember>>), crate::router::SendError>,
     bool,
 ) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let sender = make_keypair();
     let receiver = make_keypair();
     let receiver_key = receiver.public_key();
@@ -537,15 +541,7 @@ async fn send_under_frame_limit(
         .await
         .expect("bind the receiver's listener");
     let address = format!("tcp://{}", listener.local_addr().expect("listener address"));
-    let connected = Arc::new(AtomicBool::new(false));
-    let serving = tokio::spawn({
-        let connected = Arc::clone(&connected);
-        async move {
-            let (stream, _) = listener.accept().await.expect("accept the connection");
-            connected.store(true, Ordering::SeqCst);
-            handle_connection(stream, true, &receiver, &inbox_sender).await
-        }
-    });
+    let mut receiving_side = Some((receiver, inbox_sender));
 
     let peers = Arc::new(RwLock::new(TrustStore::new()));
     let (_sender_inbox, sender_inbox_sender) = Inbox::new_transport_only();
@@ -564,29 +560,53 @@ async fn send_under_frame_limit(
         .insert(test_trust_entry("receiver", &receiver_key, &address))
         .expect("the receiver's trust entry inserts");
 
-    let answer = router
-        .send_with_extras(
-            receiver_key.to_peer_id(),
-            Uuid::new_v4(),
-            message(&sized_body()),
-            None,
-            None,
-            SignedKindExtras::marks(marks),
-        )
-        .await;
-    if answer.is_ok() {
-        serving
-            .await
-            .unwrap()
-            .expect("the receiver handles the connection");
-        claim.await.unwrap();
-    } else {
-        // A connection, had the refused send made one, is seen by now.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        serving.abort();
-        claim.abort();
-    }
-    (answer, connected.load(Ordering::SeqCst))
+    let send = router.send_with_extras(
+        receiver_key.to_peer_id(),
+        Uuid::new_v4(),
+        message(&sized_body()),
+        None,
+        None,
+        SignedKindExtras::marks(marks),
+    );
+    tokio::pin!(send);
+    let mut serving = None;
+    let answer = loop {
+        tokio::select! {
+            answer = &mut send => break answer,
+            accepted = listener.accept(), if serving.is_none() => {
+                let (stream, _) = accepted.expect("accept the connection");
+                let (receiver, inbox_sender) = receiving_side
+                    .take()
+                    .expect("one connection is served");
+                serving = Some(tokio::spawn(async move {
+                    handle_connection(stream, true, &receiver, &inbox_sender).await
+                }));
+            }
+        }
+    };
+    let connected = match serving {
+        Some(serving) if answer.is_ok() => {
+            serving
+                .await
+                .unwrap()
+                .expect("the receiver handles the connection");
+            claim.await.unwrap();
+            true
+        }
+        Some(serving) => {
+            serving.abort();
+            claim.abort();
+            true
+        }
+        None => {
+            assert!(answer.is_err(), "a sent message was served: {answer:?}");
+            claim.abort();
+            tokio::time::timeout(std::time::Duration::from_millis(250), listener.accept())
+                .await
+                .is_ok()
+        }
+    };
+    (answer, connected)
 }
 
 /// The size judgement of a send counts the frame as it is written: a marked

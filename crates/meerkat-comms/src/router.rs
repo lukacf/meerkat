@@ -806,7 +806,9 @@ impl Router {
     /// The frame is judged as it is written: `marked_frame`, when the
     /// envelope carries signed entries beside its typed kind (the delivery
     /// marks of a peer message), else the envelope's own encoding. A marked
-    /// message is judged with its marks.
+    /// message is judged with its marks. The refusal's `largest_attachment`
+    /// is the largest inline image or video of the kind; the attachments a
+    /// mark names are references and are never reported there.
     #[cfg(not(target_arch = "wasm32"))]
     fn fits_one_frame(
         &self,

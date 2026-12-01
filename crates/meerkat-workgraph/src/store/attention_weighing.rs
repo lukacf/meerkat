@@ -23179,44 +23179,58 @@ pub(super) mod tests {
     /// A store view made for a caller is the same store to the ledger: a
     /// marked write through the view marks exactly as the same write through
     /// the store it was made from, because the view holds the store's own
-    /// continuity witness.
+    /// continuity witness. The row reads the mark itself: the binding's turn
+    /// is started first, so another's named write is kept on the record as
+    /// its marked revision with the writer's name beside it, whatever the
+    /// record read before the turn.
     #[tokio::test]
     async fn attention_marked_write_through_a_callers_view_marks_as_through_the_store() {
         let viewer = WorkOwnerKey::agent("the-views-caller").expect("owner key");
+        let writer =
+            AttentionWriter::Member(WorkOwnerKey::agent("a-writer-through-a-view").expect("key"));
         for kept in Kept::both().await {
             let view = kept
                 .store()
                 .attributed()
                 .expect("the store has views")
                 .for_actor(viewer.clone());
-            let (item, binding) = kept.goal("written through a caller's view", None).await;
-            let before_the_write = standing(&kept.row(&binding).await.weighing);
-            let written = write_item_through(
-                view.as_ref(),
-                ItemWriteSite::Update,
-                &item,
-                Utc::now(),
-                written_by(another_member()),
-            )
-            .await
-            .expect("the marked write through the view");
-            assert_eq!(written.revision, item.revision + 1);
-            let through_the_view = standing(&kept.row(&binding).await.weighing);
-
-            let (item, binding) = kept.goal("written through the store", None).await;
-            kept.written(&item, written_by(another_member())).await;
-            let through_the_store = standing(&kept.row(&binding).await.weighing);
-
+            let mut marks = Vec::new();
+            for through_the_view in [true, false] {
+                let (item, binding) = kept.goal("a mark through a view or the store", None).await;
+                // A turn of the binding is outstanding.
+                let item = kept.start_for_anothers_write(&binding, &item, 0).await;
+                let written = if through_the_view {
+                    write_item_through(
+                        view.as_ref(),
+                        ItemWriteSite::Update,
+                        &item,
+                        Utc::now(),
+                        written_by(writer.clone()),
+                    )
+                    .await
+                    .expect("the marked write through the view")
+                } else {
+                    kept.written(&item, written_by(writer.clone())).await
+                };
+                assert_eq!(written.revision, item.revision + 1);
+                let row = kept.row(&binding).await;
+                assert_eq!(
+                    (row.weighing.marked_item_revision, row.marked_by.clone()),
+                    (written.revision, Some(writer.clone())),
+                    "{}, through the view {through_the_view}: the write is marked on the \
+                     started record at its revision, with its writer's name",
+                    kept.name()
+                );
+                marks.push((
+                    row.weighing.record,
+                    row.weighing.marked_item_revision - item.revision,
+                    row.marked_by,
+                ));
+            }
             assert_eq!(
-                through_the_view,
-                through_the_store,
+                marks[0],
+                marks[1],
                 "{}: the view's write leaves the record as the store's write leaves it",
-                kept.name()
-            );
-            assert_ne!(
-                through_the_view,
-                before_the_write,
-                "{}: the view's write is marked on the record",
                 kept.name()
             );
         }

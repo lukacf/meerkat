@@ -722,6 +722,13 @@ impl MobActor {
             // explicitly so no caller waits on it.
             self.abandon_member_wake(&run, mob_dsl::MemberWakeAbandonKind::Unsettled, None)
                 .await;
+            // A session the provision may have built stays with the
+            // fail-stopped mob: its listeners are not left bound with their
+            // accept held.
+            self.release_restored_member_listeners(&run.identity).await;
+            if let Some(rollback) = &rollback {
+                release_listeners_of(self.provisioner.as_ref(), &rollback.member_ref).await;
+            }
             let _ = self
                 .durable_uncertainty_fail_stop
                 .record(MobError::Internal(
@@ -1061,6 +1068,7 @@ impl MobActor {
             definition: &self.definition,
             session_service: &self.session_service,
             provisioner: &self.member_wakes.provisioner,
+            restored_listeners: None,
             active_ids: &no_active_ids,
             recorded_continuity: &continuity,
             spawn_member_customizer: &self.spawn_member_customizer,
@@ -1688,9 +1696,7 @@ impl MobActor {
         let Some(entry) = self.roster.read().await.get(identity).cloned() else {
             return;
         };
-        if let Some(comms) = self.provisioner.comms_runtime(&entry.member_ref).await {
-            comms.release_held_listeners();
-        }
+        release_listeners_of(self.provisioner.as_ref(), &entry.member_ref).await;
     }
 
     /// Waking -> Live, after readiness and topology settled (Live means
@@ -1972,6 +1978,9 @@ impl MobActor {
                                 %error,
                                 "a kept seat session's live materialization could not be released"
                             );
+                            // The session stays: its listeners are not left
+                            // bound with their accept held.
+                            release_listeners_of(provisioner.as_ref(), &rollback.member_ref).await;
                             WakeStep::RolledBack { settled: false }
                         }
                     }
@@ -1986,11 +1995,14 @@ impl MobActor {
         let identity = run.identity.clone();
         let provisioner = Arc::clone(&self.provisioner);
         self.dispatch_member_wake_step(run, fence, None, "member_wake_rollback", async move {
-            let provision = rollback.pending(&identity, provisioner);
+            let member_ref = rollback.member_ref.clone();
+            let provision = rollback.pending(&identity, Arc::clone(&provisioner));
             match provision.rollback_retaining_custody().await {
                 Ok(()) => WakeStep::RolledBack { settled: true },
                 Err(retained) => {
                     let _ = retained.abandon("member wake rollback could not settle");
+                    // The provision stays: see the kept seat session above.
+                    release_listeners_of(provisioner.as_ref(), &member_ref).await;
                     WakeStep::RolledBack { settled: false }
                 }
             }
@@ -2008,7 +2020,8 @@ impl MobActor {
         let mob_id = self.definition.id.clone();
         // Built in the task, for the reason `roll_back_member_wake` gives.
         self.actor_io_tasks.spawn(async move {
-            let provision = rollback.pending(&identity, provisioner);
+            let member_ref = rollback.member_ref.clone();
+            let provision = rollback.pending(&identity, Arc::clone(&provisioner));
             if let Err(retained) = provision.rollback_retaining_custody().await {
                 let _ = retained.abandon("member wake rollback could not settle");
                 tracing::error!(
@@ -2016,6 +2029,9 @@ impl MobActor {
                     agent_identity = %identity,
                     "a failed member wake could not roll back its provision"
                 );
+                // The provision stays: its listeners are not left bound
+                // with their accept held.
+                release_listeners_of(provisioner.as_ref(), &member_ref).await;
             }
         });
     }
@@ -2055,6 +2071,20 @@ impl MobActor {
             .ok()
             .and_then(|roster| roster.get(identity).cloned())
             .map(|entry| MemberFence::exact(&entry))
+    }
+}
+
+/// Release the listeners of the comms runtime `member_ref` names, if one is
+/// live (`CommsRuntime::release_held_listeners`; a runtime with no held
+/// listener is left as it is). A wake releases its member's listeners when
+/// its topology step has restored the member's trust rows. A wake that ends
+/// otherwise ends the session it built, and the listeners with it; where it
+/// cannot (a rollback that does not settle, a step that ended without its
+/// own result), it releases them here, so they accept as a session built
+/// without the hold does and are never left bound and not accepting.
+async fn release_listeners_of(provisioner: &dyn MobProvisioner, member_ref: &MemberRef) {
+    if let Some(comms) = provisioner.comms_runtime(member_ref).await {
+        comms.release_held_listeners();
     }
 }
 
@@ -2150,6 +2180,7 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
         definition: &definition,
         session_service: &session_service,
         provisioner: &provisioner,
+        restored_listeners: None,
         active_ids: &active_ids,
         recorded_continuity: &continuity,
         spawn_member_customizer: &spawn_member_customizer,

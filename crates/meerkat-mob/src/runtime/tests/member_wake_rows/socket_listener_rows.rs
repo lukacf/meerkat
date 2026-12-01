@@ -679,11 +679,69 @@ async fn a_message_dialed_before_a_cold_resume_restores_a_socket_member_is_taken
     fixture.finish().await;
 }
 
+/// A cold resume's guard releases the listeners it took when it is dropped,
+/// whatever ended the resume before its trust batch (a failure, or a start
+/// dropped after a restore handed its member's comms runtime over): the
+/// held listener serves the connection that waited, and is not left bound
+/// and silent. The resume makes the guard before its first restore, and
+/// every restore that provisions hands its member over (the source row
+/// below holds both).
+///
+/// RED: let the guard forget what it took. The connection that waited is
+/// never served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_cold_resume_guard_releases_the_listeners_it_took() {
+    let mut runtime = meerkat_comms::CommsRuntime::inproc_only(&format!(
+        "guarded-listener-{}",
+        Uuid::new_v4().simple()
+    ))
+    .expect("a comms runtime");
+    runtime
+        .set_listen_tcp_for_unstarted_runtime(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("configure the listener");
+    runtime
+        .hold_listener_accept_for_unstarted_runtime()
+        .expect("hold the listener's accept");
+    runtime
+        .start_listeners()
+        .await
+        .expect("the held listener is bound");
+    let address = runtime
+        .bound_tcp_listener_address()
+        .expect("the bound listener's address");
+    // The session holds its comms runtime for as long as it lives: only a
+    // release, never the end of the runtime, serves the connection below.
+    let runtime = Arc::new(runtime);
+    let guard = crate::runtime::builder::RestoredMemberListeners::default();
+    guard.hold(runtime.clone());
+
+    let mut waiting = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("a connection to the bound listener waits");
+    // One frame that is no envelope: a listener that serves it closes.
+    waiting
+        .write_all(&[0, 0, 0, 1, 0xff])
+        .await
+        .expect("write to the waiting connection");
+
+    drop(guard);
+    let mut written = Vec::new();
+    let _ = tokio::time::timeout(WAIT, waiting.read_to_end(&mut written))
+        .await
+        .expect("the released listener serves the connection that waited");
+    assert!(written.is_empty(), "nothing was written back: {written:?}");
+    drop(runtime);
+}
+
 /// The listeners of a restored member are released by the two steps that
-/// restore its trust rows and by nothing else: the wake's topology step,
-/// before it resolves the member Live, and the cold resume once its trust
-/// batch has run (or on its way out). The request to hold them is made in one
-/// place, for a cold restore only.
+/// restore its trust rows: the wake's topology step, before it resolves the
+/// member Live, and the cold resume once its trust batch has run. A restore
+/// that ends otherwise ends the session it built; the ways out that can
+/// leave the session standing release its listeners too (a wake step that
+/// ended without its own result, a wake rollback that did not settle, a cold
+/// resume that fails or is dropped after its first restore, through its
+/// guard). The request to hold them is made in one place, for a cold restore
+/// only.
 #[test]
 fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_rows() {
     use super::super::fail_stop_cause::{function_body, shipped_code};
@@ -745,17 +803,24 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
     );
 
     let wake = shipped("actor/member_wake_turn.rs");
-    let releaser = "async fn release_restored_member_listeners(";
-    let body = function_body(&wake, releaser).expect("the wake's listener release");
+    let body_of = |signature: &str| {
+        let body = function_body(&wake, signature)
+            .unwrap_or_else(|| panic!("member_wake_turn.rs has no shipped `{signature}`"));
+        &wake[body]
+    };
+    const RELEASE_OF: &str = "release_listeners_of(";
     assert!(
-        wake[body].contains(RELEASE),
-        "{releaser} releases the member's listeners"
+        body_of("async fn release_listeners_of(").contains(RELEASE),
+        "release_listeners_of releases the listeners of the runtime it is given"
     );
+    assert!(
+        body_of("async fn release_restored_member_listeners(").contains(RELEASE_OF),
+        "the wake's release goes through release_listeners_of"
+    );
+    // The wake releases when its topology step restored the trust rows,
+    // before it resolves the member Live.
     let call = "self.release_restored_member_listeners(";
-    assert_eq!(wake.matches(call).count(), 1, "the wake releases once");
-    let topology = function_body(&wake, "async fn advance_member_wake_topology(")
-        .expect("the wake's topology step");
-    let step = &wake[topology];
+    let step = body_of("async fn advance_member_wake_topology(");
     let released = step
         .find(call)
         .expect("the topology step releases the member's listeners");
@@ -766,20 +831,68 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
         released < live,
         "the listeners are released before the member is resolved Live"
     );
+    // A wake that ends without ending the session it built releases too: a
+    // step that ended without its own result, and a rollback that did not
+    // settle (the kept seat session, the awaited rollback, the detached
+    // one).
+    assert!(
+        body_of("async fn commit_member_wake_step(").contains(call),
+        "a wake step that ended without its result releases the member's listeners"
+    );
+    assert_eq!(
+        wake.matches(call).count(),
+        2,
+        "the wake releases by its member in two places"
+    );
+    assert_eq!(
+        body_of("fn roll_back_member_wake(")
+            .matches(RELEASE_OF)
+            .count(),
+        2,
+        "a wake rollback that does not settle releases the listeners it leaves"
+    );
+    assert_eq!(
+        body_of("fn roll_back_member_wake_provision(")
+            .matches(RELEASE_OF)
+            .count(),
+        1,
+        "a detached wake rollback that does not settle releases the listeners it leaves"
+    );
 
     let builder = shipped("builder.rs");
     assert!(
         builder.contains("impl Drop for RestoredMemberListeners"),
         "the cold resume's guard releases the restored members' listeners when it goes"
     );
+    // The guard exists before the first restore, every restore that
+    // provisions hands it the member's runtime, and the resume drops it
+    // after its trust batch.
     let made = builder
-        .find("RestoredMemberListeners::of(")
-        .expect("the cold resume takes the restored members' listeners");
+        .find("let held_member_listeners = RestoredMemberListeners::default();")
+        .expect("the cold resume makes its guard");
+    let restores = builder
+        .find("&restore_context,")
+        .expect("the cold resume restores its members");
     let dropped = builder
         .find("drop(held_member_listeners);")
         .expect("the cold resume releases the restored members' listeners");
     assert!(
-        made < dropped && builder[made..dropped].contains("reconcile_resume_topology("),
+        made < restores && restores < dropped,
+        "the guard is made before the restore and dropped after it"
+    );
+    assert!(
+        builder[made..restores].contains("restored_listeners: Some(&held_member_listeners)"),
+        "the restore context carries the guard"
+    );
+    assert!(
+        builder[restores..dropped].contains("reconcile_resume_topology("),
         "the cold resume releases the listeners after its trust batch"
+    );
+    assert_eq!(
+        builder
+            .matches("held.take(ctx.provisioner, &receipt.member_ref)")
+            .count(),
+        2,
+        "both restore provisions hand the guard the member's comms runtime"
     );
 }

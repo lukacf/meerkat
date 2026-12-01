@@ -229,11 +229,14 @@ a wired peer makes in between waits in the listener's queue and is served
 then: its envelope is taken and acknowledged. If the restore outlasts the
 sender's `ack_timeout_secs`, the sender reads the ordinary ambiguous delivery
 and the envelope can still be taken when the listener begins to accept, so
-reconcile before retrying, as above. A restore that fails or is stopped
-closes the listener with the session: the waiting connection is closed with
-nothing written and nothing was taken. A sender the member is not wired to
-gets the answer it always got, once its connection is served: the connection
-is closed without an acknowledgement.
+reconcile before retrying, as above. A restore that fails or is stopped ends
+the session it built and the listener with it: the waiting connection is
+closed with nothing written and nothing was taken. Where the mob cannot end
+that session (a rollback that does not settle, a step that ended without its
+own result, a start that fails after it restored the member), it releases the
+listener, which then accepts as a listener that was never held does. A sender
+the member is not wired to gets the answer it always got, once its connection
+is served: the connection is closed without an acknowledgement.
 
 External events use `session/external_event`, stdin, REST webhook, or an
 explicit plain TCP/UDS event listener. Plain listeners are separate from the

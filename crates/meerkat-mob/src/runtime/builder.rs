@@ -13472,6 +13472,12 @@ fn member_restore_reapplied<T>(
 /// left with listeners that are bound and never accept. (A member whose
 /// provision is still in flight when the resume is dropped has not been
 /// handed over.) A runtime with no held listener is left as it is.
+///
+/// The actor's rebuilds use the same guard where the step that restores a
+/// rebuilt member's trust rows is not the one that built its session: an
+/// explicit Resume holds one for its attempt and a registration reload one
+/// for its revival. Each releases it by name ([`Self::release`]) once the
+/// rows are in, and drops it on every other way out.
 #[cfg(feature = "runtime-adapter")]
 #[derive(Default)]
 pub(super) struct RestoredMemberListeners(
@@ -13481,31 +13487,39 @@ pub(super) struct RestoredMemberListeners(
 #[cfg(feature = "runtime-adapter")]
 impl RestoredMemberListeners {
     /// Take the comms runtime of the member a restore just provisioned.
-    pub(super) async fn take(&self, provisioner: &MultiBackendProvisioner, member_ref: &MemberRef) {
-        if let Some(comms) = MobProvisioner::comms_runtime(provisioner, member_ref).await {
+    pub(super) async fn take(&self, provisioner: &dyn MobProvisioner, member_ref: &MemberRef) {
+        if let Some(comms) = provisioner.comms_runtime(member_ref).await {
             self.hold(comms);
         }
     }
 
-    /// Hold `comms` until this guard is dropped.
+    /// Hold `comms` until this guard is released or dropped.
     pub(super) fn hold(&self, comms: Arc<dyn meerkat_core::agent::CommsRuntime>) {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(comms);
     }
+
+    /// Release the listeners of every runtime taken so far. The guard holds
+    /// none of them afterwards and can take others.
+    pub(super) fn release(&self) {
+        let runtimes = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for comms in runtimes {
+            comms.release_held_listeners();
+        }
+    }
 }
 
 #[cfg(feature = "runtime-adapter")]
 impl Drop for RestoredMemberListeners {
     fn drop(&mut self) {
-        let runtimes = self
-            .0
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for comms in runtimes.drain(..) {
-            comms.release_held_listeners();
-        }
+        self.release();
     }
 }
 

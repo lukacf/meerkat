@@ -20137,13 +20137,34 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
         &self,
         id: &SessionId,
     ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
-        // The session's own record of its last run, from the same
-        // authoritative session the history read observes.
+        // The record is read from the committed snapshot the history read
+        // observes, and a run does not change that snapshot until its
+        // boundary commit. A record is answered only while its run is the
+        // last thing the session holds, so two reads that wait on no turn
+        // are taken BEFORE the snapshot: an answer then holds as of that
+        // moment whatever commits meanwhile.
+        //
+        // The run this service hosts for the session right now: a later run
+        // has started, whether or not it has stored anything yet.
+        let hosted_run = self.inner.live_active_run_id(id).await;
+        // A run's round commits standing ahead of the committed snapshot:
+        // something was stored after any record that snapshot holds. The
+        // tail record is in the store, so every service over it sees it.
+        let stored_after = self.provisional_tail_stands(id).await?;
         let session = self
             .load_authoritative_session_base_for_observation(id)
             .await?
             .ok_or_else(|| SessionError::NotFound { id: id.clone() })?;
-        Ok(session.no_action_record())
+        let Some(record) = session.no_action_record() else {
+            return Ok(None);
+        };
+        if stored_after {
+            return Ok(None);
+        }
+        if hosted_run.is_some_and(|run| run != record.run_id) {
+            return Ok(None);
+        }
+        Ok(Some(record))
     }
 
     async fn read_tool_application_observations(

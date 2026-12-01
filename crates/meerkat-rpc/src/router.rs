@@ -4868,10 +4868,11 @@ impl MethodRouter {
         }
     }
 
-    /// `session/no_action_record`: the record of the session's last run when
-    /// that run ended by declaring no action, or `record: null` when nothing
-    /// is on record. A mob member's session is read through its mob's
-    /// session service.
+    /// `session/no_action_record`: the session's no-action record, the id
+    /// and the reason of a run that ended by declaring no action, or
+    /// `record: null` when nothing is on record. With `run_id`, only that
+    /// run's record is answered. A mob member's session is read through its
+    /// mob's session service.
     async fn handle_session_no_action_record(
         &self,
         id: Option<crate::protocol::RpcId>,

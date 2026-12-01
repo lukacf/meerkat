@@ -8441,8 +8441,9 @@ impl Session {
         self.remove_metadata_unchecked(SESSION_NO_ACTION_RECORD_KEY);
     }
 
-    /// The record of the last run this session's transcript holds, when
-    /// that run ended by declaring no action
+    /// This document's no-action record: the id and the declared reason of
+    /// the run that ended by declaring no action, answered while that run
+    /// is the last thing this document's transcript holds
     /// ([`crate::no_action::NoActionRecord`]).
     ///
     /// `None` when nothing is on record that this document is consistent
@@ -8463,9 +8464,12 @@ impl Session {
     ///
     /// What the answer is not: it is not a statement about a run that left
     /// nothing in this document. A run that started after the record's and
-    /// saved nothing (it failed before its first save, or the process ended
-    /// first) is not in the document, and the answer still names the
-    /// earlier run. The record always names its run: compare
+    /// has saved nothing (it is still before its first save, it failed
+    /// before it, or its process ended first) is not in the document, and
+    /// the answer still names the earlier run. A session service that reads
+    /// stored documents adds what it knows beside the document
+    /// ([`crate::service::SessionService::read_no_action_record`]). The
+    /// record always names its run: compare
     /// [`crate::no_action::NoActionRecord::run_id`] with the run you ask
     /// about. Nor does a consistent record show who wrote it: the binding is
     /// an unkeyed SHA-256 over the session, the run, the reason word and the

@@ -6862,8 +6862,6 @@ async fn get_session_history(
     Ok(Json(wire))
 }
 
-/// Get the record of the session's last run when that run ended by declaring
-/// no action. `record` is `null` when nothing is on record.
 /// Query of `GET /sessions/{id}/no_action_record`.
 #[derive(Debug, Default, serde::Deserialize)]
 struct NoActionRecordQuery {
@@ -6873,6 +6871,9 @@ struct NoActionRecordQuery {
     run_id: Option<String>,
 }
 
+/// Get the session's no-action record: the id and the reason of a run that
+/// ended by declaring no action. `record` is `null` when nothing is on
+/// record; with `run_id`, only that run's record is answered.
 async fn get_session_no_action_record(
     State(state): State<AppState>,
     Path(id): Path<String>,

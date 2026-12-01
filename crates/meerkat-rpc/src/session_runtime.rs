@@ -14533,11 +14533,11 @@ impl SessionRuntime {
             .map_err(session_instruction_error_to_rpc)
     }
 
-    /// Read the record of a session's last run when that run ended by
-    /// declaring no action (`session/no_action_record`), from the session
-    /// the service holds. `Ok(None)` when nothing is on record. A staged
-    /// session is not materialized yet and has run nothing, so nothing is on
-    /// record for it.
+    /// Read a session's no-action record, the id and the reason of a run
+    /// that ended by declaring no action (`session/no_action_record`), from
+    /// the session the service holds. `Ok(None)` when nothing is on record.
+    /// A staged session is not materialized yet and has run nothing, so
+    /// nothing is on record for it.
     pub async fn read_no_action_record(
         &self,
         session_id: &SessionId,

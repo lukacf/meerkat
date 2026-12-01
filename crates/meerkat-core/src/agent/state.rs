@@ -2114,8 +2114,8 @@ where
     /// and never reaches this run's commits.
     fn begin_round_commits(&mut self, run_id: &RunId) {
         self.session.clear_run_cursor();
-        // The session's record of a declared run speaks of its last run:
-        // this run makes that one an earlier run.
+        // The session's record of a declared run is answered while that run
+        // is the last thing the session holds: this run comes after it.
         self.session.clear_no_action_record();
         let commits_enabled = self.round_commits_enabled();
         self.round_commits = RunRoundCommits {

@@ -299,7 +299,7 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
         ),
         RpcMethodDescriptor::typed(
             "session/no_action_record",
-            "Read the record of the session's last run when that run ended by declaring no action; `record` is null when nothing is on record.",
+            "Read the session's no-action record: the id and the reason of a run that ended by declaring no action. `record` is null when nothing is on record; with `run_id`, only that run's record is answered.",
             "SessionNoActionRecordParams",
             "SessionNoActionRecordResult",
         ),

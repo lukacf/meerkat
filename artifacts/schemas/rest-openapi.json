@@ -32662,7 +32662,7 @@
             "description": "Error response"
           }
         },
-        "summary": "Read the record of the session's last run when it ended by declaring no action"
+        "summary": "Read the session's no-action record: the id and the reason of a run that ended by declaring no action"
       }
     },
     "/sessions/{id}/peer-response-terminal": {

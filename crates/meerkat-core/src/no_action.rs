@@ -224,9 +224,8 @@ impl NoActionDeclaration {
     }
 }
 
-/// The record a session keeps of the last run its transcript holds, when
-/// that run ended by declaring no action: which run, and what its agent
-/// declared.
+/// The record a session keeps of ONE run that ended by declaring no action:
+/// which run, by its id, and what its agent declared.
 ///
 /// It is the one place the declaration is kept once the run is over. The
 /// run's result and its terminal events are those of any completed run and

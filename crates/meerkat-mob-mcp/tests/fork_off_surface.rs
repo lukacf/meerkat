@@ -4838,7 +4838,7 @@ async fn run_flow_to_terminal(fixture: &CouncilFixture, flow: &str) -> meerkat_m
 }
 
 /// The record the persistent session service answers for `member`'s session:
-/// the reason word of its last run's declaration, if that run declared.
+/// the reason word of the run on record, if a run ended by declaring.
 async fn recorded_reason(fixture: &CouncilFixture, member: &str) -> Option<String> {
     let session = member_session(fixture, member).await;
     meerkat_core::service::SessionService::read_no_action_record(fixture.service.as_ref(), &session)
@@ -5068,12 +5068,16 @@ async fn stored_record(
         .expect("the service reads the session's record")
 }
 
-/// The stated limit, on the hosted path. A later run that stored nothing is
-/// not in the stored document: with the later run stopped at its first
-/// model call, before any commit, a second service over the same stores (a
-/// restarted process reads no more than this) still answers the declared
-/// run's record, under THAT run's id. A reader that holds the later run's
-/// id is answered nothing for it, never the earlier run's reason.
+/// The stated limit, on the hosted path, and where it ends. A later run
+/// that stored nothing is not in the stored document. With the later run
+/// stopped at its first model call, before any commit:
+/// - the service that HOSTS the later run knows it runs and answers no
+///   record;
+/// - a second service over the same stores (a restarted process reads no
+///   more than this, and so does another process) still answers the
+///   declared run's record, under THAT run's id. A reader that holds the
+///   later run's id is answered nothing for it, never the earlier run's
+///   reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_run_that_stored_nothing_is_answered_under_the_earlier_runs_id_only() {
     const STALL_PROMPT: &str = "STALL-6R think for a long time";
@@ -5124,6 +5128,21 @@ async fn a_later_run_that_stored_nothing_is_answered_under_the_earlier_runs_id_o
     let later_run = next_run_started(&mut events).await;
     gate.wait_entered(1).await;
     assert_ne!(later_run, declared_run);
+    assert!(
+        !fixture
+            .service
+            .provisional_tail_stands(&session)
+            .await
+            .expect("the store's tail record reads"),
+        "nothing of the later run is stored"
+    );
+
+    // The service that hosts the later run knows that it runs.
+    assert_eq!(
+        stored_record(fixture.service.as_ref(), &session).await,
+        None,
+        "the hosting service answers no record while the later run runs"
+    );
 
     // What the stores hold now is what a process cut here would leave.
     let after = stored_record(fixture.reopen_session_service().as_ref(), &session).await;
@@ -5221,5 +5240,95 @@ async fn a_later_run_that_fails_terminally_before_any_commit_stores_the_removal(
         )),
         "and the failed run's prompt"
     );
+    fixture.teardown().await;
+}
+
+/// A later run that has committed a round ends the answer before its own
+/// end, for every service. The read is of the committed snapshot, which a
+/// later run does not change until its boundary commit; what says that
+/// something came after the record is the store's own tail record: the
+/// run's round commits standing ahead of that snapshot. With the later run
+/// held at its SECOND model call, after one tool round, the hosting service
+/// and a second service over the same stores (a restarted process reads no
+/// more than this) both answer no record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_run_that_committed_a_round_ends_the_answer_for_every_service() {
+    const WORK_PROMPT: &str = "WORK-8V look at the clock, then think";
+    let log = RequestLog::default();
+    let asked_again = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gate = TurnGate::new();
+    let _open_on_drop = OpenOnDrop(Arc::clone(&gate));
+    let declaring = declaring_script(log.clone(), Arc::clone(&asked_again));
+    let stalled = Arc::clone(&gate);
+    let fixture = CouncilFixture::new_runtime_backed(move |request| {
+        if last_user_text(request).contains(WORK_PROMPT) {
+            if matches!(request.messages.last(), Some(Message::ToolResults { .. })) {
+                return ScriptedTurn::Gated(Arc::clone(&stalled), "late answer".to_string());
+            }
+            return ScriptedTurn::ToolCall {
+                id: "clock-1".to_string(),
+                name: "datetime".to_string(),
+                args: json!({}),
+            };
+        }
+        declaring(request)
+    });
+    seed_declaring_member(&fixture, Vec::new()).await;
+    let session = member_session(&fixture, "worker").await;
+    let mut events = source_handle(&fixture)
+        .await
+        .subscribe_agent_events(&AgentIdentity::from("worker"))
+        .await
+        .expect("the member's event stream");
+
+    // The declared run, and its record as the hosting service answers it.
+    assert_eq!(drive_turn(&fixture, "worker", DECLARE_PROMPT).await, "");
+    let declared_run = next_run_started(&mut events).await;
+    let earlier = stored_record(fixture.service.as_ref(), &session)
+        .await
+        .expect("the hosting service answers the declared run's record");
+    assert_eq!(earlier.run_id, declared_run);
+
+    // A later run runs one tool round and stops at its second model call:
+    // the round is committed, the run's boundary is not.
+    let in_flight = source_handle(&fixture)
+        .await
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("worker"),
+            WorkSpec::new(
+                ContentInput::Text(WORK_PROMPT.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            BoundedResultSpec::new("working", 4096).expect("bounded result spec"),
+        )
+        .await
+        .expect("the later turn is admitted");
+    let later_run = next_run_started(&mut events).await;
+    gate.wait_entered(1).await;
+    assert_ne!(later_run, declared_run);
+    assert!(
+        fixture
+            .service
+            .provisional_tail_stands(&session)
+            .await
+            .expect("the store's tail record reads"),
+        "the later run's round commit stands ahead of the committed snapshot"
+    );
+
+    // A second service hosts nothing: what it knows is what the stores hold.
+    assert_eq!(
+        stored_record(fixture.reopen_session_service().as_ref(), &session).await,
+        None,
+        "a second service over the same stores answers no record: the round's commit is stored"
+    );
+    assert_eq!(
+        stored_record(fixture.service.as_ref(), &session).await,
+        None,
+        "the hosting service answers no record once the later run committed a round"
+    );
+
+    gate.open();
+    drop(in_flight);
     fixture.teardown().await;
 }

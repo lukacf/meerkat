@@ -4074,15 +4074,29 @@ pub trait SessionService: Send + Sync {
         ))
     }
 
-    /// The record of the last run the session's transcript holds, when that
-    /// run ended by declaring no action
+    /// The session's no-action record: the id and the declared reason of a
+    /// run that ended by declaring no action
     /// ([`crate::Session::no_action_record`]), read from the session this
-    /// service holds. `Ok(None)` when nothing is on record: that run did not
-    /// declare, something was saved after it, or the stored member is not
-    /// consistent with the session. The record names its run: a caller
-    /// compares it with the run it asks about. A run's result and its
-    /// terminal events carry nothing of a declaration; this read is the way
-    /// to ask. The default answers that the read is unavailable.
+    /// service holds. The record always names its run: a caller compares
+    /// [`crate::no_action::NoActionRecord::run_id`] with the run it asks
+    /// about ([`crate::no_action::NoActionRecord::for_run`]). `Ok(None)`
+    /// when nothing is on record: no run declared, something was saved
+    /// after the declared run, a later run is known to the service, or the
+    /// stored member is not consistent with the session.
+    ///
+    /// What a service knows of a later run: a service that reads a stored
+    /// document knows a later run once that run has stored anything, a
+    /// round's commit included, or once the service itself hosts it. A later
+    /// run that stored nothing and that the answering service does not host
+    /// (its process ended, it failed in a way that discards its session, or
+    /// another process hosts it and it has not committed yet) is not known
+    /// to the read, which then still answers the EARLIER run's record,
+    /// under the earlier run's id. A service that answers from the live
+    /// session's own task waits for a running turn to end.
+    ///
+    /// A run's result and its terminal events carry nothing of a
+    /// declaration; this read is the way to ask. The default answers that
+    /// the read is unavailable.
     async fn read_no_action_record(
         &self,
         _id: &SessionId,

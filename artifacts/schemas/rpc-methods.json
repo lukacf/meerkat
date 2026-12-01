@@ -197,7 +197,7 @@
       "result_type": "SessionInstructionStatusResult"
     },
     {
-      "description": "Read the record of the session's last run when that run ended by declaring no action; `record` is null when nothing is on record.",
+      "description": "Read the session's no-action record: the id and the reason of a run that ended by declaring no action. `record` is null when nothing is on record; with `run_id`, only that run's record is answered.",
       "name": "session/no_action_record",
       "params_type": "SessionNoActionRecordParams",
       "result_type": "SessionNoActionRecordResult"

@@ -1662,6 +1662,14 @@ meerkat_machine_later_runtime_internal_inputs!(
         PeerMessageInputSettled,
         PeerMarkedInputSessionEnded,
     ],
+    // An agent's declaration that it takes no action: the session's
+    // turn-state handle records it for the running turn, and takes a
+    // resumed run that had declared to its boundary without a model
+    // request.
+    RunExecutionLifecycle => [
+        DeclareNoAction,
+        ResumeDeclaredNoAction,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

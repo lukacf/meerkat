@@ -456,7 +456,7 @@ pub fn rest_path_catalog() -> Vec<RestPathDescriptor> {
             "/sessions/{id}/no_action_record",
             vec![RestOperationDescriptor::json(
                 "get",
-                "Read the record of the session's last run when it ended by declaring no action",
+                "Read the session's no-action record: the id and the reason of a run that ended by declaring no action",
                 "SessionNoActionRecordResult",
             )],
         ),

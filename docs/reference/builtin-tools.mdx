@@ -1868,19 +1868,27 @@ What a caller reads afterwards:
   JSON-RPC, `GET /sessions/{id}/no_action_record` over REST,
   `Session::no_action_record()` and `SessionService::read_no_action_record`
   in Rust. The answer is the record, or nothing (`record: null`) when
-  nothing is on record. The record is the record of ONE run and is answered
-  while that run is the last thing the session's stored transcript holds:
-  anything stored after it, a later prompt alone included, ends the answer.
+  nothing is on record. The record is the record of ONE run, always carries
+  that run's id, and is answered while that run is the last thing the
+  session holds. Anything stored after it ends the answer, a later prompt
+  alone and a later run's first committed round included, and so does a
+  later run that the answering service itself hosts, from its start.
   A caller that asks about a run gives its id (`run_id` in the request,
   `?run_id=` over REST, `no_action_record_for_run` in Rust) and is answered
   the record only if it is that run's, or compares the record's `run_id`
   itself.
-- Limit: a run that started later and stored nothing (its process ended, or
-  it failed in a way that discards its session, before its first commit) is
-  not in the stored session. The stored read then still answers the earlier
-  run's record, under the earlier run's id; a caller that asks with the
-  later run's id is answered nothing. A later run that fails terminally
-  before its first commit does store its session, with the record removed.
+- Limit: a session service that keeps sessions in a store reads the stored
+  session. It knows a later run once that run has stored something, or once
+  the service itself hosts it. A later run that has stored nothing and that
+  the answering service does not host (its process ended, it failed in a way
+  that discards its session before its first commit, or another process
+  hosts it and it has not committed yet) is not known to the read: it still
+  answers the earlier run's record, under the earlier run's id, and a caller
+  that asks with the later run's id is answered nothing. On that service, a
+  later run of a runtime-backed session (a mob member's turn is one) that
+  fails terminally before its first commit does store its session, with the
+  record removed. The in-memory session service answers the read from the
+  session's own task, so the read waits for a running turn to end.
 - The run's text is what the declaring reply itself said beside the call,
   and is empty when it said nothing.
 

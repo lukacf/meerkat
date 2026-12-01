@@ -522,7 +522,8 @@ impl MeerkatMachine {
     /// configured as zero), and a response handed to a peer in the same
     /// process waits for room in that peer's queue without a bound, so
     /// this wait need not end by itself. A mob's retirement waits here
-    /// once, for a bound of its own, before it detaches the member and
+    /// once, for a bound of its own, after it has detached the member's
+    /// ingress and before it
     /// removes it from its peers' trust; a host that retires a runtime
     /// itself and then closes its comms does the same with its own bound.
     /// It returns at once when nothing is in flight.

@@ -90,9 +90,9 @@ pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30)
 pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a retirement waits for the sends of the answers the member's
-/// session owes for ended peer inputs, in the one stage that quiesces the
-/// member's runtime right before its detach, before it detaches the member
-/// and removes it from its peers' trust. A third of a retire's budget
+/// session owes for ended peer inputs, in the one quiesce that follows the
+/// detach of the member's ingress, before it removes the member from its
+/// peers' trust. A third of a retire's budget
 /// ([`MEMBER_RETIRE_TOTAL_TIMEOUT`]): 10 of 30 seconds (3 of 10 in a test
 /// build). A retirement that is taken up again waits it once, and what
 /// follows the wait keeps the rest.

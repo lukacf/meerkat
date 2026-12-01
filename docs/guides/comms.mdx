@@ -725,18 +725,25 @@ An input that a committed round of a run had already applied is answered, as
 ends at:
 
 - a retire of its runtime, also one whose later step fails;
-- the sweep of a retired runtime's pending inputs, once its durable step has
-  succeeded and its publication has been prepared;
-- a destroy of its runtime, once every step of it has succeeded;
+- the sweep of a retired runtime's pending inputs, once its durable commit
+  has landed, also when a later step of it fails;
+- a destroy of its runtime, once its durable commit has landed, also when a
+  later step of it fails;
 - a stop of its runtime that leaves the registration standing;
 - an unregister of its registration, whose teardown stops the runtime, also
   the one the runtime starts itself when an executor reports that its session
   requires teardown and the loop exits.
 
-Each of these runs a pass that sends what is owed. The pass of a retire, of a
-stop and of an unregister runs in work the runtime owns. The pass of a
-destroy and of the sweep runs in the future that called it, once the
-publication of the inputs it ended has returned.
+Each of these runs a pass that sends what is owed, in work the runtime owns:
+a caller that goes away does not stop it. The pass of a destroy and of the
+sweep is owed where their durable commit lands and runs once. It runs when a
+step after that commit fails, when the caller is dropped while the destroy or
+the sweep is in flight or while the pass is sending, and when the destroy's
+own task ends before it answers. A pass takes its list of what is owed while
+no end of the session stands between its sweep and its commit, so it sends
+nothing for an end whose commit is still open. Where the runtime's cleanup
+runtime could not be started, the pass of a destroy, a sweep or an unregister
+runs in the future that released it, and one dropped unreleased is not run.
 
 A mob's retirement of a member ends the member's session through these, and
 so does a respawn that seats the successor on a new session: a sender reads
@@ -770,36 +777,52 @@ learned nothing about its input.
   send is not repeated. The send is cut where it stands, and the runtime
   that owed the answer does not learn whether it reached the peer. An answer
   the pass had not reached stays owed and is sent at the next end of the
-  same registration, if one comes.
+  same registration, if one comes. The wait for a change to the session that
+  is under way when the pass starts counts in the bound: a pass that waits
+  past it sends nothing and leaves everything owed as it was.
 - An input whose run failed and that went back to its lane has not ended,
   and the peer's record stands. Its delivery has no waiter left to observe a
   later end: when it ends while its session lives on, its answer is owed and
   is sent at the session's next end, if one comes. The same holds for an
   input whose run a store fence gap suspended. Its waiter was answered at the
-  suspension, and the run resumes in the same process with the peer's record
-  standing: when the input then ends while its session lives on, for one
-  because the resumed run failed, its answer is owed and is sent at the
-  session's next end, if one comes.
+  suspension, which is no end, and the run resumes in the same process with
+  the peer's record standing. A run suspended before a round of it committed
+  starts again from its inputs, and a failure of it sends the input back to
+  its lane as an ordinary run's does. A run suspended after a committed round
+  resumes from there, and when it fails its inputs end with it: the answer
+  for one the run had only staged is owed then and is sent at the session's
+  next end, if one comes, and one a committed round had applied keeps its
+  record until the session ends.
 - A session whose comms drain serves no runtime runs no pass.
-- A stop whose cleanup fails runs no pass: what is still owed then is sent at
-  a retry of the stop or at the registration's next end, if one comes. An
-  unregister that fails after it has stopped the session's comms drain has no
-  runtime left to send through, also at its retry.
-- A sweep of a retired runtime whose durable step fails or ends before it
-  answers, or whose publication cannot be prepared, runs no pass: what is
-  owed then is sent at the registration's next end, if one comes. A sweep
-  that is refused before it starts (the runtime is not retired, its
-  registration is gone, or the session is degraded) ends no input and runs no
-  pass.
-- A destroy whose step fails after its durable commit (the archival of the
-  inputs it ended fails, the session's own transition is not applied, or the
-  publication of those inputs cannot be prepared or fails), or whose task
-  ends before it answers, runs no pass: what is owed then stays owed, unsent,
-  unless a later end of the same registration runs its pass.
-- A destroy or a sweep of a retired runtime whose calling future is dropped
-  before the pass leaves what it ended committed and runs no pass: what is
-  owed then stays owed, unsent, unless a later end of the same registration
-  runs its pass.
+- A stop or an unregister that fails still runs its pass. The stop's cleanup
+  runs it whatever the cleanup answered. An unregister that fails after it
+  has stopped the session's comms drain starts its own as it fails, through
+  the runtime that drain served; a retry of that unregister finds the
+  drain's slot empty and sends nothing.
+- An end whose durable commit does not land sends nothing for the inputs it
+  would have ended: the store holds them as they were, and a registration
+  loaded from it may still run them. A destroy or a sweep of a retired
+  runtime runs no pass then. A stop or an unregister runs one, and on a
+  session that commits to a store the registration, which then needs a
+  durability reload, refuses its claims. A sweep that is refused before it
+  starts (the runtime is not retired, its registration is gone, or the
+  session is degraded) ends no input and runs no pass.
+- An end whose step fails after its durable commit (the archival of the
+  inputs it ended fails; for a destroy or a sweep also when the session's own
+  transition is not applied, or the publication of those inputs cannot be
+  prepared or fails) has failed, and its pass still runs. Where the archival
+  failed, a session that commits to a store needs a durability reload; having
+  degraded only after a committed end, it still applies the claim of an
+  answer it owes, and no other input, so the pass sends. An answer that pass
+  does not send (its transport refuses it, or the pass's bound is reached
+  first, which its wait for a change to the session that is under way counts
+  in) is discarded with the registration at the reload: no store holds
+  which answers were sent, so the registration loaded in its place cannot owe
+  them again. Where a commit of an unregister after its sweep's commit does
+  not land, the session needs an ordinary durability reload, since a commit
+  of its own is missing: it refuses the pass's claims, nothing is sent though
+  the end is in the store, and the answers are discarded with the
+  registration at the reload.
 - An archive of a session that has no registration in the process retires a
   registration loaded from the store for the archive. It holds no record of
   the peers the session's inputs came from, and it is removed again before

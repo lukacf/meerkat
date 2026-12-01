@@ -7,7 +7,7 @@ const { randomUUID } = require("node:crypto");
 const { chromium } = require("playwright");
 const { startFixture, eventually, rpc } = require("../acceptance-runtime.cjs");
 const { startScopeProxy } = require("../recovery-scope-proxy.cjs");
-const { assertScopeCancellation, heldReadsOfLastStart } = require("../recovery-scope-oracle.cjs");
+const { assertScopeCancellation, heldReadsBeforeSwitch, heldReadsOfLastStart, liveHeldReads } = require("../recovery-scope-oracle.cjs");
 const { browserFailureMonitor } = require("./browser-failure-monitor.cjs");
 
 const evidence = process.env.META_BROWSER_EVIDENCE || path.join(__dirname, "../../output/playwright/console-acceptance");
@@ -135,20 +135,18 @@ async function scopeCancellation(host, phase) {
       proxy.disconnect("scope-a");
       await eventually(() => proxy.observations.some(item => item.scope === "scope-a" && item.path.startsWith("/console/timeline/stream") && item.status === 409), "actual old owner returns expired replay");
     }
-    // Wait for the active seed/repair, ignoring initial stock requests which
-    // were already cancelled by its experience-derived scope initialization.
-    const active = await eventually(() => {
-      const items = proxy.held.filter(item => !item.observation.abortedAt);
-      return items.length ? items : null;
-    }, `real ${phase} response held before authority switch`);
-    if (host === "stock") await page.locator('.agent[role="button"], .cc-sidebar-row').filter({ hasText: /router/i }).first().waitFor();
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    const held = active.filter(item => !item.observation.abortedAt);
-    assert(held.length, "the held old request is still live immediately before the switch");
+    const held = await heldReadsBeforeSwitch({ held: proxy.held, phase, wait: eventually, settle: async () => {
+      if (host === "stock") await page.locator('.agent[role="button"], .cc-sidebar-row').filter({ hasText: /router/i }).first().waitFor();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    } });
     const switchedAt = proxy.now();
     await monitor.during(page, "explicit host authority switch", async () => {
       await page.getByRole("button", { name: "Change host scope", exact: true }).click();
       await eventually(() => held.every(item => item.observation.abortedAt >= switchedAt), "scope switch aborts every held old history socket");
+      // The list above was taken before the switch. A read that came to be
+      // held after that is in the proxy's own list only; the switch cancels
+      // it as well.
+      await eventually(() => liveHeldReads({ held: proxy.held, scope: "scope-a" }).length === 0, "scope switch leaves no held old history socket live");
       await page.locator('[data-testid="console-transport-status"][data-phase="live"]').waitFor();
       await openConversation(page, host);
       await transcript(page, host).getByText(`${replacementMarker} 3.`, { exact: true }).waitFor();
@@ -158,7 +156,7 @@ async function scopeCancellation(host, phase) {
     result = {
       phase, host, authorityEvidence: "two isolated real runtime owners; no server-authenticated principal-change claim",
       oldScope: "scope-a", replacementScope: "scope-b", switchedAt, oldMarker, replacementMarker,
-      held: held.map(item => item.observation), observations: proxy.observations,
+      held: held.map(item => item.observation), everyHeld: proxy.held.map(item => item.observation), observations: proxy.observations,
       replacementFrames: (await timeline(owners["scope-b"])).frames,
       prebrowserReplacementCursor: replacementHistory.latest_cursor,
       transcript: await transcript(page, host).innerText(),

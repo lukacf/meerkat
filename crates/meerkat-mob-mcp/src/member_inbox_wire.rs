@@ -79,9 +79,10 @@ pub fn member_inbox_result(
 /// absent list is not an empty one. An empty list says senders were looked
 /// for and none was seen.
 ///
-/// A sender's count for a part is said in that part's own state: a number
-/// only where the part was observed, the part's cause where it was not
-/// read, hidden where it is hidden. An unread part is never counted as 0.
+/// A sender's count for a part is written in the state the read says it
+/// in: a number only where the part was observed, the part's cause where it
+/// was not read, hidden where it is hidden. An unread part is never counted
+/// as 0.
 fn senders(read: &MemberInboxRead) -> Option<Vec<WireMemberInboxSenderCounts>> {
     if !(is_observed(&read.arriving) || is_observed(&read.waiting) || is_observed(&read.running)) {
         return None;
@@ -91,9 +92,9 @@ fn senders(read: &MemberInboxRead) -> Option<Vec<WireMemberInboxSenderCounts>> {
             .iter()
             .map(|counts| WireMemberInboxSenderCounts {
                 from: sender(Some(&counts.sender)),
-                queued: count_part(&counted_in(&read.arriving, counts.arriving)),
-                waiting: count_part(&counted_in(&read.waiting, counts.waiting)),
-                running: count_part(&counted_in(&read.running, counts.running)),
+                queued: count_part(&counts.arriving),
+                waiting: count_part(&counts.waiting),
+                running: count_part(&counts.running),
                 delivered_kept: count_part(&counts.delivered_kept),
             })
             .collect(),
@@ -102,21 +103,6 @@ fn senders(read: &MemberInboxRead) -> Option<Vec<WireMemberInboxSenderCounts>> {
 
 fn is_observed<T>(part: &Observed<T, MemberInboxUnread>) -> bool {
     matches!(part, Observed::Observed { .. })
-}
-
-/// A sender's tally for a part, in the state of that part: the number where
-/// the part was observed, and the part's own state, without a number, where
-/// it was not. The tally of an unread part is 0 because nothing was counted;
-/// that 0 is dropped here.
-fn counted_in<T>(
-    part: &Observed<T, MemberInboxUnread>,
-    tally: usize,
-) -> Observed<usize, MemberInboxUnread> {
-    match part {
-        Observed::Observed { .. } => Observed::Observed { value: tally },
-        Observed::NotObserved { cause } => Observed::NotObserved { cause: *cause },
-        Observed::Hidden => Observed::Hidden,
-    }
 }
 
 fn count_part(count: &Observed<usize, MemberInboxUnread>) -> WireMemberInboxCountPart {
@@ -272,8 +258,6 @@ fn delivered_row(row: &MemberInboxDelivered) -> Result<WireMemberInboxDeliveredR
 mod tests {
     use super::*;
 
-    type Rows = Observed<Vec<u8>, MemberInboxUnread>;
-
     fn written(count: &Observed<usize, MemberInboxUnread>) -> serde_json::Value {
         match serde_json::to_value(count_part(count)) {
             Ok(value) => value,
@@ -281,48 +265,19 @@ mod tests {
         }
     }
 
-    /// A sender's count is a number only for a part that was observed. For
-    /// a part that was not read it is that part's cause, for a hidden part
-    /// it is hidden, and in neither does the answer hold a number: the
-    /// tally a sender has for an unread part is 0 because nothing was
-    /// counted, and that 0 is never said.
+    /// A sender's count is written in the state the read says it in: a
+    /// number only where it was observed (a zero included), the cause where
+    /// the part was not read, hidden where it is hidden. Neither of the two
+    /// other states holds a number.
     #[test]
-    fn a_senders_count_takes_its_parts_state_and_an_unread_part_gives_no_number() {
-        let observed: Rows = Observed::Observed { value: vec![1] };
-        let unread: Rows = Observed::NotObserved {
-            cause: MemberInboxUnread::NoRuntimeAdapter,
-        };
-        let hidden: Rows = Observed::Hidden;
-
-        assert_eq!(
-            written(&counted_in(&observed, 3)),
-            serde_json::json!({"state": "observed", "value": 3})
-        );
-        // An observed part in which the sender has nothing: a said zero.
-        assert_eq!(
-            written(&counted_in(&observed, 0)),
-            serde_json::json!({"state": "observed", "value": 0})
-        );
-        for tally in [0, 3] {
-            assert_eq!(
-                written(&counted_in(&unread, tally)),
-                serde_json::json!({"state": "not_observed", "cause": "no_runtime_adapter"}),
-                "an unread part gives no number, whatever the tally holds"
-            );
-            assert_eq!(
-                written(&counted_in(&hidden, tally)),
-                serde_json::json!({"state": "hidden"}),
-                "a hidden part gives no number, whatever the tally holds"
-            );
-        }
-    }
-
-    /// A count the read itself says in a state is written in that state.
-    #[test]
-    fn a_count_said_in_a_state_is_written_in_that_state() {
+    fn a_senders_count_is_written_in_its_state_and_an_unread_one_gives_no_number() {
         assert_eq!(
             written(&Observed::Observed { value: 2 }),
             serde_json::json!({"state": "observed", "value": 2})
+        );
+        assert_eq!(
+            written(&Observed::Observed { value: 0 }),
+            serde_json::json!({"state": "observed", "value": 0})
         );
         assert_eq!(
             written(&Observed::NotObserved {

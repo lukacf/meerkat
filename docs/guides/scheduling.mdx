@@ -523,6 +523,9 @@ back to the schedule, and the schedule's `superseded_ack_ids` lists the
 occurrences the latest revise or delete superseded; the next revise or delete
 replaces the list. A delivery that finishes after its occurrence was
 superseded is recorded on that occurrence and leaves the schedule as it is.
+Binding the session a schedule created into its target does not move the
+revision: the first session a `materialize_on_demand_session` target creates
+is recorded in the stored target at the revision the schedule has.
 
 Use `schedule/occurrences` or `GET /schedules/{id}/occurrences` to inspect what actually fired and why.
 

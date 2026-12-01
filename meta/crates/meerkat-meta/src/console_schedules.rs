@@ -1240,8 +1240,10 @@ impl ConsoleScheduleToolGate {
 }
 
 /// Whether `told`, a member of a receipt's target, is the member `stored`
-/// of the stored target: the same value, or the head a receipt cuts a long
-/// id to (its first characters, then `...`).
+/// of the stored target: the same value, or a head of the stored string
+/// followed by `...`, which is the form in which the schedule tools cut a
+/// long id. The head's length is not asked: whatever it is, it names
+/// nothing the stored member does not hold.
 fn is_the_stored_member(stored: &Value, told: &Value) -> bool {
     if stored == told {
         return true;
@@ -2275,6 +2277,20 @@ mod tests {
              answered without it: {more}"
         );
 
+        // Three dots after text the stored id does not start with: that is
+        // no head of the stored id.
+        let other_head = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!({ "target_kind": "host_runnable", "runnable": "weekly..." })),
+        )
+        .await;
+        assert!(
+            other_head.get("target").is_none(),
+            "a receipt whose target names the head of another id is answered without it: \
+             {other_head}"
+        );
+
         // A target that is no object names nothing the gate can compare.
         let shapeless = answered_through_the_gate(
             &service,
@@ -2285,6 +2301,53 @@ mod tests {
         assert!(
             shapeless.get("target").is_none(),
             "a receipt whose target is no object is answered without it: {shapeless}"
+        );
+    }
+
+    /// A LONG ID'S CUT HEAD IS STILL THE STORED TARGET'S. The schedule tools
+    /// cut an id in a receipt's target to its first characters followed by
+    /// three dots. Through the gate over the real tools, a schedule whose
+    /// target names an id longer than the cut keeps its target in the
+    /// receipt: the gate takes the cut head as the stored id's. If the tools
+    /// ever cut an id in another form, this fails, where the gate would
+    /// otherwise only stop naming such targets.
+    #[tokio::test]
+    async fn a_receipt_keeps_a_target_whose_long_id_the_tools_cut() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let gate = ConsoleScheduleToolGate::new(
+            Arc::new(ScheduleToolDispatcher::new(service.clone())),
+            service.clone(),
+        );
+        let long = "r".repeat(240);
+        let create = raw(&json!({
+            "trigger": serde_json::to_value(every_hour()).unwrap(),
+            "target": { "target_kind": "host_runnable", "runnable": long },
+        }));
+        let outcome = gate
+            .dispatch(call("meerkat_schedule_create", &create))
+            .await
+            .expect("the create is taken");
+        assert!(
+            !outcome.result.is_error,
+            "{}",
+            outcome.result.text_content()
+        );
+        let receipt: Value = serde_json::from_str(&outcome.result.text_content()).unwrap();
+        let told = receipt["target"]["runnable"]
+            .as_str()
+            .expect("the receipt names the runnable its target holds");
+        let head = told
+            .strip_suffix("...")
+            .expect("the tools cut a long id to a head followed by three dots");
+        assert!(
+            head.len() < long.len() && long.starts_with(head),
+            "the receipt names a head of the stored id: {told}"
+        );
+        let stored = service.list().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&stored[0].target).unwrap()["runnable"],
+            json!(long),
+            "the schedule holds the whole id"
         );
     }
 

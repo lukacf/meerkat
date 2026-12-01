@@ -1876,11 +1876,13 @@ run_machine_verify() {
 # stays one, and if its first hosted run passes 720 s the seeded defects are
 # cut over two shards; that run replaces the estimate;
 # audits-az = the peer message supersede audit with --mutants, alone:
-# thirty-nine TLC runs, 358-363 s locally with 8 TLC workers on a loaded
+# thirty-nine TLC runs, 358-423 s locally with 8 TLC workers on a loaded
 # host. It has not run on a hosted runner. An estimate, not a measurement:
-# about 395-670 s at that 1.1-1.85x. If its first hosted run passes 720 s
-# the seeded defects move to a shard of their own; that run replaces the
-# estimate;
+# about 395-785 s at that 1.1-1.85x. The top of that range is above the
+# 720 s a shard is sized to; they are short runs, none near the 900 s
+# per-run cap: the shard stays one, and if its first hosted run passes
+# 720 s the seeded defects move to a shard of their own; that run replaces
+# the estimate;
 # audits-ba = the durable in-turn steer audit's safety run that admits the
 # late input as a Prompt, with that kind's join run (--part safety-a), alone:
 # 621198 distinct states (8.2 million generated), 112-130 s locally with 8 TLC

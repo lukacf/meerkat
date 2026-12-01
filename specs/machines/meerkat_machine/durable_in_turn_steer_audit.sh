@@ -36,6 +36,11 @@
 # apart from the flag, the states of a behaviour that admitted it under the
 # last kind every time, and each run of a pair holds every such state for
 # its value of the flag.
+# That is a claim about states, and it covers what these runs check: state
+# invariants. A step that admits the late input again under a kind of the
+# other group leaves one run's states for the other's, and neither run
+# takes it, so the pair would not cover an action property; the script
+# fails if the audit's config names a property.
 # DURABLE_STEER_AUDIT_ALL_KINDS=0 makes one safety run for a Prompt alone (by
 # hand), and only when the kind is written into the flag and the execution
 # kind alone: on today's model the plan's two updates read it too, so that
@@ -302,6 +307,12 @@ elif [[ "${recovery_scene}" != "true" ]]; then
     exit 1
   fi
   require_flag_unread "the runs made per group of kinds no longer reach together what one run over every content kind reaches (make each of them one run again)"
+  # The pair covers states: a step between the two groups' states is in
+  # neither run, so the config may name invariants only.
+  if grep -q -E '^(PROPERTY|PROPERTIES)( |$)' "${audit_cfg}"; then
+    echo "error: the audit's config names a property; the runs made per group of kinds cover state invariants only (a step that admits the late input again under a kind of the other group is in neither run): make each of them one run again, or show that the property holds across such a step" >&2
+    exit 1
+  fi
 fi
 
 workers="${TLC_WORKERS:-auto}"

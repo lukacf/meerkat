@@ -5022,7 +5022,7 @@ async fn the_status_tool_says_what_its_preview_is_beside_a_turn_that_declared_no
     let description = tools
         .iter()
         .find(|tool| tool.name.as_str() == "mob_check_member")
-        .map(|tool| tool.description.to_string())
+        .map(|tool| tool.description.clone())
         .expect("the surface lists mob_check_member");
     for said in [
         "most recent assistant text",

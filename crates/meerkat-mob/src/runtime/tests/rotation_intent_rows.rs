@@ -2599,3 +2599,105 @@ async fn open_rotation_fixture_with_storage(
         .expect("create the fixture mob");
     (handle, service, storage)
 }
+
+/// A respawn with a successor spec takes no identity entry claim from the
+/// spec: a worker's successor is a worker. Two plain workers are respawned
+/// with a successor spec, one that asks nothing and one that asks the
+/// created claim (`SpawnMemberSpec::with_created_custody`). The row prints,
+/// for each, what the respawn answered, whether the member is seated after
+/// it and the continuity intent of its successor's spawned row, and
+/// requires the two alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_respawn_with_a_successor_spec_takes_no_created_claim_from_the_spec() {
+    /// The continuity intent of the last spawned row of `name`.
+    fn successor_intent(journal: &[MobEvent], name: &str) -> String {
+        journal
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                MobEventKind::MemberSpawned(spawned) if spawned.agent_identity.as_str() == name => {
+                    Some(format!("{:?}", spawned.continuity_intent))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| "no spawned row".to_string())
+    }
+    /// How many spawned rows the journal holds for `name`.
+    fn spawned_rows(journal: &[MobEvent], name: &str) -> usize {
+        journal
+            .iter()
+            .filter(|event| {
+                matches!(
+                    &event.kind,
+                    MobEventKind::MemberSpawned(spawned) if spawned.agent_identity.as_str() == name
+                )
+            })
+            .count()
+    }
+    let mob = RotationMob::new("respawn-created-claim").await;
+    for name in ["plain", "claiming"] {
+        tokio::time::timeout(STEP, mob.handle.spawn_spec(worker_spec(name)))
+            .await
+            .expect("the spawn answers")
+            .expect("a plain worker is placed");
+    }
+    let first_intent = successor_intent(&mob.journal().await, "claiming");
+
+    let plain = tokio::time::timeout(
+        STEP,
+        mob.handle.respawn_with_successor_spec(worker_spec("plain")),
+    )
+    .await
+    .expect("the respawn answers");
+    let plain_ok = plain.is_ok();
+    let plain = plain.map_or_else(|error| format!("refused ({error:?})"), |_| "ok".to_string());
+    let claiming = tokio::time::timeout(
+        STEP,
+        mob.handle
+            .respawn_with_successor_spec(worker_spec("claiming").with_created_custody(true)),
+    )
+    .await
+    .expect("the respawn with the created claim answers");
+    let claiming_ok = claiming.is_ok();
+    let claiming =
+        claiming.map_or_else(|error| format!("refused ({error:?})"), |_| "ok".to_string());
+
+    let journal = mob.journal().await;
+    let seated = |name: &str| {
+        let handle = mob.handle.clone();
+        let identity = id(name);
+        async move {
+            handle
+                .get_member(&identity)
+                .await
+                .expect("roster read")
+                .is_some()
+        }
+    };
+    let plain_seated = seated("plain").await;
+    let claiming_seated = seated("claiming").await;
+    let plain_intent = successor_intent(&journal, "plain");
+    let claiming_intent = successor_intent(&journal, "claiming");
+    let plain_rows = spawned_rows(&journal, "plain");
+    let claiming_rows = spawned_rows(&journal, "claiming");
+    println!(
+        "RESPAWN WITH A SUCCESSOR SPEC | the first life's continuity intent: {first_intent} | \
+         without a claim: {plain}, seated after={plain_seated}, spawned rows={plain_rows}, the \
+         successor's continuity intent: {plain_intent} | with the created claim: {claiming}, \
+         seated after={claiming_seated}, spawned rows={claiming_rows}, the successor's \
+         continuity intent: {claiming_intent}"
+    );
+    assert!(
+        plain_ok && plain_seated && plain_rows == 2,
+        "a respawn with a successor spec that asks nothing places the successor: {plain}"
+    );
+    assert!(
+        claiming_ok && claiming_seated && claiming_rows == 2,
+        "a respawn with a successor spec that asks the created claim places the successor as \
+         one that asks nothing does: {claiming}"
+    );
+    assert_eq!(
+        claiming_intent, plain_intent,
+        "the successor's continuity intent is what its profile gives, with or without the claim"
+    );
+}

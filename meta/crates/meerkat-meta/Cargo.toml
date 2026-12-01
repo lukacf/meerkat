@@ -354,7 +354,7 @@ extension-state = ["dep:meta-extension-state"]
 # tests.
 announcement-test-faults = []
 integration-real-tests = []
-# Public OpenAI Live (`gpt-live-1`) execution path: the neutral GPT Live
+# Public OpenAI Live (`gpt-live-1.1`) execution path: the neutral GPT Live
 # runtime machinery (WebRTC answer transport, mob live bridge, Mob MCP live
 # delegation coordinator, strict pending/active channel custody) plus the
 # `runtime_options.openai_live` host registration. Admission is the released

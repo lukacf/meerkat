@@ -10,6 +10,60 @@ use crate::tokio;
 use meerkat_core::{LiveAppendDeliveryOutcome, LiveChannelId, SessionId};
 use sha2::{Digest, Sha256};
 
+/// The six companion maps of the generated context outbox, as one proposal
+/// of what a settlement edge retains.
+struct RetainedLiveContextOutbox {
+    sessions: std::collections::BTreeMap<String, String>,
+    cursors: std::collections::BTreeMap<String, u64>,
+    digests: std::collections::BTreeMap<String, String>,
+    commits: std::collections::BTreeMap<String, String>,
+    dispositions: std::collections::BTreeMap<String, dsl::LiveContextRowDisposition>,
+    append_by_cursor: std::collections::BTreeMap<u64, String>,
+}
+
+impl RetainedLiveContextOutbox {
+    /// Every companion value of the appends `cursors` keeps.
+    fn retaining(
+        state: &dsl::MeerkatMachineState,
+        cursors: std::collections::BTreeMap<String, u64>,
+    ) -> Self {
+        let mut sessions = state.live_context_queued_session_by_append.clone();
+        sessions.retain(|append, _| cursors.contains_key(append));
+        let mut digests = state.live_context_queued_digest_by_append.clone();
+        digests.retain(|append, _| cursors.contains_key(append));
+        let mut commits = state.live_context_queued_commit_token_by_append.clone();
+        commits.retain(|append, _| cursors.contains_key(append));
+        let mut dispositions = state.live_context_queued_disposition_by_append.clone();
+        dispositions.retain(|append, _| cursors.contains_key(append));
+        let mut append_by_cursor = state.live_context_queued_append_by_cursor.clone();
+        append_by_cursor.retain(|_, append| cursors.contains_key(append));
+        Self {
+            sessions,
+            cursors,
+            digests,
+            commits,
+            dispositions,
+            append_by_cursor,
+        }
+    }
+}
+
+/// Whether `channel` holds a failed bootstrap whose reserved history prefix
+/// the context cursor has not crossed: the state `ForgoLiveContextBootstrap`
+/// settles. An empty prefix has nothing to cross.
+pub(super) fn live_context_bootstrap_prefix_is_uncrossed(
+    state: &dsl::MeerkatMachineState,
+    channel: &str,
+) -> bool {
+    state.live_context_preparation_phase_by_channel.get(channel)
+        == Some(&dsl::LiveContextPreparationPhase::Failed)
+        && state.live_context_cursor_by_channel.get(channel) == Some(&0)
+        && state
+            .live_context_reserved_cursor_by_channel
+            .get(channel)
+            .is_some_and(|reserved| *reserved > 0)
+}
+
 impl MeerkatMachine {
     /// Atomically stage empty media and reserve its captured prefix against
     /// concurrent commit projection. This lock ends before any provider I/O.
@@ -57,8 +111,11 @@ impl MeerkatMachine {
     }
 
     /// Join the generated bootstrap barrier before publishing a delegation
-    /// result: the summary's provider acknowledgement. Strict channels have no
-    /// bootstrap barrier.
+    /// result: the summary's settlement, which is its provider
+    /// acknowledgement or a failed preparation. A failure is terminal for
+    /// the channel's one lease, so no summary will arrive for a result to
+    /// follow: the result is released, and the call goes on without the
+    /// history summary. Strict channels have no bootstrap barrier.
     ///
     /// Queued context rows are drained (requested on the channel's owned drain
     /// worker) but never joined here: a replay waits for a provider turn
@@ -124,11 +181,6 @@ impl MeerkatMachine {
                 })?;
             match readiness {
                 dsl::LiveContextDeliveryReadiness::Ready => return Ok(()),
-                dsl::LiveContextDeliveryReadiness::Failed => {
-                    return Err(RuntimeDriverError::ValidationFailed {
-                        reason: "bootstrap delivery barrier failed".into(),
-                    });
-                }
                 dsl::LiveContextDeliveryReadiness::Revoked => {
                     return Err(RuntimeDriverError::LiveContextBarrierRevoked {
                         session_id: session_id.to_string(),
@@ -362,7 +414,109 @@ impl MeerkatMachine {
         .await
         .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })?;
         lease.cancellation.cancel();
+        // The failure settles the bootstrap: rows queued behind it are owed
+        // now. The drain forgoes the reserved prefix first
+        // (`forgo_failed_live_context_bootstrap`).
+        drop(self.request_live_context_drain(lease.session_id(), lease.channel_id()));
         Ok(())
+    }
+
+    /// The queued outbox without the session's rows at or below
+    /// `reserved_cursor`: the complement the generated settlement edges
+    /// (`ResolveLiveContextBootstrapAppend` delivered,
+    /// `ForgoLiveContextBootstrap`) validate exactly. A proposal, not
+    /// deletion authority.
+    fn live_context_outbox_above_reserved_prefix(
+        state: &dsl::MeerkatMachineState,
+        session_key: &str,
+        reserved_cursor: u64,
+    ) -> RetainedLiveContextOutbox {
+        let mut cursors = state.live_context_queued_cursor_by_append.clone();
+        cursors.retain(|append, cursor| {
+            state
+                .live_context_queued_session_by_append
+                .get(append)
+                .map(String::as_str)
+                != Some(session_key)
+                || *cursor > reserved_cursor
+        });
+        RetainedLiveContextOutbox::retaining(state, cursors)
+    }
+
+    /// Cross the reserved history prefix of a failed bootstrap
+    /// (`ForgoLiveContextBootstrap`), so the rows queued during the call are
+    /// delivered without the summary. Called by the channel's drain, the one
+    /// place that runs whether the preparation failed before or after the
+    /// channel became active. Returns whether the prefix was crossed here;
+    /// `false` when there is nothing to cross (not failed, already crossed,
+    /// an empty prefix, or a channel that no longer takes context).
+    pub(super) async fn forgo_failed_live_context_bootstrap(
+        &self,
+        session_id: &SessionId,
+        channel_id: &LiveChannelId,
+    ) -> Result<bool, RuntimeDriverError> {
+        let mutation_guard = self
+            .lock_current_durability_ready_session_mutation_gate(session_id)
+            .await?;
+        let state = self.session_dsl_state(session_id).await.map_err(|reason| {
+            RuntimeDriverError::ValidationFailed {
+                reason: reason.to_string(),
+            }
+        })?;
+        let channel = channel_id.as_str();
+        if !live_context_bootstrap_prefix_is_uncrossed(&state, channel)
+            || state.live_revoked_execution_channels.contains(channel)
+        {
+            return Ok(false);
+        }
+        let (Some(lease_id), Some(reserved_cursor)) = (
+            state.live_context_preparation_lease_by_channel.get(channel),
+            state
+                .live_context_reserved_cursor_by_channel
+                .get(channel)
+                .copied(),
+        ) else {
+            return Err(RuntimeDriverError::Internal(
+                "failed bootstrap has no generated lease or reserved cursor".into(),
+            ));
+        };
+        let session_key = session_id.to_string();
+        let retained =
+            Self::live_context_outbox_above_reserved_prefix(&state, &session_key, reserved_cursor);
+        // The edge has no effect to read back: an accepted transition is the
+        // receipt, since its guards pin the lease, the reserved cursor and
+        // the exact complement.
+        self.apply_session_dsl_input(
+            session_id,
+            dsl::MeerkatMachineInput::ForgoLiveContextBootstrap {
+                session_id: session_key,
+                channel_id: channel.to_string(),
+                lease_id: lease_id.clone(),
+                reserved_cursor,
+                retained_sessions: retained.sessions,
+                retained_cursors: retained.cursors,
+                retained_digests: retained.digests,
+                retained_commits: retained.commits,
+                retained_dispositions: retained.dispositions,
+                retained_append_by_cursor: retained.append_by_cursor,
+            },
+            "ForgoLiveContextBootstrap",
+        )
+        .await
+        .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })?;
+        self.shared
+            .live_context_queued_rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(session, cursor), _| session != session_id || *cursor > reserved_cursor);
+        drop(mutation_guard);
+        tracing::warn!(
+            %session_id,
+            %channel_id,
+            reserved_cursor,
+            "live channel continues without its history summary: the failed bootstrap's reserved prefix was forgone"
+        );
+        Ok(true)
     }
 
     pub async fn live_context_preparation_status(
@@ -453,23 +607,20 @@ impl MeerkatMachine {
         let session_key = lease.session_id.to_string();
         // These are proposals, not deletion authority: the generated ACK
         // transition validates the exact complement and every companion value.
-        let mut retained_cursors = state.live_context_queued_cursor_by_append.clone();
-        if outcome == LiveAppendDeliveryOutcome::Acknowledged {
-            retained_cursors.retain(|append, cursor| {
-                state.live_context_queued_session_by_append.get(append) != Some(&session_key)
-                    || *cursor > lease.reserved_cursor
-            });
-        }
-        let mut retained_sessions = state.live_context_queued_session_by_append.clone();
-        retained_sessions.retain(|append, _| retained_cursors.contains_key(append));
-        let mut retained_digests = state.live_context_queued_digest_by_append.clone();
-        retained_digests.retain(|append, _| retained_cursors.contains_key(append));
-        let mut retained_commits = state.live_context_queued_commit_token_by_append.clone();
-        retained_commits.retain(|append, _| retained_cursors.contains_key(append));
-        let mut retained_dispositions = state.live_context_queued_disposition_by_append.clone();
-        retained_dispositions.retain(|append, _| retained_cursors.contains_key(append));
-        let mut retained_append_by_cursor = state.live_context_queued_append_by_cursor.clone();
-        retained_append_by_cursor.retain(|_, append| retained_cursors.contains_key(append));
+        // A resolution that is not an acknowledgement keeps the whole outbox;
+        // the prefix it leaves uncrossed is forgone by the drain.
+        let retained = if outcome == LiveAppendDeliveryOutcome::Acknowledged {
+            Self::live_context_outbox_above_reserved_prefix(
+                &state,
+                &session_key,
+                lease.reserved_cursor,
+            )
+        } else {
+            RetainedLiveContextOutbox::retaining(
+                &state,
+                state.live_context_queued_cursor_by_append.clone(),
+            )
+        };
         self.apply_session_dsl_input(
             lease.session_id(),
             dsl::MeerkatMachineInput::ResolveLiveContextBootstrapAppend {
@@ -480,12 +631,12 @@ impl MeerkatMachine {
                 content_digest: authority.content_digest.clone(),
                 reserved_cursor: lease.reserved_cursor,
                 observation,
-                retained_sessions,
-                retained_cursors,
-                retained_digests,
-                retained_commits,
-                retained_dispositions,
-                retained_append_by_cursor,
+                retained_sessions: retained.sessions,
+                retained_cursors: retained.cursors,
+                retained_digests: retained.digests,
+                retained_commits: retained.commits,
+                retained_dispositions: retained.dispositions,
+                retained_append_by_cursor: retained.append_by_cursor,
             },
             "ResolveLiveContextBootstrapAppend",
         )
@@ -499,9 +650,12 @@ impl MeerkatMachine {
                 .retain(|(session, cursor), _| {
                     session != lease.session_id() || *cursor > lease.reserved_cursor
                 });
-            drop(mutation_guard);
-            self.request_live_context_drain(lease.session_id(), lease.channel_id());
         }
+        drop(mutation_guard);
+        // Either resolution settles the bootstrap, so the rows queued behind
+        // it are owed now: after an acknowledgement at once, after a failed
+        // resolution once the drain has forgone the reserved prefix.
+        self.request_live_context_drain(lease.session_id(), lease.channel_id());
         Ok(())
     }
 

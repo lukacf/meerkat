@@ -318,13 +318,18 @@ pub enum InboundIdClaim {
 /// answer their callers at the bound of their pass, and a caller that is
 /// about to take the wire to the session's peers away waits for the
 /// session's sends in flight first, under a bound of its own: a mob's
-/// retirement of a member cancels the member's queued inputs this way,
+/// retirement of a member whose runtime the retiring process itself holds
+/// cancels the member's queued inputs this way, detaches the member's
+/// ingress, cancels what the member accepted in between,
 /// waits once for a bound of its own (a third of a retire's budget), and
-/// then detaches the member and
+/// then
 /// removes it from its peers' trust. So an answer is handed to its
 /// transport while its sender still accepts the member's frames, unless its
 /// send outlasts that wait: it may then meet a peer that drops it, and it
-/// is not sent again. The observer of an input's own
+/// is not sent again. A placed member, whose runtime another host holds, is
+/// not yet covered: its queued inputs are ended only when its host releases
+/// it at the archive, after the trust is removed, and their answers can
+/// still reach nobody. The observer of an input's own
 /// end is a task nothing waits for, and it claims before it sends. Where it
 /// is the first to claim and the wire to the sender is taken away before
 /// its send, the claimed answer reaches nobody and is not sent again. Two

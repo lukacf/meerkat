@@ -1670,26 +1670,26 @@ const ARCHIVED_WORK_SOURCES: &[&str] = &["archived_session_background_work_not_e
 /// The production `MobSessionService` impls of Core and Connect that do not
 /// define `archived_session_background_work_not_ended`, each with the reason
 /// the trait default ("not known") is its answer: file, type, reason. Each
-/// keeps its sessions in memory, so it holds no archived session whose jobs
-/// could be listed. Never add an entry to silence the guard: a wrapper over a
-/// service that keeps archived sessions forwards the read, or every
+/// keeps its sessions in memory only, so it has no stored session that a
+/// builder could list jobs for. Never add an entry to silence the guard: a
+/// wrapper over the persistent service forwards the call, or every
 /// retirement behind it records its jobs as not known.
 const NO_ARCHIVED_WORK_READ: &[(&str, &str, &str)] = &[
     (
         "crates/meerkat-mob/src/runtime/session_service.rs",
         "EphemeralSessionService",
-        "keeps its sessions in memory: it has no archived session, and not known is the answer",
+        "keeps its sessions in memory only: no stored session a builder could list jobs for",
     ),
     (
         "crates/meerkat-mob-mcp/src/lib.rs",
         "LocalSessionService",
-        "keeps its sessions in memory and builds no agent through a factory: it has no job \
-         store to list",
+        "keeps its sessions in memory only and builds no agent: it has no job store to list",
     ),
     (
         "crates/meerkat-cli/src/main.rs",
         "RunMobSessionService",
-        "wraps the in-memory service of one `rkat run`, which has no archived session",
+        "wraps the in-memory service of one `rkat run`, which has no stored session a builder \
+         could list jobs for",
     ),
 ];
 
@@ -1976,7 +1976,8 @@ fn every_mob_session_service_impl_answers_the_recorded_sections_read() {
 /// itself which jobs an archived session left not ended: its
 /// `archived_session_background_work_not_ended` forwards to the service it
 /// wraps (or is the persistent service's own), or the impl is listed in
-/// `NO_ARCHIVED_WORK_READ` with the reason it holds no archived session. The
+/// `NO_ARCHIVED_WORK_READ` with the reason it has no stored session a builder
+/// could list jobs for. The
 /// method is provided, so an impl without it compiles and answers the trait
 /// default, "not known": every member retired behind such a wrapper then has
 /// a journal row that names no job, whatever its session left. A listed impl
@@ -2011,7 +2012,7 @@ fn every_mob_session_service_impl_answers_the_archived_work_read() {
          The method is provided, so the impl compiles and answers the trait default, \"not \
          known\": a member retired behind it has a journal row that names no job. Forward it \
          to the service the impl wraps; list an impl in NO_ARCHIVED_WORK_READ only when it \
-         holds no archived session"
+         keeps no stored session a builder could list jobs for"
     );
     let stale: Vec<String> = listed
         .keys()

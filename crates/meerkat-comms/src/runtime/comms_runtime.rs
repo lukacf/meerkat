@@ -3416,6 +3416,18 @@ impl CommsRuntime {
                     park_bound.as_secs_f64()
                 ),
             }),
+            // Larger than one frame of the stream transport, judged before
+            // any connection: nothing was sent, so this is not an ambiguous
+            // delivery.
+            Err(crate::router::SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
+            }) => Err(SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
+            }),
             Err(
                 error @ (crate::router::SendError::Transport(_) | crate::router::SendError::Io(_)),
             ) => Err(SendError::AmbiguousDelivery {
@@ -4926,6 +4938,11 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[path = "inbox_read_rows.rs"]
     mod inbox_read_rows;
+    // What a send answers when the message is larger than the stream
+    // transport carries.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "send_size_tests.rs"]
+    mod send_size_tests;
 
     #[cfg(feature = "workspace-tests")]
     #[path = "marks_receipt_rows.rs"]

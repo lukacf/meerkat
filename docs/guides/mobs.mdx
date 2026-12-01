@@ -1116,7 +1116,7 @@ Since 0.9.4 a hook that refuses a restored member's registration
 the restore removes that registration exactly (recorded in the session's
 history) and releases its owner context. Since 0.9.5 that removal keeps the
 inputs the registration recovered from the store as the store holds them,
-queued for the next start: the refusal ends nothing a later start would run.
+for the next start: the refusal ends nothing a later start would run.
 What still ends `Stopped`: an input admitted while the registration stood;
 the inputs bound to a run the registration marked resumable whose stop was
 asked; and, once the registration had served live work (an admission, a

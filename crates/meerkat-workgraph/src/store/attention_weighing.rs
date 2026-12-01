@@ -2003,7 +2003,11 @@ fn decide_in(
 /// they stand), so a host that starts no turns is shown what a host that
 /// starts them would be answered. The machine is asked the same questions
 /// in the same order (`ask_owed_start`) and nothing is written: no start,
-/// no claim bind, and no line in the log.
+/// no claim bind, and no line in the log. Where the record's claim
+/// changed, the decision binds the record to the claim before it asks;
+/// here the same bind is asked of a copy and the stored record keeps the
+/// claim it has, so the answer is the one the decision gives after its
+/// bind.
 ///
 /// `None` says that no cause of the record holds a turn: no turn is owed,
 /// the owed start would be taken, or the machine refuses it for a reason
@@ -25491,10 +25495,80 @@ pub(super) mod tests {
         }
     }
 
+    /// A READ OF A HELD TURN UNDER A CHANGED CLAIM BINDS NOTHING. The
+    /// target claims the item while its owed turn is held: the record is
+    /// not bound to that claim. The start entry binds the record to it
+    /// and then answers the held turn. A read asks the same of a copy: it
+    /// is shown the same cause, before the start entry was asked and
+    /// after, and the stored record keeps the claim it has.
+    #[tokio::test]
+    async fn attention_exchange_read_of_a_held_turn_under_a_changed_claim_binds_nothing() {
+        for kept in Kept::both().await {
+            let (item, _first, second) =
+                chain_to_the_limit(&kept, "a held turn and the target's claim").await;
+            let target = WorkOwner::new(second.target.owner_key().expect("target key"));
+            let item = kept
+                .service()
+                .claim(ClaimWorkItemRequest {
+                    id: item.id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: item.revision,
+                    owner: target,
+                    lease_seconds: Some(3600),
+                    lease_expires_at: None,
+                })
+                .await
+                .expect("the target's claim");
+            let unbound = kept.row(&second).await;
+            assert_eq!(
+                (
+                    unbound.weighing.bound_claimed_at_utc_ms,
+                    depths(&kept, &second).await
+                ),
+                (0, (0, ATTENTION_EXCHANGE_START_LIMIT + 1)),
+                "{}: the claim left the record unbound and its owed link as it was",
+                kept.name()
+            );
+            assert_eq!(
+                shown_held(&kept, &second).await,
+                Some(held_cause()),
+                "{}: the read is shown the held turn under the changed claim",
+                kept.name()
+            );
+            assert_eq!(
+                kept.row(&second).await,
+                unbound,
+                "{}: the read bound nothing",
+                kept.name()
+            );
+            assert_eq!(
+                decided(&kept, &second, &item).await,
+                held_past_the_limit(),
+                "{}: the start entry answers the same cause",
+                kept.name()
+            );
+            let bound = kept.row(&second).await;
+            assert_ne!(
+                bound.weighing.bound_claimed_at_utc_ms,
+                0,
+                "{}: and it bound the record to the target's claim",
+                kept.name()
+            );
+            assert_eq!(
+                shown_held(&kept, &second).await,
+                Some(held_cause()),
+                "{}: over the bound record the read is shown the same",
+                kept.name()
+            );
+            assert_eq!(kept.row(&second).await, bound);
+        }
+    }
+
     /// A READ ON A HOST THAT STARTS NO TURNS IS SHOWN THE SAME HELD TURN.
     /// The start entry of a host whose switch is off answers that it has
     /// not opted in and writes nothing; its read of the record is shown
-    /// the held turn all the same. So is the read of a store value over
+    /// the held turn all the same. So is a read through a store value over
     /// the same file that holds no witness at all: what is shown is the
     /// record's own cause, whatever the reading host starts.
     #[tokio::test]

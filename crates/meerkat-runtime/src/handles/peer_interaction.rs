@@ -525,7 +525,10 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
                 addressee: dsl_peer_id(addressee),
             },
             "PeerInteractionHandle::end_answer_claimed",
-        )
+        )?;
+        #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+        end_answer_claim_hold::after_claim(corr_id);
+        Ok(())
     }
 
     fn message_input_settled(
@@ -569,5 +572,119 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
             .cleanup_observer
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&observer));
+    }
+}
+
+/// Test support: hold one owed peer end answer between its claim and its
+/// send.
+///
+/// A sender of an owed answer claims the entry and only then hands the frame
+/// to its transport ([`PeerInteractionHandle::end_answer_claimed`], then the
+/// send). A hold armed for a correlation id is taken right after that claim
+/// was applied: it reports that the claim was reached and keeps the claiming
+/// thread until it is released, so a row can let other work pass a point
+/// while one answer stands claimed and unsent. The claiming thread blocks, so
+/// a row that arms a hold runs on a multi-thread runtime.
+#[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+pub mod end_answer_claim_hold {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+
+    use meerkat_core::peer_correlation::PeerCorrelationId;
+
+    struct Armed {
+        reached: Arc<crate::tokio::sync::Semaphore>,
+        release: mpsc::Receiver<()>,
+    }
+
+    fn holds() -> &'static Mutex<HashMap<PeerCorrelationId, Armed>> {
+        static HOLDS: OnceLock<Mutex<HashMap<PeerCorrelationId, Armed>>> = OnceLock::new();
+        HOLDS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// The hold of one answer's claim, armed by [`hold`].
+    #[derive(Debug)]
+    pub struct HeldEndAnswerClaim {
+        corr_id: PeerCorrelationId,
+        reached: Arc<crate::tokio::sync::Semaphore>,
+        release: mpsc::Sender<()>,
+    }
+
+    impl HeldEndAnswerClaim {
+        /// Wait until the answer was claimed. The claimer is then held.
+        pub async fn reached(&self) {
+            if let Ok(permit) = self.reached.acquire().await {
+                // Left in place: `was_reached` reads it.
+                drop(permit);
+            }
+        }
+
+        /// Whether the answer was claimed.
+        #[must_use]
+        pub fn was_reached(&self) -> bool {
+            self.reached.available_permits() > 0
+        }
+
+        /// Let the claimer go on to its send. A hold that was never reached
+        /// is disarmed.
+        pub fn release(&self) {
+            let _ = self.release.send(());
+            holds()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.corr_id);
+        }
+    }
+
+    impl Drop for HeldEndAnswerClaim {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    /// Arm a hold of the claim of the answer owed under `corr_id`.
+    #[must_use]
+    pub fn hold(corr_id: PeerCorrelationId) -> HeldEndAnswerClaim {
+        let reached = Arc::new(crate::tokio::sync::Semaphore::new(0));
+        let (release, released) = mpsc::channel();
+        holds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                corr_id,
+                Armed {
+                    reached: Arc::clone(&reached),
+                    release: released,
+                },
+            );
+        HeldEndAnswerClaim {
+            corr_id,
+            reached,
+            release,
+        }
+    }
+
+    /// Taken by the handle right after it applied the claim of `corr_id`.
+    pub(super) fn after_claim(corr_id: PeerCorrelationId) {
+        let armed = holds()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&corr_id);
+        let Some(armed) = armed else {
+            return;
+        };
+        armed.reached.add_permits(1);
+        let wait = || {
+            // A dropped hold releases too: the sender is gone.
+            let _ = armed.release.recv();
+        };
+        let multi_thread = crate::tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == crate::tokio::runtime::RuntimeFlavor::MultiThread
+        });
+        if multi_thread {
+            crate::tokio::task::block_in_place(wait);
+        } else {
+            wait();
+        }
     }
 }

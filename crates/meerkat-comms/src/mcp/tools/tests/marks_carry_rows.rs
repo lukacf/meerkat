@@ -109,7 +109,24 @@ async fn a_marked_send_through_the_runtime_carries_the_marks_to_the_receivers_cl
     );
 }
 
-fn fenced_command(peer_id: meerkat_core::comms::PeerId) -> CommsCommand {
+/// A fenced message to a member that is not placed where the fence says: the
+/// receiver refuses it, after building its claim.
+fn unplaced_recipient() -> meerkat_core::comms::PeerRecipientIncarnation {
+    meerkat_core::comms::PeerRecipientIncarnation {
+        mob_id: "mob".to_string(),
+        agent_identity: "worker".to_string(),
+        host_id: "host".to_string(),
+        binding_generation: 1,
+        member_session_id: "different-session".to_string(),
+        generation: 1,
+        fence_token: 7,
+    }
+}
+
+fn fenced_command(
+    peer_id: meerkat_core::comms::PeerId,
+    expected_recipient: meerkat_core::comms::PeerRecipientIncarnation,
+) -> CommsCommand {
     CommsCommand::IncarnationFencedPeerMessage {
         to: meerkat_core::comms::PeerRoute::new(peer_id),
         body: "fenced work".to_string(),
@@ -117,29 +134,24 @@ fn fenced_command(peer_id: meerkat_core::comms::PeerId) -> CommsCommand {
         content_taint: None,
         handling_mode: meerkat_core::types::HandlingMode::Queue,
         objective_id: None,
-        expected_recipient: meerkat_core::comms::PeerRecipientIncarnation {
-            mob_id: "mob".to_string(),
-            agent_identity: "worker".to_string(),
-            host_id: "host".to_string(),
-            binding_generation: 1,
-            member_session_id: "different-session".to_string(),
-            generation: 1,
-            fence_token: 7,
-        },
+        expected_recipient,
     }
 }
 
-/// A marked fenced message through the comms runtime reaches the receiver's
-/// queue claim with both marks.
+/// A marked fenced message through the comms runtime, to a receiver placed
+/// as the member its fence names, reaches the receiver's queue claim with
+/// both marks, and the send's receipt says both were taken.
 #[tokio::test]
 async fn a_marked_fenced_send_through_the_runtime_carries_the_marks_to_the_receivers_claim() {
     let (_ctx, peer_id, sender, receiver, finalizer) =
         make_runtime_less_inproc_delivery_pair().await;
+    let expected_recipient = finalizer
+        .place_test_member()
+        .await
+        .expect("the receiving session is placed as a member");
     let read = spawn_claim_read(receiver, finalizer);
-    let fenced = fenced_command(peer_id);
+    let fenced = fenced_command(peer_id, expected_recipient);
 
-    // The fence of this fixture does not hold, so the send ends with the
-    // receiver's durable answer; the claim was built with the marks before.
     let send = tokio::spawn(async move {
         CoreCommsRuntime::send_marked(sender.as_ref(), fenced, both_marks(), None).await
     });
@@ -154,7 +166,17 @@ async fn a_marked_fenced_send_through_the_runtime_carries_the_marks_to_the_recei
         "{:?}",
         candidate.interaction.content
     );
-    let _ = send.await.expect("send task");
+    let marked = send
+        .await
+        .expect("send task")
+        .expect("the fenced message is admitted");
+    assert_eq!(
+        marked.marks_delivery.taken,
+        Some(vec![
+            meerkat_core::comms::PeerMessageMember::Brief,
+            meerkat_core::comms::PeerMessageMember::Attachments,
+        ])
+    );
 }
 
 /// A marked fenced message sent without a runtime keeps both marks.
@@ -164,8 +186,16 @@ async fn a_marked_fenced_send_without_a_runtime_carries_the_marks() {
         make_runtime_less_inproc_delivery_pair().await;
     let read = spawn_claim_read(receiver, finalizer);
 
+    // The fence of this send does not hold, so the send ends with the
+    // receiver's durable answer; the claim was built with the marks before.
     let send = tokio::spawn(async move {
-        dispatch_marked(&ctx, fenced_command(peer_id), both_marks(), None).await
+        dispatch_marked(
+            &ctx,
+            fenced_command(peer_id, unplaced_recipient()),
+            both_marks(),
+            None,
+        )
+        .await
     });
 
     let (marks, candidate) = read.await.expect("claim task");

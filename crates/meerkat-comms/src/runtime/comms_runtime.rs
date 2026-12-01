@@ -1274,7 +1274,9 @@ impl CoreCommsRuntime for CommsRuntime {
                 "delivery marks are carried by a peer message only".into(),
             ));
         }
-        // What the receiver of a peer message named as taken of its marks.
+        // What the receiver of a peer message named as taken of its marks,
+        // and the marks it was sent: the receipt holds only marks sent.
+        let sent_marks = marks.clone();
         let mut taken = None;
         let receipt: Result<SendReceipt, SendError> = match cmd {
             CommsCommand::Input {
@@ -1585,7 +1587,7 @@ impl CoreCommsRuntime for CommsRuntime {
         receipt.map(|receipt| {
             meerkat_core::comms::MarkedSendReceipt::new(
                 receipt,
-                meerkat_core::comms::PeerMessageMarksDelivery::default().with_taken(taken),
+                meerkat_core::comms::PeerMessageMarksDelivery::of_sent(&sent_marks, taken),
             )
         })
     }

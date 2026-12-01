@@ -59557,7 +59557,7 @@ function workGraphEvidenceLines(record12) {
   }).filter(Boolean);
   return lines.length > 0 ? lines : void 0;
 }
-function foldWorkGraphItem(state, value, frameIso) {
+function foldWorkGraphItem(state, value, frameIso, targetsNotRead = false) {
   if (!value || typeof value !== "object") return null;
   const record12 = value;
   const itemId2 = workGraphString(record12.id);
@@ -59576,13 +59576,14 @@ function foldWorkGraphItem(state, value, frameIso) {
     ownerLabel: workGraphOwnerLabel(record12),
     revision,
     dueAt: workGraphString(record12.due_at),
-    finishBy: workGraphString(record12.finish_by),
+    finishBy: targetsNotRead ? void 0 : workGraphString(record12.finish_by),
     description: workGraphString(record12.description),
     labels: Array.isArray(record12.labels) ? record12.labels.filter((label2) => typeof label2 === "string") : void 0,
     evidence: workGraphEvidenceLines(record12),
     createdAt: workGraphString(record12.created_at),
     updatedAt: workGraphString(record12.updated_at),
-    lastEventAt: frameIso || existing?.lastEventAt
+    lastEventAt: frameIso || existing?.lastEventAt,
+    ...targetsNotRead ? { detailOwed: true } : {}
   });
   return itemId2;
 }
@@ -60102,9 +60103,9 @@ function buildWorkGraphEntries(agent, frames, namesByCallId) {
           const id = value && typeof value === "object" ? workGraphString(value.binding_id) : void 0;
           return Boolean(id && state.bindings.has(id));
         };
-        const foldItem = (value, bulk = false) => {
+        const foldItem = (value, bulk = false, targetsNotRead = false) => {
           if (isRefresh && !knownItem(value)) return;
-          const itemId2 = foldWorkGraphItem(state, value, frameIso);
+          const itemId2 = foldWorkGraphItem(state, value, frameIso, targetsNotRead);
           if (itemId2) {
             contribution.itemIds.push(itemId2);
             if (!bulk && !isRefresh) state.directItemIds.add(itemId2);
@@ -60115,7 +60116,11 @@ function buildWorkGraphEntries(agent, frames, namesByCallId) {
           const bindingId = foldWorkGraphBinding(state, value, frameIso);
           if (bindingId) contribution.bindingIds.push(bindingId);
         };
-        foldItem(result.item);
+        foldItem(
+          result.item,
+          false,
+          Boolean(result.targets_not_read && typeof result.targets_not_read === "object")
+        );
         if (!isRefresh) {
           const receiptItemId = foldWorkGraphReceipt(state, result.receipt, frameIso);
           if (receiptItemId) {
@@ -96043,7 +96048,7 @@ function useQuestionSets(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "37937e7d2f5a".trim() : "";
+  const named = true ? "6882518d7ac9".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

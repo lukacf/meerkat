@@ -1333,17 +1333,20 @@ impl PeerIngressQueueClaim {
         self.governed_send_origin.as_ref()
     }
 
-    /// The same claim with the delivery marks the comms queue took from its
-    /// item's verified envelope.
+    /// The same claim with the delivery marks the comms queue took from the
+    /// envelope of its item. The queue gives marks only for an authenticated
+    /// sender (see [`PeerIngressSenderAuthentication::is_established`]).
     #[doc(hidden)]
     pub fn with_message_marks(mut self, marks: crate::comms::PeerMessageMarks) -> Self {
         self.message_marks = marks;
         self
     }
 
-    /// The optional delivery marks the item's sender signed with its message
-    /// (see [`crate::comms::PeerMessageMarks`]). A claim built without them,
-    /// and every item that is not a peer message, has none.
+    /// The optional delivery marks an authenticated sender put on its
+    /// message (see [`crate::comms::PeerMessageMarks`]): a sender whose
+    /// signature the listener verified, or a sender in the same process. A
+    /// claim built without them, an item of any other sender, and every item
+    /// that is not a peer message, has none.
     pub fn message_marks(&self) -> &crate::comms::PeerMessageMarks {
         &self.message_marks
     }
@@ -1448,6 +1451,52 @@ pub struct PeerIngressRuntimeSnapshot {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    struct NoopClaimLease;
+
+    impl PeerIngressClaimLease for NoopClaimLease {
+        fn commit(
+            &self,
+            _claim_id: PeerIngressClaimId,
+            _receipt: Arc<dyn std::any::Any + Send + Sync>,
+        ) -> Result<(), PeerIngressClaimCommitError> {
+            Ok(())
+        }
+
+        fn handoff_volatile(
+            &self,
+            _claim_id: PeerIngressClaimId,
+        ) -> Result<(), PeerIngressClaimCommitError> {
+            Ok(())
+        }
+
+        fn release(&self, _claim_id: PeerIngressClaimId) {}
+    }
+
+    fn a_claim() -> PeerIngressQueueClaim {
+        PeerIngressQueueClaim::from_comms_queue(
+            PeerIngressClaimId(Uuid::new_v4()),
+            InteractionId(Uuid::new_v4()),
+            PeerInputClass::ActionableMessage,
+            PeerIngressDeliveryContract::DurableRuntime,
+            None,
+            Arc::new(NoopClaimLease),
+        )
+    }
+
+    /// A queue claim reads back the delivery marks the comms queue gave it,
+    /// and a claim built without any has none.
+    #[test]
+    fn a_queue_claim_reads_back_the_marks_it_was_given_and_has_none_by_default() {
+        assert!(a_claim().message_marks().is_empty());
+
+        let marks =
+            crate::comms::PeerMessageMarks::default().with_brief(crate::comms::PeerBrief::new(
+                crate::comms::PeerBriefTopic::parse("status").expect("a topic"),
+            ));
+        let claim = a_claim().with_message_marks(marks.clone());
+        assert_eq!(claim.message_marks(), &marks);
+    }
 
     #[test]
     fn kickoff_lifecycle_projection_preserves_no_peer_reply_and_local_completion() {

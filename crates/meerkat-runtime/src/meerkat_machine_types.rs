@@ -994,6 +994,10 @@ pub fn canonical_meerkat_machine_runtime_internal_manifest() -> IndexSet<&'stati
         .collect()
 }
 
+/// The manifest of the machine's runtime-internal inputs: the published
+/// list ([`MeerkatMachineRuntimeInternalInput`]) and the inputs classified
+/// after it ([`MeerkatMachineLaterRuntimeInternalInput`]), each from its
+/// typed classification records.
 #[doc(hidden)]
 #[must_use]
 pub fn canonical_meerkat_machine_runtime_internal_input_variant_manifest()
@@ -1001,6 +1005,11 @@ pub fn canonical_meerkat_machine_runtime_internal_input_variant_manifest()
     canonical_meerkat_machine_runtime_internal_classifications()
         .into_iter()
         .map(|record| record.input.input_variant())
+        .chain(
+            canonical_meerkat_machine_later_runtime_internal_classifications()
+                .into_iter()
+                .map(|record| record.input.input_variant()),
+        )
         .collect()
 }
 
@@ -1581,6 +1590,74 @@ meerkat_machine_runtime_internal_inputs!(
     InputQueueLifecycle => [
         AbandonQueuedInput,
     ],
+);
+
+/// One runtime-internal input classified after the published list
+/// ([`MeerkatMachineLaterRuntimeInternalInput`]), with its owner group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MeerkatMachineLaterRuntimeInternalClassificationRecord {
+    pub input: MeerkatMachineLaterRuntimeInternalInput,
+    pub reason: MeerkatMachineRuntimeInternalReason,
+}
+
+macro_rules! meerkat_machine_later_runtime_internal_inputs {
+    ($($reason:ident => [$($variant:ident),+ $(,)?]),+ $(,)?) => {
+        /// The runtime-internal inputs the MeerkatMachine gained after
+        /// 0.9.19.
+        ///
+        /// [`MeerkatMachineRuntimeInternalInput`] is a published,
+        /// exhaustive enum: a consumer may match it with one arm for each
+        /// member and no wildcard arm, so it holds the members it was
+        /// published with and gains none. A runtime-internal input the
+        /// machine gains is classified HERE, with the same typed record of
+        /// its owner group. This list is `#[non_exhaustive]`: it grows
+        /// without breaking a consumer's match. The two lists are
+        /// disjoint, and together they are the manifest of the machine's
+        /// runtime-internal inputs
+        /// ([`canonical_meerkat_machine_runtime_internal_input_variant_manifest`]),
+        /// which the parity rows hold against the machine's declaration
+        /// member for member.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum MeerkatMachineLaterRuntimeInternalInput {
+            $($($variant),+),+
+        }
+
+        impl MeerkatMachineLaterRuntimeInternalInput {
+            pub const ALL: &'static [Self] = &[
+                $($(Self::$variant),+),+
+            ];
+
+            pub const CLASSIFICATIONS: &'static [MeerkatMachineLaterRuntimeInternalClassificationRecord] = &[
+                $($(
+                    MeerkatMachineLaterRuntimeInternalClassificationRecord {
+                        input: Self::$variant,
+                        reason: MeerkatMachineRuntimeInternalReason::$reason,
+                    },
+                )+)+
+            ];
+
+            #[must_use]
+            pub const fn input_variant(self) -> MeerkatMachineInputVariant {
+                match self {
+                    $($(Self::$variant => MeerkatMachineInputVariant::$variant,)+)+
+                }
+            }
+
+            #[must_use]
+            pub const fn reason(self) -> MeerkatMachineRuntimeInternalReason {
+                match self {
+                    $(
+                        $(Self::$variant)|+ => MeerkatMachineRuntimeInternalReason::$reason,
+                    )+
+                }
+            }
+        }
+    };
+}
+
+meerkat_machine_later_runtime_internal_inputs!(
     // The outcome of an accepted peer input that ended unfinished: the
     // session's peer interaction handle applies the sender's and the
     // receiver's records, the claim and the settlement; the session's
@@ -1706,6 +1783,15 @@ pub enum MeerkatMachineFieldlessRuntimeInternalAuthority {
 pub fn canonical_meerkat_machine_runtime_internal_classifications()
 -> Vec<MeerkatMachineRuntimeInternalClassificationRecord> {
     MeerkatMachineRuntimeInternalInput::CLASSIFICATIONS.to_vec()
+}
+
+/// The typed classification records of the runtime-internal inputs
+/// classified after the published list.
+#[doc(hidden)]
+#[must_use]
+pub fn canonical_meerkat_machine_later_runtime_internal_classifications()
+-> Vec<MeerkatMachineLaterRuntimeInternalClassificationRecord> {
+    MeerkatMachineLaterRuntimeInternalInput::CLASSIFICATIONS.to_vec()
 }
 
 /// Closed typed manifest of supervisor bridge wire command kinds

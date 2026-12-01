@@ -19,6 +19,18 @@ function assertScopeCancellation(value) {
     assert(page?.frames?.some(frame => JSON.stringify(frame.payload).includes(value.oldMarker)), "held bytes contain actual old owner history");
     if (page.latest_cursor) oldCursors.add(page.latest_cursor);
   }
+  // `held` is the list the scenario took immediately before the switch. A
+  // read of the old authority that came to be held after that is in the
+  // proxy's whole list only, and the switch has to cancel it as well: each
+  // of them needs a recorded cancellation. One the proxy released without
+  // it was delivered to the console, not cancelled. A read the console
+  // cancelled itself before the switch (a start it replaced) has its
+  // cancellation recorded too.
+  assert(Array.isArray(value.everyHeld), "the proxy's whole held list is recorded");
+  for (const read of value.everyHeld) {
+    if (read.scope !== value.oldScope) continue;
+    assert(Number.isFinite(read.abortedAt), "every held read of the old authority has a recorded cancellation");
+  }
   assert(value.replacementFrames.some(frame => JSON.stringify(frame.payload).includes(value.replacementMarker)));
   assert(!value.replacementFrames.some(frame => JSON.stringify(frame.payload).includes(value.oldMarker)));
   assert(value.transcript.includes(value.replacementMarker), "replacement authorized history is visible");
@@ -110,4 +122,38 @@ function heldReadsOfLastStart({ observations, held, scope }) {
   return live.filter(item => item.startedAt >= everyMobRead.endedAt && !reads.some(read => read.startedAt > item.startedAt));
 }
 
-module.exports = { assertScopeCancellation, heldReadsOfLastStart };
+// The old authority's held reads the switch has to cancel: the ones that are
+// live immediately before it. The stock console replaces a start while it
+// initializes and cancels that start's held read itself, and the
+// storage-scope start and the capability's start send the same read: the
+// read held when the initial action ended can be of a start the console
+// replaces while the scenario settles the page. So the reads are taken from
+// the proxy's own list after `settle`, not from a list made before it, and
+// under the scenario's bounded wait: between the cancellation of a replaced
+// start's read and the hold of its successor's no held read is live. A
+// console that cancels its read and holds no other fails here, at the bound.
+// `held` is the scope proxy's list, `settle` what the scenario awaits between
+// the hold and the switch, `wait` its bounded poll.
+async function heldReadsBeforeSwitch({ held, phase, settle, wait }) {
+  const live = () => {
+    const items = held.filter(item => !item.observation.abortedAt);
+    return items.length ? items : null;
+  };
+  // Wait for the active seed/repair, ignoring initial stock requests which
+  // were already cancelled by its experience-derived scope initialization.
+  await wait(live, `real ${phase} response held before authority switch`);
+  await settle();
+  const reads = await wait(live, "the held old request is still live immediately before the switch");
+  assert(reads.length, "the held old request is still live immediately before the switch");
+  return reads;
+}
+
+// The held reads of `scope` that nobody has cancelled, from the scope proxy's
+// whole list (`held`) as it stands now. After an authority switch none of the
+// old scope's may be left: the list the scenario took before the switch does
+// not hold a read that came to be held after it was taken.
+function liveHeldReads({ held, scope }) {
+  return held.filter(item => item.observation.scope === scope && !Number.isFinite(item.observation.abortedAt));
+}
+
+module.exports = { assertScopeCancellation, heldReadsBeforeSwitch, heldReadsOfLastStart, liveHeldReads };

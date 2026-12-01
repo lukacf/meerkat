@@ -11908,8 +11908,9 @@ impl AgentFactory {
         }
 
         // 12c. Wire compactor (when session-compaction is enabled), and with
-        // it the agent's handover tool: every session that can be compacted
-        // has `memory_handover`, whether or not it has a memory store.
+        // it the agent's handover tool, `memory_handover`, whether or not the
+        // build has a memory store. A build whose host names the native tools
+        // it keeps and does not name the tool leaves it out after this step.
         #[cfg(feature = "session-compaction")]
         {
             let compactor = Arc::new(meerkat_session::DefaultCompactor::new(

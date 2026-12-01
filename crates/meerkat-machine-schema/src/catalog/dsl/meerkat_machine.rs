@@ -20690,8 +20690,12 @@ macro_rules! meerkat_catalog_machine_dsl {
                 // brief: it supersedes that sender's earlier brief on the topic
                 // only while the earlier one is still unread, that is tracked,
                 // in a work lane and not joined to a live boundary.
+                // The plan is written only for an input that is not tracked yet:
+                // its accept step applies the plan or drops it, and a tracked
+                // input has no accept step left.
                 if existing_superseded_input_id != None
                     && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
                     && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
                     && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
                     && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
@@ -20734,6 +20738,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 queue_action: AdmissionQueueActionKind::EnqueueTo,
                 existing_action: if existing_superseded_input_id != None
                     && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
                     && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
                     && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
                     && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
@@ -20744,6 +20749,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 },
                 existing_input_id: if existing_superseded_input_id != None
                     && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
                     && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
                     && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
                     && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
@@ -20855,8 +20861,12 @@ macro_rules! meerkat_catalog_machine_dsl {
                 // brief: it supersedes that sender's earlier brief on the topic
                 // only while the earlier one is still unread, that is tracked,
                 // in a work lane and not joined to a live boundary.
+                // The plan is written only for an input that is not tracked yet:
+                // its accept step applies the plan or drops it, and a tracked
+                // input has no accept step left.
                 if existing_superseded_input_id != None
                     && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
                     && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
                     && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
                     && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
@@ -20903,6 +20913,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 queue_action: AdmissionQueueActionKind::EnqueueTo,
                 existing_action: if existing_superseded_input_id != None
                     && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
                     && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
                     && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
                     && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
@@ -20913,6 +20924,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 },
                 existing_input_id: if existing_superseded_input_id != None
                     && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
                     && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
                     && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
                     && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
@@ -21131,8 +21143,12 @@ macro_rules! meerkat_catalog_machine_dsl {
                 // brief: it supersedes that sender's earlier brief on the topic
                 // only while the earlier one is still unread, that is tracked,
                 // in a work lane and not joined to a live boundary.
+                // The plan is written only for an input that is not tracked yet:
+                // its accept step applies the plan or drops it, and a tracked
+                // input has no accept step left.
                 if existing_superseded_input_id != None
                     && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
                     && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
                     && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
                     && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
@@ -21171,6 +21187,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 queue_action: AdmissionQueueActionKind::EnqueueTo,
                 existing_action: if existing_superseded_input_id != None
                     && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
                     && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
                     && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
                     && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))
@@ -21181,6 +21198,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 },
                 existing_input_id: if existing_superseded_input_id != None
                     && input_kind == AdmissionInputKind::PeerMessage
+                    && !self.input_phases.contains_key(input_id)
                     && self.input_phases.contains_key(existing_superseded_input_id.get("value"))
                     && self.input_lane.contains_key(existing_superseded_input_id.get("value"))
                     && !self.input_live_boundary_join_run.contains_key(existing_superseded_input_id.get("value"))

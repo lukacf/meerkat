@@ -252,3 +252,88 @@ fn admission_plans_are_the_plans_before_except_a_peer_messages_supersede() {
     }
     assert!(superseding > 0, "the machine admits peer messages");
 }
+
+/// A peer message's admission with a queued earlier input named.
+fn admission_naming(
+    authority: &HandleDslAuthority,
+    input_id: &str,
+    earlier: &InputId,
+) -> Result<String, String> {
+    let admission = MachineAdmissionAuthority::new(
+        input_id.to_string(),
+        mm_dsl::AdmissionInputKind::PeerMessage,
+        None,
+        mm_dsl::AdmissionContinuationKind::Ordinary,
+        mm_dsl::AdmissionTurnAppendShape::InTurnEligible,
+        false,
+        Some(earlier.clone()),
+        false,
+        false,
+        false,
+    );
+    authority
+        .apply_input_with_transition(admission.to_dsl_input(), "plan_rows_admit_naming")
+        .map(|transition| format!("{:?}", transition.effects()))
+        .map_err(|error| format!("{error:?}"))
+}
+
+/// A SUPERSEDE IS PLANNED ONLY FOR AN INPUT THAT IS NOT TRACKED YET. The
+/// accept step of an input applies its plan to supersede or drops it, and a
+/// tracked input has no accept step left. So an admission of an input the
+/// machine already tracks is planned no supersede, whatever earlier input it
+/// names: no plan is written that nothing would remove. The first admission
+/// of the same input, before it was tracked, is planned the supersede.
+#[test]
+fn an_input_that_is_already_tracked_is_planned_no_supersede() {
+    let authority = machine(false);
+    let earlier = queued_earlier_input(&authority, false);
+    let later = "plan-row-later";
+
+    let first = admission_naming(&authority, later, &earlier).expect("the later input is admitted");
+    assert!(
+        first.contains("existing_action: Supersede"),
+        "an input that is not tracked yet is planned the supersede: {first}"
+    );
+    authority
+        .apply_input(
+            mm_dsl::MeerkatMachineInput::QueueAccepted {
+                input_id: later.to_string(),
+            },
+            "plan_rows_queue_later",
+        )
+        .expect("the later input is queued");
+
+    // A third input waits, so that a plan would have a target.
+    let another = InputId::from_uuid(uuid::Uuid::from_u128(0xE2));
+    let admission = MachineAdmissionAuthority::new(
+        another.to_string(),
+        mm_dsl::AdmissionInputKind::PeerMessage,
+        None,
+        mm_dsl::AdmissionContinuationKind::Ordinary,
+        mm_dsl::AdmissionTurnAppendShape::InTurnEligible,
+        false,
+        None,
+        false,
+        false,
+        false,
+    );
+    authority
+        .apply_input(admission.to_dsl_input(), "plan_rows_admit_another")
+        .expect("another input is admitted");
+    authority
+        .apply_input(
+            mm_dsl::MeerkatMachineInput::QueueAccepted {
+                input_id: another.to_string(),
+            },
+            "plan_rows_queue_another",
+        )
+        .expect("another input is queued");
+
+    // A refusal of the second admission plans nothing either.
+    if let Ok(plan) = admission_naming(&authority, later, &another) {
+        assert!(
+            !plan.contains("Supersede"),
+            "an input that is already tracked is planned no supersede: {plan}"
+        );
+    }
+}

@@ -1361,6 +1361,17 @@ const DORMANT_STORE_ASKS: u8 = 5;
 #[cfg(not(target_arch = "wasm32"))]
 const DORMANT_STORE_REASK_UNIT: Duration = Duration::from_secs(1);
 
+/// How long one ask of the sweep waits for a database that is busy or
+/// locked, at each door the store opens for it, before the store answers
+/// that it could not serve the read now: the ask's own busy wait, in place
+/// of the connection's (a minute). The sweep asks a store again, so it has
+/// no use for a long wait at one ask: with five asks and the waits between
+/// them a store has about twenty-five seconds to answer. Only the asks
+/// wait this short; the load of a store, the sweep's own included, keeps
+/// the connection's wait.
+#[cfg(not(target_arch = "wasm32"))]
+const DORMANT_STORE_ASK_BUSY_WAIT: Duration = Duration::from_secs(2);
+
 /// The wait before the ask after `asked` asks of one dormant store, in
 /// units of `unit`: one, two, four, eight.
 #[cfg(not(target_arch = "wasm32"))]
@@ -6693,7 +6704,7 @@ impl MobMcpState {
                     continue;
                 }
                 let duty = meerkat_runtime::stack_relief::box_in_own_frame(|| {
-                    self.dormant_store_duty(&path)
+                    self.ask_dormant_store(&path)
                 })
                 .await;
                 match duty {
@@ -8443,6 +8454,23 @@ impl MobMcpState {
             storage.creation_provenance().await.ok().flatten(),
             storage.creation_incarnation().await.ok().flatten(),
         )
+    }
+
+    /// One ask of the sweep over the dormant mobs: what a load would owe
+    /// the dormant store at `path` ([`Self::dormant_store_duty`]), read
+    /// with the ask's own busy wait ([`DORMANT_STORE_ASK_BUSY_WAIT`]). A
+    /// store whose database another holder keeps busy or locked answers
+    /// "not now" after that wait at the door that met it, where the
+    /// connection's own wait is a minute; the sweep asks it again. The wait
+    /// is the ask's only: no other caller of the store waits differently
+    /// for it, and the load of a store keeps the connection's wait.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn ask_dormant_store(&self, path: &Path) -> DormantStoreDuty {
+        meerkat_mob::store::with_busy_wait(
+            DORMANT_STORE_ASK_BUSY_WAIT,
+            self.dormant_store_duty(path),
+        )
+        .await
     }
 
     /// What a load would owe the dormant store at `path`, read without
@@ -47420,6 +47448,98 @@ mod tests {
                     .iter()
                     .map(|row| row.mob_id.clone())
                     .collect::<Vec<_>>()
+            );
+        }
+
+        /// What the sweep's asks cost over a store whose database stays
+        /// busy, against the bundled SQLite store itself: another
+        /// connection keeps the whole database to itself (its locking mode
+        /// is exclusive and it has read), so the store's open cannot be
+        /// served for as long as it lives. Each of the asks the sweep makes
+        /// of one store answers "not known" at the open after the ask's own
+        /// busy wait, where the connection's own wait is a minute: the five
+        /// asks together stay far inside one such minute. Once the holder
+        /// lets go, the same ask reads the store.
+        ///
+        /// The row asks as the sweep asks and reads how long each ask took.
+        /// It judges the times only against the connection's own wait, a
+        /// bound thirty times the ask's: a busy host moves an ask by
+        /// moments, never by that.
+        #[tokio::test]
+        async fn the_asks_of_a_dormant_store_whose_database_stays_busy_wait_their_own_short_wait() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs = mobs_of_an_earlier_process(&svc, root.path(), &["sweep-busy"]).await;
+            let path = store_path(root.path(), &mobs[0]);
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+
+            let holder = meerkat_sqlite::Connection::open(&path).expect("a second connection");
+            holder
+                .busy_timeout(Duration::from_secs(30))
+                .expect("the holder's own wait, a bound for failure only");
+            holder
+                .pragma_update_and_check(None, "locking_mode", "EXCLUSIVE", |row| {
+                    row.get::<_, String>(0)
+                })
+                .expect("exclusive locking mode");
+            let _events: i64 = holder
+                .query_row("SELECT COUNT(*) FROM mob_events", [], |row| row.get(0))
+                .expect("the holder's read takes the database's lock");
+
+            let connections_own = meerkat_sqlite::SHARED_BUSY_TIMEOUT;
+            let mut all = Duration::ZERO;
+            for ask in 1..=DORMANT_STORE_ASKS {
+                let asked = std::time::Instant::now();
+                let duty = lazy.ask_dormant_store(&path).await;
+                let took = asked.elapsed();
+                all += took;
+                eprintln!(
+                    "ask {ask} of a store whose database stays busy: {duty:?} after {took:?}"
+                );
+                assert!(
+                    matches!(
+                        duty,
+                        DormantStoreDuty::NotKnown {
+                            read: DormantStoreRead::Open,
+                            ..
+                        }
+                    ),
+                    "ask {ask}: the store's open could not be served now: {duty:?}"
+                );
+                assert!(
+                    took < connections_own / 2,
+                    "ask {ask} answered after its own short wait \
+                     ({DORMANT_STORE_ASK_BUSY_WAIT:?}), not after the connection's own \
+                     ({connections_own:?}): it took {took:?}"
+                );
+            }
+            eprintln!(
+                "the {DORMANT_STORE_ASKS} asks of a store whose database stays busy took {all:?} \
+                 in all; the ask's own busy wait is {DORMANT_STORE_ASK_BUSY_WAIT:?}, the \
+                 connection's own {connections_own:?}"
+            );
+            assert!(
+                all < connections_own,
+                "the asks of the sweep over a store whose database stays busy cost their own \
+                 short waits: all {DORMANT_STORE_ASKS} of them took {all:?}, where one ask with \
+                 the connection's own wait takes {connections_own:?}"
+            );
+            assert_eq!(
+                lazy.store_opens_for_test(),
+                usize::from(DORMANT_STORE_ASKS),
+                "each ask opened the store once"
+            );
+            assert!(
+                managed_ids(&inventory(&lazy).await).is_empty(),
+                "no ask loaded the mob"
+            );
+
+            drop(holder);
+            let duty = lazy.ask_dormant_store(&path).await;
+            assert!(
+                matches!(duty, DormantStoreDuty::Clear),
+                "once the holder lets go the ask reads the store: {duty:?}"
             );
         }
 

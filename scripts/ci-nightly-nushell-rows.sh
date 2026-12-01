@@ -11,16 +11,22 @@
 # directory is put in front of PATH for the one Cargo command below, because
 # the shell tool and its rows find `nu` by name.
 #
-# The rows are the ignored lib tests of meerkat-tools behind the feature
-# integration-real-tests that the filter's two prefixes name:
+# The rows are the ignored tests of meerkat-tools that the filter names. Its
+# library's, behind the feature integration-real-tests:
 #   - the shell tool's own rows (builtin::shell::tool::tests::integration_real_):
 #     most run the default shell, Nushell; the ones that set the shell to `sh`
 #     need no Nushell and run here too;
+#   - the job tools' rows (the same prefix under job_cancel_tool,
+#     job_status_tool and jobs_list_tool): they launch `sh` on a job manager
+#     with durable stores and need no Nushell;
 #   - the composite tests' Nushell launches
 #     (builtin::composite::shell_beside_file_tools_tests::a_nushell_launch_).
-#     The contracts print how many rows of each prefix the sources hold; a
-#     prefix without rows selects nothing, and nothing else says so here:
-#     --no-tests=fail fails only a run that selects no row at all.
+# And the ignored rows of its integration target integration_shell_jobs
+# (integration_real_), which launch `sh` through a dispatcher with durable
+# stores and carry no feature gate.
+# The contracts print how many rows of each kind the sources hold; a part of
+# the filter without rows selects nothing, and nothing else says so here:
+# --no-tests=fail fails only a run that selects no row at all.
 #
 # MEERKAT_REQUIRE_NUSHELL=1 makes a row that needs Nushell fail where no `nu`
 # is on PATH. Without the variable such a row of the shell tool's own tests
@@ -47,9 +53,9 @@ nu="$(python3 -I scripts/fetch-pinned-nushell.py "${dir}")"
 nu_dir="$(dirname "${nu}")"
 echo "pinned Nushell: ${nu} (version $("${nu}" --version))"
 
-filter='test(/^builtin::shell::tool::tests::integration_real_/) | test(/^builtin::composite::shell_beside_file_tools_tests::a_nushell_launch_/)'
+filter='test(/^builtin::shell::(tool|job_cancel_tool|job_status_tool|jobs_list_tool)::tests::integration_real_/) | test(/^builtin::composite::shell_beside_file_tools_tests::a_nushell_launch_/) | (binary(integration_shell_jobs) & test(/^integration_real_/))'
 PATH="${nu_dir}:${PATH}" MEERKAT_REQUIRE_NUSHELL=1 ./scripts/repo-cargo nextest run \
-  -p meerkat-tools --lib --features integration-real-tests \
+  -p meerkat-tools --lib --test integration_shell_jobs --features integration-real-tests \
   --run-ignored ignored-only -E "${filter}" \
   --locked --no-tests=fail --no-fail-fast \
   --status-level all --final-status-level fail --success-output immediate

@@ -475,27 +475,7 @@ impl JobManager {
         let service = durable.service();
         let now = unix_time_ms();
         for job in &jobs {
-            if job.machine_state.lifecycle_phase == JobPhase::Running
-                && job
-                    .machine_state
-                    .lease_expires_at_ms
-                    .is_some_and(|lease_expires_at_ms| now > lease_expires_at_ms)
-            {
-                let attempt_id =
-                    job.machine_state
-                        .current_attempt_id
-                        .as_ref()
-                        .ok_or_else(|| {
-                            shell_io(format!(
-                                "running job {} has no committed attempt",
-                                job.job_id
-                            ))
-                        })?;
-                let write = AttemptWriteAuthority {
-                    attempt_id: meerkat_jobs::AttemptId::new(attempt_id)
-                        .map_err(shell_job_error)?,
-                    fence: meerkat_jobs::FenceToken::new(job.machine_state.current_fence),
-                };
+            if let Some(write) = expired_running_attempt(job, now)? {
                 service
                     .observe_lease_expired(&job.job_id, write, now)
                     .await
@@ -3024,6 +3004,157 @@ async fn own_stored_job(
                     SHELL_RUNNER_NAME | MONITOR_RUNNER_NAME
                 )
         }))
+}
+
+/// The write authority of the attempt that runs `job`, when its lease has
+/// expired at `now_ms`: the worker that claimed the job stopped renewing it,
+/// so no attempt is left to settle the job or to read a request for it.
+/// `None` for a job that is not running or whose lease still holds.
+///
+/// # Errors
+///
+/// The job is running without a committed attempt.
+fn expired_running_attempt(
+    job: &meerkat_jobs::StoredJob,
+    now_ms: u64,
+) -> Result<Option<AttemptWriteAuthority>, ShellError> {
+    let lease_expired = job.machine_state.lifecycle_phase == JobPhase::Running
+        && job
+            .machine_state
+            .lease_expires_at_ms
+            .is_some_and(|lease_expires_at_ms| now_ms > lease_expires_at_ms);
+    if !lease_expired {
+        return Ok(None);
+    }
+    let attempt_id = job
+        .machine_state
+        .current_attempt_id
+        .as_ref()
+        .ok_or_else(|| {
+            shell_io(format!(
+                "running job {} has no committed attempt",
+                job.job_id
+            ))
+        })?;
+    Ok(Some(AttemptWriteAuthority {
+        attempt_id: meerkat_jobs::AttemptId::new(attempt_id).map_err(shell_job_error)?,
+        fence: meerkat_jobs::FenceToken::new(job.machine_state.current_fence),
+    }))
+}
+
+/// What became of the shell jobs of a session that is over, when their end
+/// was requested ([`end_session_shell_jobs`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SessionShellJobsEnd {
+    /// Jobs no attempt was running (never claimed, waiting for a retry, or
+    /// claimed by a worker whose lease expired): each is cancelled now.
+    pub cancelled: Vec<meerkat_jobs::JobId>,
+    /// Jobs an attempt is running: each now holds a durable cancel request.
+    /// The attempt reads it on its next lease heartbeat, ends the job's
+    /// process group and commits the cancellation. Until that commit the job
+    /// is not ended: a job that keeps a cancel request without a terminal
+    /// result has an attempt that did not stop it.
+    pub cancel_requested: Vec<meerkat_jobs::JobId>,
+    /// Jobs whose request the store refused, each with the store's error.
+    /// Nothing was requested for these.
+    pub unanswered: Vec<(meerkat_jobs::JobId, String)>,
+    /// Jobs that were not asked because the caller's deadline had passed
+    /// before their turn came. They are untouched.
+    pub not_reached: Vec<meerkat_jobs::JobId>,
+}
+
+/// Request the end of every shell job and monitor whose origin is the
+/// session `origin_session_id` under the realm tag `realm_id` and that is
+/// not ended yet.
+///
+/// For a session that is over (archived): nothing of it reads a job's
+/// result any more, so a job it left running is ended instead of running on
+/// without an owner. The jobs are found as [`own_stored_job`] finds one: the
+/// same realm tag, the same origin session, a runner this module starts. A
+/// monitor an operator started for the session through the host's route is
+/// one of them: its notices have nowhere to go. A job of another session,
+/// realm tag or kind is not touched.
+///
+/// The request is the durable one a `shell_job_cancel` call makes, so it
+/// reaches an attempt whichever process runs it. A job whose worker's lease
+/// expired is first observed as lost, as a recovery of the session's jobs
+/// observes it, and the request then ends it at once: the session will not
+/// be built again, so no later recovery would. One job's refused request
+/// does not stop the others: it is listed and the rest are still asked.
+///
+/// `ask_until` is the caller's deadline (an archive's own). It is read before
+/// each job's request: once it has passed no further job is asked, and the
+/// jobs left are listed as not reached and untouched. A request in flight
+/// ends first, bounded by the store's own waits, and the listing is made
+/// whatever the deadline. A job store's calls may never yield (the SQLite
+/// store runs its statements where it is called), so a timeout around this
+/// future could not stop it between jobs; the deadline is checked here.
+///
+/// # Errors
+///
+/// The store could not list the session's jobs. Nothing was requested.
+pub async fn end_session_shell_jobs(
+    job_store: Arc<dyn DetachedJobStore>,
+    realm_id: &str,
+    origin_session_id: &SessionId,
+    ask_until: Option<Instant>,
+) -> Result<SessionShellJobsEnd, ShellError> {
+    let jobs = job_store
+        .list_for_origin(realm_id, origin_session_id, usize::MAX)
+        .await
+        .map_err(shell_job_error)?;
+    let service = DetachedJobService::new(job_store);
+    let now = unix_time_ms();
+    let mut end = SessionShellJobsEnd::default();
+    for job in jobs {
+        if job.terminal_result.is_some()
+            || !matches!(
+                job.spec.runner.name(),
+                SHELL_RUNNER_NAME | MONITOR_RUNNER_NAME
+            )
+        {
+            continue;
+        }
+        if ask_until.is_some_and(|deadline| Instant::now() >= deadline) {
+            end.not_reached.push(job.job_id);
+            continue;
+        }
+        // A job whose worker stopped renewing its lease has no attempt to
+        // read a request. As a recovery of the session's jobs does, the loss
+        // is observed first, so that the request ends the job at once. An
+        // observation that is refused (the worker renewed after all) leaves
+        // the plain request, which a live attempt reads.
+        match expired_running_attempt(&job, now) {
+            Ok(Some(write)) => {
+                if let Err(error) = service.observe_lease_expired(&job.job_id, write, now).await {
+                    debug!(
+                        job_id = %job.job_id,
+                        %error,
+                        "the expired lease of an ended session's job was not observed"
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                debug!(
+                    job_id = %job.job_id,
+                    %error,
+                    "the attempt of an ended session's job could not be read"
+                );
+            }
+        }
+        match service.request_cancel(&job.job_id).await {
+            Ok(snapshot) => match snapshot.terminal_result {
+                Some(JobTerminalResult::Cancelled) => end.cancelled.push(job.job_id),
+                // The job ended by itself between the listing and the request.
+                Some(_) => {}
+                None => end.cancel_requested.push(job.job_id),
+            },
+            Err(error) => end.unanswered.push((job.job_id, error.to_string())),
+        }
+    }
+    Ok(end)
 }
 
 async fn hydrate_job(
@@ -7651,5 +7782,85 @@ mod durable_tests {
                 assert!(ran.exists(), "the host's route started the script");
             }
         }
+    }
+
+    /// The end of a session's shell jobs reads its caller's deadline before
+    /// each job's request and asks no further job once it has passed. The
+    /// SQLite job store runs its statements where it is called, so a timeout
+    /// around the step could not stop it between jobs: without the check a
+    /// step whose deadline had passed still asked every job. With a deadline
+    /// that has passed no job is asked and each is listed as not reached;
+    /// with one that holds every job is asked; a step without a deadline
+    /// then finds nothing left to ask.
+    #[tokio::test]
+    async fn the_end_of_a_sessions_jobs_asks_no_job_once_its_deadline_has_passed() {
+        let temp = TempDir::new().expect("tempdir");
+        let store: Arc<dyn DetachedJobStore> = Arc::new(
+            SqliteDetachedJobStore::open(temp.path().join("jobs.db"))
+                .expect("open detached job store"),
+        );
+        let service = DetachedJobService::new(store.clone());
+        let session = SessionId::new();
+        let mut job_ids = Vec::new();
+        for index in 0..3 {
+            let mut spec = test_job_spec(session.clone());
+            spec.execution_intent_id =
+                ExecutionIntentId::from_string(format!("deadline-intent-{index}")).expect("intent");
+            spec.submission_key =
+                JobSubmissionKey::new(format!("deadline-submission-{index}")).expect("submission");
+            job_ids.push(service.submit(spec).await.expect("submit").job_id);
+        }
+
+        let passed = Instant::now();
+        let end = end_session_shell_jobs(store.clone(), "test-realm", &session, Some(passed))
+            .await
+            .expect("the step answers");
+        let mut not_reached = end.not_reached.clone();
+        not_reached.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        let mut expected = job_ids.clone();
+        expected.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        assert_eq!(
+            (
+                end.cancelled.len(),
+                end.cancel_requested.len(),
+                end.unanswered.len(),
+                not_reached
+            ),
+            (0, 0, 0, expected),
+            "a step whose deadline has passed asks no job and lists each as not reached"
+        );
+        for job_id in &job_ids {
+            let job = service.get(job_id).await.expect("read").expect("job");
+            assert!(
+                job.terminal_result.is_none() && !job.cancel_requested,
+                "a job that was not reached is untouched: terminal {:?}, cancel requested: {}",
+                job.terminal_result,
+                job.cancel_requested
+            );
+        }
+
+        let holds = Instant::now() + Duration::from_mins(1);
+        let end = end_session_shell_jobs(store.clone(), "test-realm", &session, Some(holds))
+            .await
+            .expect("end the session's jobs");
+        assert_eq!(
+            (
+                end.cancelled.len(),
+                end.cancel_requested.len(),
+                end.unanswered.len(),
+                end.not_reached.len()
+            ),
+            (3, 0, 0, 0),
+            "under a deadline that holds every unclaimed job of the session is cancelled: {end:?}"
+        );
+
+        let again = end_session_shell_jobs(store, "test-realm", &session, None)
+            .await
+            .expect("ask again");
+        assert_eq!(
+            again,
+            SessionShellJobsEnd::default(),
+            "a second step finds nothing left to ask"
+        );
     }
 }

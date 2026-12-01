@@ -1884,20 +1884,21 @@ pub(super) async fn handle_mob_events_subscribe(
 // Cross-mob operations
 // ---------------------------------------------------------------------------
 
-async fn run_cross_mob_local_member_operation<T, F, Fut, G, GFut>(
+async fn run_cross_mob_local_member_operation<T, E, F, Fut, G, GFut>(
     runtime: &UnifiedRuntime,
     runtime_owner: Option<std::sync::Arc<UnifiedRuntime>>,
     _identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
     _local_member_id: &str,
     owned_operation: F,
     borrowed_operation: G,
-) -> Result<T, String>
+) -> Result<T, E>
 where
     T: Send + 'static,
+    E: Send + 'static,
     F: FnOnce(std::sync::Arc<UnifiedRuntime>) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+    Fut: std::future::Future<Output = Result<T, E>> + Send + 'static,
     G: FnOnce() -> GFut,
-    GFut: std::future::Future<Output = Result<T, String>>,
+    GFut: std::future::Future<Output = Result<T, E>>,
 {
     // UnifiedRuntime owns both local and remote identity admission at each
     // concrete member-plane mutation. Keeping the RPC layer out of the
@@ -2109,6 +2110,34 @@ pub(super) async fn handle_cross_mob_unwire(
     }
 }
 
+/// Why a cross-mob send was not carried out, as `meta/cross_mob/send`
+/// answers it.
+enum CrossMobSendFailure {
+    /// The content does not fit one request to the other gateway. Judged
+    /// before anything was written to it. It holds the two sizes and
+    /// nothing of the other gateway: where that gateway listens is this
+    /// host's own fact and is not said to a caller.
+    RequestTooLarge { limit_bytes: u64, actual_bytes: u64 },
+    /// Any other failure, in its own words.
+    Other(String),
+}
+
+impl From<crate::unified_runtime::cross_mob::CrossMobError> for CrossMobSendFailure {
+    fn from(error: crate::unified_runtime::cross_mob::CrossMobError) -> Self {
+        use crate::runtime::cross_mob_remote::RemoteMobError;
+        use crate::unified_runtime::cross_mob::CrossMobError;
+        match error {
+            CrossMobError::Remote(RemoteMobError::RequestTooLarge {
+                bytes, limit_bytes, ..
+            }) => Self::RequestTooLarge {
+                limit_bytes,
+                actual_bytes: bytes,
+            },
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
 pub(super) async fn handle_cross_mob_send(
     mob: &MobEntryRef<'_>,
     runtime_owner: Option<std::sync::Arc<UnifiedRuntime>>,
@@ -2162,7 +2191,9 @@ pub(super) async fn handle_cross_mob_send(
                         .resolve_mob(Some(&local_mob_id))
                         .await
                         .map_err(|error| {
-                            super::mob_addressing::mob_refusal_for_a_caller(&error).message
+                            CrossMobSendFailure::Other(
+                                super::mob_addressing::mob_refusal_for_a_caller(&error).message,
+                            )
                         })?;
                     hosted
                         .send_cross_mob_with_identity_runtime(
@@ -2173,7 +2204,7 @@ pub(super) async fn handle_cross_mob_send(
                             owned_identity_runtime.as_ref(),
                         )
                         .await
-                        .map_err(|err| err.to_string())
+                        .map_err(CrossMobSendFailure::from)
                 },
                 || async move {
                     local_mob
@@ -2185,7 +2216,7 @@ pub(super) async fn handle_cross_mob_send(
                             borrowed_identity_runtime.as_ref(),
                         )
                         .await
-                        .map_err(|err| err.to_string())
+                        .map_err(CrossMobSendFailure::from)
                 },
             )
             .await
@@ -2202,7 +2233,32 @@ pub(super) async fn handle_cross_mob_send(
                     })),
                     error: None,
                 },
-                Err(err) => JsonRpcResponse {
+                // The content does not fit one request to the other gateway.
+                // Nothing was sent, and the same content is refused again:
+                // the caller's content is what has to change. The message
+                // names the mob as the caller named it and the two sizes.
+                Err(CrossMobSendFailure::RequestTooLarge {
+                    limit_bytes,
+                    actual_bytes,
+                }) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32602,
+                        message: format!(
+                            "cross_mob/send: the content does not fit one request to mob \
+                             '{mob}' on another gateway: the request is {actual_bytes} bytes \
+                             and one request carries at most {limit_bytes}; nothing was sent"
+                        ),
+                        data: Some(serde_json::json!({
+                            "kind": "request_too_large",
+                            "limit_bytes": limit_bytes,
+                            "actual_bytes": actual_bytes,
+                        })),
+                    }),
+                },
+                Err(CrossMobSendFailure::Other(err)) => JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: response_id,
                     result: None,

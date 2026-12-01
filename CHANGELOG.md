@@ -220,7 +220,7 @@ them.
 
   Not changed, and a limit that stays: the mob's actor itself stands in the routed request until the runtime takes it, so commands of that mob's actor wait meanwhile as before. This change frees the reads of the roster and of the retained overlays, which do not go through the actor.
 
-  A read between two of a wake's writes sees the member's entry with the earlier write only (the restored overrides before the restored session's id). No read through a `MobHandle` pairs the two. No public type, wire format, schema or SDK changes.
+  A read between two of a wake's writes sees the roster with the earlier write only. There are two such states. The restored overrides stand before the restored session's id; no read through a `MobHandle` pairs the two. And for a member whose session no build had created, the row that records the session as created is in the roster while the request is with the runtime and the member still reads as waking. The entry named that session before, and the row drops only the inputs kept for the first build, which the mob's actor and a start read. Before this change a read made after the request saw that same roster, with the member still waking. No public type, wire format, schema or SDK changes.
 
 ### Security
 

@@ -1644,16 +1644,13 @@ async fn release_keeps_the_seat_and_the_wake_restores_the_same_incarnation() {
     fixture.finish().await;
 }
 
-/// How long a roster read through the handle may take while a wake's routed
-/// binding request is held: the read takes no part in the wake.
-const ROSTER_READ_BOUND: Duration = Duration::from_secs(2);
-
 /// Wake `member` with its routed binding request held, and read what stands
-/// while the request is with the runtime: whether a member list read through
-/// the handle answered within [`ROSTER_READ_BOUND`] and named the member,
-/// and whether the roster's and the retained overlays' locks were free. The
-/// request is released before this returns, and the wake's answer is
-/// returned with the readings.
+/// while the request is with the runtime: whether the roster's and the
+/// retained overlays' locks were free (the facts that carry the claim), and
+/// whether a member list read through the handle answered and named the
+/// member. The read waits the fixture's long bound, so a loaded host does
+/// not fail it with no guard held. The request is released before this
+/// returns, and the wake's answer is returned with the readings.
 async fn readings_while_the_wakes_binding_request_is_held(
     fixture: &WakeFixture,
     member: &AgentIdentity,
@@ -1671,12 +1668,12 @@ async fn readings_while_the_wakes_binding_request_is_held(
         .expect("the hold stays installed");
     let residency = fixture.residency(member);
 
-    let listed = tokio::time::timeout(ROSTER_READ_BOUND, fixture.handle.list_members())
+    let roster_free = fixture.handle.roster.try_write().is_ok();
+    let overlays_free = fixture.handle.per_spawn_external_tools.try_write().is_ok();
+    let listed = tokio::time::timeout(WAIT, fixture.handle.list_members())
         .await
         .ok()
         .map(|listed| listed.iter().any(|entry| &entry.agent_identity == member));
-    let roster_free = fixture.handle.roster.try_write().is_ok();
-    let overlays_free = fixture.handle.per_spawn_external_tools.try_write().is_ok();
     // Release before judging, so a reading that fails leaves no wake held
     // behind it.
     held.release
@@ -1799,17 +1796,22 @@ async fn a_member_list_read_answers_while_an_unborn_members_routed_binding_is_wi
     fixture.finish().await;
 }
 
-/// No guard of the roster or of the retained overlays can stand across a
-/// routed dispatch of a member restore's turn, read from the shipped source
-/// with a lexer pass (comments and literals blanked, test-only items
-/// removed): the wake's plan application takes no lock itself and hands the
-/// turn the published forms; the commit holds its roster and overlays only
-/// in the two forms; every await of the forms' writes is the write's own
-/// lock acquisition; and in each of the three functions that dispatch a
-/// routed effect in the turn (the bound step of a restored runtime, the
-/// creation of a never built member's session, the recreated session of a
-/// service that keeps no durable sessions) the only lock taken is the
-/// restore diagnostics'.
+/// What the shipped source says about guards of the roster and of the
+/// retained overlays in a member restore's turn, read with a lexer pass
+/// (comments and literals blanked, test-only items removed): the wake's
+/// plan application takes no lock itself and hands the turn the published
+/// forms; the commit holds its roster and overlays only in the two forms;
+/// every await of the forms' writes is the write's own lock acquisition,
+/// and its guard is a temporary of the expression that took it; and six
+/// functions of the turn take no lock but the restore diagnostics', for one
+/// statement: the three that dispatch a routed effect (the bound step of a
+/// restored runtime, the creation of a never built member's session, the
+/// recreated session of a service that keeps no durable sessions) and the
+/// three that call them (the bound step's choice between the first two,
+/// the successor search, the plan's application). A guard taken in a
+/// function this row does not name, or through an alias of a lock, is
+/// outside it; the two rows above read the locks themselves while a
+/// request is held.
 #[test]
 fn a_member_restores_turn_takes_no_roster_or_overlay_guard_around_a_routed_dispatch() {
     use super::fail_stop_cause::{brace_group_end, function_body, shipped_code, whole_identifier};
@@ -1899,21 +1901,30 @@ fn a_member_restores_turn_takes_no_roster_or_overlay_guard_around_a_routed_dispa
             writes.matches(".write().await").count(),
             "`{forms}` awaits something other than its own lock: a guard could stand across it"
         );
+        assert_eq!(
+            writes.matches(".write().await").count(),
+            writes.matches(".write().await.").count() + writes.matches(".write().await)").count(),
+            "`{forms}` keeps a guard beyond the expression that took it"
+        );
         assert!(
             !names(&writes, "dispatch_routed_effect"),
             "`{forms}` dispatches a routed effect"
         );
     }
-    for signature in [
-        "async fn resolve_seeded_member_runtime_restoration(",
-        "async fn resolve_member_seat_session_created(",
-        "async fn apply_member_restore_provision(",
+    // (the function, whether it dispatches a routed effect itself)
+    for (signature, dispatches) in [
+        ("async fn resolve_seeded_member_runtime_restoration(", true),
+        ("async fn resolve_member_seat_session_created(", true),
+        ("async fn apply_member_restore_provision(", true),
+        ("async fn resolve_restored_member_bound(", false),
+        ("async fn restore_member_on_successor(", false),
+        ("pub(super) async fn apply_member_restore_plan(", false),
     ] {
         let body = function_body(&builder, signature)
             .map(|body| &builder[body])
             .unwrap_or_else(|| panic!("builder.rs has no shipped `{signature}`"));
         assert!(
-            names(body, "dispatch_routed_effect"),
+            !dispatches || names(body, "dispatch_routed_effect"),
             "`{signature}` no longer dispatches a routed effect: pin the function that does"
         );
         let body = dense(body);

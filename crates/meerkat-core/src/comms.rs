@@ -2698,10 +2698,8 @@ mod marks;
 pub use marks::PeerMessageMarks;
 mod marks_delivery;
 pub use marks_delivery::{MarkedSendReceipt, PeerMessageMarksDelivery};
-// The word a receiver uses for a member it took is exported with its first
-// use from another crate, the acknowledgement that names it.
-#[allow(dead_code)]
 mod message_member;
+pub use message_member::PeerMessageMember;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

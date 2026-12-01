@@ -288,6 +288,28 @@ impl RuntimeCommsCommandHandle {
         Ok(receipt)
     }
 
+    /// [`Self::send_with_governed_origin`] for a peer message with its
+    /// delivery marks: the runtime's marked send, observed by the same
+    /// post-commit hooks.
+    pub async fn send_marked(
+        &self,
+        command: CommsCommand,
+        marks: meerkat_core::comms::PeerMessageMarks,
+        origin: Option<meerkat_core::GovernedSendOrigin>,
+    ) -> Result<meerkat_core::comms::MarkedSendReceipt, SendError> {
+        let observation_command = command.clone();
+        let marked = self.runtime.send_marked(command, marks, origin).await?;
+        if let Some(dispatcher) = &self.post_commit_hooks
+            && let Some(observation) = meerkat_core::HookObservation::from_committed_peer_send(
+                &observation_command,
+                &marked.receipt,
+            )
+        {
+            dispatcher.dispatch(observation);
+        }
+        Ok(marked)
+    }
+
     pub async fn peers(&self) -> Vec<PeerDirectoryEntry> {
         self.runtime.peers().await
     }
@@ -969,6 +991,25 @@ async fn dispatch(
     command: CommsCommand,
     governed_origin: Option<meerkat_core::GovernedSendOrigin>,
 ) -> Result<Value, CommsToolCallError> {
+    // No tool has an argument for a mark.
+    dispatch_marked(
+        ctx,
+        command,
+        meerkat_core::comms::PeerMessageMarks::default(),
+        governed_origin,
+    )
+    .await
+}
+
+/// [`dispatch`] for a command with the delivery marks its message carries.
+/// Both routes carry them to the receiver, signed with the envelope's kind
+/// over a socket: the runtime's marked send, and the send without a runtime.
+async fn dispatch_marked(
+    ctx: &ToolContext,
+    command: CommsCommand,
+    marks: meerkat_core::comms::PeerMessageMarks,
+    governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+) -> Result<Value, CommsToolCallError> {
     // Capture peer display label for error normalization before consuming the command.
     let peer_for_errors = match &command {
         CommsCommand::PeerMessage { to, .. }
@@ -981,9 +1022,16 @@ async fn dispatch(
     let cmd_kind = command.command_kind().to_string();
 
     if let Some(runtime) = &ctx.runtime {
-        let sent = runtime
-            .send_with_governed_origin(command, governed_origin)
-            .await;
+        let sent = if marks.is_empty() {
+            runtime
+                .send_with_governed_origin(command, governed_origin)
+                .await
+        } else {
+            runtime
+                .send_marked(command, marks, governed_origin)
+                .await
+                .map(|marked| marked.receipt)
+        };
         let receipt = sent.map_err(|error| match error {
             // The runtime refused a response addressed to a peer that did not
             // send the request: the call's `peer_id` is the invalid argument.
@@ -1041,7 +1089,15 @@ async fn dispatch(
         return Ok(sent_result(&cmd_kind, receipt));
     }
 
-    Ok(dispatch_without_runtime(ctx, command, peer_for_errors, cmd_kind, governed_origin).await?)
+    Ok(dispatch_without_runtime(
+        ctx,
+        command,
+        marks,
+        peer_for_errors,
+        cmd_kind,
+        governed_origin,
+    )
+    .await?)
 }
 
 /// Transport-only dispatch for a tool context without runtime command
@@ -1049,10 +1105,21 @@ async fn dispatch(
 async fn dispatch_without_runtime(
     ctx: &ToolContext,
     command: CommsCommand,
+    marks: meerkat_core::comms::PeerMessageMarks,
     peer_for_errors: Option<String>,
     cmd_kind: String,
     governed_origin: Option<meerkat_core::GovernedSendOrigin>,
 ) -> Result<Value, String> {
+    if !marks.is_empty()
+        && !matches!(
+            command,
+            CommsCommand::PeerMessage { .. } | CommsCommand::IncarnationFencedPeerMessage { .. }
+        )
+    {
+        return Err(
+            "invalid_command: delivery marks are carried by a peer message only".to_string(),
+        );
+    }
     if matches!(
         command,
         CommsCommand::PeerRequest { .. } | CommsCommand::PeerResponse { .. }
@@ -1093,9 +1160,9 @@ async fn dispatch_without_runtime(
             reject_runtime_less_blob_blocks(blocks.as_deref())?;
             // The per-send taint override rides to the router's stamping
             // choke point even on the runtime-less fallback path.
-            let outcome = ctx
+            let (outcome, _took) = ctx
                 .router
-                .send_with_id_and_origin(
+                .send_with_extras(
                     dest_peer_id,
                     uuid::Uuid::new_v4(),
                     crate::types::MessageKind::Message {
@@ -1108,6 +1175,7 @@ async fn dispatch_without_runtime(
                     },
                     content_taint,
                     governed_origin,
+                    crate::signed_extras::SignedKindExtras::marks(marks),
                 )
                 .await
                 .map_err(|e| format_router_send_error(&dest_display, e))?;
@@ -1129,9 +1197,9 @@ async fn dispatch_without_runtime(
             ..
         } => {
             reject_runtime_less_blob_blocks(blocks.as_deref())?;
-            let outcome = ctx
+            let (outcome, _took) = ctx
                 .router
-                .send_with_id_and_origin(
+                .send_with_extras(
                     dest_peer_id,
                     uuid::Uuid::new_v4(),
                     crate::types::MessageKind::IncarnationFencedMessage {
@@ -1144,6 +1212,7 @@ async fn dispatch_without_runtime(
                     },
                     content_taint,
                     governed_origin,
+                    crate::signed_extras::SignedKindExtras::marks(marks),
                 )
                 .await
                 .map_err(|e| format_router_send_error(&dest_display, e))?;
@@ -1375,6 +1444,9 @@ fn peer_sendability_tool_name(kind: PeerSendability) -> &'static str {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[cfg(feature = "workspace-tests")]
+    mod marks_carry_rows;
+
     use super::*;
     use crate::{CommsRuntime, PubKey};
     use meerkat_contracts::wire::supervisor_bridge::{

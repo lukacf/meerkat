@@ -1147,13 +1147,18 @@ impl ConsoleScheduleToolGate {
     /// `meerkat_schedule_get` of that schedule reads it.
     ///
     /// A receipt of a write that stated a target carries the target the
-    /// schedule holds after it. Where this gate would not answer the agent's
-    /// read of that schedule (the gate hides it from the agent, it is one of
-    /// the schedules only the host or the Console reads, or it cannot be
-    /// read now), the receipt is answered without the target: a write's
-    /// answer shows no target the agent's read withholds. Everything else
-    /// the receipt says stays, since the agent wrote the schedule and holds
-    /// its id.
+    /// schedule holds after it. The gate reads the schedule once, by the id
+    /// the receipt names, and keeps the target only when that read holds the
+    /// schedule at the receipt's own revision and the schedule is one this
+    /// gate answers to the agent: not one it hides from the agent, and not
+    /// one of the schedules only the host or the Console reads. In every
+    /// other case the receipt is answered without the target: the id does
+    /// not parse, the schedule cannot be read, another write has moved it
+    /// past the receipt's revision (the target the receipt carries is then
+    /// not the one this read judged), or the agent's own read would not be
+    /// answered. So a write's answer shows no target the agent's read
+    /// withholds. Everything else the receipt says stays, since the agent
+    /// wrote the schedule and holds its id.
     ///
     /// An answer that is no receipt is left as it is: an error, and the
     /// whole schedule a call asked for by name, which a write answered
@@ -1174,25 +1179,41 @@ impl ConsoleScheduleToolGate {
         if !receipt.contains_key("changed") || !receipt.contains_key("target") {
             return outcome;
         }
-        let read = match receipt.get("schedule_id") {
-            Some(schedule_id) => {
-                let mut read = serde_json::Map::new();
-                read.insert("schedule_id".to_string(), schedule_id.clone());
-                Value::Object(read)
-            }
-            None => Value::Null,
-        };
-        if matches!(
-            self.verdict("meerkat_schedule_get", &read, context).await,
-            GateVerdict::Pass
-        ) && read.is_object()
-        {
+        if self.answers_the_written_schedule(&receipt, context).await {
             return outcome;
         }
         receipt.remove("target");
         outcome.result.content =
             meerkat_core::types::ContentBlock::text_vec(Value::Object(receipt).to_string());
         outcome
+    }
+
+    /// Whether the schedule `receipt` names, read now, is the schedule as
+    /// the receipt's write left it and one this gate answers to the agent
+    /// calling with `context`.
+    async fn answers_the_written_schedule(
+        &self,
+        receipt: &serde_json::Map<String, Value>,
+        context: &meerkat_core::ToolDispatchContext,
+    ) -> bool {
+        let Some(schedule_id) = receipt
+            .get("schedule_id")
+            .and_then(Value::as_str)
+            .and_then(|raw| ScheduleId::parse(raw).ok())
+        else {
+            return false;
+        };
+        let Ok(schedule) = self.service.get(&schedule_id).await else {
+            return false;
+        };
+        let at_the_receipts_revision = serde_json::to_value(schedule.revision)
+            .ok()
+            .is_some_and(|revision| receipt.get("revision") == Some(&revision));
+        at_the_receipts_revision
+            && !is_console_schedule(&schedule)
+            && !is_steward_schedule(&schedule)
+            && !is_source_runner_schedule(&schedule)
+            && !self.hides(&schedule, context).await
     }
 }
 
@@ -1979,6 +2000,131 @@ mod tests {
             moved.get("target").is_none(),
             "the update's receipt shows no target the writer's read withholds: {moved}"
         );
+    }
+
+    /// A tool dispatcher that answers every call with one canned result.
+    struct Answers(Value);
+
+    #[async_trait]
+    impl meerkat_core::AgentToolDispatcher for Answers {
+        fn tools(&self) -> Arc<[Arc<meerkat_core::types::ToolDef>]> {
+            Vec::new().into()
+        }
+
+        async fn dispatch(
+            &self,
+            call: ToolCallView<'_>,
+        ) -> Result<meerkat_core::ToolDispatchOutcome, meerkat_core::ToolError> {
+            Ok(
+                meerkat_core::types::ToolResult::new(
+                    call.id.to_string(),
+                    self.0.to_string(),
+                    false,
+                )
+                .into(),
+            )
+        }
+    }
+
+    /// What an update of `schedule_id` answers through a gate over `service`
+    /// when the tools under the gate answer `receipt`.
+    async fn answered_through_the_gate(
+        service: &ScheduleService,
+        schedule_id: &ScheduleId,
+        receipt: Value,
+    ) -> Value {
+        let gate = ConsoleScheduleToolGate::new(Arc::new(Answers(receipt)), service.clone());
+        let args = raw(&json!({ "schedule_id": schedule_id.to_string(), "name": "renamed" }));
+        let outcome = gate
+            .dispatch(call("meerkat_schedule_update", &args))
+            .await
+            .expect("the update reaches the tools");
+        serde_json::from_str(&outcome.result.text_content()).unwrap()
+    }
+
+    /// A RECEIPT KEEPS ITS TARGET ONLY FOR THE SCHEDULE AS ITS WRITE LEFT
+    /// IT. The gate reads the schedule once, by the id the receipt names:
+    /// the target stays when that read holds the receipt's own revision. A
+    /// receipt of an earlier revision than the schedule now holds (another
+    /// write came between the write and the gate's read) is answered
+    /// without the target, and so is a receipt whose id names no schedule:
+    /// neither is a schedule the gate judged for this caller.
+    #[tokio::test]
+    async fn a_receipt_keeps_its_target_only_for_the_schedule_as_its_write_left_it() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let target = json!({ "target_kind": "host_runnable", "runnable": "nightly-report" });
+        let stored = service
+            .create(create_request(
+                serde_json::from_value(target.clone()).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let receipt = |schedule_id: Value, revision: Value| {
+            json!({
+                "schedule_id": schedule_id,
+                "phase": "active",
+                "revision": revision,
+                "changed": { "kind": "updated", "fields": ["target"] },
+                "next_occurrence_ordinal": 1,
+                "target": target,
+            })
+        };
+        let written_at = serde_json::to_value(stored.revision).unwrap();
+
+        // The schedule holds the receipt's revision: the target stays.
+        let current = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!(stored.schedule_id.to_string()), written_at.clone()),
+        )
+        .await;
+        assert_eq!(
+            current["target"], target,
+            "a receipt of the schedule's own revision keeps its target: {current}"
+        );
+
+        // A receipt whose id names no schedule: nothing was judged for it.
+        let unnamed = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!("not a schedule id"), written_at.clone()),
+        )
+        .await;
+        assert!(
+            unnamed.get("target").is_none(),
+            "a receipt whose id does not parse is answered without its target: {unnamed}"
+        );
+        assert_eq!(unnamed["changed"]["kind"], "updated", "{unnamed}");
+
+        // Another write moves the schedule past the receipt's revision.
+        let moved = service
+            .update(
+                &stored.schedule_id,
+                meerkat::UpdateScheduleRequest {
+                    target: Some(
+                        serde_json::from_value(
+                            json!({ "target_kind": "host_runnable", "runnable": "weekly-report" }),
+                        )
+                        .unwrap(),
+                    ),
+                    ..meerkat::UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(moved.revision > stored.revision, "the schedule moved on");
+        let stale = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!(stored.schedule_id.to_string()), written_at),
+        )
+        .await;
+        assert!(
+            stale.get("target").is_none(),
+            "a receipt of an earlier revision than the schedule holds is answered without \
+             its target: {stale}"
+        );
+        assert_eq!(stale["schedule_id"], json!(stored.schedule_id.to_string()));
     }
 
     /// Agents' schedule tools leave the host's memory steward alone, as they

@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.contracts.json",
+  "compilerOptions": {
+    "types": ["vitest/globals", "chai"]
+  },
+  "files": ["vitest.setup.ts"]
+}

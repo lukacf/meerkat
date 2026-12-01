@@ -3828,6 +3828,17 @@ pub struct IdentityRuntime {
     unseated_records: StdMutex<identity_family::UnseatedRecords>,
     bootstrap_status: watch::Sender<IdentityBootstrapStatus>,
     bootstrap_generation: StdMutex<u64>,
+    /// The head of Core's member lifecycle journal that the pass which
+    /// published the current bootstrap snapshot read before it read Core's
+    /// entries. A seat Core journaled at or below it told that pass nothing
+    /// new; a seat above it is one Core made after the pass's reads
+    /// ([`Self::raise_bootstrap_entry_at_core_seat`]). `None` from the
+    /// moment a pass is pending until it publishes its snapshot (so also
+    /// after a pass that failed before it published), and for a pass whose
+    /// read of the head failed: no seat raises an entry of such a snapshot.
+    /// Set with the snapshot, and dropped by the pending step, under the
+    /// generation's lock.
+    bootstrap_seen_through: StdMutex<Option<super::bridge::MemberLifecycleJournalHead>>,
     bootstrap_controller: Mutex<()>,
     /// The held bootstrap pass in progress, if any: fresh creations of its
     /// roster identities are held until the pass decides them.
@@ -4848,6 +4859,7 @@ impl IdentityRuntime {
             unseated_records: StdMutex::new(identity_family::UnseatedRecords::default()),
             bootstrap_status,
             bootstrap_generation: StdMutex::new(0),
+            bootstrap_seen_through: StdMutex::new(None),
             bootstrap_controller: Mutex::new(()),
             held_create_pass: StdMutex::new(None),
             host_held: StdMutex::new(BTreeSet::new()),
@@ -5068,10 +5080,15 @@ impl IdentityRuntime {
         true
     }
 
+    /// Publish a pass's snapshot, with the head of Core's member lifecycle
+    /// journal the pass read before its reads of Core's entries
+    /// (`seen_through`; `None` for a pending snapshot and for a head that did
+    /// not read), in one step under the generation's lock.
     fn replace_bootstrap_status(
         &self,
         expected_generation: u64,
         mut status: IdentityBootstrapStatus,
+        seen_through: Option<super::bridge::MemberLifecycleJournalHead>,
     ) -> bool {
         let current_generation = self
             .bootstrap_generation
@@ -5086,6 +5103,10 @@ impl IdentityRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        *self
+            .bootstrap_seen_through
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = seen_through;
         self.bootstrap_status.send_replace(status);
         true
     }
@@ -5174,7 +5195,8 @@ impl IdentityRuntime {
         // the aggregate states themselves happen to look ready.
         status.complete = false;
         status.ready = false;
-        self.replace_bootstrap_status(generation, status);
+        // A pending snapshot: no seat raises an entry of it.
+        self.replace_bootstrap_status(generation, status, None);
     }
 
     fn begin_identity_bootstrap_pending(&self, mode: IdentityBootstrapMode) -> u64 {
@@ -5187,6 +5209,14 @@ impl IdentityRuntime {
             *generation = 1;
         }
         let current_generation = *generation;
+        // The head the previous pass read goes with that pass's standing:
+        // from here until this pass publishes its own snapshot, no seat
+        // raises an entry. A pass that fails before its reads so keeps no
+        // earlier head beside its failure stamps.
+        *self
+            .bootstrap_seen_through
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.bootstrap_status.send_modify(|snapshot| {
             snapshot.mode = mode;
             snapshot.complete = false;
@@ -5334,6 +5364,16 @@ impl IdentityRuntime {
             first_boot_pending: Vec::new(),
             deferred: Vec::new(),
         };
+        // The head of Core's member lifecycle journal, read before the pass
+        // reads Core's entries: a seat Core journals after it is one those
+        // reads may not show, and the lifecycle projection raises the
+        // identity's entry at such a seat
+        // ([`Self::raise_bootstrap_entry_at_core_seat`]). A head that does
+        // not read leaves the snapshot to the next pass.
+        let seen_through = match self.bridge.as_ref() {
+            Some(bridge) => bridge.member_lifecycle_journal_head().await.ok(),
+            None => None,
+        };
         // One read of Core's member history serves every identity of the
         // pass, beside one read of Core's entry of each. A failed read is the
         // pass's own error, so the snapshot is never ready on a read that
@@ -5360,6 +5400,10 @@ impl IdentityRuntime {
         // clears on its own: broken in the pass's snapshot, and asked again
         // by the pass's warm.
         let mut asked_again_by_warm = BTreeSet::new();
+        // The identities the pass settles broken because Core holds no
+        // member of them (below): Core's entry of each is read once more
+        // after the snapshot is published.
+        let mut settled_unseated = Vec::new();
         for spec in roster {
             let refusal = result.outcomes.get(&spec.identity).and_then(|outcome| {
                 if let super::orchestrator::RestoreOutcome::Refused(error) = outcome {
@@ -5425,6 +5469,7 @@ impl IdentityRuntime {
                 && !result.outcomes.contains_key(&spec.identity)
                 && let Some(refusal) = self.unseated_refusal(&spec.identity).await
             {
+                settled_unseated.push(spec.identity.clone());
                 (IdentityBootstrapState::Broken, Some(refusal.to_string()))
             } else {
                 (state, error)
@@ -5452,8 +5497,24 @@ impl IdentityRuntime {
             .sort_by(|left, right| left.identity.cmp(&right.identity));
         status.refresh_aggregates();
         log_candidate_deferral_census(&status);
-        if !self.replace_bootstrap_status(generation, status.clone()) {
+        if !self.replace_bootstrap_status(generation, status.clone(), seen_through) {
             return;
+        }
+        // The pass read Core's entry of each identity it settled broken for
+        // the member Core did not hold, and published only now. A seat Core
+        // made in between is one the lifecycle projection may have run before
+        // this snapshot existed, and no later journal fact comes for it. So
+        // Core's entry of each is read once more: an identity Core now holds
+        // a member of reads active. Core's entry is the state Core last
+        // published, which can trail its journal by the step it is
+        // committing: a seat inside that one step is left to the next pass.
+        for identity in &settled_unseated {
+            if matches!(
+                self.core_entry_state(identity).await,
+                Ok(IdentityLifecycleState::Active)
+            ) {
+                self.raise_bootstrap_entry_of_live_member(identity);
+            }
         }
 
         let Some(concurrency) = warm_concurrency else {
@@ -9786,6 +9847,15 @@ impl IdentityRuntime {
     ///
     /// Nothing is published when the entry already reads Active.
     fn raise_bootstrap_entry_of_live_member(&self, identity: &AgentIdentity) {
+        self.raise_bootstrap_entry(identity, None);
+    }
+
+    /// [`Self::raise_bootstrap_entry_of_live_member`]'s body. With `seat`
+    /// (the incarnation of Core's member lifecycle journal and the cursor of
+    /// a seat in it), the entry is raised only while that seat is news to
+    /// the snapshot ([`Self::seat_is_news_to_the_bootstrap`]), judged under
+    /// the lock the snapshot is replaced under.
+    fn raise_bootstrap_entry(&self, identity: &AgentIdentity, seat: Option<(&str, u64)>) {
         let mut warming = false;
         {
             // Serialized with pass supersession, as every status mutation.
@@ -9793,6 +9863,11 @@ impl IdentityRuntime {
                 .bootstrap_generation
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((incarnation, cursor)) = seat
+                && !self.seat_is_news_to_the_bootstrap(incarnation, cursor)
+            {
+                return;
+            }
             self.bootstrap_status.send_if_modified(|snapshot| {
                 let Some(entry) = snapshot.identities.get_mut(identity) else {
                     return false;
@@ -9825,6 +9900,83 @@ impl IdentityRuntime {
                 .get_mut(identity)
         {
             *replaced = (IdentityBootstrapState::Active, None);
+        }
+    }
+
+    /// Whether the seat at `cursor` of Core's member lifecycle journal
+    /// `incarnation` is one Core made after the reads of the pass that
+    /// published the current bootstrap snapshot: it is a seat of the journal
+    /// whose head that pass read first, and its cursor lies past that head.
+    /// A seat of another journal (the mob was made again between the two
+    /// reads) is not: the next pass reads that journal's head. Never while
+    /// the snapshot carries no head: a pass is pending or failed before it
+    /// published, or the pass's read of the head failed.
+    fn seat_is_news_to_the_bootstrap(&self, incarnation: &str, cursor: u64) -> bool {
+        self.bootstrap_seen_through
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|head| head.incarnation == incarnation && cursor > head.cursor)
+    }
+
+    /// Whether the bootstrap snapshot tracks `identity` with an entry that
+    /// does not read Active, which a seat of its member may raise
+    /// ([`Self::raise_bootstrap_entry_at_core_seat`]). A read of the snapshot
+    /// alone.
+    pub(super) fn bootstrap_entry_may_be_raised(&self, identity: &AgentIdentity) -> bool {
+        self.bootstrap_status
+            .borrow()
+            .identities
+            .get(identity)
+            .is_some_and(|entry| entry.state != IdentityBootstrapState::Active)
+    }
+
+    /// The bootstrap snapshot's entry of `identity` at a seat of its member
+    /// that the lifecycle projection reached in Core's member lifecycle
+    /// journal (at `cursor`, of the journal `incarnation`) and that the
+    /// journal still holds current. A roster pass settles an identity Core
+    /// holds no member of as broken (it awaits its host's preparation, its
+    /// held creation or its seat), and the seat Core makes later, in a step
+    /// of its own, tells that pass's snapshot nothing: the entry reads Active
+    /// here, as after a successful wake
+    /// ([`Self::raise_bootstrap_entry_of_live_member`]).
+    ///
+    /// A seat is not a member Core vouches for, so three things must hold.
+    /// The seat is news to the snapshot
+    /// ([`Self::seat_is_news_to_the_bootstrap`]): a seat Core journaled
+    /// before the pass's reads told that pass nothing new, and must not undo
+    /// what the pass settled for a wake it met refused. Core's entry of the
+    /// identity, read here, does not read Broken: Core holds the member
+    /// Broken, or refused the identity's declaration for good. And that
+    /// entry can be read. An entry that shows no member yet raises: it is the
+    /// state Core last published, trailing the journal's seat by the step
+    /// Core is committing. (A member that ended after the projection found
+    /// its seat current reads the same and is raised too; the next pass
+    /// settles it.)
+    pub(super) async fn raise_bootstrap_entry_at_core_seat(
+        &self,
+        identity: &AgentIdentity,
+        incarnation: &str,
+        cursor: u64,
+    ) {
+        if !self.bootstrap_entry_may_be_raised(identity)
+            || !self.seat_is_news_to_the_bootstrap(incarnation, cursor)
+        {
+            return;
+        }
+        match self.core_entry_state(identity).await {
+            Ok(IdentityLifecycleState::Broken) => {}
+            Ok(IdentityLifecycleState::Active | IdentityLifecycleState::Dormant) => {
+                self.raise_bootstrap_entry(identity, Some((incarnation, cursor)));
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %identity,
+                    %error,
+                    "Core's entry of the identity did not read at its member's seat; its \
+                     bootstrap entry stays as it is"
+                );
+            }
         }
     }
 

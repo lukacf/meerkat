@@ -4691,9 +4691,9 @@ dependencies = [
 
 [[package]]
 name = "oai-rt-rs"
-version = "0.5.1"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4599e99d72b96a11b2c1faec40780ecfee890bf2a422916d0bf1915edfeb87fc"
+checksum = "7d719facf3f38107e4cf5144e23fdcd1a96fb17a998d4e4c1a1f466444ebd2ff"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

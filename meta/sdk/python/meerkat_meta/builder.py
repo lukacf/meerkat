@@ -441,7 +441,7 @@ class MetaBuilder:
         return self
 
     def openai_live(self, config: OpenAiLiveGatewayConfig) -> MetaBuilder:
-        """Install the public OpenAI Live (``gpt-live-1``) host registration.
+        """Install the public OpenAI Live (``gpt-live-1.1``) host registration.
 
         Serialized as ``runtime_options.openai_live``. Disabled by default and
         requires a gateway binary compiled with ``openai-live``. It exposes

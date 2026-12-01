@@ -306,6 +306,13 @@ present. Restore them together from the same copy. A clean shutdown does not
 guarantee that all committed data has moved from the write-ahead log into the
 main database file.
 
+A database and the `-wal` and `-shm` files that SQLite keeps beside it (its
+write-ahead log and that log's index) are one store, and a mob's store is
+such a database too. Do not put one database file back by itself. A database
+file restored alone beside the log files of the store it replaces is read
+together with those log files: a reader gets the pages that log holds in
+place of the same pages of the file you restored.
+
 A successful restart is not proof that the backup is complete. After a clean
 SDK shutdown of `rpc_gateway` 0.9.15, a copy without the SQLite side files
 started without warning: the agents, their sessions and the Console timeline

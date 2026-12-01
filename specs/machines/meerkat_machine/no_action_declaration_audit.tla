@@ -11,16 +11,33 @@
 \* can only end: the arms that would ask the model again (the resolved tool
 \* calls going back to the model, the boundary continuing, the extraction)
 \* are refused while a reason stands. A turn that completes keeps the reason
-\* beside its completed terminal, which is what the service commits; a
-\* cancelled boundary, every other terminal and every run start clear it.
+\* beside its completed terminal, which is what the service commits. Of the
+\* arms this audit drives, a cancelled boundary, a cancelled run, a failed
+\* run, the binding of the next run and the start of a run's turn clear it.
 \*
-\* This audit keeps the generated MeerkatMachine model unchanged and drives,
-\* for two runs and two reasons, a conversation run from its start through
-\* one tool round to its boundary and its end, with the declaration and the
-\* resume offered for either run at every step, the boundary cancel, the
-\* run's cancellation, the commit and the start of the next run. The
-\* generated ci.cfg binds no run id, so its own sweep enables none of these
-\* arms; this audit is where they are checked. Properties:
+\* WHAT IS DRIVEN. This audit keeps the generated MeerkatMachine model
+\* unchanged and drives, for two runs and two reasons: a conversation run
+\* from its start through one tool round (without and with one barrier
+\* operation) to its boundary and its end; the declaration and the resume,
+\* offered for either run at every step; the boundary cancel; the run's
+\* three terminals (RunCancelled, RunFailed, RunCompleted); the commit; a
+\* session registration and the binding of a run after the commit
+\* (PrepareAttached, PrepareAttachedRetainingUnsettledCompletion); a retire
+\* request after the commit and the drain of the retired session, which
+\* binds a queued run (DrainQueuedRunRetired,
+\* DrainQueuedRunRetiredRetainingUnsettledCompletion); and the start of the
+\* next run's turn. The generated ci.cfg binds no run id, so its own sweep
+\* enables none of these arms; this audit is where they are checked.
+\*
+\* WHAT IS NOT DRIVEN. Of the 42 arms of the generated model whose own
+\* update line writes the reason (a count by script over the model's update
+\* lines), this audit drives 12. The other 30 are not driven and this audit
+\* says nothing of them: the conversation run's starts from the two phases
+\* not driven, the immediate-append starts and their terminals, the callback
+\* terminal, the extraction terminals, the turn's own failure, cancel, limit
+\* and budget terminals, the stop-gap suspension, the bindings from Idle,
+\* and the recovery of a completion result, which clears a standing reason
+\* when a recovered outcome is given. Properties:
 \*
 \*   every generated invariant of ci.cfg (kept), among them
 \*     no_action_reason_stands_only_at_a_round_end: a reason stands only
@@ -34,20 +51,26 @@
 \*     boundary, records its own reason, and leaves the run and the
 \*     lifecycle phase as they are;
 \*   AuditReasonEndsOnlyWithTheTurn (action property): a standing reason is
-\*     cleared only by a terminal that is not the completed one, or by the
-\*     start of a run;
+\*     cleared only by a terminal that is not the completed one, by the
+\*     start of a run's turn, or by the binding of a run. The binding is a
+\*     fourth clearing step this property did not permit before: a binding
+\*     leaves the committed turn's completed phase and clears the terminal's
+\*     run, so the machine clears the reason there too, and a later run's
+\*     end cannot read as the earlier declaration's;
 \*   AuditCompletedReasonNamesItsRun (invariant): beside a completed turn a
 \*     standing reason has the terminal's run recorded, and while a run is
-\*     current that run is the terminal's;
+\*     current that run is the terminal's (a binding clears the terminal's
+\*     run, and it clears the reason with it);
 \*   AuditReasonNamesItsDeclaringRun (invariant, over a history variable of
 \*     this audit, no field of the machine): the run whose declaration or
 \*     resume last set the standing reason is the current run while the
 \*     round waits or is at its boundary, and the terminal's run once the
 \*     turn has completed.
 \*
-\* That a declared turn asks no model again, and that no reason crosses a
-\* run's start, are the generated invariant's own refusals; the audit seeds
-\* those defects against it and states no second property for them.
+\* That a declared turn asks no model again, that a failed run leaves no
+\* reason beside its failed turn, and that no reason crosses a run's start,
+\* are the generated invariant's own refusals; the audit seeds those defects
+\* against it and states no second property for them.
 \*
 \* AuditWitness* operators are reachability goals the runner checks as
 \* expected violations, so the properties are not vacuous: a declaration, a
@@ -65,8 +88,16 @@
 \* The other witnesses register the round first and declare after it: the
 \* machine allows that order and the agent loop does not take it; they stay,
 \* as the wider model.
+\* The run's own terminals and the next binding: a run that fails in its
+\* declaring round and a run that fails after its declared turn completed
+\* each end Failed with no reason; a RunCompleted after the declared turn
+\* completed leaves the turn completed with its reason; the binding of a
+\* run after the commit clears the reason; a run bound after such a
+\* commit that completes, or fails, finds no earlier reason; and the drain
+\* of a retired session clears the reason as it binds a queued run, which
+\* then completes with no earlier reason.
 \* With
-\* --mutants the runner also checks that thirteen
+\* --mutants the runner also checks that sixteen
 \* seeded defects are refused: the boundary, the resolved tool calls and
 \* the extraction each asking the model again after a declaration, a run
 \* start and a cancelled boundary that keep the reason, a resume that stays
@@ -74,8 +105,9 @@
 \* current (each refused by the history invariant alone, with the action
 \* properties left out of that run), a declaration at the model request, a
 \* resume that records another reason than its own, a round registration
-\* and a satisfied barrier that each drop the reason, and a completion that
-\* records no run.
+\* and a satisfied barrier that each drop the reason, a completion that
+\* records no run, a failed run that keeps the reason, a binding that
+\* keeps the reason, and a drain that keeps the reason.
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* no_action_declaration_audit.sh.
@@ -102,11 +134,18 @@ VARIABLE audit_declared_behind_barrier
 \* "BarrierSatisfied"; "None" while no reason stands.
 VARIABLE audit_loop_order
 
+\* History of this audit, not a field of the machine: whether a run was
+\* bound, after a commit, while a reason of the committed turn still stood;
+\* FALSE again once a turn starts.
+VARIABLE audit_bound_after_declared
+
 AuditRuns == {"runid_1", "runid_2"}
 AuditFirstRun == "runid_1"
 AuditReasons == {"NothingToDo", "Superseded"}
 \* The one barrier operation a round may register.
 AuditBarrierOp == "opid_1"
+\* The one session a run is bound for after a commit.
+AuditSession == "sessionid_1"
 
 \* A conversation run's start, from the machine's first phase and from a
 \* session whose earlier turn ended.
@@ -117,6 +156,19 @@ AuditStartNext(r) ==
 
 AuditDeclare(r, reason) == DeclareNoActionRecorded(r, reason)
 AuditResume(r, reason) == ResumeDeclaredNoActionToBoundary(r, reason)
+\* A run's failure as the runtime reports it: no apply failure cause, no
+\* message, not a machine terminal failure, no source.
+AuditRunFailed(r) == RunFailed(r, None, None, FALSE, None, "alpha")
+\* The binding of a run after a commit, with and without a completion
+\* result still unsettled.
+AuditBind(r) ==
+    \/ PrepareAttached(AuditSession, r)
+    \/ PrepareAttachedRetainingUnsettledCompletion(AuditSession, r)
+\* The binding of a queued run by the drain of a retired session, with and
+\* without a completion result still unsettled.
+AuditDrain(r) ==
+    \/ DrainQueuedRunRetired(r)
+    \/ DrainQueuedRunRetiredRetainingUnsettledCompletion(r)
 
 AuditPrefix ==
     \/ model_step_count = 0 /\ AuditStartFirst(AuditFirstRun)
@@ -138,17 +190,28 @@ AuditQuietArm(r) ==
     \/ ExtractionStart(r)
     \/ RequestCancelAfterBoundary(r)
     \/ RunCancelled(r)
+    \/ AuditRunFailed(r)
+    \/ RunCompleted(r)
     \/ ServiceTurnCommittedRunningToAttached(r)
+    \/ RegisterSessionRunning(AuditSession, None, {})
+    \/ RetireRequestedFromIdleUnbound(AuditSession)
     \/ AuditStartNext(r)
     \/ PrimitiveAppliedConversation(r)
 
-\* A step that sets no reason keeps the history while a reason stands and
-\* clears it wherever the reason is cleared.
-AuditOlderHistoryKept ==
+\* A step that sets no reason keeps the declaration's history while a reason
+\* stands and clears it wherever the reason is cleared.
+AuditDeclarationHistoryKept ==
     /\ audit_declared_by' =
            IF turn_no_action_reason' = None THEN None ELSE audit_declared_by
     /\ audit_declared_behind_barrier' =
            IF turn_no_action_reason' = None THEN FALSE ELSE audit_declared_behind_barrier
+\* A step that binds no run keeps the binding's history until a turn starts.
+AuditBindingHistoryKept ==
+    audit_bound_after_declared' =
+        IF turn_phase' = "ApplyingPrimitive" THEN FALSE ELSE audit_bound_after_declared
+AuditOlderHistoryKept ==
+    /\ AuditDeclarationHistoryKept
+    /\ AuditBindingHistoryKept
 \* The order history moves from `from` to `to` at the step that follows
 \* it, stays elsewhere, and is cleared wherever the reason is cleared.
 AuditOrderAfter(from, to) ==
@@ -172,6 +235,11 @@ AuditRound ==
         \/ /\ OpsBarrierSatisfied(r, {AuditBarrierOp})
            /\ AuditOlderHistoryKept
            /\ AuditOrderAfter("RegisteredBarrier", "BarrierSatisfied")
+        \/ /\ (AuditBind(r) \/ AuditDrain(r))
+           /\ AuditDeclarationHistoryKept
+           /\ AuditOrderAfter("None", "None")
+           /\ audit_bound_after_declared' =
+                  (audit_bound_after_declared \/ turn_no_action_reason # None)
         \/ /\ \E reason \in AuditReasons : AuditDeclare(r, reason)
            /\ audit_declared_by' = Some(r)
            /\ audit_declared_behind_barrier' =
@@ -179,10 +247,12 @@ AuditRound ==
                       \/ (has_barrier_ops = TRUE /\ barrier_satisfied = FALSE))
            /\ audit_loop_order' =
                   IF tool_calls_pending # 0 THEN "Declared" ELSE audit_loop_order
+           /\ AuditBindingHistoryKept
         \/ /\ \E reason \in AuditReasons : AuditResume(r, reason)
            /\ audit_declared_by' = Some(r)
            /\ audit_declared_behind_barrier' = audit_declared_behind_barrier
            /\ audit_loop_order' = audit_loop_order
+           /\ AuditBindingHistoryKept
 
 AuditNext ==
     \/ AuditPrefix /\ AuditHistoryKept
@@ -193,8 +263,9 @@ AuditSpec ==
     /\ audit_declared_by = None
     /\ audit_declared_behind_barrier = FALSE
     /\ audit_loop_order = "None"
+    /\ audit_bound_after_declared = FALSE
     /\ [][AuditNext]_<<vars, audit_declared_by, audit_declared_behind_barrier,
-                       audit_loop_order>>
+                       audit_loop_order, audit_bound_after_declared>>
 
 AuditStateConstraint == model_step_count <= AuditMaxSteps
 
@@ -235,13 +306,14 @@ AuditResumeGoesToTheBoundary ==
 \* defects against that invariant.
 
 \* A standing reason is cleared only by a terminal that is not the completed
-\* one, or by the start of a run: nothing drops a declaration while its
-\* round waits or at its boundary.
+\* one, by the start of a run's turn, or by the binding of a run: nothing
+\* drops a declaration while its round waits or at its boundary.
 AuditReasonEndsOnlyWithTheTurn ==
     [][(turn_no_action_reason # None /\ turn_no_action_reason' = None) =>
            \/ turn_phase' = "Cancelled"
            \/ turn_phase' = "Failed"
            \/ turn_phase' = "ApplyingPrimitive"
+           \/ (current_run_id = None /\ current_run_id' # None)
       ]_vars
 
 \* Beside a completed turn a standing reason has the terminal's run
@@ -319,6 +391,65 @@ AuditWitnessLoopOrderBarrierCompletedStep ==
     /\ audit_loop_order = "BarrierSatisfied"
     /\ turn_no_action_reason # None
     /\ \E r \in AuditRuns : BoundaryCompleteCompleted(r)
+\* A run fails in its declaring round, with no outcome recorded yet: the
+\* turn is failed and no reason stands.
+AuditWitnessFailedInTheDeclaringRoundStep ==
+    /\ turn_no_action_reason # None
+    /\ turn_phase = "WaitingForOps"
+    /\ terminal_outcome = None
+    /\ \E r \in AuditRuns : AuditRunFailed(r)
+    /\ turn_phase' = "Failed"
+    /\ turn_no_action_reason' = None
+\* A run fails after its declared turn completed: the turn is failed and no
+\* reason stands beside it.
+AuditWitnessFailedAfterCompletedStep ==
+    /\ turn_no_action_reason # None
+    /\ turn_phase = "Completed"
+    /\ \E r \in AuditRuns : AuditRunFailed(r)
+    /\ turn_phase' = "Failed"
+    /\ turn_no_action_reason' = None
+\* A RunCompleted after the declared turn completed leaves the turn
+\* completed and its reason standing.
+AuditWitnessRunCompletedKeepsStep ==
+    /\ turn_no_action_reason # None
+    /\ turn_phase = "Completed"
+    /\ \E r \in AuditRuns : RunCompleted(r)
+    /\ turn_phase' = "Completed"
+    /\ turn_no_action_reason' = turn_no_action_reason
+\* The binding of a run after the commit of a declared completed turn
+\* clears the reason.
+AuditWitnessBindingClearsStep ==
+    /\ turn_no_action_reason # None
+    /\ \E r \in AuditRuns : AuditBind(r)
+    /\ turn_no_action_reason' = None
+\* A run bound after such a commit completes with no turn of its own
+\* started: it finds no earlier reason and leaves none.
+AuditWitnessLaterRunCompletedStep ==
+    /\ audit_bound_after_declared
+    /\ turn_no_action_reason = None
+    /\ \E r \in AuditRuns : RunCompleted(r)
+    /\ turn_no_action_reason' = None
+\* The same run fails instead: failed, and no reason.
+AuditWitnessLaterRunFailedStep ==
+    /\ audit_bound_after_declared
+    /\ turn_no_action_reason = None
+    /\ \E r \in AuditRuns : AuditRunFailed(r)
+    /\ turn_phase' = "Failed"
+    /\ turn_no_action_reason' = None
+\* The drain of a retired session binds a queued run after the commit of a
+\* declared completed turn, and clears the reason.
+AuditWitnessDrainClearsStep ==
+    /\ turn_no_action_reason # None
+    /\ \E r \in AuditRuns : AuditDrain(r)
+    /\ turn_no_action_reason' = None
+\* A run so drained completes with no turn of its own started: it finds no
+\* earlier reason and leaves none.
+AuditWitnessDrainedRunCompletedStep ==
+    /\ audit_bound_after_declared
+    /\ pre_run_phase = Some("Retired")
+    /\ turn_no_action_reason = None
+    /\ \E r \in AuditRuns : RunCompleted(r)
+    /\ turn_no_action_reason' = None
 
 NotAuditWitnessDeclared == [][~AuditWitnessDeclaredStep]_vars
 NotAuditWitnessResumed == [][~AuditWitnessResumedStep]_vars
@@ -331,4 +462,12 @@ NotAuditWitnessDeclaredBehindBarrier == [][~AuditWitnessDeclaredBehindBarrierSte
 NotAuditWitnessBarrierDeclaredCompleted == [][~AuditWitnessBarrierDeclaredCompletedStep]_vars
 NotAuditWitnessLoopOrderCompleted == [][~AuditWitnessLoopOrderCompletedStep]_vars
 NotAuditWitnessLoopOrderBarrierCompleted == [][~AuditWitnessLoopOrderBarrierCompletedStep]_vars
+NotAuditWitnessFailedInTheDeclaringRound == [][~AuditWitnessFailedInTheDeclaringRoundStep]_vars
+NotAuditWitnessFailedAfterCompleted == [][~AuditWitnessFailedAfterCompletedStep]_vars
+NotAuditWitnessRunCompletedKeeps == [][~AuditWitnessRunCompletedKeepsStep]_vars
+NotAuditWitnessBindingClears == [][~AuditWitnessBindingClearsStep]_vars
+NotAuditWitnessLaterRunCompleted == [][~AuditWitnessLaterRunCompletedStep]_vars
+NotAuditWitnessLaterRunFailed == [][~AuditWitnessLaterRunFailedStep]_vars
+NotAuditWitnessDrainClears == [][~AuditWitnessDrainClearsStep]_vars
+NotAuditWitnessDrainedRunCompleted == [][~AuditWitnessDrainedRunCompletedStep]_vars
 ====

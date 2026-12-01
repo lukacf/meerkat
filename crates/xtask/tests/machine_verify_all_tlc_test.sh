@@ -660,17 +660,21 @@ fi
 # boundary and its end, for two runs and two reasons, with a turn's
 # declaration of no action (DeclareNoActionRecorded) and the resumed run
 # that goes past its model request (ResumeDeclaredNoActionToBoundary) offered
-# for either run at every step. The generated ci.cfg binds no run id, so the
-# sweep enables neither arm; this audit is where they are checked: a declared
-# turn asks no model again and starts no extraction, the reason stands only
-# while the round waits, at its boundary or beside a completed turn, it is
-# cleared only with the turn, and it names the run that declared it (a
+# for either run at every step, the run's three terminals (RunCancelled,
+# RunFailed, RunCompleted), the commit, and the binding of the next run after
+# it by a prepare or by a retired session's drain. The generated ci.cfg binds
+# no run id, so the sweep enables none of
+# these arms; this audit is where they are checked: a declared turn asks no
+# model again and starts no extraction, the reason stands only while the
+# round waits, at its boundary or beside a completed turn, a failed run and
+# the next run's binding clear it, and it names the run that declared it (a
 # history variable of the audit, no field of the machine). One round registers
 # a barrier operation, so a declaration made while that operation is out is
 # driven too, and the agent loop's own order (the declaration before the
-# round's registration) is witnessed to its completion. It requires eleven
-# witnesses reached and refuses thirteen seeded defects (--mutants). 8 steps
-# reach every witness. It runs in shard audits-av.
+# round's registration) is witnessed to its completion. The audit's header
+# names the arms that write the reason and are not driven. It requires
+# nineteen witnesses reached and refuses sixteen seeded defects (--mutants).
+# 8 steps reach every witness. It runs in shard audits-av.
 no_action_declaration_audit="${workspace_root}/specs/machines/meerkat_machine/no_action_declaration_audit.sh"
 if [[ ! -x "${no_action_declaration_audit}" ]]; then
   echo "error: no-action declaration audit runner is missing from workspace runfiles: ${no_action_declaration_audit}" >&2

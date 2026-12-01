@@ -231,16 +231,22 @@ pub(crate) enum MemberDeliveryStanding {
     /// the roster of a running mob and is neither ending nor broken.
     Begin,
     /// The member's life ended: MobMachine records its retirement with
-    /// nothing in flight and no successor owed, or this host destroyed its
-    /// mob.
+    /// nothing in flight and no successor owed, the identity was removed (its
+    /// name's tombstone), or this host destroyed its mob.
     IdentityEnded { detail: String },
     /// The member exists, or may exist, and takes no delivery now: its mob
     /// is stopped or cannot be read, the member is ending, broken, not yet
-    /// seated, or between the retirement and the spawn of a respawn.
+    /// seated, or between the retirement and the spawn of a respawn; or the
+    /// mob holds the name for an entry this build cannot read.
     NotNow { detail: String },
+    /// The identity is an archived identity entry: an operator's record that
+    /// it has no member and takes nothing until it is unarchived. The
+    /// identity is not gone.
+    Archived { detail: String },
     /// The mob runs and holds nothing for the name: no roster entry, no
-    /// identity entry, no member lifecycle and no respawn. Nothing says a
-    /// member of that name exists, existed or ended.
+    /// identity entry of any kind (readable, unreadable or removed), no
+    /// member lifecycle and no respawn. Nothing says a member of that name
+    /// exists, existed or ended.
     NoRecord { detail: String },
     /// This host holds no mob of that id and has no record that it
     /// destroyed one. That is no fact about the member: this host cannot
@@ -256,14 +262,21 @@ impl MobMcpState {
     /// loaded, and answers that the member takes no delivery now.
     ///
     /// Only a positive fact says the member's life ended: this host's own
-    /// record that it destroyed the mob, or MobMachine's record that the
-    /// member's retirement is complete with nothing in flight and no
-    /// successor owed ([`meerkat_mob::MobHandle::member_life_ended`]), read
-    /// after an actor command so that a lifecycle command in flight is
-    /// answered first. An identity entry the mob holds with no member
-    /// (unseated) stands, whatever its member's retirement recorded. A
-    /// member whose respawn MobMachine holds is not ended either, and a name
-    /// the mob holds nothing for is answered as that.
+    /// record that it destroyed the mob, the tombstone of a removed identity,
+    /// or MobMachine's record that the member's retirement is complete with
+    /// nothing in flight and no successor owed
+    /// ([`meerkat_mob::MobHandle::member_life_ended`]), read after an actor
+    /// command so that a lifecycle command in flight is answered first.
+    ///
+    /// For a name the roster does not hold, the mob's typed read of the name
+    /// ([`meerkat_mob::MobHandle::identity_entry`]) is taken before its
+    /// member lifecycle: an identity entry with no member (unseated) stands,
+    /// whatever its member's retirement recorded, and an archived one
+    /// ([`meerkat_mob::UnseatedEntryCause::Archived`]) is answered as
+    /// archived; a name reserved for an entry this build cannot read stands,
+    /// since this build cannot say how; a removed name is ended. A member
+    /// whose respawn MobMachine holds is not ended either, and a name the mob
+    /// holds nothing for is answered as that.
     ///
     /// # Errors
     /// A read that failed: this host's mobs are not restored, the mob
@@ -274,7 +287,9 @@ impl MobMcpState {
         mob_id: &MobId,
         identity: &AgentIdentity,
     ) -> Result<MemberDeliveryStanding, MobError> {
-        use MemberDeliveryStanding::{Begin, IdentityEnded, NoRecord, NotNow, NotThisHosts};
+        use MemberDeliveryStanding::{
+            Archived, Begin, IdentityEnded, NoRecord, NotNow, NotThisHosts,
+        };
         self.ensure_restored().await?;
         {
             let hosted = self.hosted.read().await;
@@ -317,15 +332,59 @@ impl MobMcpState {
                 _ => Begin,
             });
         }
-        // An identity entry outlives a retirement of its member: while the
-        // mob holds the entry the identity stands, with no member.
-        if let meerkat_mob::IdentityEntryRead::Entry(entry) = handle.identity_entry(identity)? {
-            return Ok(NotNow {
-                detail: format!(
-                    "identity entry {identity} of mob {mob_id} has no member: {:?}",
-                    entry.standing
-                ),
-            });
+        // The roster holds no member of the name: the mob's typed read of
+        // the name answers before its member lifecycle does.
+        match handle.identity_entry(identity)? {
+            // An archived identity entry: an operator's record that it takes
+            // nothing until it is unarchived.
+            meerkat_mob::IdentityEntryRead::Entry(entry)
+                if entry.standing
+                    == meerkat_mob::EntryStanding::Unseated(
+                        meerkat_mob::UnseatedEntryCause::Archived,
+                    ) =>
+            {
+                return Ok(Archived {
+                    detail: format!("mob member not found: {identity}"),
+                });
+            }
+            // An identity entry outlives a retirement of its member: while
+            // the mob holds the entry the identity stands, with no member.
+            meerkat_mob::IdentityEntryRead::Entry(entry) => {
+                return Ok(NotNow {
+                    detail: format!(
+                        "identity entry {identity} of mob {mob_id} has no member: {:?}",
+                        entry.standing
+                    ),
+                });
+            }
+            // The mob holds the name for an entry this build cannot read:
+            // this build cannot say how it stands, so it stands.
+            meerkat_mob::IdentityEntryRead::Unreadable { .. } => {
+                return Ok(NotNow {
+                    detail: format!(
+                        "mob {mob_id} holds the name {identity} for an entry this build cannot read"
+                    ),
+                });
+            }
+            // A removed identity's tombstone: the name is never an entry or
+            // a member again.
+            meerkat_mob::IdentityEntryRead::Removed => {
+                return Ok(IdentityEnded {
+                    detail: format!("identity {identity} of mob {mob_id} was removed"),
+                });
+            }
+            // No entry: a worker's name, or a name the mob never held. Its
+            // member lifecycle answers below.
+            meerkat_mob::IdentityEntryRead::NotAnEntry { .. } => {}
+            // An answer this build does not know states no fact it can
+            // class: the name stands.
+            _ => {
+                return Ok(NotNow {
+                    detail: format!(
+                        "mob {mob_id} answers for the name {identity} in a form this build does not know"
+                    ),
+                });
+            }
         }
         if handle.member_life_ended(identity)? {
             return Ok(IdentityEnded {
@@ -1149,8 +1208,9 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
         let member = AgentIdentity::from(identity.member.as_str());
         // The probe reads the standing the delivery reads. A member that can
         // take a prompt is ready. So is one that exists and takes none now
-        // (its mob is stopped, it is retiring, unseated, or between the
-        // retirement and the spawn of a respawn): its delivery is deferred
+        // (its mob is stopped, it is retiring, unseated, between the
+        // retirement and the spawn of a respawn, or held under a name this
+        // build cannot read): its delivery is deferred
         // on that same standing with nothing begun, and the occurrence stays
         // claimable. The probe has no other answer that keeps it: a missing
         // target is ended by the missing-target policy, a busy one by the
@@ -1159,10 +1219,14 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
             Ok(MemberDeliveryStanding::Begin | MemberDeliveryStanding::NotNow { .. }) => {
                 Ok(Some(TargetProbeOutcome::Ready))
             }
-            // Missing on a positive fact: the member's life ended. And
-            // missing as before for a name the mob holds nothing for.
+            // Missing on a positive fact: the member's life ended, or the
+            // identity is archived (an operator's record that it takes no
+            // prompt until it is unarchived; an occurrence due after its
+            // unarchive finds it seated again). And missing as before for a
+            // name the mob holds nothing for.
             Ok(
                 MemberDeliveryStanding::IdentityEnded { detail }
+                | MemberDeliveryStanding::Archived { detail }
                 | MemberDeliveryStanding::NoRecord { detail },
             ) => Ok(Some(TargetProbeOutcome::Missing {
                 detail: Some(detail),
@@ -1265,6 +1329,16 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
                 }
                 MemberDeliveryStanding::NotNow { detail } => {
                     return Err(ScheduleDomainError::DeliveryRepairDeferred { detail });
+                }
+                // An archived identity is not gone: a delivery that reaches
+                // it is deferred with nothing begun, never ended as a
+                // missing target.
+                MemberDeliveryStanding::Archived { .. } => {
+                    return Err(ScheduleDomainError::DeliveryRepairDeferred {
+                        detail: format!(
+                            "identity {member} of mob {mob_id} is archived and takes no prompt until it is unarchived"
+                        ),
+                    });
                 }
                 // Nothing says a member of that name ended: unknown stays
                 // deferred, never ended as a missing target.

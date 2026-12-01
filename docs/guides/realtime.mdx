@@ -54,7 +54,7 @@ Key invariants:
 `ModelCapabilities.realtime: bool` is set per model in the curated catalog (`meerkat-models`; the `ModelCapabilities` type lives in `meerkat_core::model_profile`). Capability is catalog data, not prefix inference:
 
 - **OpenAI Realtime**: `gpt-realtime-2` — the model for the ordinary shipped Realtime adapter, with still-image input advertised as `capabilities.image_in == true`.
-- **Public GPT Live**: `gpt-live-1.1` (the default) and `gpt-live-1` also advertise `realtime == true`, but require the host-composed `openai-live` / execution-identity / WebRTC path described in [GPT Live](#gpt-live-public-openai-live-api), not the Realtime WebSocket factory.
+- **Public GPT Live**: `gpt-live-1.1` (the default on main) and `gpt-live-1` (the default in Meerkat 0.9.19) also advertise `realtime == true`, but require the host-composed `openai-live` / execution-identity / WebRTC path described in [GPT Live](#gpt-live-public-openai-live-api), not the Realtime WebSocket factory.
 - **Private experimental GPT Live**: `gpt-live-1-codex` is a separate experimental catalog row on the deprecated `experimental-gpt-live` path, not an ordinary Realtime model.
 - **Gemini**: reserved for future `*-live*` endpoints — no production models today.
 - **Anthropic**: no realtime-capable models today.
@@ -645,8 +645,8 @@ methods do not proxy a placed member's host-local session in multi-host v1.
 ## GPT Live (public OpenAI Live API)
 
 `gpt-live-1.1` is OpenAI's continuous voice model on the public Live API, and
-the default of this path since Meerkat 0.9.20; `gpt-live-1`, the original
-model, stays in the catalog for a host that pins it. The Live API is a
+the default on main. Meerkat 0.9.19 defaults to `gpt-live-1`; a host on
+main can still pin that model. The Live API is a
 different protocol from Realtime: audio runs continuously with provider-owned
 speech scheduling, and the voice model does not run tools. Instead the session is
 started with a *client delegation*: when the voice model decides a request
@@ -889,6 +889,19 @@ context" only after actual media activation. `ProviderAcknowledged` proves an
 exact provider receipt, not model consumption, spoken output, or playback.
 Summary failure remains visible while media can remain active; it never
 silently changes to ready or falls back to raw history.
+
+A failed summary degrades the call, it does not disable it. The failure is
+terminal for the channel (one preparation per channel, never retried), so no
+summary will arrive. On main, nothing waits for one: the result of
+delegated work is released at once, and rows committed during the call (a
+typed turn, another member's answer, runtime work) are delivered once the
+reserved history prefix has been forgone, which the channel's context drain
+does before the first such row. The voice then works without the earlier
+conversation's summary, `Failed(reason)` stays the reported state for the
+rest of the call, and the next call prepares a summary afresh. In 0.9.19 and
+earlier a failed summary held every delegated result and every later row for
+the rest of the call: the delegated work ran and its answer reached the text
+conversation, while the voice kept saying it would report back.
 
 The provider owner bounds the total append and fragments it within the public
 500-token limit. A complete acknowledgement requires every exact fragment

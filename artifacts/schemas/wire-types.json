@@ -148132,7 +148132,7 @@
         "description": "Where a mob stands, as `mob/standing` answers it. The first six words\nare a served mob's, from what its actor observed; the others say why\nthe mob is not served, and none of them means idle. Two of the first\nsix are also given without counts from the host's own record of a\nmob that has no actor to ask: see `finished` and `stopped`. Only\n`idle` says idle: a quiet running mob whose evidence was not all read\nreads `unknown`. The vocabulary may grow: a reader keeps a word it\ndoes not know and treats it as unknown, never as idle."
       },
       "WireMobStandingComposed": {
-        "description": "The mark of a standing the host composed, and the mob's own answer\nbeside it.\n\nA mob's actor reads its own members and nothing outside them: while a\nmember of the mob owns a mob with seated members, the actor answers\n`unknown` with the one cause `owned_mob_members_unread`. A host that\nserves the mob and the mobs its members own can read them together and\nanswer `idle` or `busy` in that answer's place. Such an answer carries\nthis mark, and an answer that is the mob's own, as its actor observed\nit, never does: the two are told apart by its presence. The mark holds\nwhat the mob's own observation said, so the answer keeps both. It stands\nonly beside a composed `idle` or `busy`.",
+        "description": "The mark of a standing the host composed, and the mob's own answer\nbeside it.\n\nA mob's actor reads its own members and nothing outside them: while a\nmember of the mob owns a mob with seated members, the actor answers\n`unknown` with the one cause `owned_mob_members_unread`. A host that\nserves the mob can read it together with the mobs its members own or\ncreated and answer `idle` or `busy` over all of them. Such an answer\ncarries this mark, and an answer that is the mob's own, as its actor\nobserved it, never does. The mark holds what the mob's own observation\nsaid, so the answer keeps both: `unknown` with that cause, or `idle`\nonce the sessions that seated those members were registered anew (the\nmob was unloaded and loaded again, or the host restarted). It stands\nonly beside a composed `idle` or `busy`.",
         "properties": {
           "own_causes": {
             "description": "The causes of that own answer. They are not causes of the answer\nthat carries the mark: a composed answer has no `causes` of its own.",
@@ -148370,7 +148370,7 @@
             "type": "null"
           }
         ],
-        "description": "Present exactly when the host composed `standing` over the mobs the\nmob's members own; absent when `standing` is the mob's own answer.\nA reader that does not know this member reads the answer without\nit."
+        "description": "Present exactly when the host composed `standing` over the mobs the\nmob's members own or created. Absent otherwise: `standing` is then\nthe mob's own answer, with one exception. `unknown` with the one\ncause `owned_mob_members_unread` is also the host's word for a mob\nthat reads `idle` by itself while a mob one of its members created\ncould not be read together with it (it is not loaded, for one); it\nhas the form of the mob's own answer and no mark.\nA reader that does not know this member reads the answer without\nit."
       },
       "counts": {
         "anyOf": [
@@ -208650,7 +208650,7 @@
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "description": "The mark of a standing the host composed, and the mob's own answer\nbeside it.\n\nA mob's actor reads its own members and nothing outside them: while a\nmember of the mob owns a mob with seated members, the actor answers\n`unknown` with the one cause `owned_mob_members_unread`. A host that\nserves the mob and the mobs its members own can read them together and\nanswer `idle` or `busy` in that answer's place. Such an answer carries\nthis mark, and an answer that is the mob's own, as its actor observed\nit, never does: the two are told apart by its presence. The mark holds\nwhat the mob's own observation said, so the answer keeps both. It stands\nonly beside a composed `idle` or `busy`.",
+    "description": "The mark of a standing the host composed, and the mob's own answer\nbeside it.\n\nA mob's actor reads its own members and nothing outside them: while a\nmember of the mob owns a mob with seated members, the actor answers\n`unknown` with the one cause `owned_mob_members_unread`. A host that\nserves the mob can read it together with the mobs its members own or\ncreated and answer `idle` or `busy` over all of them. Such an answer\ncarries this mark, and an answer that is the mob's own, as its actor\nobserved it, never does. The mark holds what the mob's own observation\nsaid, so the answer keeps both: `unknown` with that cause, or `idle`\nonce the sessions that seated those members were registered anew (the\nmob was unloaded and loaded again, or the host restarted). It stands\nonly beside a composed `idle` or `busy`.",
     "properties": {
       "own_causes": {
         "description": "The causes of that own answer. They are not causes of the answer\nthat carries the mark: a composed answer has no `causes` of its own.",

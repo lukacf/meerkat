@@ -583,14 +583,16 @@ Lifecycle and identity:
   `mob/restore_retry` (`mob/list` names quarantined mobs under `quarantined`),
   `mob/standing` (where a mob stands: `busy`, `idle`, `finished`, `closed`, `stopped`
   or `unknown` with `causes`, or why it is not served; `idle` only when every piece of
-  evidence was read; console owner). For a mob whose members own mobs on the same host,
-  the host reads those mobs too and, when it read every one of them and their members
+  evidence was read; console owner). For a mob whose members own or created mobs on
+  the same host, the host reads those mobs too (also after the mob was loaded again)
+  and, when it read every one of them and their members
   account for exactly what the mob did not match, answers `idle` (all quiet, and nothing
   moved while they were read) or `busy`
   (one of them working) in place of the mob's own `unknown` with
-  `owned_mob_members_unread`; that answer carries `composed` (the mob's own
+  `owned_mob_members_unread` or `idle`; that answer carries `composed` (the mob's own
   `own_standing` and `own_causes`), still the mob's own `counts`, and no `causes` of its
-  own. Otherwise, and without `composed`, the answer is the mob's own
+  own. Otherwise, and without `composed`, the answer is the mob's own, or `unknown` with
+  `owned_mob_members_unread` where a mob below could not be read (not loaded, for one)
 - `mob/members`, `mob/list_members_matching`, `mob/member_status`
 - `mob/spawn`, `mob/spawn_many`, `mob/spawn_helper`, `mob/fork_helper`
 - `mob/ensure_member`, `mob/reconcile`

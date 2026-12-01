@@ -2840,7 +2840,7 @@ between the observation and idle. There is always at least one, and
 | `previous_attachment_cleanup` | A member's previous attachment was still stopping when this actor took the member over |
 | `inputs_owed_to_no_registration` | A member's resume failed after its inputs were requeued, and its run state has not been read again since |
 | `scan_not_run` | The observation did not make its full read, because the mob was not quiet when the observation began: no member was asked |
-| `owned_mob_members_unread` | A session of this mob holds a seated member of another mob (one that a member of this mob created or owns), whose work this observation does not read |
+| `owned_mob_members_unread` | A session of this mob holds a seated member of another mob (one that a member of this mob created or owns), whose work this observation does not read. On `mob/standing` and in a tool's `standing` it is also the host's word for a mob one of this mob's members created that it could not read together with this mob (see the composed answer below) |
 | `member_operation_missing` | The mob holds a member as seated, and the session that owns the member's operation does not hold that operation as running or in flight |
 
 `Idle`, `accounted`, the causes after the first three and the fields of
@@ -2882,10 +2882,13 @@ as what they name stays.
   own observation, a mob whose members create or own members in other
   mobs does not stand idle while one of its sessions holds one of those;
   after such a new registration it can stand idle while the member is
-  still seated in its own mob. `mob/standing` and the `standing` of
-  `mob_list_members` can answer `idle` or `busy` in the cause's place
-  when the host that serves the mob read those mobs too: see the
-  composed answer below.
+  still seated in its own mob. That is the mob's own observation
+  (`MobHandle::observe_idle()`). `mob/standing` and the `standing` of
+  `mob_list_members` read the mobs the mob's members own or created as
+  well, before and after such a new registration: they can answer `idle`
+  or `busy` over all of them, and they answer `unknown` with this cause
+  where one of those mobs could not be read. See the composed answer
+  below.
 - `aborted_task_left_work` stands until the session the aborted task
   concerned is no longer registered with the runtime: for a member that
   stays, as long as it stays registered.
@@ -2928,66 +2931,160 @@ mob holds (Meta's Console gives it to every caller who is no
 administrator of its access configuration, for a loaded mob).
 Core's own surfaces never answer it. The three vocabularies of the answer (`standing`, `reason`, `causes`)
 may grow: keep a word you do not know and treat it as unknown, never as
-idle. An agent with manage scope over a mob reads the same answer as
+idle. An agent with manage scope over a mob reads where the mob stands as
 `standing` in the result of `mob_list_members` when it passes
-`include_standing: true`; the list does not observe the mob otherwise.
+`include_standing: true`, over the mobs that agent may view (the tool's
+rule is below); the list does not observe the mob otherwise.
 
 One answer of `mob/standing` is not the mob's own observation. While a
 member of a mob owns a mob with members of its own (a planner that created
 a helper mob and seated members in it), the mob's actor answers `unknown`
 with `owned_mob_members_unread`: it does not read another mob's work. A
-host that serves the mob and the mobs its members own reads them together
-and, when it could read them all (see below), answers in that answer's
-place:
+host that serves the mob reads it together with the mobs below it and,
+when it could read them all (see below), answers over all of them:
 
 - `idle` when every one of those mobs is quiet and nothing moved while
   they were read. A mob below is quiet when it stands idle by itself, or
   when it is such a mob in turn (its own answer is `unknown` with that one
-  cause) and the mobs its own members own are quiet;
+  cause) and the mobs below it are quiet;
 - `busy` when one of them is busy.
 
-Such an answer carries `composed`, which holds what the mob's own
-observation said (`own_standing`, `own_causes`), and its `counts` are still
+Two facts say which mobs are below a mob. A loaded mob records its owner:
+it is below the mob when that owner is the session of one of the mob's
+members. And every mob records, once, at its creation, the session that
+created it: a mob that is not loaded (or is being loaded, or is held) is
+below the mob when that session is the session of one of the mob's
+members. The second fact is durable and is read without loading the mob.
+A mob below that has finished (completed or destroyed) is left out: it
+takes no more work and holds none.
+
+The read starts from the mob's own answer, which is one of two: `unknown`
+with that one cause, or `idle`. The second matters after the mob was
+unloaded and loaded again, or the host restarted. Its sessions then no
+longer hold the members they seated in other mobs, and the mob's own
+observation can read `idle` while those members are still seated. The
+host finds the mobs the mob's members created all the same, from their
+creation records, and reads them. A mob that reads `idle` with no mob
+found below it answers for itself: `idle`, without `composed`.
+
+A composed answer carries `composed`, which holds what the mob's own
+observation said (`own_standing`, which is `unknown` or `idle`, and
+`own_causes`), and its `counts` are still
 the mob's own. A composed `busy` has them at zero: a mob with a count above
 zero reads busy by itself, so the work of a composed `busy` is in a mob
-below. An answer without `composed` is the mob's own. `composed` is
+below. `composed` is
 optional: a client that does not know it reads the answer as before. Read
 the causes of an answer from its own `causes`: a composed answer has none,
 and `composed.own_causes` are what the mob said by itself, not a reason why
 the answer is unknown.
 
-The answer is composed only when the host read every one of those mobs,
-and in turn the mobs their members own, each of them stands idle, busy or
-`unknown` with that one cause, and their members account for exactly the
-operations the mob did not match. Otherwise nothing is composed and the
-answer is the mob's own. For a mob whose only cause is
-`owned_mob_members_unread` that is one and the same answer, `unknown` with
-that cause and the mob's own counts, in each of these cases: a mob below
-that is stopped, closed, finished or `unknown` for another reason; an
-operation no such mob accounts for, which is also how a member of a mob
-that is not loaded here while this mob is, or that another host serves,
-is read (the composition reads the mobs this host serves at that moment
-and loads none); a change while the mobs were read. A mob whose own
+The answer is composed only when the host read every mob below, and in
+turn the mobs below those, each of them stands idle, busy or `unknown`
+with that one cause, and their members account for exactly the operations
+the mob did not match. Otherwise nothing is composed, and the answer is
+`unknown` with `owned_mob_members_unread`, without `composed` and with the
+mob's own counts, in each of these cases: a mob below that is stopped,
+closed or `unknown` for another reason; a mob below that is not loaded
+(the read loads nothing, and a mob that is not loaded is not called
+quiet); an operation that no mob below accounts for, which is how a
+member of a mob that another host serves is read, and a member of a
+finished mob that still stands under one of this mob's sessions; a change
+while the mobs were read. That `unknown` has two sources and one form: it
+is the mob's own observation where its actor named the cause, and the
+host's own word where the actor read `idle` and a mob was found below it.
+Nothing in the answer tells the two apart, and nothing needs to: the same
+mobs in the same state answer the same before and after the mob was
+loaded again. A mob whose own
 answer names a second cause beside this one is not composed either, and
 its answer carries both causes. The five seconds cover every read of one
 answer: a composed answer that is late is `unknown` with
 `observation_timed_out` and no counts, like any other.
 
-The composition starts from the cause, so it reaches no further than the
-cause does. After a mob was unloaded and loaded again, or the host
-restarted, its sessions no longer hold the members they seated in other
-mobs: the mob's own observation can then read `idle` while those members
-are still seated, and the answer of `mob/standing` is the mob's own,
-without `composed`. Such an `idle` speaks for that mob alone. It says
-nothing of the mobs its members created, also while one of them is busy:
-ask those mobs themselves.
+Plan for one consequence on a host that unloads its idle mobs: a mob
+reads `unknown` with this cause for as long as a mob one of its members
+created exists and is not loaded, however quiet that mob was when it was
+unloaded. Nothing kept after an unload says that a mob stood idle. For a
+mob that is not loaded to read idle, three things would have to exist,
+and none does: an idle close that decides on the standing (it decides on
+its four counts); a stored fact "closed idle at unload" that every load
+of the mob and every wake of one of its member sessions clears; and every
+host answering the wake of a member session through its mob. The answer
+changes when that mob is loaded again and can be read, or is destroyed.
+
+What is found below a mob has three limits. A mob this host holds no
+record of (another host serves it, or this host has not read its stores
+yet) is not found. A mob whose creation record names no session (a host's
+own create, a create whose creator was ambiguous, a store written before
+the record existed) or cannot be read is below no mob and changes no
+other mob's answer. And a member that a session seated in a mob it
+neither owns nor created is tied to that session only by the operation
+standing under it: after the session was registered anew (the mob loaded
+again, a restart), that mob is not found from it.
 
 `MobHandle::observe_idle()` and the observation's `standing()` are
-unchanged: they give the mob's own answer. `mob_list_members` gives the
-composed answer as far as its caller's own view goes: the caller must
-manage every mob that would be read, and no host may hide a member of
-those mobs from it. Otherwise the tool answers the mob's own `unknown`,
-the same whatever the mobs below are doing.
+unchanged: they give the mob's own answer.
+
+`mob_list_members` gives the standing as far as its caller's own view
+goes. The caller may view a mob that it manages and whose host keeps none
+of its members from the caller's member tools. A mob below that the
+caller may not view, or that is not loaded, is left out as if it were
+absent: it is not observed, nothing is looked for below it, and the
+members seated in it are left out of the read of the mob above it. So a
+caller that may view every mob below, all of them loaded, reads the
+answer of `mob/standing`; a caller that may view some reads the
+composition over those, the same bytes with and without the others; and a
+caller that may view none reads the mob's own word, the same with no mob
+below, with one and with several. Every `standing` the tool carries says
+what it covers in the member `covers`, always in the same words, whatever
+was read: "this mob and the mobs below it that you may view and that are
+loaded; it says nothing of any other mob below, not even whether one
+exists". An `idle` from the tool is never a statement about a mob below
+that the caller may not view or that is not loaded.
+
+The tool's answer has limits that follow from that rule:
+
+- The caller cannot tell "a mob below is not loaded" from "there is no
+  mob below", also when it would be entitled to that mob: an `unknown`
+  for a mob that is not loaded would tell a caller that may not view it
+  that it exists. `mob/standing`, for the console owner, keeps `unknown`
+  with the cause there.
+- A member of the asked mob itself that its host keeps from the caller
+  still moves that mob's word: it is the mob the caller manages. Such a
+  caller is given the mob's own admission with every seated member left
+  out, and nothing is looked for below.
+- Three things of a left-out mob can still show. `unstable`: an
+  observation answers it when what it read moved in every one of its
+  attempts; it names nothing, and any member's activity can cause it. A
+  seating in flight: the runtime counts the members a session is seating
+  or retiring and does not say for which mob, so under a mob that has a
+  left-out mob below, a seating into a mob the caller may view is left
+  out too until that member is seated. And an operation that nothing
+  accounts for is left out beside a left-out mob, where without that mob
+  it would keep the answer `unknown`.
+
+A host that shows a caller only some members of a mob cannot give that
+caller the mob's word at all: it would tell of members and mobs the
+caller is not shown. `MobMcpState::members_standing(mob_id, members)` is
+the read for such a host. It is given the members the caller may see and
+answers from those members' own sessions and nothing else: `busy` when
+one of them has work of its own (one undivided fact, with no cause or
+count), `idle` when each of them was read quiet in turn (one after
+another, not at one instant), `unknown` with `sessions_not_readable` or
+`member_work_unvalidated` when one could not be read (with no cause when
+no named member was read at all), and `members_read`,
+the number of named members that were read. A name that is no member is
+skipped and not counted. A member that a named session seated, is seating
+or is retiring is no work of that session. A member whose session the
+runtime does not hold (nothing woke it since its mob was loaded) is read
+as the mob's own observation reads such a member, from what the store
+holds for that one session and without waking it: nothing durable is
+quiet, durable work is `busy`, and a store that does not say is
+`sessions_not_readable`. So a quiet member reads the same before its mob
+is unloaded and after it is loaded again. The mob's actor is not asked,
+no other member and no mob below is read, nothing is loaded, and a mob
+that is not served answers the word the host holds for it (`dormant`,
+`held` and so on). It needs the console owner and shares the five-second
+bound.
 
 When a mob start's durable recovery fails before the actor admits a command
 (`DurabilityFailStop`), `MobHandle::status` and `MobHandle::resume` return the

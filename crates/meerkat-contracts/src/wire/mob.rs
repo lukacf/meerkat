@@ -1661,11 +1661,13 @@ pub struct WireMobStandingCounts {
 /// A mob's actor reads its own members and nothing outside them: while a
 /// member of the mob owns a mob with seated members, the actor answers
 /// `unknown` with the one cause `owned_mob_members_unread`. A host that
-/// serves the mob and the mobs its members own can read them together and
-/// answer `idle` or `busy` in that answer's place. Such an answer carries
-/// this mark, and an answer that is the mob's own, as its actor observed
-/// it, never does: the two are told apart by its presence. The mark holds
-/// what the mob's own observation said, so the answer keeps both. It stands
+/// serves the mob can read it together with the mobs its members own or
+/// created and answer `idle` or `busy` over all of them. Such an answer
+/// carries this mark, and an answer that is the mob's own, as its actor
+/// observed it, never does. The mark holds what the mob's own observation
+/// said, so the answer keeps both: `unknown` with that cause, or `idle`
+/// once the sessions that seated those members were registered anew (the
+/// mob was unloaded and loaded again, or the host restarted). It stands
 /// only beside a composed `idle` or `busy`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1698,7 +1700,12 @@ pub struct MobStandingResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counts: Option<WireMobStandingCounts>,
     /// Present exactly when the host composed `standing` over the mobs the
-    /// mob's members own; absent when `standing` is the mob's own answer.
+    /// mob's members own or created. Absent otherwise: `standing` is then
+    /// the mob's own answer, with one exception. `unknown` with the one
+    /// cause `owned_mob_members_unread` is also the host's word for a mob
+    /// that reads `idle` by itself while a mob one of its members created
+    /// could not be read together with it (it is not loaded, for one); it
+    /// has the form of the mob's own answer and no mark.
     /// A reader that does not know this member reads the answer without
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -2175,6 +2175,11 @@ pub(super) async fn raw_door_content_refusal_in(
     remote_mob_id: &str,
     content: &meerkat_core::ContentInput,
 ) -> Option<crate::mob_handle_runtime::MobRuntimeError> {
+    // Only content with an image can be refused here: a send without one
+    // asks nothing, of the sender or of the remote member.
+    if !crate::mob_handle_runtime::content_input_has_images(content) {
+        return None;
+    }
     if cross_mob_sender_refusal(mob, from_local_member, local_identity_runtime)
         .await
         .is_some()

@@ -28131,7 +28131,7 @@ provider_params = { provider_tag = { provider = "anthropic", cache_control = "di
         let stands = |word: &'static str| {
             let standing = &standing;
             async move {
-                tokio::time::timeout(Duration::from_secs(60), async {
+                tokio::time::timeout(Duration::from_mins(1), async {
                     loop {
                         let value = standing().await;
                         if value["standing"] == word {

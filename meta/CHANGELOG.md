@@ -460,7 +460,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   does not cure it. The door's code is not changed, only its comments;
   "Changes made meanwhile" in `docs/api/rpc.mdx` says what it now answers.
 
-- Console schedules: a `meta/schedule/resume` that answers an error has
+- Console schedules: a `meta/schedule/resume` that is refused has
   written nothing. A resume made two writes: it recorded its caller as the
   sender at the revision it read, and then resumed the schedule. When the
   second write failed the first one stood: a caller who took a paused
@@ -474,7 +474,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `schedule_revision_conflict`, as an update so overtaken does, and no
   longer the internal error; one that loses a race to a writer that made
   no new revision is applied again to the schedule that writer left, and
-  answers it. Shown through the door on the in-memory store and on the
+  answers it. One case stays as for every other schedule write: the
+  schedule service checks a write after the store committed it, and a
+  failure of that check answers the internal error for a schedule that
+  was written. Shown through the door on the in-memory store and on the
   SQLite store, with a second schedule service committing between the
   door's read and its write; not run with two gateway processes on one
   store.

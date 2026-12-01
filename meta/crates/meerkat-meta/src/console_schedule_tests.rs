@@ -3662,15 +3662,21 @@ async fn sender_phase_and_revision(
 
 /// A resume is whole: it records its caller as the sender and resumes the
 /// schedule, or it does neither. Here another caller resumes a paused
-/// schedule and takes its sender over, while another writer renames the
-/// schedule before the commits `overtakes` names. A resume that answers an
-/// error has left the sender, the phase and the revision as they were; one
-/// that answers a result has made its caller the sender and the schedule
-/// active.
+/// schedule and takes its sender over, while another writer is armed to
+/// rename the schedule before the commits `overtakes` names. A resume that
+/// answers an error has left the sender, the phase and the revision as they
+/// were; one that answers a result has made its caller the sender and the
+/// schedule active. The other writer's commits are counted
+/// (`others_commits_expected`): a resume is one write, so a writer armed to
+/// let the schedule's next commit pass and to overtake every later one
+/// never commits (when a resume made a second write, that writer overtook
+/// it and the sender stood without the resume), and a writer armed for
+/// every commit overtakes each of the schedule service's attempts.
 async fn a_takeover_resume_is_whole(
     mob_id: &str,
     inner: Arc<dyn ScheduleStore>,
     overtakes: Overtakes,
+    others_commits_expected: usize,
 ) -> TestResult {
     let overtaking = OvertakingStore::over(Arc::clone(&inner));
     let fixture = overtaken_fixture(mob_id, &overtaking).await?;
@@ -3720,12 +3726,17 @@ async fn a_takeover_resume_is_whole(
              times): {answer:#?}"
         );
     }
+    assert_eq!(
+        others_commits, others_commits_expected,
+        "the other writer's commits of the schedule during the resume: {answer:#?}"
+    );
     fixture.stop().await;
     Ok(())
 }
 
-/// The other writer overtakes every commit the resume makes of the schedule
-/// after its first one.
+/// The other writer lets the schedule's next commit pass and overtakes
+/// every later one the resume makes. A resume makes one, so this writer
+/// commits nothing.
 const EVERY_COMMIT_AFTER_THE_FIRST: Overtakes = Overtakes {
     after: 1,
     every: true,
@@ -3738,6 +3749,7 @@ async fn memory_a_takeover_resume_overtaken_after_its_first_commit_is_whole() ->
         "console-schedules-overtaken-resume-9",
         store,
         EVERY_COMMIT_AFTER_THE_FIRST,
+        0,
     )
     .await
 }
@@ -3749,6 +3761,7 @@ async fn sqlite_a_takeover_resume_overtaken_after_its_first_commit_is_whole() ->
         "console-schedules-overtaken-resume-10",
         store,
         EVERY_COMMIT_AFTER_THE_FIRST,
+        0,
     )
     .await
 }
@@ -3760,6 +3773,7 @@ async fn memory_a_takeover_resume_overtaken_at_every_commit_is_whole() -> TestRe
         "console-schedules-overtaken-resume-11",
         store,
         Overtakes::EVERY_COMMIT,
+        AS_IT_IS_ATTEMPTS,
     )
     .await
 }
@@ -3771,6 +3785,7 @@ async fn sqlite_a_takeover_resume_overtaken_at_every_commit_is_whole() -> TestRe
         "console-schedules-overtaken-resume-12",
         store,
         Overtakes::EVERY_COMMIT,
+        AS_IT_IS_ATTEMPTS,
     )
     .await
 }

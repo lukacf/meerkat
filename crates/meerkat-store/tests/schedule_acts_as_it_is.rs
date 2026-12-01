@@ -17,8 +17,10 @@
 //! - an operation overtaken once is applied to the other writer's schedule
 //!   and answers as it does without a race, with the other writer's change
 //!   kept;
-//! - an operation the other writer already satisfied (it paused, it deleted)
-//!   answers what the operation answers for that state without a race;
+//! - an operation the other writer already satisfied (it paused, it resumed,
+//!   it deleted) answers what the operation answers for that state without a
+//!   race, and commits what it commits there; a pause for the target behind
+//!   a pause by name answers the schedule unchanged and writes nothing;
 //! - an operation overtaken at every commit ends at the bound with the
 //!   store's refusal, having written nothing of its own;
 //! - the schedule tool door (`meerkat_schedule_pause`) answers the paused
@@ -129,6 +131,8 @@ enum OtherWriter {
     Describes,
     /// It pauses the schedule by name.
     Pauses,
+    /// It resumes the schedule by name.
+    Resumes,
     /// It deletes the schedule.
     Deletes,
 }
@@ -199,6 +203,12 @@ impl OvertakenCommits {
                     .pause(&self.schedule_id)
                     .await
                     .expect("the other writer pauses the schedule");
+            }
+            OtherWriter::Resumes => {
+                other
+                    .resume(&self.schedule_id)
+                    .await
+                    .expect("the other writer resumes the schedule");
             }
             OtherWriter::Deletes => {
                 other
@@ -560,21 +570,15 @@ fn answer(result: &Result<Schedule, ScheduleDomainError>) -> String {
 
 /// When the other writer did what the operation asks (it paused the
 /// schedule), the pause that reads again answers what a pause of a paused
-/// schedule answers without a race, and writes nothing more.
+/// schedule answers without a race, and commits what that pause commits:
+/// nothing more than the overtaken commit is its own.
 async fn a_pause_the_other_writer_made_first_answers_as_a_pause_of_a_paused_schedule(
     inner: Store,
     without_a_race: Store,
 ) {
-    let plain = ScheduleService::new(Arc::clone(&without_a_race));
-    let created = plain
-        .create(every_ten_minutes())
-        .await
-        .expect("create the schedule");
-    plain
-        .pause(&created.schedule_id)
-        .await
-        .expect("the first pause");
-    let a_pause_of_a_paused_schedule = answer(&plain.pause(&created.schedule_id).await);
+    let (unraced, counted, paused_id) =
+        overtaken_service(&without_a_race, OtherWriter::Describes, 0, true).await;
+    let a_pause_of_a_paused_schedule = answer(&unraced.pause(&paused_id).await);
 
     let (service, overtaken, schedule_id) =
         overtaken_service(&inner, OtherWriter::Pauses, 1, false).await;
@@ -590,11 +594,69 @@ async fn a_pause_the_other_writer_made_first_answers_as_a_pause_of_a_paused_sche
         stored(&inner, &schedule_id).await.phase,
         SchedulePhase::Paused
     );
-    assert!(
-        overtaken.commits() <= 2,
-        "one overtaken commit, and at most the commit of the operation applied again: {}",
-        overtaken.commits()
+    assert_eq!(
+        overtaken.commits(),
+        1 + counted.commits(),
+        "the overtaken commit, and what a pause of a paused schedule commits without a race"
     );
+}
+
+/// When the other writer resumed the schedule, the resume that reads again
+/// answers what a resume of an active schedule answers without a race.
+async fn a_resume_the_other_writer_made_first_answers_as_a_resume_of_an_active_schedule(
+    inner: Store,
+    without_a_race: Store,
+) {
+    let (unraced, counted, active_id) =
+        overtaken_service(&without_a_race, OtherWriter::Describes, 0, false).await;
+    let a_resume_of_an_active_schedule =
+        answer(&unraced.resume(&active_id).await).replace(&active_id.to_string(), "<the schedule>");
+
+    let (service, overtaken, schedule_id) =
+        overtaken_service(&inner, OtherWriter::Resumes, 1, true).await;
+
+    let resumed = service.resume(&schedule_id).await;
+
+    assert_eq!(
+        answer(&resumed).replace(&schedule_id.to_string(), "<the schedule>"),
+        a_resume_of_an_active_schedule,
+        "the resume read the schedule again and answered for the state it found"
+    );
+    let held = stored(&inner, &schedule_id).await;
+    assert_eq!(held.phase, SchedulePhase::Active);
+    assert_eq!(
+        overtaken.commits(),
+        1 + counted.commits(),
+        "the overtaken commit, and what a resume of an active schedule commits without a race"
+    );
+    let due_times = pending_due_times(&inner, &held).await;
+    assert_eq!(
+        due_times.iter().collect::<BTreeSet<_>>().len(),
+        due_times.len(),
+        "no due time is planned twice: {due_times:?}"
+    );
+}
+
+/// A pause for the target whose commit a pause by name overtook reads a
+/// paused schedule: it answers that schedule unchanged, says that it
+/// changed nothing, and writes nothing. The pause stays the other writer's,
+/// a pause by name.
+async fn a_pause_for_the_target_behind_a_pause_by_name_answers_unchanged(inner: Store) {
+    let (service, overtaken, schedule_id) =
+        overtaken_service(&inner, OtherWriter::Pauses, 1, false).await;
+
+    let (paused, changed) = service
+        .pause_for_target(&schedule_id)
+        .await
+        .expect("a pause for the target of a schedule paused meanwhile answers the schedule");
+
+    assert!(!changed, "the other writer's pause stands: {paused:?}");
+    assert_eq!(paused.phase, SchedulePhase::Paused);
+    assert!(!paused.paused_for_target(), "the pause is a pause by name");
+    assert_eq!(overtaken.commits(), 1, "only the overtaken commit");
+    let held = stored(&inner, &schedule_id).await;
+    assert_eq!(held.phase, SchedulePhase::Paused);
+    assert!(!held.paused_for_target());
 }
 
 /// When the other writer deleted the schedule, the delete that reads again
@@ -603,16 +665,13 @@ async fn a_delete_the_other_writer_made_first_answers_as_a_delete_of_a_deleted_s
     inner: Store,
     without_a_race: Store,
 ) {
-    let plain = ScheduleService::new(Arc::clone(&without_a_race));
-    let created = plain
-        .create(every_ten_minutes())
-        .await
-        .expect("create the schedule");
-    plain
-        .delete(&created.schedule_id)
+    let (unraced, counted, deleted_id) =
+        overtaken_service(&without_a_race, OtherWriter::Describes, 0, false).await;
+    ScheduleService::new(Arc::clone(&without_a_race))
+        .delete(&deleted_id)
         .await
         .expect("the first delete");
-    let a_delete_of_a_deleted_schedule = answer(&plain.delete(&created.schedule_id).await);
+    let a_delete_of_a_deleted_schedule = answer(&unraced.delete(&deleted_id).await);
 
     let (service, overtaken, schedule_id) =
         overtaken_service(&inner, OtherWriter::Deletes, 1, false).await;
@@ -628,10 +687,10 @@ async fn a_delete_the_other_writer_made_first_answers_as_a_delete_of_a_deleted_s
         stored(&inner, &schedule_id).await.phase,
         SchedulePhase::Deleted
     );
-    assert!(
-        overtaken.commits() <= 2,
-        "one overtaken commit, and at most the commit of the operation applied again: {}",
-        overtaken.commits()
+    assert_eq!(
+        overtaken.commits(),
+        1 + counted.commits(),
+        "the overtaken commit, and what a delete of a deleted schedule commits without a race"
     );
 }
 
@@ -736,6 +795,40 @@ async fn memory_a_pause_and_a_resume_for_the_target_overtaken_once_are_applied_a
 async fn sqlite_a_pause_and_a_resume_for_the_target_overtaken_once_are_applied_again() {
     let (store, _dir) = sqlite_store();
     a_pause_and_a_resume_for_the_target_overtaken_once_are_applied_again(store).await;
+}
+
+#[tokio::test]
+async fn memory_a_pause_for_the_target_behind_a_pause_by_name_answers_unchanged() {
+    let (store, _dir) = memory_store();
+    a_pause_for_the_target_behind_a_pause_by_name_answers_unchanged(store).await;
+}
+
+#[tokio::test]
+async fn sqlite_a_pause_for_the_target_behind_a_pause_by_name_answers_unchanged() {
+    let (store, _dir) = sqlite_store();
+    a_pause_for_the_target_behind_a_pause_by_name_answers_unchanged(store).await;
+}
+
+#[tokio::test]
+async fn memory_a_resume_the_other_writer_made_first_answers_as_a_resume_of_an_active_schedule() {
+    let (store, _dir) = memory_store();
+    let (without_a_race, _other_dir) = memory_store();
+    a_resume_the_other_writer_made_first_answers_as_a_resume_of_an_active_schedule(
+        store,
+        without_a_race,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sqlite_a_resume_the_other_writer_made_first_answers_as_a_resume_of_an_active_schedule() {
+    let (store, _dir) = sqlite_store();
+    let (without_a_race, _other_dir) = sqlite_store();
+    a_resume_the_other_writer_made_first_answers_as_a_resume_of_an_active_schedule(
+        store,
+        without_a_race,
+    )
+    .await;
 }
 
 #[tokio::test]

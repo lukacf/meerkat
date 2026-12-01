@@ -519,7 +519,12 @@ last one is the answer: the store's concurrency refusal
 schedule tools, JSON-RPC, REST and the MCP server answer as their internal
 error, and nothing of the operation is written. It takes another writer's
 commit between each of the four reads and its commit to get there; making
-the call again is safe. An update is not applied again this way: it carries
+the call again is safe. Every refusal the store answers as a concurrency
+refusal is taken this way. One of them is not about another writer: the
+store's rule of one occurrence for one due time, for the occurrences a
+resume plans. A resume that meets it plans again from the store each time,
+and where it is refused every time that refusal is its answer. An update is
+not applied again this way: it carries
 one caller's changes, made against the schedule that caller read. An update
 that names a revision (`expected_revision`) is refused when the schedule
 moved past it, and an update whose commit another writer overtook answers

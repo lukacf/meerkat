@@ -961,6 +961,13 @@ fn openai_session_update(
                     transcription: Some(Nullable::Value(InputAudioTranscription {
                         model: Some(policy.transcription_model.clone()),
                         language: policy.input_language.clone(),
+                        // The streaming-transcription options (`languages`,
+                        // `keywords`, `delay`) belong to the dedicated
+                        // transcription models; the companion model named
+                        // above takes the single `language` hint only.
+                        languages: None,
+                        keywords: None,
+                        delay: None,
                         prompt: None,
                     })),
                     noise_reduction: None,
@@ -10422,6 +10429,7 @@ mod tests {
                         transcript: "hello".to_string(),
                         logprobs: None,
                         usage: None,
+                        languages: None,
                     })),
                     Ok(Some(ServerEvent::InputAudioBufferSpeechStarted {
                         event_id: "evt_3".to_string(),
@@ -10656,6 +10664,7 @@ mod tests {
                         transcript: "Say only the codeword once.".to_string(),
                         logprobs: None,
                         usage: None,
+                        languages: None,
                     })),
                     Ok(None),
                 ]))),

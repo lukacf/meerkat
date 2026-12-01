@@ -36,6 +36,13 @@
 //! set, each kill row also leaves a copy of the killed server's
 //! directories there, for another build of the server to be run on it.
 //!
+//! One more row kills the server while the agent's job is still running.
+//! The new server is sent nothing until the job's lease has ended, and
+//! makes no model request in that time; the client's next turn is the
+//! session's first model call, and its first model request carries the
+//! report of the lost job once. A second client turn does not carry it
+//! again, and no run starts besides the two turns.
+//!
 //! The binary is the one `RKAT_TEST_BIN_RKAT_RPC` names (the e2e-system lane
 //! stages a plain `cargo build -p meerkat-rpc --bin rkat-rpc` there), else
 //! the one Cargo built beside this test.
@@ -102,6 +109,21 @@ const KEEP_KILLED_STATE_ENV: &str = "RKAT_TEST_KEEP_KILLED_STATE_DIR";
 /// The word the server's log carries when recovery repairs an interrupted
 /// run's tail and commits it: the name of that recovery disposition.
 const REPAIRED_TAIL_LOG_WORD: &str = "RepairAndCommitInterrupted";
+/// The client's second prompt after the kill, in the row that kills the
+/// server while the agent's job runs.
+const SECOND_AFTER_KILL_PROMPT: &str = "say ok once more";
+/// The timeout that row gives the agent's job. A shell job's lease ends
+/// that long, plus the worker's settlement margin, after the worker's last
+/// renewal; the row kills the server well inside it.
+const LOST_JOB_TIMEOUT_SECS: u64 = 30;
+/// The margin a shell job's lease adds to the job's timeout (the shell job
+/// manager's `LEASE_SETTLEMENT_MARGIN`).
+const LEASE_MARGIN: Duration = Duration::from_mins(1);
+/// What the row waits beyond the latest instant the lease can end at.
+const LEASE_SLACK: Duration = Duration::from_secs(3);
+/// The error the recovery pass writes for a job whose worker was lost; the
+/// report of that end carries it.
+const LOST_WORKER_WORDS: &str = "non-resumable shell worker was lost";
 
 fn clip(text: &str) -> String {
     let mut clipped: String = text.chars().take(PRINTED_CHARS).collect();
@@ -687,6 +709,22 @@ impl RpcHost {
             self.row
         );
     }
+
+    /// Stops the server and reads what it wrote to the end of the stream.
+    /// Every line of it is then kept, and the process can make no further
+    /// model request: a count taken after this is final.
+    async fn stop_and_read_to_the_end(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        let rest = async {
+            while let Some(entry) = self.lines.recv().await {
+                self.notifications.push(entry);
+            }
+        };
+        timeout(CALL_DEADLINE, rest)
+            .await
+            .expect("the stopped server's output did not end");
+    }
 }
 
 /// Copies the directory `from` and everything under it to `to`: regular
@@ -853,11 +891,18 @@ impl Row {
     /// The agent's own held job starts in the session/create turn; the
     /// session and the job id of the start answer.
     async fn start_own_held_job(&mut self, call_id: &str, release: &Path) -> (String, String) {
-        self.stand_in.push(
+        self.start_own_job(
             call_id,
-            "shell",
             json!({ "command": held_job(release, RESULT_TOKEN), "background": true }),
-        );
+        )
+        .await
+    }
+
+    /// The agent's own background job starts in the session/create turn by
+    /// a `shell` call with `args`; the session and the job id of the start
+    /// answer.
+    async fn start_own_job(&mut self, call_id: &str, args: Value) -> (String, String) {
+        self.stand_in.push(call_id, "shell", args);
         let session = self.create_session(START_PROMPT).await;
         let start_answer = self
             .stand_in
@@ -1299,6 +1344,15 @@ fn history_user_texts(history: &[Value]) -> Vec<String> {
         .filter(|message| message["role"] == "user")
         .map(|message| text_of(&message["content"]))
         .collect()
+}
+
+/// How many user-role messages of `messages` report a job whose worker was
+/// lost. On this wire a runtime notice is a user-role message.
+fn lost_worker_notices(messages: &[Value]) -> usize {
+    user_role_texts(messages)
+        .iter()
+        .filter(|text| text.contains(LOST_WORKER_WORDS))
+        .count()
 }
 
 /// The agent's own background job ends while the agent is idle: the stock
@@ -1779,4 +1833,216 @@ async fn integration_real_rpc_a_server_killed_in_a_job_end_turn_after_a_committe
         "the new server's log names no repaired tail: the killed turn's round was not a committed one"
     );
     row.host.shutdown().await;
+}
+
+/// The server is killed while the agent's own job is still running, and
+/// started again on the same directories. Nothing of the killed process
+/// renews the job's lease any more, and nothing of the new one looks at the
+/// job: the row sends the new server nothing until the lease has ended, and
+/// no model request is made in that time. The client's next turn is then
+/// the first model call of the session: its first model request carries
+/// the report of the lost job, once, beside the client's prompt. A second
+/// client turn does not carry it again, and no run starts besides the two
+/// turns. So the end is found by the session's own next model call and by
+/// nothing earlier, and it owes no turn of its own.
+///
+/// Real: the server binary, the SIGKILL, the second start, the shell job's
+/// process and its lease. A stand-in: the model. The counts are taken after
+/// the server was stopped and its output read to the end.
+#[tokio::test]
+#[ignore = "lane:e2e-system"]
+async fn integration_real_rpc_a_server_killed_while_the_agents_job_runs_reports_the_lost_job_once_at_the_next_model_call()
+ {
+    let mut row = Row::open("K3").await;
+    let name = row.row;
+    let release = row.roots.temp.path().join("RELEASE");
+    let asked_at = row.now();
+    let (session, job_id) = row
+        .start_own_job(
+            "own_start",
+            json!({
+                "command": held_job(&release, RESULT_TOKEN),
+                "background": true,
+                "timeout_secs": LOST_JOB_TIMEOUT_SECS,
+            }),
+        )
+        .await;
+    assert_eq!(
+        row.host.is_active(&session).await,
+        Some(false),
+        "the agent was not idle"
+    );
+    let requests_at_kill = row.stand_in.chat_requests();
+    row.host.kill().await;
+    let killed_at = row.now();
+    assert!(
+        killed_at - asked_at < u128::from(LOST_JOB_TIMEOUT_SECS) * 1000,
+        "the kill came {} ms after the start was asked: the job's timeout may have ended it first",
+        killed_at - asked_at
+    );
+    assert!(
+        !release.exists(),
+        "the job was released before the kill: it was not running"
+    );
+    let lease_over = Duration::from_millis(u64::try_from(killed_at).expect("the row's clock"))
+        + Duration::from_secs(LOST_JOB_TIMEOUT_SECS)
+        + LEASE_MARGIN
+        + LEASE_SLACK;
+    println!(
+        "OBS {name} the server was killed at +{killed_at} ms with the agent's job {job_id} running (timeout {LOST_JOB_TIMEOUT_SECS} s, asked at +{asked_at} ms); model requests so far {requests_at_kill}; its lease ends no later than +{} ms",
+        lease_over.as_millis() - LEASE_SLACK.as_millis()
+    );
+
+    let _ = std::fs::rename(
+        row.roots.stderr_path(),
+        row.roots.temp.path().join("rkat-rpc.killed.stderr"),
+    );
+    row.host = RpcHost::spawn(name, row.started, &rkat_rpc_binary(), &row.roots);
+    let restarted_at = row.now();
+
+    // The new server is sent nothing until the lease has ended.
+    sleep(lease_over.saturating_sub(row.started.elapsed())).await;
+    row.host.drain();
+    let requests_before = row.stand_in.chat_requests();
+    println!(
+        "OBS {name} the server started again at +{restarted_at} ms and was sent nothing until +{} ms, past the lease's end: model requests in that time {}; lines it wrote {}; the stand-in's acts {:?}",
+        row.now(),
+        requests_before - requests_at_kill,
+        row.host.notifications.len(),
+        row.stand_in.acted()
+    );
+    assert_eq!(
+        requests_before, requests_at_kill,
+        "a model request was made before the client's turn: a run started by itself after the restart or at the lease's end"
+    );
+    assert!(
+        row.stand_in.acted().is_empty(),
+        "the stand-in made a shell job call before the client's turn"
+    );
+
+    // The client's turn: the session's first model call after the restart.
+    let turn_sent_at = row.now();
+    let turn = row
+        .host
+        .ok(
+            "turn/start",
+            json!({ "session_id": session, "prompt": AFTER_KILL_PROMPT }),
+        )
+        .await;
+    let requests_after_first = row.stand_in.chat_requests();
+    assert_eq!(turn["text"], "ok", "the client's turn did not complete");
+    assert!(
+        requests_after_first > requests_before,
+        "the client's turn made no model request"
+    );
+    let (first_at, first_body) = row
+        .stand_in
+        .request(requests_before)
+        .expect("the client's turn's first model request");
+    let first_messages = messages_of(&first_body).to_vec();
+    println!(
+        "OBS {name} the client's turn was sent at +{turn_sent_at} ms; its first model request arrived at +{first_at} ms; model requests of the turn {}; the new part of the first: {}",
+        requests_after_first - requests_before,
+        clip(&Value::Array(new_part(&first_messages).to_vec()).to_string())
+    );
+    assert!(
+        user_role_texts(new_part(&first_messages))
+            .iter()
+            .any(|text| text.contains(AFTER_KILL_PROMPT)),
+        "the new server's first model request is not the client's turn"
+    );
+    let told: Vec<usize> = (requests_before..requests_after_first)
+        .filter(|index| {
+            row.stand_in
+                .request(*index)
+                .is_some_and(|(_, body)| lost_worker_notices(new_part(messages_of(&body))) > 0)
+        })
+        .map(|index| index - requests_before)
+        .collect();
+    println!(
+        "OBS {name} the lost job is reported in the new part of the turn's model requests {told:?} (0 is its first); reports in the first request's new part {}, in the whole first request {}; the stand-in's acts {:?}",
+        lost_worker_notices(new_part(&first_messages)),
+        lost_worker_notices(&first_messages),
+        row.stand_in.acted()
+    );
+    assert_eq!(
+        lost_worker_notices(new_part(&first_messages)),
+        1,
+        "the client's turn's first model request does not carry the lost job's report exactly once"
+    );
+    assert_eq!(
+        told,
+        [0],
+        "the lost job is reported in a later model request of the turn as well"
+    );
+
+    // A second client turn: the report is not made again.
+    let second = row
+        .host
+        .ok(
+            "turn/start",
+            json!({ "session_id": session, "prompt": SECOND_AFTER_KILL_PROMPT }),
+        )
+        .await;
+    let requests_after_second = row.stand_in.chat_requests();
+    assert_eq!(
+        second["text"], "ok",
+        "the client's second turn did not complete"
+    );
+    let mut held: Vec<usize> = Vec::new();
+    for index in requests_before + 1..requests_after_second {
+        let (_, body) = row.stand_in.request(index).expect("a kept model request");
+        assert_eq!(
+            lost_worker_notices(new_part(messages_of(&body))),
+            0,
+            "model request {} after the restart reports the lost job again",
+            index - requests_before
+        );
+        held.push(lost_worker_notices(messages_of(&body)));
+    }
+    println!(
+        "OBS {name} the client's second turn returned at +{} ms: model requests of it {}; reports of the lost job in the whole of each later request (transcript included): {held:?}",
+        row.now(),
+        requests_after_second - requests_after_first
+    );
+    assert!(
+        held.iter().all(|count| *count <= 1),
+        "a later model request holds the lost job's report more than once"
+    );
+
+    sleep(QUIET_WINDOW).await;
+    let active_after = row.host.is_active(&session).await;
+    let history = row.host.history(&session).await;
+    row.print_stderr_tail();
+    row.host.stop_and_read_to_the_end().await;
+    let events = row.host.session_events(&session, 0);
+    row.host.print_events(&session, 0);
+    let requests_at_the_end = row.stand_in.chat_requests();
+    println!(
+        "OBS {name} at the end of the new server's output: model requests since the restart {} (the first turn {}, the second {}); runs started {}; is_active before the stop {active_after:?}; session/history holds {} messages; user messages {:?}; the stand-in's acts {:?}",
+        requests_at_the_end - requests_before,
+        requests_after_first - requests_before,
+        requests_after_second - requests_after_first,
+        named(&events, "run_started"),
+        history.len(),
+        history_user_texts(&history),
+        row.stand_in.acted()
+    );
+    assert_eq!(
+        requests_at_the_end, requests_after_second,
+        "a model request followed the client's second turn: something ran after it"
+    );
+    assert_eq!(
+        named(&events, "run_started"),
+        2,
+        "the new server started a run besides the client's two turns"
+    );
+    assert_eq!(active_after, Some(false), "the session is not idle again");
+    assert_eq!(
+        history_user_texts(&history),
+        [START_PROMPT, AFTER_KILL_PROMPT, SECOND_AFTER_KILL_PROMPT],
+        "the committed history holds a user message other than the three prompts"
+    );
+    // The job's process outlived the server that started it; let it end.
+    std::fs::write(&release, b"go").expect("release the job's process");
 }

@@ -50,12 +50,11 @@ use meerkat::{
     AddEvidenceRequest, AttentionListRequest, AttentionPauseRequest, AttentionProjectionRequest,
     AttentionPruneRequest, AttentionReassignRequest, AttentionResumeRequest,
     BreakGlassAttentionReassignRequest, BreakGlassReleaseWorkItemRequest, ClaimWorkItemRequest,
-    CloseWorkItemRequest, CreateWorkItemRequest, GoalAttentionTarget, GoalConfirmRequest,
-    GoalCreateRequest, GoalRequestCloseRequest, GoalStatusRequest, LinkWorkItemsRequest,
-    PolicyEscalateRequest, ReadyWorkFilter, ReleaseWorkItemRequest, UpdateWorkItemRequest,
-    WorkAttentionBindingId, WorkGraphError, WorkGraphEventFilter, WorkGraphIdParams,
-    WorkGraphService, WorkGraphSnapshotFilter, WorkItemFilter, WorkItemId, WorkNamespace,
-    WorkOwnerKey, WorkStatus,
+    CloseWorkItemRequest, GoalAttentionTarget, GoalConfirmRequest, GoalRequestCloseRequest,
+    GoalStatusRequest, LinkWorkItemsRequest, PolicyEscalateRequest, ReadyWorkFilter,
+    ReleaseWorkItemRequest, WorkAttentionBindingId, WorkGraphError, WorkGraphEventFilter,
+    WorkGraphIdParams, WorkGraphService, WorkGraphSnapshotFilter, WorkItemFilter, WorkItemId,
+    WorkNamespace, WorkOwnerKey, WorkStatus,
 };
 use serde_json::Map;
 

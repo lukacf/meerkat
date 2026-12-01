@@ -2059,19 +2059,23 @@ if [[ "${lane_part}" != "all" ]]; then
     TLC_WORKERS="${tlc_workers}" run_machine_verify
     exit $?
   fi
-  if [[ "${lane_part}" == "${durable_steer_safety_a_shard}" ]]; then
+  # Each of the steer audit's blocks names its shard in words too
+  # (`run_part <shard>`, as every other block of this script: the
+  # machine-authority lane's row looks for that text for every shard) and
+  # runs only where that is the shard its variable above assigns.
+  if run_part audits-ba && [[ "${lane_part}" == "${durable_steer_safety_a_shard}" ]]; then
     echo "running bounded durable in-turn steer Prompt safety TLC audit"
     durable_steer_part safety-a "${tlc_workers}"
   fi
-  if [[ "${lane_part}" == "${durable_steer_safety_b_shard}" ]]; then
+  if run_part audits-bc && [[ "${lane_part}" == "${durable_steer_safety_b_shard}" ]]; then
     echo "running bounded durable in-turn steer other-kinds safety TLC audit"
     durable_steer_part safety-b "${tlc_workers}"
   fi
-  if [[ "${lane_part}" == "${durable_steer_capacity_a_shard}" ]]; then
+  if run_part audits-bb && [[ "${lane_part}" == "${durable_steer_capacity_a_shard}" ]]; then
     echo "running bounded durable in-turn steer Prompt capacity TLC audit"
     durable_steer_part capacity-a "${tlc_workers}"
   fi
-  if [[ "${lane_part}" == "${durable_steer_capacity_b_shard}" ]]; then
+  if run_part audits-bd && [[ "${lane_part}" == "${durable_steer_capacity_b_shard}" ]]; then
     echo "running bounded durable in-turn steer other-kinds capacity TLC audit"
     durable_steer_part capacity-b "${tlc_workers}"
   fi

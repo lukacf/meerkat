@@ -1836,15 +1836,25 @@ async fn integration_real_rpc_a_server_killed_in_a_job_end_turn_after_a_committe
 }
 
 /// The server is killed while the agent's own job is still running, and
-/// started again on the same directories. Nothing of the killed process
-/// renews the job's lease any more, and nothing of the new one looks at the
-/// job: the row sends the new server nothing until the lease has ended, and
-/// no model request is made in that time. The client's next turn is then
-/// the first model call of the session: its first model request carries
-/// the report of the lost job, once, beside the client's prompt. A second
-/// client turn does not carry it again, and no run starts besides the two
-/// turns. So the end is found by the session's own next model call and by
-/// nothing earlier, and it owes no turn of its own.
+/// started again on the same directories. That the job was running at the
+/// kill rests on two facts of the row, not on a read of the job: the kill
+/// comes inside the job's timeout, and the file the job waits for does not
+/// exist. Nothing of the killed process renews the job's lease any more.
+/// The row sends the new server nothing until the lease has ended, and in
+/// that time no model request is made and the stand-in makes no shell job
+/// call. The client's next turn is then the first model call of the
+/// session: its first model request carries the report of the lost job,
+/// once, beside the client's prompt. A second client turn does not carry
+/// it again, and no run starts besides the two turns. So the end is told
+/// at the session's own next model call and by no run before it, and it
+/// owes no turn of its own.
+///
+/// What the row does not show: it does not read the job's stored state, so
+/// a step of the new server that ended the job in the store before the
+/// client's turn, without a model request, would pass it. The report is
+/// matched by its words; the session has this one job. The session's
+/// events and whether the report names the job's id are printed, not
+/// asserted.
 ///
 /// Real: the server binary, the SIGKILL, the second start, the shell job's
 /// process and its lease. A stand-in: the model. The counts are taken after
@@ -1959,8 +1969,11 @@ async fn integration_real_rpc_a_server_killed_while_the_agents_job_runs_reports_
         })
         .map(|index| index - requests_before)
         .collect();
+    let report_names_the_job = user_role_texts(new_part(&first_messages))
+        .iter()
+        .any(|text| text.contains(LOST_WORKER_WORDS) && text.contains(job_id.as_str()));
     println!(
-        "OBS {name} the lost job is reported in the new part of the turn's model requests {told:?} (0 is its first); reports in the first request's new part {}, in the whole first request {}; the stand-in's acts {:?}",
+        "OBS {name} the lost job is reported in the new part of the turn's model requests {told:?} (0 is its first); reports in the first request's new part {}, in the whole first request {}; the report names the job's id {job_id}: {report_names_the_job}; the stand-in's acts {:?}",
         lost_worker_notices(new_part(&first_messages)),
         lost_worker_notices(&first_messages),
         row.stand_in.acted()
@@ -2019,11 +2032,12 @@ async fn integration_real_rpc_a_server_killed_while_the_agents_job_runs_reports_
     row.host.print_events(&session, 0);
     let requests_at_the_end = row.stand_in.chat_requests();
     println!(
-        "OBS {name} at the end of the new server's output: model requests since the restart {} (the first turn {}, the second {}); runs started {}; is_active before the stop {active_after:?}; session/history holds {} messages; user messages {:?}; the stand-in's acts {:?}",
+        "OBS {name} at the end of the new server's output: model requests since the restart {} (the first turn {}, the second {}); runs started {}; background_job_completed events {}; is_active before the stop {active_after:?}; session/history holds {} messages; user messages {:?}; the stand-in's acts {:?}",
         requests_at_the_end - requests_before,
         requests_after_first - requests_before,
         requests_after_second - requests_after_first,
         named(&events, "run_started"),
+        named(&events, "background_job_completed"),
         history.len(),
         history_user_texts(&history),
         row.stand_in.acted()

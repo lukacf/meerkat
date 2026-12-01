@@ -702,6 +702,7 @@ tests = [
     "event_injector::tests::test_comms_event_injector_sends_to_inbox",
     "event_injector::tests::test_inject_with_subscription_cleans_up_on_full",
     "event_injector::tests::test_inject_with_subscription_stores_subscriber_and_sends_item",
+    "host_acceptor::tests::a_kept_envelope_whose_sender_hung_up_is_not_taken_on_a_multi_thread_runtime",
     "host_acceptor::tests::a_kept_envelope_whose_sender_hung_up_is_not_taken_when_the_row_lands",
     "host_acceptor::tests::a_marked_message_kept_while_its_row_is_owed_is_taken_with_its_marks",
     "host_acceptor::tests::a_refusal_that_is_not_about_trust_is_never_followed_by_a_second_admission",

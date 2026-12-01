@@ -151,6 +151,39 @@ async fn a_later_brief_takes_the_place_of_the_same_senders_unread_brief_on_the_t
              replaced brief, answers sent)"
         );
 
+        // What each input replaced and what took its place, by typed ids.
+        let ids = input_ids_in_order(&adapter, &session_id).await;
+        let cause = async |at: usize| {
+            <MeerkatMachine as crate::service_ext::SessionServiceRuntimeExt>::session_input_cause(
+                &adapter,
+                &session_id,
+                &ids[at],
+            )
+            .await
+            .expect("the cause is read")
+            .expect("the session holds the input's row")
+        };
+        let (replaced, latest, of_another_sender) =
+            (cause(0).await, cause(1).await, cause(2).await);
+        assert_eq!(
+            (
+                (replaced.replaces, replaced.replaced_by),
+                (latest.replaces, latest.replaced_by),
+                (of_another_sender.replaces, of_another_sender.replaced_by),
+                latest.replaces_is_complete,
+                latest.answers,
+            ),
+            (
+                (Vec::new(), Some(ids[1].clone())),
+                (vec![ids[0].clone()], None),
+                (Vec::new(), None),
+                true,
+                None,
+            ),
+            "{authentication:?}: (the replaced brief's cause, the latest one's, another \
+             sender's, whether the latest one's is complete, what it answers)"
+        );
+
         let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
         let retired = crate::traits::RuntimeControlPlane::retire(adapter.as_ref(), &runtime_id)
             .await
@@ -252,5 +285,79 @@ async fn a_brief_a_run_has_taken_is_not_replaced_by_a_later_one() {
     assert_eq!(rows[1], "Queued", "{rows:?}");
     assert_eq!(runtime.answers(), Vec::new());
     gate.close();
+    drain.abort();
+}
+
+/// The ids of the session's inputs in the order they were admitted.
+async fn input_ids_in_order(
+    adapter: &Arc<MeerkatMachine>,
+    session_id: &SessionId,
+) -> Vec<meerkat_core::lifecycle::InputId> {
+    let read =
+        <MeerkatMachine as crate::service_ext::SessionServiceRuntimeExt>::list_session_inputs(
+            adapter,
+            session_id,
+            crate::session_inputs::SESSION_INPUTS_ENDED_TAIL_MAX,
+        )
+        .await
+        .expect("the session's inputs are read");
+    let mut rows: Vec<_> = read
+        .waiting
+        .into_iter()
+        .chain(read.running)
+        .chain(read.ended_tail)
+        .collect();
+    rows.sort_by_key(|row| row.admission_sequence);
+    rows.into_iter().map(|row| row.input_id).collect()
+}
+
+/// WHAT A MESSAGE ANSWERS. A peer message that names the delivery it
+/// answers (its sender's signed `in_reply_to`) is read back with that id as
+/// what it answers; it replaced nothing. An input the session does not hold
+/// has no cause.
+#[tokio::test]
+async fn the_cause_of_a_reply_names_the_delivery_it_answers() {
+    let (adapter, session_id, _handle, runtime, drain) =
+        idle_session_and_runtime(PeerIngressSenderAuthentication::SignatureVerified).await;
+    let answered = InteractionId(Uuid::new_v4());
+    let mut reply = message_under(InteractionId(Uuid::new_v4()), PeerId::new(), "one");
+    reply.interaction.content = InteractionContent::Message {
+        body: "from one".to_string(),
+        blocks: None,
+        in_reply_to: Some(answered),
+    };
+    runtime.queue.push(reply);
+    runtime.notify.notify_one();
+    until("the drain admitted the reply", async || {
+        admitted_inputs(&adapter, &session_id).await == 1
+    })
+    .await;
+
+    let ids = input_ids_in_order(&adapter, &session_id).await;
+    let cause =
+        <MeerkatMachine as crate::service_ext::SessionServiceRuntimeExt>::session_input_cause(
+            &adapter,
+            &session_id,
+            &ids[0],
+        )
+        .await
+        .expect("the cause is read")
+        .expect("the session holds the input's row");
+    assert_eq!(
+        (cause.answers, cause.replaces, cause.replaced_by),
+        (Some(answered), Vec::new(), None)
+    );
+
+    let unknown = meerkat_core::lifecycle::InputId::new();
+    assert_eq!(
+        <MeerkatMachine as crate::service_ext::SessionServiceRuntimeExt>::session_input_cause(
+            &adapter,
+            &session_id,
+            &unknown,
+        )
+        .await
+        .expect("the cause is read"),
+        None
+    );
     drain.abort();
 }

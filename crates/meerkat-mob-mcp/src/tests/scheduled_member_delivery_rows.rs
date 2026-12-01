@@ -1150,6 +1150,158 @@ async fn an_archived_identity_entry_probes_missing_and_ready_again_once_unarchiv
     );
 }
 
+/// The mob's delivery record under `due`'s key, as the mob holds it.
+async fn delivery_record(
+    handle: &MobHandle,
+    due: &Due,
+) -> Option<meerkat_mob::MobExternalDeliveryRecord> {
+    handle
+        .load_external_delivery(&due.identity.idempotency_key)
+        .await
+        .expect("the mob's delivery records are readable")
+}
+
+/// A seated identity entry takes no scheduled prompt through the mob
+/// schedule host alone. The host sends a scheduled prompt as external work,
+/// and the mob refuses external work to every identity entry: its own host
+/// delivers to it as internal work. The entry's member is seated, so the
+/// probe answers ready and the mob's delivery record is begun; the send is
+/// then refused and the delivery is deferred, with a repair of the record
+/// scheduled and no turn started. This host keeps no persistent sessions,
+/// so a retry under the same key may not send again: it ends the delivery
+/// as failed, rejected by the runtime.
+///
+/// The row pins behaviour that is older than these rows and that they do
+/// not change. The refusal's kind is typed on the mob's own send
+/// (`MobError::IdentityMember`). The schedule's deferred answer carries its
+/// words only, and the mob's record carries neither the kind nor the words.
+#[tokio::test]
+async fn a_scheduled_prompt_to_a_seated_identity_entry_is_refused_deferred_and_fails_on_retry() {
+    let hosted = hosted_with_identity_seats("standing-seated-entry").await;
+    create_identity(&hosted, "desk-1", false).await;
+    let handle = hosted.handle().await;
+    // The seat a create commits settles on the mob's own time. The bound is
+    // a hang guard only.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let read = entry_read(&handle, "desk-1");
+        if matches!(
+            &read,
+            meerkat_mob::IdentityEntryRead::Entry(view)
+                if matches!(view.standing, meerkat_mob::EntryStanding::Seated(_))
+        ) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the row holds a seated identity entry: {read:?}"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !meerkat_mob::MobSessionService::supports_persistent_sessions(hosted.svc.as_ref()),
+        "the row's host keeps no persistent sessions"
+    );
+    let due = due_prompt(&hosted.mob_id, "desk-1");
+    let before = hosted.svc.start_turn_call_count();
+
+    let probed = probe(&hosted.host, &due).await;
+    assert!(
+        probe_ready(&probed),
+        "a seated identity entry probes ready: {probed:?}"
+    );
+    let first = attempt(&hosted.host, &due).await;
+    assert!(
+        matches!(
+            &first,
+            Attempt::DispatchedThenDeferred(detail)
+                if detail.contains("member 'desk-1' is an identity entry")
+        ),
+        "the delivery is begun, its send is refused for an identity entry, and it is deferred: \
+         {first:?}"
+    );
+    let record = delivery_record(&handle, &due).await;
+    assert!(
+        matches!(
+            &record,
+            Some(meerkat_mob::MobExternalDeliveryRecord {
+                phase: meerkat_mob::MobExternalDeliveryPhase::Begun { repair },
+                ..
+            }) if repair.attempt == 1
+        ),
+        "the mob's record under the key is begun, with one repair scheduled and no end: \
+         {record:?}"
+    );
+    assert_eq!(
+        hosted.svc.start_turn_call_count(),
+        before,
+        "a refused send starts no turn"
+    );
+
+    let retried = attempt(&hosted.host, &due).await;
+    assert!(
+        matches!(
+            &retried,
+            Attempt::Ended {
+                phase: meerkat::OccurrencePhase::DeliveryFailed,
+                failure: Some(meerkat::DeliveryFailureReason::RuntimeRejected),
+                detail: Some(detail),
+            } if detail.contains("repair_refused")
+        ),
+        "without persistent sessions the retry under the same key ends the delivery as failed, \
+         rejected by the runtime: {retried:?}"
+    );
+    let record = delivery_record(&handle, &due).await;
+    assert!(
+        matches!(
+            &record,
+            Some(meerkat_mob::MobExternalDeliveryRecord {
+                phase: meerkat_mob::MobExternalDeliveryPhase::Terminal {
+                    terminal: meerkat_mob::MobExternalDeliveryTerminal::Failed {
+                        failure_class: meerkat_mob::MobFailureClass::RuntimeRejected,
+                        detail,
+                    },
+                },
+                ..
+            }) if detail.contains("repair_refused")
+        ),
+        "the mob's record under the key ends failed: {record:?}"
+    );
+
+    // The refusal's typed kind, on the send the host makes (its own door on
+    // the hosted set, under another occurrence's key).
+    let other = due_prompt(&hosted.mob_id, "desk-1");
+    let sent = hosted
+        .state
+        .mob_member_send_with_external_identity(
+            &hosted.mob_id,
+            AgentIdentity::from("desk-1"),
+            meerkat_core::types::ContentInput::Text(PROMPT.to_string()),
+            meerkat_core::types::HandlingMode::Queue,
+            None,
+            meerkat_mob::MobExternalDeliveryIdentity::new(
+                other.identity.idempotency_key.clone(),
+                other.identity.correlation_id.clone(),
+            )
+            .expect("the occurrence's key is a delivery identity"),
+        )
+        .await;
+    assert!(
+        matches!(
+            &sent,
+            Err(MobError::IdentityMember { member_id })
+                if *member_id == AgentIdentity::from("desk-1")
+        ),
+        "the mob refuses external work to an identity entry, typed: {:?}",
+        sent.as_ref().map(|_| "delivered")
+    );
+    assert_eq!(
+        hosted.svc.start_turn_call_count(),
+        before,
+        "no attempt and no send started a turn"
+    );
+}
+
 /// A removed identity's tombstone is a positive record that the name is
 /// never an entry or a member again. The probe answers missing and a
 /// delivery that reaches it ends as a missing target, for a removed identity

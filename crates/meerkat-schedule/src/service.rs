@@ -1191,9 +1191,17 @@ impl ScheduleService {
     /// Any other plan answers the empty set without a read: a schedule that
     /// was never revised has no earlier revision, and once the walk's start
     /// is at or ahead of `store_now_utc` no fired due time lies ahead of it.
+    /// That last holds while the store's clock does not go back: a delivery
+    /// starts only for an occurrence that is due by that clock.
+    ///
     /// So, once a revision has planned, the read's cost falls only on the
-    /// catching-up refills of revised schedules. Each read is bounded by its
-    /// due time: a schedule's history before the walk's start is not read.
+    /// refills of revised schedules whose walk starts in the past. That is
+    /// not only the stretch after a revise. A revised schedule that plans
+    /// one occurrence at a time is refilled when its one planned occurrence
+    /// has come due, so every such refill's walk starts in the past: one
+    /// more list read per refill, for the life of the schedule. Each read is
+    /// bounded from below by its due time: a schedule's history before the
+    /// walk's start is not read.
     async fn due_times_fired_by_earlier_revisions(
         &self,
         schedule: &Schedule,

@@ -328,7 +328,15 @@ them.
   no public constructor: this crate builds one from the operation that
   makes the write. A store handle that holds no continuity witness marks
   nothing, and the methods without the suffix mark nothing and are never
-  failed by the ledger.
+  failed by the ledger. A write that carries a mark that names its writer
+  records that writer as the actor of every event it appends (a member by
+  its own key, the host operator by the key of its principal, kind
+  `Principal`; a principal that is no valid owner key is recorded as
+  nobody's and the write is made); a write whose mark names nobody is
+  recorded for the caller of the store view it is made through, as an
+  unmarked write is. A view of the SQLite store made for a caller holds
+  the store's own continuity witness, so a marked write through it marks
+  as through the store.
 
 - **An observer can tell a mob that finished from one that is quiet, stopped or closed.** Until now one observation of a mob answered a count of work in flight and `is_idle()`, which is also true for a stopped mob and for a completed mob with nothing in flight, and says nothing about what the observation did not read. The observation now also answers where the mob stands, as one word:
 

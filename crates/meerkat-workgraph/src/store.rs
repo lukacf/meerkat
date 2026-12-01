@@ -407,6 +407,14 @@ pub trait WorkGraphStore: Send + Sync {
     /// for it. A record whose binding was removed after it ended is moved
     /// and marked by nothing.
     ///
+    /// On a store that records who wrote an event
+    /// ([`WorkGraphStore::attributed`]), a mark that names its writer names
+    /// the actor of every event the write appends: a member by its own
+    /// key, the host's operator by the key of its principal (kind
+    /// `Principal`), and nobody when that principal is no valid owner key.
+    /// A write that carries no mark, or whose mark names nobody, is
+    /// recorded for the caller of the store view it is made through.
+    ///
     /// The remaining item-moving method, `reconcile_child_join_atomically`,
     /// has no such sibling: its transaction stops every attention binding
     /// of the item it closes, and a stopped binding takes no mark.
@@ -1241,6 +1249,18 @@ impl MemoryWorkGraphStore {
     fn recorded(&self, event: WorkGraphEvent) -> WorkGraphEventRecord {
         WorkGraphEventRecord::new(event).written_by(self.actor.as_ref())
     }
+
+    /// `event` as a write that carries `written_by` records it: with the
+    /// writer its mark names as the event's actor, and with this view's
+    /// actor when the write carries no mark or its mark names nobody.
+    fn recorded_for(
+        &self,
+        event: WorkGraphEvent,
+        written_by: &AttentionItemWriteMark,
+    ) -> WorkGraphEventRecord {
+        WorkGraphEventRecord::new(event)
+            .written_by(written_by.event_actor(self.actor.as_ref()).as_ref())
+    }
 }
 
 impl MemoryWorkGraphStore {
@@ -1519,7 +1539,10 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         let marks = guard.item_write_marks(&item, expected_previous_revision, &[], &written_by)?;
         let previous_labels = labels_before_change(Some(&previous), &item);
         guard.items.insert(key, item.clone());
-        guard.append_event(self.recorded(event).with_previous_labels(previous_labels));
+        guard.append_event(
+            self.recorded_for(event, &written_by)
+                .with_previous_labels(previous_labels),
+        );
         guard.apply_item_write_marks(marks);
         Ok(item)
     }
@@ -1619,9 +1642,9 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         let marks = guard.item_write_marks(&item, previous.revision, &[], &written_by)?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
-            guard.append_event(self.recorded(refresh_event));
+            guard.append_event(self.recorded_for(refresh_event, &written_by));
         }
-        guard.append_event(self.recorded(event));
+        guard.append_event(self.recorded_for(event, &written_by));
         guard.apply_item_write_marks(marks);
         Ok(Some(item))
     }
@@ -1718,9 +1741,9 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         let marks = guard.item_write_marks(&item, previous.revision, &[], &written_by)?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
-            guard.append_event(self.recorded(refresh_event));
+            guard.append_event(self.recorded_for(refresh_event, &written_by));
         }
-        guard.append_event(self.recorded(event));
+        guard.append_event(self.recorded_for(event, &written_by));
         guard.apply_item_write_marks(marks);
         Ok(Some(item))
     }
@@ -2533,7 +2556,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         let previous_labels = labels_before_change(Some(&previous), &item);
         guard.items.insert(key, item.clone());
         guard.append_event(
-            self.recorded(item_event)
+            self.recorded_for(item_event, &written_by)
                 .with_previous_labels(previous_labels),
         );
         for (attention, _, event) in attention_updates {
@@ -2543,7 +2566,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 &attention.binding_id,
             );
             guard.attention.insert(key, attention);
-            guard.append_event(self.recorded(event));
+            guard.append_event(self.recorded_for(event, &written_by));
         }
         guard.apply_item_write_marks(marks);
         Ok(item)
@@ -3304,8 +3327,13 @@ pub struct SqliteWorkGraphStore {
     // ledger, when the host gave this store one. Set at most once.
     // The store stays unwind safe with it: the witness trait requires the
     // two unwind auto traits of every implementation.
+    // The cell is shared by the store and every view made from it
+    // (`WorkGraphAttributedStore::for_actor`): a view is the same store to
+    // the ledger, so a marked write through a view marks exactly as the
+    // same write through the store, whichever of the two was given the
+    // witness and whenever.
     attention_continuity_witness:
-        std::sync::OnceLock<Arc<dyn attention_weighing::AttentionContinuityWitness>>,
+        Arc<std::sync::OnceLock<Arc<dyn attention_weighing::AttentionContinuityWitness>>>,
     /// The caller this view of the store writes for: the actor recorded
     /// with every event a write through it appends. `None` on the store
     /// itself. Set only by [`WorkGraphAttributedStore::for_actor`].
@@ -3317,7 +3345,7 @@ impl SqliteWorkGraphStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, WorkGraphError> {
         let store = Self {
             path: path.into(),
-            attention_continuity_witness: std::sync::OnceLock::new(),
+            attention_continuity_witness: Arc::new(std::sync::OnceLock::new()),
             actor: None,
         };
         let legacy_tables = pre_namespace_tables_with_rows(&store.path)?;
@@ -3800,6 +3828,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
     ) -> Result<WorkItem, AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         let mut typed_answer = None;
+        // Who the events of this write are recorded for: the writer its
+        // mark names, or this view's actor when it names nobody.
+        let actor = written_by.event_actor(self.actor.as_ref());
         let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3839,7 +3870,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 };
             }
             let previous_labels = labels_before_change(previous.as_ref(), &item);
-            insert_event_record_tx(&tx, &event, self.actor.as_ref(), previous_labels.as_ref())?;
+            insert_event_record_tx(&tx, &event, actor.as_ref(), previous_labels.as_ref())?;
             // The ledger's mark of this write, in this transaction.
             if let Err(error) = attention_weighing::mark_in_item_write_transaction(
                 &tx,
@@ -3894,6 +3925,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         written_by: AttentionItemWriteMark,
     ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
         let mut typed_answer = None;
+        // Who the events of this write are recorded for: the writer its
+        // mark names, or this view's actor when it names nobody.
+        let actor = written_by.event_actor(self.actor.as_ref());
         let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3975,9 +4009,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 });
             }
             if let Some(refresh_event) = refresh_event {
-                insert_event_record_tx(&tx, &refresh_event, self.actor.as_ref(), None)?;
+                insert_event_record_tx(&tx, &refresh_event, actor.as_ref(), None)?;
             }
-            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
+            insert_event_record_tx(&tx, &event, actor.as_ref(), None)?;
             // The ledger's mark of this write, in this transaction.
             if let Err(error) = attention_weighing::mark_in_item_write_transaction(
                 &tx,
@@ -4029,6 +4063,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         written_by: AttentionItemWriteMark,
     ) -> Result<Option<WorkItem>, AttentionMarkedWriteError> {
         let mut typed_answer = None;
+        // Who the events of this write are recorded for: the writer its
+        // mark names, or this view's actor when it names nobody.
+        let actor = written_by.event_actor(self.actor.as_ref());
         let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -4108,9 +4145,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 });
             }
             if let Some(refresh_event) = refresh_event {
-                insert_event_record_tx(&tx, &refresh_event, self.actor.as_ref(), None)?;
+                insert_event_record_tx(&tx, &refresh_event, actor.as_ref(), None)?;
             }
-            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
+            insert_event_record_tx(&tx, &event, actor.as_ref(), None)?;
             // The ledger's mark of this write, in this transaction.
             if let Err(error) = attention_weighing::mark_in_item_write_transaction(
                 &tx,
@@ -4828,6 +4865,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
     ) -> Result<WorkItem, AttentionMarkedWriteError> {
         WorkGraphMachine::validate_item_projection(&item)?;
         let mut typed_answer = None;
+        // Who the events of this write are recorded for: the writer its
+        // mark names, or this view's actor when it names nobody.
+        let actor = written_by.event_actor(self.actor.as_ref());
         let written = self.with_connection(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -4867,12 +4907,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 };
             }
             let previous_labels = labels_before_change(previous.as_ref(), &item);
-            insert_event_record_tx(
-                &tx,
-                &item_event,
-                self.actor.as_ref(),
-                previous_labels.as_ref(),
-            )?;
+            insert_event_record_tx(&tx, &item_event, actor.as_ref(), previous_labels.as_ref())?;
             for (attention, expected_revision, event) in &attention_updates {
                 let changed = update_attention_tx(&tx, attention, *expected_revision)?;
                 if changed == 0 {
@@ -4900,7 +4935,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 if let Some(occupant) = active_target_occupant_tx(&tx, attention)? {
                     return Err(active_target_conflict(attention, &occupant));
                 }
-                insert_event_record_tx(&tx, event, self.actor.as_ref(), None)?;
+                insert_event_record_tx(&tx, event, actor.as_ref(), None)?;
             }
             // The ledger's mark of this write, in this transaction and
             // after its binding updates.
@@ -5136,7 +5171,7 @@ impl WorkGraphAttributedStore for SqliteWorkGraphStore {
     fn for_actor(&self, actor: WorkOwnerKey) -> Arc<dyn WorkGraphStore> {
         Arc::new(Self {
             path: self.path.clone(),
-            attention_continuity_witness: std::sync::OnceLock::new(),
+            attention_continuity_witness: Arc::clone(&self.attention_continuity_witness),
             actor: Some(actor),
         })
     }

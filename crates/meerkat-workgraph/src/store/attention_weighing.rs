@@ -252,6 +252,30 @@ impl AttentionItemWriteMark {
     pub(crate) fn none() -> Self {
         Self { mark: None }
     }
+
+    /// Who the events of this write are recorded for. A mark that names its
+    /// writer names the actor: a member by its own owner key, the host's
+    /// operator by the owner key of its principal (kind `Principal`, so it
+    /// is never a member's key). The name is the one the host set in the
+    /// mark; no request carries it. An operator's principal that is no
+    /// valid owner key names nobody the store can record: the events are
+    /// then nobody's own, and the write is made all the same. A write that
+    /// carries no mark, and a mark that names nobody, are recorded for
+    /// `view_actor`, the caller of the store view the write is made
+    /// through, exactly as a write through the plain methods is.
+    pub(super) fn event_actor(&self, view_actor: Option<&WorkOwnerKey>) -> Option<WorkOwnerKey> {
+        match self
+            .mark
+            .as_ref()
+            .and_then(|(written_by, _)| written_by.writer())
+        {
+            Some(AttentionWriter::Member(key)) => Some(key.clone()),
+            Some(AttentionWriter::HostOperator { principal }) => {
+                WorkOwnerKey::principal(principal.clone()).ok()
+            }
+            None => view_actor.cloned(),
+        }
+    }
 }
 
 /// Why an item write that carries a mark for the weighing ledger did not
@@ -22818,6 +22842,418 @@ pub(super) mod tests {
                 AttentionTurnStartDecision::UpToDate,
                 "{store}: and exactly one"
             );
+        }
+    }
+
+    /// The last public event of `kept`'s store, as the store recorded it.
+    async fn last_recorded_event(kept: &Kept) -> crate::WorkGraphEventRecord {
+        kept.store()
+            .attributed()
+            .expect("the store records who wrote an event")
+            .list_public_event_records(crate::WorkGraphEventFilter::default())
+            .await
+            .expect("the recorded events")
+            .pop()
+            .expect("an event")
+    }
+
+    /// A marked write names the writer of its mark as the actor of every
+    /// event it appends: a member by its own key, the host operator by the
+    /// key of its principal. A mark that names nobody, and a write that
+    /// carries no mark, are recorded for the caller of the store view the
+    /// write is made through, as an unmarked write always is; through the
+    /// store itself they are nobody's. An operator's principal that is no
+    /// valid owner key is recorded as nobody's, and the write is made.
+    #[tokio::test]
+    async fn attention_marked_write_names_its_marks_writer_as_the_events_actor() {
+        let member = WorkOwnerKey::agent("another-writer").expect("owner key");
+        let viewer = WorkOwnerKey::agent("the-views-caller").expect("owner key");
+        let principal = "the-host-operator";
+        assert!(
+            WorkOwnerKey::principal(String::new()).is_err(),
+            "an empty principal is no owner key"
+        );
+        for kept in Kept::both().await {
+            let (item, _binding) = kept.goal("the actor of a marked write", None).await;
+            let view = kept
+                .store()
+                .attributed()
+                .expect("the store has views")
+                .for_actor(viewer.clone());
+
+            let item = kept.written(&item, written_by(another_member())).await;
+            assert_eq!(
+                last_recorded_event(&kept).await.actor,
+                Some(member.clone()),
+                "{}: a mark that names a member, through the store itself",
+                kept.name()
+            );
+
+            let item = kept
+                .written(
+                    &item,
+                    written_by(AttentionWriter::HostOperator {
+                        principal: principal.to_string(),
+                    }),
+                )
+                .await;
+            assert_eq!(
+                last_recorded_event(&kept).await.actor,
+                Some(WorkOwnerKey::principal(principal).expect("principal key")),
+                "{}: a mark that names the host operator",
+                kept.name()
+            );
+
+            let item = write_item_through(
+                view.as_ref(),
+                ItemWriteSite::Update,
+                &item,
+                Utc::now(),
+                written_by(another_member()),
+            )
+            .await
+            .expect("the marked write through the view");
+            assert_eq!(
+                last_recorded_event(&kept).await.actor,
+                Some(member.clone()),
+                "{}: the mark's writer, not the caller of the view",
+                kept.name()
+            );
+
+            let item = write_item_through(
+                view.as_ref(),
+                ItemWriteSite::Update,
+                &item,
+                Utc::now(),
+                written_by_nobody_named(),
+            )
+            .await
+            .expect("the write whose mark names nobody, through the view");
+            assert_eq!(
+                last_recorded_event(&kept).await.actor,
+                Some(viewer.clone()),
+                "{}: a mark that names nobody is the view's caller's",
+                kept.name()
+            );
+
+            let (next, event) = renamed(&item);
+            let item = view
+                .update_item_cas(next, item.revision, event)
+                .await
+                .expect("the unmarked write through the view");
+            assert_eq!(
+                last_recorded_event(&kept).await.actor,
+                Some(viewer.clone()),
+                "{}: an unmarked write is the view's caller's",
+                kept.name()
+            );
+
+            let item = kept.written(&item, written_by_nobody_named()).await;
+            assert_eq!(
+                last_recorded_event(&kept).await.actor,
+                None,
+                "{}: nobody named, through the store itself",
+                kept.name()
+            );
+
+            let item = kept
+                .written(
+                    &item,
+                    written_by(AttentionWriter::HostOperator {
+                        principal: String::new(),
+                    }),
+                )
+                .await;
+            assert_eq!(
+                last_recorded_event(&kept).await.actor,
+                None,
+                "{}: a principal that is no owner key is nobody's, and the write is made",
+                kept.name()
+            );
+            assert_eq!(kept.item(&item).await.revision, item.revision);
+        }
+    }
+
+    /// A claim or a readiness observation that refreshes the item first
+    /// appends two events in one call; both name the mark's writer.
+    #[tokio::test]
+    async fn attention_marked_write_of_two_revisions_names_its_writer_on_both_events() {
+        let member = WorkOwnerKey::agent("another-writer").expect("owner key");
+        let gate = Utc::now() + Duration::hours(1);
+        for kept in Kept::both().await {
+            for site in [ItemWriteSite::Readiness, ItemWriteSite::Claim] {
+                let (item, _binding) = kept
+                    .goal("two events of one marked write", Some(gate))
+                    .await;
+                let written = kept
+                    .written_over_a_stale_blocker_count(
+                        site,
+                        &item,
+                        gate,
+                        written_by(another_member()),
+                    )
+                    .await;
+                let mut recorded = kept
+                    .store()
+                    .attributed()
+                    .expect("the store records who wrote an event")
+                    .list_public_event_records(crate::WorkGraphEventFilter::default())
+                    .await
+                    .expect("the recorded events");
+                let step = recorded.pop().expect("the step's event");
+                let refresh = recorded.pop().expect("the refresh's event");
+                assert_eq!(
+                    step.event.item_id.as_ref(),
+                    Some(&written.id),
+                    "{}, {site:?}: the step's event is the item's",
+                    kept.name()
+                );
+                assert_eq!(
+                    refresh.event.item_id.as_ref(),
+                    Some(&written.id),
+                    "{}, {site:?}: the refresh's event is the item's",
+                    kept.name()
+                );
+                assert_eq!(
+                    (refresh.actor, step.actor),
+                    (Some(member.clone()), Some(member.clone())),
+                    "{}, {site:?}: both events name the mark's writer",
+                    kept.name()
+                );
+            }
+        }
+    }
+
+    /// The host operator's actor is a key of the kind Principal, so it is
+    /// never a member's own key, whatever the two are called: a member's
+    /// feed without its own events keeps the operator's event, and the
+    /// operator's keeps the member's.
+    #[tokio::test]
+    async fn attention_operators_event_is_never_a_members_own() {
+        let name = "one-name-two-kinds";
+        let member = WorkOwnerKey::agent(name).expect("member key");
+        let operator = WorkOwnerKey::principal(name).expect("principal key");
+        assert_ne!(member, operator);
+        for kept in Kept::both().await {
+            let (item, _binding) = kept.goal("whose event is whose", None).await;
+            let item = kept
+                .written(
+                    &item,
+                    written_by(AttentionWriter::HostOperator {
+                        principal: name.to_string(),
+                    }),
+                )
+                .await;
+            let operators = last_recorded_event(&kept).await;
+            kept.written(&item, written_by(AttentionWriter::Member(member.clone())))
+                .await;
+            let members = last_recorded_event(&kept).await;
+            assert_eq!(
+                (operators.actor.clone(), members.actor.clone()),
+                (Some(operator.clone()), Some(member.clone())),
+                "{}: each event names its writer",
+                kept.name()
+            );
+            for (caller, own, others) in [
+                (member.clone(), &members, &operators),
+                (operator.clone(), &operators, &members),
+            ] {
+                let page = kept
+                    .service()
+                    .for_caller(caller.clone())
+                    .await
+                    .expect("the service bound to the caller")
+                    .events_page_in_feed(
+                        crate::WorkGraphEventFilter::default(),
+                        &crate::WorkGraphFeedFilter::default().excluding_own(true),
+                    )
+                    .await
+                    .expect("the feed without the caller's own events");
+                let kept_seqs: Vec<Option<i64>> =
+                    page.events.iter().map(|record| record.event.seq).collect();
+                assert!(
+                    !kept_seqs.contains(&own.event.seq),
+                    "{}: {caller:?} does not read its own event",
+                    kept.name()
+                );
+                assert!(
+                    kept_seqs.contains(&others.event.seq),
+                    "{}: {caller:?} reads the other's event",
+                    kept.name()
+                );
+            }
+        }
+    }
+
+    /// A store view made for a caller is the same store to the ledger: a
+    /// marked write through the view marks exactly as the same write through
+    /// the store it was made from, because the view holds the store's own
+    /// continuity witness.
+    #[tokio::test]
+    async fn attention_marked_write_through_a_callers_view_marks_as_through_the_store() {
+        let viewer = WorkOwnerKey::agent("the-views-caller").expect("owner key");
+        for kept in Kept::both().await {
+            let view = kept
+                .store()
+                .attributed()
+                .expect("the store has views")
+                .for_actor(viewer.clone());
+            let (item, binding) = kept.goal("written through a caller's view", None).await;
+            let before_the_write = standing(&kept.row(&binding).await.weighing);
+            let written = write_item_through(
+                view.as_ref(),
+                ItemWriteSite::Update,
+                &item,
+                Utc::now(),
+                written_by(another_member()),
+            )
+            .await
+            .expect("the marked write through the view");
+            assert_eq!(written.revision, item.revision + 1);
+            let through_the_view = standing(&kept.row(&binding).await.weighing);
+
+            let (item, binding) = kept.goal("written through the store", None).await;
+            kept.written(&item, written_by(another_member())).await;
+            let through_the_store = standing(&kept.row(&binding).await.weighing);
+
+            assert_eq!(
+                through_the_view,
+                through_the_store,
+                "{}: the view's write leaves the record as the store's write leaves it",
+                kept.name()
+            );
+            assert_ne!(
+                through_the_view,
+                before_the_write,
+                "{}: the view's write is marked on the record",
+                kept.name()
+            );
+        }
+    }
+
+    /// One marked write, three parties: the writer the host's mark names,
+    /// the owner the claim names, and the member the write later wakes (the
+    /// binding's target, whose record the write marks). Only the writer is
+    /// the event's actor: the feed without one's own events leaves the event
+    /// out for the writer and keeps it for the claim's owner and for the
+    /// woken member.
+    #[tokio::test]
+    async fn attention_marked_claim_is_its_writers_own_not_its_owners_nor_the_woken_members() {
+        let writer = WorkOwnerKey::agent("the-authenticated-writer").expect("owner key");
+        let owner = WorkOwnerKey::agent("the-claims-owner").expect("owner key");
+        for kept in Kept::both().await {
+            let (item, binding) = kept.goal("three parties of one marked write", None).await;
+            let woken = binding.target.owner_key().expect("target key");
+            assert!(woken != writer && woken != owner && writer != owner);
+            let claimed = kept
+                .store()
+                .claim_item_atomically_written_by(
+                    &item.realm_id,
+                    &item.namespace,
+                    ClaimWorkItemRequest {
+                        id: item.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: item.revision,
+                        owner: WorkOwner::new(owner.clone()),
+                        lease_seconds: Some(3600),
+                        lease_expires_at: None,
+                    },
+                    Utc::now(),
+                    written_by(AttentionWriter::Member(writer.clone())),
+                )
+                .await
+                .expect("the marked claim")
+                .expect("the claim is admitted");
+            let event = last_recorded_event(&kept).await;
+            assert_eq!(
+                event.actor,
+                Some(writer.clone()),
+                "{}: the claim's event names the writer, not the owner it names",
+                kept.name()
+            );
+            let row = kept.row(&binding).await;
+            assert_eq!(
+                standing(&row.weighing).0,
+                attention_dsl::AttentionWeighingRecord::NeverWeighed,
+                "{}: the write of revision {} is marked on the target's record: that member is owed a turn",
+                kept.name(),
+                claimed.revision
+            );
+            for (caller, reads_it) in [(&writer, false), (&owner, true), (&woken, true)] {
+                let page = kept
+                    .service()
+                    .for_caller(caller.clone())
+                    .await
+                    .expect("the service bound to the caller")
+                    .events_page_in_feed(
+                        crate::WorkGraphEventFilter::default(),
+                        &crate::WorkGraphFeedFilter::default().excluding_own(true),
+                    )
+                    .await
+                    .expect("the feed without the caller's own events");
+                let read = page
+                    .events
+                    .iter()
+                    .any(|record| record.event.seq == event.event.seq);
+                assert_eq!(
+                    read,
+                    reads_it,
+                    "{}: {caller:?} and the claim's event",
+                    kept.name()
+                );
+            }
+        }
+    }
+
+    /// An event recorded as nobody's stays in every reader's feed, with or
+    /// without the reader's own events: the event of a mark whose operator
+    /// principal is no owner key, and the event of a mark that names nobody
+    /// through the store itself.
+    #[tokio::test]
+    async fn attention_marked_write_recorded_as_nobodys_stays_in_every_feed() {
+        let reader = WorkOwnerKey::agent("a-reader").expect("owner key");
+        for kept in Kept::both().await {
+            let (item, _binding) = kept.goal("nobody's events", None).await;
+            let item = kept
+                .written(
+                    &item,
+                    written_by(AttentionWriter::HostOperator {
+                        principal: String::new(),
+                    }),
+                )
+                .await;
+            let refused_principal = last_recorded_event(&kept).await;
+            kept.written(&item, written_by_nobody_named()).await;
+            let nobody_named = last_recorded_event(&kept).await;
+            assert_eq!(
+                (refused_principal.actor.clone(), nobody_named.actor.clone()),
+                (None, None),
+                "{}: both events are nobody's",
+                kept.name()
+            );
+            for exclude_own in [true, false] {
+                let page = kept
+                    .service()
+                    .for_caller(reader.clone())
+                    .await
+                    .expect("the service bound to the reader")
+                    .events_page_in_feed(
+                        crate::WorkGraphEventFilter::default(),
+                        &crate::WorkGraphFeedFilter::default().excluding_own(exclude_own),
+                    )
+                    .await
+                    .expect("the feed");
+                for event in [&refused_principal, &nobody_named] {
+                    assert!(
+                        page.events
+                            .iter()
+                            .any(|record| record.event.seq == event.event.seq),
+                        "{}: an event that is nobody's is read, exclude_own {exclude_own}",
+                        kept.name()
+                    );
+                }
+            }
         }
     }
 }

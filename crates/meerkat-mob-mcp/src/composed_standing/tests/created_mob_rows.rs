@@ -654,31 +654,24 @@ fn with_the_mark(words: &serde_json::Value, standing: &str) -> bool {
         && words.get("causes").is_none()
 }
 
-/// `unknown` with exactly the cause of a mob below whose creator is seated
-/// no longer, the ids `mobs` and no mark.
-fn unknown_by_a_creator_not_seated(words: &serde_json::Value, mobs: &[&MobId]) -> bool {
-    let mobs: Vec<&str> = mobs.iter().map(|mob| mob.as_str()).collect();
-    words["standing"] == json!("unknown")
-        && words["causes"] == json!(["created_mob_creator_not_seated"])
-        && words["mobs_without_seated_creator"] == json!(mobs)
-        && words.get("composed").is_none()
-}
-
 /// Whether this state knows a mob of the id `mob`, loaded or not.
 async fn known(state: &Arc<MobMcpState>, mob: &MobId) -> bool {
     let inventory = state.mob_inventory().await.expect("inventory");
     inventory.dormant.contains(mob) || inventory.managed.iter().any(|(id, _)| id == mob)
 }
 
-/// THE DECISION BESIDE A MOB THE WALK DOES NOT READ. A mob below a mob of
-/// the tree whose creator is seated no longer, or is seated with no
-/// session here, leaves the tree uncovered: nothing is composed, `busy`
-/// included. The words then said of the mob that was asked about: in place
-/// of `idle`, and beside the cause of an `unknown`, `unknown` with
-/// `created_mob_creator_not_seated` and the ids; `busy` stays `busy`, and
-/// with no such mob the words are unchanged.
+/// THE DECISION OVER A MOB FOUND BY NO SESSION. A mob below whose creating
+/// member is seated no longer is an entry of the tree that no session of
+/// the mob above it was found by. It is read like any mob below: quiet and
+/// held still it composes `idle` with the mob that was asked about, busy
+/// it composes `busy`, and one that was not observed or did not hold still
+/// composes nothing. What differs is the accounting: its members stand
+/// under no session of the mob above, so it accounts for none of that
+/// mob's unmatched operations. A mob above that left one operation
+/// unmatched is covered by a mob below that a session of its roster was
+/// found by, and is not covered by one found by no session.
 #[tokio::test]
-async fn the_decision_beside_a_mob_whose_creator_is_seated_no_longer() {
+async fn the_decision_over_a_mob_found_by_no_session() {
     let quiet = &quiet().await;
     let s = Sessions::new();
     let asked = || {
@@ -689,72 +682,60 @@ async fn the_decision_beside_a_mob_whose_creator_is_seated_no_longer() {
             &[Some(&s.planner), Some(&s.worker)],
         )
     };
-    let helper = || held_still(Some(&s.planner), quiet, &[&s.helper], &[Some(&s.helper)]);
-    assert_eq!(
-        compose(&[asked(), helper()]),
-        Some(ComposedStanding::Idle),
-        "the control: the tree is covered"
-    );
-
-    let orphan = MobId::from("left-behind");
-    let mut below_with_one = helper();
-    below_with_one.creator_not_seated = vec![orphan.clone()];
+    let left_behind = || held_still(None, quiet, &[&s.helper], &[Some(&s.helper)]);
     println!(
-        "ROW a mob below with such a mob below it: {:?}",
-        compose(&[asked(), below_with_one.clone()])
+        "ROW idle over a quiet mob found by no session: {:?}",
+        compose(&[asked(), left_behind()])
     );
-    assert_eq!(compose(&[asked(), below_with_one]), None);
-
-    let mut busy_beside = asked();
-    busy_beside.second = None;
-    busy_beside.held_still = false;
-    busy_beside.creator_not_seated = vec![orphan.clone()];
     assert_eq!(
-        compose(&[busy_beside, busy_leaf(&s.planner, quiet, &[&s.helper])]),
+        compose(&[asked(), left_behind()]),
+        Some(ComposedStanding::Idle)
+    );
+
+    let mut asked_once = asked();
+    asked_once.second = None;
+    asked_once.held_still = false;
+    let mut busy_left_behind = busy_leaf(&s.planner, quiet, &[&s.helper]);
+    busy_left_behind.owner = None;
+    assert_eq!(
+        compose(&[asked_once, busy_left_behind]),
+        Some(ComposedStanding::Busy)
+    );
+
+    // Found and not observed (it is not loaded): no entry of the tree
+    // answers for it.
+    assert_eq!(compose(&[asked(), TreeMob::default()]), None);
+
+    let mut moved = left_behind();
+    moved.held_still = false;
+    assert_eq!(compose(&[asked(), moved]), None);
+
+    // The accounting. The mob above left one operation unmatched, which
+    // names the member of the mob below.
+    let above_with_one_unmatched = || {
+        held_still(
+            None,
+            &owned_unread(quiet, 1),
+            &[&s.planner, &s.worker],
+            &[Some(&s.planner), Some(&s.worker), Some(&s.helper)],
+        )
+    };
+    let found_by_the_planner =
+        || held_still(Some(&s.planner), quiet, &[&s.helper], &[Some(&s.helper)]);
+    assert_eq!(
+        compose(&[above_with_one_unmatched(), found_by_the_planner()]),
+        Some(ComposedStanding::Idle),
+        "the control: a mob found by a session of the roster accounts for it"
+    );
+    println!(
+        "ROW one unmatched operation over a mob found by no session: {:?}",
+        compose(&[above_with_one_unmatched(), left_behind()])
+    );
+    assert_eq!(
+        compose(&[above_with_one_unmatched(), left_behind()]),
         None,
-        "busy is not composed beside it either"
+        "a mob found by no session accounts for no operation of the mob above"
     );
-
-    let mut asked_unread = asked();
-    asked_unread.unread_below = true;
-    assert_eq!(compose(&[asked_unread, helper()]), None);
-
-    let said = |words: MobStandingWords| json!(words.into_wire(&MobId::from("asked")));
-    let idle = said(
-        MobStandingWords::of_observation(quiet)
-            .beside_mobs_without_seated_creator(vec![orphan.clone()]),
-    );
-    println!("ROW in place of idle: {idle}");
-    assert!(unknown_by_a_creator_not_seated(&idle, &[&orphan]), "{idle}");
-    assert!(idle["counts"].is_object(), "{idle}");
-
-    let unknown = said(
-        MobStandingWords::created_mobs_unread(quiet)
-            .beside_mobs_without_seated_creator(vec![orphan.clone()]),
-    );
-    println!("ROW beside the cause of an unknown: {unknown}");
-    assert_eq!(
-        unknown["causes"],
-        json!(["owned_mob_members_unread", "created_mob_creator_not_seated"]),
-        "{unknown}"
-    );
-    assert_eq!(unknown["standing"], json!("unknown"), "{unknown}");
-
-    let a_busy_mob = said(
-        MobStandingWords::of_observation(&busy(quiet))
-            .beside_mobs_without_seated_creator(vec![orphan]),
-    );
-    println!("ROW a busy mob: {a_busy_mob}");
-    assert_eq!(
-        a_busy_mob,
-        said(MobStandingWords::of_observation(&busy(quiet)))
-    );
-
-    let none = said(
-        MobStandingWords::of_observation(quiet).beside_mobs_without_seated_creator(Vec::new()),
-    );
-    assert_eq!(none, said(MobStandingWords::of_observation(quiet)));
-    assert!(none.get("mobs_without_seated_creator").is_none(), "{none}");
 }
 
 /// THE PLANNER RESPAWNED ONTO A NEW SESSION, ITS HELPER MOB BUSY. The
@@ -855,50 +836,27 @@ async fn a_mob_of_a_respawned_member_that_is_not_loaded_keeps_its_parent_unknown
         "the read loaded the helper mob"
     );
 
-    // A lookup of the helper mob. The session that created it ended with
-    // the respawn, and what a host does with a mob whose creating session
-    // has ended is the host's own lifecycle (it may load it, hold it, or
-    // end it with that session). Whatever it does, the launch's mob never
-    // answers a bare `idle` while the host still knows the helper mob:
-    // loaded, the answer is `idle` with the mark; known and not loaded,
-    // `unknown` with the cause; and once the host knows no such mob, the
-    // launch's mob answers for itself.
-    let looked_up = state.handle_for(&helper).await.map(|_| ());
-    let still_known = known(&state, &helper).await;
-    println!(
-        "ROW a lookup of the helper mob after the respawn: {looked_up:?}; the host still knows \
-         it: {still_known}"
-    );
-    let answered = asked_until(
+    the_launch_follows_a_lookup_of_the_mob_below(
+        &state,
+        &launch,
+        &helper,
         "the planner respawned, the helper mob looked up",
-        || composed_words(&state, &launch),
-        |words| {
-            if looked_up.is_ok() {
-                with_the_mark(words, "idle")
-            } else if still_known {
-                unknown_with_the_one_cause(words)
-            } else {
-                bare_idle(words)
-            }
-        },
     )
     .await;
-    assert_eq!(
-        known(&state, &helper).await,
-        !bare_idle(&answered),
-        "{answered}"
-    );
     destroy_all(&state).await;
 }
 
 /// THE PLANNER RETIRED AND NOT SEATED AGAIN. The helper mob it created
-/// still exists, and no member of the launch's mob answers for it.
-/// `mob/standing` of the launch's mob answers `unknown` with exactly
-/// `created_mob_creator_not_seated`, the helper mob's id and no mark, for
-/// as long as the helper mob exists: never a bare `idle`. Once the helper
-/// mob is destroyed, the launch's mob answers for itself: a bare `idle`.
+/// still exists, and no member of the launch's mob stands over it. It is a
+/// mob below the launch's mob all the same, found by no session, and
+/// `mob/standing` of the launch's mob reads it: `idle` with the mark while
+/// it is quiet, `busy` with the mark while it is held: never `unknown` for
+/// a mob that was read, and never a bare `idle` that read nothing below.
+/// Not loaded, it is not read and nothing is loaded for it: `unknown` with
+/// exactly `owned_mob_members_unread`. Once the host knows no such mob any
+/// more, the launch's mob answers for itself: a bare `idle`.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_mob_whose_creator_was_retired_keeps_its_parent_unknown_while_it_exists() {
+async fn a_mob_whose_creator_was_retired_is_read_with_its_parent_while_it_exists() {
     let root = tempfile::tempdir().expect("tempdir");
     let state = on_demand_state(root.path());
     let (launch, helper) =
@@ -916,8 +874,8 @@ async fn a_mob_whose_creator_was_retired_keeps_its_parent_unknown_while_it_exist
     let answered = standing_until(
         &state,
         &launch,
-        "the planner retired, the helper mob still there",
-        |words| unknown_by_a_creator_not_seated(words, &[&helper]),
+        "the planner retired, the helper mob quiet",
+        |words| with_the_mark(words, "idle"),
     )
     .await;
     assert!(answered["counts"].is_object(), "{answered}");
@@ -926,29 +884,106 @@ async fn a_mob_whose_creator_was_retired_keeps_its_parent_unknown_while_it_exist
         assert_eq!(
             composed_words(&state, &launch).await,
             answered,
-            "asked again while the helper mob is there"
+            "asked again while the helper mob is quiet"
         );
     }
 
-    state
-        .mob_destroy(&helper)
+    let held = state
+        .handle_for(&helper)
         .await
-        .expect("destroy the helper mob");
-    asked_until(
-        "the planner retired, the helper mob destroyed",
-        || composed_words(&state, &launch),
-        bare_idle,
+        .expect("the helper's handle")
+        .acquire_owner()
+        .expect("a foreground owner of the helper mob");
+    standing_until(
+        &state,
+        &launch,
+        "the planner retired, the helper mob busy",
+        |words| with_the_mark(words, "busy"),
+    )
+    .await;
+    drop(held);
+    standing_until(
+        &state,
+        &launch,
+        "the planner retired, the helper mob let go",
+        |words| with_the_mark(words, "idle"),
+    )
+    .await;
+
+    unload(&state, &[&launch, &helper]).await;
+    load(&state, &launch).await;
+    assert!(
+        not_loaded(&state, &helper).await,
+        "loading the launch's mob left the helper mob not loaded"
+    );
+    standing_until(
+        &state,
+        &launch,
+        "the planner retired, the helper mob not loaded",
+        unknown_with_the_one_cause,
+    )
+    .await;
+    assert!(
+        not_loaded(&state, &helper).await,
+        "the read loaded the helper mob"
+    );
+
+    the_launch_follows_a_lookup_of_the_mob_below(
+        &state,
+        &launch,
+        &helper,
+        "the planner retired, the helper mob looked up",
     )
     .await;
     destroy_all(&state).await;
 }
 
+/// A lookup of `helper`, a mob below `launch` that is not loaded and whose
+/// creating session has ended. What a host does with such a mob is the
+/// host's own lifecycle (it may load it, hold it, or end it with that
+/// session). Whatever it does, the launch's mob never answers a bare
+/// `idle` while the host still knows the mob below: loaded, the answer is
+/// `idle` with the mark; known and not loaded, `unknown` with the cause;
+/// and once the host knows no such mob, the launch's mob answers for
+/// itself.
+async fn the_launch_follows_a_lookup_of_the_mob_below(
+    state: &Arc<MobMcpState>,
+    launch: &MobId,
+    helper: &MobId,
+    when: &str,
+) {
+    let looked_up = state.handle_for(helper).await.map(|_| ());
+    let still_known = known(state, helper).await;
+    println!(
+        "ROW a lookup of the mob below: {looked_up:?}; the host still knows it: {still_known}"
+    );
+    let answered = asked_until(
+        when,
+        || composed_words(state, launch),
+        |words| {
+            if looked_up.is_ok() {
+                with_the_mark(words, "idle")
+            } else if still_known {
+                unknown_with_the_one_cause(words)
+            } else {
+                bare_idle(words)
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        known(state, helper).await,
+        !bare_idle(&answered),
+        "{answered}"
+    );
+}
+
 /// THE PLANNER RETIRED, AND A MEMBER OF THE SAME IDENTITY SEATED AGAIN. The
-/// helper mob follows the identity its creation record names: while no
-/// such member is seated the launch's mob answers `unknown` with
-/// `created_mob_creator_not_seated`; once one is seated again, the helper
-/// mob is below it and is read with the launch's mob: `busy` with the mark
-/// while it is held, `idle` with the mark once it is let go.
+/// helper mob is below the launch's mob throughout, by the member its
+/// creation record names: while no such member is seated it is found by no
+/// session and read (`idle` with the mark); once one is seated again it is
+/// found by that member's session: `busy` with the mark while it is held,
+/// `idle` with the mark once it is let go.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mob_follows_the_identity_that_created_it_once_it_is_seated_again() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -961,11 +996,15 @@ async fn a_mob_follows_the_identity_that_created_it_once_it_is_seated_again() {
         .mob_retire(&launch, AgentIdentity::from("planner"))
         .await
         .expect("retire the planner");
+    assert!(
+        known(&state, &helper).await,
+        "the helper mob is still there"
+    );
     standing_until(
         &state,
         &launch,
         "the planner retired, nobody seated in its place",
-        |words| unknown_by_a_creator_not_seated(words, &[&helper]),
+        |words| with_the_mark(words, "idle"),
     )
     .await;
 
@@ -1069,6 +1108,111 @@ async fn a_mob_of_an_earlier_incarnation_is_not_below_the_mob_created_anew() {
     destroy_all(&state).await;
 }
 
+/// A MEMBER THAT DELEGATED ONCE AND WAS RETIRED. The ordinary life of a
+/// worker: the planner makes one delegation, the call ends, and the
+/// planner is retired. Its delegation left a mob of its own behind (the
+/// session's implicit delegation mob, which the host created for the
+/// member and which records the member as its creator); that mob has no
+/// work and outlives the retire while it stays loaded. `mob/standing` of
+/// the launch's mob answers `idle` with the mark: the leftover mob is read
+/// as a mob below, and it is quiet. It is not `unknown`, and it is not a
+/// bare `idle` that read nothing below.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_member_that_delegated_once_leaves_its_mob_idle() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let launch = state
+        .mob_create_definition(definition("creator-delegated"))
+        .await
+        .expect("create the launch's mob");
+    let planner_tools = seat_a_planner(&state, &launch).await;
+    let planner = planner_session(&state, &launch).await;
+    // The planner's one delegation. The call creates the session's implicit
+    // delegation mob first. On this fixture's tool surface, which has no
+    // parent tool scope to narrow a helper to, the call then ends with a
+    // refusal and seats no helper; a delegation that ran to its end leaves
+    // the same mob behind, with its helper retired. Either way the mob the
+    // delegation created has no work.
+    let asks = serde_json::value::RawValue::from_string(
+        json!({
+            "task": "say hi",
+            "member_id": "helper",
+            "result_label": "delegate_result",
+            "max_text_bytes": 4096
+        })
+        .to_string(),
+    )
+    .expect("raw args");
+    let delegated = planner_tools
+        .dispatch(ToolCallView {
+            id: "delegation-row",
+            name: "delegate",
+            args: &asks,
+        })
+        .await;
+    println!(
+        "ROW the planner's delegate call ended: {}",
+        match &delegated {
+            Ok(_) => "with its helper's result".to_string(),
+            Err(refused) => format!("refused ({refused})"),
+        }
+    );
+    let implicit = MobId::from(format!("implicit-{planner}").as_str());
+    assert!(
+        known(&state, &implicit).await,
+        "the delegation left the planner's implicit mob"
+    );
+    let record = state
+        .handle_for(&implicit)
+        .await
+        .expect("the implicit mob's handle")
+        .provenance()
+        .await
+        .expect("the implicit mob's creation record");
+    println!("ROW the implicit mob's creation record: {record:?}");
+    assert!(
+        matches!(
+            &record,
+            MobProvenance::Member { parent_mob_id, creator_identity, .. }
+            | MobProvenance::OperatorMember { parent_mob_id, creator_identity, .. }
+                if *parent_mob_id == launch && creator_identity.as_str() == "planner"
+        ),
+        "the implicit mob records the planner as its creator: {record:?}"
+    );
+    let seated = asked_until(
+        "the planner seated, its delegation ended",
+        || composed_words(&state, &launch),
+        |words| words["standing"] == json!("idle"),
+    )
+    .await;
+    assert!(seated["composed"].is_object(), "{seated}");
+
+    state
+        .mob_retire(&launch, AgentIdentity::from("planner"))
+        .await
+        .expect("retire the planner");
+    assert!(
+        known(&state, &implicit).await,
+        "the implicit mob outlives the planner's retire"
+    );
+    let own = composed_words(&state, &implicit).await;
+    println!("ROW the leftover delegation mob itself: {own}");
+    let retired = asked_until(
+        "the planner retired after one delegation",
+        || composed_words(&state, &launch),
+        |words| with_the_mark(words, "idle"),
+    )
+    .await;
+    for _ in 0..5 {
+        assert_eq!(
+            composed_words(&state, &launch).await,
+            retired,
+            "asked again after the retire"
+        );
+    }
+    destroy_all(&state).await;
+}
+
 /// How the planner of a scene left its session.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlannerLeft {
@@ -1156,11 +1300,10 @@ async fn the_tools_answer_where_the_planner_created_nothing(
 /// reads the bytes of a mob whose planner created nothing, after the
 /// planner was respawned and after it was retired: the helper mob is left
 /// out, and nothing in the answer says that it exists. A caller that
-/// manages both reads, after the retirement, `unknown` with
-/// `created_mob_creator_not_seated` and the helper mob's id, as
-/// `mob/standing` does. Once the helper mob is not loaded, that caller too
-/// reads the bytes of a mob whose planner created nothing, and its read
-/// loads nothing.
+/// manages both reads, after the retirement, the helper mob with the
+/// launch's mob: `idle` with the mark, as `mob/standing` does. Once the
+/// helper mob is not loaded, that caller too reads the bytes of a mob
+/// whose planner created nothing, and its read loads nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_tool_leaves_out_a_mob_of_a_planner_that_left_unless_its_caller_may_view_it() {
     let none_respawned = &the_tools_answer_where_the_planner_created_nothing(
@@ -1210,24 +1353,23 @@ async fn the_tool_leaves_out_a_mob_of_a_planner_that_left_unless_its_caller_may_
         &tools,
         &launch,
         "the tool, a mob below its caller may view",
-        |words| unknown_by_a_creator_not_seated(words, &[helper]),
+        |words| with_the_mark(words, "idle"),
     )
     .await;
     let owners = standing_until(
         &state,
         &launch,
         "mob/standing beside the same mob",
-        |words| unknown_by_a_creator_not_seated(words, &[helper]),
+        |words| with_the_mark(words, "idle"),
     )
     .await;
-    for word in [
-        "standing",
-        "causes",
-        "counts",
-        "mobs_without_seated_creator",
-    ] {
+    for word in ["standing", "counts", "composed"] {
         assert_eq!(viewed[word], owners[word], "{word}: {viewed} and {owners}");
     }
+    assert!(
+        !viewed.to_string().contains("creator-tool-"),
+        "the answer names a mob: {viewed}"
+    );
 
     unload(&state, &[&launch, helper]).await;
     load(&state, &launch).await;

@@ -123,17 +123,20 @@
 //! member).
 //!
 //! A MOB WHOSE CREATOR IS SEATED NO LONGER (its record names this mob as
-//! it is now, and no member of that identity is on the roster) hangs under
-//! the mob and under no member of it. The walk reads a mob under the
-//! session that owns it and has no shape for such a mob, so it is not
-//! read: for as long as it exists unfinished nothing is composed, `busy`
-//! included, and the mob that was asked about answers `unknown`, never
-//! `idle`, with the surface's own cause `created_mob_creator_not_seated`
-//! beside the causes that stand, and with that mob's id. Below a mob that
-//! was not asked about, such a mob leaves the tree uncovered. An agent's
-//! tool is told of it only when its caller may view it; otherwise it is
-//! left out, the same bytes with and without it. A mob that reads busy by
-//! itself stays `busy`: nothing is looked for below it.
+//! it is now, and no member of that identity is on the roster), or is
+//! seated with no session here, is below the mob all the same, for as long
+//! as it exists: it is found by NO session. The ordinary case is a worker
+//! that delegated once and was retired: its delegation left a mob that
+//! records the worker as its creator. Such a mob is read as any mob below:
+//! observed in both rounds, left out once it has finished or is gone, its
+//! own tree walked. Its members stand under no session of the roster, so
+//! it adds nothing to the accounting of the mob above it. Quiet, it
+//! composes `idle`; working, `busy`; not loaded or not observed, the tree
+//! is not covered and the answer is `unknown` with
+//! `owned_mob_members_unread`, as for any mob below that was not read. An
+//! agent's tool leaves it out where its caller may not view it, and since
+//! none of its members stands under a session of the mob above, that mob
+//! reads the same with and without it.
 //!
 //! A mob that is below and not loaded is not read: nothing is
 //! loaded to answer, a mob that is not loaded is not called quiet, and
@@ -281,8 +284,12 @@ fn own_reading(observation: &MobIdleObservation) -> OwnReading {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct TreeMob {
     /// The session of an earlier entry's roster that the mob was found by:
-    /// the owner it records, or the creator its creation record names.
-    /// `None` for the mob that was asked about: whose it is plays no part.
+    /// the owner it records, the creator its creation record names, or the
+    /// session its creating member has now. `None` for the mob that was
+    /// asked about (whose it is plays no part) and for a mob found by no
+    /// session: its creating member is seated with no session here, or is
+    /// seated no longer. Such a mob's members stand under no session of
+    /// the mob above it, and account for none of its operations.
     owner: Option<SessionId>,
     /// The mob's own observation in the first round. `None` when its actor
     /// gave none (the mob is not served, or its actor refused the read).
@@ -304,30 +311,6 @@ struct TreeMob {
     /// view, and left it out. The mob is then read with the members seated
     /// in the left-out mobs left out ([`leave_out_hidden`]).
     hidden_below: bool,
-    /// A mob below this one was found by no session of the roster: the
-    /// member that created it is seated and has no session here. The walk
-    /// has no session to read it under, so the tree is not covered.
-    unread_below: bool,
-    /// The mobs below this one whose creator is seated no longer
-    /// ([`MobsBelow::creator_not_seated`]), as the caller is given them:
-    /// each still exists and has not finished. They hang under the mob and
-    /// under no member of it, the walk does not read them, and the tree is
-    /// not covered.
-    creator_not_seated: Vec<MobId>,
-}
-
-/// What [`MobMcpState::mobs_below`] found below one mob.
-#[derive(Debug, Default)]
-struct MobsBelow {
-    /// The mobs the walk reads: each with the session of the roster it was
-    /// found by.
-    found: Vec<(MobId, SessionId)>,
-    /// The mobs whose creation record names a member that is seated on the
-    /// roster now and has no session here.
-    without_session: Vec<MobId>,
-    /// The mobs whose creation record names the mob, at the incarnation it
-    /// has now, and a member that is on its roster no longer.
-    creator_not_seated: Vec<MobId>,
 }
 
 /// The operations standing under the sessions of `mob` that name a member
@@ -388,11 +371,6 @@ fn leave_out_hidden(tree: &mut [TreeMob]) {
 /// tree that is not covered.
 fn first_round_covers(tree: &[TreeMob]) -> bool {
     tree.iter().enumerate().all(|(at, mob)| {
-        // A mob below that the walk did not read leaves the tree
-        // uncovered.
-        if mob.unread_below || !mob.creator_not_seated.is_empty() {
-            return false;
-        }
         let (Some(first), Some(roster)) = (mob.first.as_ref(), mob.roster.as_ref()) else {
             return false;
         };
@@ -536,10 +514,11 @@ impl TreeWalk {
     }
 
     /// The mobs found under the mob that was read last: each with the
-    /// session of that mob's roster which owns it.
-    fn found(&mut self, owned: Vec<(MobId, SessionId)>) {
-        self.next
-            .extend(owned.into_iter().map(|(owned, owner)| (owned, Some(owner))));
+    /// session of that mob's roster it was found by, `None` for a mob
+    /// found by no session (its creator is seated with no session here, or
+    /// is seated no longer).
+    fn found(&mut self, below: Vec<(MobId, Option<SessionId>)>) {
+        self.next.extend(below);
     }
 }
 
@@ -582,12 +561,8 @@ enum OwnedTree {
     /// a mob was met twice, or the caller's view of a mob that was read was
     /// withdrawn before the second round. With it, the first observation of
     /// the mob that was asked about, as the caller is given it
-    /// ([`leave_out_hidden`]), and the mobs below it whose creator is
-    /// seated no longer ([`TreeMob::creator_not_seated`]).
-    NothingComposed {
-        own: MobIdleObservation,
-        creator_not_seated: Vec<MobId>,
-    },
+    /// ([`leave_out_hidden`]).
+    NothingComposed(MobIdleObservation),
     /// The mobs that were read, the mob that was asked about first, as the
     /// caller is given them ([`leave_out_hidden`]).
     Read(Vec<TreeMob>),
@@ -747,25 +722,15 @@ impl MobMcpState {
                 // admission with every seated member left out, never
                 // `idle`.
                 OwnedTree::NotLooked => words_with_nothing_read_below(observation),
-                OwnedTree::NothingComposed {
-                    own,
-                    creator_not_seated,
-                } => uncomposed(&own, true).beside_mobs_without_seated_creator(creator_not_seated),
-                OwnedTree::Read(mut tree) => {
-                    let (own, unread_below, creator_not_seated) = match tree.first_mut() {
-                        Some(asked) => (
-                            asked.first.unwrap_or(*observation),
-                            asked.unread_below,
-                            std::mem::take(&mut asked.creator_not_seated),
-                        ),
-                        None => (*observation, false, Vec::new()),
-                    };
-                    // A mob below whose creator is seated no longer is read
-                    // by nothing here: nothing is composed beside one.
-                    match compose(&tree).filter(|_| creator_not_seated.is_empty()) {
+                OwnedTree::NothingComposed(own) => uncomposed(&own, true),
+                OwnedTree::Read(tree) => {
+                    let own = tree
+                        .first()
+                        .and_then(|asked| asked.first)
+                        .unwrap_or(*observation);
+                    match compose(&tree) {
                         Some(composed) => MobStandingWords::composed(&own, composed),
-                        None => uncomposed(&own, tree.len() > 1 || unread_below)
-                            .beside_mobs_without_seated_creator(creator_not_seated),
+                        None => uncomposed(&own, tree.len() > 1),
                     }
                 }
             },
@@ -822,13 +787,12 @@ impl MobMcpState {
         // Where what was read is no tree: the mob that was asked about, as
         // the caller is given it.
         let nothing_composed = |given: &[TreeMob]| {
-            let asked = given.first();
-            OwnedTree::NothingComposed {
-                own: asked.and_then(|asked| asked.first).unwrap_or(*observation),
-                creator_not_seated: asked
-                    .map(|asked| asked.creator_not_seated.clone())
-                    .unwrap_or_default(),
-            }
+            OwnedTree::NothingComposed(
+                given
+                    .first()
+                    .and_then(|asked| asked.first)
+                    .unwrap_or(*observation),
+            )
         };
 
         // THE FIRST ROUND: each mob's observation, then its roster and the
@@ -854,6 +818,15 @@ impl MobMcpState {
                         HostedMobIdleAsked::Answered(HostedMobIdle::Observed(observation)),
                         Some(actor),
                     ) => Some((observation, actor)),
+                    // A mob below that this process destroyed, or an id
+                    // the set has no mob of, has finished or is gone: it
+                    // is no part of the read, as a finished mob is none.
+                    (
+                        HostedMobIdleAsked::Answered(
+                            HostedMobIdle::Destroyed | HostedMobIdle::Absent,
+                        ),
+                        _,
+                    ) => continue,
                     _ => None,
                 },
             };
@@ -890,22 +863,22 @@ impl MobMcpState {
                     || (matches!(caller, StandingCaller::Agent(_))
                         && seated_members_show(&observation));
                 if looks_below {
-                    let MobsBelow {
-                        found,
-                        without_session,
-                        creator_not_seated,
-                    } = self
+                    let found = self
                         .read_members(&mut read, actor.clone(), MembersRead::WithMobsBelow)
                         .await?;
                     // The caller's view of each mob found below, before
                     // that mob is observed: one it may not view, or one
                     // this state does not serve now, is left out. What
-                    // that mob is doing is never looked at.
+                    // that mob is doing is never looked at. A left-out mob
+                    // that a session of the roster was found by marks the
+                    // mob above it: members seated in it stand under that
+                    // session. One found by no session has none there, and
+                    // leaves the mob above as it reads.
                     let mut viewed = Vec::with_capacity(found.len());
                     for (below, finder) in found {
                         if self.viewed_by(caller, &below).await {
                             viewed.push((below, finder));
-                        } else {
+                        } else if finder.is_some() {
                             read.mob.hidden_below = true;
                         }
                     }
@@ -919,30 +892,7 @@ impl MobMcpState {
                         reading
                     };
                     match as_given {
-                        OwnReading::OwnedMembersUnread(_) | OwnReading::Idle => {
-                            walk.found(viewed);
-                            // The mobs below that the walk reads under no
-                            // session, each under the caller's view before
-                            // it is asked anything: one the caller may not
-                            // view, or one this state does not serve now
-                            // for an agent's tool, is left out; so is one
-                            // that has finished.
-                            for below in without_session {
-                                if self.viewed_by(caller, &below).await
-                                    && self.stands_unfinished(&below).await?
-                                {
-                                    read.mob.unread_below = true;
-                                }
-                            }
-                            for below in creator_not_seated {
-                                if self.viewed_by(caller, &below).await
-                                    && self.stands_unfinished(&below).await?
-                                {
-                                    read.mob.creator_not_seated.push(below);
-                                }
-                            }
-                            read.mob.creator_not_seated.sort();
-                        }
+                        OwnReading::OwnedMembersUnread(_) | OwnReading::Idle => walk.found(viewed),
                         // A busy mob is a leaf: its roster alone.
                         OwnReading::Busy => {
                             read.held = None;
@@ -1042,7 +992,8 @@ impl MobMcpState {
     /// mob that reads idle or left member operations unmatched
     /// ([`MembersRead::WithMobsBelow`]) it returns the mobs below it
     /// ([`Self::mobs_below`]), each with the session of the roster it was
-    /// found by; they are found from the roster alone, also when a fact of
+    /// found by (`None`: found by no session); they are found from the
+    /// roster alone, also when a fact of
     /// a member session could not be read. Of a busy mob
     /// ([`MembersRead::RosterOnly`]) the roster alone is read: the mob
     /// above it accounts its operations against it, and a busy mob is not
@@ -1057,7 +1008,7 @@ impl MobMcpState {
         read: &mut TreeRead,
         actor: MobActorTaskWatch,
         members_read: MembersRead,
-    ) -> Result<MobsBelow, MobError> {
+    ) -> Result<Vec<(MobId, Option<SessionId>)>, MobError> {
         let expands = members_read == MembersRead::WithMobsBelow;
         // One read of the set: the handle of the mob while `actor` still
         // serves it, and, for a mob that expands, the owner each other
@@ -1089,14 +1040,14 @@ impl MobMcpState {
             (handle, owners)
         };
         let Some(handle) = handle else {
-            return Ok(MobsBelow::default());
+            return Ok(Vec::new());
         };
         // The mark comes before the roster: a state the machine publishes
         // from here on is seen in the second round.
         let mut changes = handle.machine_state_changes();
         if matches!(changes.changed().now_or_never(), Some(Err(_))) {
             // The actor is gone.
-            return Ok(MobsBelow::default());
+            return Ok(Vec::new());
         }
         // The mob's guarded work, before the roster too: a guard taken
         // from here on moves the mark the second round takes.
@@ -1106,7 +1057,7 @@ impl MobMcpState {
         drop(handle);
         // The mobs below, by the members of the roster.
         let below = if expands {
-            let seats: Vec<(AgentIdentity, Option<SessionId>)> = members
+            let roster_members: Vec<(AgentIdentity, Option<SessionId>)> = members
                 .iter()
                 .map(|member| {
                     (
@@ -1115,10 +1066,10 @@ impl MobMcpState {
                     )
                 })
                 .collect();
-            self.mobs_below(&read.mob_id, &incarnation, owners, &seats)
+            self.mobs_below(&read.mob_id, &incarnation, owners, &roster_members)
                 .await?
         } else {
-            MobsBelow::default()
+            Vec::new()
         };
         let Some(sessions) = members
             .iter()
@@ -1130,7 +1081,7 @@ impl MobMcpState {
         let roster: BTreeSet<SessionId> = sessions.iter().cloned().collect();
         if members_read == MembersRead::RosterOnly {
             read.mob.roster = Some(roster);
-            return Ok(MobsBelow::default());
+            return Ok(Vec::new());
         }
         let mut witness = Vec::with_capacity(sessions.len());
         for session_id in &sessions {
@@ -1163,8 +1114,9 @@ impl MobMcpState {
     }
 
     /// The mobs below the mob `mob_id` at `incarnation`, whose roster is
-    /// `members`. Three facts find them, in this order, and one mob is
-    /// found once.
+    /// `members`: each with the session of the roster it was found by, or
+    /// `None` for one found by no session. Three facts find them, in this
+    /// order, and one mob is found once.
     ///
     /// - The owner a served mob records now (`owners`, read with the mob's
     ///   handle): the session of a member on the roster. A served mob whose
@@ -1175,21 +1127,22 @@ impl MobMcpState {
     ///   or is held, or is served and records none): the session of a
     ///   member on the roster.
     /// - THE MEMBER a creation record names. A record of a create that a
-    ///   member made, or a host made for it, names the mob the member sat
-    ///   in, that mob's incarnation, and the member's identity. Where it
-    ///   names this mob at the incarnation it has now, the mob it records
-    ///   is this mob's, whatever session the member has since: a member's
-    ///   session is replaced when it is respawned, and neither a mob's
-    ///   owner fact nor its creation record is written again. The member is
-    ///   looked for on the roster by identity, at any generation. Seated,
-    ///   with a session here: the mob is found by the session the member
-    ///   has NOW, and is read as any mob below. Seated, with no session
-    ///   here: found by no session
-    ///   ([`MobsBelow::without_session`]). Seated no longer:
-    ///   [`MobsBelow::creator_not_seated`]; the mob hangs under this mob
-    ///   and under no member of it, the walk has no shape for it, and this
-    ///   mob answers `unknown` with `created_mob_creator_not_seated` for as
-    ///   long as it exists unfinished. A record that names another
+    ///   member made, or a host made for it (a session's implicit
+    ///   delegation mob is one), names the mob the member sat in, that
+    ///   mob's incarnation, and the member's identity. Where it names this
+    ///   mob at the incarnation it has now, the mob it records is this
+    ///   mob's for as long as it exists, whatever became of the member: a
+    ///   member's session is replaced when it is respawned, a retired
+    ///   member has none, and neither a mob's owner fact nor its creation
+    ///   record is written again. The member is looked for on the roster
+    ///   by identity, at any generation. Seated, with a session here: the
+    ///   mob is found by the session the member has NOW. Seated with no
+    ///   session here (a member placed on another host, or a backend peer
+    ///   with no local session), or seated no longer: the mob is found by
+    ///   NO session. It is read all the same, as a mob below: the walk
+    ///   observes it and reads what is below it, and since its members
+    ///   stand under no session of this roster it adds nothing to the
+    ///   accounting of the mob above. A record that names another
     ///   incarnation of this mob is not this mob's. For a served mob that
     ///   records an owner outside the roster the record speaks only when
     ///   that owner is the session the record itself names (the owner is
@@ -1198,7 +1151,9 @@ impl MobMcpState {
     ///
     /// A creation record was written once, when the mob was created. It is
     /// taken from what a record of the set keeps under the mob's id,
-    /// whatever that record's phase, or from the loaded mob's handle; for a
+    /// whatever that record's phase, or from the loaded mob's handle (one
+    /// command to that mob's actor, for a loaded mob whose record of the
+    /// set keeps no creation); for a
     /// dormant store the set has not read, by the one open of that store
     /// that [`Self::unloaded_mob_creation`] makes, which builds no actor,
     /// restores no member and keeps the answer. A mob whose record cannot
@@ -1231,26 +1186,26 @@ impl MobMcpState {
         incarnation: &MobIncarnationId,
         owners: Vec<(MobId, SessionId)>,
         members: &[(AgentIdentity, Option<SessionId>)],
-    ) -> Result<MobsBelow, MobError> {
+    ) -> Result<Vec<(MobId, Option<SessionId>)>, MobError> {
         self.require_console_owner(ControlScope::List)?;
         let roster: BTreeSet<&SessionId> = members
             .iter()
             .filter_map(|(_, session)| session.as_ref())
             .collect();
-        let mut below = MobsBelow::default();
+        let mut below: Vec<(MobId, Option<SessionId>)> = Vec::new();
         // The served mobs that record an owner. One whose owner is on the
         // roster is found by it alone; of the others the owner is kept, for
         // what their creation record may say.
         let mut owner_elsewhere: Vec<(MobId, SessionId)> = Vec::new();
         for (owned, owner) in owners {
             if roster.contains(&owner) {
-                below.found.push((owned, owner));
+                below.push((owned, Some(owner)));
             } else {
                 owner_elsewhere.push((owned, owner));
             }
         }
         let found_by_owner: BTreeSet<MobId> =
-            below.found.iter().map(|(owned, _)| owned.clone()).collect();
+            below.iter().map(|(owned, _)| owned.clone()).collect();
         // One read of the set: what a record under each other known id
         // keeps of the mob's creation, whatever the record's phase; the
         // handle of a loaded mob whose record keeps nothing; and the ids
@@ -1302,7 +1257,7 @@ impl MobMcpState {
                 && let Some(creator) = creator_session(&creation)
                 && roster.contains(creator)
             {
-                below.found.push((other, creator.clone()));
+                below.push((other, Some(creator.clone())));
                 continue;
             }
             // The member the record names, of this mob as it is now.
@@ -1329,31 +1284,15 @@ impl MobMcpState {
             {
                 continue;
             }
-            match members
+            // Found by the session the member has now; by no session where
+            // the member has none here, or is on the roster no longer.
+            let finder = members
                 .iter()
                 .find(|(identity, _)| identity == creator_identity)
-            {
-                Some((_, Some(session))) => below.found.push((other, session.clone())),
-                Some((_, None)) => below.without_session.push(other),
-                None => below.creator_not_seated.push(other),
-            }
+                .and_then(|(_, session)| session.clone());
+            below.push((other, finder));
         }
         Ok(below)
-    }
-
-    /// Whether the mob `mob_id` exists and has not finished, as far as this
-    /// state can say without loading it: `false` only for a served mob
-    /// whose observation reads finished, a mob this process destroyed, and
-    /// an id this state has no mob of. A mob that is not loaded, or whose
-    /// actor did not answer, is not called finished.
-    async fn stands_unfinished(&self, mob_id: &MobId) -> Result<bool, MobError> {
-        Ok(match self.mob_idle_observation_served(mob_id).await?.0 {
-            HostedMobIdleAsked::Answered(HostedMobIdle::Observed(observation)) => {
-                !matches!(observation.standing(), MobStanding::Finished(_))
-            }
-            HostedMobIdleAsked::Answered(HostedMobIdle::Destroyed | HostedMobIdle::Absent) => false,
-            _ => true,
-        })
     }
 
     /// The forward-only facts of one member session, read without waiting
@@ -3308,14 +3247,14 @@ mod tests {
         let mut walk = TreeWalk::from_asked(&asked);
         assert_eq!(walk.next_mob(), Ok(Some((asked.clone(), None))));
         walk.found(vec![
-            (first.clone(), s.planner.clone()),
-            (second.clone(), s.planner.clone()),
+            (first.clone(), Some(s.planner.clone())),
+            (second.clone(), Some(s.planner.clone())),
         ]);
         assert_eq!(
             walk.next_mob(),
             Ok(Some((first.clone(), Some(s.planner.clone()))))
         );
-        walk.found(vec![(third.clone(), s.helper.clone())]);
+        walk.found(vec![(third.clone(), Some(s.helper.clone()))]);
         assert_eq!(
             walk.next_mob(),
             Ok(Some((second.clone(), Some(s.planner.clone()))))
@@ -3331,12 +3270,12 @@ mod tests {
         // about.
         let mut circle = TreeWalk::from_asked(&asked);
         assert_eq!(circle.next_mob(), Ok(Some((asked.clone(), None))));
-        circle.found(vec![(first.clone(), s.planner.clone())]);
+        circle.found(vec![(first.clone(), Some(s.planner.clone()))]);
         assert_eq!(
             circle.next_mob(),
             Ok(Some((first.clone(), Some(s.planner.clone()))))
         );
-        circle.found(vec![(asked.clone(), s.helper.clone())]);
+        circle.found(vec![(asked.clone(), Some(s.helper.clone()))]);
         let met = circle.next_mob();
         println!("ROW the ownership runs in a circle: {met:?}");
         assert_eq!(met, Err(MetTwice(asked.clone())));
@@ -3346,14 +3285,14 @@ mod tests {
         let mut two_rosters = TreeWalk::from_asked(&asked);
         assert_eq!(two_rosters.next_mob(), Ok(Some((asked.clone(), None))));
         two_rosters.found(vec![
-            (first.clone(), s.planner.clone()),
-            (second.clone(), s.planner.clone()),
+            (first.clone(), Some(s.planner.clone())),
+            (second.clone(), Some(s.planner.clone())),
         ]);
         assert_eq!(
             two_rosters.next_mob(),
             Ok(Some((first.clone(), Some(s.planner.clone()))))
         );
-        two_rosters.found(vec![(second.clone(), s.planner.clone())]);
+        two_rosters.found(vec![(second.clone(), Some(s.planner.clone()))]);
         assert_eq!(
             two_rosters.next_mob(),
             Ok(Some((second.clone(), Some(s.planner.clone()))))

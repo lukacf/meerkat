@@ -1620,14 +1620,6 @@ tolerant_wire_vocabulary! {
         /// The mob holds a member as seated whose operation its owner's
         /// registry does not hold as running or in flight.
         MemberOperationMissing => "member_operation_missing",
-        /// A mob that a member of this mob created still exists, and the
-        /// member that created it is seated in this mob no longer: no
-        /// seated member answers for it. Nothing went unread; the mob
-        /// below has nobody of this mob standing over it. The answer names
-        /// each such mob in `mobs_without_seated_creator`. Said by a
-        /// surface that reads the mobs below a mob (`mob/standing`, an
-        /// agent tool's standing), never by the mob's own observation.
-        CreatedMobCreatorNotSeated => "created_mob_creator_not_seated",
         /// The mob's actor did not answer the observation within the
         /// surface's bound: it may be inside a long command.
         ObservationTimedOut => "observation_timed_out",
@@ -1718,13 +1710,6 @@ pub struct MobStandingResult {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composed: Option<WireMobStandingComposed>,
-    /// With the cause `created_mob_creator_not_seated`: the ids of the mobs
-    /// that a member of this mob created and whose creator is seated in
-    /// this mob no longer, as far as the caller may be told of them. Empty
-    /// and left out otherwise. A reader that does not know this member
-    /// reads the answer without it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mobs_without_seated_creator: Vec<String>,
 }
 
 /// Request payload for `mob/spawn`.
@@ -6055,10 +6040,6 @@ mod tests {
                 "member_operation_missing",
             ),
             (
-                WireMobUnknownCause::CreatedMobCreatorNotSeated,
-                "created_mob_creator_not_seated",
-            ),
-            (
                 WireMobUnknownCause::ObservationTimedOut,
                 "observation_timed_out",
             ),
@@ -6232,7 +6213,6 @@ mod tests {
                 "scan_not_run",
                 "owned_mob_members_unread",
                 "member_operation_missing",
-                "created_mob_creator_not_seated",
                 "observation_timed_out",
                 "observation_failed",
                 "members_not_visible",
@@ -6276,7 +6256,6 @@ mod tests {
             ],
             counts: Some(counts),
             composed: None,
-            mobs_without_seated_creator: Vec::new(),
         };
         let value = serde_json::to_value(&unknown).expect("serialize unknown standing");
         assert_eq!(
@@ -6304,7 +6283,6 @@ mod tests {
             causes: Vec::new(),
             counts: Some(counts),
             composed: None,
-            mobs_without_seated_creator: Vec::new(),
         };
         let value = serde_json::to_value(&finished).expect("serialize finished standing");
         assert_eq!(value["reason"], serde_json::json!("completed"));
@@ -6317,7 +6295,6 @@ mod tests {
             causes: Vec::new(),
             counts: None,
             composed: None,
-            mobs_without_seated_creator: Vec::new(),
         };
         let value = serde_json::to_value(&dormant).expect("serialize dormant standing");
         assert_eq!(
@@ -6350,7 +6327,6 @@ mod tests {
                 own_standing: WireMobStanding::Unknown,
                 own_causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
             }),
-            mobs_without_seated_creator: Vec::new(),
         };
         let value = serde_json::to_value(&composed).expect("serialize a composed standing");
         assert_eq!(

@@ -2864,7 +2864,6 @@ between the observation and idle. There is always at least one, and
 | `scan_not_run` | The observation did not make its full read, because the mob was not quiet when the observation began: no member was asked |
 | `owned_mob_members_unread` | A session of this mob holds a seated member of another mob (one that a member of this mob created or owns), whose work this observation does not read. On `mob/standing` and in a tool's `standing` it is also the host's word for a mob one of this mob's members created that it could not read together with this mob (see the composed answer below) |
 | `member_operation_missing` | The mob holds a member as seated, and the session that owns the member's operation does not hold that operation as running or in flight |
-| `created_mob_creator_not_seated` | Said by `mob/standing` and a tool's `standing`, never by the mob's own observation: a mob that a member of this mob created still exists unfinished, and no member of that identity is seated in this mob now. `mobs_without_seated_creator` holds the ids of those mobs (see the composed answer below) |
 
 `Idle`, `accounted`, the causes after the first three and the fields of
 `machine_held` whose documentation says so are provisional: they serve
@@ -2978,36 +2977,29 @@ members. Every mob records, once, at its creation, the session that
 created it: a mob that is not loaded (or is being loaded, or is held) is
 below the mob when that session is the session of one of the mob's
 members. And a mob a member created (with its own tool, or through a host
-that created it for the member) also records that member: the mob the
-member sat in, that mob's incarnation and the member's identity. A
-member's session is replaced when the member is respawned, and neither
-the owner nor the creation record is written again, so where the record
-names this mob as it is now, the created mob stays below it through the
-member: it is found by the session that a member of that identity has
-now, at any generation. A record that names an earlier incarnation of the
-mob's id is not this mob's. (A mob a respawned member created lives while
-it stays loaded: it ends with the member's old session at its next load,
-at the latest the next start of the host. Until then it is below the
-member.) The creation record is durable and is read
-without loading the mob.
+that created it for the member, as a session's implicit delegation mob
+is) also records that member: the mob the member sat in, that mob's
+incarnation and the member's identity. A member's session is replaced
+when the member is respawned, a retired member has none, and neither the
+owner nor the creation record is written again. So where the record
+names this mob as it is now, the created mob stays below it for as long
+as it exists: found by the session that a member of that identity has
+now, at any generation, and found all the same when no such member is
+seated. A record that names an earlier incarnation of the mob's id is not
+this mob's. (A mob a respawned or retired member created lives while it
+stays loaded: it ends with the member's old session at its next load, at
+the latest the next start of the host.) The creation record is durable
+and is read without loading the mob.
 A mob below that has finished (completed or destroyed) is left out: it
 takes no more work and holds none.
 
-A mob whose creator is seated no longer (the member was retired and no
-member of that identity sits in the mob) has no member to hang under.
-For as long as such a mob exists unfinished, the mob its creator sat in
-answers `unknown`, never `idle`, with the cause
-`created_mob_creator_not_seated`, beside any other cause of that answer,
-and `mobs_without_seated_creator` holds the ids of those mobs. Nothing is
-composed beside one, `busy` included. It is `unknown` and not an answer
-read over that mob, because composing over it needs a mob that hangs
-under the mob itself and not under one of its members, which the
-composition has no shape for. The answer changes when that mob finishes
-or is destroyed (a mob a retired member created lives while it stays
-loaded and ends with the member's session at its next load, at the
-latest the next start of the host), or when a member of the same
-identity is seated again: the mob is then below that member. A mob that
-reads busy by itself stays `busy`.
+So the ordinary life of a worker does not leave its mob `unknown`. A
+worker that delegated once and was retired leaves the mob its delegation
+created behind; that mob is still below the worker's mob and is read
+with it: quiet, the answer is `idle` with `composed`; working, `busy`
+with `composed`. Where such a mob is not loaded it is not read, and the
+answer is `unknown` with `owned_mob_members_unread`, as for any mob below
+that was not read.
 
 The read starts from the mob's own answer, which is one of two: `unknown`
 with that one cause, or `idle`. The second matters after the mob was
@@ -3093,11 +3085,9 @@ what it covers in the member `covers`, always in the same words, whatever
 was read: "this mob and the mobs below it that you may view and that are
 loaded; it says nothing of any other mob below, not even whether one
 exists". An `idle` from the tool is never a statement about a mob below
-that the caller may not view or that is not loaded. The same holds of a
-mob whose creator is seated no longer: the tool answers `unknown` with
-`created_mob_creator_not_seated` and names the mob only when its caller
-may view it and it is loaded; otherwise that mob is left out, the same
-bytes with and without it.
+that the caller may not view or that is not loaded. A mob whose creator
+is seated no longer is left out in the same way where the caller may not
+view it.
 
 The tool's answer has limits that follow from that rule:
 

@@ -4286,7 +4286,6 @@ class MobStandingResult:
     causes: Optional[list[WireMobUnknownCause]] = None
     composed: Optional[WireMobStandingComposed] = None
     counts: Optional[WireMobStandingCounts] = None
-    mobs_without_seated_creator: Optional[list[str]] = None
     reason: Optional[WireMobStandingReason] = None
 
 
@@ -8491,7 +8490,7 @@ WireMobStandingReason = Literal['completed'] | Literal['destroyed'] | Literal['i
 # instead of idle. An `unknown` an observation gives names at least
 # one. The vocabulary may grow: a reader keeps a cause it does not
 # know.
-WireMobUnknownCause = Literal['no_runtime_adapter'] | Literal['members_placed'] | Literal['sessions_not_readable'] | Literal['member_inbox_unread'] | Literal['peer_delivery_unconfirmed'] | Literal['unstable'] | Literal['member_work_unvalidated'] | Literal['detached_work_lost'] | Literal['aborted_task_left_work'] | Literal['session_exit_unread'] | Literal['live_channel_unread'] | Literal['remote_turn_intents_unread'] | Literal['previous_attachment_cleanup'] | Literal['inputs_owed_to_no_registration'] | Literal['scan_not_run'] | Literal['owned_mob_members_unread'] | Literal['member_operation_missing'] | Literal['created_mob_creator_not_seated'] | Literal['observation_timed_out'] | Literal['observation_failed'] | Literal['members_not_visible'] | str
+WireMobUnknownCause = Literal['no_runtime_adapter'] | Literal['members_placed'] | Literal['sessions_not_readable'] | Literal['member_inbox_unread'] | Literal['peer_delivery_unconfirmed'] | Literal['unstable'] | Literal['member_work_unvalidated'] | Literal['detached_work_lost'] | Literal['aborted_task_left_work'] | Literal['session_exit_unread'] | Literal['live_channel_unread'] | Literal['remote_turn_intents_unread'] | Literal['previous_attachment_cleanup'] | Literal['inputs_owed_to_no_registration'] | Literal['scan_not_run'] | Literal['owned_mob_members_unread'] | Literal['member_operation_missing'] | Literal['observation_timed_out'] | Literal['observation_failed'] | Literal['members_not_visible'] | str
 
 # Lifecycle status of a flow run on the wire. Mirrors
 # `meerkat_mob::MobRunStatus` so consumers branch on a closed type rather than

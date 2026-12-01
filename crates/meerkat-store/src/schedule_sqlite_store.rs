@@ -3984,16 +3984,18 @@ mod tests {
 /// the rule. The fourth is the planner's side on this store: a refill the
 /// rule refused plans again from what the store holds. The fifth is what
 /// this store answers a refill that another writer overtook: a concurrency
-/// loss, like the in-memory store.
+/// loss, like the in-memory store. The sixth is the read a planner makes of
+/// the due times an earlier revision fired, from a due time on: this store
+/// answers it as the in-memory store does.
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod one_occurrence_per_due_time_tests {
     use super::*;
     use meerkat_schedule::{
-        CreateScheduleRequest, IntervalTriggerSpec, MisfirePolicy, MissingTargetPolicy,
-        OccurrenceOrdinal, OccurrencePhase, OverlapPolicy, ScheduleId, ScheduleLifecycleInput,
-        ScheduleService, ScheduledSessionAction, SessionTargetBinding, TargetBinding, TriggerSpec,
-        UpdateScheduleRequest,
+        CreateScheduleRequest, IntervalTriggerSpec, MemoryScheduleStore, MisfirePolicy,
+        MissingTargetPolicy, OccurrenceOrdinal, OccurrencePhase, OverlapPolicy, ScheduleId,
+        ScheduleLifecycleInput, ScheduleRevision, ScheduleService, ScheduledSessionAction,
+        SessionTargetBinding, TargetBinding, TriggerSpec, UpdateScheduleRequest,
     };
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -4536,5 +4538,163 @@ mod one_occurrence_per_due_time_tests {
             before,
             "nothing of the overtaken refill is written"
         );
+    }
+
+    /// What a revise leaves of a due time that fired, in `store`: the
+    /// schedule's first due time is claimed and its dispatch start is
+    /// recorded, and then the schedule is revised. Answers the revised
+    /// schedule.
+    async fn a_due_time_fired_and_then_a_revise(
+        store: &Arc<dyn ScheduleStore>,
+        due_at_utc: DateTime<Utc>,
+    ) -> Schedule {
+        let service = ScheduleService::new(Arc::clone(store));
+        let created = service
+            .create(hourly(due_at_utc))
+            .await
+            .expect("create the schedule");
+        let AcquireScheduleExecutorLeaseOutcome::Acquired(executor_lease) = store
+            .acquire_executor_lease(AcquireScheduleExecutorLeaseRequest {
+                owner_id: "fired-read-executor".into(),
+                lease_duration: chrono::Duration::minutes(5),
+            })
+            .await
+            .expect("acquire the executor lease")
+        else {
+            unreachable!("no other executor holds this store")
+        };
+        let claimed = store
+            .claim_due_occurrences(
+                &executor_lease,
+                ClaimDueRequest {
+                    owner_id: "fired-read".into(),
+                    limit: 1,
+                    lease_duration: chrono::Duration::seconds(60),
+                },
+            )
+            .await
+            .expect("claim the due time");
+        store
+            .release_executor_lease(executor_lease)
+            .await
+            .expect("release the executor lease");
+        let occurrence = claimed
+            .transitions
+            .into_iter()
+            .next()
+            .expect("the due time is claimed")
+            .successor()
+            .clone();
+        assert_eq!(occurrence.due_at_utc, due_at_utc);
+        let dispatch_start = occurrence
+            .apply(OccurrenceLifecycleInput::DispatchStarted {
+                correlation_id: Some("fired-read-dispatch".to_string()),
+                at_utc: claimed.store_now_utc,
+            })
+            .expect("a dispatch start");
+        let _started = store
+            .commit_occurrence_write(dispatch_start.into_authorized_write())
+            .await
+            .expect("the dispatch start is written");
+
+        let revised = service
+            .update(
+                &created.schedule_id,
+                UpdateScheduleRequest {
+                    target: Some(prompt_target("another prompt")),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("revise");
+        assert!(revised.revision > created.revision);
+        revised
+    }
+
+    /// The read a planner makes for the due times an earlier revision fired:
+    /// every occurrence of the schedule, ended ones included, that is due at
+    /// or after `from_utc`. Each as its revision, its due time, its phase and
+    /// whether a delivery was started for it.
+    async fn occurrences_due_from(
+        store: &Arc<dyn ScheduleStore>,
+        schedule_id: &ScheduleId,
+        from_utc: DateTime<Utc>,
+    ) -> Vec<(ScheduleRevision, DateTime<Utc>, OccurrencePhase, bool)> {
+        store
+            .list_occurrences(OccurrenceFilter {
+                schedule_id: Some(schedule_id.clone()),
+                include_terminal: true,
+                due_after_utc: Some(from_utc),
+                ..OccurrenceFilter::default()
+            })
+            .await
+            .expect("list occurrences")
+            .into_iter()
+            .map(|occurrence| {
+                (
+                    occurrence.schedule_revision,
+                    occurrence.due_at_utc,
+                    occurrence.phase,
+                    occurrence.dispatched_at_utc.is_some(),
+                )
+            })
+            .collect()
+    }
+
+    /// A planner reads the due times an earlier revision fired from the start
+    /// of its walk on, so that none of them is planned again. A due time
+    /// fired and the schedule was revised. Read from before the due time, or
+    /// from exactly the due time, the old revision's delivered occurrence is
+    /// in the answer; read from after it, by a second or by less than a
+    /// millisecond, it is not. The in-memory store, given the same schedule
+    /// and the same calls, answers each read the same.
+    #[tokio::test]
+    async fn a_read_from_a_due_time_on_holds_what_an_earlier_revision_fired_as_in_memory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open(&dir.path().join("schedule.sqlite3"));
+        let in_memory: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        // Due five seconds ago, inside the catch-up window: claimable.
+        let fired_due_utc = whole_milliseconds(Utc::now() - chrono::Duration::seconds(5));
+        let revised = a_due_time_fired_and_then_a_revise(&store, fired_due_utc).await;
+        let revised_in_memory = a_due_time_fired_and_then_a_revise(&in_memory, fired_due_utc).await;
+        assert_eq!(revised.revision, revised_in_memory.revision);
+
+        let reads = [
+            (
+                "one second before the due time",
+                fired_due_utc - chrono::Duration::seconds(1),
+                vec![fired_due_utc],
+            ),
+            ("exactly the due time", fired_due_utc, vec![fired_due_utc]),
+            (
+                "half a millisecond after the due time",
+                fired_due_utc + chrono::Duration::microseconds(500),
+                Vec::new(),
+            ),
+            (
+                "one second after the due time",
+                fired_due_utc + chrono::Duration::seconds(1),
+                Vec::new(),
+            ),
+        ];
+        for (from, from_utc, fired) in reads {
+            let listed = occurrences_due_from(&store, &revised.schedule_id, from_utc).await;
+            let fired_by_an_earlier_revision: Vec<_> = listed
+                .iter()
+                .filter(|(revision, _due_at_utc, _phase, dispatched)| {
+                    *revision < revised.revision && *dispatched
+                })
+                .map(|(_revision, due_at_utc, _phase, _dispatched)| *due_at_utc)
+                .collect();
+            assert_eq!(
+                fired_by_an_earlier_revision, fired,
+                "the due times an earlier revision fired, read from {from}: {listed:?}"
+            );
+            assert_eq!(
+                listed,
+                occurrences_due_from(&in_memory, &revised_in_memory.schedule_id, from_utc).await,
+                "the in-memory store answers the read from {from} the same"
+            );
+        }
     }
 }

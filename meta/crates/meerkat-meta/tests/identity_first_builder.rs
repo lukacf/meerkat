@@ -3022,6 +3022,138 @@ async fn identity_first_superseded_warm_task_cannot_complete_new_reconcile_barri
     runtime.shutdown().await;
 }
 
+/// A pass that declares its identity while Core's wake of the member is still
+/// in flight (the earlier pass's warm is inside the build Core's wake asks
+/// for) is answered that Core left the declaration to its next apply. The
+/// pass settles the identity broken with that cause, and the bootstrap is not
+/// ready: that stays. The refusal clears on its own, so the pass's own warm
+/// asks Core again once the wake has ended, and the identity reads active and
+/// the bootstrap ready with no further pass.
+///
+/// The order is seeded by the two gates alone: roster discovery resumes while
+/// the build is still blocked, and the build is released only after the pass
+/// has returned.
+#[tokio::test]
+async fn a_pass_that_met_a_wake_in_flight_reads_active_by_its_own_warm_once_the_wake_ends() {
+    let tmp = tempfile::tempdir().unwrap();
+    let alpha = AgentIdentity::parse("agent:alpha").unwrap();
+    let roster_permits = Arc::new(tokio::sync::Semaphore::new(1));
+    let roster = Arc::new(GatedRosterProvider {
+        specs: vec![durable_spec("agent:alpha")],
+        entered: AtomicUsize::new(0),
+        permits: roster_permits.clone(),
+    });
+    let build_permits = Arc::new(tokio::sync::Semaphore::new(0));
+    let customizer = Arc::new(GatedCustomizer {
+        entered: AtomicUsize::new(0),
+        permits: build_permits.clone(),
+        failing_identity: None,
+        seated: Some(Mutex::default()),
+    });
+    let runtime = Arc::new(
+        Box::pin(
+            UnifiedRuntimeBuilder::default()
+                .definition(test_definition())
+                .continuity_store(Arc::new(StubContinuityStore))
+                .lease_provider(Arc::new(StubLeaseProvider))
+                .roster_provider(roster.clone())
+                .agent_customizer(customizer.clone())
+                .scratch_dir(tmp.path())
+                .ephemeral_runtime_store(true)
+                .identity_runtime_instance_id("builder-pass-met-a-wake-in-flight-test")
+                .identity_bootstrap_mode(IdentityBootstrapMode::LazyWithBackgroundWarm {
+                    concurrency: Some(1),
+                })
+                .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
+                .build(),
+        )
+        .await
+        .expect("the first lazy pass starts its background warm"),
+    );
+    tokio::time::timeout(Duration::from_mins(1), async {
+        while customizer.entered.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first warm blocks inside the build Core's wake asks for");
+    let reconcile = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.refresh_desired_topology().await }
+    });
+    let identity_runtime = runtime.identity_runtime().unwrap();
+    tokio::time::timeout(Duration::from_mins(1), async {
+        while roster.entered.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the new pass reaches roster discovery");
+
+    // Roster discovery resumes while the build is still blocked: the new pass
+    // declares the identity while Core's wake of its member is in flight.
+    roster_permits.add_permits(1);
+    tokio::time::timeout(Duration::from_mins(1), reconcile)
+        .await
+        .expect("the pass returns while the wake is in flight")
+        .expect("the pass does not panic")
+        .expect("the pass answers");
+    let met = identity_runtime.identity_bootstrap_status();
+    let entry = met
+        .identities
+        .get(&alpha)
+        .unwrap_or_else(|| panic!("the pass tracks the identity: {met:?}"));
+    assert_eq!(
+        (met.complete, met.ready, entry.state),
+        (true, false, IdentityBootstrapState::Broken),
+        "the pass settles the refused identity broken and is not ready: {met:?}"
+    );
+    assert!(
+        entry.error.is_some(),
+        "the broken entry carries the refusal: {met:?}"
+    );
+
+    // The build ends and Core finishes the wake. No further pass is made.
+    build_permits.add_permits(16);
+    let member = meerkat_meta::member_comms_id::mob_member_id("agent:alpha");
+    let settled = runtime
+        .mob_handle()
+        .wait_member_lifecycle_settled(&member, Duration::from_mins(1))
+        .await;
+    assert!(
+        matches!(settled, Ok(meerkat_mob::MemberLifecycleSettlement::Settled)),
+        "the wake in flight ends: {settled:?}"
+    );
+    let healed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = identity_runtime.identity_bootstrap_status();
+            if status.ready {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the pass's own warm leaves the identity broken after the wake ended: {:?}",
+            identity_runtime.identity_bootstrap_status()
+        )
+    });
+    let entry = &healed.identities[&alpha];
+    assert_eq!(
+        (entry.state, entry.error.as_deref(), healed.counts.broken),
+        (IdentityBootstrapState::Active, None, 0),
+        "{healed:?}"
+    );
+    assert_eq!(
+        roster.entered.load(Ordering::SeqCst),
+        2,
+        "no pass ran after the one that met the wake"
+    );
+    runtime.shutdown().await;
+}
+
 #[tokio::test]
 async fn identity_first_lazy_reconcile_serializes_with_foreground_materialization() {
     let tmp = tempfile::tempdir().unwrap();

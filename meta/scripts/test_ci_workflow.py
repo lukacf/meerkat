@@ -2594,6 +2594,75 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertEqual(result.stdout, expected)
                 self.assertNotIn(FIXTURE_LOCATION_NAME, result.stdout + result.stderr)
 
+    def test_the_flow_editor_job_builds_under_a_limit_of_its_own_and_prints_the_cache_counters(self):
+        """flow-editor builds the meta_flow_editor host, and a push that moved
+        Meta's crates or the Core crates under them leaves the compiler cache
+        with no entry for them. Measured on main pushes, that build alone
+        then took up to 58 min 33 s, and the job was cut at the 60 minute
+        limit it had, inside its last browser check. Its limit is the 90
+        minutes Meta's other compile lanes have. The build has a limit of its
+        own below the job's: a step cut at the job's limit ends the job with
+        no later step run, and the step directly after the build prints the
+        compiler cache's counters. That step is the warm-cache job's, text
+        for text under this job's name
+        (test_the_warm_cache_job_prints_the_cache_counters_after_its_compile
+        runs its cases): after a failed or cut build too, never the job's
+        failure. The two browser checks follow it and still wait on the
+        build's success."""
+        jobs = load(CI_WORKFLOW)["jobs"]
+        job = jobs["flow-editor"]
+        steps = steps_of(job)
+        build_name = "Build the flow editor host"
+        counters_name = "Compiler cache counters, after the compile"
+        self.assertEqual([step.get("name") for step in steps][-4:], [build_name, counters_name, None, None])
+        build, counters, *checks = steps[-4:]
+        # The build keeps its one command and its own exit, under a limit
+        # below the job's.
+        self.assertEqual(build["run"].strip(), "./scripts/repo-cargo build -p meerkat-meta --bin meta_flow_editor")
+        for key in ("continue-on-error", "if", "shell"):
+            self.assertNotIn(key, build)
+        self.assertEqual((job["timeout-minutes"], build["timeout-minutes"]), (90, 85))
+        self.assertLess(build["timeout-minutes"], job["timeout-minutes"])
+        # After a failed or cut build too, and never the job's failure.
+        self.assertEqual(counters["if"], "${{ always() }}")
+        self.assertIs(counters["continue-on-error"], True)
+        self.assertEqual(counters["shell"], "bash")
+        for key in ("uses", "env", "timeout-minutes"):
+            self.assertNotIn(key, counters)
+        # The browser checks run only after a build that succeeded, and keep
+        # their own exits.
+        self.assertEqual([step["run"].strip() for step in checks], [
+            "npm --prefix flow-editor run test:browser-source --silent",
+            "npm --prefix flow-editor run test:browser-interactions --silent",
+        ])
+        for step in checks:
+            for key in ("continue-on-error", "if", "timeout-minutes"):
+                self.assertNotIn(key, step)
+        # One text for the counters step in the two jobs, each under its own
+        # job's name: the reading's file and every printed line.
+        (warm,) = [step for step in steps_of(jobs["warm-cache"]) if step.get("name") == counters_name]
+        self.assertEqual(warm["run"].count("warm-cache"), 6)
+        self.assertNotIn("flow-editor", warm["run"])
+        script = counters["run"]
+        self.assertEqual(script, warm["run"].replace("warm-cache", "flow-editor"))
+        self.assertEqual(counters["working-directory"], warm["working-directory"])
+        with tempfile.TemporaryDirectory() as root:
+            env, tools_dir = self.measured_scene(Path(root), before=False)
+            result = self.run_step(script, env, tools_dir)
+            reading = Path(env["RUNNER_TEMP"]) / "flow-editor-sccache-after.json"
+            self.assertIn(FIXTURE_LOCATION_NAME, reading.read_text())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            result.stdout,
+            "flow-editor: compiler cache counters since its server started in this job: compile_requests=410 "
+            "requests_executed=404 cache_hits=399 cache_misses=5 cache_errors=0 cache_timeouts=0 "
+            "cache_read_errors=0 forced_recaches=0 cache_writes=0 cache_write_errors=0 compilations=5 "
+            "compile_fails=0 non_cacheable_compilations=0 requests_not_cacheable=4\n"
+            "flow-editor: compiler cache seconds: compiling=75.5 (5 compilations sccache ran) "
+            "cache_read_hits=41.5 (399 hits) cache_writes=0.0 (0 writes)\n",
+        )
+        self.assertNotIn(FIXTURE_LOCATION_NAME, result.stdout + result.stderr)
+
     def test_gate_requires_every_job_it_lists(self):
         """A job absent from `gate` can fail without failing the check suite.
 

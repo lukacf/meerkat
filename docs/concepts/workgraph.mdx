@@ -277,6 +277,26 @@ A write that names its writer does three things to the records of the item:
   whose turn ended incomplete, a record under an unacknowledged incomplete
   end), and the turn starts after the resume.
 
+Members that pursue the same item can so answer each other without end:
+each named write of one owes the other a turn, and a turn that writes
+again owes the first one. The ledger holds such an exchange to a limit.
+For each binding the store counts the turns that were started one after
+the other and were each owed by a write whose writer is named and pursues
+the same item. At the limit the next start is not made: its caller is
+told so, with the count and the limit, and the record stays owed exactly
+as it is. Two things end the exchange and set the count back. One is an
+ordinary write of the item by a named writer that does not pursue it: a
+member with no live binding of the item, or the host's operator. The turn
+that was held then starts. The other is a turn of the binding that leaves
+the item as it found it. A restart changes none of this: the count and
+the owed record are stored, and nothing is started by reading them again.
+
+Only named writes take part. A host that opts in names its writers: a
+member by the binding of its session, an operator by the principal the
+host's door authenticated. A write that names nobody is never counted and
+sets nothing back, so a host that names no writer has no exchange limit.
+The limit is a constant of the implementation, not a contract.
+
 A mark records that another wrote, and nothing more. It gives no binding
 a right to act, and it is no proof that a pursuer is still entitled when
 a turn is later asked for: that is decided then, from the binding, the

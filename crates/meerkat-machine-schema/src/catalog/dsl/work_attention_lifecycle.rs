@@ -613,6 +613,15 @@ machine! {
             // The committed start of an attention turn. `offered_starts` is
             // the count the hand-over was offered under: a start commits only
             // for the current count, so one offer starts at most one turn.
+            // The last two members are raw observations of the store, which
+            // keeps them beside the record; they are no state of this
+            // machine, which only refuses a start at the limit.
+            // `exchange_owed_by_a_pursuer`: the turn now owed is owed by a
+            // write whose mark names another member that pursues the same
+            // item. `exchange_starts`: how many turns owed so were started
+            // for this binding, one after the other, since a named writer
+            // that does not pursue the item last wrote it or a turn of the
+            // binding left the item as it found it.
             RecordAttentionTurnStart {
                 expected_revision: u64,
                 projected_item_revision: u64,
@@ -627,6 +636,8 @@ machine! {
                 record_epoch: u64,
                 ledger_epoch: u64,
                 record_names_binding: bool,
+                exchange_starts: u64,
+                exchange_owed_by_a_pursuer: bool,
             },
             // `item_revision` is the revision the completed turn was started
             // at, as the completion names it; `observed_item_revision` is
@@ -2495,9 +2506,20 @@ machine! {
                 continuity_carried,
                 record_epoch,
                 ledger_epoch,
-                record_names_binding
+                record_names_binding,
+                exchange_starts,
+                exchange_owed_by_a_pursuer
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            // Members that pursue one item answer each other's writes: each
+            // named write of one owes the other a turn. Four turns owed so
+            // are started for a binding one after the other; the next is
+            // not, and the record stays owed as it is until a named writer
+            // that does not pursue the item writes it. A turn owed by a
+            // write that names no pursuer is started at any count.
+            guard "exchange_within_limit" {
+                exchange_starts < 4 || exchange_owed_by_a_pursuer == false
+            }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
@@ -3083,9 +3105,20 @@ machine! {
                 continuity_carried,
                 record_epoch,
                 ledger_epoch,
-                record_names_binding
+                record_names_binding,
+                exchange_starts,
+                exchange_owed_by_a_pursuer
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            // Members that pursue one item answer each other's writes: each
+            // named write of one owes the other a turn. Four turns owed so
+            // are started for a binding one after the other; the next is
+            // not, and the record stays owed as it is until a named writer
+            // that does not pursue the item writes it. A turn owed by a
+            // write that names no pursuer is started at any count.
+            guard "exchange_within_limit" {
+                exchange_starts < 4 || exchange_owed_by_a_pursuer == false
+            }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }
@@ -3537,9 +3570,20 @@ machine! {
                 continuity_carried,
                 record_epoch,
                 ledger_epoch,
-                record_names_binding
+                record_names_binding,
+                exchange_starts,
+                exchange_owed_by_a_pursuer
             }
             guard "active" { self.lifecycle_phase == Phase::Active }
+            // Members that pursue one item answer each other's writes: each
+            // named write of one owes the other a turn. Four turns owed so
+            // are started for a binding one after the other; the next is
+            // not, and the record stays owed as it is until a named writer
+            // that does not pursue the item writes it. A turn owed by a
+            // write that names no pursuer is started at any count.
+            guard "exchange_within_limit" {
+                exchange_starts < 4 || exchange_owed_by_a_pursuer == false
+            }
             guard "turn_starts_enabled" { turn_starts_enabled == true }
             guard "continuity_carried" { continuity_carried == true }
             guard "record_epoch_current" { record_epoch == ledger_epoch }

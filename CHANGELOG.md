@@ -342,7 +342,17 @@ them.
   session the call was made in, or one the host's session resolver
   answers with the member's key). Where the host cannot say it, the write
   is another's for that binding and owes it a turn: bind the member by
-  its key, or install the resolver.
+  its key, or install the resolver. Members that pursue one item answer
+  each other's named writes, each write owing the other a turn. Such an
+  exchange is held at a limit: once the turns started for a binding one
+  after the other, each owed by a write that names another pursuer of the
+  item, reach it, the next start is not made, its caller is told so with
+  the count and the limit, and the turn stays owed. An ordinary write of
+  the item by a named writer that does not pursue it (another member, or
+  the host's operator) sets the count back and the owed turn starts; a
+  turn that leaves the item as it found it sets it back too. Writes that
+  name nobody are never counted, so a host that names no writer has no
+  such limit.
 
 - **An observer can tell a mob that finished from one that is quiet, stopped or closed.** Until now one observation of a mob answered a count of work in flight and `is_idle()`, which is also true for a stopped mob and for a completed mob with nothing in flight, and says nothing about what the observation did not read. The observation now also answers where the mob stands, as one word:
 

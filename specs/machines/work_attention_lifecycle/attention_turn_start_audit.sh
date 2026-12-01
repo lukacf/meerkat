@@ -18,7 +18,10 @@
 # every reading of the witness; a completion never moves the count; asked
 # whether an attempt may be handed over again, exactly one verdict holds,
 # and "hand over again" only for the standing attempt while its claim
-# stands, for its recorded target and on a stated de-duplication.
+# stands, for its recorded target and on a stated de-duplication; no arm
+# takes the start of a turn owed by a named co-pursuer's write once the
+# count of such starts the store hands in is at the exchange limit, and
+# that guard refuses no other start.
 #
 # usage: attention_turn_start_audit.sh <max-steps> [--mutants]
 #          [--part quiet|space|witnesses|mutants] [extra tlc args...]
@@ -115,7 +118,7 @@ deep_witnesses=" StartWithdrawnWhilePausedIsPutBackWithoutItsMark "
 # defect refused under it are found and refused in the whole space; with
 # one worker and without it the deepest of these runs took longer than the
 # per-run cap.
-narrow_runs=" witness-StartOverABaselineUnderTheMarker witness-WithdrawnStartIsPutBackWithItsMark witness-WithdrawnStartIsPutBackWithoutItsMark witness-NeverStagedEndIsPutBackWithItsMark witness-SecondIncompleteEndClearsItsOwnMark witness-KeptMarkOwesOneTurn witness-AcknowledgmentDeferredBesideALaterStart witness-NamedWriteDuringTheLaterStartIsKeptByItsCompletion witness-StartWithdrawnWhilePausedIsPutBackWithoutItsMark mutant-start_under_the_marker_clears_its_mark mutant-kept_mark_owes_a_second_turn mutant-acknowledgment_beside_an_outstanding_start mutant-withdrawal_without_its_claim_keeps_the_mark mutant-never_staged_end_without_its_claim_keeps_the_mark mutant-withdrawal_puts_the_mark_back_without_asking_the_claim mutant-withdrawal_under_the_marker_leaves_never_weighed mutant-second_incomplete_end_keeps_its_own_mark witness-PausedEndedRecordTakesAnothersMark witness-PausedRecordUnderTheMarkerTakesAnothersMark mutant-unnamed_mark_on_a_paused_ended_record mutant-mark_naming_the_target_on_a_paused_ended_record mutant-unnamed_mark_on_a_paused_record_under_the_marker mutant-mark_naming_the_target_on_a_paused_record_under_the_marker "
+narrow_runs=" witness-StartOverABaselineUnderTheMarker witness-WithdrawnStartIsPutBackWithItsMark witness-WithdrawnStartIsPutBackWithoutItsMark witness-NeverStagedEndIsPutBackWithItsMark witness-SecondIncompleteEndClearsItsOwnMark witness-KeptMarkOwesOneTurn witness-AcknowledgmentDeferredBesideALaterStart witness-NamedWriteDuringTheLaterStartIsKeptByItsCompletion witness-StartWithdrawnWhilePausedIsPutBackWithoutItsMark mutant-start_under_the_marker_clears_its_mark mutant-kept_mark_owes_a_second_turn mutant-acknowledgment_beside_an_outstanding_start mutant-withdrawal_without_its_claim_keeps_the_mark mutant-never_staged_end_without_its_claim_keeps_the_mark mutant-withdrawal_puts_the_mark_back_without_asking_the_claim mutant-withdrawal_under_the_marker_leaves_never_weighed mutant-second_incomplete_end_keeps_its_own_mark witness-PausedEndedRecordTakesAnothersMark witness-PausedRecordUnderTheMarkerTakesAnothersMark mutant-unnamed_mark_on_a_paused_ended_record mutant-mark_naming_the_target_on_a_paused_ended_record mutant-unnamed_mark_on_a_paused_record_under_the_marker mutant-mark_naming_the_target_on_a_paused_record_under_the_marker mutant-start_at_the_exchange_limit_after_an_incomplete_end mutant-start_at_the_exchange_limit_while_the_marker_stands "
 # usage: narrow_cfg <run name> <cfg>; adds the quiet world to the
 # constraints of a run listed in narrow_runs
 narrow_cfg() {
@@ -267,6 +270,8 @@ audit_invariants=(
   AuditAcknowledgmentIsDeferredOnlyBesideAStart
   AuditNoUnweighedMarkUnderTheMarker
   AuditNoPursuerWriteOverAMark
+  AuditNoStartAtTheExchangeLimit
+  AuditTheExchangeGuardRefusesNothingElse
 )
 audit_action_properties=(
   AuditStartOnlyWhileTheClaimStands
@@ -495,6 +500,7 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   AcknowledgmentKeepsANamedMark KeptMarkOwesOneTurn \
   AcknowledgmentDeferredBesideALaterStart \
   NamedWriteDuringTheLaterStartIsKeptByItsCompletion \
+  LastExchangeStartBelowTheLimit StartAtTheLimitOutsideAnExchange \
   StartWithdrawnWhilePausedIsPutBackWithoutItsMark; do
   if [[ -n "${part}" && "${part}" != "witnesses" ]]; then
     break
@@ -1775,6 +1781,32 @@ replace_arm_line(
 )
 PY
   done
+  # The exchange limit: a start arm that takes the start of a turn owed by
+  # a named co-pursuer's write at the limit (its guard dropped, in each of
+  # the three start arms), and the first arm with the limit one too high.
+  for pair in first:TurnStartFirst after_an_incomplete_end:TurnStartAfterIncompleteEnd \
+    while_the_marker_stands:TurnStartWhileTheMarkerStands; do
+    export AUDIT_DEFECT_ARM="${pair##*:}"
+    mutate "start_at_the_exchange_limit_${pair%%:*}" AuditNoStartAtTheExchangeLimit \
+      "Invariant AuditNoStartAtTheExchangeLimit" <<'PY'
+replace_arm_line(
+    os.environ["AUDIT_DEFECT_ARM"],
+    "    /\\ (IF (exchange_starts < 4) THEN TRUE ELSE (exchange_owed_by_a_pursuer = FALSE))",
+    "    /\\ TRUE",
+    whole_line=True,
+)
+PY
+  done
+
+  mutate exchange_limit_one_too_high AuditNoStartAtTheExchangeLimit \
+    "Invariant AuditNoStartAtTheExchangeLimit" <<'PY'
+replace_arm_line(
+    "TurnStartFirst",
+    "    /\\ (IF (exchange_starts < 4) THEN TRUE ELSE (exchange_owed_by_a_pursuer = FALSE))",
+    "    /\\ (IF (exchange_starts < 5) THEN TRUE ELSE (exchange_owed_by_a_pursuer = FALSE))",
+    whole_line=True,
+)
+PY
 fi
 # The runner's own check of its parts: the quiet and the space part make
 # exactly one run each, and no part makes none.

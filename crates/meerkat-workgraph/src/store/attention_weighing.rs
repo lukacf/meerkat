@@ -620,8 +620,8 @@ pub(crate) enum AttentionTurnStartDecision {
     /// The host's continuity witness does not carry the ledger (the store
     /// holds none, or it is absent, unreadable, another ledger's, of
     /// another epoch, or ahead or behind in either count): nothing starts
-    /// and nothing is written until a declared restore seats the witness
-    /// again and the record is reconciled.
+    /// and nothing is written until a declared restore sets the witness in
+    /// place again and the record is reconciled.
     ContinuityNotCarried,
     /// An incomplete end, with effects unknown, stands unacknowledged and
     /// no write by a named writer other than the binding's target is marked
@@ -2721,7 +2721,7 @@ impl MemoryWorkGraphState {
     /// The namespaces that hold ledger rows, in the order of their realm
     /// and namespace, each with its count of rows and of rows no
     /// reconciliation can take. One snapshot under the store's lock,
-    /// writing nothing; refused as the read of the records is.
+    /// writing nothing; refused as reading the records is.
     fn attention_ledger_namespaces(
         &self,
     ) -> Result<Vec<AttentionLedgerNamespace>, AttentionLedgerError> {
@@ -4689,7 +4689,7 @@ fn carried_continuity_for_a_read_in(
 /// inside one read transaction, in the order of their realm and namespace:
 /// each with its count of rows and of rows no reconciliation can take (the
 /// binding or its item is gone, or the row names another item or target
-/// than its binding's). Refused as the read of the records is.
+/// than its binding's). Refused as reading the records is.
 #[cfg(not(target_arch = "wasm32"))]
 fn ledger_namespaces_in(
     conn: &Connection,
@@ -8471,7 +8471,7 @@ pub(super) mod tests {
         // The ordinary form, by a coordinating binding's own projection.
         let (item, coordinating) = scene
             .goal_for(
-                "reassigned by its coordinator",
+                "reassigned by the member that coordinates it",
                 WorkAttentionMode::Coordinate,
                 session_target(),
             )
@@ -9522,7 +9522,7 @@ pub(super) mod tests {
                     scope,
                     Utc::now(),
                 )
-                .expect("the read of records that await a reconciliation")
+                .expect("reading the records that await a reconciliation")
         };
 
         let named = listed(Scope::NamedRecord);
@@ -13237,8 +13237,8 @@ pub(super) mod tests {
     /// the ledger does, so the answer is "continuity not carried", for that
     /// binding and for every other of the store, across restarts, and
     /// nothing is written. The way out is the declared restore, which
-    /// raises the epoch and seats the witness again, and then the
-    /// reconciliation of the record.
+    /// raises the epoch and sets the witness in place again, and then
+    /// the reconciliation of the record.
     #[tokio::test]
     async fn attention_state_put_back_from_a_copy_starts_nothing_until_declared_and_reconciled() {
         let scene = Durable::new(true);
@@ -13789,8 +13789,8 @@ pub(super) mod tests {
     /// it holds under its one lock and tells it of a start and of an end as
     /// the durable store does. A store that holds a witness seated on
     /// another ledger, one that holds an unseated witness and one that
-    /// holds none start nothing. The declared restore seats the witness the
-    /// store holds.
+    /// holds none start nothing. The declared restore sets in place the
+    /// witness the store holds.
     #[tokio::test]
     async fn attention_memory_store_starts_only_while_its_witness_carries_its_ledger() {
         let mut scene = Scene::new("the memory store's witness").await;
@@ -15101,7 +15101,7 @@ pub(super) mod tests {
     /// THE LEDGER'S READS REFUSE BEFORE ANY ROW, AND THE NAMESPACES ARE
     /// LISTED. The listing names every namespace that holds ledger rows
     /// with its count of rows, and writes nothing. On a ledger the witness
-    /// does not carry, the listing and the read of a namespace that holds
+    /// does not carry, the listing and reading a namespace that holds
     /// no row at all are refused with the same typed answer as a namespace
     /// with rows: the machine is asked once for the ledger, not once per
     /// row. After the declared restore both answer, and a namespace with no
@@ -15138,7 +15138,7 @@ pub(super) mod tests {
                     Scope::NamedRecord,
                     Utc::now(),
                 )
-                .expect("the read of a namespace with no row")
+                .expect("reading a namespace with no row")
                 .is_empty()
         );
         assert_eq!(scene.ledger_rows(), rows, "the reads write nothing");
@@ -15202,7 +15202,7 @@ pub(super) mod tests {
                     Scope::NamedRecord,
                     Utc::now(),
                 )
-                .expect("the read of a namespace with no row")
+                .expect("reading a namespace with no row")
                 .is_empty()
         );
     }

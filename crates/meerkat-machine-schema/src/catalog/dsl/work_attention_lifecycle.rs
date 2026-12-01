@@ -137,8 +137,8 @@ pub enum AttentionWeighingVerdict {
     /// record says, nothing starts.
     OptedOut,
     /// The host's continuity witness does not carry the ledger: whatever
-    /// the record says, nothing starts until a declared restore re-seats
-    /// the witness and the record is reconciled.
+    /// the record says, nothing starts until a declared restore sets the
+    /// witness in place again and the record is reconciled.
     ContinuityNotCarried,
     /// An incomplete end, with effects unknown, stands unacknowledged and
     /// no write by a named writer other than the binding's target is on

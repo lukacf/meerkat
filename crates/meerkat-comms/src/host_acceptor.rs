@@ -2424,11 +2424,13 @@ mod tests {
     }
 
     /// A sender that hangs up while its envelope is kept has read that its
-    /// message was not acknowledged. Once the host has seen that close,
-    /// nothing of the envelope is taken afterwards: when the trust row then
-    /// lands, the envelope is not taken. A close that reaches the host just
-    /// as the row lands can go unseen: the envelope is then taken, and a
-    /// sender that sends the message again delivers it a second time.
+    /// message was not acknowledged. Here the sender hangs up and its row
+    /// lands at once, on a current-thread runtime: the host finds the close
+    /// at its look before the second admission, and the envelope is not
+    /// taken. On a runtime with several workers a close that reaches the
+    /// host just as the row lands can go unseen (the row below says when):
+    /// the envelope is then taken, and a sender that sends the message again
+    /// delivers it a second time.
     /// The contrast, a sender that stays, is
     /// `an_envelope_kept_while_its_row_is_owed_is_taken_once_the_row_lands`.
     #[cfg(feature = "workspace-tests")]

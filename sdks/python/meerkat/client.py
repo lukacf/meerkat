@@ -374,6 +374,7 @@ from .types import (
     TurnAuthBindingOverride,
     WorkGraphEvent,
     WorkGraphEventFilter,
+    WorkGraphFeedPage,
     WorkGraphIdParams,
     WorkGraphSnapshot,
     WorkGraphSnapshotFilter,
@@ -3445,6 +3446,23 @@ class MeerkatClient:
                 )
             ]
         )
+
+    async def list_workgraph_event_records(
+        self,
+        filter: WorkGraphEventFilter | None = None,
+    ) -> WorkGraphFeedPage:
+        """Read WorkGraph events with what the store recorded beside each.
+
+        The same ``workgraph/events`` method that
+        :meth:`list_workgraph_events` reads, answered as a page of
+        :class:`WorkGraphEventRecord`: an event's own members with its
+        ``actor`` (the host's key of the caller whose call wrote it) and,
+        for an update that changed the item's labels, its
+        ``previous_labels``. Both are ``None`` where nothing was recorded,
+        and on every event of a server that predates them.
+        """
+        raw = await self._request("workgraph/events", _wire_params(filter or {}))
+        return WorkGraphFeedPage.from_wire(raw)
 
     async def get_workgraph_goal_status(
         self, params: GoalStatusRequest

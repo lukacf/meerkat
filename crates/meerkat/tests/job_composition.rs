@@ -5663,7 +5663,7 @@ mod job_end_wakes_starter_rows {
         let (unclaimed_at_return, unclaimed_snapshot) = host.durable(&unclaimed).await;
         println!(
             "OBS {row} the archive answered {:?} at +{} ms; the registration is still loaded: {loaded_at_return}; the agent's job: {running_at_return}; the unclaimed job: {unclaimed_at_return}",
-            archived.as_ref().map(|_| "ok"),
+            archived.as_ref().map(|()| "ok"),
             host.now()
         );
         let committed = host.durable_terminal_within(&job_id, CANCEL_BOUND).await;
@@ -5710,7 +5710,7 @@ mod job_end_wakes_starter_rows {
         let (unclaimed_after_again, _) = host.durable(&unclaimed).await;
         println!(
             "OBS {row} the second archive answered {:?}; model requests since the first archive {unasked_again}; runs started {runs_again}; the agent's job: {after_again}; the unclaimed job: {unclaimed_after_again}",
-            again.as_ref().map(|_| "ok").map_err(ToString::to_string)
+            again.as_ref().map(|()| "ok").map_err(ToString::to_string)
         );
         assert!(
             again.is_err(),
@@ -5843,7 +5843,7 @@ mod job_end_wakes_starter_rows {
         let (at_return, snapshot_at_return) = host.durable(&job_id).await;
         println!(
             "OBS {row} the archive answered {:?} at +{} ms; the registration is still loaded: {loaded_at_return}; the agent's job: {at_return}",
-            archived.as_ref().map(|_| "ok"),
+            archived.as_ref().map(|()| "ok"),
             host.now()
         );
         tokio::time::sleep(RENEWAL_WINDOW).await;
@@ -5972,7 +5972,7 @@ mod job_end_wakes_starter_rows {
         let unasked_between = host.requests_in_quiet_window(requests_idle).await;
         println!(
             "OBS {row} the first attempt answered {:?} at +{first_at} ms; its step after the commit was asked {asked} time(s); the registration is still loaded: {loaded_after_first}; the runtime: {runtime_after_first:?}; the agent's job: {after_first}; model requests in the window after it {unasked_between}",
-            first.as_ref().map(|_| "ok").map_err(ToString::to_string)
+            first.as_ref().map(|()| "ok").map_err(ToString::to_string)
         );
         assert!(
             first.is_err() && asked >= 1,
@@ -6005,7 +6005,7 @@ mod job_end_wakes_starter_rows {
         let (after_second, snapshot_after_second) = host.durable(&job_id).await;
         println!(
             "OBS {row} the second attempt answered {:?} at +{} ms; the registration is still loaded: {loaded_after_second}; the agent's job: {after_second}",
-            second.as_ref().map(|_| "ok").map_err(ToString::to_string),
+            second.as_ref().map(|()| "ok").map_err(ToString::to_string),
             host.now()
         );
         let committed = host.durable_terminal_within(&job_id, CANCEL_BOUND).await;

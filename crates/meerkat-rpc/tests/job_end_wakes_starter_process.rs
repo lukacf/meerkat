@@ -1852,9 +1852,17 @@ async fn integration_real_rpc_a_server_killed_in_a_job_end_turn_after_a_committe
 /// What the row does not show: it does not read the job's stored state, so
 /// a step of the new server that ended the job in the store before the
 /// client's turn, without a model request, would pass it. The report is
-/// matched by its words; the session has this one job. The session's
-/// events and whether the report names the job's id are printed, not
-/// asserted.
+/// matched by its words; the session has this one job. Whether the report
+/// names the job's id is printed, not asserted. The same request also
+/// carries the host's notice that recovery settled the job's process; the
+/// row does not count that notice.
+///
+/// This row is an observation of one green run. The build of its disabled
+/// control (the read at a model call switched off) was stopped before the
+/// row ran, so the row has never been seen red: it pins nothing until a
+/// mutation turns it red. The assert on the count of
+/// `background_job_completed` events was added after that run printed one
+/// such event, and has not run.
 ///
 /// Real: the server binary, the SIGKILL, the second start, the shell job's
 /// process and its lease. A stand-in: the model. The counts are taken after
@@ -2050,6 +2058,11 @@ async fn integration_real_rpc_a_server_killed_while_the_agents_job_runs_reports_
         named(&events, "run_started"),
         2,
         "the new server started a run besides the client's two turns"
+    );
+    assert_eq!(
+        named(&events, "background_job_completed"),
+        1,
+        "the session did not see exactly one background_job_completed event after the restart"
     );
     assert_eq!(active_after, Some(false), "the session is not idle again");
     assert_eq!(

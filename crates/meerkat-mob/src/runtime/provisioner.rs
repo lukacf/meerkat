@@ -89,16 +89,16 @@ pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30)
 #[cfg(test)]
 pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a retirement waits, out of its budget
-/// ([`MEMBER_RETIRE_TOTAL_TIMEOUT`]), for the sends of the answers the
-/// member's session owes for ended peer inputs, before it detaches the
-/// member and removes it from its peers' trust. A third of the budget: the
-/// later stages keep the rest.
-#[cfg(not(test))]
-pub(super) const MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT: Duration = Duration::from_secs(10);
-
-#[cfg(test)]
-pub(super) const MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT: Duration = Duration::from_secs(3);
+/// How long a retirement waits for the sends of the answers the member's
+/// session owes for ended peer inputs, in the one stage that quiesces the
+/// member's runtime right before its detach, before it detaches the member
+/// and removes it from its peers' trust. A third of a retire's budget
+/// ([`MEMBER_RETIRE_TOTAL_TIMEOUT`]): 10 of 30 seconds (3 of 10 in a test
+/// build). A retirement that is taken up again waits it once, and what
+/// follows the wait keeps the rest.
+#[cfg(feature = "runtime-adapter")]
+pub(super) const MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT: Duration =
+    Duration::from_secs(MEMBER_RETIRE_TOTAL_TIMEOUT.as_secs() / 3);
 
 #[cfg(not(test))]
 pub(super) const EXPLICIT_RESUME_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -4692,41 +4692,6 @@ impl MemberSessionDisposalArc {
             Ok(Err(error)) => DegradedUnregisterStep::Failed(format!(
                 "durability-reload discard of runtime session {session_id} failed: {error}"
             )),
-        }
-    }
-
-    /// Wait, after the retirement has quiesced the member's runtime and
-    /// before it detaches the member and removes it from its peers' trust,
-    /// until no answer the session owes for an ended peer input has its send
-    /// in flight, for at most [`MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT`] and
-    /// never past `deadline`. Then the retirement goes on.
-    ///
-    /// The runtime sends such an answer in work it owns and goes on once
-    /// the bound of a pass has passed while a claimed answer's send may
-    /// still be with its transport; a peer drops a frame from a sender it
-    /// no longer trusts. The wait keeps the wire standing until the send
-    /// has ended. A response handed to an in-process peer whose queue is
-    /// full has no bound of its own, so the wait has one: when it passes,
-    /// the retirement goes on with the rest of its budget, and a send still
-    /// in flight then may meet a peer that drops it.
-    pub(super) async fn wait_for_owed_peer_end_answer_sends_before_detach(
-        runtime_adapter: Option<&Arc<MeerkatMachine>>,
-        session_id: &SessionId,
-        deadline: Instant,
-    ) {
-        let Some(adapter) = runtime_adapter else {
-            return;
-        };
-        let bound = MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT
-            .min(deadline.saturating_duration_since(Instant::now()));
-        if tokio::time::timeout(bound, adapter.wait_owed_peer_end_answer_sends(session_id))
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                %session_id,
-                "the retirement went on while an answer for an ended peer input still had its send in flight; it may meet a peer that no longer trusts the member"
-            );
         }
     }
 

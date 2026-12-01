@@ -311,14 +311,16 @@ pub enum InboundIdClaim {
 /// cut: a pass waits for its sends for its bound and starts no further send
 /// after that, so an answer it had not claimed stays owed, while a send it
 /// has started stays with its transport until the transport answers: a
-/// send to a peer on a socket ends at the send budget of its route, and a
+/// send to a peer on a socket ends at the send budget of its route (none
+/// where the acknowledgement timeout is configured as zero), and a
 /// response handed to a peer in the same process waits for room in that
 /// peer's queue without a bound of its own. The exact cancel and the retire
 /// answer their callers at the bound of their pass, and a caller that is
 /// about to take the wire to the session's peers away waits for the
 /// session's sends in flight first, under a bound of its own: a mob's
 /// retirement of a member cancels the member's queued inputs this way,
-/// waits for a bounded part of its budget, and then detaches the member and
+/// waits once for a bound of its own (a third of a retire's budget), and
+/// then detaches the member and
 /// removes it from its peers' trust. So an answer is handed to its
 /// transport while its sender still accepts the member's frames, unless its
 /// send outlasts that wait: it may then meet a peer that drops it, and it

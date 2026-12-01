@@ -455,6 +455,48 @@ async fn refused_member_runtime_released(
             .map_err(|error| MobError::Internal(error.to_string()))?)
 }
 
+/// Wait, in the stage that quiesces a retiring member's runtime right before
+/// its detach, until no answer the session owes for an ended peer input has
+/// its send in flight, for at most the retirement's named bound for it
+/// (`MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT`, a third of a retire's budget) and
+/// never past `deadline`. Then the retirement goes on.
+///
+/// The runtime sends such an answer in work it owns and goes on once the
+/// bound of a pass has passed, while a claimed answer's send may still be
+/// with its transport; a peer drops a frame from a sender it no longer
+/// trusts. The wait keeps the wire standing until the send has ended. A
+/// response handed to an in-process peer whose queue is full has no bound of
+/// its own, so the wait has one: when it passes, the retirement goes on, and
+/// a send still in flight then may meet a peer that drops it.
+///
+/// It is private to the retirement's stages and has one call: the quiesce
+/// before admission of a retirement that is taken up again does not wait
+/// (nothing between the two quiesces takes the wire away), and the path that
+/// ends a session, which shares the quiesce's cancels, never does.
+#[cfg(feature = "runtime-adapter")]
+async fn wait_for_owed_peer_end_answer_sends_before_detach(
+    adapter: Option<&Arc<meerkat_runtime::MeerkatMachine>>,
+    session: &SessionId,
+    deadline: Instant,
+) {
+    let Some(adapter) = adapter else {
+        return;
+    };
+    let bound = super::super::provisioner::MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT
+        .min(deadline.saturating_duration_since(Instant::now()));
+    if tokio::time::timeout(bound, adapter.wait_owed_peer_end_answer_sends(session))
+        .await
+        .is_err()
+    {
+        #[cfg(test)]
+        retirement_stage_test_hooks::record_owed_answer_send_wait_at_its_bound(session);
+        tracing::warn!(
+            session_id = %session,
+            "the retirement went on while an answer for an ended peer input still had its send in flight; it may meet a peer that no longer trusts the member"
+        );
+    }
+}
+
 struct RetirementArchiveObservationSource {
     service: Arc<dyn MobSessionService>,
     #[cfg(feature = "runtime-adapter")]
@@ -5080,13 +5122,17 @@ impl MobActor {
                         super::super::provisioner::MemberSessionDisposalArc::map_runtime_retirement_error(session, error)
                     })?;
                     // The quiesce's cancels sent what they made owed in work
-                    // the runtime owns. The stages after this one detach the
-                    // member and remove it from its peers' trust: wait, for
-                    // a bounded part of the budget, until none of those
-                    // sends is in flight.
-                    super::super::provisioner::MemberSessionDisposalArc::wait_for_owed_peer_end_answer_sends_before_detach(
-                        adapter.as_ref(), session, deadline,
-                    ).await;
+                    // the runtime owns. The stages after this quiesce detach
+                    // the member and remove it from its peers' trust: wait,
+                    // for the retirement's named bound, until none of those
+                    // sends is in flight. The quiesce before admission of a
+                    // retirement that is taken up again does not wait: the
+                    // one that follows its admission does, once.
+                    if !before_admission {
+                        wait_for_owed_peer_end_answer_sends_before_detach(
+                            adapter.as_ref(), session, deadline,
+                        ).await;
+                    }
                 }
                 #[cfg(not(feature = "runtime-adapter"))]
                 let _ = (session, deadline);
@@ -7369,6 +7415,26 @@ pub(crate) mod retirement_stage_test_hooks {
     }
 
     static DEGRADE_BEFORE_INGRESS_DETACH: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
+    static OWED_ANSWER_SEND_WAITS_AT_THEIR_BOUND: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
+
+    #[cfg(feature = "runtime-adapter")]
+    pub(super) fn record_owed_answer_send_wait_at_its_bound(session: &SessionId) {
+        OWED_ANSWER_SEND_WAITS_AT_THEIR_BOUND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(session.clone());
+    }
+
+    /// How many times retirements of `session` waited their whole named
+    /// bound for an owed answer's send in flight, and went on.
+    pub(crate) fn owed_answer_send_waits_at_their_bound(session: &SessionId) -> usize {
+        OWED_ANSWER_SEND_WAITS_AT_THEIR_BOUND
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|waited| *waited == session)
+            .count()
+    }
     static REFUSED_INGRESS_STAGE_RELOADS: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
     static INGRESS_STAGE_RELOADS: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
     static FAILING_KEPT_SESSION_RELEASES: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());

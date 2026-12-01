@@ -518,10 +518,11 @@ impl MeerkatMachine {
     /// answer's send may still be with its transport. A caller that is
     /// about to take the wire to the session's peers away waits here first,
     /// under a bound of its own: a send to a peer on a socket ends at the
-    /// send budget of its route, but a response handed to a peer in the
-    /// same process waits for room in that peer's queue without a bound,
-    /// so this wait need not end by itself. A mob's retirement waits here
-    /// for a bounded part of its budget before it detaches the member and
+    /// send budget of its route (none where the acknowledgement timeout is
+    /// configured as zero), and a response handed to a peer in the same
+    /// process waits for room in that peer's queue without a bound, so
+    /// this wait need not end by itself. A mob's retirement waits here
+    /// once, for a bound of its own, before it detaches the member and
     /// removes it from its peers' trust; a host that retires a runtime
     /// itself and then closes its comms does the same with its own bound.
     /// It returns at once when nothing is in flight.

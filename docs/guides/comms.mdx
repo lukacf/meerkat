@@ -798,7 +798,8 @@ learned nothing about its input.
   after that, so an answer it had not claimed stays owed, while a send it
   has started stays with its transport until the transport answers. A send
   to a peer on a socket ends at the send budget of its route (the configured
-  acknowledgement timeout, 30 seconds by default). A response handed to a
+  acknowledgement timeout, 30 seconds by default; a timeout configured as
+  zero sets no bound). A response handed to a
   peer in the same process waits for room in that peer's queue and has no
   bound of its own. The exact cancel and the retire answer their callers at
   the bound of their pass, whatever is still in flight: a retire always
@@ -808,16 +809,20 @@ learned nothing about its input.
 - A mob's retirement of a member does that: it cancels the member's queued
   inputs by the exact cancel of each and its active turn, then waits until
   none of the session's owed answers has its send in flight, for at most 10
-  seconds of its budget, and then detaches the member and removes it from
-  its peers' trust. So an answer is handed to its transport while its
-  sender still accepts the member's frames, unless its send outlasts that
-  wait: the retirement goes on, the answer is no longer owed, and it may
-  meet a peer that no longer trusts the member and drops it. A requester
-  whose own queue is full and never drained for that whole wait gets no
-  answer from a retiring member. All of it counts against the retirement's
-  one budget (30 seconds): the cancels run one after another, each can take
-  up to the bound of its pass, and a retirement that reaches its budget
-  answers that it is in progress and has removed nothing; the sends go on.
+  seconds (a third of the 30 seconds a retire gives its caller), and then
+  detaches the member and removes it from its peers' trust. A retirement
+  that is taken up again waits those 10 seconds once. So an answer is handed
+  to its transport while its sender still accepts the member's frames,
+  unless its send outlasts that wait: the retirement goes on, the answer is
+  no longer owed, and it may meet a peer that no longer trusts the member
+  and drops it. A requester whose own queue is full and never drained for
+  that whole wait gets no answer from a retiring member. The cancels run one
+  after another and each can take up to the bound of its pass, so over
+  several queued inputs the cancels and the wait can outlast those 30
+  seconds: the retire then answers that the retirement is in progress and
+  names its stage. From its durable start the retirement is the mob's own
+  and runs on to its end without another retire, the sends go on, and a
+  retire made while it runs is answered its stage at once.
   The observer of an input's own end is a task nothing waits for, and it
   claims before it sends. Where it is the first to claim and the wire to
   the sender is taken away before its send, the claimed answer reaches

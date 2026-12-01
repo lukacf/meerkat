@@ -56658,6 +56658,43 @@ impl MobActor {
         Ok(disposal)
     }
 
+    /// The background shell jobs of the session a retirement archived that
+    /// have not ended, for the retirement's journal row: read from the
+    /// session service once the archive is done.
+    ///
+    /// A session this retirement did not archive (kept for a successor,
+    /// released by its member host, or none) names none: its jobs were not
+    /// asked to end here. A session service that cannot say names none, and
+    /// a refused read is logged and names none: the names are a record
+    /// beside the retirement, never a condition of it.
+    pub(super) async fn archived_session_jobs_not_ended(
+        &self,
+        agent_identity: &AgentIdentity,
+        session_id: Option<&SessionId>,
+        session_archived: bool,
+    ) -> Vec<String> {
+        let Some(session_id) = session_id.filter(|_| session_archived) else {
+            return Vec::new();
+        };
+        match self
+            .session_service
+            .archived_session_background_work_not_ended(session_id)
+            .await
+        {
+            Ok(Some(jobs)) => jobs,
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                tracing::warn!(
+                    agent_identity = %agent_identity,
+                    session_id = %session_id,
+                    error = %error,
+                    "the background jobs a retired member's session left not ended could not be read; its retirement names none"
+                );
+                Vec::new()
+            }
+        }
+    }
+
     async fn observe_member_retirement_archived(
         &mut self,
         ctx: &DisposalContext,
@@ -56784,12 +56821,21 @@ impl MobActor {
                 journal_session.as_ref(),
             )?
             .with_identity_ended(ends_identity);
-            self.append_retire_event_for_entry(
-                &ctx.entry,
-                !is_peer_only && disposal == mob_dsl::MemberSessionDisposal::Archived,
-                facts,
-            )
-            .await?;
+            let session_archived =
+                !is_peer_only && disposal == mob_dsl::MemberSessionDisposal::Archived;
+            // The row also names the background shell jobs of the archived
+            // session that had not ended, as the session service reads them
+            // now that the archive is done.
+            let jobs_not_ended = self
+                .archived_session_jobs_not_ended(
+                    &ctx.entry.agent_identity,
+                    facts.session_id.as_ref(),
+                    session_archived,
+                )
+                .await;
+            let facts = facts.with_jobs_not_ended(jobs_not_ended);
+            self.append_retire_event_for_entry(&ctx.entry, session_archived, facts)
+                .await?;
         }
         if let Err(error) = self.commit_prepared_dsl_transition(prepared) {
             // MemberRetired may already be durable while the live admission

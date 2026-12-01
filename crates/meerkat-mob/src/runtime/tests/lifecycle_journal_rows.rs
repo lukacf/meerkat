@@ -658,6 +658,32 @@ async fn a_retirement_that_cannot_read_what_is_left_names_no_job() {
     }
 }
 
+/// A rotation onto a fresh session archives the old session, so its
+/// retirement names the old session's jobs that had not ended, like a plain
+/// retirement's. What the service answers for the NEW session is not the
+/// retired incarnation's and is not named.
+///
+/// Not run red on its own: the rotation's terminal step makes the same read
+/// as the plain retirement, whose row was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotation_onto_a_fresh_session_names_the_old_sessions_jobs() {
+    let mob = JournalMob::new("rotation-names-jobs").await;
+    mob.spawn_worker("rotated").await;
+    let old = mob.session("rotated").await;
+    mob.service
+        .set_background_work_not_ended(&old, &["job-old"]);
+    let new = mob.rotate(worker_spec("rotated")).await;
+    assert_ne!(old, new, "the rotation seats a new session");
+    mob.service
+        .set_background_work_not_ended(&new, &["job-new"]);
+    let records = mob.lifecycle().await;
+    assert_eq!(
+        jobs_not_ended(&records, "rotated", G0),
+        Some(vec!["job-old".to_string()]),
+        "the rotation's retirement names the old session's job"
+    );
+}
+
 /// A peer-only member is bound to no session of its own: its retirement and
 /// its seat name none.
 ///

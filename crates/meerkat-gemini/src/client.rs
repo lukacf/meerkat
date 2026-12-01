@@ -5577,6 +5577,52 @@ mod tests {
         );
     }
 
+    /// Gemini finishes a candidate that calls a function with `STOP`, the
+    /// same reason it gives a final answer: it has no finish reason of its
+    /// own for a tool round. A response that yielded a function call and
+    /// finishes with `STOP` is a tool-use stop, as the same turn is on the
+    /// other providers: the stored assistant row then carries the stop of the
+    /// round it is, and the turn's completion event says `tool_use`. The
+    /// function call may arrive in the chunk that carries the finish reason
+    /// or in an earlier one. A `STOP` with text only stays an end of turn.
+    #[tokio::test]
+    async fn a_stop_finish_after_a_function_call_is_a_tool_use_stop() {
+        let function_call = r#"{"functionCall":{"name":"weather","args":{"city":"Oslo"}},"thoughtSignature":"opaque-signature"}"#;
+        let one_chunk = format!(
+            "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{function_call}]}},\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":3,\"candidatesTokenCount\":4}}}}\n"
+        );
+        let two_chunks = format!(
+            "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"Looking it up.\"}},{function_call}]}}}}]}}\n\
+             data: {{\"candidates\":[{{\"finishReason\":\"STOP\"}}],\"usageMetadata\":{{\"promptTokenCount\":3,\"candidatesTokenCount\":4}}}}\n"
+        );
+        for (shape, payload) in [
+            ("the call beside the finish reason", one_chunk),
+            ("the call in an earlier chunk", two_chunks),
+        ] {
+            let events = gemini_stream_events(payload).await;
+            let calls = events
+                .iter()
+                .filter(|event| matches!(event, LlmEvent::ToolCallComplete { .. }))
+                .count();
+            assert_eq!(calls, 1, "{shape}: the fixture yields its function call");
+            assert_eq!(
+                done_success(&events),
+                Some((StopReason::ToolUse, None)),
+                "{shape}: {:?}",
+                events.last()
+            );
+        }
+
+        let text_only = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}]}\n";
+        let events = gemini_stream_events(text_only.to_string()).await;
+        assert_eq!(
+            done_success(&events),
+            Some((StopReason::EndTurn, None)),
+            "a STOP with no function call stays an end of turn: {:?}",
+            events.last()
+        );
+    }
+
     /// Exercise provider parsing, block assembly, durable serialization, replay
     /// projection and the actual next HTTP request together.
     async fn function_call_id_roundtrip(chunks: Vec<Vec<Value>>) -> (Vec<AssistantBlock>, Value) {

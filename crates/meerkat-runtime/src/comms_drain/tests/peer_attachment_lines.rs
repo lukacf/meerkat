@@ -1,0 +1,278 @@
+//! What the receiving agent is shown of a peer message's attachments.
+//!
+//! The drain derives one line for each attachment from the typed marks of
+//! the message's claim and attaches the lines to the message's input as host
+//! context, which the runtime shows before the message's own notice. The
+//! lines are this host's, never the sender's text.
+//!
+//! A reference to a stored blob is checked against the blob store this host
+//! has. A blob it holds is named. A blob it does not hold and a blob it
+//! cannot read are shown in the same words, with no blob id, and logged in
+//! the same line: the receiver learns nothing about a store it may not read.
+
+use super::peer_message_marks::{accept_one_marked_message, marks_with_two_attachments, row};
+use super::*;
+use meerkat_core::PeerIngressSenderAuthentication;
+use meerkat_core::blob::{BlobId, BlobPayload, BlobRef, BlobStore, BlobStoreError};
+use meerkat_core::types::ContentInput;
+use std::sync::Mutex as StdMutex;
+
+/// How a host's blob store answers a read of a blob it does not hold.
+#[derive(Debug, Clone, Copy)]
+enum OtherReads {
+    /// The store does not hold the blob.
+    NotFound,
+    /// The store cannot be read.
+    Fail,
+}
+
+/// The blob store of a receiving host. It holds `held` and answers the read
+/// of any other blob as `other_reads` says.
+struct HostBlobStore {
+    held: Option<BlobId>,
+    other_reads: OtherReads,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for HostBlobStore {
+    async fn put_image(&self, _media_type: &str, _data: &str) -> Result<BlobRef, BlobStoreError> {
+        Err(BlobStoreError::Unsupported(
+            "a row's blob store takes no write".to_string(),
+        ))
+    }
+
+    async fn get(&self, blob_id: &BlobId) -> Result<BlobPayload, BlobStoreError> {
+        if self.held.as_ref() == Some(blob_id) {
+            return Ok(BlobPayload {
+                blob_id: blob_id.clone(),
+                media_type: "application/pdf".to_string(),
+                data: "JVBERi0=".to_string(),
+            });
+        }
+        match self.other_reads {
+            OtherReads::NotFound => Err(BlobStoreError::NotFound(blob_id.clone())),
+            OtherReads::Fail => Err(BlobStoreError::ReadFailed(
+                "the store's volume is gone".to_string(),
+            )),
+        }
+    }
+
+    async fn delete(&self, _blob_id: &BlobId) -> Result<(), BlobStoreError> {
+        Err(BlobStoreError::Unsupported(
+            "a row's blob store takes no delete".to_string(),
+        ))
+    }
+
+    fn is_persistent(&self) -> bool {
+        true
+    }
+}
+
+/// A machine over its own runtime store whose blob store is `blob_store`.
+fn machine_with_blob_store(blob_store: HostBlobStore) -> Arc<MeerkatMachine> {
+    Arc::new(
+        MeerkatMachine::persistent(
+            Arc::new(crate::store::InMemoryRuntimeStore::new()),
+            Arc::new(blob_store),
+        )
+        .expect("persistent machine"),
+    )
+}
+
+/// The host context the runtime shows before the message's own notice: the
+/// text entries its input carries.
+fn shown_before_the_message(row: &crate::input_state::StoredInputState) -> Vec<String> {
+    let Some(crate::input::Input::Peer(peer)) = row.state.persisted_input.as_ref() else {
+        panic!("the queued message keeps its peer input");
+    };
+    peer.injected_context
+        .iter()
+        .map(|entry| match entry {
+            ContentInput::Text(text) => text.clone(),
+            ContentInput::Blocks(_) => panic!("the host's attachment lines are text"),
+        })
+        .collect()
+}
+
+/// `adapter`'s session takes the verified peer message with two attachments
+/// (a stored blob and one left out as too large) and returns what the host
+/// shows before it.
+async fn shown_for_the_two_attachments(adapter: &Arc<MeerkatMachine>) -> Vec<String> {
+    let session_id = SessionId::new();
+    adapter
+        .register_session(session_id.clone())
+        .await
+        .expect("register session");
+    let input_id = accept_one_marked_message(
+        adapter,
+        &session_id,
+        PeerIngressSenderAuthentication::SignatureVerified,
+        marks_with_two_attachments(),
+    )
+    .await;
+    shown_before_the_message(&row(adapter, &session_id, &input_id).await)
+}
+
+const LEFT_OUT_LINE: &str = "[attachment left out, too large: \"capture.mov\", video/quicktime, 9000000 bytes; a message to you carries at most 1048576 bytes]";
+
+/// The receiving agent is shown one line for each attachment, before the
+/// message, as host context: the blob this host holds is named, and the
+/// attachment that was left out is shown with its size and the limit.
+#[tokio::test]
+async fn the_receiving_agent_is_shown_one_line_for_each_attachment_before_the_message() {
+    let adapter = machine_with_blob_store(HostBlobStore {
+        held: Some(BlobId::new("sha256:report")),
+        other_reads: OtherReads::NotFound,
+    });
+
+    let shown = shown_for_the_two_attachments(&adapter).await;
+
+    assert_eq!(
+        shown,
+        vec![format!(
+            "Attachments of the peer message that follows, stated by this host:\n\
+             [attachment: \"report.pdf\", application/pdf, 48213 bytes, stored as blob sha256:report]\n\
+             {LEFT_OUT_LINE}"
+        )]
+    );
+}
+
+/// A message without marks is shown with no host context of this kind.
+#[tokio::test]
+async fn a_peer_message_without_attachments_is_shown_with_no_attachment_lines() {
+    let adapter = machine_with_blob_store(HostBlobStore {
+        held: None,
+        other_reads: OtherReads::NotFound,
+    });
+    let session_id = SessionId::new();
+    adapter
+        .register_session(session_id.clone())
+        .await
+        .expect("register session");
+
+    let input_id = accept_one_marked_message(
+        &adapter,
+        &session_id,
+        PeerIngressSenderAuthentication::SignatureVerified,
+        meerkat_core::comms::PeerMessageMarks::default(),
+    )
+    .await;
+
+    assert_eq!(
+        shown_before_the_message(&row(&adapter, &session_id, &input_id).await),
+        Vec::<String>::new()
+    );
+}
+
+/// A writer that keeps what a subscriber prints.
+#[derive(Clone)]
+struct SharedBuf(Arc<StdMutex<Vec<u8>>>);
+
+impl std::io::Write for SharedBuf {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("log buffer lock")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Capture this thread's log lines from debug upward, without their times.
+fn capture_logs() -> (Arc<StdMutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+    let buf = Arc::new(StdMutex::new(Vec::new()));
+    let writer_buf = SharedBuf(Arc::clone(&buf));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer_buf.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (buf, guard)
+}
+
+/// The captured log lines that speak of a peer attachment.
+fn attachment_log_lines(buf: &Arc<StdMutex<Vec<u8>>>) -> Vec<String> {
+    String::from_utf8(buf.lock().expect("log buffer lock").clone())
+        .expect("captured logs are utf8")
+        .lines()
+        .filter(|line| line.contains("peer attachment"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A blob this host's store does not hold, a blob its store cannot read, a
+/// host whose blob store is unavailable and a host with no blob store at all
+/// show the receiving agent the same line, which names no blob id, and write
+/// the same log line. The line of the attachment that was left out does not
+/// depend on any store.
+#[tokio::test]
+async fn a_blob_this_host_does_not_hold_and_one_it_cannot_read_are_shown_and_logged_alike() {
+    let hosts: Vec<(&str, Arc<MeerkatMachine>)> = vec![
+        (
+            "the store does not hold the blob",
+            machine_with_blob_store(HostBlobStore {
+                held: None,
+                other_reads: OtherReads::NotFound,
+            }),
+        ),
+        (
+            "the store cannot be read",
+            machine_with_blob_store(HostBlobStore {
+                held: None,
+                other_reads: OtherReads::Fail,
+            }),
+        ),
+        (
+            "the blob store is unavailable",
+            Arc::new(
+                MeerkatMachine::persistent_without_blobs(Arc::new(
+                    crate::store::InMemoryRuntimeStore::new(),
+                ))
+                .expect("persistent machine"),
+            ),
+        ),
+        (
+            "the host has no blob store",
+            Arc::new(MeerkatMachine::ephemeral()),
+        ),
+    ];
+
+    let mut seen: Vec<(&str, Vec<String>, Vec<String>)> = Vec::new();
+    for (case, adapter) in &hosts {
+        let (logs, guard) = capture_logs();
+        let shown = shown_for_the_two_attachments(adapter).await;
+        drop(guard);
+        seen.push((case, shown, attachment_log_lines(&logs)));
+    }
+
+    let (_, first_shown, first_logged) = &seen[0];
+    assert_eq!(
+        first_shown,
+        &vec![format!(
+            "Attachments of the peer message that follows, stated by this host:\n\
+             [attachment: \"report.pdf\", application/pdf, 48213 bytes, not readable here]\n\
+             {LEFT_OUT_LINE}"
+        )],
+        "{}",
+        seen[0].0
+    );
+    assert_eq!(
+        first_logged.len(),
+        1,
+        "one log line for the one blob that is not readable: {first_logged:?}"
+    );
+    assert!(
+        !first_logged[0].contains("sha256:report"),
+        "the log line names no blob id: {first_logged:?}"
+    );
+    for (case, shown, logged) in &seen[1..] {
+        assert_eq!(shown, first_shown, "shown alike: {case}");
+        assert_eq!(logged, first_logged, "logged alike: {case}");
+    }
+}

@@ -54,7 +54,7 @@ impl CommsRuntime for QueueRuntime {
 
 /// What a message attaches: one stored blob and one attachment that was left
 /// out as too large.
-fn marks_with_two_attachments() -> PeerMessageMarks {
+pub(super) fn marks_with_two_attachments() -> PeerMessageMarks {
     PeerMessageMarks::default().with_attachments(vec![
         PeerAttachment::blob(
             Some("report.pdf".to_string()),
@@ -75,7 +75,7 @@ fn marks_with_two_attachments() -> PeerMessageMarks {
 /// carried `marks`, from a sender the transport established as
 /// `authentication` says. The session has no executor, so the message stays
 /// queued. Returns the input the runtime accepted it as.
-async fn accept_one_marked_message(
+pub(super) async fn accept_one_marked_message(
     adapter: &Arc<MeerkatMachine>,
     session_id: &SessionId,
     authentication: PeerIngressSenderAuthentication,
@@ -125,7 +125,7 @@ async fn accept_one_marked_message(
 }
 
 /// The row of `input_id` as the machine reads it.
-async fn row(
+pub(super) async fn row(
     adapter: &Arc<MeerkatMachine>,
     session_id: &SessionId,
     input_id: &InputId,

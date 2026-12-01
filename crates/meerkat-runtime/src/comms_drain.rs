@@ -8670,6 +8670,7 @@ mod tests {
     use uuid::Uuid;
 
     mod governed_peer_ingress;
+    mod peer_attachment_lines;
     mod peer_input_ended_unrun;
     mod peer_message_marks;
 

@@ -61,8 +61,15 @@ guides give the conditional wording for Connect 0.9.14.
   two names from any other source is judged as every other tool. For a
   dynamically admitted member the recorded list and the built list are
   compared without the two. `request_tool_grant` is not among them and is
-  still required in the record of a member that mounts it. Apart from this
-  the host's checks are unchanged.
+  still required in the record of a member that mounts it: the runtime
+  mounts it for a member exactly where Core 0.9.19 did (where the member's
+  build installs a tool grant gate), so a record made on Core 0.9.19
+  already names it wherever it is mounted. Apart from this the host's
+  checks are unchanged. One of them runs the other way and is not opened by any of
+  this: for a dynamically admitted member the tools its class's own factory
+  supplies, recorded when the member is admitted, have to be among the
+  built tools; that list holds the application's tools for the class and
+  none of the runtime's.
 
   To know: a member built without native tools its profile mounts logs one
   warning (target `meerkat::tools::left_out`) with its session and the names

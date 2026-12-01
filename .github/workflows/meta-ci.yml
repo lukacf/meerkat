@@ -2748,15 +2748,16 @@ jobs:
   # and proves nothing the root CI's downstream rows do not, so the gate
   # does not wait for it.
   #
-  # Its limit is sized for a compile the cache does not serve. Measured on
-  # main pushes, with the registry cache restored in each: one run finished
-  # in 28 min 28 s, one in 56 min 46 s, and one was cut at the 60 minute
-  # limit this job had, its build done in 40 min 53 s and its check 18 min
-  # 30 s old. How much of those compiles the cache served is not known: the
-  # job printed the cache's counters only before the compile. The compile
-  # step's own limit sits under the job's, because a step cut at the job's
-  # limit ends the job with no later step run, and the counters after the
-  # compile would not print.
+  # Its limit is 90 minutes, from three measurements on main pushes with the
+  # registry cache restored in each: one run finished in 28 min 28 s, one in
+  # 56 min 46 s, and one was cut at the 60 minute limit this job had, its
+  # build done in 40 min 53 s and its check 18 min 30 s old. How much of
+  # those compiles the cache served is not known: the job printed the
+  # cache's counters only before the compile. The compile step's own limit
+  # sits under the job's, because a step cut at the job's limit ends the job
+  # with no later step run, and the counters after the compile would not
+  # print. A compile cut at its own limit ends the job as failed, where a
+  # cut at the job's limit ended it as cancelled; the gate reads neither.
   warm-cache:
     name: warm-cache
     needs: changes

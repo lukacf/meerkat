@@ -127,6 +127,21 @@ impl Pair {
         }
         handle_tools_call(&self.context, "send_message", &args).await
     }
+
+    /// The agent's `send_message` call with `body` to the peer id `peer_id`,
+    /// whoever that names.
+    async fn send_message_to(
+        &self,
+        peer_id: &str,
+        body: &str,
+    ) -> Result<serde_json::Value, String> {
+        let args = json!({
+            "peer_id": peer_id,
+            "body": body,
+            "handling_mode": "queue",
+        });
+        handle_tools_call(&self.context, "send_message", &args).await
+    }
 }
 
 /// The message `received` took: its body, and the length of its first inline
@@ -327,4 +342,84 @@ async fn an_image_over_the_stream_limit_reaches_a_peer_of_the_same_process() {
 
     let (_, taken_image) = taken(received).await;
     assert_eq!(taken_image, Some(image.len()), "the image arrives whole");
+}
+
+/// A request with an image larger than one frame is refused as too large,
+/// as a message is, and the listening peer's queue holds nothing.
+#[tokio::test]
+async fn a_request_over_the_stream_limit_is_answered_as_too_large_and_nothing_is_sent() {
+    let pair =
+        sender_and_listening_receiver(Some(blob_store_holding(image_over_the_limit()))).await;
+    let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+    let bindings = machine
+        .prepare_bindings(SessionId::new())
+        .await
+        .expect("the requester's machine prepares its bindings");
+    pair.sender
+        .install_peer_request_response_authority(PeerRequestResponseAuthority::new(
+            Arc::clone(bindings.peer_interaction()),
+            Arc::clone(bindings.interaction_stream()),
+        ));
+
+    let answer = handle_tools_call(
+        &pair.context,
+        "send_request",
+        &json!({
+            "peer_id": pair.receiver_peer_id(),
+            "display_name": pair.receiver_name,
+            "intent": "checksum_token",
+            "params": {"subject": "image_receipt_check"},
+            "blocks": [{
+                "type": "image_ref",
+                "source": "blob",
+                "blob_id": IMAGE_BLOB_ID,
+                "media_type": "image/png",
+            }],
+            "handling_mode": "queue",
+        }),
+    )
+    .await;
+
+    let refusal = assert_answered_as_too_large(answer);
+    assert!(
+        refusal.contains("image/png"),
+        "the refusal names what made the request too large: {refusal}"
+    );
+    assert_eq!(pair.receiver_queue_depth().await, 0);
+}
+
+/// A peer the sender does not trust answers the same for every size. The
+/// size is judged only after the sender's own trust store has named the
+/// peer and its transport, so a message over the limit tells a sender
+/// nothing about a peer it may not reach: not that it exists, and not how it
+/// is reached. The peer here is real and listens on a socket of its own; the
+/// sender holds no trust entry for it.
+#[tokio::test]
+async fn a_message_over_the_stream_limit_to_a_peer_the_sender_does_not_trust_answers_as_a_small_one()
+ {
+    let pair = sender_and_listening_receiver(None).await;
+    let (_, mut stranger) = runtimes(None);
+    stranger
+        .set_listen_tcp_for_unstarted_runtime(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("configure the stranger's TCP listener");
+    stranger
+        .start_listeners()
+        .await
+        .expect("start the stranger's TCP listener");
+    let stranger_peer_id = crate::router::peer_id_from_pubkey(&stranger.public_key()).to_string();
+
+    let small = pair
+        .send_message_to(&stranger_peer_id, "hello")
+        .await
+        .expect_err("a peer the sender does not trust is refused");
+    let large = pair
+        .send_message_to(&stranger_peer_id, &"a".repeat(LIMIT + 1024))
+        .await
+        .expect_err("a peer the sender does not trust is refused");
+
+    assert!(
+        small.starts_with("peer_not_found_or_not_trusted:"),
+        "the refusal of a peer that is not trusted: {small}"
+    );
+    assert_eq!(large, small, "the answer does not depend on the size");
 }

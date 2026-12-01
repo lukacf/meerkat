@@ -648,13 +648,13 @@ fn send_over_one_control_request(control_a: &str, control_b: &str) -> Result<(),
     spawn_member(&mut gateway_b, "bob");
     // The answer is read whether it is a result or an error: the row judges
     // the refusal itself.
-    let send = |gateway: &mut Gateway, label: &str, content: String| {
+    let send = |gateway: &mut Gateway, label: &str, remote_member: &str, content: String| {
         gateway.exchange(
             label,
             "meta/cross_mob/send",
             json!({
                 "from_member_id": "alice",
-                "remote_member_id": "bob",
+                "remote_member_id": remote_member,
                 "remote_mob_id": "two-proc-b",
                 "content": content,
             }),
@@ -663,7 +663,12 @@ fn send_over_one_control_request(control_a: &str, control_b: &str) -> Result<(),
     };
 
     let over = usize::try_from(CONTROL_FRAME_BYTES).expect("a frame's size") + 1024;
-    let response = send(&mut gateway_a, "send-over-one-request", "a".repeat(over));
+    let response = send(
+        &mut gateway_a,
+        "send-over-one-request",
+        "bob",
+        "a".repeat(over),
+    );
 
     let error = &response["error"];
     assert!(
@@ -689,8 +694,64 @@ fn send_over_one_control_request(control_a: &str, control_b: &str) -> Result<(),
         "[A] the refusal carries the request's size: {}",
         error["data"]
     );
+    // The refusal says nothing of the other mob that the caller did not
+    // send: its data is the kind and the two sizes, and its message does not
+    // name where the other gateway listens.
+    assert_eq!(
+        error["data"].as_object().map(serde_json::Map::len),
+        Some(3),
+        "[A] the refusal's data is the kind and the two sizes: {}",
+        error["data"]
+    );
+    let message = error["message"].as_str().expect("the refusal's message");
+    let listener_b = control_b
+        .rsplit('/')
+        .next()
+        .expect("the listener's address");
+    assert!(
+        !message.contains(listener_b),
+        "[A] the refusal does not name the other gateway's listener: {message}"
+    );
 
-    let response = send(&mut gateway_a, "send-that-fits", MARKER_A_TO_B.to_string());
+    // The size is judged before the other gateway is asked anything, so the
+    // refusal is the same for a member that gateway does not hold: a content
+    // over the limit tells the caller nothing about who is there. The two
+    // refusals are compared without the request's own size, which a
+    // request's signature stamp may move by a byte.
+    let absent = send(
+        &mut gateway_a,
+        "send-over-one-request-to-an-absent-member",
+        "zed",
+        "a".repeat(over),
+    );
+    let without_its_size = |error: &Value| {
+        let actual = error["data"]["actual_bytes"]
+            .as_u64()
+            .expect("the refusal carries the request's size")
+            .to_string();
+        (
+            error["code"].as_i64(),
+            error["data"]["kind"].as_str().map(str::to_string),
+            error["data"]["limit_bytes"].as_u64(),
+            error["data"].as_object().map(serde_json::Map::len),
+            error["message"]
+                .as_str()
+                .expect("the refusal's message")
+                .replace(&actual, "<size>"),
+        )
+    };
+    assert_eq!(
+        without_its_size(&absent["error"]),
+        without_its_size(&response["error"]),
+        "[A] a member the other gateway does not hold is answered as one it holds"
+    );
+
+    let response = send(
+        &mut gateway_a,
+        "send-that-fits",
+        "bob",
+        MARKER_A_TO_B.to_string(),
+    );
     assert!(
         response["result"]["session_id"].is_string(),
         "[A] the door still carries a content that fits: {response}"

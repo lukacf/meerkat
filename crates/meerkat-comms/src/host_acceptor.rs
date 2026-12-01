@@ -1271,6 +1271,17 @@ mod tests {
 
     #[cfg(feature = "workspace-tests")]
     fn member_trusting(sender_pubkey: &PubKey, require_peer_auth: bool) -> MemberFixture {
+        member_trusting_with_inbox_places(sender_pubkey, require_peer_auth, None)
+    }
+
+    /// [`member_trusting`] with an inbox of `places` entries, or the default
+    /// inbox for `None`.
+    #[cfg(feature = "workspace-tests")]
+    fn member_trusting_with_inbox_places(
+        sender_pubkey: &PubKey,
+        require_peer_auth: bool,
+        places: Option<usize>,
+    ) -> MemberFixture {
         let keypair = Keypair::generate();
         let mut store = TrustStore::new();
         store
@@ -1292,7 +1303,10 @@ mod tests {
             inproc_namespace: None,
             durable_runtime_consumer: true,
         });
-        let (inbox, inbox_sender) = Inbox::new_classified(context);
+        let (inbox, inbox_sender) = match places {
+            Some(places) => Inbox::new_classified_with_capacity_for_test(context, places),
+            None => Inbox::new_classified(context),
+        };
         MemberFixture {
             keypair,
             trusted,
@@ -2297,6 +2311,119 @@ mod tests {
         handle.shutdown().await;
     }
 
+    /// A sender that hangs up while its envelope is kept has read that its
+    /// message was not acknowledged. When the trust row then lands, the
+    /// envelope is not taken: a resend can not deliver the message twice.
+    /// The contrast, a sender that stays, is
+    /// `an_envelope_kept_while_its_row_is_owed_is_taken_once_the_row_lands`.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_kept_envelope_whose_sender_hung_up_is_not_taken_when_the_row_lands() {
+        let sender = Keypair::generate();
+        let member = member_trusting_somebody_else();
+        let (registry, owner) = registry_with_owner();
+        let handle =
+            spawn_loopback_acceptor(registry.clone(), None, bounds_with_a_distant_deadline(8))
+                .await;
+        register_member_owing_rows(&registry, &owner, &member);
+
+        let mut kept = registry.parked_connections();
+        let (_, frame) = signed_message_frame(&sender, member.keypair.public_key());
+        let stream = connect_and_write(handle.local_addr(), &frame).await;
+        wait_for_kept(&mut kept, 1).await;
+
+        // A runtime that takes an envelope the moment the inbox admits it.
+        let taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let taker = {
+            let inbox = Arc::clone(&member.inbox);
+            let finalizer = Arc::clone(&member.runtime_finalizer);
+            let taken = Arc::clone(&taken);
+            tokio::spawn(async move {
+                let claimed = loop {
+                    if let Some(claimed) = inbox.try_claim_one_classified() {
+                        break claimed;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                taken.store(true, Ordering::Release);
+                let claim = crate::runtime::comms_runtime::test_peer_ingress_queue_claim(claimed);
+                let _ = finalizer.finalize(claim).await;
+            })
+        };
+
+        // The sender hangs up, and only then its row lands.
+        drop(stream);
+        trust_sender(&member, &sender.public_key());
+        registry.trust_rows_changed();
+        wait_for_kept(&mut kept, 0).await;
+        assert!(
+            !taken.load(Ordering::Acquire),
+            "the envelope of a sender that had hung up was taken"
+        );
+        assert!(member.inbox.test_classified_entries_snapshot().is_empty());
+
+        taker.abort();
+        handle.shutdown().await;
+    }
+
+    /// Only a refusal that judged nothing but the address and the sender's
+    /// trust row is followed by a second admission. An envelope refused for
+    /// another reason (here: the member's inbox was full) is kept like any
+    /// refusal while its sender is not trusted, and is refused as first
+    /// judged once the sender is: it is never admitted again, although the
+    /// inbox has a place by then.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_refusal_that_is_not_about_trust_is_never_followed_by_a_second_admission() {
+        let sender = Keypair::generate();
+        let first_sender = Keypair::generate();
+        let member = member_trusting_with_inbox_places(&first_sender.public_key(), true, Some(1));
+        let (registry, owner) = registry_with_owner();
+        let handle =
+            spawn_loopback_acceptor(registry.clone(), None, bounds_with_a_distant_deadline(8))
+                .await;
+        register_member_owing_rows(&registry, &owner, &member);
+        let mut kept = registry.parked_connections();
+
+        // The inbox's one place is taken by a trusted sender's envelope that
+        // no runtime has consumed yet.
+        let (first_id, first_frame) =
+            signed_message_frame(&first_sender, member.keypair.public_key());
+        let _first_stream = connect_and_write(handle.local_addr(), &first_frame).await;
+        tokio::time::timeout(Duration::from_mins(1), async {
+            while member.inbox.test_classified_entries_snapshot().len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the trusted sender's envelope is queued");
+
+        // The untrusted sender's envelope is refused for the full inbox, and
+        // kept, because its sender is not trusted and the span is open.
+        let (_, frame) = signed_message_frame(&sender, member.keypair.public_key());
+        let mut stream = connect_and_write(handle.local_addr(), &frame).await;
+        wait_for_kept(&mut kept, 1).await;
+
+        // The place frees, then the sender's row lands.
+        let candidate = spawn_finalize_next_runtime(&member)
+            .await
+            .expect("finalizer task");
+        assert_eq!(candidate.interaction.id.0, first_id);
+        assert!(member.inbox.test_classified_entries_snapshot().is_empty());
+        trust_sender(&member, &sender.public_key());
+        registry.trust_rows_changed();
+
+        // Refused as first judged, at once: a trusted sender is never kept.
+        assert_eq!(bytes_until_close(&mut stream).await, Vec::<u8>::new());
+        wait_for_kept(&mut kept, 0).await;
+        assert!(
+            member.inbox.test_classified_entries_snapshot().is_empty(),
+            "the envelope refused for a full inbox was admitted a second time"
+        );
+
+        handle.shutdown().await;
+    }
+
     /// Kept connections are bounded by the acceptor's existing connection
     /// cap: each holds its accept permit, so one connection over the cap is
     /// dropped at the accept loop exactly as before, with nothing read.
@@ -2422,6 +2549,13 @@ mod tests {
     /// Replacing a registered key never leaves a moment in which the key
     /// resolves to nothing: a reader that resolves without pause while the
     /// entry is replaced many times always finds an identity.
+    ///
+    /// This row is a search, not a proof. A replacement made in two steps
+    /// (remove, then register) fails it only when a read falls between the
+    /// two, which is by chance: tried once with that form, the reader found
+    /// the key unresolved 868 times in 151407 reads. The one lock section of
+    /// `register_identity_owing_rows` is what holds; the row would notice
+    /// its loss with that likelihood, not with certainty.
     #[test]
     fn replacing_a_registered_identity_never_leaves_the_key_unresolved() {
         let (registry, owner) = registry_with_owner();

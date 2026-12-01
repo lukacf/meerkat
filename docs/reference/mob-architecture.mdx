@@ -1296,7 +1296,10 @@ member: an envelope for a key no member has is kept and closed exactly like
 one for a member that does not trust its sender, so neither the answer nor
 its timing says whether a member exists there. A sender the member already
 trusts is never kept, and a kept connection counts against
-`[mob_host].max_connections`.
+`[mob_host].max_connections`. Only a refusal that judged the address or the
+sender's trust row is followed by a second admission once the row is in; any
+other refusal stands as first judged. A sender that closes its connection
+while it is kept gets nothing taken afterwards.
 
 A trust row that lands later than that bound still reads as an offline peer.
 After a host restart the controller installs a host's routes again once a

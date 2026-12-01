@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::{SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
 
@@ -209,26 +209,40 @@ async fn admit_once(
 /// first admitted as on any listener, so whatever is taken today is taken at
 /// once. When it is refused and the addressed identity does not hold the
 /// sender's trust row (or no identity has the key), the refusal is not
-/// written while the registry's span is open: the connection waits, and when
-/// the row is in, the envelope is admitted again and answered. When the span
-/// ends first, the first refusal stands, exactly as it would have been
+/// written while the registry's span is open: the connection waits. When the
+/// span ends first, the first refusal stands, exactly as it would have been
 /// written; the caller's own connection deadline cuts the wait the same way,
 /// with nothing written.
+///
+/// When the sender's row is in, what follows depends on what the first
+/// refusal judged. A refusal that judged only the address or the sender's
+/// trust row (no identity had the key, or the identity did not trust the
+/// sender) is followed by one more admission, and the envelope is answered.
+/// Any other refusal (a full or closed inbox, a classification or durable
+/// rejection) stands as first judged and is written at once: such an
+/// envelope is never admitted twice.
+///
+/// `sender_gone` resolves when the sender closes its side or writes again.
+/// A sender that left has read that its envelope was not acknowledged, so
+/// its kept envelope is dropped with nothing written and never admitted
+/// again: a resend can not deliver it twice.
 ///
 /// Whether a refused connection waits depends on the span alone. An envelope
 /// for a key no identity has waits exactly like one for an identity that
 /// does not trust its sender, so neither the answer nor its timing says
 /// whether a key exists here. A sender the addressed identity trusts is
 /// never kept: its refusal is written at once. Outside a span nothing waits.
-async fn admit_while_rows_are_owed<R>(
+async fn admit_while_rows_are_owed<R, G>(
     registry: &crate::host_acceptor::HostAcceptorIdentityRegistry,
     envelope: &Envelope,
     require_peer_auth: bool,
     observed_tcp_source: Option<SocketAddr>,
     resolve: &R,
+    sender_gone: G,
 ) -> Result<AckOwed, IoTaskError>
 where
     R: Fn(&PubKey) -> Option<ResolvedInboundIdentity>,
+    G: Future,
 {
     let trusting_recipient = || {
         resolve(&envelope.to).filter(|(_, inbox_sender)| inbox_sender.trusts_sender(&envelope.from))
@@ -239,35 +253,36 @@ where
     let wake = registry.rows_wake().notified();
     tokio::pin!(wake);
     wake.as_mut().enable();
+    tokio::pin!(sender_gone);
 
-    let resolved = resolve(&envelope.to);
-    let trusted = resolved
-        .as_ref()
-        .is_some_and(|(_, inbox_sender)| inbox_sender.trusts_sender(&envelope.from));
-    let refusal = match admit_once(envelope, require_peer_auth, observed_tcp_source, resolved).await
+    let refusal = match admit_once(
+        envelope,
+        require_peer_auth,
+        observed_tcp_source,
+        resolve(&envelope.to),
+    )
+    .await
     {
         Ok(owed) => return Ok(owed),
         Err(refusal) => refusal,
     };
-    if trusted {
-        return Err(refusal);
-    }
+    let judged_only_address_or_trust = matches!(
+        refusal,
+        IoTaskError::Misaddressed { .. } | IoTaskError::IngressDropped(DropReason::UntrustedSender)
+    );
 
     let mut kept = None;
     loop {
-        let Some(span_end) = registry.rows_owed_until() else {
-            return Err(refusal);
-        };
-        if kept.is_none() {
-            kept = Some(registry.keep_connection());
-        }
-        tokio::select! {
-            () = wake.as_mut() => {}
-            () = tokio::time::sleep_until(span_end) => {}
-        }
-        wake.set(registry.rows_wake().notified());
-        wake.as_mut().enable();
         if let Some(recipient) = trusting_recipient() {
+            if !judged_only_address_or_trust {
+                return Err(refusal);
+            }
+            // Let the reactor report a close that already arrived, then
+            // look: a sender that left gets nothing taken.
+            tokio::task::yield_now().await;
+            if sender_gone.as_mut().now_or_never().is_some() {
+                return Err(refusal);
+            }
             return admit_once(
                 envelope,
                 require_peer_auth,
@@ -276,6 +291,20 @@ where
             )
             .await;
         }
+        let Some(span_end) = registry.rows_owed_until() else {
+            return Err(refusal);
+        };
+        if kept.is_none() {
+            kept = Some(registry.keep_connection());
+        }
+        tokio::select! {
+            biased;
+            _ = sender_gone.as_mut() => return Err(refusal),
+            () = wake.as_mut() => {}
+            () = tokio::time::sleep_until(span_end) => {}
+        }
+        wake.set(registry.rows_wake().notified());
+        wake.as_mut().enable();
     }
 }
 
@@ -327,12 +356,17 @@ where
 
     let owed = match rows_owed {
         Some(registry) => {
+            // One envelope per connection: anything the sender does on it
+            // from here on (it closes, or writes again) means it no longer
+            // waits for this envelope's answer.
+            let sender_gone = framed.next();
             admit_while_rows_are_owed(
                 registry,
                 &envelope,
                 require_peer_auth,
                 observed_tcp_source,
                 &resolve,
+                sender_gone,
             )
             .await
         }

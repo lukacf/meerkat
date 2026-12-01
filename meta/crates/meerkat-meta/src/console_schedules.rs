@@ -1149,16 +1149,19 @@ impl ConsoleScheduleToolGate {
     /// A receipt of a write that stated a target carries the target the
     /// schedule holds after it. The gate reads the schedule once, by the id
     /// the receipt names, and keeps the target only when that read holds the
-    /// schedule at the receipt's own revision and the schedule is one this
-    /// gate answers to the agent: not one it hides from the agent, and not
-    /// one of the schedules only the host or the Console reads. In every
-    /// other case the receipt is answered without the target: the id does
-    /// not parse, the schedule cannot be read, another write has moved it
-    /// past the receipt's revision (the target the receipt carries is then
-    /// not the one this read judged), or the agent's own read would not be
-    /// answered. So a write's answer shows no target the agent's read
-    /// withholds. Everything else the receipt says stays, since the agent
-    /// wrote the schedule and holds its id.
+    /// schedule at the receipt's own revision, every member the receipt's
+    /// target names is the stored target's (a target can change at an
+    /// unchanged revision, so the revision alone does not say so), and the
+    /// schedule is one this gate answers to the agent: not one it hides from
+    /// the agent, and not one of the schedules only the host or the Console
+    /// reads. In every other case the receipt is answered without the
+    /// target: the id does not parse, the schedule cannot be read, another
+    /// write has moved it past the receipt's revision or changed its target
+    /// (the target the receipt carries is then not the one this read
+    /// judged), or the agent's own read would not be answered. So a write's
+    /// answer shows no target the agent's read withholds. Everything else
+    /// the receipt says stays, since the agent wrote the schedule and holds
+    /// its id.
     ///
     /// An answer that is no receipt is left as it is: an error, and the
     /// whole schedule a call asked for by name, which a write answered
@@ -1209,11 +1212,46 @@ impl ConsoleScheduleToolGate {
         let at_the_receipts_revision = serde_json::to_value(schedule.revision)
             .ok()
             .is_some_and(|revision| receipt.get("revision") == Some(&revision));
+        // A target can change at an unchanged revision (the first session a
+        // schedule creates is bound into its target without a new revision),
+        // so the revision alone does not say that the receipt's target is
+        // the one this read holds: every member the receipt names must be
+        // the stored target's.
+        let names_the_stored_target = match (
+            receipt.get("target"),
+            serde_json::to_value(&schedule.target),
+        ) {
+            (Some(Value::Object(told)), Ok(Value::Object(stored))) => {
+                told.iter().all(|(name, told)| {
+                    stored
+                        .get(name)
+                        .is_some_and(|stored| is_the_stored_member(stored, told))
+                })
+            }
+            _ => false,
+        };
         at_the_receipts_revision
+            && names_the_stored_target
             && !is_console_schedule(&schedule)
             && !is_steward_schedule(&schedule)
             && !is_source_runner_schedule(&schedule)
             && !self.hides(&schedule, context).await
+    }
+}
+
+/// Whether `told`, a member of a receipt's target, is the member `stored`
+/// of the stored target: the same value, or the head a receipt cuts a long
+/// id to (its first characters, then `...`).
+fn is_the_stored_member(stored: &Value, told: &Value) -> bool {
+    if stored == told {
+        return true;
+    }
+    match (
+        stored.as_str(),
+        told.as_str().and_then(|told| told.strip_suffix("...")),
+    ) {
+        (Some(stored), Some(head)) => stored.len() > head.len() && stored.starts_with(head),
+        _ => false,
     }
 }
 
@@ -2164,6 +2202,90 @@ mod tests {
              its target: {stale}"
         );
         assert_eq!(stale["schedule_id"], json!(stored.schedule_id.to_string()));
+    }
+
+    /// A RECEIPT KEEPS ITS TARGET ONLY WHERE IT IS THE TARGET THE SCHEDULE
+    /// HOLDS. A schedule's target can change at an unchanged revision (the
+    /// first session a schedule creates is bound into its target that way),
+    /// so the revision alone does not say that the target a receipt carries
+    /// is the one the gate judged. The gate compares them: a receipt at the
+    /// schedule's own revision whose target names what the stored target
+    /// does not is answered without it, and one whose target is the stored
+    /// target's kind and ids keeps it.
+    #[tokio::test]
+    async fn a_receipt_keeps_its_target_only_where_it_is_the_target_the_schedule_holds() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let stored_target = json!({ "target_kind": "host_runnable", "runnable": "nightly-report" });
+        let stored = service
+            .create(create_request(
+                serde_json::from_value(stored_target.clone()).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let receipt = |target: Value| {
+            json!({
+                "schedule_id": stored.schedule_id.to_string(),
+                "phase": "active",
+                "revision": serde_json::to_value(stored.revision).unwrap(),
+                "changed": { "kind": "updated", "fields": ["target"] },
+                "next_occurrence_ordinal": 1,
+                "target": target,
+            })
+        };
+
+        // The stored target's own kind and ids: kept.
+        let same = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(stored_target.clone()),
+        )
+        .await;
+        assert_eq!(
+            same["target"], stored_target,
+            "a receipt that names the stored target keeps it: {same}"
+        );
+
+        // Another id under the same revision: not what the gate judged.
+        let other = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!({ "target_kind": "host_runnable", "runnable": "weekly-report" })),
+        )
+        .await;
+        assert!(
+            other.get("target").is_none(),
+            "a receipt whose target names another id than the stored target is answered \
+             without it: {other}"
+        );
+
+        // A member the stored target does not hold at all.
+        let more = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!({
+                "target_kind": "host_runnable",
+                "runnable": "nightly-report",
+                "session_id": "a session the stored target does not name",
+            })),
+        )
+        .await;
+        assert!(
+            more.get("target").is_none(),
+            "a receipt whose target names a member the stored target does not hold is \
+             answered without it: {more}"
+        );
+
+        // A target that is no object names nothing the gate can compare.
+        let shapeless = answered_through_the_gate(
+            &service,
+            &stored.schedule_id,
+            receipt(json!("nightly-report")),
+        )
+        .await;
+        assert!(
+            shapeless.get("target").is_none(),
+            "a receipt whose target is no object is answered without it: {shapeless}"
+        );
     }
 
     /// Agents' schedule tools leave the host's memory steward alone, as they

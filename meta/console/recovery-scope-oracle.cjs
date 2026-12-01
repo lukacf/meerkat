@@ -19,6 +19,18 @@ function assertScopeCancellation(value) {
     assert(page?.frames?.some(frame => JSON.stringify(frame.payload).includes(value.oldMarker)), "held bytes contain actual old owner history");
     if (page.latest_cursor) oldCursors.add(page.latest_cursor);
   }
+  // `held` is the list the scenario took immediately before the switch. A
+  // read of the old authority that came to be held after that is in the
+  // proxy's whole list only, and the switch has to cancel it as well: each
+  // of them needs a recorded cancellation. One the proxy released without
+  // it was delivered to the console, not cancelled. A read the console
+  // cancelled itself before the switch (a start it replaced) has its
+  // cancellation recorded too.
+  assert(Array.isArray(value.everyHeld), "the proxy's whole held list is recorded");
+  for (const read of value.everyHeld) {
+    if (read.scope !== value.oldScope) continue;
+    assert(Number.isFinite(read.abortedAt), "every held read of the old authority has a recorded cancellation");
+  }
   assert(value.replacementFrames.some(frame => JSON.stringify(frame.payload).includes(value.replacementMarker)));
   assert(!value.replacementFrames.some(frame => JSON.stringify(frame.payload).includes(value.oldMarker)));
   assert(value.transcript.includes(value.replacementMarker), "replacement authorized history is visible");
@@ -136,4 +148,12 @@ async function heldReadsBeforeSwitch({ held, phase, settle, wait }) {
   return reads;
 }
 
-module.exports = { assertScopeCancellation, heldReadsBeforeSwitch, heldReadsOfLastStart };
+// The held reads of `scope` that nobody has cancelled, from the scope proxy's
+// whole list (`held`) as it stands now. After an authority switch none of the
+// old scope's may be left: the list the scenario took before the switch does
+// not hold a read that came to be held after it was taken.
+function liveHeldReads({ held, scope }) {
+  return held.filter(item => item.observation.scope === scope && !Number.isFinite(item.observation.abortedAt));
+}
+
+module.exports = { assertScopeCancellation, heldReadsBeforeSwitch, heldReadsOfLastStart, liveHeldReads };

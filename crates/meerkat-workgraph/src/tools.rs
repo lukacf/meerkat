@@ -2687,6 +2687,10 @@ mod tests {
         let id = created["receipt"]["id"].clone();
 
         let lines = WarnLines::default();
+        // A second registered dispatcher makes a callsite's interest come
+        // from every dispatcher, so a warn line another thread reached
+        // first under no subscriber still reaches this one.
+        let _anchor = tracing::Dispatch::new(WarnLines::default());
         let subscriber = tracing::subscriber::set_default(lines.clone());
         probe.fail_with(Some(
             "item work-of-another in realm other-realm is not readable",

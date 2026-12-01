@@ -581,7 +581,8 @@ members and no target, with `targets_not_read` beside it:
 
 The item there names no `finish_by`, and that does not say the item has none:
 read the item with `workgraph_get`, and do not repeat the write. `cause` is
-that one word whatever made the read fail. A create and an update that sets or
+that one word whatever made the read fail; a reader takes the member's
+presence as the fact and reads past a `cause` it does not know. A create and an update that sets or
 clears the target answer the target from their own write and never answer
 this. A receipt reads no targets.
 

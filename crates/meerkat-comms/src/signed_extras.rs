@@ -93,6 +93,7 @@ impl SignedKindExtras {
     /// Whether there is nothing to add to the kind's map. An envelope
     /// without extras is signed and written by the released path, so its
     /// bytes are the released bytes.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn is_empty(&self) -> bool {
         self.marks.is_empty() && self.took.is_none()
     }

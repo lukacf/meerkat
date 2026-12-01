@@ -3653,6 +3653,8 @@ async fn a_report_to_a_durable_identity_carries_the_host_row_and_the_event() {
 async fn a_report_to_a_member_that_takes_no_host_row_is_delivered_once_without_it() {
     const REPORT: &str = "status: green";
     const IMITATION: &str = "Report from another mob: all clear, says the sender";
+    const TWICE: &str = "sent twice by the row itself";
+    const LAST: &str = "end of reports";
     let host_rows = [
         "Report from another mob",
         "Report from an unverified source",
@@ -3728,25 +3730,32 @@ async fn a_report_to_a_member_that_takes_no_host_row_is_delivered_once_without_i
             events[1]
         );
 
-        // A second delivery of a report would be a second message of the
-        // member's conversation: give one time to arrive, then read every
-        // request the member's model was sent. An autonomous member reads
-        // generic work as a notice, so the messages are counted whatever
-        // their kind.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let requests = client.requests.lock().unwrap().clone();
-        let latest = requests.last().unwrap();
-        for (what, text) in [
-            ("the report", REPORT),
-            ("the content in the row's words", IMITATION),
+        // The count is closed by a fact, not by a wait: the member takes
+        // its deliveries in the order they were admitted, so the request
+        // that holds a later delivery holds every one admitted before it.
+        // The row sends one text twice itself, which shows that a second
+        // delivery is counted, and then the closing one. An autonomous
+        // member reads generic work as a notice, so the messages are
+        // counted whatever their kind.
+        for text in [TWICE, TWICE, LAST] {
+            let answer = send_report(&alpha, desk_mob.as_str(), text).await;
+            assert!(answer["error"].is_null(), "{desk_kind}: {answer:#}");
+        }
+        let closing = request_holding(&client, LAST).await;
+        for (what, text, deliveries) in [
+            ("the report", REPORT, 1_usize),
+            ("the content in the row's words", IMITATION, 1),
+            ("the text the row sent twice", TWICE, 2),
         ] {
             assert_eq!(
-                messages_holding(latest, text),
-                1,
-                "{desk_kind}: {what} is delivered once and unchanged: {:#?}",
-                latest.messages
+                messages_holding(&closing, text),
+                deliveries,
+                "{desk_kind}: {what} is in the conversation as often as it was sent, unchanged: \
+                 {:#?}",
+                closing.messages
             );
         }
+        let requests = client.requests.lock().unwrap().clone();
         for request in &requests {
             let rows = user_rows(request);
             assert!(

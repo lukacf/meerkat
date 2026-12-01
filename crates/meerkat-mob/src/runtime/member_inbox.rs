@@ -168,16 +168,21 @@ pub struct MemberInboxInput {
 
 /// What one sender has with the member now, counted over the rows this
 /// answer shows.
+///
+/// Each count says how it was read: the number when its reading was made
+/// (the comms queue for `arriving`, the runtime's ledger for `waiting` and
+/// `running`), or why not. A count of a reading that was not made is never
+/// a number: nothing here says zero for what was not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MemberInboxSenderCounts {
     pub sender: MemberInboxSender,
     /// Items of this sender the comms queue holds now.
-    pub arriving: usize,
+    pub arriving: Observed<usize, MemberInboxUnread>,
     /// Admitted inputs of this sender that wait for a run.
-    pub waiting: usize,
+    pub waiting: Observed<usize, MemberInboxUnread>,
     /// Admitted inputs of this sender a run has taken.
-    pub running: usize,
+    pub running: Observed<usize, MemberInboxUnread>,
     /// How many of this sender's hand-offs the queue keeps a row of now: the
     /// sender's rows in [`MemberInboxRead::delivered`], at most the queue's
     /// bound for one sender and none once the queue keeps nothing of the
@@ -226,7 +231,10 @@ pub struct MemberInboxRead {
     /// Counts per sender the caller is shown, ordered by sender. A sender the
     /// caller is not shown has no entry, and no entry counts its items. For
     /// a caller who is not entitled to every member only a sender with an
-    /// item queued, waiting or running has an entry.
+    /// item queued, waiting or running has an entry. The list names the
+    /// senders seen in the parts that were read: a sender whose items are
+    /// all in a part that was not read has no entry, and that part says
+    /// that it was not read.
     pub senders: Vec<MemberInboxSenderCounts>,
 }
 
@@ -558,6 +566,13 @@ fn join_inbox(
     // rows are: hidden from a caller not entitled to every member, and with
     // the cause where the queue could not be read.
     let queue_unread = queue.as_ref().err().copied();
+    let ledger_unread = ledger.as_ref().err().copied();
+    // A count of a reading that was not made is that reading's cause, never
+    // a number.
+    let counted = |unread: Option<MemberInboxUnread>, count: usize| match unread {
+        Some(cause) => Observed::NotObserved { cause },
+        None => Observed::Observed { value: count },
+    };
     let delivered_kept = |kept: usize| {
         if !sight.entitled_to_all {
             Observed::Hidden
@@ -619,9 +634,9 @@ fn join_inbox(
             .into_iter()
             .map(|(sender, tally)| MemberInboxSenderCounts {
                 sender,
-                arriving: tally.arriving,
-                waiting: tally.waiting,
-                running: tally.running,
+                arriving: counted(queue_unread, tally.arriving),
+                waiting: counted(ledger_unread, tally.waiting),
+                running: counted(ledger_unread, tally.running),
                 delivered_kept: delivered_kept(tally.delivered_kept),
             })
             .collect(),
@@ -933,6 +948,108 @@ mod tests {
         )
     }
 
+    /// A count whose reading was made.
+    fn counted(value: usize) -> Observed<usize, MemberInboxUnread> {
+        Observed::Observed { value }
+    }
+
+    /// A count of a reading that was not made says so with that reading's
+    /// cause and is never a number: with the queue unread, a sender's
+    /// waiting input is counted and its queued count reads unread; with the
+    /// ledger unread, its queued item is counted and its waiting and running
+    /// counts read unread.
+    #[test]
+    fn a_senders_count_of_a_part_that_was_not_read_is_not_a_number() {
+        let seen_peer = PeerId(uuid::Uuid::new_v4());
+        let kept_peer = PeerId(uuid::Uuid::new_v4());
+        let sight = two_sender_sight(seen_peer, kept_peer, true);
+        let seen = MemberInboxSender::Member(AgentIdentity::from("seen"));
+        let receiver = AgentIdentity::from("receiver");
+        let unread = |cause| Observed::<usize, MemberInboxUnread>::NotObserved { cause };
+
+        // The queue could not be read; the ledger holds one waiting input.
+        let ledger = LedgerRows {
+            running: Vec::new(),
+            waiting: vec![input_row(
+                InputId(uuid::Uuid::new_v4()),
+                InputLifecycleState::Queued,
+                peer_origin(seen_peer),
+                1,
+            )],
+            ended: Vec::new(),
+        };
+        let without_queue = join_inbox(
+            &receiver,
+            &sight,
+            Err(MemberInboxUnread::CommsReadFailed),
+            Ok(ledger),
+            2,
+            SenderCounts::new(),
+        );
+        assert_eq!(
+            without_queue.arriving,
+            Observed::NotObserved {
+                cause: MemberInboxUnread::CommsReadFailed
+            }
+        );
+        let [counts] = without_queue.senders.as_slice() else {
+            panic!("one sender is named: {:?}", without_queue.senders);
+        };
+        assert_eq!(counts.sender, seen);
+        assert_eq!(
+            counts.arriving,
+            unread(MemberInboxUnread::CommsReadFailed),
+            "the queue was not read: its count is not zero"
+        );
+        assert_eq!(counts.waiting, counted(1));
+        assert_eq!(counts.running, counted(0));
+        assert_eq!(
+            counts.delivered_kept,
+            unread(MemberInboxUnread::CommsReadFailed)
+        );
+
+        // The ledger could not be read; the queue holds one item.
+        let mut tally = SenderCounts::new();
+        count_for(&mut tally, &seen).arriving = 1;
+        let queue = ShownQueue {
+            arriving: vec![MemberInboxArriving {
+                interaction_id: None,
+                sender: seen.clone(),
+                kind: PeerIngressKind::Message,
+                class: PeerInputClass::ActionableMessage,
+                enqueued_at: None,
+            }],
+            delivered: Vec::new(),
+            sender_by_input: BTreeMap::new(),
+        };
+        let without_ledger = join_inbox(
+            &receiver,
+            &sight,
+            Ok(queue),
+            Err(MemberInboxUnread::RuntimeReadFailed),
+            2,
+            tally,
+        );
+        assert_eq!(
+            without_ledger.waiting,
+            Observed::NotObserved {
+                cause: MemberInboxUnread::RuntimeReadFailed
+            }
+        );
+        let [counts] = without_ledger.senders.as_slice() else {
+            panic!("one sender is named: {:?}", without_ledger.senders);
+        };
+        assert_eq!(counts.sender, seen);
+        assert_eq!(counts.arriving, counted(1));
+        assert_eq!(
+            counts.waiting,
+            unread(MemberInboxUnread::RuntimeReadFailed),
+            "the ledger was not read: its counts are not zero"
+        );
+        assert_eq!(counts.running, unread(MemberInboxUnread::RuntimeReadFailed));
+        assert_eq!(counts.delivered_kept, counted(0));
+    }
+
     /// A caller who is not entitled to every member gets the same answer,
     /// byte for byte, whatever the senders it is not shown did: one of them
     /// sending more than every bound, three hundred of them handing off
@@ -1085,12 +1202,17 @@ mod tests {
                 .iter()
                 .map(|counts| (
                     counts.sender.clone(),
-                    counts.arriving,
-                    counts.waiting,
-                    counts.running
+                    counts.arriving.clone(),
+                    counts.waiting.clone(),
+                    counts.running.clone()
                 ))
                 .collect::<Vec<_>>(),
-            vec![(MemberInboxSender::Member(seen.clone()), 0, 1, 0)]
+            vec![(
+                MemberInboxSender::Member(seen.clone()),
+                counted(0),
+                counted(1),
+                counted(0)
+            )]
         );
         assert!(
             quiet
@@ -1300,11 +1422,21 @@ mod tests {
         let senders: Vec<_> = busy_answer
             .senders
             .iter()
-            .map(|counts| (counts.sender.clone(), counts.waiting, counts.running))
+            .map(|counts| {
+                (
+                    counts.sender.clone(),
+                    counts.waiting.clone(),
+                    counts.running.clone(),
+                )
+            })
             .collect();
         assert_eq!(
             senders,
-            vec![(MemberInboxSender::Member(seen.clone()), 1, 0)],
+            vec![(
+                MemberInboxSender::Member(seen.clone()),
+                counted(1),
+                counted(0)
+            )],
             "the seen sender's count alone"
         );
         assert_eq!(

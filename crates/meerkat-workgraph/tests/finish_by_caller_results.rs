@@ -25,8 +25,8 @@ use meerkat_workgraph::{
     AttentionListRequest, ClaimWorkItemRequest, CreateWorkItemRequest, CreateWorkItemWithTargets,
     GoalCreateWithTargets, MemoryWorkGraphStore, ReadyWorkFilter, WorkAdmissionKey,
     WorkAdmissionOutcome, WorkGraphError, WorkGraphEventKind, WorkGraphService, WorkGraphStore,
-    WorkGraphToolErrorCode, WorkItemFilter, WorkItemId, WorkItemView, WorkOwner, WorkOwnerKey,
-    WorkStatus, handle_unscoped_workgraph_tools_call,
+    WorkGraphToolErrorCode, WorkItem, WorkItemFilter, WorkItemId, WorkItemView, WorkOwner,
+    WorkOwnerKey, WorkStatus, handle_unscoped_workgraph_tools_call,
 };
 use serde_json::{Value, json};
 
@@ -543,4 +543,68 @@ async fn memory_a_future_target_is_claimable_now_and_gating_dates_still_gate() {
 async fn sqlite_a_future_target_is_claimable_now_and_gating_dates_still_gate() {
     let (_directory, store) = sqlite_store();
     a_future_target_is_claimable_now_and_gating_dates_still_gate(store).await;
+}
+
+// ---- a client of the last release against this release
+
+/// A client of the last release reads an answer of this release through the
+/// released item type. It reads past the target and loses nothing else:
+/// what it read, written back, is the answer without the target.
+///
+/// The answer is printed as it was sent (the line that starts with
+/// `ANSWER`), so that the released reader of another language can be run
+/// against the same bytes.
+#[tokio::test]
+async fn a_client_of_the_last_release_reads_past_the_target_and_loses_nothing_else() {
+    let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()));
+    let created = handle_unscoped_workgraph_tools_call(
+        &service,
+        "workgraph_create",
+        &json!({
+            "title": "Read by an older client",
+            "description": "Every optional member is set.",
+            "priority": "high",
+            "labels": ["release", "docs"],
+            "due_at": "2001-01-01T00:00:00Z",
+            "not_before": "2001-01-02T00:00:00Z",
+            "snoozed_until": "2001-01-03T00:00:00Z",
+            "external_refs": [{"kind": "tracker", "id": "T-1", "url": "https://tracker.example/T-1"}],
+            "evidence_refs": [{"kind": "note", "id": "note-1", "summary": "seen"}],
+            "finish_by": FINISH,
+        }),
+    )
+    .await
+    .expect("create");
+    let claimed = handle_unscoped_workgraph_tools_call(
+        &service,
+        "workgraph_claim",
+        &json!({
+            "id": created["item"]["id"],
+            "expected_revision": created["item"]["revision"],
+            "owner": WorkOwner::new(WorkOwnerKey::agent("claimant").expect("key")),
+            "lease_seconds": 600,
+        }),
+    )
+    .await
+    .expect("claim");
+    let answer = claimed["item"].clone();
+    assert_eq!(answer["finish_by"], FINISH);
+    assert_eq!(answer["status"], "in_progress");
+    println!("ANSWER {answer}");
+
+    let read_by_that_client: WorkItem =
+        serde_json::from_value(answer.clone()).expect("the released item type reads the answer");
+    let mut without_the_target = answer;
+    assert!(
+        without_the_target
+            .as_object_mut()
+            .expect("an object")
+            .remove("finish_by")
+            .is_some()
+    );
+    assert_eq!(
+        serde_json::to_value(&read_by_that_client).expect("written back"),
+        without_the_target,
+        "nothing but the target is lost"
+    );
 }

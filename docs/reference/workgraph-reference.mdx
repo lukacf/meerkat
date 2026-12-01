@@ -153,6 +153,18 @@ A `WorkGraphStore` keeps targets by overriding the trait's provided methods
 `update_item_with_targets_cas`). A store that does not reads no target and
 refuses one.
 
+#### SDKs
+
+In Core's Python and TypeScript SDKs `WorkItem` is the released type, and the
+clients' WorkGraph readers answer it as before, without the target.
+`WorkItemView` is generated beside it with its reader
+(`WorkItemView.from_wire`, `parseWorkItemView`) for code that reads an item's
+JSON itself: it holds every member of `WorkItem` and `finish_by`. A client of
+an earlier release reads an answer that carries the target and ignores it.
+
+The Meta SDKs carry the target on their own `WorkGraphItem` (`finish_by`,
+`finishBy`) and take it on create, goal create and update.
+
 ## Statuses
 
 | Status | Meaning |

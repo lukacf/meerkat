@@ -199,6 +199,12 @@ async fn settled(
 /// A caller entitled to every member reads the history as the queue and the
 /// ledger hold it.
 ///
+/// A viewer whose sight the host states reads as the caller does. In the
+/// last scene the hidden sender keeps sending while the viewer reads, and
+/// the runtime's ledger is read before and after each of the viewer's
+/// reads: a read that an input of that sender waited or ran through is the
+/// viewer's answer from before that sender sent.
+///
 /// This row does not reach the queue's bound on how many senders it keeps
 /// delivered rows of: its crowd is smaller than that bound, so the queue
 /// keeps rows of every sender here. Two rows do cross it: the join's own
@@ -490,6 +496,80 @@ async fn a_member_inbox_read_shows_a_caller_its_visible_senders_and_nothing_of_a
         masked(&kept, hidden_from_viewer),
         masked(&nobody, absent_for_viewer)
     );
+
+    // A hidden sender's request, held unrun while the viewer reads, read
+    // through the entry itself. The kept sender keeps sending to the
+    // receiver while the viewer reads again and again, and the runtime's
+    // own ledger says, before and after each of the viewer's reads, which
+    // of the kept sender's inputs wait or run. A read that one such input
+    // waited or ran through (it is there before the read and still there
+    // after it) is the viewer's answer with that request held: it is its
+    // answer from before that sender sent, by value and by its text.
+    let kept_peer = handle
+        .get_member(&kept)
+        .await
+        .unwrap()
+        .expect("the kept sender is in the roster")
+        .peer_id()
+        .expect("the kept sender has a comms peer id");
+    let kept_backlog = || async {
+        use meerkat_runtime::SessionServiceRuntimeExt as _;
+        let read = service
+            .runtime_adapter
+            .list_session_inputs(&receiver_session, 0)
+            .await
+            .expect("the runtime lists the receiver's inputs");
+        read.waiting
+            .iter()
+            .chain(&read.running)
+            .filter(|row| {
+                row.origin_peer_id()
+                    .and_then(|peer| peer.parse::<uuid::Uuid>().ok())
+                    == Some(kept_peer.0)
+            })
+            .map(|row| row.input_id.0)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let enough = std::cell::Cell::new(false);
+    let sending = async {
+        while !enough.get() {
+            send_request(&service, &handle, ("l-2", &kept_session), "w-1").await;
+        }
+    };
+    let reading = async {
+        let mut held = None;
+        for _ in 0..10_000 {
+            let before_the_read = kept_backlog().await;
+            let answer = handle
+                .member_inbox_seen_by(&HostSight::KeptHidden, &receiver, 16)
+                .await
+                .expect("the viewer reads the receiver's inbox");
+            let after_the_read = kept_backlog().await;
+            if before_the_read
+                .intersection(&after_the_read)
+                .next()
+                .is_some()
+            {
+                held = Some(answer);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        enough.set(true);
+        held
+    };
+    let ((), held) = tokio::time::timeout(std::time::Duration::from_mins(2), async {
+        tokio::join!(sending, reading)
+    })
+    .await
+    .expect("the scene ends within 120 s");
+    let held =
+        held.expect("an input of the kept sender waited or ran through one of the viewer's reads");
+    assert_eq!(
+        held, before,
+        "a hidden sender's request held unrun changes nothing the viewer is shown"
+    );
+    assert_eq!(format!("{held:?}"), format!("{before:?}"));
 }
 
 /// A host's own sight for a viewer that is no member of the mob.

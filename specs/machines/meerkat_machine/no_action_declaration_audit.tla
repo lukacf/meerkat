@@ -33,11 +33,19 @@
 \* update line writes the reason (a count by script over the model's update
 \* lines), this audit drives 12. The other 30 are not driven and this audit
 \* says nothing of them: the conversation run's starts from the two phases
-\* not driven, the immediate-append starts and their terminals, the callback
-\* terminal, the extraction terminals, the turn's own failure, cancel, limit
-\* and budget terminals, the stop-gap suspension, the bindings from Idle,
-\* and the recovery of a completion result, which clears a standing reason
-\* when a recovered outcome is given. Properties:
+\* not driven (StartConversationRunIdleWithBinding,
+\* StartConversationRunAttached); the three StartImmediateAppend arms and
+\* the two PrimitiveAppliedImmediate terminals; CallbackPendingCompleted;
+\* the three extraction terminals (ExtractionValidationPassed,
+\* ExtractionValidationFailedExhausted, ExtractionFailedTerminal); the
+\* turn's own failures and limits (RecoverableFailure, FatalFailure,
+\* TurnLimitReached, BudgetExhausted, TimeBudgetExceeded); its cancels
+\* (CancelNow, CancellationObserved, ForceCancelNoRun); the terminal's
+\* acknowledgement (AcknowledgeTerminal); the two SuspendRunForStopFenceGap
+\* arms; the bindings from Idle (PrepareIdle,
+\* PrepareIdleRetainingUnsettledCompletion); and the six phase forms of
+\* RecoverRuntimeCompletionResultCorrelation, which clears a standing
+\* reason when a recovered outcome is given. Properties:
 \*
 \*   every generated invariant of ci.cfg (kept), among them
 \*     no_action_reason_stands_only_at_a_round_end: a reason stands only

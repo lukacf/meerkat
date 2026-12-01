@@ -18234,6 +18234,16 @@ enum CliScheduledSessionUnready {
     NotStored,
     /// The session is stored and this host cannot make it live.
     NotResumable { detail: String },
+    /// Another runtime owner serves the session: another process on the
+    /// realm, or another runtime of this one. The realm's hosting claim says
+    /// so, and this host builds no second live copy.
+    ServedElsewhere,
+    /// Whether another process serves the session cannot be told: the
+    /// realm's store has no hosting claims. Nothing is built.
+    NoHostingClaims,
+    /// The session cannot be readied now and may be later: the delivery
+    /// stays owed and is driven again.
+    NotNow { detail: String },
     /// Readying it failed in another way.
     Failed(meerkat::ScheduleDomainError),
 }
@@ -18248,8 +18258,11 @@ impl From<meerkat::ScheduleDomainError> for CliScheduledSessionUnready {
 #[cfg(feature = "session-store")]
 impl CliScheduledSessionUnready {
     /// What a fired occurrence ends as: a session that is not stored is a
-    /// missing target, a stored session this host cannot make live is a
-    /// target it could not materialize, each with the reason in words.
+    /// missing target; a stored session this host does not make live (it
+    /// cannot, another runtime owner serves it, or the realm's store cannot
+    /// say whether one does) is a target it could not materialize, each with
+    /// the reason in words. A session that cannot be readied now leaves the
+    /// occurrence owed: the driver leaves it reclaimable and drives it again.
     fn into_delivery(
         self,
         session_id: &SessionId,
@@ -18265,6 +18278,21 @@ impl CliScheduledSessionUnready {
                 detail,
                 meerkat::DeliveryFailureReason::TargetMaterializationFailed,
             ),
+            Self::ServedElsewhere => (
+                format!(
+                    "session {session_id} is served by another runtime owner on this realm: this host makes no second live copy of it for a scheduled delivery"
+                ),
+                meerkat::DeliveryFailureReason::TargetMaterializationFailed,
+            ),
+            Self::NoHostingClaims => (
+                format!(
+                    "the realm's store has no session hosting claims, so this host cannot tell whether another process serves session {session_id}: it is not made live for a scheduled delivery"
+                ),
+                meerkat::DeliveryFailureReason::TargetMaterializationFailed,
+            ),
+            Self::NotNow { detail } => {
+                return Err(meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail });
+            }
             Self::Failed(error) => return Err(error),
         };
         Ok(meerkat::surface::immediate_delivery_failure(
@@ -18358,6 +18386,42 @@ impl CliScheduleSessionHost {
         Ok(())
     }
 
+    /// Take the realm's hosting claim for a stored session this host is
+    /// about to make live. A store with OS-locked claims answers who serves
+    /// the session across processes; a process-local store has no other
+    /// process. A store with no claims cannot say, and the session is then
+    /// not built. A claim that cannot be taken for a reason other than
+    /// another holder clears on its own: the delivery stays owed.
+    fn claim_session_for_resume(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<meerkat_core::session_hosting::HostingClaim, CliScheduledSessionUnready> {
+        use meerkat_core::session_hosting::{HostingCapability, HostingRefused};
+        let hosting = self
+            .service
+            .hosting_authority()
+            .map_err(|error| meerkat::ScheduleDomainError::Internal(error.to_string()))?;
+        match hosting.capability() {
+            HostingCapability::OsLock(_) | HostingCapability::ProcessLocal => {}
+            HostingCapability::None => return Err(CliScheduledSessionUnready::NoHostingClaims),
+        }
+        match hosting.grant(session_id) {
+            Ok(claim) => Ok(claim),
+            Err(HostingRefused::ServedElsewhere(_)) => {
+                Err(CliScheduledSessionUnready::ServedElsewhere)
+            }
+            // The local cause names paths and stays in the log.
+            Err(HostingRefused::Unavailable(unavailable)) => {
+                tracing::warn!(%session_id, reason = %unavailable.reason, "hosting claim unavailable for a scheduled delivery");
+                Err(CliScheduledSessionUnready::NotNow {
+                    detail: format!(
+                        "session {session_id} cannot be hosted now: its hosting claim is unavailable on this realm"
+                    ),
+                })
+            }
+        }
+    }
+
     /// Make a session that is only stored live in this surface's service,
     /// by the steps `rkat resume` takes, because a delivery is due for it:
     /// its committed record is loaded, its build is recovered from its own
@@ -18372,6 +18436,11 @@ impl CliScheduleSessionHost {
         &self,
         session_id: &SessionId,
     ) -> Result<(), CliScheduledSessionUnready> {
+        // Before anything is loaded or built: the realm's hosting claim for
+        // the session, the one fact every process on the realm can read about
+        // who serves it. It is held until the session is live here, and the
+        // session's own registration then shares it.
+        let _hosting_claim = self.claim_session_for_resume(session_id)?;
         let session = self
             .service
             .load_committed_session_tolerating_tail(session_id)

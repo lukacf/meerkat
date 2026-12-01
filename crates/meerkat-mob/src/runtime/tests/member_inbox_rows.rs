@@ -161,7 +161,7 @@ async fn settled(
     sender: meerkat_core::comms::PeerId,
 ) {
     use meerkat_runtime::SessionServiceRuntimeExt as _;
-    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+    tokio::time::timeout(std::time::Duration::from_mins(2), async {
         let mut quiet = 0;
         while quiet < 3 {
             let read = service

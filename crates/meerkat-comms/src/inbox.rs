@@ -838,7 +838,7 @@ impl ClassifiedInboxQueue {
                 self.delivered.without_sender(),
                 self.delivered.lifecycle(),
                 self.delivered.by_sender(),
-                self.delivered.from_uncounted_senders(),
+                self.delivered.uncounted_handoffs(),
             )
     }
 

@@ -156,7 +156,8 @@ impl DeliveredRecord {
             .collect()
     }
 
-    pub(super) const fn from_uncounted_senders(&self) -> u64 {
+    /// How many hand-offs were of senders outside the queue's trust.
+    pub(super) const fn uncounted_handoffs(&self) -> u64 {
         self.from_uncounted_senders
     }
 }
@@ -320,7 +321,7 @@ mod tests {
             PEER_INGRESS_RECENT_DELIVERED_CAPACITY
         );
         assert_eq!(
-            record.from_uncounted_senders(),
+            record.uncounted_handoffs(),
             PEER_INGRESS_RECENT_DELIVERED_CAPACITY as u64 + 5
         );
     }

@@ -283,43 +283,59 @@ impl SenderSight {
         }
     }
 
-    /// The sender of a ledger row, when the caller is shown the row:
-    /// `Some(None)` is a row shown without a sender.
-    fn input_sender(
+    /// Whether the caller is shown a ledger row, and its sender where one is
+    /// known.
+    fn input_sight(
         &self,
         row: &SessionInputRow,
         sender_by_input: &BTreeMap<uuid::Uuid, MemberInboxSender>,
-    ) -> Option<Option<MemberInboxSender>> {
+    ) -> InputSight {
+        // A row whose sender is not known is shown, without one, only to a
+        // caller entitled to every member.
+        let without_sender = if self.entitled_to_all {
+            InputSight::Shown(None)
+        } else {
+            InputSight::LeftOut
+        };
         match row.origin.as_ref() {
             Some(InputOrigin::Peer {
                 peer_id,
                 display_identity,
                 ..
             }) => match peer_id.parse::<uuid::Uuid>() {
-                // A peer the caller is not shown: the row is left out.
-                Ok(peer_id) => Some(Some(self.peer(PeerId(peer_id), display_identity.clone())?)),
+                Ok(peer_id) => match self.peer(PeerId(peer_id), display_identity.clone()) {
+                    Some(sender) => InputSight::Shown(Some(sender)),
+                    // A peer the caller is not shown: the row is left out.
+                    None => InputSight::LeftOut,
+                },
                 // A peer id the ledger holds in a form this read cannot
-                // name: shown to a caller entitled to all.
-                Err(_) if self.entitled_to_all => Some(None),
-                Err(_) => None,
+                // name.
+                Err(_) => without_sender,
             },
             // An input no peer sent: an operator's, a flow step, an external
             // event, the system's own, and an origin this read does not
             // know. Who or what it comes from is nobody the audience was
             // asked about, so it is shown only to a caller entitled to every
             // member.
-            Some(_) if self.entitled_to_all => Some(Some(MemberInboxSender::NoPeer)),
-            Some(_) => None,
+            Some(_) if self.entitled_to_all => InputSight::Shown(Some(MemberInboxSender::NoPeer)),
+            Some(_) => InputSight::LeftOut,
             // The ledger no longer holds the origin: the queue's delivered
             // row of the same input says who sent it, where the caller is
             // shown that row.
             None => match sender_by_input.get(&row.input_id.0) {
-                Some(sender) => Some(Some(sender.clone())),
-                None if self.entitled_to_all => Some(None),
-                None => None,
+                Some(sender) => InputSight::Shown(Some(sender.clone())),
+                None => without_sender,
             },
         }
     }
+}
+
+/// Whether a caller is shown a ledger row.
+enum InputSight {
+    /// The row is left out of the caller's answer.
+    LeftOut,
+    /// The row is shown, with its sender where one is known.
+    Shown(Option<MemberInboxSender>),
 }
 
 /// One sender's counts while an answer is put together.
@@ -461,7 +477,9 @@ fn shown_inputs(
     let shown = |rows: Vec<SessionInputRow>| -> Vec<MemberInboxInput> {
         rows.into_iter()
             .filter_map(|row| {
-                let sender = sight.input_sender(&row, sender_by_input)?;
+                let InputSight::Shown(sender) = sight.input_sight(&row, sender_by_input) else {
+                    return None;
+                };
                 Some(MemberInboxInput {
                     input_id: row.input_id,
                     sender,

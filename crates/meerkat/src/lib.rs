@@ -414,6 +414,12 @@ pub use meerkat_workgraph::{
     workgraph_platform_capability_manifest, workgraph_rest_path_catalog,
     workgraph_rest_request_response_schema, workgraph_tools_list,
 };
+// A work item's targets, carried beside the released item and request types.
+pub use meerkat_workgraph::{
+    CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
+    UpdateWorkItemWithTargets, WorkFinishByUpdate, WorkGoalView, WorkGraphItemViewsResponse,
+    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
+};
 pub use meerkat_workgraph::{
     WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
 };

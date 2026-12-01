@@ -31,6 +31,7 @@ mod rest_contract;
 mod service;
 mod store;
 mod surface;
+mod targets;
 mod tool_surface;
 mod tools;
 mod types;
@@ -64,6 +65,11 @@ pub use store::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{SqliteWorkGraphStore, WORKGRAPH_DOMAIN, prepare_pre_0_8_10_workgraph_attention};
 pub use surface::wire_workgraph_tools;
+pub use targets::{
+    CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
+    UpdateWorkItemWithTargets, WorkFinishByUpdate, WorkGoalView, WorkGraphItemViewsResponse,
+    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
+};
 pub use tool_surface::{
     WORKGRAPH_ATTENTION_DISPATCH_CONTEXT_KEY, WorkGraphToolSurface,
     validate_workgraph_attention_projection_current, workgraph_attention_continuation_key,

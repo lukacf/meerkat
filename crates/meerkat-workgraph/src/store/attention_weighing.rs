@@ -2012,7 +2012,10 @@ fn decide_in(
 /// `None` says that no cause of the record holds a turn: no turn is owed,
 /// the owed start would be taken, or the machine refuses it for a reason
 /// that is not the record's own cause. It never says that a turn will
-/// start.
+/// start. A binding that is not active is answered `None` whatever its
+/// record owes, as the start entry answers that it is not active: a
+/// paused binding that owes a link past the limit is shown no held turn
+/// until it is resumed.
 fn owed_turn_held_if_carried(
     scene: &WeighingScene,
 ) -> Result<Option<AttentionTurnNotStartedCause>, WorkGraphError> {
@@ -25296,12 +25299,13 @@ pub(super) mod tests {
         super::owed_turn_held_if_carried(&scene).expect("what the read is shown")
     }
 
-    /// What a read of the binding's record is shown of a held turn, on
-    /// either store, from what the store holds now.
-    async fn shown_held(
+    /// What a read takes from either store for a binding's record: the
+    /// binding, its item and its row as the store holds them now, and the
+    /// ledger's epoch.
+    async fn read_now(
         kept: &Kept,
         binding: &WorkAttentionBinding,
-    ) -> Option<AttentionTurnNotStartedCause> {
+    ) -> (WorkAttentionBinding, WorkItem, AttentionLedgerRow, u64) {
         let binding = kept.binding_now(binding).await;
         let item = kept
             .service()
@@ -25315,6 +25319,16 @@ pub(super) mod tests {
                 store.attention_ledger_head().await.expect("the head").epoch
             }
         };
+        (binding, item, row, ledger_epoch)
+    }
+
+    /// What a read of the binding's record is shown of a held turn, on
+    /// either store, from what the store holds now.
+    async fn shown_held(
+        kept: &Kept,
+        binding: &WorkAttentionBinding,
+    ) -> Option<AttentionTurnNotStartedCause> {
+        let (binding, item, row, ledger_epoch) = read_now(kept, binding).await;
         shown_of(&binding, &item, &row, ledger_epoch)
     }
 
@@ -25382,10 +25396,13 @@ pub(super) mod tests {
             }
 
             // The write of the last link's turn owes the link past the limit.
+            // Only the question itself is captured: what the store's own
+            // reads log is no line of the question.
             let held = kept.row(&second).await;
+            let (binding, item_now, row, ledger_epoch) = read_now(&kept, &second).await;
             let lines = CapturedLines::default();
             let capturing = tracing::subscriber::set_default(lines.clone());
-            let shown = shown_held(&kept, &second).await;
+            let shown = shown_of(&binding, &item_now, &row, ledger_epoch);
             drop(capturing);
             assert_eq!(
                 shown,
@@ -25394,9 +25411,9 @@ pub(super) mod tests {
                 kept.name()
             );
             assert_eq!(
-                lines.with("reached its limit"),
+                lines.with(""),
                 Vec::<String>::new(),
-                "{}: the read leaves no line of a start in the log",
+                "{}: the question leaves no line at all in the log",
                 kept.name()
             );
             assert_eq!(
@@ -25562,6 +25579,52 @@ pub(super) mod tests {
                 kept.name()
             );
             assert_eq!(kept.row(&second).await, bound);
+        }
+    }
+
+    /// A PAUSED BINDING THAT OWES PAST THE LIMIT IS SHOWN NO HELD TURN.
+    /// What a read is shown is the start entry's answer, and for a binding
+    /// that is not active the start entry answers that, whatever the
+    /// record owes: the record keeps its owed link through the pause and
+    /// the read is shown none. Resumed, the same record is shown the held
+    /// turn again.
+    #[tokio::test]
+    async fn attention_exchange_read_of_a_paused_binding_is_shown_no_held_turn_until_resumed() {
+        for kept in Kept::both().await {
+            let (item, _first, second) = chain_to_the_limit(&kept, "a held turn and a pause").await;
+            assert_eq!(shown_held(&kept, &second).await, Some(held_cause()));
+            let second = paused(&kept, &second).await;
+            assert_eq!(
+                depths(&kept, &second).await,
+                (0, ATTENTION_EXCHANGE_START_LIMIT + 1),
+                "{}: paused, the record owes the link it owed",
+                kept.name()
+            );
+            assert_eq!(
+                decided(&kept, &second, &item).await,
+                AttentionTurnStartDecision::NotActive,
+                "{}: the start entry answers that the binding is not active",
+                kept.name()
+            );
+            assert_eq!(
+                shown_held(&kept, &second).await,
+                None,
+                "{}: paused, no held turn is shown",
+                kept.name()
+            );
+            let second = resumed(&kept, &second).await;
+            assert_eq!(
+                shown_held(&kept, &second).await,
+                Some(held_cause()),
+                "{}: resumed, the held turn is shown again",
+                kept.name()
+            );
+            assert_eq!(
+                decided(&kept, &second, &item).await,
+                held_past_the_limit(),
+                "{}: and the start entry answers the same cause",
+                kept.name()
+            );
         }
     }
 

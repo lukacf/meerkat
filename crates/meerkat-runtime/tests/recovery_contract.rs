@@ -8753,6 +8753,87 @@ async fn a_host_settle_ends_a_held_kept_run_without_running_it() {
     );
 }
 
+/// What is read of a recycle asked for beside a kept run, and again once the
+/// run was settled.
+#[derive(Debug, PartialEq, Eq)]
+struct RecycleAroundTheSettle {
+    /// Whether the recycle beside the kept run was refused with a text that
+    /// names the cause and the run.
+    refused_naming_the_run: bool,
+    /// Whether the settle answered that it settled the kept run.
+    settled_the_kept_run: bool,
+    /// The run the registration keeps resumable after the settle.
+    marked_run: Option<RunId>,
+    /// The inputs the recycle asked for after the settle carried over, when
+    /// it was taken.
+    carried_over: Option<usize>,
+    /// How the kept run's input ended.
+    input: Option<(InputLifecycleState, Option<InputTerminalOutcome>)>,
+    /// Whether the executor was asked to run nothing.
+    nothing_ran: bool,
+}
+
+/// A recycle asked for beside a kept run is refused, and its text names the
+/// run and three ways on; this row takes the settle. Once the host's settle
+/// has ended the kept run, the recycle asked for again is taken. The run's
+/// input ended with the settle (`Abandoned { Cancelled }`), so the recycle
+/// carries nothing over and nothing of the run runs.
+#[tokio::test]
+async fn a_recycle_refused_beside_a_kept_run_is_taken_once_the_run_is_settled() {
+    let store = Arc::new(InMemoryRuntimeStore::new());
+    let (session_id, run_id, input) = a_kept_run(&store, InputLifecycleState::Staged).await;
+    let runtime_id = LogicalRuntimeId::for_session(&session_id);
+    let (machine, executor) = a_runtime_held_for_recovery(&store, &session_id, &run_id).await;
+
+    let beside_the_kept_run =
+        meerkat_runtime::RuntimeControlPlane::recycle(machine.as_ref(), &runtime_id).await;
+    let refused_naming_the_run = match &beside_the_kept_run {
+        Err(meerkat_runtime::RuntimeControlPlaneError::Internal(text)) => {
+            text.contains("is marked resumable") && text.contains(&run_id.to_string())
+        }
+        _ => false,
+    };
+    let settled = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        machine.settle_retained_run(&session_id),
+    )
+    .await
+    .expect("the settle answers once the run's input has ended")
+    .expect("the settle is accepted");
+    let settled_the_kept_run = matches!(
+        &settled,
+        meerkat_runtime::RetainedRunSettlement::Settled { run_id: settled_run, .. }
+            if *settled_run == run_id
+    );
+    let marked_run = machine.resumable_run_id(&session_id).await;
+    let after_the_settle =
+        meerkat_runtime::RuntimeControlPlane::recycle(machine.as_ref(), &runtime_id).await;
+    assert_eq!(
+        RecycleAroundTheSettle {
+            refused_naming_the_run,
+            settled_the_kept_run,
+            marked_run,
+            carried_over: after_the_settle
+                .as_ref()
+                .ok()
+                .map(|report| report.inputs_transferred),
+            input: stored_terminal(&store, &runtime_id, input.id()).await,
+            nothing_ran: executor.runs.applied().is_empty(),
+        },
+        RecycleAroundTheSettle {
+            refused_naming_the_run: true,
+            settled_the_kept_run: true,
+            marked_run: None,
+            carried_over: Some(0),
+            input: SETTLED_ROW,
+            nothing_ran: true,
+        },
+        "the recycle is refused beside the kept run and taken once the run is settled (beside \
+         the run it answered {beside_the_kept_run:?}, after the settle {after_the_settle:?}, and \
+         the settle answered {settled:?})"
+    );
+}
+
 /// A host's settle while a run is current (the kept run resumed: nothing
 /// held the session) is refused as busy, names the current run and stops
 /// nothing: the run goes on to its end, and its input does not end as a

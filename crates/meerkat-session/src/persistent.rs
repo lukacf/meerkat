@@ -25189,6 +25189,66 @@ mod tests {
         assert!(registry.retract(&session_id, &Arc::downgrade(&owner_entry)));
     }
 
+    /// A cold attach of a session whose owner refuses its wake for now (a
+    /// mob that is stopped, a mob set whose launch has not served the
+    /// session's mob yet) is refused with the owner's retryable answer and
+    /// materializes nothing: the attach never goes on as if no owner held
+    /// the session.
+    #[tokio::test]
+    async fn a_cold_attach_of_a_session_whose_owner_refuses_for_now_attaches_nothing() {
+        use meerkat_core::session_owner_wake::{
+            SessionOwnerWakeFuture, SessionOwnerWakeRegistry, SessionOwnerWaker,
+        };
+
+        struct RefusingOwner {
+            asked: AtomicUsize,
+        }
+
+        impl SessionOwnerWaker for RefusingOwner {
+            fn wake_session_owner(&self, session_id: &SessionId) -> SessionOwnerWakeFuture {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                let id = session_id.clone();
+                Box::pin(async move { Err(SessionError::Busy { id }) })
+            }
+        }
+
+        let service = PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            memory_blob_store(),
+        );
+        let session_id = SessionId::new();
+        let owner = Arc::new(RefusingOwner {
+            asked: AtomicUsize::new(0),
+        });
+        let owner_entry: Arc<dyn SessionOwnerWaker> = owner.clone();
+        let registry = SessionOwnerWakeRegistry::global();
+        registry.publish(session_id.clone(), Arc::downgrade(&owner_entry));
+
+        let claim = service
+            .grant_session_hosting(&session_id)
+            .expect("the service's hosting claim");
+        let refused = service
+            .prepare_cold_attach_reporting(&session_id, claim)
+            .await;
+        assert!(
+            matches!(&refused, Err(SessionError::Busy { id }) if id == &session_id),
+            "the owner's refusal for now is the attach's answer: {refused:?}"
+        );
+        assert_eq!(owner.asked.load(Ordering::SeqCst), 1);
+        assert!(
+            !service
+                .inner
+                .has_live_session(&session_id)
+                .await
+                .expect("the live session read"),
+            "the refused attach materialized nothing"
+        );
+        assert!(registry.retract(&session_id, &Arc::downgrade(&owner_entry)));
+    }
+
     #[tokio::test]
     async fn runtime_backed_exact_boundary_cancel_requires_machine_authority() {
         let service = PersistentSessionService::new(

@@ -39,7 +39,10 @@ pub(super) struct Found {
     /// `None` when no retention came before the hold. A retention resolves
     /// its lineage before it arms its bind's one budget, so a refusal for
     /// that budget comes no sooner than the whole bound after this instant,
-    /// however long the bind then took to reach the hold's site.
+    /// however long the bind then took to reach the hold's site. The instant
+    /// is the last `Site::Resolve` hit of any key before the hold: it is the
+    /// holding retention's own only while no other retention resolves in
+    /// between, as in a row whose one Find retains once before the hold.
     pub(super) answered_after_resolve: Option<Duration>,
     /// The first Find's helper source row and its work effect, read after
     /// the hold ended and before any fresh Find.

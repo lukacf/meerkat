@@ -491,9 +491,8 @@ async fn the_await_commit_that_loses_to_a_supersession_still_awaits_the_delivery
         overtaking.overtook(),
         "the schedule was deleted before the await commit: {tick:?}"
     );
-    let tick = tick.expect("an await commit that lost to the supersession is not the tick's error");
-    assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
-
+    // Two seconds for the waiter to take the completion, whatever the tick
+    // answered.
     for _ in 0..200 {
         if completion_awaited.load(Ordering::SeqCst) {
             break;
@@ -502,8 +501,11 @@ async fn the_await_commit_that_loses_to_a_supersession_still_awaits_the_delivery
     }
     assert!(
         completion_awaited.load(Ordering::SeqCst),
-        "the driver awaits the delivery it dispatched"
+        "the driver awaits the delivery it dispatched (not awaited within two seconds); \
+         its tick answered {tick:?}"
     );
+    let tick = tick.expect("an await commit that lost to the supersession is not the tick's error");
+    assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
     let (_, occurrences) = held(&inner, &created.schedule_id).await;
     assert_eq!(
         occurrences

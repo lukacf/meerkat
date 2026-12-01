@@ -149,3 +149,53 @@ async fn a_later_message_under_one_key_supersedes_and_a_request_displaces_nothin
         );
     }
 }
+
+/// THE CONTRAST: AN EARLIER MESSAGE A RUN HAS TAKEN STAYS. A peer sends a
+/// plain message, a run takes it, and the peer then sends another under the
+/// same supersession key. The first is no longer unread: it stays with its
+/// run and does not end. The second waits behind it. Both records stand,
+/// nothing is owed and nothing is sent.
+#[tokio::test]
+async fn a_later_message_under_one_key_does_not_supersede_one_a_run_has_taken() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle) = idle_session(&machine).await;
+    let runtime = RecordingAnswers::installed(&machine, &session_id, &handle).await;
+    let sender = PeerId::new();
+    let first = PeerCorrelationId::new();
+    let second = PeerCorrelationId::new();
+    let queued = "Queued, attempts 0, run on record false";
+
+    let first_input =
+        admit_with_the_key(&machine, &session_id, &handle, Kind::Message, first, sender).await;
+    take_into_a_run(&machine, &session_id).await;
+    let taken = stored(&machine, &session_id, &first_input).await;
+    assert_ne!(taken, queued, "a run took the first message");
+
+    let second_input = admit_with_the_key(
+        &machine,
+        &session_id,
+        &handle,
+        Kind::Message,
+        second,
+        sender,
+    )
+    .await;
+    assert_eq!(
+        (
+            stored(&machine, &session_id, &first_input).await,
+            stored(&machine, &session_id, &second_input).await,
+            [first, second].map(|interaction| handle.end_answer_owed(interaction)),
+            [first, second].map(|interaction| handle.inbound_message_sender(interaction).is_some()),
+            runtime.sent(),
+        ),
+        (
+            taken,
+            queued.to_string(),
+            [None, None],
+            [true, true],
+            Vec::new(),
+        ),
+        "after the second message: (the first's stored input as the run left it, the second's, \
+         the answers owed for the two, their records left, answers sent)"
+    );
+}

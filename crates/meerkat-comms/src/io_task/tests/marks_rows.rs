@@ -785,3 +785,89 @@ async fn a_marked_send_over_a_socket_returns_the_marks_its_receiver_took() {
         "{refused:?}"
     );
 }
+
+/// A RECEIVER THAT READS NO MARK. Two briefs on one topic go to a receiver
+/// that reads only the typed envelope and answers the released
+/// acknowledgement, as a receiver that knows no delivery marks does. Both
+/// arrive as ordinary messages, and each send says of its marks that the
+/// sender cannot tell: the receiver named nothing as taken.
+#[tokio::test]
+async fn two_briefs_to_a_receiver_that_reads_no_mark_both_arrive_and_the_sender_cannot_tell() {
+    let sender = make_keypair();
+    let receiver = make_keypair();
+    let receiver_key = receiver.public_key();
+    let brief = PeerMessageMarks::default().with_brief(PeerBrief::new(
+        PeerBriefTopic::parse("status").expect("a topic"),
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the receiver's listener");
+    let address = format!("tcp://{}", listener.local_addr().expect("listener address"));
+    let receiving = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.expect("accept a connection");
+            let (mut read, mut write) = stream.split();
+            let frame = read_one_frame(&mut read).await;
+            assert!(frame.verify_signature(), "the frame as received verifies");
+            let MessageKind::Message { body, .. } = &frame.envelope.kind else {
+                panic!("an ordinary message: {:?}", frame.envelope.kind);
+            };
+            bodies.push(body.clone());
+            // The released acknowledgement: the typed envelope's own bytes.
+            let ack = create_ack(&frame.envelope, &receiver, None).envelope;
+            assert!(ack.verify(), "the typed acknowledgement verifies");
+            let mut typed = Vec::new();
+            ciborium::into_writer(&ack, &mut typed).expect("the acknowledgement encodes");
+            write
+                .write_all(&length_prefixed(&typed))
+                .await
+                .expect("the released acknowledgement is written");
+        }
+        bodies
+    });
+
+    let peers = Arc::new(RwLock::new(TrustStore::new()));
+    let (_sender_inbox, sender_inbox_sender) = Inbox::new_transport_only();
+    let router = crate::router::Router::with_shared_peers(
+        sender,
+        peers.clone(),
+        crate::router::CommsConfig::default(),
+        sender_inbox_sender,
+        true,
+    );
+    peers
+        .write()
+        .insert(test_trust_entry("receiver", &receiver_key, &address))
+        .expect("the receiver's trust entry inserts");
+
+    for body in ["status: half done", "status: all done"] {
+        let (outcome, took) = router
+            .send_with_extras(
+                receiver_key.to_peer_id(),
+                Uuid::new_v4(),
+                message(body),
+                None,
+                None,
+                SignedKindExtras::marks(brief.clone()),
+            )
+            .await
+            .expect("the brief is sent and acknowledged");
+        assert_eq!(
+            outcome.delivery,
+            meerkat_core::comms::PeerDeliveryOutcome::Acked
+        );
+        let delivery = meerkat_core::comms::PeerMessageMarksDelivery::of_sent(&brief, took);
+        assert_eq!(delivery.took(&PeerMessageMember::Brief), None);
+        assert_eq!(
+            serde_json::to_value(&delivery).expect("the delivery serializes"),
+            serde_json::json!({}),
+            "the answer names nothing as taken"
+        );
+    }
+    assert_eq!(
+        receiving.await.expect("the receiver's task"),
+        ["status: half done", "status: all done"]
+    );
+}

@@ -12,11 +12,13 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::{FutureExt, SinkExt, StreamExt};
+use meerkat_core::comms::{PeerMessageMarks, PeerMessageMember};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
 
 use crate::identity::{Keypair, PubKey, Signature};
 use crate::inbox::{DropReason, InboxSender};
+use crate::signed_extras::SignedKindExtras;
 use crate::transport::TransportError;
 use crate::transport::codec::{EnvelopeFrame, TransportCodec};
 use crate::types::{Envelope, MessageKind};
@@ -136,10 +138,14 @@ fn refusal_for_drop(reason: DropReason) -> IoTaskError {
 
 /// One admission of one verified envelope: the recipient gate, then the
 /// inbox seam. Returns what the sender is still owed, or the typed refusal.
+///
+/// `message_marks` are the delivery marks read from the envelope's verified
+/// frame; every admission of the envelope carries the same marks.
 async fn admit_once(
     envelope: &Envelope,
     require_peer_auth: bool,
     observed_tcp_source: Option<SocketAddr>,
+    message_marks: &PeerMessageMarks,
     resolved: Option<ResolvedInboundIdentity>,
 ) -> Result<AckOwed, IoTaskError> {
     // Verify the envelope is addressed to a resolvable local identity. One
@@ -177,12 +183,17 @@ async fn admit_once(
                     envelope.clone(),
                     require_peer_auth,
                     source,
+                    message_marks.clone(),
                 )
                 .await
         }
         None => {
             inbox_sender
-                .send_connection_ingress_for_delivery(envelope.clone(), require_peer_auth)
+                .send_connection_ingress_for_delivery(
+                    envelope.clone(),
+                    require_peer_auth,
+                    message_marks.clone(),
+                )
                 .await
         }
     };
@@ -237,6 +248,7 @@ async fn admit_while_rows_are_owed<R, G>(
     envelope: &Envelope,
     require_peer_auth: bool,
     observed_tcp_source: Option<SocketAddr>,
+    message_marks: &PeerMessageMarks,
     resolve: &R,
     sender_gone: G,
 ) -> Result<AckOwed, IoTaskError>
@@ -259,6 +271,7 @@ where
         envelope,
         require_peer_auth,
         observed_tcp_source,
+        message_marks,
         resolve(&envelope.to),
     )
     .await
@@ -287,6 +300,7 @@ where
                 envelope,
                 require_peer_auth,
                 observed_tcp_source,
+                message_marks,
                 Some(recipient),
             )
             .await;
@@ -352,6 +366,18 @@ where
             envelope_id: frame.envelope.id,
         });
     }
+    // The delivery marks of a peer message ride as signed entries of the
+    // kind's map beside its typed members. They are read only from a frame
+    // whose signature was just checked, so a listener that does not
+    // authenticate its peers reads none.
+    let message_marks = if require_peer_auth {
+        SignedKindExtras::of_received(&frame).marks
+    } else {
+        PeerMessageMarks::default()
+    };
+    // What an acknowledgement names as taken: the marks this receiver read
+    // from the verified frame. A mark that did not read is not among them.
+    let took = PeerMessageMember::taken(&message_marks);
     let envelope = frame.envelope;
 
     let owed = match rows_owed {
@@ -365,6 +391,7 @@ where
                 &envelope,
                 require_peer_auth,
                 observed_tcp_source,
+                &message_marks,
                 &resolve,
                 sender_gone,
             )
@@ -375,18 +402,14 @@ where
                 &envelope,
                 require_peer_auth,
                 observed_tcp_source,
+                &message_marks,
                 resolve(&envelope.to),
             )
             .await
         }
     }?;
     if let Some(keypair) = owed {
-        let ack = create_ack(&envelope, &keypair);
-        let frame = EnvelopeFrame {
-            envelope: ack,
-            raw: Arc::new(Bytes::new()),
-        };
-        framed.send(frame).await?;
+        framed.send(create_ack(&envelope, &keypair, took)).await?;
     }
     Ok(())
 }
@@ -409,8 +432,18 @@ fn should_ack(kind: &MessageKind) -> bool {
     )
 }
 
-/// Create an Ack envelope in reply to the given envelope.
-fn create_ack(original: &Envelope, keypair: &Keypair) -> Envelope {
+/// Create the frame of an Ack in reply to the given envelope.
+///
+/// `took` names the delivery marks of the acknowledged message that this
+/// receiver read from its verified frame. With none, the Ack is the released
+/// one, byte for byte. With some, they ride as a signed entry of the Ack's
+/// kind beside `in_reply_to`: a sender that does not know the entry reads
+/// past it and has an ordinary Ack.
+fn create_ack(
+    original: &Envelope,
+    keypair: &Keypair,
+    took: Option<Vec<PeerMessageMember>>,
+) -> EnvelopeFrame {
     let mut ack = Envelope {
         id: uuid::Uuid::new_v4(),
         from: keypair.public_key(),
@@ -420,8 +453,18 @@ fn create_ack(original: &Envelope, keypair: &Keypair) -> Envelope {
         },
         sig: Signature::new([0u8; 64]),
     };
+    if took.is_some()
+        && let Some(frame) = SignedKindExtras::took(took).frame(ack.clone(), Some(keypair))
+    {
+        return frame;
+    }
+    // Nothing taken, or the entry did not encode: the released Ack, which
+    // says nothing about marks.
     ack.sign(keypair);
-    ack
+    EnvelopeFrame {
+        envelope: ack,
+        raw: Arc::new(Bytes::new()),
+    }
 }
 
 /// Errors that can occur in IO task operations.
@@ -465,6 +508,9 @@ impl IoTaskError {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    #[cfg(feature = "workspace-tests")]
+    mod marks_rows;
+
     use super::*;
     use crate::classify::test_support;
     use crate::identity::PubKey;

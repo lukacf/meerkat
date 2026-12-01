@@ -5,6 +5,7 @@ const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { chromium } = require("playwright");
 const { startFixture, eventually, rpc } = require("../acceptance-runtime.cjs");
+const { untilLastInitializingStart } = require("./browser-failure-monitor.cjs");
 
 const evidence = process.env.META_BROWSER_EVIDENCE || path.join(__dirname, "../../output/playwright/console-acceptance");
 const source = "Check again again and check again.";
@@ -105,13 +106,18 @@ async function repeatedReasoning(host) {
   const status = () => page.locator('[data-testid="console-transport-status"][data-phase="live"]');
   async function open(reload = false) {
     allowance = "initialization";
-    if (reload) await page.reload();
-    else await page.goto(fixture.baseUrl + (host === "stock" ? "/console" : "/shared"));
-    if (host === "stock" && !await page.locator(".conv__body").count()) {
-      await page.locator('.agent[role="button"], .cc-sidebar-row').filter({ hasText: /router/i }).first().click();
-    }
-    await status().waitFor();
-    await viewport().waitFor();
+    // The allowance ends on the console's last initializing start, not on
+    // the first "live": the console still replaces the start the page reads
+    // "live" on, and cancels its stream.
+    await untilLastInitializingStart(page, { origin: fixture.baseUrl, reason: reload ? "explicit reasoning reload" : "initial host authority initialization" }, async () => {
+      if (reload) await page.reload();
+      else await page.goto(fixture.baseUrl + (host === "stock" ? "/console" : "/shared"));
+      if (host === "stock" && !await page.locator(".conv__body").count()) {
+        await page.locator('.agent[role="button"], .cc-sidebar-row').filter({ hasText: /router/i }).first().click();
+      }
+      await status().waitFor();
+      await viewport().waitFor();
+    });
     allowance = null;
   }
   async function inspectRendered(label) {

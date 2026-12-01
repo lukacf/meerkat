@@ -6652,6 +6652,14 @@ macro_rules! delegate_mob_session_service {
             async fn rearm_all_checkpointers(&self) {
                 self.inner.rearm_all_checkpointers().await;
             }
+            async fn archived_session_background_work_not_ended(
+                &self,
+                session_id: &meerkat_core::types::SessionId,
+            ) -> Result<Option<Vec<String>>, SessionError> {
+                self.inner
+                    .archived_session_background_work_not_ended(session_id)
+                    .await
+            }
         }
     };
 }
@@ -8000,6 +8008,14 @@ impl MobSessionService for AfterCreateMobSessionService {
     }
     async fn rearm_all_checkpointers(&self) {
         self.inner.rearm_all_checkpointers().await;
+    }
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        self.inner
+            .archived_session_background_work_not_ended(session_id)
+            .await
     }
 }
 
@@ -24390,7 +24406,7 @@ comms = true
                 member.clone(),
             ))
             .await
-            .expect("seat the member");
+            .expect("the member joins the mob");
         handle
             .retire(member.clone())
             .await

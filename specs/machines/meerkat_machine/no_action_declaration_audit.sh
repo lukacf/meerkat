@@ -128,7 +128,7 @@ if [[ "${safety_status}" != "0" ]] \
 fi
 
 for witness in Declared Resumed DeclaredCompleted DeclaredCommitted CancelWins Replaced NextRunStarted \
-  DeclaredBehindBarrier BarrierDeclaredCompleted; do
+  DeclaredBehindBarrier BarrierDeclaredCompleted LoopOrderCompleted LoopOrderBarrierCompleted; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "
   NotAuditWitness${witness}"

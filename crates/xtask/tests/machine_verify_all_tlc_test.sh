@@ -667,8 +667,10 @@ fi
 # cleared only with the turn, and it names the run that declared it (a
 # history variable of the audit, no field of the machine). One round registers
 # a barrier operation, so a declaration made while that operation is out is
-# driven too. It requires nine witnesses reached and refuses thirteen seeded
-# defects (--mutants). 8 steps reach every witness. It runs in shard audits-av.
+# driven too, and the agent loop's own order (the declaration before the
+# round's registration) is witnessed to its completion. It requires eleven
+# witnesses reached and refuses thirteen seeded defects (--mutants). 8 steps
+# reach every witness. It runs in shard audits-av.
 no_action_declaration_audit="${workspace_root}/specs/machines/meerkat_machine/no_action_declaration_audit.sh"
 if [[ ! -x "${no_action_declaration_audit}" ]]; then
   echo "error: no-action declaration audit runner is missing from workspace runfiles: ${no_action_declaration_audit}" >&2
@@ -1844,9 +1846,9 @@ run_machine_verify() {
 # stays one, and if its first hosted run passes 720 s the seeded defects are
 # cut over two shards; that run replaces the estimate;
 # audits-av = the no-action declaration audit with --mutants, alone:
-# twenty-three TLC runs, 160 s locally with 8 TLC workers on a loaded host.
+# twenty-five TLC runs, 182 s locally with 8 TLC workers on a loaded host.
 # It has not run on a hosted runner. An estimate, not a measurement: about
-# 180-300 s at 1.1-1.85x; the shard's first hosted run replaces the estimate;
+# 200-340 s at 1.1-1.85x; the shard's first hosted run replaces the estimate;
 # audits-k, audits-m, audits-n and audits-o = the identity entry audit's
 # declared apply parts with --mutants, each alone: apply 384-460 (the shard
 # 396-484 s), legacy 596-726 (605-751 s), roles 563-740 (604-745 s, and

@@ -57,7 +57,15 @@
 \* declared completion, a declaration made while a barrier operation of the
 \* round is still out (where the resolved tool calls can go neither back to
 \* the model, by the declaration, nor to the boundary, by the barrier), and
-\* that turn completing with its reason once the barrier is satisfied. With
+\* that turn completing with its reason once the barrier is satisfied; and
+\* the two orders the agent loop itself takes, which declares after the tool
+\* calls returned and before the round is registered: the declaration, then
+\* the round's registration (without a barrier operation, and with one that
+\* is then satisfied), then the boundary and the completion with the reason.
+\* The other witnesses register the round first and declare after it: the
+\* machine allows that order and the agent loop does not take it; they stay,
+\* as the wider model.
+\* With
 \* --mutants the runner also checks that thirteen
 \* seeded defects are refused: the boundary, the resolved tool calls and
 \* the extraction each asking the model again after a declaration, a run
@@ -85,6 +93,15 @@ VARIABLE audit_declared_by
 \* was still out.
 VARIABLE audit_declared_behind_barrier
 
+\* History of this audit, not a field of the machine: how far a turn has
+\* come in the order the agent loop takes, which declares after the tool
+\* calls returned and BEFORE the round is registered: "Declared" (a
+\* declaration made while the round's tool calls are not yet registered),
+\* then "RegisteredEmpty" or "RegisteredBarrier" (the registration that
+\* follows it, without or with a barrier operation), then
+\* "BarrierSatisfied"; "None" while no reason stands.
+VARIABLE audit_loop_order
+
 AuditRuns == {"runid_1", "runid_2"}
 AuditFirstRun == "runid_1"
 AuditReasons == {"NothingToDo", "Superseded"}
@@ -111,9 +128,6 @@ AuditPrefix ==
 \* The arms that set no reason.
 AuditQuietArm(r) ==
     \/ LlmReturnedToolCallsPositive(r, 1)
-    \/ RegisterPendingOps(r, {}, {})
-    \/ RegisterPendingOps(r, {}, {AuditBarrierOp})
-    \/ OpsBarrierSatisfied(r, {AuditBarrierOp})
     \/ ToolCallsResolvedToCalling(r)
     \/ ToolCallsResolvedToBoundary(r)
     \/ BoundaryContinueToCalling(r)
@@ -130,24 +144,45 @@ AuditQuietArm(r) ==
 
 \* A step that sets no reason keeps the history while a reason stands and
 \* clears it wherever the reason is cleared.
-AuditHistoryKept ==
+AuditOlderHistoryKept ==
     /\ audit_declared_by' =
            IF turn_no_action_reason' = None THEN None ELSE audit_declared_by
     /\ audit_declared_behind_barrier' =
            IF turn_no_action_reason' = None THEN FALSE ELSE audit_declared_behind_barrier
+\* The order history moves from `from` to `to` at the step that follows
+\* it, stays elsewhere, and is cleared wherever the reason is cleared.
+AuditOrderAfter(from, to) ==
+    audit_loop_order' =
+        IF turn_no_action_reason' = None THEN "None"
+        ELSE IF audit_loop_order = from THEN to ELSE audit_loop_order
+AuditHistoryKept ==
+    /\ AuditOlderHistoryKept
+    /\ AuditOrderAfter("None", "None")
 
 AuditRound ==
     \E r \in AuditRuns :
         \/ /\ AuditQuietArm(r)
            /\ AuditHistoryKept
+        \/ /\ RegisterPendingOps(r, {}, {})
+           /\ AuditOlderHistoryKept
+           /\ AuditOrderAfter("Declared", "RegisteredEmpty")
+        \/ /\ RegisterPendingOps(r, {}, {AuditBarrierOp})
+           /\ AuditOlderHistoryKept
+           /\ AuditOrderAfter("Declared", "RegisteredBarrier")
+        \/ /\ OpsBarrierSatisfied(r, {AuditBarrierOp})
+           /\ AuditOlderHistoryKept
+           /\ AuditOrderAfter("RegisteredBarrier", "BarrierSatisfied")
         \/ /\ \E reason \in AuditReasons : AuditDeclare(r, reason)
            /\ audit_declared_by' = Some(r)
            /\ audit_declared_behind_barrier' =
                   (audit_declared_behind_barrier
                       \/ (has_barrier_ops = TRUE /\ barrier_satisfied = FALSE))
+           /\ audit_loop_order' =
+                  IF tool_calls_pending # 0 THEN "Declared" ELSE audit_loop_order
         \/ /\ \E reason \in AuditReasons : AuditResume(r, reason)
            /\ audit_declared_by' = Some(r)
            /\ audit_declared_behind_barrier' = audit_declared_behind_barrier
+           /\ audit_loop_order' = audit_loop_order
 
 AuditNext ==
     \/ AuditPrefix /\ AuditHistoryKept
@@ -157,7 +192,9 @@ AuditSpec ==
     /\ Init
     /\ audit_declared_by = None
     /\ audit_declared_behind_barrier = FALSE
-    /\ [][AuditNext]_<<vars, audit_declared_by, audit_declared_behind_barrier>>
+    /\ audit_loop_order = "None"
+    /\ [][AuditNext]_<<vars, audit_declared_by, audit_declared_behind_barrier,
+                       audit_loop_order>>
 
 AuditStateConstraint == model_step_count <= AuditMaxSteps
 
@@ -269,6 +306,19 @@ AuditWitnessBarrierDeclaredCompletedStep ==
     /\ audit_declared_behind_barrier
     /\ turn_no_action_reason # None
     /\ \E r \in AuditRuns : BoundaryCompleteCompleted(r)
+\* The agent loop's own order, without a barrier: the tool calls return, the
+\* turn declares, the round is registered with no operation, the resolved
+\* tool calls go to the boundary and the turn completes with its reason.
+AuditWitnessLoopOrderCompletedStep ==
+    /\ audit_loop_order = "RegisteredEmpty"
+    /\ turn_no_action_reason # None
+    /\ \E r \in AuditRuns : BoundaryCompleteCompleted(r)
+\* The same order with one barrier operation registered after the
+\* declaration and then satisfied.
+AuditWitnessLoopOrderBarrierCompletedStep ==
+    /\ audit_loop_order = "BarrierSatisfied"
+    /\ turn_no_action_reason # None
+    /\ \E r \in AuditRuns : BoundaryCompleteCompleted(r)
 
 NotAuditWitnessDeclared == [][~AuditWitnessDeclaredStep]_vars
 NotAuditWitnessResumed == [][~AuditWitnessResumedStep]_vars
@@ -279,4 +329,6 @@ NotAuditWitnessReplaced == [][~AuditWitnessReplacedStep]_vars
 NotAuditWitnessNextRunStarted == [][~AuditWitnessNextRunStartedStep]_vars
 NotAuditWitnessDeclaredBehindBarrier == [][~AuditWitnessDeclaredBehindBarrierStep]_vars
 NotAuditWitnessBarrierDeclaredCompleted == [][~AuditWitnessBarrierDeclaredCompletedStep]_vars
+NotAuditWitnessLoopOrderCompleted == [][~AuditWitnessLoopOrderCompletedStep]_vars
+NotAuditWitnessLoopOrderBarrierCompleted == [][~AuditWitnessLoopOrderBarrierCompletedStep]_vars
 ====

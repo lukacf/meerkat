@@ -191,6 +191,13 @@ mod tests {
             CrossMobSource::of_remote_caller(Some(&key(KEY)), Some(&two)),
             unknown(SourceUnknownCause::KeyPinnedByManyContacts)
         );
+        let nameless = contacts(&format!(
+            "[mobs]\n\" \" = {{ transport = \"tcp://127.0.0.1:1\", pubkey = \"{KEY}\" }}\n"
+        ));
+        assert_eq!(
+            CrossMobSource::of_remote_caller(Some(&key(KEY)), Some(&nameless)),
+            unknown(SourceUnknownCause::ContactNamesNoMob)
+        );
     }
 
     /// The event names the kind, and the cause of an unknown source.

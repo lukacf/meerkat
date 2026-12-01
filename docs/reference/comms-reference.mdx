@@ -193,7 +193,10 @@ An in-process send is bounded by `ack_timeout_secs` while it waits for queue
 capacity and receiver resolution. Expiry before admission means nothing was
 delivered. Expiry after admission is `AmbiguousDelivery`: the item is queued
 and can still commit. Stream I/O or missing ACKs can also leave an ambiguous
-outcome. Reconcile against the envelope id and durable work truth before
+outcome. A send to a trusted peer on a socket is bounded by the same
+`ack_timeout_secs` as a whole: its dial, its frame write and its wait for the
+ACK together, and a send still in flight when the budget ends has the outcome
+of a missing ACK. Reconcile against the envelope id and durable work truth before
 retrying. Exact runtime replay deduplication applies only to the same
 interaction identity; a newly generated retry id is new peer work. A higher
 layer can make a retry safe only when its durable idempotency key is coarser

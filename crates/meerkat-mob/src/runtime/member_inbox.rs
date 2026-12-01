@@ -684,11 +684,33 @@ impl MobHandle {
     /// of the senders it is shown, and nothing else.
     pub async fn member_inbox_seen_by(
         &self,
-        _sight: &dyn MemberInboxSight,
+        sight: &dyn MemberInboxSight,
         member: &AgentIdentity,
         ended_tail: usize,
     ) -> Result<MemberInboxRead, MobError> {
-        self.member_inbox(None, member, ended_tail).await
+        let roster = self.roster().await;
+        // A member the sight hides, and a member the mob does not hold,
+        // answer the same, before anything of the member is read.
+        match roster.get(member) {
+            Some(entry) if !sight.hides(member, &entry.labels) => {}
+            _ => return Err(MobError::MemberNotFound(member.clone())),
+        }
+        let mut by_peer = BTreeMap::new();
+        let mut hidden = BTreeSet::new();
+        for entry in roster.list() {
+            if let Some(peer_id) = entry.peer_id() {
+                by_peer.insert(peer_id, entry.agent_identity.clone());
+            }
+            if sight.hides(&entry.agent_identity, &entry.labels) {
+                hidden.insert(entry.agent_identity.clone());
+            }
+        }
+        let sight = SenderSight {
+            by_peer,
+            hidden,
+            entitled_to_all: sight.shows_every_member(),
+        };
+        Ok(self.read_member_inbox(member, &sight, ended_tail).await)
     }
 
     /// Read member `member`'s inbox as `caller` is shown it: the items its
@@ -740,7 +762,17 @@ impl MobHandle {
             hidden: self.members_hidden_from(caller, &members).await,
             entitled_to_all,
         };
+        Ok(self.read_member_inbox(member, &sight, ended_tail).await)
+    }
 
+    /// The two owners' readings of `member`, joined for the viewer of
+    /// `sight`. The caller has already answered a hidden or absent member.
+    async fn read_member_inbox(
+        &self,
+        member: &AgentIdentity,
+        sight: &SenderSight,
+        ended_tail: usize,
+    ) -> MemberInboxRead {
         let session_id = self.resolve_bridge_session_id(member).await;
         let queue = match session_id.as_ref() {
             None => Err(MemberInboxUnread::MemberNotBuilt),
@@ -753,7 +785,7 @@ impl MobHandle {
             },
         };
         let mut counts = SenderCounts::new();
-        let shown = queue.map(|queue| shown_queue(&sight, &queue, &mut counts));
+        let shown = queue.map(|queue| shown_queue(sight, &queue, &mut counts));
 
         #[cfg(feature = "runtime-adapter")]
         let adapter: Option<Arc<meerkat_runtime::MeerkatMachine>> = self.runtime_adapter.clone();
@@ -763,13 +795,11 @@ impl MobHandle {
             (None, _) => Err(MemberInboxUnread::MemberNotBuilt),
             (Some(_), None) => Err(MemberInboxUnread::NoRuntimeAdapter),
             (Some(session_id), Some(adapter)) => {
-                read_ledger(adapter, session_id, entitled_to_all, ended_tail).await
+                read_ledger(adapter, session_id, sight.entitled_to_all, ended_tail).await
             }
         };
 
-        Ok(join_inbox(
-            member, &sight, shown, ledger, ended_tail, counts,
-        ))
+        join_inbox(member, sight, shown, ledger, ended_tail, counts)
     }
 }
 

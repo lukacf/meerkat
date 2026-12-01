@@ -622,6 +622,12 @@ that scope and projects `context_preparation` as `not_requested`,
 `provider_acknowledged`, or `failed` with a typed reason. It does not change
 the strict pending/active handle schemas. Stale, foreign, closed, or replaced
 channel scopes refuse rather than reporting another call's context.
+`failed` reports a degraded call, not a dead one: the call continues without
+the earlier conversation's summary, delegated results are still spoken, and
+turns typed during the call and other members' answers still reach the
+voice (with Core 0.9.19 and earlier a failed summary held all of them for
+the rest of the call). The state stays `failed` for the rest of the call;
+the next call prepares a summary afresh.
 `not_requested` means no concurrent preparation job, not proof that the
 provider has no preloaded history. Published Concurrent handles already have
 preparation staged; they cannot transiently return `not_requested` before

@@ -11523,19 +11523,28 @@ mod tests {
             command: LiveSidebandCommand,
         ) -> Result<LiveSidebandCommandDelivery, ProviderWebrtcBrokerError> {
             if self.acknowledge_context.load(Ordering::Acquire) {
+                let binding = command.binding().clone();
+                let attempt = command.attempt();
+                let provider_command = command.__into_provider_command();
+                // `reject_context` rejects the history summary only: a
+                // failed summary no longer silences the channel, so the rows
+                // queued behind it are delivered next and must be
+                // acknowledged like any other.
+                let rejected = self.reject_context.load(Ordering::Acquire)
+                    && matches!(
+                        &provider_command,
+                        LiveSidebandProviderCommand::AppendThinkingContext { text, .. }
+                            | LiveSidebandProviderCommand::AppendInstructionsContext { text, .. }
+                            if text.starts_with(LIVE_LATE_SUMMARY_PREFIX)
+                    );
                 let observation = LiveSidebandObservation::new(
-                    command.binding().clone(),
-                    if self.reject_context.load(Ordering::Acquire) {
-                        LiveSidebandObservationKind::AppendDeliveryAmbiguousTerminal {
-                            attempt: command.attempt(),
-                        }
+                    binding,
+                    if rejected {
+                        LiveSidebandObservationKind::AppendDeliveryAmbiguousTerminal { attempt }
                     } else {
-                        LiveSidebandObservationKind::AppendAcknowledged {
-                            attempt: command.attempt(),
-                        }
+                        LiveSidebandObservationKind::AppendAcknowledged { attempt }
                     },
                 );
-                let provider_command = command.__into_provider_command();
                 if let LiveSidebandProviderCommand::AppendSessionContext { text, .. } =
                     &provider_command
                 {
@@ -25305,12 +25314,59 @@ mod tests {
                     )),
                     "assistant observations retain unmeasured provenance through quiet reconciliation"
                 );
-            } else if matches!(summary_case, Some(SummaryTestCase::ConcurrentRejected)) {
-                assert_eq!(commands.len(), 1, "rejected bootstrap is never replayed");
             } else {
+                // A failed summary degrades the call, it does not silence
+                // it: the row typed during the call is still delivered,
+                // behind the forgone history prefix. The summary itself is
+                // sent once when the provider rejected it and never when
+                // its generation failed, and no raw history takes its place.
+                let summaries = commands
+                    .iter()
+                    .filter(|command| {
+                        matches!(
+                            command,
+                            LiveSidebandProviderCommand::AppendThinkingContext { text, .. }
+                                | LiveSidebandProviderCommand::AppendInstructionsContext { text, .. }
+                                if text.starts_with(LIVE_LATE_SUMMARY_PREFIX)
+                        )
+                    })
+                    .count();
+                if matches!(summary_case, Some(SummaryTestCase::ConcurrentRejected)) {
+                    assert_eq!(summaries, 1, "rejected bootstrap is never replayed");
+                    assert!(
+                        matches!(
+                            commands.first(),
+                            Some(LiveSidebandProviderCommand::AppendThinkingContext { text, .. })
+                                if text.starts_with(LIVE_LATE_SUMMARY_PREFIX)
+                        ),
+                        "the rejected summary was the first and only bootstrap append"
+                    );
+                } else {
+                    assert_eq!(
+                        summaries, 0,
+                        "failed preparation cannot fall back to a summary or raw history"
+                    );
+                }
                 assert!(
-                    commands.is_empty(),
-                    "failed preparation cannot fall back to raw history"
+                    commands.iter().any(|command| matches!(
+                        command,
+                        LiveSidebandProviderCommand::AppendSessionContext { text, .. }
+                            | LiveSidebandProviderCommand::AppendThinkingContext { text, .. }
+                            if !text.starts_with(LIVE_LATE_SUMMARY_PREFIX)
+                                && text.contains("Newer code: Amber.")
+                    )),
+                    "the row typed during the call is delivered although the summary failed"
+                );
+                assert!(
+                    !commands.iter().any(|command| matches!(
+                        command,
+                        LiveSidebandProviderCommand::AppendSessionContext { text, .. }
+                            | LiveSidebandProviderCommand::AppendThinkingContext { text, .. }
+                            | LiveSidebandProviderCommand::AppendInstructionsContext { text, .. }
+                            if !text.starts_with(LIVE_LATE_SUMMARY_PREFIX)
+                                && text.contains("Factual context summary")
+                    )),
+                    "the summary's text travels only as the summary"
                 );
             }
             drop(commands);

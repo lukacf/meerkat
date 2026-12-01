@@ -319,9 +319,10 @@ pub enum InboundIdClaim {
 /// about to take the wire to the session's peers away waits for the
 /// session's sends in flight first, under a bound of its own: a mob's
 /// retirement of a member whose runtime the retiring process itself holds
-/// cancels the member's queued inputs this way,
+/// cancels the member's queued inputs this way, detaches the member's
+/// ingress, cancels what the member accepted in between,
 /// waits once for a bound of its own (a third of a retire's budget), and
-/// then detaches the member and
+/// then
 /// removes it from its peers' trust. So an answer is handed to its
 /// transport while its sender still accepts the member's frames, unless its
 /// send outlasts that wait: it may then meet a peer that drops it, and it

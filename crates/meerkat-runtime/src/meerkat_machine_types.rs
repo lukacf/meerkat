@@ -1674,6 +1674,12 @@ meerkat_machine_later_runtime_internal_inputs!(
         PeerMessageInputSettled,
         PeerMarkedInputSessionEnded,
     ],
+    // A failed live-context bootstrap forgoes its reserved history prefix:
+    // the channel's context drain applies it before the rows queued during
+    // the call.
+    LiveExecutionLifecycle => [
+        ForgoLiveContextBootstrap,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

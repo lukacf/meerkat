@@ -668,8 +668,45 @@ pub trait MemberInboxSight: Send + Sync {
     /// whoever they are or will be. It depends on the viewer alone, never on
     /// which members the mob holds. Answers no unless the host says
     /// otherwise, so the read says that it may be incomplete.
+    ///
+    /// A sight that answers yes hides no member: that is the contract a
+    /// host keeps. The read takes both answers as they are given and does
+    /// not check one against the other, since a word of the answer that
+    /// moved with whether a hidden member exists would tell a viewer so. A
+    /// sight that broke it would have the read call an answer complete that
+    /// leaves a hidden sender's rows out, and show history whose bounds are
+    /// shared with that sender.
     fn shows_every_member(&self) -> bool {
         false
+    }
+}
+
+/// The sight a host states, laid over the mob's members: each as its
+/// identity, the labels on its roster row and its comms peer id.
+fn sight_stated_over<'a>(
+    members: impl Iterator<
+        Item = (
+            &'a AgentIdentity,
+            &'a BTreeMap<String, String>,
+            Option<PeerId>,
+        ),
+    >,
+    sight: &dyn MemberInboxSight,
+) -> SenderSight {
+    let mut by_peer = BTreeMap::new();
+    let mut hidden = BTreeSet::new();
+    for (member, labels, peer_id) in members {
+        if let Some(peer_id) = peer_id {
+            by_peer.insert(peer_id, member.clone());
+        }
+        if sight.hides(member, labels) {
+            hidden.insert(member.clone());
+        }
+    }
+    SenderSight {
+        by_peer,
+        hidden,
+        entitled_to_all: sight.shows_every_member(),
     }
 }
 
@@ -695,21 +732,12 @@ impl MobHandle {
             Some(entry) if !sight.hides(member, &entry.labels) => {}
             _ => return Err(MobError::MemberNotFound(member.clone())),
         }
-        let mut by_peer = BTreeMap::new();
-        let mut hidden = BTreeSet::new();
-        for entry in roster.list() {
-            if let Some(peer_id) = entry.peer_id() {
-                by_peer.insert(peer_id, entry.agent_identity.clone());
-            }
-            if sight.hides(&entry.agent_identity, &entry.labels) {
-                hidden.insert(entry.agent_identity.clone());
-            }
-        }
-        let sight = SenderSight {
-            by_peer,
-            hidden,
-            entitled_to_all: sight.shows_every_member(),
-        };
+        let sight = sight_stated_over(
+            roster
+                .list()
+                .map(|entry| (&entry.agent_identity, &entry.labels, entry.peer_id())),
+            sight,
+        );
         Ok(self.read_member_inbox(member, &sight, ended_tail).await)
     }
 
@@ -1178,6 +1206,117 @@ mod tests {
             },
             entitled_to_all,
         }
+    }
+
+    /// A sight the host states itself leaves out the rows and the counts of
+    /// a sender it hides, as the audience's sight does. The hidden sender
+    /// has inputs waiting and running when the viewer reads; the answer is
+    /// the one the viewer gets when that sender sent nothing, byte for
+    /// byte, and it is the answer of the audience's sight over the same
+    /// members.
+    #[test]
+    fn a_host_stated_sight_leaves_out_what_a_hidden_sender_has_waiting_and_running() {
+        struct KeptHidden;
+        impl MemberInboxSight for KeptHidden {
+            fn hides(&self, _member: &AgentIdentity, labels: &BTreeMap<String, String>) -> bool {
+                labels.contains_key("kept_for")
+            }
+        }
+
+        let seen_peer = PeerId(uuid::Uuid::new_v4());
+        let kept_peer = PeerId(uuid::Uuid::new_v4());
+        let seen = AgentIdentity::from("seen");
+        let kept = AgentIdentity::from("kept");
+        let plain = BTreeMap::new();
+        let kept_labels = BTreeMap::from([("kept_for".to_string(), "vault".to_string())]);
+        let stated = sight_stated_over(
+            [
+                (&seen, &plain, Some(seen_peer)),
+                (&kept, &kept_labels, Some(kept_peer)),
+            ]
+            .into_iter(),
+            &KeptHidden,
+        );
+
+        // The seen sender in both scenes: one input that waits.
+        let seen_input = InputId(uuid::Uuid::new_v4());
+        let seen_waits = |sequence| {
+            input_row_admitted(
+                seen_input.clone(),
+                InputLifecycleState::Queued,
+                peer_origin(seen_peer),
+                1,
+                sequence,
+            )
+        };
+        let quiet = || LedgerRows {
+            running: Vec::new(),
+            waiting: vec![seen_waits(1)],
+            ended: Vec::new(),
+        };
+        // The hidden sender's inputs: one a run has taken, two that wait
+        // before and after the seen sender's.
+        let kept_row = |phase, sequence| {
+            input_row_admitted(
+                InputId(uuid::Uuid::new_v4()),
+                phase,
+                peer_origin(kept_peer),
+                0,
+                sequence,
+            )
+        };
+        let busy = || LedgerRows {
+            running: vec![kept_row(InputLifecycleState::Applied, 1)],
+            waiting: vec![
+                kept_row(InputLifecycleState::Queued, 2),
+                seen_waits(3),
+                kept_row(InputLifecycleState::Queued, 4),
+            ],
+            ended: Vec::new(),
+        };
+        let of_kept = |rows: &[SessionInputRow]| {
+            rows.iter()
+                .filter(|row| row.origin_peer_id() == Some(kept_peer.0.to_string().as_str()))
+                .count()
+        };
+        assert_eq!(
+            (of_kept(&busy().running), of_kept(&busy().waiting)),
+            (1, 2),
+            "the hidden sender has inputs running and waiting when the viewer reads"
+        );
+        let queue = queue_with(Vec::new(), Vec::new());
+
+        let quiet_answer = answer(&stated, &queue, quiet(), 2);
+        let busy_answer = answer(&stated, &queue, busy(), 2);
+        assert_eq!(
+            busy_answer, quiet_answer,
+            "a sender the stated sight hides changes nothing the viewer is shown"
+        );
+        assert_eq!(format!("{busy_answer:?}"), format!("{quiet_answer:?}"));
+        assert_eq!(
+            busy_answer.completeness,
+            MemberInboxCompleteness::MayBeIncomplete
+        );
+        let senders: Vec<_> = busy_answer
+            .senders
+            .iter()
+            .map(|counts| (counts.sender.clone(), counts.waiting, counts.running))
+            .collect();
+        assert_eq!(
+            senders,
+            vec![(MemberInboxSender::Member(seen.clone()), 1, 0)],
+            "the seen sender's count alone"
+        );
+        assert_eq!(
+            busy_answer,
+            answer(
+                &two_sender_sight(seen_peer, kept_peer, false),
+                &queue,
+                busy(),
+                2
+            ),
+            "the stated sight reads as the audience's sight over the same members"
+        );
     }
 
     /// A caller who is not entitled to every member gets the same answer,

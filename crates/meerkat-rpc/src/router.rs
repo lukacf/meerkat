@@ -17196,6 +17196,107 @@ mod tests {
         assert!(status["is_final"].is_boolean());
     }
 
+    /// A member records its background jobs under its mob's realm tag, not
+    /// the host's, so the member status read counts them under that tag: a
+    /// job of the member's session recorded there is counted, and a job of
+    /// the same session under the host's own tag is not the member's.
+    ///
+    /// RED (while the read listed under the host's realm tag): the member's
+    /// job is not counted, `active` reads 0.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_status_counts_the_members_jobs_under_its_mobs_realm_tag() {
+        let (router, _notif_rx) = test_router().await;
+        router.runtime.set_realm_context(
+            Some(meerkat_core::connection::RealmId::parse("realm-a").unwrap()),
+            None,
+            None,
+        );
+        let create_resp = router
+            .dispatch(make_request(
+                "mob/create",
+                serde_json::json!({
+                    "definition": {
+                        "id": "mob-member-status-jobs-realm",
+                        "profiles": {
+                            "worker": {
+                                "model": "claude-sonnet-4-5",
+                                "external_addressable": true,
+                                "tools": { "comms": true }
+                            }
+                        }
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        let mob_id = result_value(&create_resp)["mob_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        router
+            .dispatch(make_request(
+                "mob/spawn",
+                serde_json::json!({
+                    "mob_id": mob_id,
+                    "profile": "worker",
+                    "agent_identity": "worker-1",
+                    "runtime_mode": "turn_driven"
+                }),
+            ))
+            .await
+            .unwrap();
+        let member_status = || async {
+            let response = router
+                .dispatch(make_request(
+                    "mob/member_status",
+                    serde_json::json!({ "mob_id": mob_id, "agent_identity": "worker-1" }),
+                ))
+                .await
+                .unwrap();
+            result_value(&response)
+        };
+        let session_id = meerkat_core::SessionId::parse(
+            member_status().await["current_session_id"]
+                .as_str()
+                .expect("the member is bound to a session"),
+        )
+        .unwrap();
+        let mob_realm = meerkat_core::mob_realm_id(&mob_id).unwrap();
+        let service = router.runtime.detached_job_service();
+        let a_job = |realm: &str, key: &str| {
+            meerkat::JobSpec::new(
+                realm,
+                session_id.clone(),
+                meerkat::ExecutionIntentId::from_string(format!("intent-{key}")).unwrap(),
+                meerkat::InteractionLineageId::from_string(format!("lineage-{key}")).unwrap(),
+                meerkat::ToolIdentity::new("scan", "v1").unwrap(),
+                meerkat::RunnerIdentity::new("meta.callback", "v1").unwrap(),
+                meerkat::RestartClass::NonResumable,
+                meerkat::CanonicalArgumentsHash::new(format!("sha256:{key}")).unwrap(),
+                meerkat::JobSubmissionKey::new(key).unwrap(),
+            )
+        };
+        service
+            .submit(a_job(mob_realm.as_str(), "member-job"))
+            .await
+            .unwrap();
+        assert_eq!(
+            member_status().await["detached_jobs"]["active"],
+            1,
+            "the job recorded under the mob's realm tag is the member's"
+        );
+        service
+            .submit(a_job("realm-a", "host-realm-job"))
+            .await
+            .unwrap();
+        assert_eq!(
+            member_status().await["detached_jobs"]["active"],
+            1,
+            "a job under the host's own realm tag is not counted as the member's"
+        );
+    }
+
     #[cfg(feature = "mob")]
     #[tokio::test]
     async fn mob_spawn_rejects_unknown_fields() {

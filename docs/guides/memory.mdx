@@ -401,9 +401,12 @@ Returns a JSON array of result objects:
 A compaction's summary is written for the agent: by a summarization call, by a
 host curator, or by the mechanical fallback. It is prose. What the agent
 itself must not lose across a compaction, it writes down with
-`memory_handover`. Every session that can be compacted has the tool, whether or
-not it has a memory store and `memory_search`; its name belongs to the memory
-family's vocabulary, so a tool selection names or denies it there.
+`memory_handover`. A session that can be compacted has the tool, whether or
+not it has a memory store and `memory_search`, unless its host names the native
+tools the build keeps (`ToolSurfaceGate::mounted_native_tools`, or
+`select_member_native_tools` for a mob member) and does not name
+`memory_handover`: that session is built without it. The tool's name belongs to
+the memory family's vocabulary, so a tool selection names or denies it there.
 
 ### Parameters
 

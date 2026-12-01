@@ -65,6 +65,14 @@ struct RevivalWork {
     /// verdict, until its Ready verdict: a later stale or failed step rolls
     /// it back, so no materialization outlives the attempt that made it.
     committed: std::sync::Mutex<Option<WarmRollback>>,
+    /// The listeners of the session this revival built. The build binds
+    /// them with their accept held; the revival restores the member's trust
+    /// rows in its topology step and releases them once that step has
+    /// drained. A revival that ends otherwise drops its work, and the guard
+    /// with it, so the listeners of a session it leaves standing accept as a
+    /// session built without the hold does.
+    #[cfg(feature = "runtime-adapter")]
+    held_listeners: super::super::builder::RestoredMemberListeners,
 }
 
 impl RevivalWork {
@@ -271,6 +279,8 @@ impl MobActor {
             reply: std::sync::Mutex::new(Some(reply_tx)),
             attempt: std::sync::OnceLock::new(),
             committed: std::sync::Mutex::new(None),
+            #[cfg(feature = "runtime-adapter")]
+            held_listeners: super::super::builder::RestoredMemberListeners::default(),
         });
         #[cfg(feature = "runtime-adapter")]
         if let Some(publication) = work.scope.publication.clone() {
@@ -378,6 +388,17 @@ impl MobActor {
             // Whether the effects took place is unknown, so the mob
             // fail-stops; the revival's attempt is closed first, explicitly,
             // so no caller waits on it.
+            // A session the revival built stays with the fail-stopped mob:
+            // its listeners are not left bound with their accept held. The
+            // session is found by the member's ref (the work's guard holds
+            // nothing when the build itself is the step that did not
+            // settle).
+            #[cfg(feature = "runtime-adapter")]
+            super::member_wake_turn::release_listeners_of(
+                self.provisioner.as_ref(),
+                &work.member_ref,
+            )
+            .await;
             self.abandon_warm_revival(
                 &work,
                 mob_dsl::MemberWakeAbandonKind::Unsettled,
@@ -559,6 +580,16 @@ impl MobActor {
             }
             RevivalStep::Built(Err(error)) => self.finish_warm_revival_failure(&work, error).await,
             RevivalStep::Built(Ok(built)) => {
+                // The build bound the session's listeners with their accept
+                // held. The revival's work holds them from here on: they are
+                // released when its topology step has drained, or with the
+                // work on any other way out.
+                #[cfg(feature = "runtime-adapter")]
+                if let Ok(member_ref) = built.provision.member_ref() {
+                    work.held_listeners
+                        .take(self.provisioner.as_ref(), member_ref)
+                        .await;
+                }
                 let matches_session = built
                     .provision
                     .member_ref()
@@ -1384,6 +1415,11 @@ impl MobActor {
                 Err(_) => topology.failed.push(peer),
             }
         }
+        // The topology step drained: the trust rows of the member's edges
+        // are restored (or their restore failed, and the revival rolls back
+        // below). The rebuilt session's listeners begin to accept.
+        #[cfg(feature = "runtime-adapter")]
+        work.held_listeners.release();
         if let Err(error) = self
             .resolve_respawn_topology_restore_result(&work.entry.agent_identity, topology.failed)
         {

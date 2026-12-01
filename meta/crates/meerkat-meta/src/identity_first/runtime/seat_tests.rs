@@ -91,6 +91,12 @@ type FloorChange = Option<Option<std::num::NonZeroU64>>;
 /// compaction floor change.
 type SuccessorAsked = (AgentIdentity, Option<AgentBuildDraft>, FloorChange);
 
+/// A hold on one read of Core's entry of a name: the reads counted here are
+/// answered at once, the next one's answer is taken, and that read then
+/// signals on the sender and waits for the receiver's release before it
+/// hands the answer back.
+type EntryGate = (usize, oneshot::Sender<()>, oneshot::Receiver<()>);
+
 /// A Core that seats, rotates and releases members over a
 /// [`CoreTestMembers`] history, and counts every other Core step a seat
 /// must never take: a create, a resume, a wake. It keeps Core's residency
@@ -111,6 +117,12 @@ struct SeatCore {
     unheld: Vec<SessionId>,
     /// Core's read of its entry of a name fails.
     entry_read_fails: bool,
+    /// Core holds these identities as entries no member holds, each for
+    /// this cause, until it seats a member of the identity.
+    unseated: StdMutex<BTreeMap<AgentIdentity, meerkat_mob::UnseatedEntryCause>>,
+    /// Holds one read of Core's entry of a name once Core answered it
+    /// ([`EntryGate`]).
+    entry_gate: StdMutex<Option<EntryGate>>,
     /// Core admits a delivery to a live member onto the member's session
     /// and records it; otherwise it delivers nothing.
     admits_deliveries: bool,
@@ -665,7 +677,30 @@ impl SessionBridge for SeatCore {
                 "Core's entry of the name did not read".to_string(),
             ));
         }
-        Ok(self.core.identity_entry(identity, false))
+        let mut entry = self.core.identity_entry(identity, false);
+        if entry.member.is_none()
+            && let Some(cause) = lock(&self.unseated).get(identity).copied()
+        {
+            entry = crate::identity_first::CoreIdentityEntry::entry()
+                .with_origin(meerkat_mob::IdentityEntryOrigin::Created)
+                .with_unseated(cause);
+        }
+        let held = {
+            let mut gate = lock(&self.entry_gate);
+            match gate.as_mut() {
+                Some((answered_first, ..)) if *answered_first > 0 => {
+                    *answered_first -= 1;
+                    None
+                }
+                Some(_) => gate.take(),
+                None => None,
+            }
+        };
+        if let Some((_, reached, release)) = held {
+            let _ = reached.send(());
+            let _ = release.await;
+        }
+        Ok(entry)
     }
 
     async fn seat_dormant_members(
@@ -2872,7 +2907,7 @@ async fn an_internal_only_identity_refuses_a_cross_mob_send_as_an_external_send(
     let content = meerkat_core::ContentInput::Text("hello".to_string());
 
     let cross_mob = runtime
-        .send_through_identity_door(&alice, alice.as_str(), &content)
+        .send_through_identity_door(&alice, alice.as_str(), &content, None)
         .await;
     let external = runtime
         .send_with_mode_and_interaction_tracked(&alice, &content, HandlingMode::Queue, None)
@@ -5929,6 +5964,851 @@ async fn a_warm_core_refuses_retryably_puts_the_bootstrap_entry_back_as_it_was()
         "{status:?}"
     );
     assert!(!status.ready, "{status:?}");
+}
+
+/// The bootstrap pass's snapshot of one identity whose wake the pass met
+/// refused for a cause that is not final (Core left its declaration to its
+/// next apply): `Broken` with that cause, and the bootstrap not ready.
+/// Answers the pass's generation.
+fn broken_bootstrap_entry(runtime: &IdentityRuntime, identity: &AgentIdentity) -> u64 {
+    let generation =
+        runtime.begin_identity_bootstrap_pending(super::IdentityBootstrapMode::EagerMaterialize);
+    runtime.modify_bootstrap_status(Some(generation), |snapshot| {
+        snapshot.identities.insert(
+            identity.clone(),
+            super::IdentityBootstrapEntry {
+                state: super::IdentityBootstrapState::Broken,
+                error: Some(format!(
+                    "identity '{identity}': Core left the identity's declaration to its next \
+                     apply; retry the wake"
+                )),
+                restore: None,
+            },
+        );
+        snapshot.complete = true;
+        snapshot.refresh_aggregates();
+    });
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (status.counts.broken, status.ready),
+        (1, false),
+        "the pass left the identity broken and the bootstrap not ready: {status:?}"
+    );
+    generation
+}
+
+/// What the bootstrap snapshot must read of `identity` once it is a live
+/// member again: active, with no cause left, and the bootstrap ready.
+fn assert_bootstrap_entry_active(runtime: &IdentityRuntime, identity: &AgentIdentity, path: &str) {
+    let status = runtime.identity_bootstrap_status();
+    let entry = status
+        .identities
+        .get(identity)
+        .unwrap_or_else(|| panic!("{path}: the snapshot still tracks the identity: {status:?}"));
+    assert_eq!(
+        (
+            entry.state,
+            entry.error.as_deref(),
+            status.counts.broken,
+            status.ready
+        ),
+        (super::IdentityBootstrapState::Active, None, 0, true),
+        "{path}: a broken entry and its cause outlived the identity's successful wake: {status:?}"
+    );
+}
+
+/// An identity a pass settled broken for a refusal that is not final, which
+/// a later declaration binds to a session: the declaration settles its views
+/// as a wake does, and its bootstrap entry reads active with no cause left.
+#[tokio::test]
+async fn a_declaration_that_binds_a_broken_identity_reads_its_bootstrap_entry_active() {
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+    let alice = identity("personal:alice");
+    broken_bootstrap_entry(&runtime, &alice);
+    let specs = vec![spec(&alice)];
+
+    let result = crate::identity_first::orchestrator::lazy_register_flow(&runtime, &specs, None)
+        .await
+        .expect("the pass runs");
+
+    assert!(
+        core.session_of(&alice).is_some(),
+        "the declaration bound the identity to a session: {:?}",
+        result.outcomes.get(&alice)
+    );
+    assert_bootstrap_entry_active(&runtime, &alice, "a declaration that binds the identity");
+}
+
+/// The same for an identity Core answers hosted on its first use: a lazy
+/// pass leaves it for that use, and the strict membership a flow's admission
+/// asks for creates its member through its host, on the session of its
+/// pending first-boot row.
+#[tokio::test]
+async fn a_hosted_create_of_a_broken_identity_reads_its_bootstrap_entry_active() {
+    let placed_identity = identity("personal:placed");
+    let session = SessionId::new();
+    let state_dir = tempfile::tempdir().expect("state dir");
+    FirstBootManifest::write_new(
+        state_dir.path(),
+        vec![FirstBootRow::Resume {
+            identity: placed_identity.clone(),
+            session: session.clone(),
+        }],
+    )
+    .expect("the manifest writes");
+    let core = Arc::new(SeatCore {
+        resumes_onto_session: true,
+        ..SeatCore::default()
+    });
+    let runtime = runtime_over(Some(state_dir.path()), &core);
+    let specs = vec![placed(&placed_identity)];
+    let result = crate::identity_first::orchestrator::lazy_register_flow(&runtime, &specs, None)
+        .await
+        .expect("the lazy pass runs");
+    assert!(
+        matches!(
+            result.outcomes.get(&placed_identity),
+            Some(crate::identity_first::orchestrator::RestoreOutcome::Dormant { .. })
+        ),
+        "the lazy pass leaves the placed identity for its first use: {:?}",
+        result.outcomes.get(&placed_identity)
+    );
+    broken_bootstrap_entry(&runtime, &placed_identity);
+
+    runtime
+        .materialize_all_required()
+        .await
+        .expect("the required membership is made");
+
+    assert_eq!(
+        (
+            core.creates.load(Ordering::SeqCst),
+            core.resumes.load(Ordering::SeqCst)
+        ),
+        (0, 1),
+        "the host created the member by resuming the row's session"
+    );
+    assert_eq!(
+        core.session_of(&placed_identity).as_ref(),
+        Some(&session),
+        "on the row's session"
+    );
+    assert_bootstrap_entry_active(&runtime, &placed_identity, "a hosted create");
+}
+
+/// A lazy pass with a background warm over two live identities whose wakes
+/// the pass met refused: `alice` for a cause that clears on its own (Core
+/// left her declaration to its next apply), `bob` for one that does not.
+/// Publishes the pass's snapshot, which starts the pass's warm, and waits
+/// for that warm to end. Answers the two causes as the pass recorded them.
+async fn install_a_pass_that_refused_two(
+    runtime: &Arc<IdentityRuntime>,
+    core: &Arc<SeatCore>,
+    alice: &AgentIdentity,
+    bob: &AgentIdentity,
+) -> (String, String) {
+    use crate::identity_first::orchestrator::{RestoreFlowResult, RestoreOutcome};
+
+    for identity in [alice, bob] {
+        register_live(runtime, &core.core, spec(identity), 0, SessionId::new())
+            .await
+            .expect("registered live");
+    }
+    let mode = super::IdentityBootstrapMode::LazyWithBackgroundWarm {
+        concurrency: Some(1),
+    };
+    let generation = runtime.begin_identity_bootstrap_pending(mode.clone());
+    {
+        let mut entries = runtime.entries.write().await;
+        for identity in [alice, bob] {
+            entries
+                .get_mut(identity)
+                .expect("the entry is bound to the pass")
+                .bootstrap_generation = generation;
+        }
+    }
+    let clearing = IdentityRuntimeError::IdentityWakeRetryable {
+        identity: alice.clone(),
+        session_id: None,
+        detail: "Core left the identity's declaration to its next apply".to_string(),
+    };
+    let lasting = IdentityRuntimeError::Internal("the host's build of the member failed".into());
+    assert!(
+        clearing.clears_on_its_own() && !lasting.clears_on_its_own(),
+        "one refusal of each class"
+    );
+    let causes = (clearing.to_string(), lasting.to_string());
+    let result = RestoreFlowResult {
+        outcomes: std::collections::BTreeMap::from([
+            (alice.clone(), RestoreOutcome::Refused(Arc::new(clearing))),
+            (bob.clone(), RestoreOutcome::Refused(Arc::new(lasting))),
+        ]),
+        managed_edges: Vec::new(),
+        unlisted: std::collections::BTreeMap::new(),
+        roster_listings_superseded: std::collections::BTreeSet::new(),
+    };
+    runtime
+        .install_identity_bootstrap(generation, mode, &[spec(alice), spec(bob)], &result)
+        .await;
+    let warm = runtime.bootstrap_task.lock().await.take();
+    if let Some(warm) = warm {
+        tokio::time::timeout(std::time::Duration::from_secs(30), warm)
+            .await
+            .expect("the pass's warm ends")
+            .expect("the pass's warm does not panic");
+    }
+    causes
+}
+
+/// The pass's own warm asks Core again for an identity the pass settled
+/// broken for a refusal that clears on its own, and for no other broken
+/// identity: Core answers the first live, so it reads active with no cause
+/// left, and the identity whose refusal does not clear stays broken with its
+/// cause, never asked.
+#[tokio::test]
+async fn the_pass_warm_asks_core_again_only_where_the_refusal_clears_on_its_own() {
+    let alice = identity("personal:alice");
+    let bob = identity("personal:bob");
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+
+    let (_, bob_cause) = install_a_pass_that_refused_two(&runtime, &core, &alice, &bob).await;
+
+    assert_eq!(
+        core.wakes.load(Ordering::SeqCst),
+        1,
+        "the warm asked Core once: for the identity whose refusal clears on its own"
+    );
+    let status = runtime.identity_bootstrap_status();
+    let entry = |identity: &AgentIdentity| {
+        status
+            .identities
+            .get(identity)
+            .map(|entry| (entry.state, entry.error.clone()))
+    };
+    assert_eq!(
+        entry(&alice),
+        Some((super::IdentityBootstrapState::Active, None)),
+        "{status:?}"
+    );
+    assert_eq!(
+        entry(&bob),
+        Some((super::IdentityBootstrapState::Broken, Some(bob_cause))),
+        "{status:?}"
+    );
+    assert_eq!(
+        (status.counts.broken, status.counts.warming, status.ready),
+        (1, 0, false),
+        "{status:?}"
+    );
+}
+
+/// A warm whose second ask Core refuses again in the same class ends after
+/// that one ask: the entry stays broken with the cause the pass recorded,
+/// nothing reads warming, and nothing is asked a third time.
+#[tokio::test]
+async fn a_pass_warm_core_refuses_again_leaves_the_entry_broken_and_ends() {
+    let alice = identity("personal:alice");
+    let bob = identity("personal:bob");
+    let core = Arc::new(SeatCore::default());
+    *lock(&core.wake_refusal) = Some(meerkat_mob::MemberWakeRefusal::WakeTimedOut);
+    let runtime = runtime_over(None, &core);
+
+    let (alice_cause, bob_cause) =
+        install_a_pass_that_refused_two(&runtime, &core, &alice, &bob).await;
+
+    assert_eq!(
+        core.wakes.load(Ordering::SeqCst),
+        1,
+        "the warm asked Core once and did not ask again"
+    );
+    let status = runtime.identity_bootstrap_status();
+    let entry = |identity: &AgentIdentity| {
+        status
+            .identities
+            .get(identity)
+            .map(|entry| (entry.state, entry.error.clone()))
+    };
+    assert_eq!(
+        entry(&alice),
+        Some((super::IdentityBootstrapState::Broken, Some(alice_cause))),
+        "the entry keeps the cause the pass recorded: {status:?}"
+    );
+    assert_eq!(
+        entry(&bob),
+        Some((super::IdentityBootstrapState::Broken, Some(bob_cause))),
+        "{status:?}"
+    );
+    assert_eq!(
+        (status.counts.broken, status.counts.warming, status.ready),
+        (2, 0, false),
+        "{status:?}"
+    );
+}
+
+/// A wake that succeeds while an explicit materialization of the identity is
+/// running leaves the warming entry to that materialization, so the
+/// bootstrap does not read ready before its later steps. What the
+/// materialization puts back when it then ends refused for a cause that
+/// clears on its own is active, never the broken entry it had replaced.
+#[tokio::test]
+async fn a_wake_beside_a_running_materialization_leaves_its_warming_entry_to_it() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+    register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
+        .await
+        .expect("registered live");
+    let generation = broken_bootstrap_entry(&runtime, &alice);
+
+    runtime.mark_bootstrap_materialization_started(&alice, Some(generation));
+    runtime.settle_successful_wake(&alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (
+            status.identities.get(&alice).map(|entry| entry.state),
+            status.counts.warming,
+            status.ready
+        ),
+        (Some(super::IdentityBootstrapState::Warming), 1, false),
+        "the entry stays the running materialization's: {status:?}"
+    );
+
+    let refused = IdentityRuntimeError::IdentityWakeRetryable {
+        identity: alice.clone(),
+        session_id: None,
+        detail: "Core's wake timed out".to_string(),
+    };
+    runtime
+        .mark_bootstrap_materialization_finished(&alice, Some(&refused), Some(generation))
+        .await;
+    assert_bootstrap_entry_active(
+        &runtime,
+        &alice,
+        "a materialization that ended refused after the wake succeeded",
+    );
+}
+
+/// The eager pass records a refused seat on the identity's entry as its
+/// restore progress, beside the cause. Once the identity's wake succeeds the
+/// entry reads active and carries neither: a refused restore progress left
+/// on an active entry would still name the refusal.
+#[tokio::test]
+async fn a_successful_wake_clears_the_refused_restore_progress_with_the_cause() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+    register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
+        .await
+        .expect("registered live");
+    broken_bootstrap_entry(&runtime, &alice);
+    let refused = super::IdentityRestoreProgress::Refused {
+        code: -32000,
+        kind: Some("identity_wake_retryable".to_string()),
+    };
+    runtime.publish_restore_progress(
+        &alice,
+        refused.clone(),
+        Some("Core left the identity's declaration to its next apply".to_string()),
+    );
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        status
+            .identities
+            .get(&alice)
+            .map(|entry| (entry.state, entry.restore.clone())),
+        Some((super::IdentityBootstrapState::Broken, Some(refused))),
+        "the eager pass recorded the refused seat: {status:?}"
+    );
+
+    runtime.settle_successful_wake(&alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        status.identities.get(&alice).map(|entry| (
+            entry.state,
+            entry.error.clone(),
+            entry.restore.clone()
+        )),
+        Some((super::IdentityBootstrapState::Active, None, None)),
+        "the active entry carries no refusal, as a cause or as restore progress: {status:?}"
+    );
+    assert!(status.ready, "{status:?}");
+}
+
+/// A roster pass over `identity`, which this runtime has registered. With
+/// no `refused`, the pass declares nothing for it (its record is its row in
+/// the mob's identity store): the pass's flow holds no outcome of it, so its
+/// snapshot is settled from Core's reads alone. With one, the pass's wake of
+/// the identity was refused with it.
+async fn install_a_pass_over(
+    runtime: &Arc<IdentityRuntime>,
+    identity: &AgentIdentity,
+    refused: Option<IdentityRuntimeError>,
+) {
+    use crate::identity_first::orchestrator::{RestoreFlowResult, RestoreOutcome};
+
+    let mode = super::IdentityBootstrapMode::EagerMaterialize;
+    let generation = runtime.begin_identity_bootstrap_pending(mode.clone());
+    let result = RestoreFlowResult {
+        outcomes: refused
+            .map(|error| (identity.clone(), RestoreOutcome::Refused(Arc::new(error))))
+            .into_iter()
+            .collect(),
+        managed_edges: Vec::new(),
+        unlisted: std::collections::BTreeMap::new(),
+        roster_listings_superseded: std::collections::BTreeSet::new(),
+    };
+    runtime
+        .install_identity_bootstrap(generation, mode, &[spec(identity)], &result)
+        .await;
+}
+
+/// The bootstrap entry of `identity` as the snapshot reads it now: its
+/// state and its cause.
+fn bootstrap_entry_of(
+    runtime: &IdentityRuntime,
+    identity: &AgentIdentity,
+) -> (super::IdentityBootstrapState, Option<String>) {
+    let status = runtime.identity_bootstrap_status();
+    let entry = status
+        .identities
+        .get(identity)
+        .unwrap_or_else(|| panic!("the snapshot tracks the identity: {status:?}"));
+    (entry.state, entry.error.clone())
+}
+
+/// An identity Core holds no member of, because it awaits `cause`, reads
+/// broken after a roster pass, with a cause that says `names`. Core then
+/// ends the wait and seats the identity's member in a step of its own: no
+/// pass follows and no door of the identity is used. The lifecycle
+/// projection reaches the seat in Core's journal, and the entry reads active
+/// with no cause left.
+async fn core_s_own_seat_raises_the_entry_a_pass_left_broken(
+    cause: meerkat_mob::UnseatedEntryCause,
+    names: &str,
+) {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    core.core.keep_journal();
+    let runtime = runtime_over(None, &core);
+    runtime.bind_lifecycle_projection(None);
+    // Registered as a pass registers an identity whose record is its row:
+    // nothing is declared to Core, which holds no member of it.
+    runtime.register_locked(spec(&alice)).await;
+    lock(&core.unseated).insert(alice.clone(), cause);
+    runtime.settle_lifecycle_projection().await;
+
+    install_a_pass_over(&runtime, &alice, None).await;
+    let (state, error) = bootstrap_entry_of(&runtime, &alice);
+    assert_eq!(
+        state,
+        super::IdentityBootstrapState::Broken,
+        "the pass settles the unseated identity broken: {error:?}"
+    );
+    assert!(
+        error.as_deref().is_some_and(|error| error.contains(names)),
+        "the broken entry names what the identity awaits: {error:?}"
+    );
+
+    lock(&core.unseated).remove(&alice);
+    bind_live(
+        &core.core,
+        &alice,
+        &spec(&alice).profile,
+        0,
+        Some(SessionId::new()),
+    )
+    .expect("Core seats the identity's member");
+    runtime.settle_lifecycle_projection().await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (
+            bootstrap_entry_of(&runtime, &alice),
+            status.counts.broken,
+            status.ready
+        ),
+        ((super::IdentityBootstrapState::Active, None), 0, true),
+        "the entry stays broken although Core seated the identity's member: {status:?}"
+    );
+}
+
+/// The end of a host's preparation: Core seats the member of an identity
+/// that awaited it, and its bootstrap entry reads active with no further
+/// pass and no use of the identity.
+#[tokio::test]
+async fn a_seat_core_makes_at_a_preparation_s_end_reads_the_broken_entry_active() {
+    core_s_own_seat_raises_the_entry_a_pass_left_broken(
+        meerkat_mob::UnseatedEntryCause::PreparationPending,
+        "awaits its host's preparation",
+    )
+    .await;
+}
+
+/// The same for a seat Core owed the identity and made later.
+#[tokio::test]
+async fn a_seat_core_owed_an_identity_reads_the_broken_entry_active_once_made() {
+    core_s_own_seat_raises_the_entry_a_pass_left_broken(
+        meerkat_mob::UnseatedEntryCause::SeatOwed,
+        "Core owes the identity its seat",
+    )
+    .await;
+}
+
+/// A seat is not a member Core vouches for. After a pass settled an
+/// identity broken because it awaited its preparation, Core seats its
+/// member and holds that member Broken (its restore failed). The lifecycle
+/// projection reaches the seat, and the entry keeps the broken state the
+/// pass gave it.
+#[tokio::test]
+async fn a_seat_of_a_member_core_holds_broken_keeps_the_pass_s_broken_entry() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    core.core.keep_journal();
+    let runtime = runtime_over(None, &core);
+    runtime.bind_lifecycle_projection(None);
+    // Registered as a pass registers an identity whose record is its row:
+    // nothing is declared to Core, which holds no member of it.
+    runtime.register_locked(spec(&alice)).await;
+    lock(&core.unseated).insert(
+        alice.clone(),
+        meerkat_mob::UnseatedEntryCause::PreparationPending,
+    );
+    runtime.settle_lifecycle_projection().await;
+    install_a_pass_over(&runtime, &alice, None).await;
+    let settled = bootstrap_entry_of(&runtime, &alice);
+    assert_eq!(
+        settled.0,
+        super::IdentityBootstrapState::Broken,
+        "the pass settles the unseated identity broken: {settled:?}"
+    );
+
+    lock(&core.unseated).remove(&alice);
+    bind_live(
+        &core.core,
+        &alice,
+        &spec(&alice).profile,
+        0,
+        Some(SessionId::new()),
+    )
+    .expect("Core seats the identity's member");
+    core.core.mark_broken(
+        &alice,
+        crate::identity_first::bridge::CoreBrokenMember::new("the member's restore failed"),
+    );
+    runtime.settle_lifecycle_projection().await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (bootstrap_entry_of(&runtime, &alice), status.ready),
+        (settled, false),
+        "the seat of a member Core holds Broken raised the entry: {status:?}"
+    );
+}
+
+/// A seat Core journaled before a pass read Core tells that pass nothing
+/// new. Core holds an identity's member seated; the pass's wake of it is
+/// refused for good, so the pass settles it broken with that refusal. The
+/// lifecycle projection reaches the member's seat only afterwards (the
+/// journal did not read before). The entry keeps the pass's broken state
+/// and its cause: only a seat Core makes after the pass's reads raises it.
+#[tokio::test]
+async fn a_seat_journaled_before_a_pass_and_reached_after_it_keeps_the_pass_s_broken_entry() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    core.core.keep_journal();
+    let runtime = runtime_over(None, &core);
+    runtime.bind_lifecycle_projection(None);
+    runtime.settle_lifecycle_projection().await;
+
+    // From here Core's journal does not read: the projection reaches the
+    // seat below only once it reads again, after the pass.
+    core.journal_pages_fail_before
+        .store(u64::MAX, Ordering::SeqCst);
+    register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
+        .await
+        .expect("registered live");
+    let refusal = IdentityRuntimeError::Internal("the host's build of the member failed".into());
+    let settled = (
+        super::IdentityBootstrapState::Broken,
+        Some(refusal.to_string()),
+    );
+    install_a_pass_over(&runtime, &alice, Some(refusal)).await;
+    assert_eq!(
+        bootstrap_entry_of(&runtime, &alice),
+        settled,
+        "the pass settles the identity broken with its wake's refusal"
+    );
+
+    core.journal_pages_fail_before.store(0, Ordering::SeqCst);
+    runtime.settle_lifecycle_projection().await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (bootstrap_entry_of(&runtime, &alice), status.ready),
+        (settled, false),
+        "a seat Core journaled before the pass raised the entry the pass settled: {status:?}"
+    );
+}
+
+/// The pass and Core's seat cross. The pass reads Core's entry of an
+/// identity while Core holds no member of it; before the pass publishes its
+/// snapshot, Core seats the member and the lifecycle projection has run
+/// that seat's side effects. The pass then publishes what it read: broken.
+/// No later journal fact comes for that seat, so the pass reads Core's
+/// entry of each identity it settled this way once more after it published,
+/// and the entry reads active.
+#[tokio::test]
+async fn a_pass_that_read_core_before_a_seat_and_published_after_it_reads_the_entry_active() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    core.core.keep_journal();
+    let runtime = runtime_over(None, &core);
+    runtime.bind_lifecycle_projection(None);
+    // Registered as a pass registers an identity whose record is its row:
+    // nothing is declared to Core, which holds no member of it.
+    runtime.register_locked(spec(&alice)).await;
+    lock(&core.unseated).insert(
+        alice.clone(),
+        meerkat_mob::UnseatedEntryCause::PreparationPending,
+    );
+    runtime.settle_lifecycle_projection().await;
+
+    // The pass reads Core's entry of the identity twice before it settles
+    // it (its view, then why no member holds it): the second read is held
+    // once Core answered it.
+    let (reached_tx, reached_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    *lock(&core.entry_gate) = Some((1, reached_tx, release_rx));
+    let pass = install_a_pass_over(&runtime, &alice, None);
+    let seat = async {
+        tokio::time::timeout(Duration::from_secs(10), reached_rx)
+            .await
+            .expect("the pass reads Core's entry of the identity")
+            .expect("the gate signals");
+        lock(&core.unseated).remove(&alice);
+        bind_live(
+            &core.core,
+            &alice,
+            &spec(&alice).profile,
+            0,
+            Some(SessionId::new()),
+        )
+        .expect("Core seats the identity's member");
+        runtime.settle_lifecycle_projection().await;
+        release_tx.send(()).expect("release the pass's read");
+    };
+    tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(pass, seat) })
+        .await
+        .expect("the pass ends once its read is released");
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (
+            bootstrap_entry_of(&runtime, &alice),
+            status.counts.broken,
+            status.ready
+        ),
+        ((super::IdentityBootstrapState::Active, None), 0, true),
+        "the pass published the broken state it read before Core's seat, and nothing raised \
+         it: {status:?}"
+    );
+}
+
+/// A runtime whose roster pass settled `personal:alice` broken because she
+/// awaits her host's preparation, with the lifecycle projection bound and at
+/// the head of Core's journal: the runtime, its Core and the identity.
+async fn a_pass_left_an_unseated_identity_broken()
+-> (Arc<IdentityRuntime>, Arc<SeatCore>, AgentIdentity) {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    core.core.keep_journal();
+    let runtime = runtime_over(None, &core);
+    runtime.bind_lifecycle_projection(None);
+    // Registered as a pass registers an identity whose record is its row:
+    // nothing is declared to Core, which holds no member of it.
+    runtime.register_locked(spec(&alice)).await;
+    lock(&core.unseated).insert(
+        alice.clone(),
+        meerkat_mob::UnseatedEntryCause::PreparationPending,
+    );
+    runtime.settle_lifecycle_projection().await;
+    install_a_pass_over(&runtime, &alice, None).await;
+    assert_eq!(
+        bootstrap_entry_of(&runtime, &alice).0,
+        super::IdentityBootstrapState::Broken,
+        "the pass settles the unseated identity broken"
+    );
+    (runtime, core, alice)
+}
+
+/// Core ends `identity`'s wait and seats its member in a step of its own,
+/// and the lifecycle projection runs that seat's side effects.
+async fn core_seats_and_the_projection_reaches_it(
+    runtime: &IdentityRuntime,
+    core: &SeatCore,
+    identity: &AgentIdentity,
+) {
+    lock(&core.unseated).remove(identity);
+    bind_live(
+        &core.core,
+        identity,
+        &spec(identity).profile,
+        0,
+        Some(SessionId::new()),
+    )
+    .expect("Core seats the identity's member");
+    runtime.settle_lifecycle_projection().await;
+}
+
+/// While a new pass is pending, no seat raises an entry: the pending step
+/// drops the head the previous pass read, so a seat Core makes before the
+/// new pass has read anything is not judged against the earlier pass. The
+/// new pass settles the identity itself.
+#[tokio::test]
+async fn a_seat_during_a_pending_pass_raises_nothing() {
+    let (runtime, core, alice) = a_pass_left_an_unseated_identity_broken().await;
+    let _pending_generation =
+        runtime.begin_identity_bootstrap_pending(super::IdentityBootstrapMode::EagerMaterialize);
+    let pending = bootstrap_entry_of(&runtime, &alice);
+
+    core_seats_and_the_projection_reaches_it(&runtime, &core, &alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (bootstrap_entry_of(&runtime, &alice), status.complete),
+        (pending, false),
+        "a seat raised an entry of a pending pass: {status:?}"
+    );
+}
+
+/// A pass that fails before its reads of Core stamps the entries that are
+/// not active with its failure. No seat raises an entry of that snapshot:
+/// the failed pass read no head, and it keeps none of the pass before it.
+#[tokio::test]
+async fn a_seat_after_a_pass_that_failed_before_its_reads_raises_nothing() {
+    let (runtime, core, alice) = a_pass_left_an_unseated_identity_broken().await;
+    let generation =
+        runtime.begin_identity_bootstrap_pending(super::IdentityBootstrapMode::EagerMaterialize);
+    runtime.fail_identity_bootstrap(
+        generation,
+        &IdentityRuntimeError::Internal("the roster provider failed".into()),
+    );
+    let stamped = bootstrap_entry_of(&runtime, &alice);
+    assert_eq!(
+        stamped.0,
+        super::IdentityBootstrapState::Broken,
+        "the failed pass stamps the identity: {stamped:?}"
+    );
+
+    core_seats_and_the_projection_reaches_it(&runtime, &core, &alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (bootstrap_entry_of(&runtime, &alice), status.ready),
+        (stamped, false),
+        "a seat raised an entry a failed pass stamped: {status:?}"
+    );
+}
+
+/// A pass whose read of the head of Core's journal fails keeps no head, so
+/// no seat raises an entry of its snapshot: the entry waits for the next
+/// pass.
+#[tokio::test]
+async fn a_seat_after_a_pass_whose_journal_head_did_not_read_raises_nothing() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    core.core.keep_journal();
+    let runtime = runtime_over(None, &core);
+    runtime.bind_lifecycle_projection(None);
+    // Registered as a pass registers an identity whose record is its row:
+    // nothing is declared to Core, which holds no member of it.
+    runtime.register_locked(spec(&alice)).await;
+    lock(&core.unseated).insert(
+        alice.clone(),
+        meerkat_mob::UnseatedEntryCause::PreparationPending,
+    );
+    runtime.settle_lifecycle_projection().await;
+    core.journal_head_failures.store(1, Ordering::SeqCst);
+    install_a_pass_over(&runtime, &alice, None).await;
+    assert_eq!(
+        core.journal_head_failures.load(Ordering::SeqCst),
+        0,
+        "the pass's read of the journal's head failed"
+    );
+    let settled = bootstrap_entry_of(&runtime, &alice);
+    assert_eq!(
+        settled.0,
+        super::IdentityBootstrapState::Broken,
+        "the pass settles the unseated identity broken: {settled:?}"
+    );
+
+    core_seats_and_the_projection_reaches_it(&runtime, &core, &alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (bootstrap_entry_of(&runtime, &alice), status.ready),
+        (settled, false),
+        "a seat raised an entry of a pass that read no journal head: {status:?}"
+    );
+}
+
+/// Where Core's entry of the identity cannot be read at its member's seat,
+/// the seat raises nothing: a member Core may hold Broken is never read
+/// active on a read that could not tell.
+#[tokio::test]
+async fn a_seat_whose_entry_read_fails_raises_nothing() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore {
+        entry_read_fails: true,
+        ..SeatCore::default()
+    });
+    core.core.keep_journal();
+    let runtime = runtime_over(None, &core);
+    runtime.bind_lifecycle_projection(None);
+    // Registered as a pass registers an identity whose record is its row:
+    // nothing is declared to Core, which holds no member of it.
+    runtime.register_locked(spec(&alice)).await;
+    runtime.settle_lifecycle_projection().await;
+    install_a_pass_over(&runtime, &alice, None).await;
+    let settled = bootstrap_entry_of(&runtime, &alice);
+    assert_eq!(
+        settled.0,
+        super::IdentityBootstrapState::Broken,
+        "the pass settles the identity it could not read broken: {settled:?}"
+    );
+
+    core_seats_and_the_projection_reaches_it(&runtime, &core, &alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (bootstrap_entry_of(&runtime, &alice), status.ready),
+        (settled, false),
+        "a seat raised an entry although Core's entry did not read: {status:?}"
+    );
+}
+
+/// Which seats are news to a snapshot: one past the journal head its pass
+/// read, in the same journal. A seat at or below that head is not, and
+/// neither is a seat of another journal (the mob was made again between the
+/// two reads): the next pass reads that journal's head.
+#[tokio::test]
+async fn only_a_later_seat_of_the_same_journal_is_news_to_a_snapshot() {
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+    *lock(&runtime.bootstrap_seen_through) = Some(MemberLifecycleJournalHead::new("one", 3));
+    assert!(
+        !runtime.seat_is_news_to_the_bootstrap("another", 9),
+        "a seat of another journal is not news"
+    );
+    assert_eq!(
+        [2, 3, 4].map(|cursor| runtime.seat_is_news_to_the_bootstrap("one", cursor)),
+        [false, false, true],
+        "only a seat past the head the pass read is news"
+    );
 }
 
 /// A materialization or warm of a member Core already holds, which Core

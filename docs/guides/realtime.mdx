@@ -54,7 +54,7 @@ Key invariants:
 `ModelCapabilities.realtime: bool` is set per model in the curated catalog (`meerkat-models`; the `ModelCapabilities` type lives in `meerkat_core::model_profile`). Capability is catalog data, not prefix inference:
 
 - **OpenAI Realtime**: `gpt-realtime-2` — the model for the ordinary shipped Realtime adapter, with still-image input advertised as `capabilities.image_in == true`.
-- **Public GPT Live**: `gpt-live-1` also advertises `realtime == true`, but requires the host-composed `openai-live` / execution-identity / WebRTC path described in [GPT Live](#gpt-live-public-openai-live-api), not the Realtime WebSocket factory.
+- **Public GPT Live**: `gpt-live-1.1` (the default on main) and `gpt-live-1` (the default in Meerkat 0.9.19) also advertise `realtime == true`, but require the host-composed `openai-live` / execution-identity / WebRTC path described in [GPT Live](#gpt-live-public-openai-live-api), not the Realtime WebSocket factory.
 - **Private experimental GPT Live**: `gpt-live-1-codex` is a separate experimental catalog row on the deprecated `experimental-gpt-live` path, not an ordinary Realtime model.
 - **Gemini**: reserved for future `*-live*` endpoints — no production models today.
 - **Anthropic**: no realtime-capable models today.
@@ -644,7 +644,9 @@ methods do not proxy a placed member's host-local session in multi-host v1.
 
 ## GPT Live (public OpenAI Live API)
 
-`gpt-live-1` is OpenAI's continuous voice model on the public Live API. It is a
+`gpt-live-1.1` is OpenAI's continuous voice model on the public Live API, and
+the default on main. Meerkat 0.9.19 defaults to `gpt-live-1`; a host on
+main can still pin that model. The Live API is a
 different protocol from Realtime: audio runs continuously with provider-owned
 speech scheduling, and the voice model does not run tools. Instead the session is
 started with a *client delegation*: when the voice model decides a request
@@ -660,15 +662,24 @@ Known issue, noted 2026-11-14: in Meerkat 0.8.38 through 0.9.14, after a text tu
 The path is compiled with the `openai-live` feature (`meerkat`, `meerkat-rpc`,
 `meerkat-mob`, `meerkat-mob-mcp`; `meerkat-openai/live`). The host composes
 `ExperimentalGptLiveOpenAuthority::new_public(PublicGptLiveOpenAuthorityConfig)`
-with an OpenAI API-key binding in the realm, the model `gpt-live-1`, a voice,
-and optional trusted session instructions. No operator, Gate0, or realm
-admission applies: the catalog row and the configured binding are the
-admission. The `gpt-live` model family never selects the Realtime WebSocket
-factory.
+with an OpenAI API-key binding in the realm, the model, a voice, and optional
+trusted session instructions. The model is `gpt-live-1.1`
+(`meerkat::GPT_LIVE_PUBLIC_MODEL`); the host identity may name any released
+`gpt-live` catalog row instead, so a host keeps the original model by naming
+`gpt-live-1`. No operator, Gate0, or realm admission applies: the catalog row
+and the configured binding are the admission. The `gpt-live` model family
+never selects the Realtime WebSocket factory.
+
+The execution profile id below, `openai.gpt-live-1.client-context.v1`, is the
+same for both models. It names the client-context profile, not the model
+revision: the host identity owns the model, so a consumer's `live/open` does
+not change when the host moves to `gpt-live-1.1`.
 
 Known released public Live voice choices include `alloy`, `ash`, `ballad`,
-`beacon`, `bossa`, `cedar`, `cinder`, `coral`, `delta`, `echo`, `gleam`,
-`marin`, `meridian`, `quartz`, `ripple`, `sage`, `shimmer`, `stone`, `tempo`,
+`beacon`, `bossa`, `brise`, `calandria`, `cedar`, `cinder`, `compas`, `coral`,
+`delta`, `destello`, `echo`, `flitz`, `gleam`, `halo`, `harema`, `hornero`,
+`juni`, `luciernaga`, `marin`, `meridian`, `nira`, `noeul`, `nuri`, `pearl`,
+`quartz`, `ripple`, `sage`, `shida`, `shimmer`, `sillage`, `stone`, `tempo`,
 `verse`, `vesper`, `willow`. This is not a closed set enforced by Meerkat:
 the broker warns for other nonempty names and forwards them to the provider.
 Acceptance still depends on the service and account; the warning does not
@@ -878,6 +889,19 @@ context" only after actual media activation. `ProviderAcknowledged` proves an
 exact provider receipt, not model consumption, spoken output, or playback.
 Summary failure remains visible while media can remain active; it never
 silently changes to ready or falls back to raw history.
+
+A failed summary degrades the call, it does not disable it. The failure is
+terminal for the channel (one preparation per channel, never retried), so no
+summary will arrive. On main, nothing waits for one: the result of
+delegated work is released at once, and rows committed during the call (a
+typed turn, another member's answer, runtime work) are delivered once the
+reserved history prefix has been forgone, which the channel's context drain
+does before the first such row. The voice then works without the earlier
+conversation's summary, `Failed(reason)` stays the reported state for the
+rest of the call, and the next call prepares a summary afresh. In 0.9.19 and
+earlier a failed summary held every delegated result and every later row for
+the rest of the call: the delegated work ran and its answer reached the text
+conversation, while the voice kept saying it would report back.
 
 The provider owner bounds the total append and fragments it within the public
 500-token limit. A complete acknowledgement requires every exact fragment
@@ -1365,12 +1389,12 @@ least one release.
 
 ## Limitations and known gaps
 
-- **Ordinary/default composition uses OpenAI Realtime.** Its provider integration is OpenAI's Realtime API (`gpt-realtime-2`), not Azure OpenAI (`azure_openai`) or other providers. Public `gpt-live-1` uses the separate host-composed `openai-live` / execution-identity / WebRTC path above; the private experimental path is deprecated.
+- **Ordinary/default composition uses OpenAI Realtime.** Its provider integration is OpenAI's Realtime API (`gpt-realtime-2`), not Azure OpenAI (`azure_openai`) or other providers. Public GPT Live (`gpt-live-1.1`, `gpt-live-1`) uses the separate host-composed `openai-live` / execution-identity / WebRTC path above; the private experimental path is deprecated.
 - **One live channel per session.** A session has at most one live channel at a time. For per-member live channels in mobs, open channels against individual member sessions.
 - **Deferred sessions are model-gated.** `live/open` may materialize a deferred session whose resolved model is realtime-capable; a deferred non-realtime session is rejected before channel creation. When the open materializes a deferred session, or opens one whose create-time prompt is still staged, the prompt reaches the realtime model as the session's first user row: the run-start hooks admit it once, and a later text turn does not deliver it again. A hook that refuses it keeps it staged for the first text turn; the open goes ahead without it and reports `staged_prompt_refused` in the result's `advisories`.
 - **Live rows wait for a running member turn.** Transcript rows commit in arrival order behind a running turn of the member, so the persisted transcript can lag the conversation by that turn's length (on a WebSocket or WebRTC channel, by each member turn queued behind it while turns run back to back; that channel's voice and events keep flowing meanwhile); rows handed to a channel close are held in memory until they commit and are lost if the process exits first, and a row released mid-close can commit ahead of an earlier held row (see [Transcript rows while the member's turn runs](#transcript-rows-while-the-member%E2%80%99s-turn-runs)).
 - **Ordinary Realtime refresh is not instruction/history replay.** Supported mutable settings such as visible tools can refresh; canonical `System`-sequence changes, model/provider swaps, and canonical transcript or user-content-registry rewrites require `live/close` + `live/open`. The adapter remains fixed to PCM 24 kHz mono, including after reopen.
-- **GPT Live may delegate a question asked over its own playback.** Public `gpt-live-1` sessions use client delegation for the whole session, and the provider's delegation events carry no typed reason, so Meerkat cannot keep a single turn native. A question that starts while the assistant is still speaking, before the cue for a delegated result has been sent, can be routed to the executor even when it asks about the conversation itself. The user then hears the answer late, in the same voice, once the executor's turn has finished and its result has been spoken after at least 1.6 s of output silence; occasionally the voice instead resumes its earlier readout and never answers, and the question has to be asked again.
+- **GPT Live may delegate a question asked over its own playback.** Public GPT Live sessions use client delegation for the whole session, and the provider's delegation events carry no typed reason, so Meerkat cannot keep a single turn native. A question that starts while the assistant is still speaking, before the cue for a delegated result has been sent, can be routed to the executor even when it asks about the conversation itself. The user then hears the answer late, in the same voice, once the executor's turn has finished and its result has been spoken after at least 1.6 s of output silence; occasionally the voice instead resumes its earlier readout and never answers, and the question has to be asked again.
 - **A delegated request can be cancelled or refused when a retirement closes the channel.** A GPT Live request admitted in the roughly 1 ms before the channel's control loop claims it is cancelled, and recorded as cancelled, when a retirement of the channel cancels that loop before the provider stream ends: the request's control payload never reached the loop, so it cannot run after the close. A close that lets the provider stream end first runs it after the close. A request that reaches Meerkat after the close began is refused admission and does not run.
 - **A delegated request whose worker could not start can end without a word.** When the machine refuses the report that a GPT Live delegation's worker did not start, the request is retired without a narration. The machine refuses that report only when the session or the channel is gone or its binding is stale.
 

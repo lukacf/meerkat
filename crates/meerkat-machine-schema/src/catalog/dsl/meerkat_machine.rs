@@ -1817,6 +1817,10 @@ pub enum LiveContextDeliveryReadiness {
     #[default]
     Ready,
     Pending,
+    /// A released value that the machine no longer answers: a failed
+    /// bootstrap forgoes its history prefix and observes as `Ready`. It
+    /// keeps its released place so that code written against the released
+    /// values still builds and the values after it keep their order.
     Failed,
     Revoked,
 }
@@ -7750,6 +7754,21 @@ macro_rules! meerkat_catalog_machine_dsl {
                 corr_id: PeerCorrelationId,
                 reason: Enum<InputAbandonReason>,
             },
+            // Appended last: every input before it keeps its place.
+            //
+            // A failed live-context bootstrap forgoes its reserved history
+            // prefix (see the transition). The retained maps are the exact
+            // complement of the outbox, as on the delivered resolution.
+            ForgoLiveContextBootstrap {
+                session_id: String, channel_id: String, lease_id: String,
+                reserved_cursor: u64,
+                retained_sessions: Map<String, String>,
+                retained_cursors: Map<String, u64>,
+                retained_digests: Map<String, String>,
+                retained_commits: Map<String, String>,
+                retained_dispositions: Map<String, Enum<LiveContextRowDisposition>>,
+                retained_append_by_cursor: Map<u64, String>,
+            },
         }
 
         surface_only [
@@ -10610,10 +10629,17 @@ macro_rules! meerkat_catalog_machine_dsl {
                 == self.live_context_preparation_phase_by_channel.keys()
             && self.live_context_bootstrap_append_by_channel.keys()
                 == self.live_context_bootstrap_digest_by_channel.keys()
+            // The context cursor leaves 0 only once the reserved prefix is
+            // closed: summarized (the acknowledgement) or forgone (a failed
+            // bootstrap, ForgoLiveContextBootstrap), and a forgone prefix is
+            // crossed whole.
             && for_all(channel_id in self.live_context_preparation_phase_by_channel.keys(),
                 (self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
                     || !self.live_context_cursor_by_channel.contains_key(channel_id)
-                    || self.live_context_cursor_by_channel.get_copied(channel_id) == Some(0))
+                    || self.live_context_cursor_by_channel.get_copied(channel_id) == Some(0)
+                    || (self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
+                        && self.live_context_cursor_by_channel.get_copied(channel_id).get("value")
+                            >= self.live_context_reserved_cursor_by_channel.get_copied(channel_id).get("value")))
                 && (self.live_context_preparation_phase_by_channel.get_copied(channel_id) != Some(LiveContextPreparationPhase::Failed)
                     || self.live_context_preparation_failure_by_channel.contains_key(channel_id)))
         }
@@ -33177,11 +33203,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 disposition
             }
             guard "result_digest_present" { result_digest != "" }
-            // Results follow the bootstrap summary only; queued context rows
-            // do not hold them (the ObserveLiveContextDeliveryReadiness rule).
-            guard "bootstrap_summary_is_acknowledged" {
+            // Results follow the bootstrap summary's settlement only (its
+            // acknowledgement, or a failure after which none will come);
+            // queued context rows do not hold them (the
+            // ObserveLiveContextDeliveryReadiness rule).
+            guard "bootstrap_summary_is_settled" {
                 !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                 || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
             }
             guard "runtime_binding_matches" {
                 self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
@@ -34446,11 +34475,14 @@ macro_rules! meerkat_catalog_machine_dsl {
                 operation_id, provider_call_ref, output_kind, output_digest
             }
             guard "output_digest_present" { output_digest != "" }
-            // Results follow the bootstrap summary only; queued context rows
-            // do not hold them (the ObserveLiveContextDeliveryReadiness rule).
-            guard "bootstrap_summary_is_acknowledged" {
+            // Results follow the bootstrap summary's settlement only (its
+            // acknowledgement, or a failure after which none will come);
+            // queued context rows do not hold them (the
+            // ObserveLiveContextDeliveryReadiness rule).
+            guard "bootstrap_summary_is_settled" {
                 !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                 || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
             }
             guard "active_binding_matches" {
                 self.live_execution_phase_by_channel.get_copied(channel_id)
@@ -34725,9 +34757,14 @@ macro_rules! meerkat_catalog_machine_dsl {
         // provider-side send is attempted. The sealed runtime bridge accepts
         // only SessionDocument/store commit authority, so surfaces cannot
         // manufacture an append obligation or infer provenance from content.
-        // Delegation results wait only for the bootstrap summary's provider
-        // acknowledgement: the summary is the history a newer result must
-        // follow. Queued context rows do not hold results. They are the
+        // Delegation results wait only for the bootstrap summary to settle:
+        // its provider acknowledgement (the summary is the history a newer
+        // result must follow), or a failed preparation. A failure is
+        // terminal for the channel's one lease, so no summary will arrive
+        // for a result to follow, and a result held for it was held for the
+        // rest of the call: the work ran, its answer reached the text
+        // conversation, and the voice kept saying it would report back.
+        // Queued context rows do not hold results. They are the
         // user's own speech the provider already heard, replayed quietly
         // after the summary with explicit earlier-speech framing, plus typed
         // and runtime-work rows that ride their own generated edges. Those
@@ -34735,7 +34772,7 @@ macro_rules! meerkat_catalog_machine_dsl {
         // them would block results for as long as the user keeps speaking.
         // AuthorizeLiveDelegationResultDelivery and
         // AuthorizeLiveBridgeSubmission guard on the same rule
-        // ("bootstrap_summary_is_acknowledged"); readiness and authorization
+        // ("bootstrap_summary_is_settled"); readiness and authorization
         // must never disagree.
         transition ObserveLiveContextDeliveryReadiness {
             per_phase [Idle, Attached, Running, Retired, Stopped]
@@ -34748,11 +34785,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 session_id: session_id, channel_id: channel_id,
                 readiness:
                     if self.live_revoked_execution_channels.contains(channel_id) { LiveContextDeliveryReadiness::Revoked }
-                    else { if self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed) { LiveContextDeliveryReadiness::Failed }
                     else { if !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                         || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                        || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
                     { LiveContextDeliveryReadiness::Ready }
-                    else { LiveContextDeliveryReadiness::Pending } } }
+                    else { LiveContextDeliveryReadiness::Pending } }
             }
         }
 
@@ -35221,9 +35258,16 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "runtime_binding_matches" {
                 self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
             }
-            guard "bootstrap_is_acknowledged" {
+            // The reserved prefix is closed: summarized, or forgone after a
+            // failed bootstrap (ForgoLiveContextBootstrap moved the cursor
+            // across it).
+            guard "bootstrap_is_settled" {
                 !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                 || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                || (self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
+                    && self.live_context_cursor_by_channel.contains_key(channel_id)
+                    && self.live_context_cursor_by_channel.get_copied(channel_id).get("value")
+                        >= self.live_context_reserved_cursor_by_channel.get_copied(channel_id).get("value"))
             }
             guard "fence_binding_matches" {
                 self.live_execution_fence_by_channel.get_copied(channel_id) == Some(fence_token)
@@ -35273,9 +35317,16 @@ macro_rules! meerkat_catalog_machine_dsl {
                 previous_cursor, next_cursor
             }
             guard "append_present" { append_id != "" }
-            guard "bootstrap_is_acknowledged" {
+            // The reserved prefix is closed: summarized, or forgone after a
+            // failed bootstrap (ForgoLiveContextBootstrap moved the cursor
+            // across it).
+            guard "bootstrap_is_settled" {
                 !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                 || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                || (self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
+                    && self.live_context_cursor_by_channel.contains_key(channel_id)
+                    && self.live_context_cursor_by_channel.get_copied(channel_id).get("value")
+                        >= self.live_context_reserved_cursor_by_channel.get_copied(channel_id).get("value"))
             }
             guard "runtime_binding_matches" {
                 self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
@@ -35417,9 +35468,16 @@ macro_rules! meerkat_catalog_machine_dsl {
                 previous_cursor, next_cursor, tail_cursors
             }
             guard "append_present" { append_id != "" }
-            guard "bootstrap_is_acknowledged" {
+            // The reserved prefix is closed: summarized, or forgone after a
+            // failed bootstrap (ForgoLiveContextBootstrap moved the cursor
+            // across it).
+            guard "bootstrap_is_settled" {
                 !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                 || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                || (self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
+                    && self.live_context_cursor_by_channel.contains_key(channel_id)
+                    && self.live_context_cursor_by_channel.get_copied(channel_id).get("value")
+                        >= self.live_context_reserved_cursor_by_channel.get_copied(channel_id).get("value"))
             }
             guard "runtime_binding_matches" {
                 self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
@@ -35516,9 +35574,16 @@ macro_rules! meerkat_catalog_machine_dsl {
                 previous_cursor, next_cursor
             }
             guard "append_present" { append_id != "" }
-            guard "bootstrap_is_acknowledged" {
+            // The reserved prefix is closed: summarized, or forgone after a
+            // failed bootstrap (ForgoLiveContextBootstrap moved the cursor
+            // across it).
+            guard "bootstrap_is_settled" {
                 !self.live_context_preparation_phase_by_channel.contains_key(channel_id)
                 || self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::ProviderAcknowledged)
+                || (self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
+                    && self.live_context_cursor_by_channel.contains_key(channel_id)
+                    && self.live_context_cursor_by_channel.get_copied(channel_id).get("value")
+                        >= self.live_context_reserved_cursor_by_channel.get_copied(channel_id).get("value"))
             }
             guard "runtime_binding_matches" {
                 self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
@@ -43333,6 +43398,82 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "not_marked" { !self.peer_inputs_ended_in_history.contains(corr_id) }
             update {
                 self.inbound_peer_message_senders.remove(corr_id);
+            }
+            to Idle
+        }
+
+        // Appended last: every transition before it keeps its place.
+        //
+        // A failed bootstrap forgoes its reserved history prefix. The
+        // failure is terminal for the channel's one lease, so no summary
+        // will be delivered here and nothing remains for later rows to
+        // follow. The context cursor crosses the reserved prefix exactly as
+        // the summary's acknowledgement moves it, and the outbox keeps the
+        // same complement, so rows committed during the call (typed turns,
+        // another member's answer, runtime work) are delivered as on a
+        // channel that never asked for a summary. Without this edge a failed
+        // summary left the cursor at 0 with no row that could cross the
+        // prefix, and every such row waited for the rest of the call.
+        // Speech the channel heard while the summary was pending stays
+        // queued as reassertions and replays quietly, as after a late
+        // summary: the typed rows it superseded are ordered against it.
+        transition ForgoLiveContextBootstrap {
+            per_phase [Idle, Attached, Running]
+            on input ForgoLiveContextBootstrap {
+                session_id, channel_id, lease_id, reserved_cursor,
+                retained_sessions, retained_cursors, retained_digests, retained_commits,
+                retained_dispositions, retained_append_by_cursor
+            }
+            guard "exact_failed_preparation" {
+                self.live_channel_session_by_channel.get_cloned(channel_id) == Some(session_id)
+                && self.live_active_channel_by_session.get_cloned(session_id) == Some(channel_id)
+                && self.live_context_preparation_lease_by_channel.get_cloned(channel_id) == Some(lease_id)
+                && self.live_context_reserved_cursor_by_channel.get_copied(channel_id) == Some(reserved_cursor)
+                && self.live_context_preparation_phase_by_channel.get_copied(channel_id) == Some(LiveContextPreparationPhase::Failed)
+                && self.live_experimental_execution_channels.contains(channel_id)
+                && !self.live_revoked_execution_channels.contains(channel_id)
+                && !self.live_context_pending_append_by_channel.contains_key(channel_id)
+            }
+            guard "reserved_prefix_is_not_yet_crossed" {
+                reserved_cursor > 0
+                && self.live_context_cursor_by_channel.get_copied(channel_id) == Some(0)
+            }
+            guard "retained_outbox_is_exact_forgone_complement" {
+                for_all(queued in self.live_context_queued_cursor_by_append.keys(),
+                    if self.live_context_queued_session_by_append.get_cloned(queued) == Some(session_id)
+                        && self.live_context_queued_cursor_by_append.get_copied(queued).get("value") <= reserved_cursor
+                    { !retained_cursors.contains_key(queued) }
+                    else { retained_cursors.get_copied(queued)
+                        == self.live_context_queued_cursor_by_append.get_copied(queued) })
+                && for_all(queued in retained_cursors.keys(),
+                    self.live_context_queued_cursor_by_append.contains_key(queued))
+                && retained_sessions.keys() == retained_cursors.keys()
+                && retained_digests.keys() == retained_cursors.keys()
+                && retained_commits.keys() == retained_cursors.keys()
+                && retained_dispositions.keys() == retained_cursors.keys()
+                && for_all(queued in retained_cursors.keys(),
+                    retained_sessions.get_cloned(queued)
+                        == self.live_context_queued_session_by_append.get_cloned(queued)
+                    && retained_digests.get_cloned(queued)
+                        == self.live_context_queued_digest_by_append.get_cloned(queued)
+                    && retained_commits.get_cloned(queued)
+                        == self.live_context_queued_commit_token_by_append.get_cloned(queued)
+                    && retained_dispositions.get_copied(queued)
+                        == self.live_context_queued_disposition_by_append.get_copied(queued)
+                    && retained_append_by_cursor.get_cloned(retained_cursors.get_copied(queued).get("value"))
+                        == Some(queued))
+                && for_all(cursor in retained_append_by_cursor.keys(),
+                    retained_cursors.get_copied(retained_append_by_cursor.get_cloned(cursor).get("value"))
+                        == Some(cursor))
+            }
+            update {
+                self.live_context_queued_session_by_append = retained_sessions;
+                self.live_context_queued_cursor_by_append = retained_cursors;
+                self.live_context_queued_digest_by_append = retained_digests;
+                self.live_context_queued_commit_token_by_append = retained_commits;
+                self.live_context_queued_disposition_by_append = retained_dispositions;
+                self.live_context_queued_append_by_cursor = retained_append_by_cursor;
+                self.live_context_cursor_by_channel.insert(channel_id, reserved_cursor);
             }
             to Idle
         }

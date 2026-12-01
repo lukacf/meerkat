@@ -5084,6 +5084,21 @@ pub trait CommsRuntime: Send + Sync {
         None
     }
 
+    /// Let listeners that were bound with their accept held begin to accept.
+    ///
+    /// A host that restores a session's trust rows after the session is built
+    /// asks the build to hold the accept of the session's comms listeners
+    /// ([`crate::SessionRuntimeBindings::request_peer_listener_hold`]): the
+    /// listeners are bound, so the address is the session's, and a connection
+    /// made meanwhile waits in the listener's queue. The host calls this once
+    /// the rows are in, and the waiting connections are served. An envelope
+    /// served before that would be judged against an empty trust store and
+    /// dropped, though its sender is trusted a moment later.
+    ///
+    /// Calling it again does nothing, and so does calling it on a runtime
+    /// whose listeners were never held or that has none: the default.
+    fn release_held_listeners(&self) {}
+
     /// Register a peer for admission-only trust without listing it in the
     /// directory.
     ///
@@ -5390,6 +5405,22 @@ pub trait CommsRuntime: Send + Sync {
     ) -> Result<crate::interaction::PeerIngressQueueSnapshot, CommsCapabilityError> {
         Err(CommsCapabilityError::Unsupported(
             "peer_ingress_queue_snapshot".to_string(),
+        ))
+    }
+
+    /// Snapshot the peer-ingress queue with when each queued item entered
+    /// it and what it handed off, in one reading, without draining it.
+    ///
+    /// This is the read to use for a member's inbox: its answer holds the
+    /// queued surface exactly as [`Self::peer_ingress_queue_snapshot`]
+    /// answers it, and beside it the clocks, the queue's bound and the
+    /// delivered record. It is a read-only projection: nothing in it can
+    /// authorize queue mutation.
+    async fn peer_ingress_inbox_snapshot(
+        &self,
+    ) -> Result<crate::interaction::PeerIngressInboxSnapshot, CommsCapabilityError> {
+        Err(CommsCapabilityError::Unsupported(
+            "peer_ingress_inbox_snapshot".to_string(),
         ))
     }
 

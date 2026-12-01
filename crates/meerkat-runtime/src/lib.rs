@@ -156,6 +156,7 @@ pub(crate) mod runtime_loop;
 pub mod runtime_state;
 pub mod service_ext;
 pub mod session_hosting;
+pub mod session_inputs;
 pub(crate) mod silent_intent;
 pub mod stack_relief;
 pub mod store;
@@ -946,6 +947,43 @@ impl TestPeerIngressRuntimeFinalizer {
             .test_stage_mob_peer_overlay(&self.session_id, epoch, endpoints, runtime)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    /// Place this finalizer's session as a mob member, and return the
+    /// incarnation an incarnation-fenced peer message must name for this
+    /// session to admit it.
+    #[doc(hidden)]
+    pub async fn place_test_member(
+        &self,
+    ) -> Result<meerkat_core::comms::PeerRecipientIncarnation, String> {
+        let recipient = meerkat_core::comms::PeerRecipientIncarnation {
+            mob_id: "test-mob".to_string(),
+            agent_identity: "test-member".to_string(),
+            host_id: "test-host".to_string(),
+            binding_generation: 1,
+            member_session_id: self.session_id.to_string(),
+            generation: 1,
+            fence_token: 1,
+        };
+        let incarnation = meerkat_contracts::wire::supervisor_bridge::BridgeMemberIncarnation {
+            mob_id: recipient.mob_id.clone(),
+            agent_identity: recipient.agent_identity.clone(),
+            host_id: recipient.host_id.clone(),
+            binding_generation: recipient.binding_generation,
+            member_session_id: recipient.member_session_id.clone(),
+            generation: recipient.generation,
+            fence_token: recipient.fence_token,
+        };
+        let update = self
+            .machine
+            .begin_member_residency_update(self.session_id.clone())
+            .await;
+        let publication = update
+            .commit(incarnation, None)
+            .await
+            .map_err(|error| format!("test member residency was not placed: {error}"))?;
+        drop(publication);
+        Ok(recipient)
     }
 
     /// Run the exact claimed runtime-bound candidate through real

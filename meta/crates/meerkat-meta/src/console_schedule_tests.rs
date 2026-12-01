@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use meerkat::{
-    HostRunnableInvocation, HostRunnableName, MemoryScheduleStore, ScheduleId, ScheduleService,
+    HostRunnableInvocation, HostRunnableName, MemoryScheduleStore, Occurrence, OccurrenceFilter,
+    Schedule, ScheduleId, ScheduleService, ScheduleStore, SqliteScheduleStore,
 };
 use meerkat_mob::SpawnMemberSpec;
 use serde_json::{Value, json};
@@ -86,6 +87,20 @@ fn fixture_over(
     identity_runtime: Option<Arc<crate::identity_first::IdentityRuntime>>,
     firing: Option<ScheduleFiringHostBinding>,
 ) -> Fixture {
+    let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+    fixture_with_service(temp_dir, owner, runtime, identity_runtime, firing, service)
+}
+
+/// [`fixture_over`] with the schedule service the gateway's schedule host
+/// attaches given, for a fixture over a schedule store of the row's own.
+fn fixture_with_service(
+    temp_dir: tempfile::TempDir,
+    owner: Option<crate::unified_runtime::UnifiedRuntime>,
+    runtime: MobRuntime,
+    identity_runtime: Option<Arc<crate::identity_first::IdentityRuntime>>,
+    firing: Option<ScheduleFiringHostBinding>,
+    service: ScheduleService,
+) -> Fixture {
     let aggregator = MetaConsoleAggregator::in_memory();
     let events = ConsoleEventStore::new();
     aggregator.register_runtime_handles_with_policy(
@@ -96,7 +111,6 @@ fn fixture_over(
         events.clone(),
         Arc::new(AllowAllConsoleVisibilityPolicy),
     );
-    let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
     if let Some(firing) = firing {
         runtime.console_schedules().attach(service.clone(), firing);
     }
@@ -2551,6 +2565,1107 @@ async fn stale_schedule_edit_refused() -> TestResult {
     assert_eq!(malformed["error"]["code"], json!(-32602), "{malformed:#?}");
     fixture.stop().await;
     Ok(())
+}
+
+/// What another writer changes of a schedule while a write of the door is
+/// between the schedule service's read and its store commit.
+#[derive(Clone, Copy, Debug)]
+enum Meanwhile {
+    /// A rename: a change of the schedule that is no new revision.
+    Renamed,
+    /// Another trigger: a new revision.
+    Retriggered,
+}
+
+/// What a store holds of a schedule: the schedule and all its occurrences,
+/// ended ones included.
+type Held = (Schedule, Vec<Occurrence>);
+
+async fn held_in(store: &Arc<dyn ScheduleStore>, schedule_id: &ScheduleId) -> Held {
+    let schedule = store
+        .get_schedule(schedule_id)
+        .await
+        .expect("read the schedule")
+        .expect("the schedule");
+    let occurrences = store
+        .list_occurrences(OccurrenceFilter {
+            schedule_id: Some(schedule_id.clone()),
+            include_terminal: true,
+            ..OccurrenceFilter::default()
+        })
+        .await
+        .expect("list the occurrences");
+    (schedule, occurrences)
+}
+
+/// Which commits of the armed schedule the other writer overtakes.
+#[derive(Clone, Copy, Debug)]
+struct Overtakes {
+    /// How many commits of the schedule pass first.
+    after: usize,
+    /// Every commit from then on, or that one only.
+    every: bool,
+}
+
+impl Overtakes {
+    /// The schedule's next commit, once.
+    const THE_NEXT_COMMIT: Self = Self {
+        after: 0,
+        every: false,
+    };
+
+    /// Every commit of the schedule from the next one on.
+    const EVERY_COMMIT: Self = Self {
+        after: 0,
+        every: true,
+    };
+}
+
+/// The inner store with one writer that overtakes writes of the door.
+/// Armed for a schedule, it lets another writer commit a change of that
+/// schedule just before it hands a commit of the schedule to the inner
+/// store (an update of the schedule service ends in
+/// `commit_schedule_refill`), so that commit was made from a schedule that
+/// has been written since. [`Self::arm`] overtakes the schedule's next
+/// commit, once; [`Self::arm_for`] says which commits. Everything else is
+/// the inner store's.
+struct OvertakingStore {
+    inner: Arc<dyn ScheduleStore>,
+    armed: std::sync::Mutex<Option<(ScheduleId, Meanwhile, Overtakes)>>,
+    /// What the inner store held of the schedule right after the other
+    /// writer's last commit.
+    overtaken: std::sync::Mutex<Option<Held>>,
+    /// How many times the other writer committed.
+    others_commits: std::sync::atomic::AtomicUsize,
+    /// Whether the next read of a schedule after the other writer's commit
+    /// fails, once, as a store that is unavailable.
+    read_fails_after: std::sync::atomic::AtomicBool,
+}
+
+impl OvertakingStore {
+    fn over(inner: Arc<dyn ScheduleStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            armed: std::sync::Mutex::new(None),
+            overtaken: std::sync::Mutex::new(None),
+            others_commits: std::sync::atomic::AtomicUsize::new(0),
+            read_fails_after: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn arm(&self, schedule_id: &ScheduleId, meanwhile: Meanwhile) {
+        self.arm_for(schedule_id, meanwhile, Overtakes::THE_NEXT_COMMIT);
+    }
+
+    /// As [`Self::arm`], for the commits `overtakes` names.
+    fn arm_for(&self, schedule_id: &ScheduleId, meanwhile: Meanwhile, overtakes: Overtakes) {
+        *self.armed.lock().expect("armed") = Some((schedule_id.clone(), meanwhile, overtakes));
+    }
+
+    /// As [`Self::arm`], and the next read of a schedule after the other
+    /// writer's commit fails.
+    fn arm_with_a_failing_read_after(&self, schedule_id: &ScheduleId, meanwhile: Meanwhile) {
+        self.read_fails_after
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.arm(schedule_id, meanwhile);
+    }
+
+    /// What the inner store held of the schedule right after the other
+    /// writer's last commit, once it committed.
+    fn overtaken(&self) -> Option<Held> {
+        self.overtaken.lock().expect("overtaken").clone()
+    }
+
+    /// How many times the other writer committed.
+    fn others_commits(&self) -> usize {
+        self.others_commits
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The other writer's commit, when `write` is a commit of the armed
+    /// schedule that the arming names: a schedule service of its own over
+    /// the inner store.
+    async fn overtake_before(&self, write: &meerkat_schedule::AuthorizedScheduleWrite) {
+        let (schedule_id, meanwhile) = {
+            let mut armed = self.armed.lock().expect("armed");
+            let Some((schedule_id, meanwhile, overtakes)) = armed.clone() else {
+                return;
+            };
+            if &schedule_id != write.schedule_id() {
+                return;
+            }
+            if overtakes.after > 0 {
+                *armed = Some((
+                    schedule_id,
+                    meanwhile,
+                    Overtakes {
+                        after: overtakes.after - 1,
+                        ..overtakes
+                    },
+                ));
+                return;
+            }
+            if !overtakes.every {
+                *armed = None;
+            }
+            (schedule_id, meanwhile)
+        };
+        let nth = self
+            .others_commits
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let change = match meanwhile {
+            Meanwhile::Renamed => meerkat::UpdateScheduleRequest {
+                name: Some(format!("Renamed meanwhile, {nth}")),
+                ..meerkat::UpdateScheduleRequest::default()
+            },
+            Meanwhile::Retriggered => meerkat::UpdateScheduleRequest {
+                trigger: Some(meerkat::TriggerSpec::Interval(
+                    meerkat::IntervalTriggerSpec {
+                        start_at_utc: chrono::Utc::now() + chrono::Duration::hours(2),
+                        every_seconds: 7200,
+                        end_at_utc: None,
+                    },
+                )),
+                ..meerkat::UpdateScheduleRequest::default()
+            },
+        };
+        ScheduleService::new(Arc::clone(&self.inner))
+            .update(&schedule_id, change)
+            .await
+            .expect("the other writer's change");
+        let held = held_in(&self.inner, &schedule_id).await;
+        *self.overtaken.lock().expect("overtaken") = Some(held);
+    }
+}
+
+#[async_trait::async_trait]
+impl ScheduleStore for OvertakingStore {
+    fn kind(&self) -> meerkat_schedule::ScheduleStoreKind {
+        self.inner.kind()
+    }
+
+    fn wake_mode(&self) -> meerkat_schedule::ScheduleStoreWakeMode {
+        self.inner.wake_mode()
+    }
+
+    async fn wait_for_durable_wake(&self) -> Result<(), meerkat_schedule::ScheduleStoreError> {
+        self.inner.wait_for_durable_wake().await
+    }
+
+    async fn acquire_executor_lease(
+        &self,
+        request: meerkat_schedule::AcquireScheduleExecutorLeaseRequest,
+    ) -> Result<
+        meerkat_schedule::AcquireScheduleExecutorLeaseOutcome,
+        meerkat_schedule::ScheduleStoreError,
+    > {
+        self.inner.acquire_executor_lease(request).await
+    }
+
+    async fn renew_executor_lease(
+        &self,
+        request: meerkat_schedule::RenewScheduleExecutorLeaseRequest,
+    ) -> Result<
+        meerkat_schedule::RenewScheduleExecutorLeaseOutcome,
+        meerkat_schedule::ScheduleStoreError,
+    > {
+        self.inner.renew_executor_lease(request).await
+    }
+
+    async fn release_executor_lease(
+        &self,
+        lease: meerkat_schedule::ScheduleExecutorLease,
+    ) -> Result<(), meerkat_schedule::ScheduleStoreError> {
+        self.inner.release_executor_lease(lease).await
+    }
+
+    async fn observe_executor_lease(
+        &self,
+    ) -> Result<
+        meerkat_schedule::ScheduleExecutorLeaseObservation,
+        meerkat_schedule::ScheduleStoreError,
+    > {
+        self.inner.observe_executor_lease().await
+    }
+
+    async fn get_store_time_utc(
+        &self,
+    ) -> Result<chrono::DateTime<chrono::Utc>, meerkat_schedule::ScheduleStoreError> {
+        self.inner.get_store_time_utc().await
+    }
+
+    async fn next_action_time_utc(
+        &self,
+    ) -> Result<meerkat_schedule::ScheduleStoreActionTime, meerkat_schedule::ScheduleStoreError>
+    {
+        self.inner.next_action_time_utc().await
+    }
+
+    async fn read_due_refill_candidates(
+        &self,
+        limit: usize,
+    ) -> Result<meerkat_schedule::ScheduleRefillBatch, meerkat_schedule::ScheduleStoreError> {
+        self.inner.read_due_refill_candidates(limit).await
+    }
+
+    async fn commit_schedule_write(
+        &self,
+        write: meerkat_schedule::AuthorizedScheduleWrite,
+    ) -> Result<meerkat_schedule::ScheduleTransitionCommit, meerkat_schedule::ScheduleStoreError>
+    {
+        self.overtake_before(&write).await;
+        self.inner.commit_schedule_write(write).await
+    }
+
+    async fn get_schedule(
+        &self,
+        schedule_id: &ScheduleId,
+    ) -> Result<Option<Schedule>, meerkat_schedule::ScheduleStoreError> {
+        if self.overtaken.lock().expect("overtaken").is_some()
+            && self
+                .read_fails_after
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(meerkat_schedule::ScheduleStoreError::UnsupportedBackend {
+                backend: self.inner.kind(),
+            });
+        }
+        self.inner.get_schedule(schedule_id).await
+    }
+
+    async fn list_schedules(
+        &self,
+        filter: meerkat_schedule::ScheduleFilter,
+    ) -> Result<Vec<Schedule>, meerkat_schedule::ScheduleStoreError> {
+        self.inner.list_schedules(filter).await
+    }
+
+    async fn list_schedules_with_row_faults(
+        &self,
+        filter: meerkat_schedule::ScheduleFilter,
+    ) -> Result<
+        (Vec<Schedule>, Vec<meerkat_schedule::ScheduleStoreRowFault>),
+        meerkat_schedule::ScheduleStoreError,
+    > {
+        self.inner.list_schedules_with_row_faults(filter).await
+    }
+
+    async fn commit_occurrence_write(
+        &self,
+        write: meerkat_schedule::AuthorizedOccurrenceWrite,
+    ) -> Result<meerkat_schedule::OccurrenceTransitionCommit, meerkat_schedule::ScheduleStoreError>
+    {
+        self.inner.commit_occurrence_write(write).await
+    }
+
+    async fn commit_occurrence_writes(
+        &self,
+        writes: Vec<meerkat_schedule::AuthorizedOccurrenceWrite>,
+    ) -> Result<
+        Vec<meerkat_schedule::OccurrenceTransitionCommit>,
+        meerkat_schedule::ScheduleStoreError,
+    > {
+        self.inner.commit_occurrence_writes(writes).await
+    }
+
+    async fn commit_schedule_mutation(
+        &self,
+        schedule: meerkat_schedule::AuthorizedScheduleWrite,
+        occurrences: Vec<meerkat_schedule::AuthorizedOccurrenceWrite>,
+    ) -> Result<meerkat_schedule::ScheduleMutationCommit, meerkat_schedule::ScheduleStoreError>
+    {
+        self.overtake_before(&schedule).await;
+        self.inner
+            .commit_schedule_mutation(schedule, occurrences)
+            .await
+    }
+
+    async fn commit_schedule_refill(
+        &self,
+        schedule: meerkat_schedule::AuthorizedScheduleWrite,
+        occurrences: Vec<meerkat_schedule::AuthorizedOccurrenceWrite>,
+        next_refill_at_utc: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<meerkat_schedule::ScheduleMutationCommit, meerkat_schedule::ScheduleStoreError>
+    {
+        self.overtake_before(&schedule).await;
+        self.inner
+            .commit_schedule_refill(schedule, occurrences, next_refill_at_utc)
+            .await
+    }
+
+    async fn record_refill_deadline_if_current(
+        &self,
+        schedule_id: &ScheduleId,
+        expected_revision: meerkat_schedule::ScheduleRevision,
+        expected_refill_at_utc: chrono::DateTime<chrono::Utc>,
+        next_refill_at_utc: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(), meerkat_schedule::ScheduleStoreError> {
+        self.inner
+            .record_refill_deadline_if_current(
+                schedule_id,
+                expected_revision,
+                expected_refill_at_utc,
+                next_refill_at_utc,
+            )
+            .await
+    }
+
+    async fn get_occurrence(
+        &self,
+        occurrence_id: &meerkat_schedule::OccurrenceId,
+    ) -> Result<Option<Occurrence>, meerkat_schedule::ScheduleStoreError> {
+        self.inner.get_occurrence(occurrence_id).await
+    }
+
+    async fn list_occurrences(
+        &self,
+        filter: OccurrenceFilter,
+    ) -> Result<Vec<Occurrence>, meerkat_schedule::ScheduleStoreError> {
+        self.inner.list_occurrences(filter).await
+    }
+
+    async fn list_receipts(
+        &self,
+        occurrence_id: &meerkat_schedule::OccurrenceId,
+    ) -> Result<Vec<meerkat_schedule::DeliveryReceipt>, meerkat_schedule::ScheduleStoreError> {
+        self.inner.list_receipts(occurrence_id).await
+    }
+
+    async fn claim_due_occurrences(
+        &self,
+        lease: &meerkat_schedule::ScheduleExecutorLease,
+        request: meerkat_schedule::ClaimDueRequest,
+    ) -> Result<meerkat_schedule::ClaimDueResult, meerkat_schedule::ScheduleStoreError> {
+        self.inner.claim_due_occurrences(lease, request).await
+    }
+
+    async fn renew_occurrence_lease_if_current(
+        &self,
+        request: meerkat_schedule::RenewOccurrenceLeaseRequest,
+    ) -> Result<meerkat_schedule::RenewOccurrenceLeaseResult, meerkat_schedule::ScheduleStoreError>
+    {
+        self.inner.renew_occurrence_lease_if_current(request).await
+    }
+
+    async fn transition_occurrence_if_current(
+        &self,
+        occurrence_id: &meerkat_schedule::OccurrenceId,
+        expected_attempt: u32,
+        expected_claim_token: Option<uuid::Uuid>,
+        transition: meerkat_schedule::OccurrenceLifecycleInput,
+    ) -> Result<
+        Option<meerkat_schedule::OccurrenceTransitionCommit>,
+        meerkat_schedule::ScheduleStoreError,
+    > {
+        self.inner
+            .transition_occurrence_if_current(
+                occurrence_id,
+                expected_attempt,
+                expected_claim_token,
+                transition,
+            )
+            .await
+    }
+
+    async fn transition_occurrence_with_receipt_if_current(
+        &self,
+        occurrence_id: &meerkat_schedule::OccurrenceId,
+        expected_attempt: u32,
+        expected_claim_token: Option<uuid::Uuid>,
+        transition: meerkat_schedule::OccurrenceLifecycleInput,
+        runtime_outcome: Option<meerkat_schedule::RuntimeDeliveryOutcome>,
+    ) -> Result<
+        Option<meerkat_schedule::OccurrenceTransitionCommit>,
+        meerkat_schedule::ScheduleStoreError,
+    > {
+        self.inner
+            .transition_occurrence_with_receipt_if_current(
+                occurrence_id,
+                expected_attempt,
+                expected_claim_token,
+                transition,
+                runtime_outcome,
+            )
+            .await
+    }
+}
+
+/// A schedule store of each kind. The directory keeps the SQLite file for
+/// the row.
+fn memory_store() -> (Arc<dyn ScheduleStore>, Option<tempfile::TempDir>) {
+    (Arc::new(MemoryScheduleStore::default()), None)
+}
+
+fn sqlite_store() -> (Arc<dyn ScheduleStore>, Option<tempfile::TempDir>) {
+    let dir = tempfile::tempdir().expect("a directory for the SQLite schedule store");
+    let store = SqliteScheduleStore::open(dir.path().join("schedule.sqlite3"))
+        .expect("open the SQLite schedule store");
+    (Arc::new(store), Some(dir))
+}
+
+/// A [`fixture`] with a firing host bound, whose schedule service writes
+/// through `overtaking`.
+async fn overtaken_fixture(
+    mob_id: &str,
+    overtaking: &Arc<OvertakingStore>,
+) -> Result<Fixture, Box<dyn std::error::Error + Send + Sync>> {
+    let (temp_dir, runtime) = super::tests::build_empty_console_test_runtime(mob_id).await?;
+    spawn_agents(&runtime, "worker").await?;
+    let store: Arc<dyn ScheduleStore> = overtaking.clone();
+    Ok(fixture_with_service(
+        temp_dir,
+        None,
+        runtime,
+        None,
+        Some(ScheduleFiringHostBinding::external_driver()),
+        ScheduleService::new(store),
+    ))
+}
+
+/// What every row of an overtaken write judges: another writer did commit a
+/// change of the schedule between the schedule service's read and its
+/// commit; the door answered the conflict, with the revision the call read
+/// and the revision the schedule is at; and the store holds what the other
+/// writer left, so nothing of the refused write was written. Answers what
+/// the other writer left.
+async fn assert_the_overtaken_write_is_a_conflict(
+    overtaking: &OvertakingStore,
+    inner: &Arc<dyn ScheduleStore>,
+    schedule_id: &ScheduleId,
+    read: &Held,
+    meanwhile: Meanwhile,
+    refused: &Value,
+) -> Held {
+    let Some(overtaken) = overtaking.overtaken() else {
+        panic!("no other writer committed before the door's commit: {refused:#?}");
+    };
+    assert_ne!(&overtaken, read, "the other writer changed the schedule");
+    match meanwhile {
+        Meanwhile::Renamed => assert_eq!(
+            overtaken.0.revision, read.0.revision,
+            "a rename is no new revision"
+        ),
+        Meanwhile::Retriggered => assert_ne!(
+            overtaken.0.revision, read.0.revision,
+            "another trigger is a new revision"
+        ),
+    }
+    assert_eq!(
+        error_of(refused),
+        (json!(-32009), json!("schedule_revision_conflict")),
+        "{refused:#?}"
+    );
+    assert_eq!(
+        refused["error"]["data"]["expected_revision"],
+        json!(read.0.revision.0),
+        "the revision the call read: {refused:#?}"
+    );
+    assert_eq!(
+        refused["error"]["data"]["actual_revision"],
+        json!(overtaken.0.revision.0),
+        "the revision the schedule is at: {refused:#?}"
+    );
+    assert_eq!(
+        held_in(inner, schedule_id).await,
+        overtaken,
+        "the store holds what the other writer left: nothing of the refused write was written"
+    );
+    overtaken
+}
+
+/// How often the other writer commits before the door answers the conflict
+/// for a write that carries the revision the call read, when that writer
+/// overtakes every commit the write makes of the schedule. The schedule
+/// service applies an overtaken update again from a new read and checks the
+/// revision again each time. A rename is no new revision, so the update
+/// goes on: the service commits it four times (once, and three more), every
+/// one is overtaken, and the store's refusal of the last reaches the door.
+/// Another trigger is a new revision, so the service's second attempt meets
+/// it before any further commit and answers the revision mismatch: one
+/// commit. So an update that loses ONE race to a rename is no conflict any
+/// more; it takes a race lost at every attempt, or a revision that moved.
+fn others_commits_before_the_conflict(meanwhile: Meanwhile) -> usize {
+    match meanwhile {
+        Meanwhile::Renamed => 4,
+        Meanwhile::Retriggered => 1,
+    }
+}
+
+/// An update writes at the revision it read. Here another writer commits a
+/// change of the schedule between the schedule service's read and its
+/// commit, before every commit the update makes of the schedule, so the
+/// store refuses the update's write as made from a schedule that has been
+/// written since. The row counts the other writer's commits
+/// ([`others_commits_before_the_conflict`]). The door answers the conflict
+/// it answers for a revision the schedule moved past, also when the other
+/// changes were no new revision, and nothing of the update is written.
+async fn an_update_another_writer_overtook_is_a_conflict(
+    mob_id: &str,
+    inner: Arc<dyn ScheduleStore>,
+    meanwhile: Meanwhile,
+) -> TestResult {
+    let overtaking = OvertakingStore::over(Arc::clone(&inner));
+    let fixture = overtaken_fixture(mob_id, &overtaking).await?;
+    let schedule_id = create_as(&fixture, Caller::human(ERIN)).await?;
+    let id = ScheduleId::parse(&schedule_id)?;
+    let read = held_in(&inner, &id).await;
+    overtaking.arm_for(&id, meanwhile, Overtakes::EVERY_COMMIT);
+    let refused = call(
+        &fixture,
+        Caller::human(ERIN),
+        "meta/schedule/update",
+        json!({
+            "identity": "alpha",
+            "schedule_id": schedule_id,
+            "content": "The overtaken edit.",
+            "name": "Overtaken",
+            "expected_revision": read.0.revision.0,
+        }),
+    )
+    .await;
+    assert_the_overtaken_write_is_a_conflict(&overtaking, &inner, &id, &read, meanwhile, &refused)
+        .await;
+    assert_eq!(
+        overtaking.others_commits(),
+        others_commits_before_the_conflict(meanwhile),
+        "the other writer overtook every commit the update made of the schedule: four for a \
+         rename (the service applies the update again), one for a new revision ({meanwhile:?})"
+    );
+    fixture.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_an_update_overtaken_by_a_new_revision_is_a_conflict() -> TestResult {
+    let (store, _dir) = memory_store();
+    an_update_another_writer_overtook_is_a_conflict(
+        "console-schedules-overtaken-update-1",
+        store,
+        Meanwhile::Retriggered,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_an_update_overtaken_by_a_new_revision_is_a_conflict() -> TestResult {
+    let (store, _dir) = sqlite_store();
+    an_update_another_writer_overtook_is_a_conflict(
+        "console-schedules-overtaken-update-2",
+        store,
+        Meanwhile::Retriggered,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn memory_an_update_overtaken_by_a_rename_is_a_conflict() -> TestResult {
+    let (store, _dir) = memory_store();
+    an_update_another_writer_overtook_is_a_conflict(
+        "console-schedules-overtaken-update-3",
+        store,
+        Meanwhile::Renamed,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_an_update_overtaken_by_a_rename_is_a_conflict() -> TestResult {
+    let (store, _dir) = sqlite_store();
+    an_update_another_writer_overtook_is_a_conflict(
+        "console-schedules-overtaken-update-4",
+        store,
+        Meanwhile::Renamed,
+    )
+    .await
+}
+
+/// A resume records its caller as the sender at the revision it read, and
+/// only then resumes. Here another writer commits a change of the schedule
+/// between the schedule service's read and its commit of that first write,
+/// before every commit that write makes of the schedule (counted, as for an
+/// update: [`others_commits_before_the_conflict`]): the door answers the
+/// conflict, the schedule stays paused and nothing of the resume is
+/// written.
+async fn a_resume_another_writer_overtook_is_a_conflict(
+    mob_id: &str,
+    inner: Arc<dyn ScheduleStore>,
+    meanwhile: Meanwhile,
+) -> TestResult {
+    let overtaking = OvertakingStore::over(Arc::clone(&inner));
+    let fixture = overtaken_fixture(mob_id, &overtaking).await?;
+    let schedule_id = create_as(&fixture, Caller::human(ERIN)).await?;
+    let id = ScheduleId::parse(&schedule_id)?;
+    let paused = call(
+        &fixture,
+        Caller::human(ERIN),
+        "meta/schedule/pause",
+        json!({ "identity": "alpha", "schedule_id": schedule_id }),
+    )
+    .await;
+    assert_eq!(paused["result"]["phase"], json!("paused"), "{paused:#?}");
+    let read = held_in(&inner, &id).await;
+    overtaking.arm_for(&id, meanwhile, Overtakes::EVERY_COMMIT);
+    let refused = call(
+        &fixture,
+        Caller::human(ERIN),
+        "meta/schedule/resume",
+        json!({
+            "identity": "alpha",
+            "schedule_id": schedule_id,
+            "expected_revision": read.0.revision.0,
+        }),
+    )
+    .await;
+    let overtaken = assert_the_overtaken_write_is_a_conflict(
+        &overtaking,
+        &inner,
+        &id,
+        &read,
+        meanwhile,
+        &refused,
+    )
+    .await;
+    assert_eq!(
+        overtaken.0.phase,
+        meerkat::SchedulePhase::Paused,
+        "the schedule is still paused"
+    );
+    assert_eq!(
+        overtaking.others_commits(),
+        others_commits_before_the_conflict(meanwhile),
+        "the other writer overtook every commit the resume's first write made of the schedule: \
+         four for a rename (the service applies the write again), one for a new revision \
+         ({meanwhile:?})"
+    );
+    fixture.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_a_resume_overtaken_by_a_new_revision_is_a_conflict() -> TestResult {
+    let (store, _dir) = memory_store();
+    a_resume_another_writer_overtook_is_a_conflict(
+        "console-schedules-overtaken-resume-1",
+        store,
+        Meanwhile::Retriggered,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_a_resume_overtaken_by_a_new_revision_is_a_conflict() -> TestResult {
+    let (store, _dir) = sqlite_store();
+    a_resume_another_writer_overtook_is_a_conflict(
+        "console-schedules-overtaken-resume-2",
+        store,
+        Meanwhile::Retriggered,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn memory_a_resume_overtaken_by_a_rename_is_a_conflict() -> TestResult {
+    let (store, _dir) = memory_store();
+    a_resume_another_writer_overtook_is_a_conflict(
+        "console-schedules-overtaken-resume-3",
+        store,
+        Meanwhile::Renamed,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_a_resume_overtaken_by_a_rename_is_a_conflict() -> TestResult {
+    let (store, _dir) = sqlite_store();
+    a_resume_another_writer_overtook_is_a_conflict(
+        "console-schedules-overtaken-resume-4",
+        store,
+        Meanwhile::Renamed,
+    )
+    .await
+}
+
+/// After the store refuses an overtaken update the schedule is read again:
+/// first by the schedule service, which reads what the update was applied
+/// to before it applies it again, and, once the service answers the
+/// store's refusal of its last attempt, by the door, for the revision its
+/// conflict names. Here the first read after the other writer's commit
+/// fails. That read is the service's: its error is the answer (here a
+/// store that is unavailable), and nothing of the update is written. The
+/// door's own read is not reached by this row. A failure of that read
+/// answers the read's error too, by the door's own arm, and no row runs
+/// it: the two answers are the same, so a row would have to tell the reads
+/// apart by their count.
+#[tokio::test]
+async fn an_overtaken_update_whose_read_again_fails_answers_that_reads_error() -> TestResult {
+    let (inner, _dir) = memory_store();
+    let overtaking = OvertakingStore::over(Arc::clone(&inner));
+    let fixture = overtaken_fixture("console-schedules-overtaken-update-5", &overtaking).await?;
+    let schedule_id = create_as(&fixture, Caller::human(ERIN)).await?;
+    let id = ScheduleId::parse(&schedule_id)?;
+    let read = held_in(&inner, &id).await;
+    overtaking.arm_with_a_failing_read_after(&id, Meanwhile::Retriggered);
+    let refused = call(
+        &fixture,
+        Caller::human(ERIN),
+        "meta/schedule/update",
+        json!({
+            "identity": "alpha",
+            "schedule_id": schedule_id,
+            "content": "The overtaken edit.",
+            "expected_revision": read.0.revision.0,
+        }),
+    )
+    .await;
+    let overtaken = overtaking
+        .overtaken()
+        .ok_or("no other writer committed before the door's commit")?;
+    assert_eq!(
+        error_of(&refused),
+        (
+            json!(crate::rpc::CAPABILITY_UNAVAILABLE_CODE),
+            json!("schedule_host_unavailable")
+        ),
+        "{refused:#?}"
+    );
+    assert_eq!(
+        held_in(&inner, &id).await,
+        overtaken,
+        "the store holds what the other writer left: nothing of the refused write was written"
+    );
+    fixture.stop().await;
+    Ok(())
+}
+
+/// The writes of the door that name no revision of the schedule: the
+/// schedule service applies each to the schedule as it is.
+#[derive(Clone, Copy, Debug)]
+enum AsItIs {
+    Pause,
+    Delete,
+    /// The write of a resume that resumes the schedule, after the one that
+    /// records the sender at the revision the resume read.
+    Resume,
+}
+
+/// How many times the schedule service applies such a write before the
+/// store's refusal is its answer: once, and three more times.
+const AS_IT_IS_ATTEMPTS: usize = 4;
+
+/// A call of the door that another writer overtook, and what was held
+/// around it.
+struct OvertakenAsItIs {
+    fixture: Fixture,
+    overtaking: Arc<OvertakingStore>,
+    id: ScheduleId,
+    /// What the store held of the schedule before the door's call.
+    before: Held,
+    answer: Value,
+}
+
+/// Call `operation` through the door for a schedule of a firing host, while
+/// another writer renames the schedule between the schedule service's read
+/// and its commit of the operation: once, or before every commit of it. A
+/// resume is called for a paused schedule, and its first write, which
+/// records the sender, is not overtaken.
+async fn overtaken_as_it_is(
+    mob_id: &str,
+    inner: &Arc<dyn ScheduleStore>,
+    operation: AsItIs,
+    at_every_attempt: bool,
+) -> Result<OvertakenAsItIs, Box<dyn std::error::Error + Send + Sync>> {
+    let overtaking = OvertakingStore::over(Arc::clone(inner));
+    let fixture = overtaken_fixture(mob_id, &overtaking).await?;
+    let schedule_id = create_as(&fixture, Caller::human(ERIN)).await?;
+    let id = ScheduleId::parse(&schedule_id)?;
+    let params = json!({ "identity": "alpha", "schedule_id": schedule_id });
+    let (method, first_writes) = match operation {
+        AsItIs::Pause => ("meta/schedule/pause", 0),
+        AsItIs::Delete => ("meta/schedule/delete", 0),
+        AsItIs::Resume => {
+            let paused = call(
+                &fixture,
+                Caller::human(ERIN),
+                "meta/schedule/pause",
+                params.clone(),
+            )
+            .await;
+            assert_eq!(paused["result"]["phase"], json!("paused"), "{paused:#?}");
+            ("meta/schedule/resume", 1)
+        }
+    };
+    let before = held_in(inner, &id).await;
+    overtaking.arm_for(
+        &id,
+        Meanwhile::Renamed,
+        Overtakes {
+            after: first_writes,
+            every: at_every_attempt,
+        },
+    );
+    let answer = call(&fixture, Caller::human(ERIN), method, params).await;
+    Ok(OvertakenAsItIs {
+        fixture,
+        overtaking,
+        id,
+        before,
+        answer,
+    })
+}
+
+/// A pause, a delete and the write of a resume that resumes name no
+/// revision, and the schedule service applies each again when the store
+/// refuses its commit as overtaken by another writer. Here another writer
+/// renames the schedule between the service's read and its commit, once.
+/// The door answers the operation, made on the schedule that writer left:
+/// the store keeps the rename, and the answer of a pause and of a resume
+/// names it (a delete's answer carries no name).
+async fn an_operation_overtaken_once_acts_on_what_the_other_writer_left(
+    mob_id: &str,
+    inner: Arc<dyn ScheduleStore>,
+    operation: AsItIs,
+) -> TestResult {
+    let overtaken = overtaken_as_it_is(mob_id, &inner, operation, false).await?;
+    let answer = &overtaken.answer;
+    let left = overtaken
+        .overtaking
+        .overtaken()
+        .ok_or("no other writer committed before the door's commit")?;
+    assert_eq!(
+        overtaken.overtaking.others_commits(),
+        1,
+        "the other writer committed once"
+    );
+    assert_ne!(
+        left.0.config.name, overtaken.before.0.config.name,
+        "the other writer renamed the schedule"
+    );
+    assert!(answer["error"].is_null(), "{answer:#?}");
+    let now = held_in(&inner, &overtaken.id).await;
+    assert_eq!(
+        now.0.config.name, left.0.config.name,
+        "the schedule keeps the other writer's rename"
+    );
+    match operation {
+        AsItIs::Pause => {
+            assert_eq!(answer["result"]["phase"], json!("paused"), "{answer:#?}");
+            assert_eq!(now.0.phase, meerkat::SchedulePhase::Paused);
+        }
+        AsItIs::Delete => {
+            assert_eq!(answer["result"]["deleted"], json!(true), "{answer:#?}");
+            assert!(
+                answer["result"]["name"].is_null(),
+                "a delete's answer carries no name: {answer:#?}"
+            );
+            assert_eq!(now.0.phase, meerkat::SchedulePhase::Deleted);
+        }
+        AsItIs::Resume => {
+            assert_eq!(answer["result"]["phase"], json!("active"), "{answer:#?}");
+            assert_eq!(now.0.phase, meerkat::SchedulePhase::Active);
+        }
+    }
+    if !matches!(operation, AsItIs::Delete) {
+        assert_eq!(
+            answer["result"]["name"],
+            json!(left.0.config.name),
+            "the answer names the schedule as the other writer left it: {answer:#?}"
+        );
+        assert_eq!(
+            answer["result"]["revision"],
+            json!(now.0.revision.0),
+            "{answer:#?}"
+        );
+    }
+    overtaken.fixture.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_a_pause_overtaken_once_pauses_what_the_other_writer_left() -> TestResult {
+    let (store, _dir) = memory_store();
+    an_operation_overtaken_once_acts_on_what_the_other_writer_left(
+        "console-schedules-overtaken-pause-1",
+        store,
+        AsItIs::Pause,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_a_pause_overtaken_once_pauses_what_the_other_writer_left() -> TestResult {
+    let (store, _dir) = sqlite_store();
+    an_operation_overtaken_once_acts_on_what_the_other_writer_left(
+        "console-schedules-overtaken-pause-2",
+        store,
+        AsItIs::Pause,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn memory_a_delete_overtaken_once_deletes_what_the_other_writer_left() -> TestResult {
+    let (store, _dir) = memory_store();
+    an_operation_overtaken_once_acts_on_what_the_other_writer_left(
+        "console-schedules-overtaken-delete-1",
+        store,
+        AsItIs::Delete,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_a_delete_overtaken_once_deletes_what_the_other_writer_left() -> TestResult {
+    let (store, _dir) = sqlite_store();
+    an_operation_overtaken_once_acts_on_what_the_other_writer_left(
+        "console-schedules-overtaken-delete-2",
+        store,
+        AsItIs::Delete,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn memory_a_resume_overtaken_once_at_its_second_write_resumes_what_the_other_writer_left()
+-> TestResult {
+    let (store, _dir) = memory_store();
+    an_operation_overtaken_once_acts_on_what_the_other_writer_left(
+        "console-schedules-overtaken-resume-5",
+        store,
+        AsItIs::Resume,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_a_resume_overtaken_once_at_its_second_write_resumes_what_the_other_writer_left()
+-> TestResult {
+    let (store, _dir) = sqlite_store();
+    an_operation_overtaken_once_acts_on_what_the_other_writer_left(
+        "console-schedules-overtaken-resume-6",
+        store,
+        AsItIs::Resume,
+    )
+    .await
+}
+
+/// The schedule service applies a pause, a delete and the write of a resume
+/// that resumes a bounded number of times. Here another writer renames the
+/// schedule before every commit of the operation. The door answers what it
+/// answers today for the store's refusal of the last one, its internal
+/// error, and nothing of the overtaken write is written: the store holds
+/// what the other writer left last. A resume's first write, which records
+/// the sender and is not overtaken here, was committed before; the row
+/// judges only that the schedule is still paused.
+async fn an_operation_overtaken_at_every_attempt_answers_the_refusal(
+    mob_id: &str,
+    inner: Arc<dyn ScheduleStore>,
+    operation: AsItIs,
+) -> TestResult {
+    let overtaken = overtaken_as_it_is(mob_id, &inner, operation, true).await?;
+    let answer = &overtaken.answer;
+    let left = overtaken
+        .overtaking
+        .overtaken()
+        .ok_or("no other writer committed before the door's commit")?;
+    assert_eq!(
+        overtaken.overtaking.others_commits(),
+        AS_IT_IS_ATTEMPTS,
+        "the other writer committed before every attempt, and the operation was not applied again \
+         after the last: {answer:#?}"
+    );
+    assert_eq!(answer["error"]["code"], json!(-32000), "{answer:#?}");
+    assert_eq!(
+        answer["error"]["data"]["error"],
+        json!("internal_error"),
+        "{answer:#?}"
+    );
+    let detail = answer["error"]["data"]["detail"]
+        .as_str()
+        .ok_or("the refusal has a detail")?;
+    assert!(
+        detail.starts_with("concurrency error:"),
+        "the store's refusal of the last attempt: {answer:#?}"
+    );
+    assert_eq!(
+        held_in(&inner, &overtaken.id).await,
+        left,
+        "the store holds what the other writer left: nothing of the overtaken write was written"
+    );
+    assert_eq!(
+        left.0.phase, overtaken.before.0.phase,
+        "the schedule is in the phase it was in before the call"
+    );
+    overtaken.fixture.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_a_pause_overtaken_at_every_attempt_answers_the_stores_refusal() -> TestResult {
+    let (store, _dir) = memory_store();
+    an_operation_overtaken_at_every_attempt_answers_the_refusal(
+        "console-schedules-overtaken-pause-3",
+        store,
+        AsItIs::Pause,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_a_pause_overtaken_at_every_attempt_answers_the_stores_refusal() -> TestResult {
+    let (store, _dir) = sqlite_store();
+    an_operation_overtaken_at_every_attempt_answers_the_refusal(
+        "console-schedules-overtaken-pause-4",
+        store,
+        AsItIs::Pause,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn memory_a_delete_overtaken_at_every_attempt_answers_the_stores_refusal() -> TestResult {
+    let (store, _dir) = memory_store();
+    an_operation_overtaken_at_every_attempt_answers_the_refusal(
+        "console-schedules-overtaken-delete-3",
+        store,
+        AsItIs::Delete,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_a_delete_overtaken_at_every_attempt_answers_the_stores_refusal() -> TestResult {
+    let (store, _dir) = sqlite_store();
+    an_operation_overtaken_at_every_attempt_answers_the_refusal(
+        "console-schedules-overtaken-delete-4",
+        store,
+        AsItIs::Delete,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn memory_a_resume_overtaken_at_every_attempt_of_its_second_write_answers_the_stores_refusal()
+-> TestResult {
+    let (store, _dir) = memory_store();
+    an_operation_overtaken_at_every_attempt_answers_the_refusal(
+        "console-schedules-overtaken-resume-7",
+        store,
+        AsItIs::Resume,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_a_resume_overtaken_at_every_attempt_of_its_second_write_answers_the_stores_refusal()
+-> TestResult {
+    let (store, _dir) = sqlite_store();
+    an_operation_overtaken_at_every_attempt_answers_the_refusal(
+        "console-schedules-overtaken-resume-8",
+        store,
+        AsItIs::Resume,
+    )
+    .await
 }
 
 /// Changing who a schedule sends as is an explicit takeover. Another

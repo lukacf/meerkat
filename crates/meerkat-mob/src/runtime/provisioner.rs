@@ -89,6 +89,17 @@ pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30)
 #[cfg(test)]
 pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a retirement waits for the sends of the answers the member's
+/// session owes for ended peer inputs, in the one quiesce that follows the
+/// detach of the member's ingress, before it removes the member from its
+/// peers' trust. A third of a retire's budget
+/// ([`MEMBER_RETIRE_TOTAL_TIMEOUT`]): 10 of 30 seconds (3 of 10 in a test
+/// build). A retirement that is taken up again waits it once, and what
+/// follows the wait keeps the rest.
+#[cfg(feature = "runtime-adapter")]
+pub(super) const MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT: Duration =
+    Duration::from_secs(MEMBER_RETIRE_TOTAL_TIMEOUT.as_secs() / 3);
+
 #[cfg(not(test))]
 pub(super) const EXPLICIT_RESUME_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -451,6 +462,61 @@ pub(crate) enum RuntimeRevivalIntent {
     /// prepared comes back typed (`MobError::MemberRegistrationRefused`), and
     /// the transaction's own rollback removes that registration.
     ColdRestore,
+    /// The successor of a respawn, provisioned through a spawn. It is no
+    /// revival: it provisions exactly as `None` does. The spawn's activation
+    /// restores the predecessor's wiring after the build, so the session is
+    /// built with the accept of its comms listeners held (see
+    /// [`hold_restored_member_listeners`]) and the activation releases them
+    /// once that wiring is realized.
+    RespawnRestore,
+}
+
+impl RuntimeRevivalIntent {
+    /// Whether this provision revives or restores a member (a spawn, a
+    /// respawn's included, does not).
+    fn is_revival(self) -> bool {
+        match self {
+            Self::None | Self::RespawnRestore => false,
+            Self::MissingLiveMaterialization | Self::ColdRestore => true,
+        }
+    }
+
+    /// Whether the caller of this provision restores the member's trust
+    /// rows in a later step of its own (see
+    /// [`hold_restored_member_listeners`]). A spawn that is no respawn does
+    /// not: nothing would release its listeners.
+    #[cfg(feature = "runtime-adapter")]
+    fn restores_trust_rows_after_the_build(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::MissingLiveMaterialization | Self::ColdRestore | Self::RespawnRestore => true,
+        }
+    }
+}
+
+/// Whether the member's session is built with the accept of its comms
+/// listeners held. Every restore of a member builds the session first and
+/// restores the trust rows of the edges MobMachine holds afterwards, in a
+/// step that releases the listeners (`CommsRuntime::release_held_listeners`):
+/// a cold restore (a boot resume or a wake) at its topology step, an explicit
+/// Resume's rebuild at the Resume's topology step, a registration reload's
+/// revival once its topology has drained, a respawn's successor once its
+/// spawn's wiring step has realized the restored wiring. An envelope a wired
+/// peer in another process sends in between then waits in the listener's
+/// queue instead of being judged against an empty trust store.
+///
+/// Every provision states it on the bindings it builds from, so a request a
+/// failed build left behind is never taken by a build that does not ask.
+#[cfg(feature = "runtime-adapter")]
+fn hold_restored_member_listeners(
+    bindings: &meerkat_core::SessionRuntimeBindings,
+    intent: RuntimeRevivalIntent,
+) {
+    if intent.restores_trust_rows_after_the_build() {
+        bindings.request_peer_listener_hold();
+    } else {
+        let _ = bindings.take_peer_listener_hold_request();
+    }
 }
 
 #[doc(hidden)]
@@ -14441,7 +14507,7 @@ impl SessionBackend {
                         .filter(|witness| witness.is_parent_owned(session_id))
                 })
             }
-            RuntimeRevivalIntent::None => None,
+            RuntimeRevivalIntent::None | RuntimeRevivalIntent::RespawnRestore => None,
         };
         let rebind_superseded_ops_binding =
             missing_live_revival || superseded_ops_binding.is_some();
@@ -14638,6 +14704,7 @@ impl SessionBackend {
                 let bindings = prepared.bindings_clone();
                 let ops_registry = Arc::clone(bindings.ops_lifecycle());
                 if let Some(ref mut build) = req.create_session.build {
+                    hold_restored_member_listeners(&bindings, req.runtime_revival_intent);
                     build.runtime_build_mode =
                         meerkat_core::runtime_epoch::RuntimeBuildMode::SessionOwned(bindings);
                 }
@@ -14723,6 +14790,7 @@ impl SessionBackend {
                         requested_materialization.authorize_revival(resume_route, authorization)?;
                 }
                 if let Some(ref mut build) = req.create_session.build {
+                    hold_restored_member_listeners(&bindings, req.runtime_revival_intent);
                     build.runtime_build_mode =
                         meerkat_core::runtime_epoch::RuntimeBuildMode::SessionOwned(bindings);
                 }
@@ -14966,7 +15034,7 @@ impl SessionBackend {
         req: ProvisionMemberRequest,
     ) -> Result<HeldMemberProvision, MobError> {
         if req.session_origin != ProvisionSessionOrigin::Fresh
-            || req.runtime_revival_intent != RuntimeRevivalIntent::None
+            || req.runtime_revival_intent.is_revival()
             || !matches!(req.binding, RuntimeBinding::Session)
             || self.runtime_adapter.is_none()
             || self.member_runtime_registration_hook.is_none()

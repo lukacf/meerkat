@@ -16,9 +16,12 @@
 //! that the schedule is a console schedule of that agent, and that the
 //! agent takes the Console's sends. An update and a resume are refused when
 //! the schedule moved past the revision they name (`expected_revision`),
-//! and write at the revision they read, so neither overwrites a change made
-//! meanwhile. A pause, a delete and a create take no `expected_revision`
-//! and no `take_over_sender`, and refuse them rather than ignore them. Each
+//! and write at the revision they read, so neither overwrites a change that
+//! made a new revision meanwhile; a write that loses a race to a change that
+//! made none is applied again by the schedule service, to the schedule as
+//! that change left it. A pause, a delete and a create take no
+//! `expected_revision` and no `take_over_sender`, and refuse them rather
+//! than ignore them. Each
 //! write answers the schedule as it left it. Who a schedule sends as is
 //! shown only to a caller who may send to its agent. The list and every
 //! write but a create answer for an agent the console withholds from their
@@ -1021,7 +1024,13 @@ fn schedule_id_param(params: &Value) -> Result<ScheduleId, JsonRpcError> {
 
 /// Write `request` to the schedule at `expected`, the revision the call
 /// read. A schedule that moved on meanwhile is answered as a conflict and
-/// left as it is: a write never overwrites a change it did not see.
+/// left as it is: a write never overwrites a change it did not see. One
+/// lost race to a change that made no new revision does not arrive here:
+/// the schedule service applies the write again, to the schedule as that
+/// change left it, with `expected` checked again. A write the store still
+/// refuses as overtaken after the last of the service's attempts (another
+/// writer committed between each of its reads and its commit) is answered
+/// as a conflict too.
 pub(super) async fn update_at(
     service: &ScheduleService,
     schedule_id: &ScheduleId,
@@ -1042,6 +1051,18 @@ pub(super) async fn update_at(
                     Err(revision_conflict(expected, now.revision))
                 }
                 _ => Err(schedule_error(error)),
+            }
+        }
+        // The store refused the write at every attempt the schedule service
+        // makes: another writer wrote the schedule after each of the
+        // service's reads, and nothing of the write is stored. The schedule
+        // changed meanwhile, at the revision it is at now, which is the one
+        // the call read unless the last of those writers made a new
+        // revision.
+        Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(_))) => {
+            match service.get(schedule_id).await {
+                Ok(now) => Err(revision_conflict(expected, now.revision)),
+                Err(error) => Err(schedule_error(error)),
             }
         }
         Err(error) => Err(schedule_error(error)),

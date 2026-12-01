@@ -23,13 +23,15 @@ use uuid::Uuid;
 use crate::identity::Keypair;
 use crate::inbox::InboxSender;
 use crate::inproc::{InprocRegistry, InprocSendError};
+use crate::signed_extras::{BesideEnvelope, SignedKindExtras};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::transport::codec::{EnvelopeFrame, TransportCodec};
 use crate::transport::{PeerAddr, TransportError};
 use crate::trust::{TrustEntry, TrustError, TrustStore, TrustedPeersView};
 use crate::types::{Envelope, MessageKind};
 use meerkat_core::comms::{
-    GeneratedCommsTrustAuthoritySourceKind, PeerId, SendTaintOverride, SenderContentTaint,
+    GeneratedCommsTrustAuthoritySourceKind, PeerId, PeerMessageMember, SendTaintOverride,
+    SenderContentTaint,
 };
 
 type TrustSourceSet = std::collections::BTreeSet<GeneratedCommsTrustAuthoritySourceKind>;
@@ -148,6 +150,87 @@ pub enum SendError {
         envelope_id: Uuid,
         refusal: meerkat_core::comms::PeerWakeRefusal,
     },
+    /// The envelope is larger than one frame of the stream transport to the
+    /// peer. It is judged before any connection: nothing was sent, and the
+    /// same envelope is refused again. Not [`Self::Io`] or
+    /// [`Self::Transport`], which a caller reads as a delivery that may have
+    /// happened or as a peer that cannot be reached.
+    #[error("Message too large: {actual_bytes} bytes (max {limit_bytes})")]
+    MessageTooLarge {
+        limit_bytes: u64,
+        actual_bytes: u64,
+        largest_attachment: Option<meerkat_core::comms::InlineAttachmentSize>,
+    },
+}
+
+/// The bytes `envelope` takes as one frame of the stream transport: its CBOR
+/// encoding, which the codec writes whole behind its length prefix. `None`
+/// when the envelope does not encode; the codec then reports that.
+#[cfg(not(target_arch = "wasm32"))]
+fn stream_frame_bytes(envelope: &Envelope) -> Option<u64> {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    ciborium::into_writer(envelope, &mut count).ok()?;
+    Some(count.0)
+}
+
+/// The bytes the frame of a send takes as it is written behind its length
+/// prefix: the marked frame's own bytes when there is one (the codec writes
+/// them as they are), else the envelope's encoding.
+#[cfg(not(target_arch = "wasm32"))]
+fn written_frame_bytes(envelope: &Envelope, marked_frame: Option<&EnvelopeFrame>) -> Option<u64> {
+    match marked_frame {
+        Some(frame) => Some(u64::try_from(frame.raw.len()).unwrap_or(u64::MAX)),
+        None => stream_frame_bytes(envelope),
+    }
+}
+
+/// The largest attachment `kind` carries inline: the media type its sender
+/// named and the bytes of its encoded form.
+#[cfg(not(target_arch = "wasm32"))]
+fn largest_inline_attachment(
+    kind: &MessageKind,
+) -> Option<meerkat_core::comms::InlineAttachmentSize> {
+    use meerkat_core::types::{ContentBlock, ImageData, VideoData};
+    let blocks = match kind {
+        MessageKind::Message { blocks, .. }
+        | MessageKind::IncarnationFencedMessage { blocks, .. }
+        | MessageKind::Request { blocks, .. }
+        | MessageKind::Response { blocks, .. } => blocks.as_deref()?,
+        MessageKind::Lifecycle { .. } | MessageKind::Ack { .. } => return None,
+    };
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image {
+                media_type,
+                data: ImageData::Inline { data },
+            }
+            | ContentBlock::Video {
+                media_type,
+                data: VideoData::Inline { data },
+                ..
+            } => Some((media_type, data.len())),
+            _ => None,
+        })
+        .max_by_key(|(_, bytes)| *bytes)
+        .map(|(media_type, bytes)| {
+            meerkat_core::comms::InlineAttachmentSize::new(
+                media_type.clone(),
+                u64::try_from(bytes).unwrap_or(u64::MAX),
+            )
+        })
 }
 
 /// Outcome of a successful router send.
@@ -235,14 +318,39 @@ where
         .map_err(|_| SendError::Io(declared_reply_timeout_error(address)))?
 }
 
-/// Apply the callback-only deadline at the socket-routing choke point.
-/// Durable trusted routes deliberately retain their transport's normal
-/// lifetime; a sender-declared callback can never impose an unbounded connect,
-/// write, or ACK wait on the responder.
+/// Run one socket send to its end, inside the bound of its route.
+///
+/// A send has one wait, whatever it is waiting for: its dial, its frame
+/// write and its wait for the acknowledgement run under it together.
+///
+/// * A sender-declared callback gets the short callback-only deadline: an
+///   untrusted address can never impose a long connect, write or
+///   acknowledgement wait on the responder. It ends as a timed-out I/O
+///   error.
+/// * A durable trusted route gets the send budget, `send_budget`: the
+///   router's `ack_timeout_secs`, the budget the in-process lane gives a
+///   send. A send still in flight when it ends has no acknowledgement and
+///   ends as such a send always did, [`SendError::PeerOffline`]. For a dial
+///   that never completed nothing was sent; a frame that was being written,
+///   or was written and not yet acknowledged, the receiver may hold. Before
+///   this bound the dial and the frame write of a trusted route had none of
+///   their own and waited as long as the operating system lets a connect or
+///   a write wait, which for a host that does not answer is minutes.
+///
+/// A dial that is refused ends the operation at once, having used none of
+/// the budget: whatever a send does after a refusal starts with a whole
+/// wait of its own.
+///
+/// A budget of zero is not a wait of no length. A router configured with
+/// `ack_timeout_secs` 0 waits for no acknowledgement, and its sends are
+/// dialled and written as they were before the budget, with no bound: a
+/// wait of no length would end every such send at its dial, before
+/// anything was sent.
 #[cfg(not(target_arch = "wasm32"))]
 async fn run_socket_route_operation<T, F>(
     address: &str,
     is_declared_reply: bool,
+    send_budget: Duration,
     operation: F,
 ) -> Result<T, SendError>
 where
@@ -250,8 +358,13 @@ where
 {
     if is_declared_reply {
         run_declared_reply_with_timeout(address, operation).await
-    } else {
+    } else if send_budget.is_zero() {
         operation.await
+    } else {
+        match tokio::time::timeout(send_budget, operation).await {
+            Ok(result) => result,
+            Err(_) => Err(SendError::PeerOffline),
+        }
     }
 }
 
@@ -684,21 +797,60 @@ impl Router {
         before - endpoints.len()
     }
 
+    /// Refuses a send whose frame is larger than one frame of the stream
+    /// transport, by the limit the codec applies to this router's sends. A
+    /// socket send asks this before it connects, so the refusal is the
+    /// send's own answer and nothing was sent; the in-process lane has no
+    /// frame and does not ask.
+    ///
+    /// The frame is judged as it is written: `marked_frame`, when the
+    /// envelope carries signed entries beside its typed kind (the delivery
+    /// marks of a peer message), else the envelope's own encoding. A marked
+    /// message is judged with its marks. The refusal's `largest_attachment`
+    /// is the largest inline image or video of the kind; the attachments a
+    /// mark names are descriptions and are never reported there.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fits_one_frame(
+        &self,
+        envelope: &Envelope,
+        marked_frame: Option<&EnvelopeFrame>,
+    ) -> Result<(), SendError> {
+        let limit_bytes = u64::from(
+            self.config
+                .max_message_bytes
+                .min(crate::transport::MAX_PAYLOAD_SIZE),
+        );
+        match written_frame_bytes(envelope, marked_frame) {
+            Some(actual_bytes) if actual_bytes > limit_bytes => Err(SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment: largest_inline_attachment(&envelope.kind),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Send one frame and, for a kind that is acknowledged, wait for its
+    /// acknowledgement. `took` receives the marks a verified
+    /// acknowledgement says its sender took; an acknowledgement that names
+    /// none, or one of a peer whose signature is not checked, leaves it
+    /// empty.
     #[cfg(not(target_arch = "wasm32"))]
     async fn send_on_stream<S>(
         &self,
         stream: &mut S,
-        envelope: Envelope,
+        frame: EnvelopeFrame,
         wait_for_ack: bool,
+        took: &mut Option<Vec<PeerMessageMember>>,
     ) -> Result<SendOutcome, SendError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let sent_id = envelope.id;
-        let sent_to = envelope.to;
+        let sent_id = frame.envelope.id;
+        let sent_to = frame.envelope.to;
 
         let mut framed = Framed::new(stream, TransportCodec::new(self.config.max_message_bytes));
-        framed.send(EnvelopeFrame::from_envelope(envelope)).await?;
+        framed.send(frame).await?;
         if wait_for_ack {
             match tokio::time::timeout(
                 Duration::from_secs(self.config.ack_timeout_secs),
@@ -725,6 +877,11 @@ impl Router {
                         }
                         if in_reply_to != sent_id {
                             return Err(SendError::PeerOffline);
+                        }
+                        // Read after the checks above: only a verified
+                        // acknowledgement of this send names what was taken.
+                        if self.require_peer_auth {
+                            *took = SignedKindExtras::of_received(&frame).took;
                         }
                         Ok(SendOutcome {
                             envelope_id: sent_id,
@@ -770,6 +927,7 @@ impl Router {
         envelope: Envelope,
         dest: PeerId,
         governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        marks: meerkat_core::comms::PeerMessageMarks,
     ) -> Result<SendOutcome, SendError> {
         let registry = InprocRegistry::global();
         let envelope_id = envelope.id;
@@ -793,7 +951,10 @@ impl Router {
                     envelope.kind,
                     self.require_peer_auth,
                     park_bound,
-                    governed_origin,
+                    BesideEnvelope {
+                        governed_origin,
+                        marks: marks.clone(),
+                    },
                 )
                 .await
                 .map_err(|err| map_inproc_send_error(err, dest, envelope_id))?,
@@ -805,7 +966,10 @@ impl Router {
                     envelope.kind,
                     self.require_peer_auth,
                     park_bound,
-                    governed_origin,
+                    BesideEnvelope {
+                        governed_origin,
+                        marks: marks.clone(),
+                    },
                 )
                 .await
                 .map_err(|err| map_inproc_send_error(err, dest, envelope_id))?,
@@ -908,6 +1072,41 @@ impl Router {
         content_taint: Option<SendTaintOverride>,
         governed_origin: Option<meerkat_core::GovernedSendOrigin>,
     ) -> Result<SendOutcome, SendError> {
+        self.send_with_extras(
+            dest,
+            envelope_id,
+            kind,
+            content_taint,
+            governed_origin,
+            SignedKindExtras::default(),
+        )
+        .await
+        .map(|(outcome, _took)| outcome)
+    }
+
+    /// [`Self::send_with_id_and_origin`] for an envelope whose kind carries
+    /// signed entries beside its typed members: the delivery marks of a peer
+    /// message ([`SignedKindExtras`]). Over a socket they are signed and
+    /// written with the kind; in process they ride beside the envelope to
+    /// the receiver's queue. With the outcome it returns the marks the
+    /// receiver took: named by its verified acknowledgement over a socket,
+    /// and the marks sent for a delivery made in process. Extras that do not
+    /// ride `kind` refuse the send; it is never made without them.
+    pub(crate) async fn send_with_extras(
+        &self,
+        dest: PeerId,
+        envelope_id: Uuid,
+        kind: MessageKind,
+        content_taint: Option<SendTaintOverride>,
+        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        extras: SignedKindExtras,
+    ) -> Result<(SendOutcome, Option<Vec<PeerMessageMember>>), SendError> {
+        if !extras.fits(&kind) {
+            return Err(SendError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "delivery marks are carried by a peer message only",
+            )));
+        }
         // An exact correlated endpoint is the authority for precisely one
         // Response and therefore takes precedence over a potentially stale
         // durable route. For every other send, durable trust remains the
@@ -979,18 +1178,50 @@ impl Router {
         if self.require_peer_auth {
             envelope.sign(&self.keypair);
         }
+        // An envelope with signed entries beside its typed kind is signed
+        // and written with them. One without is the released envelope, sent
+        // by the released path.
+        #[cfg(not(target_arch = "wasm32"))]
+        let marked_frame = if extras.is_empty() {
+            None
+        } else {
+            Some(
+                extras
+                    .frame(
+                        envelope.clone(),
+                        self.require_peer_auth.then_some(&self.keypair),
+                    )
+                    .ok_or_else(|| {
+                        SendError::Transport(TransportError::Cbor(
+                            "the delivery marks of this message could not be written".to_string(),
+                        ))
+                    })?,
+            )
+        };
+        let sent_in_process = matches!(addr, PeerAddr::Inproc(_));
+        // Only a socket send hears an acknowledgement that can name marks.
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut took = None;
 
         #[cfg(not(target_arch = "wasm32"))]
         let result = {
             let wait_for_ack = should_wait_for_ack(&envelope.kind);
             let is_declared_reply = matches!(&dest_entry, ResolvedDest::Declared(_));
+            // One budget for the whole send on a trusted route: the dial,
+            // the frame write and the wait for the acknowledgement.
+            let send_budget = Duration::from_secs(self.config.ack_timeout_secs);
             match addr {
                 #[cfg(unix)]
                 PeerAddr::Uds(path) => {
                     let display = path.display().to_string();
-                    run_socket_route_operation(&display, is_declared_reply, async {
+                    run_socket_route_operation(&display, is_declared_reply, send_budget, async {
+                        self.fits_one_frame(&envelope, marked_frame.as_ref())?;
                         let mut stream = UnixStream::connect(&path).await?;
-                        self.send_on_stream(&mut stream, envelope, wait_for_ack)
+                        let frame = match marked_frame {
+                            Some(frame) => frame,
+                            None => EnvelopeFrame::from_envelope(envelope),
+                        };
+                        self.send_on_stream(&mut stream, frame, wait_for_ack, &mut took)
                             .await
                     })
                     .await
@@ -1002,17 +1233,28 @@ impl Router {
                 )
                 .into()),
                 PeerAddr::Tcp(addr_str) => {
-                    run_socket_route_operation(&addr_str, is_declared_reply, async {
+                    run_socket_route_operation(&addr_str, is_declared_reply, send_budget, async {
+                        self.fits_one_frame(&envelope, marked_frame.as_ref())?;
                         let mut stream = TcpStream::connect(&addr_str).await?;
-                        self.send_on_stream(&mut stream, envelope, wait_for_ack)
+                        let frame = match marked_frame {
+                            Some(frame) => frame,
+                            None => EnvelopeFrame::from_envelope(envelope),
+                        };
+                        self.send_on_stream(&mut stream, frame, wait_for_ack, &mut took)
                             .await
                     })
                     .await
                 }
                 PeerAddr::Inproc(_) => match &dest_entry {
                     ResolvedDest::Trusted(peer) => {
-                        self.send_inproc_in_namespace(peer, envelope, dest, governed_origin)
-                            .await
+                        self.send_inproc_in_namespace(
+                            peer,
+                            envelope,
+                            dest,
+                            governed_origin,
+                            extras.marks.clone(),
+                        )
+                        .await
                     }
                     ResolvedDest::Declared(_) => {
                         Err(SendError::Transport(TransportError::InvalidAddress(
@@ -1032,8 +1274,14 @@ impl Router {
                 ))),
                 PeerAddr::Inproc(_) => match &dest_entry {
                     ResolvedDest::Trusted(peer) => {
-                        self.send_inproc_in_namespace(peer, envelope, dest, governed_origin)
-                            .await
+                        self.send_inproc_in_namespace(
+                            peer,
+                            envelope,
+                            dest,
+                            governed_origin,
+                            extras.marks.clone(),
+                        )
+                        .await
                     }
                     ResolvedDest::Declared(_) => {
                         Err(SendError::Transport(TransportError::InvalidAddress(
@@ -1045,9 +1293,15 @@ impl Router {
             }
         };
 
+        // A response that was too large was not sent: its one-shot reply
+        // endpoint stays staged, as after a transport failure, so a smaller
+        // response can still go out.
         if matches!(
             &result,
-            Err(SendError::PeerOffline | SendError::Transport(_) | SendError::Io(_))
+            Err(SendError::PeerOffline
+                | SendError::Transport(_)
+                | SendError::Io(_)
+                | SendError::MessageTooLarge { .. })
         ) && let Some(endpoint) = used_declared_endpoint
         {
             if used_correlated_endpoint {
@@ -1059,7 +1313,14 @@ impl Router {
             }
         }
 
-        result
+        // A delivery made in process hears no acknowledgement frame: the
+        // receiver's queue took the marks with the envelope, so the marks
+        // sent are the marks taken.
+        let took = match &result {
+            Ok(_) if sent_in_process => PeerMessageMember::taken(&extras.marks),
+            _ => took,
+        };
+        result.map(|outcome| (outcome, took))
     }
 }
 
@@ -1084,6 +1345,90 @@ mod tests {
             inbox_sender,
             true,
         )
+    }
+
+    /// An acknowledgement that names the marks its sender took is read only
+    /// by a router that authenticates its peers: one that does not has an
+    /// acknowledged send and no named mark.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn an_acknowledgement_naming_marks_is_read_only_by_a_sender_that_authenticates() {
+        for require_peer_auth in [true, false] {
+            let router_kp = Keypair::generate();
+            let router_pubkey = router_kp.public_key();
+            let (_inbox, inbox_sender) = Inbox::new_transport_only();
+            let router = Router::new(
+                router_kp,
+                CommsConfig::default(),
+                inbox_sender,
+                require_peer_auth,
+            );
+            let peer_kp = Keypair::generate();
+            let peer_pubkey = peer_kp.public_key();
+            let mut envelope = Envelope {
+                id: Uuid::new_v4(),
+                from: router_pubkey,
+                to: peer_pubkey,
+                kind: MessageKind::Message {
+                    objective_id: None,
+                    body: "status: all done".to_string(),
+                    blocks: None,
+                    content_taint: None,
+                    handling_mode: None,
+                    in_reply_to: None,
+                },
+                sig: crate::identity::Signature::new([0u8; 64]),
+            };
+            envelope.sign(&router.keypair);
+            let named = Some(vec![PeerMessageMember::Brief]);
+            let naming = named.clone();
+
+            let (mut client, server) = tokio::io::duplex(4096);
+            let peer_task = tokio::spawn(async move {
+                let mut framed =
+                    Framed::new(server, TransportCodec::new(DEFAULT_MAX_MESSAGE_BYTES));
+                let incoming = framed
+                    .next()
+                    .await
+                    .expect("peer receives a frame")
+                    .expect("frame decodes");
+                let ack = Envelope {
+                    id: Uuid::new_v4(),
+                    from: peer_pubkey,
+                    to: router_pubkey,
+                    kind: MessageKind::Ack {
+                        in_reply_to: incoming.envelope.id,
+                    },
+                    sig: crate::identity::Signature::new([0u8; 64]),
+                };
+                let frame = SignedKindExtras::took(naming)
+                    .frame(ack, Some(&peer_kp))
+                    .expect("the taken marks ride an acknowledgement");
+                framed.send(frame).await.expect("peer sends ack");
+            });
+
+            let mut took = None;
+            let outcome = router
+                .send_on_stream(
+                    &mut client,
+                    EnvelopeFrame::from_envelope(envelope),
+                    true,
+                    &mut took,
+                )
+                .await
+                .expect("the send is acknowledged");
+            peer_task.await.expect("peer task completes");
+
+            assert_eq!(
+                outcome.delivery,
+                meerkat_core::comms::PeerDeliveryOutcome::Acked
+            );
+            assert_eq!(
+                took,
+                if require_peer_auth { named } else { None },
+                "authenticating: {require_peer_auth}"
+            );
+        }
     }
 
     #[cfg(feature = "workspace-tests")]
@@ -1202,7 +1547,12 @@ mod tests {
         });
 
         let outcome = router
-            .send_on_stream(&mut client, envelope, true)
+            .send_on_stream(
+                &mut client,
+                EnvelopeFrame::from_envelope(envelope),
+                true,
+                &mut None,
+            )
             .await
             .expect("send_on_stream succeeds with a verified ack");
         peer_task.await.expect("peer task completes");
@@ -1241,7 +1591,12 @@ mod tests {
                 .expect("Response frame decodes");
         });
         let weak_outcome = router
-            .send_on_stream(&mut weak_client, response, false)
+            .send_on_stream(
+                &mut weak_client,
+                EnvelopeFrame::from_envelope(response),
+                false,
+                &mut None,
+            )
             .await
             .expect("Response preserves queued/no-ack semantics");
         weak_peer_task.await.expect("weak peer task completes");
@@ -1262,7 +1617,12 @@ mod tests {
         };
         ack_env.sign(&router.keypair);
         let no_ack = router
-            .send_on_stream(&mut client2, ack_env, false)
+            .send_on_stream(
+                &mut client2,
+                EnvelopeFrame::from_envelope(ack_env),
+                false,
+                &mut None,
+            )
             .await
             .expect("Ack send succeeds without an acknowledgement loop");
         assert_eq!(
@@ -2227,15 +2587,19 @@ mod tests {
         ));
     }
 
-    /// The production socket-routing wrapper applies its deadline only to a
-    /// declared callback. Advancing beyond that budget must not complete a
-    /// pending operation selected as durable trusted routing.
+    /// The production socket-routing wrapper applies the callback deadline
+    /// only to a declared callback. Advancing beyond that deadline must not
+    /// complete a pending operation selected as durable trusted routing: a
+    /// trusted route ends at the send budget, and as a send without an
+    /// acknowledgement.
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test(start_paused = true)]
     async fn trusted_socket_route_operation_has_no_declared_reply_deadline() {
+        let send_budget = Duration::from_secs(DEFAULT_ACK_TIMEOUT_SECS);
         let mut operation = Box::pin(run_socket_route_operation(
             "tcp://trusted-peer:4311",
             false,
+            send_budget,
             std::future::pending::<Result<(), SendError>>(),
         ));
         assert!(
@@ -2247,6 +2611,15 @@ mod tests {
         assert!(
             futures::poll!(operation.as_mut()).is_pending(),
             "trusted routes must not inherit the untrusted callback deadline"
+        );
+
+        tokio::time::advance(send_budget).await;
+        assert!(
+            matches!(
+                futures::poll!(operation.as_mut()),
+                std::task::Poll::Ready(Err(SendError::PeerOffline))
+            ),
+            "a trusted route ends at the send budget as a send without an acknowledgement"
         );
     }
 
@@ -2270,9 +2643,24 @@ mod tests {
         };
         envelope.sign(&router.keypair);
 
-        let error = run_socket_route_operation("tcp://declared-callback", true, async {
-            router.send_on_stream(&mut sender, envelope, false).await
-        })
+        // The send budget handed over here is shorter than the callback
+        // deadline, and is not what ends a declared route: the outcome is
+        // the callback deadline's own, not a send without an acknowledgement.
+        let error = run_socket_route_operation(
+            "tcp://declared-callback",
+            true,
+            Duration::from_secs(1),
+            async {
+                router
+                    .send_on_stream(
+                        &mut sender,
+                        EnvelopeFrame::from_envelope(envelope),
+                        false,
+                        &mut None,
+                    )
+                    .await
+            },
+        )
         .await
         .expect_err("non-reading declared callback must time out");
         assert!(matches!(
@@ -2502,6 +2890,63 @@ mod tests {
                 "the {attempt} send must dial the staged endpoint and fail to connect, got {failed:?}"
             );
         }
+    }
+
+    /// A response larger than one frame is refused as too large before any
+    /// connection, with the limit and its own size, and leaves its staged
+    /// endpoint in place: a smaller response still reaches the peer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_response_over_one_frame_is_refused_as_too_large_and_keeps_its_staged_endpoint() {
+        let router = test_router();
+        let sender_kp = Keypair::generate();
+        let sender_pubkey = sender_kp.public_key();
+        let dest = sender_pubkey.to_peer_id();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind reply listener");
+        let address = format!("tcp://{}", listener.local_addr().expect("listener addr"));
+        let received = accept_one_envelope(listener, sender_kp.clone()).await;
+        router
+            .stage_reply_endpoint(
+                dest,
+                DeclaredReplyEndpoint {
+                    pubkey: sender_pubkey,
+                    address,
+                },
+            )
+            .expect("the sender's own key stages a reply endpoint");
+        let limit = u64::from(crate::transport::MAX_PAYLOAD_SIZE);
+        let over = "a".repeat(crate::transport::MAX_PAYLOAD_SIZE as usize + 1024);
+
+        let refused = router
+            .send_with_id(dest, Uuid::new_v4(), response_kind(&over), None)
+            .await;
+
+        match refused {
+            Err(SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
+            }) => {
+                assert_eq!(limit_bytes, limit);
+                assert!(actual_bytes > limit, "{actual_bytes}");
+                assert_eq!(largest_attachment, None, "the response has no attachment");
+            }
+            other => panic!(
+                "a response over one frame is refused as too large: {:?}",
+                other.map(|outcome| outcome.delivery)
+            ),
+        }
+        router
+            .send_with_id(dest, Uuid::new_v4(), response_kind("smaller"), None)
+            .await
+            .expect("the staged endpoint still serves a smaller response");
+        let envelope = received.await.expect("receiver task");
+        assert!(matches!(
+            envelope.kind,
+            MessageKind::Response { result, .. } if result["marker"] == "smaller"
+        ));
     }
 
     /// Trust-store entries are the send authority: when the destination is
@@ -2779,5 +3224,430 @@ mod tests {
         assert!(!router.unstage_correlated_reply_endpoint(dest, Uuid::new_v4()));
         assert!(router.unstage_correlated_reply_endpoint(dest, correlation));
         assert!(!router.unstage_correlated_reply_endpoint(dest, correlation));
+    }
+
+    /// A router whose sends have a budget of one second, so that a row sees
+    /// the budget end without waiting the default thirty.
+    #[cfg(unix)]
+    fn router_with_a_one_second_send_budget() -> Router {
+        let (_inbox, inbox_sender) = Inbox::new_transport_only();
+        Router::new(
+            Keypair::generate(),
+            CommsConfig {
+                ack_timeout_secs: 1,
+                ..CommsConfig::default()
+            },
+            inbox_sender,
+            true,
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn plain_message(body: String) -> MessageKind {
+        MessageKind::Message {
+            objective_id: None,
+            body,
+            blocks: None,
+            content_taint: None,
+            handling_mode: None,
+            in_reply_to: None,
+        }
+    }
+
+    /// A loopback TCP address at which a dial is left waiting: it neither
+    /// completes nor is refused, as a dial to a host that does not answer.
+    ///
+    /// The listener never accepts and holds a queue of one. Linux completes
+    /// the dials that fit its accept queue and drops the first packet of
+    /// every later one, so that dial stays in its connect. The dials that
+    /// completed are held open for as long as the address is used.
+    #[cfg(target_os = "linux")]
+    struct AddressThatTakesNoDial {
+        address: String,
+        _listener: tokio::net::TcpListener,
+        _held: Vec<TcpStream>,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn an_address_that_takes_no_dial() -> AddressThatTakesNoDial {
+        let socket = tokio::net::TcpSocket::new_v4().expect("staging: a TCP socket");
+        socket
+            .bind("127.0.0.1:0".parse().expect("staging: a loopback address"))
+            .expect("staging: bind the listener");
+        let listener = socket
+            .listen(1)
+            .expect("staging: listen with a queue of one");
+        let local = listener
+            .local_addr()
+            .expect("staging: the listener's address");
+
+        // Dials are made until one is left waiting; no count is assumed.
+        let mut held = Vec::new();
+        let mut left_waiting = false;
+        for _ in 0..64 {
+            match tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(local)).await
+            {
+                Ok(Ok(stream)) => held.push(stream),
+                Ok(Err(error)) => panic!("staging: a dial to the full listener failed: {error}"),
+                Err(_) => {
+                    left_waiting = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            left_waiting,
+            "staging: no dial to the listener was left waiting after {} completed",
+            held.len()
+        );
+        // Once more, with a longer wait: the address stays one that takes
+        // no dial, and the first wait did not end on a slow scheduler alone.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(local))
+                .await
+                .is_err(),
+            "staging: a second dial to the full listener is left waiting too"
+        );
+        AddressThatTakesNoDial {
+            address: format!("tcp://{local}"),
+            _listener: listener,
+            _held: held,
+        }
+    }
+
+    /// A send on a trusted TCP route has one budget, the router's
+    /// `ack_timeout_secs`, over its dial, its frame write and its wait for
+    /// the acknowledgement together. A dial that is left waiting ends the
+    /// send at that budget as a send without an acknowledgement does
+    /// ([`SendError::PeerOffline`]); the operating system's own limit for a
+    /// connect, minutes on Linux, is not waited for.
+    ///
+    /// What ends earlier than it did, with nothing sent: a dial that would
+    /// have completed only on a late retransmit of its first packet (Linux
+    /// sends it again after about 1, 3, 7, 15, 31 and 63 seconds), and a
+    /// dial to a `tcp://name:port` address whose name takes longer than the
+    /// budget to resolve.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_trusted_tcp_send_whose_dial_is_left_waiting_ends_at_the_send_budget() {
+        let router = router_with_a_one_second_send_budget();
+        let peer_pubkey = Keypair::generate().public_key();
+        let dest = peer_pubkey.to_peer_id();
+        let staged = an_address_that_takes_no_dial().await;
+        router
+            .add_trusted_peer_for_source(
+                peer("takes-no-dial", peer_pubkey.0, &staged.address),
+                GeneratedCommsTrustAuthoritySourceKind::MeerkatMachinePeerProjection,
+                false,
+            )
+            .expect("trust add");
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            router.send(
+                dest,
+                plain_message("to a host that does not answer".to_string()),
+            ),
+        )
+        .await
+        .expect(
+            "a send whose dial is left waiting ends at its budget; \
+             it was still dialling when the row's own wait of 20s ended",
+        );
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(result, Err(SendError::PeerOffline)),
+            "a dial left waiting for the whole budget ends as a send without \
+             an acknowledgement, got {result:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(10),
+            "the send ends at the configured budget of 1s, got {elapsed:?}"
+        );
+        drop(staged);
+    }
+
+    /// A response waits for no acknowledgement, so on a trusted route its
+    /// dial and its frame write were all there was to it, and neither had a
+    /// bound. It now ends at the send budget like every other kind.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_response_on_a_trusted_route_whose_dial_is_left_waiting_ends_at_the_send_budget() {
+        let router = router_with_a_one_second_send_budget();
+        let peer_pubkey = Keypair::generate().public_key();
+        let dest = peer_pubkey.to_peer_id();
+        let staged = an_address_that_takes_no_dial().await;
+        router
+            .add_trusted_peer_for_source(
+                peer("takes-no-dial", peer_pubkey.0, &staged.address),
+                GeneratedCommsTrustAuthoritySourceKind::MeerkatMachinePeerProjection,
+                false,
+            )
+            .expect("trust add");
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            router.send_with_id(dest, Uuid::new_v4(), response_kind("no dial"), None),
+        )
+        .await
+        .expect(
+            "a response whose dial is left waiting ends at the send budget; \
+             it was still dialling when the row's own wait of 20s ended",
+        );
+        let elapsed = started.elapsed();
+
+        // A dial that had completed would have ended this send at once as
+        // queued: a response is not acknowledged.
+        assert!(
+            matches!(result, Err(SendError::PeerOffline)),
+            "a response whose dial is left waiting for the whole budget ends \
+             as a send without an acknowledgement, got {result:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(10),
+            "the send ends at the configured budget of 1s, got {elapsed:?}"
+        );
+        drop(staged);
+    }
+
+    /// The send budget covers the frame write on a real socket: a trusted
+    /// peer that takes the connection and never reads leaves a frame larger
+    /// than the socket's buffers half written. What ends earlier than it
+    /// did: a frame that a slow reader, or a slow link, takes longer than
+    /// the budget to take. Such a frame may have arrived in part or whole,
+    /// so the outcome is the one of a missing acknowledgement.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_trusted_uds_send_whose_frame_is_not_read_ends_at_the_send_budget() {
+        let router = router_with_a_one_second_send_budget();
+        let peer_pubkey = Keypair::generate().public_key();
+        let dest = peer_pubkey.to_peer_id();
+        // A short path: macOS limits a socket path to 103 bytes.
+        let socket_path = std::path::PathBuf::from("/tmp")
+            .join(format!("rkat-tr-{}.sock", Uuid::new_v4().simple()));
+        let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind the peer");
+        router
+            .add_trusted_peer_for_source(
+                peer(
+                    "never-reads",
+                    peer_pubkey.0,
+                    &format!("uds://{}", socket_path.display()),
+                ),
+                GeneratedCommsTrustAuthoritySourceKind::MeerkatMachinePeerProjection,
+                false,
+            )
+            .expect("trust add");
+        let never_reads = tokio::spawn(async move {
+            let (_never_read, _) = listener.accept().await.expect("accept the send");
+            std::future::pending::<()>().await;
+        });
+
+        let started = tokio::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            router.send(dest, plain_message("x".repeat(900 * 1024))),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        never_reads.abort();
+        let _ = std::fs::remove_file(&socket_path);
+
+        let result = outcome.expect(
+            "a send whose frame is not read ends at its budget; \
+             it was still writing when the row's own wait of 20s ended",
+        );
+        assert!(
+            matches!(result, Err(SendError::PeerOffline)),
+            "a frame not taken within the budget ends as a send without an \
+             acknowledgement, got {result:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(10),
+            "the send ends at the configured budget of 1s, got {elapsed:?}"
+        );
+    }
+
+    /// The send budget of a trusted route covers the frame write, on a
+    /// stream small enough that the row depends on no kernel buffer size: a
+    /// frame the peer never takes ends the send exactly at the budget, as a
+    /// send without an acknowledgement. A response is written here, the kind
+    /// that waits for no acknowledgement, so the write is all there is.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_trusted_route_frame_write_that_is_not_taken_ends_at_the_send_budget() {
+        let router = test_router();
+        let send_budget = Duration::from_secs(router.config.ack_timeout_secs);
+        let recipient = Keypair::generate().public_key();
+        let (mut sender, _never_reads) = tokio::io::duplex(1024);
+        let mut envelope = Envelope {
+            id: Uuid::new_v4(),
+            from: router.keypair.public_key(),
+            to: recipient,
+            kind: response_kind(&"x".repeat(900 * 1024)),
+            sig: crate::identity::Signature::new([0u8; 64]),
+        };
+        envelope.sign(&router.keypair);
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            send_budget * 20,
+            run_socket_route_operation("tcp://trusted-peer:4311", false, send_budget, async {
+                router
+                    .send_on_stream(
+                        &mut sender,
+                        EnvelopeFrame::from_envelope(envelope),
+                        false,
+                        &mut None,
+                    )
+                    .await
+            }),
+        )
+        .await
+        .expect(
+            "a frame the peer never takes ends the send at its budget; \
+             it was still being written when the row's own wait ended",
+        );
+
+        assert!(
+            matches!(result, Err(SendError::PeerOffline)),
+            "a frame not taken within the budget ends as a send without an \
+             acknowledgement, got {result:?}"
+        );
+        assert_eq!(
+            started.elapsed(),
+            send_budget,
+            "the write ends at the send budget"
+        );
+    }
+
+    /// The wait for the acknowledgement is part of the send's one budget
+    /// and not a new wait that begins when the frame is written. Here the
+    /// peer takes the frame after two thirds of the budget and never
+    /// acknowledges it: the send ends at the budget, where it used to end a
+    /// whole acknowledgement wait after the write.
+    ///
+    /// What ends earlier than it did: a send whose dial, frame write and
+    /// acknowledgement wait each fit the budget and together pass it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_trusted_route_acknowledgement_wait_ends_at_the_sends_one_budget() {
+        let router = test_router();
+        let send_budget = Duration::from_secs(router.config.ack_timeout_secs);
+        let recipient = Keypair::generate().public_key();
+        let (mut sender, receiver) = tokio::io::duplex(1024);
+        let mut envelope = Envelope {
+            id: Uuid::new_v4(),
+            from: router.keypair.public_key(),
+            to: recipient,
+            kind: plain_message("x".repeat(900 * 1024)),
+            sig: crate::identity::Signature::new([0u8; 64]),
+        };
+        envelope.sign(&router.keypair);
+        let frame_taken_after = send_budget * 2 / 3;
+        let slow_reader = tokio::spawn(async move {
+            tokio::time::sleep(frame_taken_after).await;
+            let mut framed = Framed::new(receiver, TransportCodec::new(DEFAULT_MAX_MESSAGE_BYTES));
+            let _frame = framed.next().await;
+            std::future::pending::<()>().await;
+        });
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            send_budget * 20,
+            run_socket_route_operation("tcp://trusted-peer:4311", false, send_budget, async {
+                router
+                    .send_on_stream(
+                        &mut sender,
+                        EnvelopeFrame::from_envelope(envelope),
+                        true,
+                        &mut None,
+                    )
+                    .await
+            }),
+        )
+        .await
+        .expect("a send that is never acknowledged ends");
+        let elapsed = started.elapsed();
+        slow_reader.abort();
+
+        assert!(
+            matches!(result, Err(SendError::PeerOffline)),
+            "a send that is not acknowledged within the budget ends as a send \
+             without an acknowledgement, got {result:?}"
+        );
+        assert_eq!(
+            elapsed, send_budget,
+            "the send ends at its one budget, not a whole acknowledgement wait \
+             after a frame that was taken {frame_taken_after:?} into it"
+        );
+    }
+
+    /// A budget of zero is not a wait of no length: a router configured
+    /// with `ack_timeout_secs` 0 waits for no acknowledgement, and its dial
+    /// and its frame write run with no bound, as they did before the send
+    /// budget. The dial here takes a moment, as a dial on a network does; a
+    /// wait of no length would end the send in that moment as a send
+    /// without an acknowledgement, with nothing written.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_send_budget_of_zero_leaves_the_dial_and_the_frame_write_unbounded() {
+        let router = test_router();
+        let recipient = Keypair::generate().public_key();
+        let (mut sender, receiver) = tokio::io::duplex(1024);
+        let mut envelope = Envelope {
+            id: Uuid::new_v4(),
+            from: router.keypair.public_key(),
+            to: recipient,
+            kind: response_kind("zero budget"),
+            sig: crate::identity::Signature::new([0u8; 64]),
+        };
+        envelope.sign(&router.keypair);
+        let sent_id = envelope.id;
+        let peer_task = tokio::spawn(async move {
+            let mut framed = Framed::new(receiver, TransportCodec::new(DEFAULT_MAX_MESSAGE_BYTES));
+            framed
+                .next()
+                .await
+                .expect("the peer receives a frame")
+                .expect("the frame decodes")
+                .envelope
+                .id
+        });
+
+        let dial_takes = Duration::from_millis(50);
+        let result = tokio::time::timeout(
+            Duration::from_mins(10),
+            run_socket_route_operation("tcp://trusted-peer:4311", false, Duration::ZERO, async {
+                tokio::time::sleep(dial_takes).await;
+                router
+                    .send_on_stream(
+                        &mut sender,
+                        EnvelopeFrame::from_envelope(envelope),
+                        false,
+                        &mut None,
+                    )
+                    .await
+            }),
+        )
+        .await
+        .expect("a send under a budget of zero ends");
+
+        let outcome = result.expect(
+            "under a budget of zero the send is still dialled and its frame \
+             written: zero is no wait for an acknowledgement, not a wait of \
+             no length",
+        );
+        assert_eq!(
+            outcome.delivery,
+            meerkat_core::comms::PeerDeliveryOutcome::Queued
+        );
+        assert_eq!(
+            peer_task.await.expect("the peer's task"),
+            sent_id,
+            "the frame reached the peer"
+        );
     }
 }

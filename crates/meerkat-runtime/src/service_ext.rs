@@ -222,6 +222,26 @@ pub trait SessionServiceRuntimeExt: Send + Sync {
         session_id: &SessionId,
     ) -> Result<Vec<InputId>, RuntimeDriverError>;
 
+    /// One session's inputs as typed rows without content: every input that
+    /// has not ended, and the `ended_tail` inputs that ended most recently
+    /// (at most [`SESSION_INPUTS_ENDED_TAIL_MAX`](crate::session_inputs::SESSION_INPUTS_ENDED_TAIL_MAX)),
+    /// with counts per origin peer over the same rows.
+    ///
+    /// A registered session answers from the live runtime; an unregistered
+    /// one on a machine with a persistent store answers from the durably
+    /// committed rows without reviving the runtime, as the terminal-status
+    /// reads do. The read changes nothing and decides nothing: whether the
+    /// caller may see the session's inputs is the surface's decision.
+    async fn list_session_inputs(
+        &self,
+        _session_id: &SessionId,
+        _ended_tail: usize,
+    ) -> Result<crate::session_inputs::SessionInputsRead, RuntimeDriverError> {
+        Err(RuntimeDriverError::Internal(
+            "the list of a session's inputs is not supported by this runtime adapter".into(),
+        ))
+    }
+
     /// Canonically reconfigure the LLM identity for a registered live session.
     async fn reconfigure_session_llm_identity(
         &self,

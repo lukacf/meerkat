@@ -11,7 +11,7 @@ use crate::store::{
 use crate::trigger::{next_due_after, occurrences_for_horizon};
 use crate::types::{
     CreateScheduleRequest, DeliveryReceipt, Occurrence, OccurrenceId, OccurrencePhase, Schedule,
-    ScheduleId, SchedulePhase, TargetBinding, UpdateScheduleRequest,
+    ScheduleId, SchedulePhase, ScheduleRevision, TargetBinding, UpdateScheduleRequest,
 };
 use chrono::{Duration, Utc};
 use meerkat_core::SessionId;
@@ -90,6 +90,43 @@ fn newest_planned_due_utc(
         (pending, recorded) => pending.or(recorded),
     }
 }
+
+/// The revision a schedule is created with: the schedule lifecycle
+/// machine's initial revision, which a create leaves as it is and every
+/// revise raises by one. A schedule above it has earlier revisions, whose
+/// occurrences may have fired.
+const FIRST_SCHEDULE_REVISION: ScheduleRevision = ScheduleRevision(1);
+
+/// What an attempt of [`ScheduleService::act_on_the_schedule_as_it_is`]
+/// reads from the store before it applies its operation.
+#[derive(Clone, Copy)]
+enum AttemptReads {
+    /// The schedule: a pause, a delete, a pause for the target. They plan
+    /// nothing.
+    TheSchedule,
+    /// The schedule and its pending occurrences: a resume, a resume for the
+    /// target, an update. They plan from both.
+    TheScheduleAndItsPendingOccurrences,
+}
+
+/// What one attempt read, and what is read again after a refused commit to
+/// tell whether another writer changed any of it.
+#[derive(Clone, PartialEq)]
+struct ReadForAnAttempt {
+    schedule: Schedule,
+    /// The schedule's pending occurrences, in the store's order, for an
+    /// attempt that plans; empty, and not read, for one that does not.
+    pending: Vec<Occurrence>,
+}
+
+/// How many more times an operation that acts on the schedule as it is (a
+/// pause, a resume or a delete), or an update, is applied after the store
+/// refused its commit as overtaken by another writer. Each further time
+/// needs another writer's commit between this operation's read and its
+/// commit, and the service's own operations wait for one another, so a few
+/// cover the writers of another process; a refusal of the last one is the
+/// answer.
+const AS_IT_IS_FURTHER_ATTEMPTS: usize = 3;
 
 impl ScheduleService {
     fn observe_effectless_occurrence_commit(
@@ -506,6 +543,16 @@ impl ScheduleService {
         self.store.list_schedules(filter).await.map_err(Into::into)
     }
 
+    /// Update the schedule. An update whose commit another writer overtook
+    /// (the store refuses it as a concurrent write) is applied again from a
+    /// new read of the schedule, a small bounded number of times, and the
+    /// caller's precondition is judged again on each read: an update that
+    /// names a revision (`expected_revision`) goes on only while the
+    /// schedule still holds that revision, and answers the revision
+    /// mismatch once another writer moved it (a revise does; a rename, a
+    /// pause or a planning commit does not). An update that names no
+    /// revision is applied to the schedule the other writer left. Only a
+    /// refusal of the last time is the answer.
     pub async fn update(
         &self,
         schedule_id: &ScheduleId,
@@ -518,7 +565,21 @@ impl ScheduleService {
             self.refuse_undeliverable_identity_target(target).await?;
         }
         let _planning_guard = self.planning_lock.lock().await;
-        let current = self.get(schedule_id).await?;
+        self.act_on_the_schedule_as_it_is(
+            schedule_id,
+            "update",
+            AttemptReads::TheScheduleAndItsPendingOccurrences,
+            |read| self.update_once(read.schedule, read.pending, request.clone()),
+        )
+        .await
+    }
+
+    async fn update_once(
+        &self,
+        current: Schedule,
+        pending: Vec<Occurrence>,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
         let store_now = self.store.get_store_time_utc().await?;
         let mut mutator = Schedule::apply(
             Some(current),
@@ -534,7 +595,7 @@ impl ScheduleService {
         mutator.record_commissioning_agent(self.commissioning_agent.clone());
 
         let planned = self
-            .plan_schedule_occurrences(mutator.schedule(), store_now)
+            .plan_schedule_occurrences_over(mutator.schedule(), store_now, &pending)
             .await?;
         if let Some(planning_mutator) = planned.schedule_mutator {
             mutator
@@ -554,9 +615,145 @@ impl ScheduleService {
         Self::observe_schedule_commit(committed, expected)
     }
 
+    /// Run an operation that acts on the schedule as it is: a pause, a
+    /// resume or a delete, by name or for the schedule's target. Such an
+    /// operation names no revision, so it has no state of the schedule to
+    /// lose. Its commit carries the state the schedule had when the
+    /// operation read it, and a store that finds another writer's commit in
+    /// between refuses the write ([`ScheduleStoreError::Concurrency`]). The
+    /// refusal is then not the caller's answer: `attempt` runs again, from
+    /// its read of the schedule, and so answers for the schedule the other
+    /// writer left. An operation the other writer already made (it paused
+    /// the schedule, or deleted it) answers what the operation answers for
+    /// that state.
+    ///
+    /// An update runs this way too. One that names no revision acts on the
+    /// schedule as it is, like the others. One that names a revision keeps
+    /// that precondition, because each attempt applies the update to the
+    /// schedule it reads and the lifecycle refuses an update whose named
+    /// revision the schedule no longer holds: applied again after a writer
+    /// that moved no revision it goes on, and after a revise it answers the
+    /// revision mismatch, as it does without a race.
+    ///
+    /// The operation runs once and at most [`AS_IT_IS_FURTHER_ATTEMPTS`]
+    /// more times; a refusal of the last one is its answer. The caller
+    /// holds the planning lock across all of them.
+    ///
+    /// Whether another writer overtook a refused commit is read from the
+    /// store, not from the refusal, whose two causes arrive as one class
+    /// and differ only in their text. What an attempt applies its operation
+    /// to is read before it and read again after a refusal
+    /// ([`ReadForAnAttempt`]): the schedule, and for an operation that plans
+    /// (a resume, an update) the schedule's pending occurrences, which the
+    /// planner plans from. Where either differs, another writer changed it,
+    /// and the operation is applied again to what that writer left. Where
+    /// both are as the attempt read them, nobody overtook it: the store
+    /// refused the write for a reason of its own (its rule of one
+    /// occurrence for one due time is one: a revision that already holds an
+    /// occurrence, no longer pending, for a due time the planner plans),
+    /// the same attempt would be refused again, and repeating the call
+    /// cannot help either. That refusal is answered at once as this
+    /// service's internal error, with the store's reason, and not as the
+    /// store's concurrency class, which tells a caller that another writer
+    /// was faster and that the call can be made again.
+    ///
+    /// Why those two reads are enough (read from the three commits these
+    /// operations make and from every writer of the store in this
+    /// repository). `commit_schedule_write` (a pause) and
+    /// `commit_schedule_mutation` (a delete) refuse only on the schedule's
+    /// own stored record. `commit_schedule_refill` (a resume, an update)
+    /// refuses on that record and on the occurrences it is to write new: an
+    /// occurrence id that is held, or a due time the revision holds. An
+    /// occurrence that is new to a revision is written only by a planner,
+    /// in one commit with the planning cursor on the schedule, so a planner
+    /// that takes the due time first changes the schedule. The driver and a
+    /// delivery change occurrences that exist (a claim, a dispatch, a
+    /// completion) and write no new one: a pending occurrence the driver
+    /// claims between the read and the commit was read as pending, so its
+    /// due time was not planned, and the commit is not refused for it. A
+    /// writer outside this repository that writes a pending occurrence
+    /// straight through the store, without the schedule, is seen in the
+    /// pending occurrences. What is left unseen is an occurrence written
+    /// and taken out of pending between the read and the commit with the
+    /// schedule untouched: the planner cannot see that one on a repeat
+    /// either, so the internal error is the true answer for it too. One
+    /// case is answered wrongly and accepted: when other writers change the
+    /// schedule and change it back so that it reads equal in every field,
+    /// its update time included (a pause and a resume inside one
+    /// millisecond of the store's clock, or a store clock that steps
+    /// back), the caller reads the internal error for a refusal that a
+    /// repeat of the call would cure.
+    async fn act_on_the_schedule_as_it_is<T, Attempt, Running>(
+        &self,
+        schedule_id: &ScheduleId,
+        operation: &'static str,
+        reads: AttemptReads,
+        mut attempt: Attempt,
+    ) -> Result<T, ScheduleDomainError>
+    where
+        Attempt: FnMut(ReadForAnAttempt) -> Running,
+        Running: std::future::Future<Output = Result<T, ScheduleDomainError>>,
+    {
+        let mut read = self.read_for_an_attempt(schedule_id, reads).await?;
+        let mut overtaken = 0usize;
+        loop {
+            let refusal = match attempt(read.clone()).await {
+                Err(ScheduleDomainError::Store(refusal @ ScheduleStoreError::Concurrency(_))) => {
+                    refusal
+                }
+                answer => return answer,
+            };
+            let left_by_others = self.read_for_an_attempt(schedule_id, reads).await?;
+            if left_by_others == read {
+                return Err(ScheduleDomainError::Internal(format!(
+                    "the schedule store refused the write of this {operation} although no other writer changed the schedule or its pending occurrences after they were read, so applying it again cannot succeed: {refusal}"
+                )));
+            }
+            if overtaken == AS_IT_IS_FURTHER_ATTEMPTS {
+                return Err(ScheduleDomainError::Store(refusal));
+            }
+            overtaken += 1;
+            tracing::debug!(
+                schedule_id = %schedule_id,
+                operation,
+                overtaken,
+                refusal = %refusal,
+                "another writer overtook the schedule write; the operation is applied again to the schedule as it is now"
+            );
+            read = left_by_others;
+        }
+    }
+
+    /// Read what an attempt applies its operation to.
+    async fn read_for_an_attempt(
+        &self,
+        schedule_id: &ScheduleId,
+        reads: AttemptReads,
+    ) -> Result<ReadForAnAttempt, ScheduleDomainError> {
+        let schedule = self.get(schedule_id).await?;
+        let pending = match reads {
+            AttemptReads::TheSchedule => Vec::new(),
+            AttemptReads::TheScheduleAndItsPendingOccurrences => {
+                self.pending_occurrences(schedule_id).await?
+            }
+        };
+        Ok(ReadForAnAttempt { schedule, pending })
+    }
+
+    /// Pause the schedule as it is. A pause whose commit another writer
+    /// overtook (the store refuses it as a concurrent write) is applied
+    /// again, a small bounded number of times, to the schedule that writer
+    /// left; a schedule that writer paused answers as a pause of a paused
+    /// schedule does. Only a refusal of the last time is the answer.
     pub async fn pause(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        let current = self.get(schedule_id).await?;
+        self.act_on_the_schedule_as_it_is(schedule_id, "pause", AttemptReads::TheSchedule, |read| {
+            self.pause_once(read.schedule)
+        })
+        .await
+    }
+
+    async fn pause_once(&self, current: Schedule) -> Result<Schedule, ScheduleDomainError> {
         let mutator = Schedule::apply(
             Some(current),
             ScheduleLifecycleInput::Pause {
@@ -573,9 +770,27 @@ impl ScheduleService {
         Self::observe_schedule_transition(committed, expected)
     }
 
+    /// Resume the schedule as it is and plan its occurrences. A resume
+    /// whose commit another writer overtook (the store refuses it as a
+    /// concurrent write) is applied again, and plans again from the store,
+    /// a small bounded number of times, for the schedule that writer left.
+    /// Only a refusal of the last time is the answer.
     pub async fn resume(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        let current = self.get(schedule_id).await?;
+        self.act_on_the_schedule_as_it_is(
+            schedule_id,
+            "resume",
+            AttemptReads::TheScheduleAndItsPendingOccurrences,
+            |read| self.resume_once(read.schedule, read.pending),
+        )
+        .await
+    }
+
+    async fn resume_once(
+        &self,
+        current: Schedule,
+        pending: Vec<Occurrence>,
+    ) -> Result<Schedule, ScheduleDomainError> {
         let mut mutator = Schedule::apply(
             Some(current),
             ScheduleLifecycleInput::Resume {
@@ -585,7 +800,7 @@ impl ScheduleService {
         .map_err(|error| ScheduleDomainError::InvalidSchedule(error.to_string()))?;
         let store_now = self.store.get_store_time_utc().await?;
         let planned = self
-            .plan_schedule_occurrences(mutator.schedule(), store_now)
+            .plan_schedule_occurrences_over(mutator.schedule(), store_now, &pending)
             .await?;
         if let Some(planning_mutator) = planned.schedule_mutator {
             mutator
@@ -622,12 +837,27 @@ impl ScheduleService {
     /// target (whom it names, or what it sends: its prompt, for one) makes
     /// the pause a pause by name: [`Self::resume_for_target`] then leaves
     /// the schedule paused, and somebody resumes it by name.
+    ///
+    /// A commit another writer overtook is applied again to the schedule
+    /// that writer left, as for [`Self::pause`].
     pub async fn pause_for_target(
         &self,
         schedule_id: &ScheduleId,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        let current = self.get(schedule_id).await?;
+        self.act_on_the_schedule_as_it_is(
+            schedule_id,
+            "pause for target",
+            AttemptReads::TheSchedule,
+            |read| self.pause_for_target_once(read.schedule),
+        )
+        .await
+    }
+
+    async fn pause_for_target_once(
+        &self,
+        current: Schedule,
+    ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let mutator = Schedule::apply(
             Some(current.clone()),
             ScheduleLifecycleInput::PauseForTarget {
@@ -655,12 +885,29 @@ impl ScheduleService {
     /// unchanged and nothing is written, so the call can be made again.
     /// The answer is the schedule as it is after the call and whether this
     /// call changed it.
+    ///
+    /// A commit another writer overtook is applied again, and plans again
+    /// from the store, for the schedule that writer left, as for
+    /// [`Self::resume`].
     pub async fn resume_for_target(
         &self,
         schedule_id: &ScheduleId,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        let current = self.get(schedule_id).await?;
+        self.act_on_the_schedule_as_it_is(
+            schedule_id,
+            "resume for target",
+            AttemptReads::TheScheduleAndItsPendingOccurrences,
+            |read| self.resume_for_target_once(read.schedule, read.pending),
+        )
+        .await
+    }
+
+    async fn resume_for_target_once(
+        &self,
+        current: Schedule,
+        pending: Vec<Occurrence>,
+    ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let mut mutator = Schedule::apply(
             Some(current.clone()),
             ScheduleLifecycleInput::ResumeForTarget {
@@ -674,7 +921,7 @@ impl ScheduleService {
         }
         let store_now = self.store.get_store_time_utc().await?;
         let planned = self
-            .plan_schedule_occurrences(mutator.schedule(), store_now)
+            .plan_schedule_occurrences_over(mutator.schedule(), store_now, &pending)
             .await?;
         if let Some(planning_mutator) = planned.schedule_mutator {
             mutator
@@ -694,9 +941,23 @@ impl ScheduleService {
         Self::observe_schedule_commit(committed, expected).map(|schedule| (schedule, true))
     }
 
+    /// Delete the schedule as it is. A delete whose commit another writer
+    /// overtook (the store refuses it as a concurrent write) is applied
+    /// again, a small bounded number of times, to the schedule that writer
+    /// left; a schedule that writer deleted answers as a delete of a
+    /// deleted schedule does. Only a refusal of the last time is the answer.
     pub async fn delete(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        let current = self.get(schedule_id).await?;
+        self.act_on_the_schedule_as_it_is(
+            schedule_id,
+            "delete",
+            AttemptReads::TheSchedule,
+            |read| self.delete_once(read.schedule),
+        )
+        .await
+    }
+
+    async fn delete_once(&self, current: Schedule) -> Result<Schedule, ScheduleDomainError> {
         let store_now = self.store.get_store_time_utc().await?;
         let mutator = Schedule::apply(
             Some(current),
@@ -782,11 +1043,9 @@ impl ScheduleService {
     /// call's error.
     ///
     /// Which refusals arrive as `Concurrency` is the store's. Both stores of
-    /// this repository answer their rule of one occurrence per due time
-    /// that way. A write precondition that no longer holds (another writer
-    /// changed the schedule first) is `Concurrency` from the in-memory
-    /// store and an internal error from the SQLite store, which is this
-    /// call's error with no second plan.
+    /// this repository answer two that way: their rule of one occurrence
+    /// per due time, and a write precondition that no longer holds because
+    /// another writer changed the schedule first.
     pub async fn refill_horizon(
         &self,
         schedule_id: &ScheduleId,
@@ -812,26 +1071,39 @@ impl ScheduleService {
     /// Refill one store-selected durable candidate without re-reading its
     /// schedule, store clock, or Pending set through separate connections.
     ///
-    /// That holds for the first plan. When the store refuses its batch with
+    /// That holds for the first plan, with one more read in the two
+    /// situations [`Self::due_times_fired_by_earlier_revisions`] names: a
+    /// revision that has planned nothing (its walk starts one minute before
+    /// now), and a revised schedule whose walk starts in the past, at its
+    /// newest planned due time. Such a walk can reach a due time an earlier
+    /// revision fired, and the first plan then reads those due times from
+    /// the walk's start on, so that none of them is planned again. When the
+    /// store refuses its batch with
     /// [`ScheduleStoreError::Concurrency`], the candidate no longer
     /// describes the store (the revision holds a due time the candidate's
-    /// pending occurrences do not show, or, on a store that answers a
-    /// failed write precondition that way, another writer changed the
+    /// pending occurrences do not show, or another writer changed the
     /// schedule), and the refill reads the store once and plans once more
     /// ([`Self::plan_refill_from_store`]). A refusal of that second batch is
     /// the call's error: the driver reports it as the schedule's refill
-    /// fault and the next tick starts from a fresh candidate. See
-    /// [`Self::refill_horizon`] for which refusals each store answers so.
+    /// fault and the next tick starts from a fresh candidate.
     pub(crate) async fn refill_candidate(
         &self,
         candidate: ScheduleRefillCandidate,
         store_now_utc: chrono::DateTime<Utc>,
     ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        let planned = self.plan_schedule_occurrences_from_snapshot(
+        let fired_earlier = self
+            .due_times_fired_by_earlier_revisions(
+                &candidate.schedule,
+                store_now_utc,
+                &candidate.pending_occurrences,
+            )
+            .await?;
+        let planned = self.plan_schedule_occurrences_from_snapshot_skipping(
             &candidate.schedule,
             store_now_utc,
             &candidate.pending_occurrences,
+            &fired_earlier,
         )?;
         if planned.schedule_mutator.is_none() {
             self.settle_refill_with_nothing_planned(
@@ -920,10 +1192,8 @@ impl ScheduleService {
 
     /// Whether the store answered a refill's commit with
     /// [`ScheduleStoreError::Concurrency`]: the store's rule of one
-    /// occurrence per due time on both stores of this repository, and on the
-    /// in-memory store also a write precondition that no longer holds. Any
-    /// other error is not a refusal to plan again from: the SQLite store's
-    /// answer to a failed write precondition, an internal error, among them.
+    /// occurrence per due time, or a write precondition that no longer
+    /// holds. Any other error is not a refusal to plan again from.
     fn refused_by_the_store(refill: &Result<Vec<Occurrence>, ScheduleDomainError>) -> bool {
         matches!(
             refill,
@@ -974,8 +1244,15 @@ impl ScheduleService {
                 .into_iter()
                 .filter(|occurrence| occurrence.phase != OccurrencePhase::Pending),
         );
-        let planned =
-            self.plan_schedule_occurrences_from_snapshot(&schedule, store_now_utc, &held)?;
+        let fired_earlier = self
+            .due_times_fired_by_earlier_revisions(&schedule, store_now_utc, &held)
+            .await?;
+        let planned = self.plan_schedule_occurrences_from_snapshot_skipping(
+            &schedule,
+            store_now_utc,
+            &held,
+            &fired_earlier,
+        )?;
         Ok((schedule, planned))
     }
 
@@ -1117,23 +1394,152 @@ impl ScheduleService {
         schedule: &Schedule,
         store_now_utc: chrono::DateTime<Utc>,
     ) -> Result<PlannedScheduleOccurrences, ScheduleDomainError> {
-        let existing = self
+        let existing = self.pending_occurrences(&schedule.schedule_id).await?;
+        self.plan_schedule_occurrences_over(schedule, store_now_utc, &existing)
+            .await
+    }
+
+    /// The schedule's pending occurrences, which the planner plans from.
+    async fn pending_occurrences(
+        &self,
+        schedule_id: &ScheduleId,
+    ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
+        Ok(self
             .store
             .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
+                schedule_id: Some(schedule_id.clone()),
                 include_terminal: false,
                 phase: Some(OccurrencePhase::Pending),
                 ..OccurrenceFilter::default()
             })
-            .await?;
-        self.plan_schedule_occurrences_from_snapshot(schedule, store_now_utc, &existing)
+            .await?)
     }
 
+    /// The plan for `schedule` over pending occurrences its caller already
+    /// read (`existing`): [`Self::plan_schedule_occurrences`] without that
+    /// read.
+    async fn plan_schedule_occurrences_over(
+        &self,
+        schedule: &Schedule,
+        store_now_utc: chrono::DateTime<Utc>,
+        existing: &[Occurrence],
+    ) -> Result<PlannedScheduleOccurrences, ScheduleDomainError> {
+        let fired_earlier = self
+            .due_times_fired_by_earlier_revisions(schedule, store_now_utc, existing)
+            .await?;
+        self.plan_schedule_occurrences_from_snapshot_skipping(
+            schedule,
+            store_now_utc,
+            existing,
+            &fired_earlier,
+        )
+    }
+
+    /// The due times a plan of `schedule` must leave out because an earlier
+    /// revision already fired them: the due times, from the start of the
+    /// plan's walk on, at which an occurrence of an earlier revision of the
+    /// schedule had a delivery started (`dispatched_at_utc` is set).
+    ///
+    /// A revise clears the planning cursor, so the new revision's walks start
+    /// behind due times the old revision held. One the old revision already
+    /// delivered is not planned again; one whose old occurrence was never
+    /// delivered (pending at the revise, or claimed with no dispatch started)
+    /// is not in this set, and the new revision plans it.
+    ///
+    /// The store is read in two situations, for an active schedule:
+    ///
+    /// 1. The revision has planned nothing ([`newest_planned_due_utc`] of
+    ///    `existing` is `None`): the walk starts at its fallback, one minute
+    ///    before `store_now_utc`, and the read starts there.
+    /// 2. The revision has planned, its walk's start (the newest planned due
+    ///    time) is before `store_now_utc`, and the schedule was revised (its
+    ///    revision is above [`FIRST_SCHEDULE_REVISION`]): the read starts at
+    ///    the walk's start. The new revision's first plan stops where its
+    ///    horizon is full, which can be short of a due time the old revision
+    ///    fired; the walks that follow reach it from here.
+    ///
+    /// Any other plan answers the empty set without a read: a schedule that
+    /// was never revised has no earlier revision, and once the walk's start
+    /// is at or ahead of `store_now_utc` no fired due time lies ahead of it.
+    /// That last holds while the store's clock does not go back: a delivery
+    /// starts only for an occurrence that is due by that clock.
+    ///
+    /// So, once a revision has planned, the read's cost falls only on the
+    /// refills of revised schedules whose walk starts in the past. That is
+    /// not only the stretch after a revise. A revised schedule that plans
+    /// one occurrence at a time is refilled when its one planned occurrence
+    /// has come due, so every such refill's walk starts in the past: one
+    /// more list read per refill, for the life of the schedule. Each read is
+    /// bounded from below by its due time: a schedule's history before the
+    /// walk's start is not read.
+    async fn due_times_fired_by_earlier_revisions(
+        &self,
+        schedule: &Schedule,
+        store_now_utc: chrono::DateTime<Utc>,
+        existing: &[Occurrence],
+    ) -> Result<BTreeSet<chrono::DateTime<Utc>>, ScheduleDomainError> {
+        if schedule.phase != SchedulePhase::Active {
+            return Ok(BTreeSet::new());
+        }
+        let read_from_utc = match newest_planned_due_utc(schedule, existing) {
+            None => store_now_utc - Duration::minutes(1),
+            Some(walk_start_utc)
+                if walk_start_utc < store_now_utc
+                    && schedule.revision > FIRST_SCHEDULE_REVISION =>
+            {
+                walk_start_utc
+            }
+            Some(_) => return Ok(BTreeSet::new()),
+        };
+        let from_the_walk_start = self
+            .store
+            .list_occurrences(OccurrenceFilter {
+                schedule_id: Some(schedule.schedule_id.clone()),
+                include_terminal: true,
+                due_after_utc: Some(read_from_utc),
+                ..OccurrenceFilter::default()
+            })
+            .await?;
+        Ok(from_the_walk_start
+            .into_iter()
+            .filter(|occurrence| {
+                occurrence.schedule_revision < schedule.revision
+                    && occurrence.dispatched_at_utc.is_some()
+            })
+            .map(|occurrence| occurrence.due_at_utc)
+            .collect())
+    }
+
+    /// The plan from a snapshot alone, with no due time of an earlier
+    /// revision to leave out. The planners pass that set
+    /// ([`Self::plan_schedule_occurrences_from_snapshot_skipping`]); this
+    /// form is what this module's rows of the walk call.
+    #[cfg(test)]
     fn plan_schedule_occurrences_from_snapshot(
         &self,
         schedule: &Schedule,
         store_now_utc: chrono::DateTime<Utc>,
         existing: &[Occurrence],
+    ) -> Result<PlannedScheduleOccurrences, ScheduleDomainError> {
+        self.plan_schedule_occurrences_from_snapshot_skipping(
+            schedule,
+            store_now_utc,
+            existing,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// The walk: the occurrences to plan for `schedule` from a snapshot of
+    /// what its revision holds (`existing`). It leaves out the due times
+    /// `existing` holds and the due times in `fired_earlier`, which an
+    /// earlier revision of the schedule already fired
+    /// ([`Self::due_times_fired_by_earlier_revisions`]).
+    fn plan_schedule_occurrences_from_snapshot_skipping(
+        &self,
+        schedule: &Schedule,
+        store_now_utc: chrono::DateTime<Utc>,
+        existing: &[Occurrence],
+        fired_earlier: &BTreeSet<chrono::DateTime<Utc>>,
     ) -> Result<PlannedScheduleOccurrences, ScheduleDomainError> {
         if schedule.phase != SchedulePhase::Active {
             return Ok(PlannedScheduleOccurrences::default());
@@ -1173,13 +1579,18 @@ impl ScheduleService {
             &schedule.trigger,
             Some(cursor),
             horizon_end_utc,
-            remaining.saturating_add(existing_due.len()),
+            remaining
+                .saturating_add(existing_due.len())
+                .saturating_add(fired_earlier.len()),
         )?;
 
         let mut planned = Vec::new();
         let mut next_occurrence_ordinal = schedule.next_occurrence_ordinal;
         for due_at_utc in due_times {
             if existing_due.contains(&due_at_utc) {
+                continue;
+            }
+            if fired_earlier.contains(&due_at_utc) {
                 continue;
             }
             let occurrence = Occurrence::planned_write_from_schedule(
@@ -1870,6 +2281,42 @@ mod tests {
             .iter()
             .map(|write| write.occurrence().due_at_utc)
             .collect()
+    }
+
+    /// A created schedule holds [`FIRST_SCHEDULE_REVISION`] and a revise
+    /// raises it. The planner takes a schedule at that revision for one with
+    /// no earlier revision, whose refills read no fired due time: a created
+    /// schedule above it would be planned as revised, and one below it would
+    /// make a revised schedule pass for a new one.
+    #[tokio::test]
+    async fn before_a_revise_a_schedule_holds_the_first_revision() -> Result<(), ScheduleDomainError>
+    {
+        let store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let start_at_utc = Utc
+            .timestamp_millis_opt((Utc::now() + Duration::seconds(5)).timestamp_millis())
+            .single()
+            .expect("millisecond timestamp");
+        let created = service
+            .create(interval_request("every-ten-seconds", start_at_utc, 10, 1))
+            .await?;
+        assert_eq!(created.revision, FIRST_SCHEDULE_REVISION);
+
+        let revised = service
+            .update(
+                &created.schedule_id,
+                UpdateScheduleRequest {
+                    trigger: Some(TriggerSpec::Interval(IntervalTriggerSpec {
+                        start_at_utc,
+                        every_seconds: 20,
+                        end_at_utc: None,
+                    })),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await?;
+        assert!(revised.revision > FIRST_SCHEDULE_REVISION);
+        Ok(())
     }
 
     /// A refill reads the schedule's pending occurrences. When the only

@@ -2990,7 +2990,7 @@ async fn resolve_member_seat_session_created(
         })?;
     // The roster takes the born row as a replay does: the seat's build
     // inputs are dropped with it.
-    commit.roster.apply(&born);
+    commit.roster.apply(&born).await;
     for effect in transition.effects().iter().cloned() {
         if let Some(effect) = super::composition::MobSeamEffect::routed(effect) {
             super::composition::dispatch_routed_effect(commit.composition_binding, effect)
@@ -11372,10 +11372,16 @@ impl MobBuilder {
         // The host's build preparer reads through this restore's own handle,
         // the launch's owner authority, as every wake's preparation does.
         let host_read_handle = tool_handle.read_handle();
+        // The restored sessions are built with the accept of their comms
+        // listeners held. Each restore hands this guard the member's comms
+        // runtime; the listeners are released once the trust batch below has
+        // run, and on every earlier way out of this start.
+        let held_member_listeners = RestoredMemberListeners::default();
         let restore_context = ResumeMemberRestoreContext {
             definition,
             session_service,
             provisioner,
+            restored_listeners: Some(&held_member_listeners),
             active_ids: &active_ids,
             recorded_continuity: &recorded_continuity,
             spawn_member_customizer,
@@ -11398,8 +11404,10 @@ impl MobBuilder {
             restore_concurrency,
             &mut MemberRestoreCommit {
                 authority: &mut *dsl_authority,
-                roster: &mut *roster,
-                per_spawn_external_tools_seed: &mut *per_spawn_external_tools_seed,
+                roster: RestoreRoster::Building(&mut *roster),
+                per_spawn_external_tools_seed: RestoreOverlays::Building(
+                    &mut *per_spawn_external_tools_seed,
+                ),
                 restored_overlays: &mut restored_overlays,
                 tool_handle,
                 composition_binding,
@@ -11734,6 +11742,9 @@ impl MobBuilder {
             &tool_handle.restore_diagnostics,
         )
         .await?;
+        // The trust batch restored the rows of the edges MobMachine holds:
+        // the restored members' listeners begin to accept.
+        drop(held_member_listeners);
         // The boot set settled (each member is bound or Broken) and every
         // legacy member's endpoint is recovered: seal the plan. From here on
         // every Dormant or Waking member has a durable endpoint or owes one,
@@ -12443,6 +12454,8 @@ impl MobBuilder {
                 inline_step_watchdog: super::actor::ActorInlineStepWatchdog::new(),
                 pending_resume_lifecycle: None,
                 explicit_resume_boot_dispatch: None,
+                #[cfg(feature = "runtime-adapter")]
+                explicit_resume_held_listeners: RestoredMemberListeners::default(),
                 pending_resume_controls: std::collections::VecDeque::new(),
                 retained_resume_cleanup: Vec::new(),
                 unproven_resume_cleanup: Vec::new(),
@@ -13019,6 +13032,11 @@ pub(super) struct ResumeMemberRestoreContext<'a> {
     pub(super) definition: &'a Arc<MobDefinition>,
     pub(super) session_service: &'a Arc<dyn MobSessionService>,
     pub(super) provisioner: &'a MultiBackendProvisioner,
+    /// A cold resume's guard over the listeners of the members it restores
+    /// ([`RestoredMemberListeners`]): each restore hands it the member's
+    /// comms runtime as soon as its provision returns. `None` on a wake,
+    /// whose own steps release the member's listeners.
+    pub(super) restored_listeners: Option<&'a RestoredMemberListeners>,
     /// The sessions with a live actor when the resume began.
     pub(super) active_ids: &'a HashSet<SessionId>,
     pub(super) recorded_continuity: &'a RecordedContinuity,
@@ -13070,14 +13088,136 @@ pub(super) struct ResumeMemberRestoreContext<'a> {
 #[cfg(feature = "runtime-adapter")]
 pub(super) struct MemberRestoreCommit<'a> {
     pub(super) authority: &'a mut crate::machines::mob_machine::MobMachineAuthority,
-    pub(super) roster: &'a mut Roster,
-    pub(super) per_spawn_external_tools_seed: &'a mut super::fork_build::RetainedOverlays,
+    pub(super) roster: RestoreRoster<'a>,
+    pub(super) per_spawn_external_tools_seed: RestoreOverlays<'a>,
     /// The per-spawn overlay each member was restored with in this pass,
     /// keyed by member: what a fork of that member is restored with.
     pub(super) restored_overlays:
         &'a mut BTreeMap<AgentIdentity, Option<Arc<dyn AgentToolDispatcher>>>,
     pub(super) tool_handle: &'a MobHandle,
     pub(super) composition_binding: &'a super::composition::MobCompositionBinding,
+}
+
+/// The roster a member restore's turn writes.
+///
+/// A turn awaits between its writes (the routed runtime binding request
+/// above all, which waits until the runtime takes it), so the form says
+/// whether anyone else can read the roster meanwhile.
+#[cfg(feature = "runtime-adapter")]
+pub(super) enum RestoreRoster<'a> {
+    /// A boot's own roster: no reader holds it yet, and the turn writes it
+    /// directly.
+    Building(&'a mut Roster),
+    /// The actor's published roster, which the mob's handles read: every
+    /// write takes its guard for that write alone, so no guard of it stands
+    /// across an await of the turn.
+    Published(&'a RwLock<RosterAuthority>),
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl RestoreRoster<'_> {
+    /// A boot's own roster, for the read only a boot's in-turn restore
+    /// makes; `None` for the published roster.
+    fn building(&self) -> Option<&Roster> {
+        match self {
+            Self::Building(roster) => Some(roster),
+            Self::Published(_) => None,
+        }
+    }
+
+    /// Record the overrides `identity` is restored with on its entry.
+    async fn set_effective_overrides(
+        &mut self,
+        identity: &AgentIdentity,
+        profile_override: Option<crate::profile::Profile>,
+        model_override: Option<String>,
+    ) {
+        let set = |roster: &mut Roster| {
+            if let Some(entry) = roster.get_by_identity_mut(identity) {
+                entry.effective_profile_override = profile_override;
+                entry.effective_model_override = model_override;
+            }
+        };
+        match self {
+            Self::Building(roster) => set(roster),
+            Self::Published(roster) => set(roster.write().await.restore_projection_mut()),
+        }
+    }
+
+    /// Apply a journaled row as a replay does.
+    async fn apply(&mut self, event: &crate::event::MobEvent) {
+        match self {
+            Self::Building(roster) => roster.apply(event),
+            Self::Published(roster) => roster.write().await.apply_event(event),
+        }
+    }
+
+    /// Apply the row that repoints a member to its successor session, to
+    /// this roster and to the one `handle_roster` publishes: once where the
+    /// two are one lock, as they are for the actor's published roster.
+    async fn apply_recovered_binding(
+        &mut self,
+        handle_roster: &RwLock<RosterAuthority>,
+        event: &crate::event::MobEvent,
+    ) {
+        match self {
+            Self::Building(roster) => {
+                roster.apply(event);
+                handle_roster.write().await.apply_event(event);
+            }
+            Self::Published(roster) => {
+                roster.write().await.apply_event(event);
+                if !std::ptr::eq(*roster, handle_roster) {
+                    handle_roster.write().await.apply_event(event);
+                }
+            }
+        }
+    }
+
+    /// Record the session `identity` was restored on.
+    async fn set_bridge_session_id(&mut self, identity: &AgentIdentity, session_id: SessionId) {
+        let _ = match self {
+            Self::Building(roster) => roster.set_bridge_session_id(identity, session_id),
+            Self::Published(roster) => roster
+                .write()
+                .await
+                .restore_projection_mut()
+                .set_bridge_session_id(identity, session_id),
+        };
+    }
+}
+
+/// The retained per-spawn overlays a member restore's turn writes, in the
+/// two forms of [`RestoreRoster`].
+#[cfg(feature = "runtime-adapter")]
+pub(super) enum RestoreOverlays<'a> {
+    /// A boot's own seed: no reader holds it yet.
+    Building(&'a mut super::fork_build::RetainedOverlays),
+    /// The actor's retained overlays, which the mob's handles read: the
+    /// write takes its guard for that write alone.
+    Published(&'a RwLock<super::fork_build::RetainedOverlays>),
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl RestoreOverlays<'_> {
+    /// Record the overlay `identity` is restored with, where it came from,
+    /// and whether the member is restored under a tool dispatch admission.
+    async fn retain_seating(
+        &mut self,
+        identity: &AgentIdentity,
+        overlay: Option<Arc<dyn AgentToolDispatcher>>,
+        origin: super::fork_build::RetainedOverlayOrigin,
+        dispatch_admission: bool,
+    ) {
+        let retain = |overlays: &mut super::fork_build::RetainedOverlays| {
+            overlays.retain(identity, overlay, origin);
+            overlays.retain_dispatch_admission(identity, dispatch_admission);
+        };
+        match self {
+            Self::Building(overlays) => retain(overlays),
+            Self::Published(overlays) => retain(&mut *overlays.write().await),
+        }
+    }
 }
 
 /// The successor search for members whose bound session is absent, run in
@@ -13444,6 +13584,78 @@ fn member_restore_reapplied<T>(
             entry.agent_identity
         ))
     })
+}
+
+/// The comms runtimes of the members a cold resume restored. Their sessions
+/// were built with the accept of their comms listeners held
+/// (`RuntimeRevivalIntent::ColdRestore`), because the resume restores their
+/// trust rows afterwards, in its trust batch. Dropping this releases them
+/// (`CommsRuntime::release_held_listeners`). The resume makes it before its
+/// first restore and each restore hands it the member's comms runtime as
+/// soon as its provision returns; the resume drops it once the trust batch
+/// has run, and a resume that fails or is dropped before that drops it on
+/// its way out, so a member whose restore handed its runtime over is not
+/// left with listeners that are bound and never accept. (A member whose
+/// provision is still in flight when the resume is dropped has not been
+/// handed over.) A runtime with no held listener is left as it is.
+///
+/// The actor's rebuilds use the same guard where the step that restores a
+/// rebuilt member's trust rows is not the one that built its session: an
+/// explicit Resume holds one for its attempt, a registration reload one for
+/// its revival, and a spawn's activation one for the session its spawn
+/// built. Each releases it by name ([`Self::release`]) once the rows are in,
+/// and drops it on every other way out.
+///
+/// The guard does not keep a runtime alive. A session's comms runtime ends
+/// its listeners when the session drops it, and a later session of the same
+/// member binds the same address: a guard that held the runtime itself
+/// would keep a dead session's listener bound until the guard went. It holds
+/// a weak reference, and a runtime that is gone by the release has nothing
+/// left to release.
+#[cfg(feature = "runtime-adapter")]
+#[derive(Default)]
+pub(super) struct RestoredMemberListeners(
+    std::sync::Mutex<Vec<std::sync::Weak<dyn meerkat_core::agent::CommsRuntime>>>,
+);
+
+#[cfg(feature = "runtime-adapter")]
+impl RestoredMemberListeners {
+    /// Take the comms runtime of the member a restore just provisioned.
+    pub(super) async fn take(&self, provisioner: &dyn MobProvisioner, member_ref: &MemberRef) {
+        if let Some(comms) = provisioner.comms_runtime(member_ref).await {
+            self.hold(comms);
+        }
+    }
+
+    /// Remember `comms` until this guard is released or dropped.
+    pub(super) fn hold(&self, comms: Arc<dyn meerkat_core::agent::CommsRuntime>) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::downgrade(&comms));
+    }
+
+    /// Release the listeners of every runtime taken so far that still
+    /// lives. The guard remembers none of them afterwards and can take
+    /// others.
+    pub(super) fn release(&self) {
+        let runtimes = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for comms in runtimes.iter().filter_map(std::sync::Weak::upgrade) {
+            comms.release_held_listeners();
+        }
+    }
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl Drop for RestoredMemberListeners {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Restore `restore_set` (see [`resume_restore_set`]) in a cold resume.
@@ -13920,10 +14132,16 @@ async fn apply_member_restore_step(
         }
         MemberRestoreStep::Planned(plan) => plan,
         MemberRestoreStep::InTurn => {
+            let Some(roster) = commit.roster.building() else {
+                return Err(MobError::Internal(format!(
+                    "the restore of '{}' was left to its turn, which only a boot's own roster serves",
+                    candidate.entry.agent_identity
+                )));
+            };
             let fork_rule = super::fork_build::fork_overlay_rule(
                 &candidate.entry,
                 &ctx.definition.id,
-                |identity| commit.roster.get(identity),
+                |identity| roster.get(identity),
                 commit.authority.state(),
             );
             Box::pin(restore_resumed_member(
@@ -14761,6 +14979,9 @@ pub(super) async fn provision_durable_member_restore(
         .await
     {
         Ok(receipt) => {
+            if let Some(held) = ctx.restored_listeners {
+                held.take(ctx.provisioner, &receipt.member_ref).await;
+            }
             let created_bridge_session_id = receipt
                 .member_ref
                 .bridge_session_id()
@@ -15186,7 +15407,12 @@ async fn provision_fresh_member_session(
         return Ok(outcome);
     }
     let receipt = match ctx.provisioner.provision_member(provision_request).await {
-        Ok(receipt) => receipt,
+        Ok(receipt) => {
+            if let Some(held) = ctx.restored_listeners {
+                held.take(ctx.provisioner, &receipt.member_ref).await;
+            }
+            receipt
+        }
         Err(error) => {
             unstage_member_build_hold(ctx, &admitted_bridge_session_id).await;
             // A host refusal of this member's registration breaks only this
@@ -15269,24 +15495,28 @@ pub(super) async fn apply_member_restore_plan(
     // Seed the actor's retention map with the overlay the member is
     // actually restored with: a later machine-authorized revival recomposes
     // it, and a fork of the member inherits it (and persists whether it was
-    // the member's own).
-    commit.per_spawn_external_tools_seed.retain(
-        &entry.agent_identity,
-        seating.overlay.clone(),
-        seating.overlay_origin,
-    );
-    // And whether it is restored under a tool dispatch admission: what a
-    // fork of it observes of its lineage.
+    // the member's own). And whether it is restored under a tool dispatch
+    // admission: what a fork of it observes of its lineage.
     commit
         .per_spawn_external_tools_seed
-        .retain_dispatch_admission(&entry.agent_identity, seating.dispatch_admission);
+        .retain_seating(
+            &entry.agent_identity,
+            seating.overlay.clone(),
+            seating.overlay_origin,
+            seating.dispatch_admission,
+        )
+        .await;
     commit
         .restored_overlays
         .insert(entry.agent_identity.clone(), seating.overlay);
-    if let Some(roster_entry) = commit.roster.get_by_identity_mut(&entry.agent_identity) {
-        roster_entry.effective_profile_override = seating.profile_override;
-        roster_entry.effective_model_override = seating.model_override;
-    }
+    commit
+        .roster
+        .set_effective_overrides(
+            &entry.agent_identity,
+            seating.profile_override,
+            seating.model_override,
+        )
+        .await;
     let provision = match outcome {
         SeatedMemberRestoreOutcome::Refused(diagnostic) => {
             record_member_restore_failure(commit.tool_handle, entry, diagnostic).await;
@@ -15452,13 +15682,10 @@ async fn restore_member_on_successor(
             return Ok(None);
         }
     };
-    commit.roster.apply(&recovered_event);
     commit
-        .tool_handle
         .roster
-        .write()
-        .await
-        .apply_event(&recovered_event);
+        .apply_recovered_binding(&commit.tool_handle.roster, &recovered_event)
+        .await;
     if recovered_endpoint_missing {
         successors
             .recovered_without_endpoint
@@ -15659,9 +15886,10 @@ async fn apply_member_restore_provision(
                 .await;
                 return Ok(());
             }
-            let _ = commit
+            commit
                 .roster
-                .set_bridge_session_id(&entry.agent_identity, created_bridge_session_id.clone());
+                .set_bridge_session_id(&entry.agent_identity, created_bridge_session_id.clone())
+                .await;
             commit
                 .tool_handle
                 .restore_diagnostics
@@ -15759,9 +15987,10 @@ async fn apply_member_restore_provision(
                     }
                 }
             }
-            let _ = commit
+            commit
                 .roster
-                .set_bridge_session_id(&entry.agent_identity, created_bridge_session_id.clone());
+                .set_bridge_session_id(&entry.agent_identity, created_bridge_session_id.clone())
+                .await;
             commit
                 .tool_handle
                 .restore_diagnostics
@@ -15893,6 +16122,162 @@ mod tests {
         let mut unrecorded = entries[0].clone();
         unrecorded.generation = Generation::new(2);
         assert!(entry_continuity_intent(&recorded, &unrecorded).is_err());
+    }
+
+    /// The published form of the roster and the overlays a member restore's
+    /// turn writes (a runtime wake's): once a write returned, no guard of
+    /// the lock stands, and it counted as one mutation of the projection.
+    /// The row that repoints a member to its successor session is applied
+    /// once where the handle publishes the same lock, and to both where it
+    /// publishes another, as a boot's own roster and its handle take it.
+    #[cfg(feature = "runtime-adapter")]
+    #[tokio::test]
+    async fn the_published_restore_forms_hold_no_guard_once_a_write_returned() {
+        fn free(
+            roster: &RwLock<RosterAuthority>,
+            identity: &AgentIdentity,
+        ) -> (u64, crate::roster::RosterEntry) {
+            let roster = roster
+                .try_write()
+                .expect("no guard of the roster stands once a write returned");
+            let entry = roster.get(identity).cloned().expect("the member's entry");
+            (roster.revision(), entry)
+        }
+        fn session(entry: &crate::roster::RosterEntry) -> Option<SessionId> {
+            entry.member_ref.bridge_session_id().cloned()
+        }
+
+        let identity = AgentIdentity::from("worker-1");
+        let runtime_id = crate::ids::AgentRuntimeId::new(identity.clone(), Generation::new(0));
+        let bound = SessionId::new();
+        let event = |cursor: u64, kind: MobEventKind| MobEvent {
+            cursor,
+            timestamp: Utc::now(),
+            mob_id: MobId::from("restore-mob"),
+            kind,
+        };
+        let recovered = |cursor: u64, session: &SessionId| {
+            event(
+                cursor,
+                MobEventKind::MemberSessionBindingRecovered(
+                    crate::event::MemberSessionBindingRecoveredEvent::new(
+                        identity.clone(),
+                        runtime_id.clone(),
+                        session.clone(),
+                    ),
+                ),
+            )
+        };
+        let seeded = Roster::project(&[event(
+            1,
+            MobEventKind::MemberSpawned(
+                MemberSpawnedEvent::new(
+                    identity.clone(),
+                    Generation::new(0),
+                    crate::ids::FenceToken::new(1),
+                    runtime_id.clone(),
+                    ProfileName::from("worker"),
+                )
+                .with_bridge_member_ref(Some(
+                    crate::event::MemberRef::from_bridge_session_id(bound.clone()),
+                )),
+            ),
+        )]);
+        let published = RwLock::new(RosterAuthority::from_roster(seeded.clone()));
+        let (start, entry) = free(&published, &identity);
+        assert_eq!(session(&entry), Some(bound.clone()));
+        let mut roster = RestoreRoster::Published(&published);
+        assert!(
+            roster.building().is_none(),
+            "the published roster is never read as a boot's own"
+        );
+
+        roster
+            .set_effective_overrides(&identity, None, Some("gpt-5.5".to_string()))
+            .await;
+        let (revision, entry) = free(&published, &identity);
+        assert_eq!(revision, start + 1, "the overrides are one mutation");
+        assert_eq!(entry.effective_model_override.as_deref(), Some("gpt-5.5"));
+
+        let born = event(
+            2,
+            MobEventKind::MemberSessionBindingRecovered(
+                crate::event::MemberSessionBindingRecoveredEvent::seat_session_born(
+                    identity.clone(),
+                    runtime_id.clone(),
+                    bound.clone(),
+                ),
+            ),
+        );
+        roster.apply(&born).await;
+        let (revision, entry) = free(&published, &identity);
+        assert_eq!(revision, start + 2, "a journaled row is one mutation");
+        assert_eq!(session(&entry), Some(bound));
+
+        // The handle publishes the same lock (a wake's): the successor's row
+        // is applied once.
+        let successor = SessionId::new();
+        roster
+            .apply_recovered_binding(&published, &recovered(3, &successor))
+            .await;
+        let (revision, entry) = free(&published, &identity);
+        assert_eq!(
+            revision,
+            start + 3,
+            "the successor's row is applied once to the one published roster"
+        );
+        assert_eq!(session(&entry), Some(successor));
+
+        // The handle publishes another lock: both take the row.
+        let handle_roster = RwLock::new(RosterAuthority::from_roster(seeded.clone()));
+        let (handle_start, _) = free(&handle_roster, &identity);
+        let later_successor = SessionId::new();
+        roster
+            .apply_recovered_binding(&handle_roster, &recovered(4, &later_successor))
+            .await;
+        let (revision, entry) = free(&published, &identity);
+        assert_eq!(revision, start + 4);
+        assert_eq!(session(&entry), Some(later_successor.clone()));
+        let (handle_revision, handle_entry) = free(&handle_roster, &identity);
+        assert_eq!(handle_revision, handle_start + 1);
+        assert_eq!(session(&handle_entry), Some(later_successor));
+
+        let restored = SessionId::new();
+        roster
+            .set_bridge_session_id(&identity, restored.clone())
+            .await;
+        let (revision, entry) = free(&published, &identity);
+        assert_eq!(revision, start + 5, "the restored session is one mutation");
+        assert_eq!(session(&entry), Some(restored));
+
+        // A boot's own roster and the roster its handle publishes both take
+        // the successor's row.
+        let mut own = seeded;
+        let boot_successor = SessionId::new();
+        RestoreRoster::Building(&mut own)
+            .apply_recovered_binding(&handle_roster, &recovered(5, &boot_successor))
+            .await;
+        assert_eq!(
+            own.get(&identity).and_then(session),
+            Some(boot_successor.clone())
+        );
+        let (handle_revision, handle_entry) = free(&handle_roster, &identity);
+        assert_eq!(handle_revision, handle_start + 2);
+        assert_eq!(session(&handle_entry), Some(boot_successor));
+
+        let retained = RwLock::new(crate::runtime::fork_build::RetainedOverlays::default());
+        RestoreOverlays::Published(&retained)
+            .retain_seating(
+                &identity,
+                None,
+                crate::runtime::fork_build::RetainedOverlayOrigin::Own,
+                true,
+            )
+            .await;
+        let retained = retained
+            .try_write()
+            .expect("no guard of the overlays stands once the write returned");
+        assert_eq!(retained.dispatch_admission(&identity), Some(true));
     }
 
     /// The seeded restore inputs of six durable members, each admitted on

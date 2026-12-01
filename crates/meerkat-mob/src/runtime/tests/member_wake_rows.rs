@@ -18,6 +18,7 @@ use crate::runtime::{
     MemberBuildPreparer, MemberBuildReport,
 };
 
+mod socket_listener_rows;
 mod waking_endpoint_rows;
 
 const WAIT: Duration = Duration::from_secs(30);

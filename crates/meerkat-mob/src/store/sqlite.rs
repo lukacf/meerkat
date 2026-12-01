@@ -555,10 +555,20 @@ fn engine_error(error: rusqlite::Error) -> MobStoreError {
 }
 
 /// The options a door of the store at `path` opens with: `options` as
-/// given. In this crate's own test builds, and nowhere else, a row may have
-/// shortened the busy wait for the database at `path`
-/// ([`door_busy_wait`]); that wait then takes the place of the profile's.
+/// given, except for the busy wait when the caller of the store's work
+/// chose one ([`with_busy_wait`]): that wait then takes the place of the
+/// profile's own. A door opened for any other caller gets `options`
+/// unchanged. In this crate's own test builds, and nowhere else, a row may
+/// have shortened the busy wait for the database at `path`
+/// ([`door_busy_wait`]); that wait then comes first.
 fn door_options(path: &Path, options: meerkat_sqlite::OpenOptions) -> meerkat_sqlite::OpenOptions {
+    let options = match caller_busy_wait::in_force() {
+        Some(wait) => meerkat_sqlite::OpenOptions {
+            busy_timeout: options.busy_timeout.or(Some(wait)),
+            ..options
+        },
+        None => options,
+    };
     #[cfg(test)]
     let options = meerkat_sqlite::OpenOptions {
         busy_timeout: door_busy_wait::of(path).or(options.busy_timeout),
@@ -630,6 +640,96 @@ mod door_busy_wait {
             waits().remove(&self.0);
         }
     }
+}
+
+/// Run `work` with a busy wait of the caller's choosing for the bundled
+/// SQLite mob store.
+///
+/// While `work` runs, every door the store opens for the store work that
+/// `work` itself awaits hands the engine `wait` as its busy wait, in place
+/// of the connection profile's own (a minute): the open of a store's
+/// bundle ([`SqliteMobStores::open`], `MobStorage::persistent`), the
+/// operations of its stores, and the reads of a store file that need no
+/// store. A database that is busy or locked then answers the typed
+/// [`MobStoreError::Unavailable`] after at most `wait` at each door.
+///
+/// Nothing else changes, and nothing changes for any other caller: a door
+/// opened for work that `work` does not await (another task's, the store's
+/// own change watch) gets the profile's wait as before, and so does every
+/// door once `work` has returned. A claim of the maintenance fence keeps
+/// its own wait. Work that `work` spawns onto another task is that task's:
+/// it is not covered. The stores that keep no SQLite database have no busy
+/// wait to choose.
+///
+/// For a caller that would rather be told "not now" soon than wait a
+/// minute for a database another holder keeps: a background read that
+/// asks again later, never a write that must land.
+pub async fn with_busy_wait<F: Future>(wait: Duration, work: F) -> F::Output {
+    caller_busy_wait::scope(wait, work).await
+}
+
+/// The busy wait a caller of the store chose for the work it awaits
+/// ([`with_busy_wait`]): held by the caller's task, and carried onto each
+/// blocking thread that runs store work for that task
+/// ([`spawn_store_work`]).
+mod caller_busy_wait {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    tokio::task_local! {
+        /// The wait of the task that awaits the store's work.
+        static OF_THE_TASK: Duration;
+    }
+
+    thread_local! {
+        /// The wait of the task whose store work this blocking thread runs.
+        static ON_THIS_THREAD: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    pub(super) async fn scope<F: Future>(wait: Duration, work: F) -> F::Output {
+        OF_THE_TASK.scope(wait, work).await
+    }
+
+    /// The wait in force where this is called, if a caller chose one: on a
+    /// blocking thread the wait carried onto it, on the caller's own task
+    /// the task's.
+    pub(super) fn in_force() -> Option<Duration> {
+        ON_THIS_THREAD
+            .with(Cell::get)
+            .or_else(|| OF_THE_TASK.try_with(|wait| *wait).ok())
+    }
+
+    /// While this lives, the doors opened on this thread wait as the task
+    /// that handed it its work chose.
+    pub(super) struct Carried {
+        before: Option<Duration>,
+    }
+
+    pub(super) fn carry(wait: Option<Duration>) -> Carried {
+        Carried {
+            before: ON_THIS_THREAD.with(|held| held.replace(wait)),
+        }
+    }
+
+    impl Drop for Carried {
+        fn drop(&mut self) {
+            ON_THIS_THREAD.with(|held| held.set(self.before));
+        }
+    }
+}
+
+/// Hand `work` of the store to a blocking thread, with the busy wait the
+/// calling task chose for its store work, if it chose one
+/// ([`with_busy_wait`]).
+fn spawn_store_work<T>(work: impl FnOnce() -> T + Send + 'static) -> tokio::task::JoinHandle<T>
+where
+    T: Send + 'static,
+{
+    let wait = caller_busy_wait::in_force();
+    tokio::task::spawn_blocking(move || {
+        let _carried = caller_busy_wait::carry(wait);
+        work()
+    })
 }
 
 fn encode_json<T: Serialize>(value: &T) -> Result<Vec<u8>, MobStoreError> {
@@ -3449,7 +3549,7 @@ async fn run_sqlite_task<T>(
 where
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
+    spawn_store_work(move || {
         #[cfg(any(test, feature = "test-support"))]
         let _store_operation = store_read_park::StoreOperation::enter();
         let result = task();
@@ -5091,7 +5191,7 @@ pub(crate) struct MemberBindingStoreRead {
 pub(crate) async fn read_member_binding_store_at(
     path: PathBuf,
 ) -> Result<MemberBindingStoreRead, crate::runtime::MemberBindingHistoryReadError> {
-    tokio::task::spawn_blocking(move || read_member_binding_store_at_sync(&path))
+    spawn_store_work(move || read_member_binding_store_at_sync(&path))
         .await
         .map_err(|error| MobStoreError::Internal(format!("sqlite task join failed: {error}")))?
 }
@@ -5137,7 +5237,7 @@ pub(crate) async fn read_identity_record_rows_at(
     BTreeMap<MobId, crate::runtime::IdentityRecordRows>,
     crate::runtime::IdentityRecordRowsReadError,
 > {
-    tokio::task::spawn_blocking(move || read_identity_record_rows_at_sync(&path))
+    spawn_store_work(move || read_identity_record_rows_at_sync(&path))
         .await
         .map_err(|error| MobStoreError::Internal(format!("sqlite task join failed: {error}")))?
 }
@@ -5394,7 +5494,7 @@ fn query_created_identities_page(
 pub(crate) async fn read_definition_journal_at(
     path: PathBuf,
 ) -> Result<Vec<MobEvent>, crate::MobDefinitionSnapshotReadError> {
-    tokio::task::spawn_blocking(move || read_definition_journal_at_sync(&path))
+    spawn_store_work(move || read_definition_journal_at_sync(&path))
         .await
         .map_err(|error| MobStoreError::Internal(format!("sqlite task join failed: {error}")))?
 }
@@ -5415,7 +5515,7 @@ pub(crate) async fn read_stored_events_at(
     after_cursor: u64,
     limit: usize,
 ) -> Result<(Option<MobId>, Vec<MobEvent>, u64), crate::MobStoredEventsReadError> {
-    tokio::task::spawn_blocking(move || read_stored_events_at_sync(&path, after_cursor, limit))
+    spawn_store_work(move || read_stored_events_at_sync(&path, after_cursor, limit))
         .await
         .map_err(|error| MobStoreError::Internal(format!("sqlite task join failed: {error}")))?
 }
@@ -5471,7 +5571,7 @@ fn journal_mob_from_connection(conn: &Connection) -> Result<Option<MobId>, MobSt
 pub(crate) async fn read_stored_creation_at(
     path: PathBuf,
 ) -> Result<StoredCreationRecord, crate::MobStoredCreationReadError> {
-    tokio::task::spawn_blocking(move || read_stored_creation_at_sync(&path))
+    spawn_store_work(move || read_stored_creation_at_sync(&path))
         .await
         .map_err(|error| MobStoreError::Internal(format!("sqlite task join failed: {error}")))?
 }
@@ -20146,6 +20246,102 @@ mod passing_failure_tests {
                 error.restore_quarantine_class(),
             )),
         }
+    }
+
+    /// The busy wait a door of the store handed the engine, read from the
+    /// connection it opened.
+    fn engine_wait(conn: &Connection) -> Duration {
+        Duration::from_millis(
+            conn.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))
+                .expect("the connection's busy wait"),
+        )
+    }
+
+    /// The busy wait of the door of an operation that may write, opened on
+    /// the calling thread.
+    fn write_door_wait(path: &Path) -> Duration {
+        engine_wait(&open_connection(path).expect("the door of an operation that may write"))
+    }
+
+    /// The busy wait of the read-only door, opened on the calling thread.
+    fn read_door_wait(path: &Path) -> Duration {
+        engine_wait(&open_existing_read_connection(path).expect("the read-only door"))
+    }
+
+    /// The busy wait of a door opened by store work on a blocking thread,
+    /// as every operation of the stores opens its door.
+    async fn store_work_door_wait(path: PathBuf) -> Duration {
+        run_sqlite_task(None, move || Ok(write_door_wait(&path)))
+            .await
+            .expect("the store's blocking work")
+    }
+
+    /// The busy wait a caller chose for its store work
+    /// ([`with_busy_wait`]) is what the store's doors hand the engine for
+    /// that work: a door opened on the caller's own task, the read-only
+    /// door, and a door opened by the store's blocking work for it. A door
+    /// opened for another task at the same time, and every door once the
+    /// caller's work has returned, hands the engine the profile's own wait:
+    /// nothing changes for any other caller, and nothing stays behind on a
+    /// thread the work ran on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_callers_busy_wait_reaches_the_doors_of_its_own_store_work_and_no_other_door() {
+        const CHOSEN: Duration = Duration::from_millis(1234);
+        let profiles_own = meerkat_sqlite::SHARED_BUSY_TIMEOUT;
+        assert_ne!(CHOSEN, profiles_own);
+        let (_dir, path, _stores) = a_store();
+
+        assert_eq!(
+            (
+                write_door_wait(&path),
+                read_door_wait(&path),
+                store_work_door_wait(path.clone()).await
+            ),
+            (profiles_own, profiles_own, profiles_own),
+            "before any caller chose a wait"
+        );
+
+        let (own_task, read_only, blocking_work, another_task) = with_busy_wait(CHOSEN, async {
+            let own_task = write_door_wait(&path);
+            let read_only = read_door_wait(&path);
+            let blocking_work = store_work_door_wait(path.clone()).await;
+            // Another task's store work, while this caller's wait is in
+            // force: it is that task's, and waits as the profile says.
+            let another_task = tokio::spawn({
+                let path = path.clone();
+                async move {
+                    (
+                        write_door_wait(&path),
+                        read_door_wait(&path),
+                        store_work_door_wait(path).await,
+                    )
+                }
+            })
+            .await
+            .expect("the other task");
+            (own_task, read_only, blocking_work, another_task)
+        })
+        .await;
+        assert_eq!(
+            (own_task, read_only, blocking_work),
+            (CHOSEN, CHOSEN, CHOSEN),
+            "the doors of the caller's own store work wait as the caller chose"
+        );
+        assert_eq!(
+            another_task,
+            (profiles_own, profiles_own, profiles_own),
+            "the doors of another task's store work, opened meanwhile, wait as the profile says"
+        );
+
+        assert_eq!(
+            (
+                write_door_wait(&path),
+                read_door_wait(&path),
+                store_work_door_wait(path.clone()).await
+            ),
+            (profiles_own, profiles_own, profiles_own),
+            "once the caller's work has returned"
+        );
     }
 
     /// A database another connection holds answers the typed Unavailable at

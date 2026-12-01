@@ -571,6 +571,93 @@ async fn a_plain_retirement_journals_its_session_and_no_rotation() {
     );
 }
 
+/// The job ids the `Retired` fact of `name` at `generation` names as not
+/// ended.
+fn jobs_not_ended(
+    records: &[MemberLifecycleRecord],
+    name: &str,
+    generation: Generation,
+) -> Option<Vec<String>> {
+    records.iter().find_map(|record| match &record.event {
+        MemberLifecycleEvent::Retired {
+            agent_identity,
+            generation: retired,
+            jobs_not_ended,
+            ..
+        } if agent_identity.as_str() == name && *retired == generation => {
+            Some(jobs_not_ended.clone())
+        }
+        _ => None,
+    })
+}
+
+/// A retirement names the background shell jobs of its session that had not
+/// ended when it recorded its row: it reads them from the session service
+/// once the session's archive is done, and its journal row keeps them, so
+/// the journal read names them after a restart too. The retire answer is
+/// what it was.
+///
+/// RED (before the retirement reads them): the row names no job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retirement_names_the_jobs_of_its_session_that_had_not_ended() {
+    let mut mob = JournalMob::new("retirement-names-jobs").await;
+    mob.spawn_worker("worker").await;
+    let session = mob.session("worker").await;
+    mob.service
+        .set_background_work_not_ended(&session, &["job-1", "job-2"]);
+    mob.retire("worker").await;
+    let named = vec!["job-1".to_string(), "job-2".to_string()];
+    let records = mob.lifecycle().await;
+    assert_eq!(
+        jobs_not_ended(&records, "worker", G0),
+        Some(named.clone()),
+        "the retirement names the two jobs that had not ended"
+    );
+    assert_eq!(
+        retired(&records, "worker", G0).map(|(_, facts)| facts),
+        Some(RetiredFacts::plain(Some(session))),
+        "its other facts are what they were"
+    );
+    mob.restart().await;
+    assert_eq!(
+        jobs_not_ended(&mob.lifecycle().await, "worker", G0),
+        Some(named),
+        "the journal row keeps the names across a restart"
+    );
+}
+
+/// A retirement whose session service cannot say what is left names no job
+/// and retires all the same: a service that answers nothing for the session
+/// (the default of a service without such work), one that answers that none
+/// is left, and one whose read is refused. The names are a record beside
+/// the retirement, never a condition of it.
+///
+/// Guard: holds before and after the retirement reads the jobs; it fails
+/// when a refused read fails the retirement or a guess is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retirement_that_cannot_read_what_is_left_names_no_job() {
+    let mob = JournalMob::new("retirement-names-no-job").await;
+    for name in ["unsaid", "none-left", "refused"] {
+        mob.spawn_worker(name).await;
+    }
+    let none_left = mob.session("none-left").await;
+    mob.service.set_background_work_not_ended(&none_left, &[]);
+    let refused = mob.session("refused").await;
+    mob.service
+        .refuse_background_work_not_ended(&refused, "the job store is not readable");
+    for name in ["unsaid", "none-left", "refused"] {
+        mob.retire(name).await;
+    }
+    let records = mob.lifecycle().await;
+    for name in ["unsaid", "none-left", "refused"] {
+        assert_eq!(
+            jobs_not_ended(&records, name, G0),
+            Some(Vec::new()),
+            "{name} is retired and its row names no job"
+        );
+    }
+}
+
 /// A peer-only member is bound to no session of its own: its retirement and
 /// its seat name none.
 ///

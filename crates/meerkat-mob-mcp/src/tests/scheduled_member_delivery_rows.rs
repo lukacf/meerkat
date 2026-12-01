@@ -160,7 +160,6 @@ fn due_prompt(mob_id: &MobId, member: &str) -> Due {
 }
 
 /// What one attempt to deliver a due occurrence came to.
-#[derive(Debug)]
 enum Attempt {
     /// `Ok(None)`: the host says the identity is not its own.
     NotThisHosts,
@@ -174,6 +173,31 @@ enum Attempt {
         failure: Option<meerkat::DeliveryFailureReason>,
         detail: Option<String>,
     },
+}
+
+/// What a row's assertion prints of an attempt: the answer with the words
+/// the host gave for it.
+impl std::fmt::Debug for Attempt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotThisHosts => formatter.write_str("NotThisHosts"),
+            Self::Deferred(detail) => formatter.debug_tuple("Deferred").field(detail).finish(),
+            Self::DispatchedThenDeferred(detail) => formatter
+                .debug_tuple("DispatchedThenDeferred")
+                .field(detail)
+                .finish(),
+            Self::Ended {
+                phase,
+                failure,
+                detail,
+            } => formatter
+                .debug_struct("Ended")
+                .field("phase", phase)
+                .field("failure", failure)
+                .field("detail", detail)
+                .finish(),
+        }
+    }
 }
 
 /// Deliver `due` through the mob schedule host, once, to its end.

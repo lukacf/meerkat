@@ -3178,6 +3178,40 @@ async fn request_after(client: &RecordingClient, after: usize) -> LlmRequest {
     client.requests.lock().unwrap()[after].clone()
 }
 
+/// How many messages of `request`, of any kind, hold `text` as it was
+/// sent.
+fn messages_holding(request: &LlmRequest, text: &str) -> usize {
+    request
+        .messages
+        .iter()
+        .filter(|message| serde_json::to_string(message).unwrap().contains(text))
+        .count()
+}
+
+/// The first request `client` was sent whose messages hold `text`, waited
+/// for: a member that runs autonomously takes a delivery in a turn of its
+/// own choosing, behind whatever it is doing.
+async fn request_holding(client: &RecordingClient, text: &str) -> LlmRequest {
+    let mut seen = client.seen.subscribe();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let found = {
+                let requests = client.requests.lock().unwrap();
+                requests
+                    .iter()
+                    .find(|request| messages_holding(request, text) > 0)
+                    .cloned()
+            };
+            if let Some(request) = found {
+                return request;
+            }
+            seen.changed().await.expect("the client is alive");
+        }
+    })
+    .await
+    .expect("the delivery reached the member's model")
+}
+
 /// The user messages of `request` in order: whether each is injected
 /// context, and its text.
 fn user_rows(request: &LlmRequest) -> Vec<(bool, String)> {
@@ -3658,13 +3692,11 @@ async fn a_report_to_a_member_that_takes_no_host_row_is_delivered_once_without_i
         let channel = control_channel_to(&mut desk, caller);
 
         // A mob of this process sends a plain report.
-        let before = client.requests.lock().unwrap().len();
         let answer = send_report(&alpha, desk_mob.as_str(), REPORT).await;
         assert!(answer["error"].is_null(), "{desk_kind}: {answer:#}");
-        request_after(&client, before).await;
+        request_holding(&client, REPORT).await;
         // A peer gateway whose key no contact pins delivers content that
         // begins with the host row's words.
-        let before = client.requests.lock().unwrap().len();
         let answer = channel
             .inject_message(
                 "desk",
@@ -3672,7 +3704,7 @@ async fn a_report_to_a_member_that_takes_no_host_row_is_delivered_once_without_i
             )
             .await;
         assert!(answer.is_ok(), "{desk_kind}: {answer:?}");
-        request_after(&client, before).await;
+        request_holding(&client, IMITATION).await;
 
         let events = report_received_events(&desk, 2).await;
         assert_eq!(
@@ -3698,21 +3730,21 @@ async fn a_report_to_a_member_that_takes_no_host_row_is_delivered_once_without_i
 
         // A second delivery of a report would be a second message of the
         // member's conversation: give one time to arrive, then read every
-        // request the member's model was sent.
+        // request the member's model was sent. An autonomous member reads
+        // generic work as a notice, so the messages are counted whatever
+        // their kind.
         tokio::time::sleep(Duration::from_millis(500)).await;
         let requests = client.requests.lock().unwrap().clone();
-        let latest = user_rows(requests.last().unwrap());
+        let latest = requests.last().unwrap();
         for (what, text) in [
             ("the report", REPORT),
             ("the content in the row's words", IMITATION),
         ] {
             assert_eq!(
-                latest
-                    .iter()
-                    .filter(|(injected, row)| !injected && row.contains(text))
-                    .count(),
+                messages_holding(latest, text),
                 1,
-                "{desk_kind}: {what} is delivered once and unchanged: {latest:#?}"
+                "{desk_kind}: {what} is delivered once and unchanged: {:#?}",
+                latest.messages
             );
         }
         for request in &requests {

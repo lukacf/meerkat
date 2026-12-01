@@ -16665,6 +16665,15 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
             .await
     }
 
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session: &meerkat_core::Session,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        self.inner
+            .archived_session_background_work_not_ended(session)
+            .await
+    }
+
     async fn build_agent(
         &self,
         req: &CreateSessionRequest,

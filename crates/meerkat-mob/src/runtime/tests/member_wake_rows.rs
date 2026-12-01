@@ -1645,6 +1645,303 @@ async fn release_keeps_the_seat_and_the_wake_restores_the_same_incarnation() {
     fixture.finish().await;
 }
 
+/// Wake `member` with its routed binding request held, and read what stands
+/// while the request is with the runtime: whether the roster's and the
+/// retained overlays' locks were free (the facts that carry the claim), and
+/// whether a member list read through the handle answered and named the
+/// member. The read waits the fixture's long bound, so a loaded host does
+/// not fail it with no guard held. The request is released before this
+/// returns, and the wake's answer is returned with the readings.
+async fn readings_while_the_wakes_binding_request_is_held(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+) -> (Option<bool>, bool, bool, Result<(), MobError>) {
+    let held = crate::runtime::composition::routed_binding_test_hold::hold(member.as_str());
+    let wake = {
+        let handle = fixture.handle.clone();
+        let member = member.clone();
+        tokio::spawn(async move { handle.ensure_member_live(&member).await })
+    };
+    let mut entered = held.entered.clone();
+    tokio::time::timeout(WAIT, entered.wait_for(|entered| *entered))
+        .await
+        .expect("the wake reaches its routed binding request in time")
+        .expect("the hold stays installed");
+    let residency = fixture.residency(member);
+
+    let roster_free = fixture.handle.roster.try_write().is_ok();
+    let overlays_free = fixture.handle.per_spawn_external_tools.try_write().is_ok();
+    let listed = tokio::time::timeout(WAIT, fixture.handle.list_members())
+        .await
+        .ok()
+        .map(|listed| listed.iter().any(|entry| &entry.agent_identity == member));
+    // Release before judging, so a reading that fails leaves no wake held
+    // behind it.
+    held.release
+        .send(true)
+        .expect("release the held binding request");
+    assert_eq!(
+        residency,
+        Some(mob_dsl::MemberMaterializationPhase::Waking),
+        "the member is Waking while its binding request is held"
+    );
+    let woken = tokio::time::timeout(WAIT, wake)
+        .await
+        .expect("the wake answers")
+        .expect("the wake task ends");
+    (listed, roster_free, overlays_free, woken)
+}
+
+/// A wake holds no guard of the mob's roster or of its retained overlays
+/// while its routed binding request is with the runtime: a member list read
+/// through the handle (the read a console polls) answers while the request
+/// is held and names the waking member, and both locks are free. The wake
+/// then ends Live on the same session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_list_read_answers_while_a_wakes_routed_binding_is_with_the_runtime() {
+    let fixture = WakeFixture::new("wake-roster-read").await;
+    let member = fixture.spawn("roster-read-member").await;
+    let session_before = fixture.session(&member).await;
+    fixture.release(&member).await;
+
+    let (listed, roster_free, overlays_free, woken) =
+        readings_while_the_wakes_binding_request_is_held(&fixture, &member).await;
+    assert_eq!(
+        listed,
+        Some(true),
+        "a member list read answers while a wake's routed binding request is with the runtime, \
+         and names the waking member (None: it did not answer)"
+    );
+    assert!(
+        roster_free,
+        "the wake holds no guard of the roster across its routed binding request"
+    );
+    assert!(
+        overlays_free,
+        "the wake holds no guard of the retained overlays across its routed binding request"
+    );
+    woken.expect("the released member wakes");
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Live)
+    );
+    assert_eq!(
+        fixture.session(&member).await,
+        session_before,
+        "the wake restores the same session"
+    );
+    fixture.finish().await;
+}
+
+/// The same for the first wake of a member the mob holds Dormant on a
+/// session no build has created (`seat_dormant_members`), whose binding
+/// request follows the creation of that session: the born row is written to
+/// the roster and its guard is gone before the request, so the read answers
+/// and both locks are free while the request is held. The wake then ends
+/// Live and the session is born.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_list_read_answers_while_an_unborn_members_routed_binding_is_with_the_runtime() {
+    let fixture = WakeFixture::with_member_seats("wake-unborn-roster-read").await;
+    let member = AgentIdentity::from(format!("unborn-roster-read-{}", Uuid::new_v4().simple()));
+    let outcomes = tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .seat_dormant_members(vec![SpawnMemberSpec::new("worker", member.clone())]),
+    )
+    .await
+    .expect("the apply answers")
+    .expect("the apply commits");
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, crate::runtime::DormantSeatOutcome::Seated { .. })),
+        "the spec is seated: {outcomes:?}"
+    );
+    assert!(
+        crate::runtime::boot_plan::domain_member_seat_session_unborn(
+            &fixture.handle.machine_state_watch_rx.borrow(),
+            &member,
+        ),
+        "{member} was never materialized: its session is unborn"
+    );
+
+    let (listed, roster_free, overlays_free, woken) =
+        readings_while_the_wakes_binding_request_is_held(&fixture, &member).await;
+    assert_eq!(
+        listed,
+        Some(true),
+        "a member list read answers while a never built member's routed binding request is with \
+         the runtime, and names the waking member (None: it did not answer)"
+    );
+    assert!(
+        roster_free,
+        "the wake holds no guard of the roster across its routed binding request"
+    );
+    assert!(
+        overlays_free,
+        "the wake holds no guard of the retained overlays across its routed binding request"
+    );
+    woken.expect("the never built member wakes");
+    assert_eq!(
+        fixture.residency(&member),
+        Some(mob_dsl::MemberMaterializationPhase::Live)
+    );
+    assert!(
+        !crate::runtime::boot_plan::domain_member_seat_session_unborn(
+            &fixture.handle.machine_state_watch_rx.borrow(),
+            &member,
+        ),
+        "the wake created the member's session"
+    );
+    fixture.finish().await;
+}
+
+/// What the shipped source says about guards of the roster and of the
+/// retained overlays in a member restore's turn, read with a lexer pass
+/// (comments and literals blanked, test-only items removed): the wake's
+/// plan application takes no lock itself and hands the turn the published
+/// forms; the commit holds its roster and overlays only in the two forms;
+/// every await of the forms' writes is the write's own lock acquisition,
+/// and its guard is a temporary of the expression that took it; and six
+/// functions of the turn take no lock but the restore diagnostics', for one
+/// statement: the three that dispatch a routed effect (the bound step of a
+/// restored runtime, the creation of a never built member's session, the
+/// recreated session of a service that keeps no durable sessions) and the
+/// three that call them (the bound step's choice between the first two,
+/// the successor search, the plan's application). A guard taken in a
+/// function this row does not name, or through an alias of a lock, is
+/// outside it; the two rows above read the locks themselves while a
+/// request is held.
+#[test]
+fn a_member_restores_turn_takes_no_roster_or_overlay_guard_around_a_routed_dispatch() {
+    use super::fail_stop_cause::{brace_group_end, function_body, shipped_code, whole_identifier};
+
+    let runtime = std::path::PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is set for test processes"),
+    )
+    .join("src")
+    .join("runtime");
+    let read = |file: &str| {
+        let source = std::fs::read_to_string(runtime.join(file))
+            .unwrap_or_else(|error| panic!("read {file}: {error}"));
+        shipped_code(&source)
+    };
+    let dense = |code: &str| {
+        code.chars()
+            .filter(|character| !character.is_whitespace())
+            .collect::<String>()
+    };
+    let names = |code: &str, name: &str| {
+        code.match_indices(name)
+            .any(|(offset, found)| whole_identifier(code, offset, found))
+    };
+
+    let wake = read("actor/member_wake_turn.rs");
+    let apply = function_body(&wake, "async fn apply_member_wake_plan(")
+        .map(|body| &wake[body])
+        .expect("member_wake_turn.rs has a shipped `async fn apply_member_wake_plan(`");
+    for lock in ["write", "read", "try_write", "try_read"] {
+        assert!(
+            !names(apply, lock),
+            "the wake's plan application takes a lock itself (`{lock}`)"
+        );
+    }
+    let apply = dense(apply);
+    for form in [
+        "roster:RestoreRoster::Published(&self.roster)",
+        "per_spawn_external_tools_seed:RestoreOverlays::Published(&self.per_spawn_external_tools",
+    ] {
+        assert!(
+            apply.contains(form),
+            "the wake's plan application does not hand its turn `{form}`"
+        );
+    }
+
+    let builder = read("builder.rs");
+    let item = |opening: &str| {
+        let at = builder
+            .find(opening)
+            .unwrap_or_else(|| panic!("builder.rs has no shipped `{opening}`"));
+        let open = at
+            + builder[at..]
+                .find('{')
+                .unwrap_or_else(|| panic!("`{opening}` has no body"));
+        dense(&builder[open..brace_group_end(&builder, open)])
+    };
+    let commit = item("pub(super) struct MemberRestoreCommit<'a>");
+    for member in [
+        "roster:RestoreRoster<'a>,",
+        "per_spawn_external_tools_seed:RestoreOverlays<'a>,",
+    ] {
+        assert!(
+            commit.contains(member),
+            "the member restore commit does not hold `{member}`"
+        );
+    }
+    for (definition, published) in [
+        (
+            "pub(super) enum RestoreRoster<'a>",
+            "Published(&'aRwLock<RosterAuthority>)",
+        ),
+        (
+            "pub(super) enum RestoreOverlays<'a>",
+            "Published(&'aRwLock<super::fork_build::RetainedOverlays>)",
+        ),
+    ] {
+        assert!(
+            item(definition).contains(published),
+            "`{definition}` does not hold the published lock itself"
+        );
+    }
+    for forms in ["impl RestoreRoster<'_>", "impl RestoreOverlays<'_>"] {
+        let writes = item(forms);
+        assert_eq!(
+            writes.matches(".await").count(),
+            writes.matches(".write().await").count(),
+            "`{forms}` awaits something other than its own lock: a guard could stand across it"
+        );
+        assert_eq!(
+            writes.matches(".write().await").count(),
+            writes.matches(".write().await.").count() + writes.matches(".write().await)").count(),
+            "`{forms}` keeps a guard beyond the expression that took it"
+        );
+        assert!(
+            !names(&writes, "dispatch_routed_effect"),
+            "`{forms}` dispatches a routed effect"
+        );
+    }
+    // (the function, whether it dispatches a routed effect itself)
+    for (signature, dispatches) in [
+        ("async fn resolve_seeded_member_runtime_restoration(", true),
+        ("async fn resolve_member_seat_session_created(", true),
+        ("async fn apply_member_restore_provision(", true),
+        ("async fn resolve_restored_member_bound(", false),
+        ("async fn restore_member_on_successor(", false),
+        ("pub(super) async fn apply_member_restore_plan(", false),
+    ] {
+        let body = function_body(&builder, signature)
+            .map(|body| &builder[body])
+            .unwrap_or_else(|| panic!("builder.rs has no shipped `{signature}`"));
+        assert!(
+            !dispatches || names(body, "dispatch_routed_effect"),
+            "`{signature}` no longer dispatches a routed effect: pin the function that does"
+        );
+        let body = dense(body);
+        let locks = body.matches(".write()").count()
+            + body.matches(".read()").count()
+            + body.matches(".try_write()").count()
+            + body.matches(".try_read()").count();
+        assert_eq!(
+            locks,
+            body.matches(".restore_diagnostics.write().await.remove(")
+                .count(),
+            "`{signature}` takes a lock other than the restore diagnostics' for one statement"
+        );
+    }
+}
+
 /// A release has nothing to release on a dormant member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_of_a_dormant_member_changes_nothing() {

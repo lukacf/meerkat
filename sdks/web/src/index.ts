@@ -5,6 +5,25 @@ export { mobDestroyIncompleteReport } from './mob-destroy-report.js';
 export { MOB_QUARANTINED_KIND, MOB_QUARANTINE_CLASSES, mobQuarantined } from './mob-errors.js';
 export type { MobQuarantinedRefusal } from './mob-errors.js';
 export {
+  MEMBER_INBOX_PART_STATES,
+  MEMBER_INBOX_PARTS,
+  memberInboxIsComplete,
+  memberInboxPartValue,
+} from './member-inbox.js';
+export type { MemberInboxPart, MemberInboxPartState } from './member-inbox.js';
+export type {
+  MobMemberInboxResult,
+  WireMemberInboxCountPart,
+  WireMemberInboxDeliveredPart,
+  WireMemberInboxDeliveredRow,
+  WireMemberInboxInputRow,
+  WireMemberInboxInputsPart,
+  WireMemberInboxQueuedPart,
+  WireMemberInboxQueuedRow,
+  WireMemberInboxSender,
+  WireMemberInboxSenderCounts,
+} from './generated/mob.js';
+export {
   REASONING_EFFORT_LEVELS,
   REASONING_EFFORT_REFUSAL_REASONS,
   REASONING_EFFORT_REFUSED_KIND,

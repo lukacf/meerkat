@@ -1358,6 +1358,16 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
         ]);
     }
 
+    // The member inbox read is a mob method. It stands last in the catalog.
+    if options.mob_enabled {
+        methods.push(RpcMethodDescriptor::typed(
+            "mob/member_inbox",
+            "Read what a mob member was sent: queued, waiting, running, handed off and ended, without content; each part is observed, not observed with its cause, or hidden",
+            "MobMemberInboxParams",
+            "MobMemberInboxResult",
+        ));
+    }
+
     methods
 }
 
@@ -2390,6 +2400,11 @@ mod tests {
                 Some("MobMemberLiveControlParams"),
                 Some("BridgeLiveControlOutcome"),
             ),
+            (
+                "mob/member_inbox",
+                Some("MobMemberInboxParams"),
+                Some("MobMemberInboxResult"),
+            ),
         ] {
             let descriptor = methods
                 .iter()
@@ -2404,5 +2419,42 @@ mod tests {
                 "{name} must advertise its concrete result type"
             );
         }
+    }
+
+    /// The member inbox read: one mob method with its typed request and
+    /// result, answered inline, last in the catalog and absent without the
+    /// mob surface.
+    #[test]
+    fn member_inbox_method_stands_last_and_follows_the_mob_surface() {
+        let methods = rpc_method_catalog(RpcMethodCatalogOptions::documented_surface());
+        let descriptors: Vec<_> = methods
+            .iter()
+            .filter(|method| method.name == "mob/member_inbox")
+            .collect();
+        assert_eq!(
+            descriptors.len(),
+            1,
+            "missing or duplicated descriptor for mob/member_inbox"
+        );
+        assert_eq!(descriptors[0].params_type, Some("MobMemberInboxParams"));
+        assert_eq!(descriptors[0].result_type, Some("MobMemberInboxResult"));
+        assert_eq!(
+            descriptors[0].request_lifecycle.resolve(None),
+            RequestLifecycle::InlineObservation,
+            "mob/member_inbox answers inline"
+        );
+        assert_eq!(
+            methods.last().map(|method| method.name),
+            Some("mob/member_inbox"),
+            "the member inbox read is appended last"
+        );
+        let without_mob = rpc_method_names(RpcMethodCatalogOptions {
+            mob_enabled: false,
+            ..RpcMethodCatalogOptions::documented_surface()
+        });
+        assert!(
+            !without_mob.iter().any(|name| name == "mob/member_inbox"),
+            "the member inbox read needs the mob surface"
+        );
     }
 }

@@ -308,6 +308,7 @@ sidecars remain complete. The server rejects zero.
 | `mob.memberHistory(...)` / `mob.hardCancel(...)` | Read remote/local history or perform an immediate hard cancel |
 | `mob.stopMemberRun(agentIdentity, runId, reason)` | Stop one exact member run and terminalize its contributors |
 | `mob.compactMember(agentIdentity)` | Ask a live member's next compaction check to compact, without a respawn |
+| `mob.memberInbox(agentIdentity, { endedTail })` | Read what a member was sent, without content ([`mob/member_inbox`](/api/rpc)). Each part (`queued`, `waiting`, `running`, `delivered`, `ended`) and each sender's `delivered_kept` is `{ state: "observed", value }`, `{ state: "not_observed", cause }` or `{ state: "hidden" }`: narrow on `state`, or use `memberInboxPartValue(part)`, which answers `undefined` for a part that is not observed (it is never an empty list). `memberInboxIsComplete(inbox)` is true only for `completeness: "complete"`; `may_be_incomplete` does not say whether anything was left out. A part that names none of the three states rejects with `INVALID_RESPONSE` |
 | `mob.memberLiveOpen/status/control/close(...)` | Control a live channel on a local or remote member |
 
 Multi-host placement and host/grant mutation are trusted JSON-RPC operator

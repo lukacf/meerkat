@@ -148,6 +148,7 @@ export interface WasmModule {
   ) => Promise<string>;
   mob_member_send: (mobId: string, agentIdentity: string, requestJson: string) => Promise<string>;
   mob_member_status: (mobId: string, agentIdentity: string) => Promise<string>;
+  mob_member_inbox: (mobId: string, agentIdentity: string, endedTail?: number) => Promise<string>;
   mob_respawn: (mobId: string, agentIdentity: string, initialMessage?: string) => Promise<string>;
   mob_force_cancel: (mobId: string, agentIdentity: string) => Promise<void>;
   mob_stop_member_run: (
@@ -379,6 +380,7 @@ export class MeerkatRuntime {
       mob_append_system_context: this.wasm.mob_append_system_context,
       mob_member_send: this.wasm.mob_member_send,
       mob_member_status: this.wasm.mob_member_status,
+      mob_member_inbox: this.wasm.mob_member_inbox,
       mob_respawn: this.wasm.mob_respawn,
       mob_force_cancel: this.wasm.mob_force_cancel,
       mob_stop_member_run: this.wasm.mob_stop_member_run,

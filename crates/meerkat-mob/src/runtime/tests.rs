@@ -34,6 +34,8 @@ mod lift_plan_bound;
 mod member_creation;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod member_creation_upcall;
+#[cfg(not(target_arch = "wasm32"))]
+mod member_inbox_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod member_tool_grant_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
@@ -2164,6 +2166,13 @@ struct MockSessionService {
     /// How many member sessions each operator-instruction read asked for,
     /// one entry per read call.
     member_instruction_reads: std::sync::Mutex<Vec<usize>>,
+    /// What this mock answers for the background work of an archived session
+    /// that has not ended: the job ids a row set for the session, or the
+    /// refusal it set. A session a row set nothing for answers the default
+    /// below, and `None` where a row set no default.
+    background_work_not_ended: std::sync::Mutex<HashMap<SessionId, Result<Vec<String>, String>>>,
+    /// The answer for every session a row set nothing for.
+    background_work_not_ended_default: std::sync::Mutex<Option<Vec<String>>>,
     /// The spawner restrictions handed to the build of each session this
     /// mock created, as a session owner records them.
     tool_restrictions: std::sync::Mutex<
@@ -2534,6 +2543,36 @@ struct MockSessionService {
 }
 
 impl MockSessionService {
+    /// What this mock answers when asked for `session_id`'s background work
+    /// that has not ended: these job ids, once the session is archived.
+    fn set_background_work_not_ended(&self, session_id: &SessionId, jobs: &[&str]) {
+        self.background_work_not_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                session_id.clone(),
+                Ok(jobs.iter().map(ToString::to_string).collect()),
+            );
+    }
+
+    /// What this mock answers for every session a row set nothing for:
+    /// these job ids.
+    fn set_default_background_work_not_ended(&self, jobs: &[&str]) {
+        *self
+            .background_work_not_ended_default
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(jobs.iter().map(ToString::to_string).collect());
+    }
+
+    /// Refuse to say which of `session_id`'s background work has not ended.
+    fn refuse_background_work_not_ended(&self, session_id: &SessionId, error: &str) {
+        self.background_work_not_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), Err(error.to_string()));
+    }
+
     /// The mob deliveries this mock answered, in order: (session,
     /// generation, wrote).
     fn instruction_records(&self) -> Vec<(SessionId, u64, bool)> {
@@ -2653,6 +2692,8 @@ impl MockSessionService {
             instruction_record_gate: std::sync::Mutex::new(None),
             instruction_release_faults: std::sync::Mutex::new(VecDeque::new()),
             member_instruction_reads: std::sync::Mutex::new(Vec::new()),
+            background_work_not_ended: std::sync::Mutex::new(HashMap::new()),
+            background_work_not_ended_default: std::sync::Mutex::new(None),
             actor_registry: meerkat_session::LiveSessionActorRegistry::default(),
             live_session_data: RwLock::new(HashMap::new()),
             tool_restrictions: std::sync::Mutex::new(HashMap::new()),
@@ -7644,6 +7685,27 @@ impl MobSessionService for MockSessionService {
 
     async fn rearm_all_checkpointers(&self) {
         self.checkpointers_armed.store(true, Ordering::Release);
+    }
+
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        let answer = self
+            .background_work_not_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        match answer {
+            None => Ok(self
+                .background_work_not_ended_default
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()),
+            Some(Ok(jobs)) => Ok(Some(jobs)),
+            Some(Err(error)) => Err(SessionError::Unsupported(error)),
+        }
     }
 }
 
@@ -39961,7 +40023,6 @@ async fn test_workgraph_owner_attention_survives_respawn_and_scopes_member_turn(
             priority: Default::default(),
             labels: Default::default(),
             due_at: None,
-            finish_by: None,
             not_before: None,
             snoozed_until: None,
             external_refs: Vec::new(),
@@ -62742,6 +62803,7 @@ async fn test_spawn_rejects_duplicate_id_while_first_spawn_is_pending() {
 async fn test_stop_fails_pending_spawns_and_cleans_up_provisioned_session() {
     let (handle, service) = create_test_mob(sample_definition()).await;
     service.set_create_session_delay_ms(220);
+    let sessions_made_before = service.session_counter.load(Ordering::Relaxed);
 
     let pending_spawn = {
         let handle = handle.clone();
@@ -62755,7 +62817,15 @@ async fn test_stop_fails_pending_spawns_and_cleans_up_provisioned_session() {
                 .await
         })
     };
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    // The stop is asked while the spawn is pending in its session create.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while service.create_session_in_flight.load(Ordering::Relaxed) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the pending spawn never reached its session create"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     handle.stop().await.expect("stop should succeed");
     assert_eq!(handle.status().await.unwrap(), MobState::Stopped);
@@ -62774,11 +62844,35 @@ async fn test_stop_fails_pending_spawns_and_cleans_up_provisioned_session() {
         other => panic!("expected typed pending-spawn cancellation, got: {other}"),
     }
 
-    tokio::time::sleep(Duration::from_millis(260)).await;
+    // The create the stop found in flight is not dropped with the canceled
+    // spawn: it runs to its end and provisions a session, which the
+    // cleanup of the canceled spawn then retires. The row waits for both
+    // facts, not for a time: the create has ended, and no session is live.
+    // (No live session alone is also what is read before the create ends.)
+    // So the row also holds that a stop does not drop the create it finds
+    // in flight: the mock lowers its count of creates in flight only where
+    // a create returns, and a dropped create would leave this wait at its
+    // bound, reading one create in flight and no live session.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let creates_in_flight = service.create_session_in_flight.load(Ordering::Relaxed);
+        let active_sessions = service.active_session_count().await;
+        if creates_in_flight == 0 && active_sessions == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "canceled pending spawn should retire any provisioned session during cleanup: \
+             last read {creates_in_flight} session create(s) in flight and {active_sessions} \
+             active session(s)"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The create that ended made one session: the one the cleanup retired.
     assert_eq!(
-        service.active_session_count().await,
-        0,
-        "canceled pending spawn should retire any provisioned session during cleanup"
+        service.session_counter.load(Ordering::Relaxed),
+        sessions_made_before + 1,
+        "the canceled spawn's create should have provisioned one session"
     );
 }
 
@@ -106607,6 +106701,8 @@ mod member_history;
 /// stores (restored member, keyed duplicate, mid-turn refusal).
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod member_instruction_gates;
+/// A member's recorded progress, read without the actor, and the lane limits.
+mod member_recorded_progress;
 /// Operator-instruction target records on a dormant member's session over a
 /// host-store realm: recorded store-only, without a wake.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]

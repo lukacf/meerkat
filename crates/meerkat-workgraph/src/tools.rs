@@ -4,12 +4,13 @@ use serde_json::{Value, json};
 use strum::IntoEnumIterator;
 
 use crate::store::WorkGraphEventFilter;
+use crate::targets::{CreateWorkItemWithTargets, UpdateWorkItemWithTargets};
 use crate::types::{
     AddEvidenceRequest, AttentionReassignRequest, ClaimWorkItemRequest, CloseWorkItemRequest,
     LinkWorkItemsRequest, PolicyEscalateRequest, ReadyWorkFilter, ReleaseWorkItemRequest,
-    UpdateWorkItemRequest, WorkGraphSnapshotFilter, WorkItemFilter, WorkItemId, WorkNamespace,
+    WorkGraphSnapshotFilter, WorkItem, WorkItemFilter, WorkItemId, WorkNamespace,
 };
-use crate::{CreateWorkItemRequest, WorkGraphError, WorkGraphFeedFilter, WorkGraphService};
+use crate::{WorkGraphError, WorkGraphFeedFilter, WorkGraphService};
 
 mod evidence_page;
 
@@ -311,9 +312,11 @@ pub(crate) async fn handle_workgraph_tools_call(
 ) -> Result<Value, WorkGraphToolError> {
     match WorkGraphToolContract::parse(name)? {
         WorkGraphToolContract::Create => {
-            let request: CreateWorkItemRequest = parse(arguments)?;
+            // The released request and, beside it in the same arguments, the
+            // targets the new item starts with.
+            let create: CreateWorkItemWithTargets = parse(arguments)?;
             service
-                .create(request)
+                .create_with_targets(create.request, create.targets)
                 .await
                 .map(|item| json!({ "item": item }))
                 .map_err(map_error)
@@ -323,81 +326,69 @@ pub(crate) async fn handle_workgraph_tools_call(
             // Preserve the existing read and its scope refusal before parsing
             // presentation options. A cursor never supplies read authority.
             let item = service
-                .get(request.realm_id, request.namespace, request.id)
+                .get_view(request.realm_id, request.namespace, request.id)
                 .await
                 .map_err(map_error)?;
             evidence_page::project(item, arguments)
         }
         WorkGraphToolContract::List => {
             let filter: WorkItemFilter = parse(arguments)?;
-            let page = service.list_page(filter).await.map_err(map_error)?;
+            let page = service.list_page_views(filter).await.map_err(map_error)?;
             page_value(&page)
         }
         WorkGraphToolContract::Ready => {
             let filter: ReadyWorkFilter = parse(arguments)?;
-            let page = service.ready_page(filter).await.map_err(map_error)?;
+            let page = service.ready_page_views(filter).await.map_err(map_error)?;
             page_value(&page)
         }
         WorkGraphToolContract::Snapshot => {
             let filter: WorkGraphSnapshotFilter = parse(arguments)?;
             service
-                .snapshot(filter)
+                .snapshot_views(filter)
                 .await
                 .map(|snapshot| json!({ "snapshot": snapshot }))
                 .map_err(map_error)
         }
         WorkGraphToolContract::Claim => {
             let request: ClaimWorkItemRequest = parse(arguments)?;
-            service
-                .claim(request)
-                .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+            item_answer(service, service.claim(request).await).await
         }
         WorkGraphToolContract::Release => {
             let request: ReleaseWorkItemRequest = parse(arguments)?;
-            service
-                .release(request)
-                .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+            item_answer(service, service.release(request).await).await
         }
         WorkGraphToolContract::Update => {
-            let request: UpdateWorkItemRequest = parse(arguments)?;
+            // The released request and, beside it in the same arguments, what
+            // the update does to the item's targets.
+            let update: UpdateWorkItemWithTargets = parse(arguments)?;
             service
-                .update(request)
+                .update_with_targets(update.request, update.targets)
                 .await
                 .map(|item| json!({ "item": item }))
                 .map_err(map_error)
         }
         WorkGraphToolContract::PolicyEscalate => {
             let request: PolicyEscalateRequest = parse(arguments)?;
-            service
-                .escalate_policy(request)
-                .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+            item_answer(service, service.escalate_policy(request).await).await
         }
         WorkGraphToolContract::Block => {
             let request: RevisionIdParams = parse(arguments)?;
-            service
-                .block(
-                    request.realm_id,
-                    request.namespace,
-                    request.id,
-                    request.expected_revision,
-                )
-                .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+            item_answer(
+                service,
+                service
+                    .block(
+                        request.realm_id,
+                        request.namespace,
+                        request.id,
+                        request.expected_revision,
+                    )
+                    .await,
+            )
+            .await
         }
         WorkGraphToolContract::Close => {
             let request: CloseWorkItemRequest = parse(arguments)?;
-            service
-                .close(request)
-                .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+            item_answer(service, service.close(request).await).await
         }
         WorkGraphToolContract::Link => {
             let request: LinkWorkItemsRequest = parse(arguments)?;
@@ -409,11 +400,7 @@ pub(crate) async fn handle_workgraph_tools_call(
         }
         WorkGraphToolContract::AddEvidence => {
             let request: AddEvidenceRequest = parse(arguments)?;
-            service
-                .add_evidence(request)
-                .await
-                .map(|item| json!({ "item": item }))
-                .map_err(map_error)
+            item_answer(service, service.add_evidence(request).await).await
         }
         WorkGraphToolContract::AttentionReassign => {
             let request: AttentionReassignRequest = parse(arguments)?;
@@ -437,6 +424,20 @@ pub(crate) async fn handle_workgraph_tools_call(
             page_value(&page)
         }
     }
+}
+
+/// The answer of a verb that returns its item: the item with its targets
+/// beside its released members, as every item is answered.
+async fn item_answer(
+    service: &WorkGraphService,
+    item: Result<WorkItem, WorkGraphError>,
+) -> Result<Value, WorkGraphToolError> {
+    let item = item.map_err(map_error)?;
+    service
+        .item_view(item)
+        .await
+        .map(|item| json!({ "item": item }))
+        .map_err(map_error)
 }
 
 #[derive(Debug, Deserialize)]

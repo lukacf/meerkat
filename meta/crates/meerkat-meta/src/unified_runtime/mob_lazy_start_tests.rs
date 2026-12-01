@@ -628,6 +628,164 @@ async fn a_host_scoped_call_that_names_a_not_loaded_mob_loads_nothing() {
     shut_down(&host, &[]).await;
 }
 
+/// The seed of a private-owner record reads the mobs the set manages and
+/// loads none. The row holds a seed right after the set answered which mobs
+/// it manages, puts a mob the set managed at that moment to sleep, and lets
+/// the seed go on: the mob is then still known and not loaded. A seed that
+/// asked the set's lookup of one mob for each mob it was told of would load
+/// the mob again, with no request naming it.
+#[tokio::test]
+async fn the_seed_of_a_private_owner_record_loads_no_mob_put_to_sleep_while_it_reads() {
+    let stored = StoredHost::new();
+    let host = stored.launch().await;
+    let default_id = host.mob_handle().mob_id().clone();
+    let second = second_mob(&host, definition("asleep-under-the-seed")).await;
+    assert!(
+        known(&host).await.loaded.contains(&second),
+        "the set manages the second mob when the seed starts"
+    );
+
+    // A record of its own over the launch's mob set: what a process that
+    // built none of the mobs' members holds.
+    let record = crate::private_owners::PrivateOwners::default();
+    record.bind_child_mobs(&set_of(&host));
+    record.stand_the_next_seed_still_in_tests();
+    let seed = tokio::spawn({
+        let record = record.clone();
+        let log = host.mob_handle();
+        async move {
+            record.seeded(&log).await;
+        }
+    });
+    tokio::time::timeout(SETTLES_WITHIN, record.a_seed_stands_still_in_tests())
+        .await
+        .expect("the seed was told which mobs the set manages");
+    asleep(&host, &[&second]).await;
+    record.end_the_seeds_standstill_in_tests();
+    tokio::time::timeout(SETTLES_WITHIN, seed)
+        .await
+        .expect("the seed ended")
+        .expect("the seed's task");
+    // The attempt that stood still holds the handle of a mob that was put
+    // to sleep under it: whether that attempt lands is not what the row
+    // reads. The seed is tried again until it lands, as the launch tries
+    // it, and it lands without loading the mob.
+    let log = host.mob_handle();
+    for _ in 0..200 {
+        if record.seeded(&log).await.landed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(record.landed(), "the seed lands");
+
+    let after = known(&host).await;
+    assert_eq!(
+        after.loaded,
+        BTreeSet::from([default_id]),
+        "the seed loaded no mob"
+    );
+    assert!(
+        after.not_loaded.contains(&second),
+        "the mob put to sleep is still known and not loaded: {:?}",
+        after.not_loaded
+    );
+    shut_down(&host, &[]).await;
+}
+
+/// The first-start step's read of the mobs a composition hosts loads none.
+/// The row takes the set's inventory while a second mob runs, puts that mob
+/// to sleep, and hands the step's read the inventory it took: the mob is
+/// named among the mobs that do not run, no log of it is taken, and it is
+/// still known and not loaded. A read that asked the set's lookup of one
+/// mob for each listed mob would load it again.
+#[tokio::test]
+async fn the_first_start_steps_read_of_the_hosted_mobs_loads_no_mob_put_to_sleep_since_the_list() {
+    let stored = StoredHost::new();
+    let host = stored.launch().await;
+    let default_id = host.mob_handle().mob_id().clone();
+    let second = second_mob(&host, definition("asleep-under-the-step")).await;
+    let set = set_of(&host);
+    let listed = set.mob_inventory().await.expect("the mob set's inventory");
+    assert!(
+        listed.managed.iter().any(|(mob_id, _)| mob_id == &second),
+        "the inventory lists the second mob as running"
+    );
+    asleep(&host, &[&second]).await;
+
+    let logs =
+        crate::memory::set_aside::HostedMobLogs::of_listed(&set, default_id.as_str(), listed)
+            .await
+            .expect("the step's read of the hosted mobs");
+    let mobs = logs.mobs();
+    assert!(
+        mobs.journals.is_empty(),
+        "no log is taken of a mob that does not run"
+    );
+    assert_eq!(
+        mobs.not_restored,
+        vec![second.to_string()],
+        "the mob put to sleep is named among the mobs that do not run"
+    );
+    let after = known(&host).await;
+    assert_eq!(
+        after.loaded,
+        BTreeSet::from([default_id]),
+        "the step's read loaded no mob"
+    );
+    assert!(after.not_loaded.contains(&second));
+    shut_down(&host, &[]).await;
+}
+
+/// The first-start step's read names a mob the inventory listed as running
+/// that the set no longer hands out, in whichever of its sets the mob is by
+/// then. The row takes the set's inventory while a second mob runs, puts
+/// that mob to sleep, damages its store and has a request load it, so the
+/// set quarantines it. The step's read, handed the inventory it took, names
+/// the mob among the mobs that do not run. A read that kept only the mobs
+/// the set then lists as running or as not loaded would leave it out, as a
+/// mob that is gone.
+#[tokio::test]
+async fn the_first_start_steps_read_names_a_mob_quarantined_since_the_list() {
+    let stored = StoredHost::new();
+    let host = stored.launch().await;
+    let default_id = host.mob_handle().mob_id().clone();
+    let second = second_mob(&host, definition("quarantined-under-the-step")).await;
+    let set = set_of(&host);
+    let listed = set.mob_inventory().await.expect("the mob set's inventory");
+    assert!(
+        listed.managed.iter().any(|(mob_id, _)| mob_id == &second),
+        "the inventory lists the second mob as running"
+    );
+    asleep(&host, &[&second]).await;
+    damage_the_store_of(&stored, &second);
+    assert!(
+        host.resolve_mob(Some(&second)).await.is_err(),
+        "a request's load of the damaged store fails"
+    );
+    let now = set.mob_inventory().await.expect("the mob set's inventory");
+    assert!(
+        now.quarantined.iter().any(|mob| mob.mob_id == second),
+        "the set quarantined the mob: {now:?}"
+    );
+
+    let logs =
+        crate::memory::set_aside::HostedMobLogs::of_listed(&set, default_id.as_str(), listed)
+            .await
+            .expect("the step's read of the hosted mobs");
+    let mobs = logs.mobs();
+    assert!(
+        mobs.journals.is_empty(),
+        "no log is taken of a mob that does not run"
+    );
+    assert_eq!(
+        mobs.not_restored,
+        vec![second.to_string()],
+        "the mob quarantined since the list is named among the mobs that do not run"
+    );
+    shut_down(&host, &[]).await;
+}
+
 /// The question that loads nothing answers what a request is answered,
 /// also for a mob the set put to sleep before the table made its entry.
 /// The row holds the table's follower, so no pass runs between the create
@@ -2248,4 +2406,142 @@ async fn a_wake_by_session_loads_the_members_mob_and_a_candidate_launch_answers_
         after.not_loaded
     );
     shut_down(&candidate, &[]).await;
+}
+
+/// What a wake of a member's session answered, as the row below reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WakeAnswer {
+    /// No owner holds the session: the road goes on by itself.
+    NoOwner,
+    /// The retryable refusal.
+    RefusedForNow,
+    /// Any other refusal, in its own words.
+    Refused(String),
+    /// The session's member is woken.
+    Ready,
+}
+
+/// While a launch has stated that its mob set answers the wakes of its
+/// members' sessions and has not yet served its own mob, a road that holds
+/// only the session's id of a member of that mob is refused for now: it is
+/// not told that no owner holds the session, which would let it attach the
+/// member's session by itself, past everything the mob's own wake refuses.
+/// Once the launch has served its mob, the mob's actor has published the
+/// session and answers for it itself.
+///
+/// The wake is asked again and again from before the launch begins until
+/// the launch has returned, on the launch's own thread, so every step of
+/// the launch that waits lets a wake through. Each answer is filed by a
+/// read made just before the wake was asked: whether an owner's entry named
+/// the session then (the mob's actor publishes it when it starts). The row
+/// judges the answers given while no entry named the session: no owner
+/// before the launch states anything, then the refusal for now, and from
+/// that first refusal on never "no owner" again. What the mob's actor
+/// answers once it has published the session is the mob's own and is
+/// printed, not judged.
+#[tokio::test]
+async fn a_wake_by_session_of_the_launchs_own_mob_is_refused_until_the_launch_served_it() {
+    use meerkat_core::session_owner_wake::{SessionOwnerWakeOutcome, SessionOwnerWakeRegistry};
+
+    let stored = StoredHost::new();
+    let launch_mob = stored.definition.id.clone();
+    let host = stored.launch().await;
+    let set = set_of(&host);
+    let desk = meerkat_mob::AgentIdentity::from("desk");
+    set.mob_spawn(
+        &launch_mob,
+        meerkat_mob::ProfileName::from("worker"),
+        desk.clone(),
+        Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+        None,
+        None,
+    )
+    .await
+    .expect("the launch's mob seats its desk");
+    let session = set
+        .handle_for(&launch_mob)
+        .await
+        .expect("the launch's mob")
+        .resolve_bridge_session_id(&desk)
+        .await
+        .expect("the desk has a session");
+    drop(set);
+    shut_down(&host, &[]).await;
+    drop(host);
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asked = session.clone();
+    let wakes = tokio::spawn({
+        let stop = Arc::clone(&stop);
+        async move {
+            let registry = SessionOwnerWakeRegistry::global();
+            // The answers to the wakes asked while no owner's entry named the
+            // session (before the launch's set answers, and in the window),
+            // and to the ones asked once the mob's actor had published the
+            // session. Each list keeps the changes only.
+            let mut unnamed: Vec<WakeAnswer> = Vec::new();
+            let mut named: Vec<WakeAnswer> = Vec::new();
+            loop {
+                let launched = stop.load(std::sync::atomic::Ordering::SeqCst);
+                let published = registry.owned(&asked);
+                let answer = match registry.wake(&asked).await {
+                    None | Some(Ok(SessionOwnerWakeOutcome::NotOwned)) => WakeAnswer::NoOwner,
+                    Some(Ok(SessionOwnerWakeOutcome::Ready)) => WakeAnswer::Ready,
+                    Some(Ok(other)) => WakeAnswer::Refused(format!("{other:?}")),
+                    Some(Err(meerkat_core::service::SessionError::Busy { .. })) => {
+                        WakeAnswer::RefusedForNow
+                    }
+                    Some(Err(error)) => WakeAnswer::Refused(error.to_string()),
+                };
+                let answers = if published { &mut named } else { &mut unnamed };
+                if answers.last() != Some(&answer) {
+                    answers.push(answer);
+                }
+                if launched {
+                    return (unnamed, named);
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    let relaunched = stored.launch().await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (unnamed, named) = tokio::time::timeout(SETTLES_WITHIN, wakes)
+        .await
+        .expect("the last wake is answered once the launch has returned")
+        .expect("the wakes");
+    eprintln!(
+        "wakes asked while no owner's entry named the session: {unnamed:?}; once the mob's \
+         actor had published it: {named:?}"
+    );
+
+    let first_refusal = unnamed
+        .iter()
+        .position(|answer| *answer == WakeAnswer::RefusedForNow);
+    assert!(
+        first_refusal.is_some(),
+        "between the launch's statement and its serve, a wake that finds no owner's entry is \
+         refused for now and not told that no owner holds the session: {unnamed:?} (once the \
+         actor had published the session: {named:?})"
+    );
+    assert!(
+        unnamed
+            .iter()
+            .take(first_refusal.unwrap_or_default())
+            .all(|answer| *answer == WakeAnswer::NoOwner),
+        "before the launch's set answers, no owner holds the session: {unnamed:?}"
+    );
+    // The window is closed whole: from the first refusal on, a wake that
+    // finds no owner's entry is refused for now, or answered by the mob
+    // itself when the wait ends while the wake is asked, and is never again
+    // told that no owner holds the session.
+    assert!(
+        !unnamed
+            .iter()
+            .skip(first_refusal.unwrap_or(unnamed.len()))
+            .any(|answer| *answer == WakeAnswer::NoOwner),
+        "from its first refusal on, a wake that finds no owner's entry is never again told \
+         that no owner holds the session: {unnamed:?}"
+    );
+    shut_down(&relaunched, &[]).await;
 }

@@ -157,7 +157,7 @@ struct GatewayRuntimeOptions {
     /// projection fail-closed. Mutually exclusive with `openai_live`.
     #[cfg(feature = "experimental-gpt-live")]
     experimental_live: Option<GatewayExperimentalLiveOption>,
-    /// Public OpenAI Live (`gpt-live-1`) registration. Independent from the
+    /// Public OpenAI Live (`gpt-live-1.1`) registration. Independent from the
     /// ordinary WebSocket live option so opting in does not mount an HTTP
     /// route. The host names the principal, realm, configured OpenAI API-key
     /// binding, and voice; absence keeps capability projection fail-closed.
@@ -340,9 +340,9 @@ struct GatewayExperimentalLiveOption {
     execution_profiles: Vec<GatewayExperimentalLiveExecutionProfile>,
 }
 
-/// `runtime_options.openai_live`: the public Live (`gpt-live-1`) host
+/// `runtime_options.openai_live`: the public Live (`gpt-live-1.1`) host
 /// registration. The execution identity is fixed by the gateway (provider
-/// OpenAI, model `gpt-live-1`, this configured binding); the host supplies
+/// OpenAI, model `gpt-live-1.1`, this configured binding); the host supplies
 /// only the principal, realm, binding, voice, and optional trusted session
 /// instructions. There is no factory identity, Gate0 qualification, or named
 /// execution profile catalogue on this path.
@@ -16662,6 +16662,15 @@ impl SessionAgentBuilder for StdioCallbackAgentBuilder {
     ) -> Result<(), SessionError> {
         self.inner
             .end_archived_session_background_work(session, deadline)
+            .await
+    }
+
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session: &meerkat_core::Session,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        self.inner
+            .archived_session_background_work_not_ended(session)
             .await
     }
 

@@ -3094,6 +3094,24 @@ pub trait MobSessionService:
     ///
     /// The mob's Resume and Reset call this to restore persistence.
     async fn rearm_all_checkpointers(&self) {}
+
+    /// The background work of the archived session `session_id` that has
+    /// not ended, each named by the id its own read takes (a background
+    /// shell job's job id).
+    ///
+    /// A member's retirement reads it once its session's archive is done,
+    /// to record in its journal row which of the member's background shell
+    /// jobs were still not ended. `None` says this service cannot say (the
+    /// default: a service without archived sessions or without such work, a
+    /// session it does not hold or that is not archived); `Some` of an empty
+    /// list says none is left. It reads and ends nothing.
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        let _ = session_id;
+        Ok(None)
+    }
 }
 
 /// Execute the one typed actor-materialization pipeline while the caller owns
@@ -4916,6 +4934,16 @@ where
         }
 
         <Self as SessionService>::archive(self, session_id).await
+    }
+
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        meerkat_session::PersistentSessionService::<B>::archived_session_background_work_not_ended(
+            self, session_id,
+        )
+        .await
     }
 
     #[cfg(feature = "runtime-adapter")]

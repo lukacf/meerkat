@@ -503,6 +503,72 @@ its window. A resume by name is accepted while the target still takes no
 delivery: the schedule is active again and each fire ends as the delivery
 says.
 
+A pause, a resume and a delete name no revision: they act on the schedule
+as it is, and so do the two calls for a target. A schedule write carries
+the state it was made from, and a store refuses it when another writer
+(another process on the same store, for one) committed in between. Such an
+operation has no state of the schedule to lose, so the refusal is not its
+answer: the operation reads the schedule again and is applied again, to the
+schedule the other writer left, and a resume plans its occurrences again
+from the store. An operation the other writer already made answers what it
+answers for that state: a pause of a schedule that writer paused answers
+the paused schedule, a delete of one it deleted the deleted schedule.
+
+An update is applied again in the same way, and its caller's precondition
+is kept. Each time, the update is applied to the schedule as it is then
+read, and an update that names a revision (`expected_revision`) is refused
+when the schedule no longer holds that revision. So an update that another
+writer overtook goes on when that writer moved no revision (it renamed or
+described the schedule, for one), and both changes stand. When that writer
+revised the schedule (another trigger, target or policy), an update that
+names the earlier revision answers the revision mismatch, as it does
+without a race, and writes nothing. An update that names no revision is
+applied to the schedule the other writer left, a revise included: the
+later writer's fields stand, as they do when the two calls arrive one
+after the other.
+
+Each of these operations is applied once and at most three more times. A
+refusal of the last one is the answer, and nothing of the operation is
+written: the store's concurrency refusal
+(`ScheduleStoreError::Concurrency` from `ScheduleService`). It takes
+another writer's commit between each of the four reads and its commit to
+get there; making the call again is safe. What a caller of a surface reads
+then:
+
+| Surface | Answer after the last refusal |
+|---------|-------------------------------|
+| REST, the `/schedules` routes | `409` with the code `CONFLICT` and the store's text |
+| JSON-RPC, the `schedule/*` methods other than `schedule/call` | the internal error (`-32603`) with the store's text |
+| The schedule tools (`meerkat_schedule_*`): an agent's tool call, `schedule/call` over JSON-RPC, `POST /schedule/call` over REST, the MCP server | the tools' internal error (code `-32000`; `500` over REST) with the store's text |
+
+JSON-RPC and the schedule tools have no conflict answer of REST's kind, so
+they answer as they did before.
+
+A refusal that no other writer caused is not taken this way, and the
+service tells the two apart by a read, not by the refusal's text: after a
+refusal it reads again what the operation was applied to, the schedule and,
+for an operation that plans (a resume, an update), the schedule's pending
+occurrences. Where either differs, another writer changed it, and the
+operation is applied again to what that writer left: another planner that
+planned the same due time first, for one, or a pending occurrence written
+for it straight through the store. Where both are as the operation read
+them, it was overtaken by nobody: the store refused the write for a reason
+of its own, and neither another attempt nor a repeat of the call can change
+that. The store's rule of one occurrence for one due time is such a reason,
+for the occurrences a resume or an update plans (it takes a revision that
+already holds an occurrence, no longer pending, for a due time after its
+planning cursor; the planner of this release writes a new occurrence only
+together with that cursor, so it leaves none, and whether a store written
+by an earlier release can hold one was not established). That refusal is
+answered at once, after the one commit, as the service's internal error
+(`ScheduleDomainError::Internal`) with its own wording and the store's
+reason: REST answers `500` `INTERNAL_ERROR`, JSON-RPC `-32603`, the
+schedule tools `-32000`. So `409` on REST says one thing only: another
+writer was faster every time, and the request can be made again. The
+driver's claim of a pending occurrence between an operation's read and its
+commit refuses nothing: the occurrence was read as pending, so its due time
+is not planned again.
+
 Occurrence phase is more detailed:
 
 - `pending`
@@ -523,6 +589,16 @@ back to the schedule, and the schedule's `superseded_ack_ids` lists the
 occurrences the latest revise or delete superseded; the next revise or delete
 replaces the list. A delivery that finishes after its occurrence was
 superseded is recorded on that occurrence and leaves the schedule as it is.
+
+The new revision's first plan starts one minute before the time it is made
+(the revise, or the resume of a schedule revised while paused). A due time at
+which an older revision already started a delivery is not planned again: it
+keeps its one occurrence, the older revision's, and its one delivery (the
+one exception, a delivery whose lease lapsed before the revise, is under
+[Executor Lease And Crash Recovery](#executor-lease-and-crash-recovery)). A due
+time whose older occurrence had no delivery started (pending, or claimed with
+no dispatch yet) is planned again under the new revision. A schedule that is
+due once and has fired plans nothing when it is revised.
 
 Use `schedule/occurrences` or `GET /schedules/{id}/occurrences` to inspect what actually fired and why.
 
@@ -617,6 +693,14 @@ ends `misfired`. When an earlier attempt did record its dispatch:
 - A crash before the dispatch start was recorded leaves no evidence, and the
   policy applies as before: keeping crash recovery then needs
   `catch_up_within` with a window longer than the lease.
+
+A revise does not carry that evidence to the new revision. An occurrence
+whose delivery started, whose lease then lapsed and which is pending again
+when the schedule is revised counts, for the revise, as one with no delivery
+started: it is superseded, and the new revision plans its due time as a new
+occurrence with a delivery identity of its own. A target that admitted the
+earlier attempt can then receive that due time a second time. This is the
+at-least-once rule of a lost lease, and a revise does not narrow it.
 
 With a runtime that keeps no store, an input that completed and was archived
 looks the same as one that was never admitted: a late redelivery with only a

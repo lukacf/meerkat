@@ -399,20 +399,26 @@ pub use meerkat_workgraph::{
     WorkExecutionBindingFilter, WorkExecutionBindingId, WorkExecutionBridge,
     WorkExecutionEvidenceKind, WorkExecutionEvidenceProjection, WorkExecutionLifecycleEffect,
     WorkExecutionLifecycleState, WorkExecutionMachine, WorkExecutionMachineState,
-    WorkExecutionObservation, WorkExecutionTarget, WorkExecutionTransition, WorkFinishByUpdate,
-    WorkGraphError, WorkGraphEvent, WorkGraphEventFilter, WorkGraphEventKind,
-    WorkGraphEventsResponse, WorkGraphFact, WorkGraphIdParams, WorkGraphItemsResponse,
-    WorkGraphMachine, WorkGraphMachineState, WorkGraphNamespaceRead, WorkGraphPublicErrorClass,
-    WorkGraphRestRoute, WorkGraphService, WorkGraphSnapshot, WorkGraphSnapshotFilter,
-    WorkGraphStore, WorkGraphStoreKind, WorkGraphToolCapability, WorkGraphToolContract,
-    WorkGraphToolError, WorkGraphToolErrorCode, WorkGraphToolSource, WorkGraphToolSurface,
-    WorkItem, WorkItemFilter, WorkItemId, WorkItemRef, WorkNamespace, WorkOwner, WorkOwnerKey,
-    WorkOwnerKind, WorkPriority, WorkStatus, handle_unscoped_workgraph_tools_call,
-    mob_agent_owner_id_parts, unscoped_workgraph_tools_list,
-    validate_workgraph_attention_projection_current, workgraph_attention_continuation_key,
-    workgraph_attention_projection_from_overlay, workgraph_attention_supersession_key,
-    workgraph_attention_turn_append, workgraph_platform_capability_manifest,
-    workgraph_rest_path_catalog, workgraph_rest_request_response_schema, workgraph_tools_list,
+    WorkExecutionObservation, WorkExecutionTarget, WorkExecutionTransition, WorkGraphError,
+    WorkGraphEvent, WorkGraphEventFilter, WorkGraphEventKind, WorkGraphEventsResponse,
+    WorkGraphFact, WorkGraphIdParams, WorkGraphItemsResponse, WorkGraphMachine,
+    WorkGraphMachineState, WorkGraphNamespaceRead, WorkGraphPublicErrorClass, WorkGraphRestRoute,
+    WorkGraphService, WorkGraphSnapshot, WorkGraphSnapshotFilter, WorkGraphStore,
+    WorkGraphStoreKind, WorkGraphToolCapability, WorkGraphToolContract, WorkGraphToolError,
+    WorkGraphToolErrorCode, WorkGraphToolSource, WorkGraphToolSurface, WorkItem, WorkItemFilter,
+    WorkItemId, WorkItemRef, WorkNamespace, WorkOwner, WorkOwnerKey, WorkOwnerKind, WorkPriority,
+    WorkStatus, handle_unscoped_workgraph_tools_call, mob_agent_owner_id_parts,
+    unscoped_workgraph_tools_list, validate_workgraph_attention_projection_current,
+    workgraph_attention_continuation_key, workgraph_attention_projection_from_overlay,
+    workgraph_attention_supersession_key, workgraph_attention_turn_append,
+    workgraph_platform_capability_manifest, workgraph_rest_path_catalog,
+    workgraph_rest_request_response_schema, workgraph_tools_list,
+};
+// A work item's targets, carried beside the released item and request types.
+pub use meerkat_workgraph::{
+    CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
+    UpdateWorkItemWithTargets, WorkFinishByUpdate, WorkGoalView, WorkGraphItemViewsResponse,
+    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
 };
 pub use meerkat_workgraph::{
     WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
@@ -440,6 +446,7 @@ pub mod controller_route;
 mod factory;
 #[cfg(not(target_arch = "wasm32"))]
 mod host_auth;
+mod kept_native_tools;
 #[cfg(not(target_arch = "wasm32"))]
 mod mcp_service_secrets;
 #[cfg(not(target_arch = "wasm32"))]

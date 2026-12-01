@@ -50,12 +50,11 @@ use meerkat::{
     AddEvidenceRequest, AttentionListRequest, AttentionPauseRequest, AttentionProjectionRequest,
     AttentionPruneRequest, AttentionReassignRequest, AttentionResumeRequest,
     BreakGlassAttentionReassignRequest, BreakGlassReleaseWorkItemRequest, ClaimWorkItemRequest,
-    CloseWorkItemRequest, CreateWorkItemRequest, GoalAttentionTarget, GoalConfirmRequest,
-    GoalCreateRequest, GoalRequestCloseRequest, GoalStatusRequest, LinkWorkItemsRequest,
-    PolicyEscalateRequest, ReadyWorkFilter, ReleaseWorkItemRequest, UpdateWorkItemRequest,
-    WorkAttentionBindingId, WorkGraphError, WorkGraphEventFilter, WorkGraphIdParams,
-    WorkGraphService, WorkGraphSnapshotFilter, WorkItemFilter, WorkItemId, WorkNamespace,
-    WorkOwnerKey, WorkStatus,
+    CloseWorkItemRequest, GoalAttentionTarget, GoalConfirmRequest, GoalRequestCloseRequest,
+    GoalStatusRequest, LinkWorkItemsRequest, PolicyEscalateRequest, ReadyWorkFilter,
+    ReleaseWorkItemRequest, WorkAttentionBindingId, WorkGraphError, WorkGraphEventFilter,
+    WorkGraphIdParams, WorkGraphService, WorkGraphSnapshotFilter, WorkItemFilter, WorkItemId,
+    WorkNamespace, WorkOwnerKey, WorkStatus,
 };
 use serde_json::Map;
 
@@ -213,6 +212,33 @@ fn workgraph_error_to_rpc(error: WorkGraphError) -> JsonRpcError {
 
 fn to_result_value<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
+}
+
+/// The answer of a verb that returns its item: the item with its targets
+/// beside its released members, as every item is answered.
+async fn item_answer(
+    service: &WorkGraphService,
+    item: meerkat::WorkItem,
+) -> Result<Value, JsonRpcError> {
+    let item = service
+        .item_view(item)
+        .await
+        .map_err(workgraph_error_to_rpc)?;
+    Ok(serde_json::json!({ "item": item }))
+}
+
+/// The answer of a goal verb: the goal's item, with its targets, and its
+/// attention binding.
+async fn goal_answer(
+    service: &WorkGraphService,
+    item: meerkat::WorkItem,
+    attention: meerkat::WorkAttentionBinding,
+) -> Result<Value, JsonRpcError> {
+    let goal = service
+        .goal_view(item, attention)
+        .await
+        .map_err(workgraph_error_to_rpc)?;
+    Ok(to_result_value(&goal))
 }
 
 /// Clone the request params as an object map. `null`/absent params are an
@@ -749,7 +775,7 @@ pub(crate) async fn handle_workgraph_method(
         "meta/workgraph/snapshot" => {
             let filter: WorkGraphSnapshotFilter = parse_request(object)?;
             let snapshot = service
-                .snapshot(filter)
+                .snapshot_views(filter)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&snapshot))
@@ -757,7 +783,7 @@ pub(crate) async fn handle_workgraph_method(
         "meta/workgraph/list" => {
             let filter: WorkItemFilter = parse_request(object)?;
             let page = service
-                .list_page(filter)
+                .list_page_views(filter)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&page))
@@ -768,12 +794,12 @@ pub(crate) async fn handle_workgraph_method(
                 .get(None, request.namespace, request.id)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(serde_json::json!({ "item": item }))
+            item_answer(service, item).await
         }
         "meta/workgraph/ready" => {
             let filter: ReadyWorkFilter = parse_request(object)?;
             let page = service
-                .ready_page(filter)
+                .ready_page_views(filter)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&page))
@@ -820,23 +846,27 @@ pub(crate) async fn handle_workgraph_method(
         "meta/workgraph/goal/status" => {
             let request: GoalStatusRequest = parse_request(object)?;
             let result = service
-                .goal_status(request)
+                .goal_status_view(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&result))
         }
         "meta/workgraph/create" => {
-            let request: CreateWorkItemRequest = parse_request(object)?;
+            // The released request and, beside it in the same params, the
+            // targets the new item starts with.
+            let create: meerkat::CreateWorkItemWithTargets = parse_request(object)?;
             let item = service
-                .create(request)
+                .create_with_targets(create.request, create.targets)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(serde_json::json!({ "item": item }))
         }
         "meta/workgraph/update" => {
-            let request: UpdateWorkItemRequest = parse_request(object)?;
+            // The released request and, beside it in the same params, what
+            // the update does to the item's targets.
+            let update: meerkat::UpdateWorkItemWithTargets = parse_request(object)?;
             let item = service
-                .update(request)
+                .update_with_targets(update.request, update.targets)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(serde_json::json!({ "item": item }))
@@ -878,7 +908,7 @@ pub(crate) async fn handle_workgraph_method(
                 .claim(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(serde_json::json!({ "item": item }))
+            item_answer(service, item).await
         }
         "meta/workgraph/release" => {
             let request: ReleaseWorkItemRequest = parse_request(object)?;
@@ -917,7 +947,7 @@ pub(crate) async fn handle_workgraph_method(
                 }
             }
             .map_err(workgraph_error_to_rpc)?;
-            Ok(serde_json::json!({ "item": item }))
+            item_answer(service, item).await
         }
         "meta/workgraph/close" => {
             let request: CloseWorkItemRequest = parse_request(object)?;
@@ -933,7 +963,7 @@ pub(crate) async fn handle_workgraph_method(
                 .close(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(serde_json::json!({ "item": item }))
+            item_answer(service, item).await
         }
         "meta/workgraph/block" => {
             #[derive(serde::Deserialize)]
@@ -953,7 +983,7 @@ pub(crate) async fn handle_workgraph_method(
                 )
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(serde_json::json!({ "item": item }))
+            item_answer(service, item).await
         }
         "meta/workgraph/link" => {
             let request: LinkWorkItemsRequest = parse_request(object)?;
@@ -969,7 +999,7 @@ pub(crate) async fn handle_workgraph_method(
                 .add_evidence(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(serde_json::json!({ "item": item }))
+            item_answer(service, item).await
         }
         "meta/workgraph/policy/escalate" => {
             reject_non_default_namespace(service, &object)?;
@@ -1006,7 +1036,7 @@ pub(crate) async fn handle_workgraph_method(
                 })
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(serde_json::json!({ "item": item }))
+            item_answer(service, item).await
         }
         "meta/workgraph/goal/create" => {
             reject_non_default_namespace(service, &object)?;
@@ -1024,7 +1054,11 @@ pub(crate) async fn handle_workgraph_method(
             crate::workgraph_realm::refuse_foreign_mob_target(&target, service)
                 .map_err(workgraph_error_to_rpc)?;
             object.insert("target".to_string(), to_result_value(&target));
-            let request: GoalCreateRequest = parse_request(object)?;
+            // The released request and, beside it in the same params, the
+            // targets the goal's item starts with.
+            let meerkat::GoalCreateWithTargets {
+                request, targets, ..
+            } = parse_request(object)?;
             refuse_hidden_supervisor(&surface, mob_id, admission, &request.completion_policy)
                 .await?;
             let _permit = admission.acquire().await.map_err(admission_error_to_rpc)?;
@@ -1039,7 +1073,7 @@ pub(crate) async fn handle_workgraph_method(
                 .await
                 .map_err(admission_error_to_rpc)?;
             let result = service
-                .create_goal(request)
+                .create_goal_with_targets(request, targets)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&result))
@@ -1096,7 +1130,7 @@ pub(crate) async fn handle_workgraph_method(
                 .goal_confirm(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(to_result_value(&result))
+            goal_answer(service, result.item, result.attention).await
         }
         "meta/workgraph/goal/request_close" => {
             let request: GoalRequestCloseRequest = parse_request(object)?;
@@ -1104,7 +1138,7 @@ pub(crate) async fn handle_workgraph_method(
                 .goal_request_close(request)
                 .await
                 .map_err(workgraph_error_to_rpc)?;
-            Ok(to_result_value(&result))
+            goal_answer(service, result.item, result.attention).await
         }
         "meta/workgraph/attention/pause" => {
             reject_non_default_namespace(service, &object)?;
@@ -1627,7 +1661,6 @@ mod tests {
                 priority: Default::default(),
                 labels: Default::default(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -1660,7 +1693,6 @@ mod tests {
                 completion_policy: None,
                 labels: None,
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),

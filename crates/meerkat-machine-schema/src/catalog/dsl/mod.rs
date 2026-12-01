@@ -3646,6 +3646,10 @@ runtime_internal_inputs!(
         PeerEndAnswerClaimed,
         PeerMessageInputSettled,
         PeerMarkedInputSessionEnded,
+        // A failed live-context bootstrap forgoes its reserved history
+        // prefix: the channel's context drain applies it before the rows
+        // queued during the call. No caller can ask for it.
+        ForgoLiveContextBootstrap,
     ]
 );
 

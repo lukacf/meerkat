@@ -26,6 +26,7 @@ import {
   DeferredSession,
   liveWebrtcMediaConstraints,
   parseWorkItem,
+  parseWorkItemView,
 } from "../dist/index.js";
 
 /**
@@ -1977,14 +1978,27 @@ describe("WorkGraph parsers", () => {
     evidence_refs: [{ kind: "message_draft", id: "draft-1" }],
   };
 
-  it("retains finish_by independently of legacy activation and accepts older rows", () => {
+  it("a view retains finish_by independently of legacy activation and accepts older rows", () => {
     const target = "2030-01-02T03:04:05Z";
-    const item = parseWorkItem({ ...claimedItem, due_at: timestamp, finish_by: target });
+    const item = parseWorkItemView({ ...claimedItem, due_at: timestamp, finish_by: target });
     assert.equal(item.finish_by, target);
     assert.equal(item.due_at, timestamp);
-    assert.equal(parseWorkItem(claimedItem).finish_by, undefined);
-    assert.equal(parseWorkItem({ ...claimedItem, finish_by: null }).finish_by, undefined);
-    assert.throws(() => parseWorkItem({ ...claimedItem, finish_by: 42 }));
+    assert.equal(parseWorkItemView(claimedItem).finish_by, undefined);
+    assert.equal(parseWorkItemView({ ...claimedItem, finish_by: null }).finish_by, undefined);
+    assert.throws(() => parseWorkItemView({ ...claimedItem, finish_by: 42 }));
+    // A view holds every member of the released item, and the target.
+    const { finish_by: _target, ...released } = item;
+    assert.deepEqual(released, parseWorkItem({ ...claimedItem, due_at: timestamp }));
+  });
+
+  it("the released item reader reads an answer that carries finish_by and loses nothing else", () => {
+    // `WorkItem` is the type of the last release: it has no finish_by. A
+    // client that reads an answer of this release through it reads past the
+    // target and keeps every member it knows.
+    const answer = { ...claimedItem, due_at: timestamp, finish_by: "2030-01-02T03:04:05Z" };
+    const item = parseWorkItem(answer);
+    assert.equal("finish_by" in item, false);
+    assert.deepEqual(item, parseWorkItem({ ...claimedItem, due_at: timestamp }));
   });
 
   it("parses typed owners and claims", () => {

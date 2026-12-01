@@ -272,6 +272,14 @@ impl Envelope {
     }
 
     /// Verify the signature using the sender's public key.
+    ///
+    /// This checks an envelope whose signed kind holds only the members the
+    /// typed kind names: the signed bytes are rebuilt from the typed value.
+    /// An envelope whose kind was signed with a further entry (the delivery
+    /// marks of a peer message, the marks an acknowledgement names as taken)
+    /// answers `false` here, as it does for every entry the typed kind does
+    /// not name. A received frame is checked as received, by
+    /// `EnvelopeFrame::verify_signature`, which covers every entry.
     pub fn verify(&self) -> bool {
         let bytes = self.signable_bytes();
         if bytes.is_empty() {

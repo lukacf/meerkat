@@ -2525,18 +2525,28 @@ fn image_turn() -> ContentInput {
 /// A runtime over the self-hosted host config, with a member-only worker of
 /// each model: `seeing-worker` and `blind-worker`.
 async fn self_hosted_vision_workers(state: &std::path::Path) -> UnifiedRuntime {
+    self_hosted_vision_workers_with(state, None).await
+}
+
+/// [`self_hosted_vision_workers`], with a control listener on a loopback
+/// port that admits the callers of `grants` when given.
+async fn self_hosted_vision_workers_with(
+    state: &std::path::Path,
+    grants: Option<crate::runtime::cross_mob_control::ControlGrantTable>,
+) -> UnifiedRuntime {
     let mob_id = format!("self-hosted-vision-{}", uuid::Uuid::new_v4());
-    let unified = Box::pin(
-        UnifiedRuntimeBuilder::default()
-            .definition(self_hosted_vision_definition(&mob_id))
-            .meerkat_config(self_hosted_vision_config(&mob_id))
-            .persistent_state(state)
-            .comms(true)
-            .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
-            .build(),
-    )
-    .await
-    .unwrap();
+    let mut builder = UnifiedRuntimeBuilder::default()
+        .definition(self_hosted_vision_definition(&mob_id))
+        .meerkat_config(self_hosted_vision_config(&mob_id))
+        .persistent_state(state)
+        .comms(true)
+        .default_llm_client(Arc::new(meerkat_client::TestClient::default()));
+    if let Some(grants) = grants {
+        builder = builder
+            .control_listen("tcp://127.0.0.1:0")
+            .control_grants(grants);
+    }
+    let unified = Box::pin(builder.build()).await.unwrap();
     for (profile, member) in [("seeing", "seeing-worker"), ("blind", "blind-worker")] {
         unified
             .mob_handle()
@@ -2766,4 +2776,1005 @@ async fn a_self_hosted_vision_model_takes_an_image_through_meta_send_message() {
     let stopped = unified.mob_handle().stop().await;
     unified.mob_runtime().stop_runtime_delivery();
     stopped.unwrap();
+}
+
+/// `meta/cross_mob/send` to a member of another mob of the same process
+/// checks images as `meta/send_message` to that member does: the worker
+/// whose model takes no image is refused the image turn, with the direct
+/// send's words, and the `vision = true` worker takes it. A text turn to
+/// the worker that takes no image is taken as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_mob_send_checks_images_as_a_direct_send_to_the_member_does() {
+    let sender_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let receiver_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let mut sender = self_hosted_vision_workers(sender_state.path()).await;
+    let mut receiver = self_hosted_vision_workers(receiver_state.path()).await;
+    let (sender_mob, receiver_mob) = (sender.mob_id(), receiver.mob_id());
+    let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+        "[mobs]\n\"{sender_mob}\" = \"inproc\"\n\"{receiver_mob}\" = \"inproc\""
+    ))
+    .unwrap();
+    sender.set_contact_directory(directory.clone());
+    receiver.set_contact_directory(directory);
+    sender.register_peer_runtime(&receiver).await;
+    let send_content = |member_id: &str, content: ContentInput| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "meta/cross_mob/send",
+            "params": {
+                "from_member_id": "seeing-worker",
+                "remote_member_id": member_id,
+                "remote_mob_id": receiver_mob,
+                "content": serde_json::to_value(content).unwrap(),
+            },
+        })
+        .to_string()
+    };
+    let send = |member_id: &str| send_content(member_id, image_turn());
+
+    let text: serde_json::Value = serde_json::from_str(
+        &crate::rpc::handle_unified_rpc_json(
+            &sender,
+            &send_content(
+                "blind-worker",
+                ContentInput::Text("status: green".to_string()),
+            ),
+            WAIT,
+            None,
+            None,
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(
+        text["error"].is_null() && text["result"]["accepted"] == json!(true),
+        "a text turn to a member whose model takes no image is taken: {text:#}"
+    );
+    let blind: serde_json::Value = serde_json::from_str(
+        &crate::rpc::handle_unified_rpc_json(&sender, &send("blind-worker"), WAIT, None, None)
+            .await,
+    )
+    .unwrap();
+    let seeing: serde_json::Value = serde_json::from_str(
+        &crate::rpc::handle_unified_rpc_json(&sender, &send("seeing-worker"), WAIT, None, None)
+            .await,
+    )
+    .unwrap();
+    assert!(
+        blind["error"]["message"].as_str().is_some_and(
+            |message| message.contains("target member model cannot accept image input")
+        ),
+        "a member whose model takes no image is refused it across mobs too: {blind:#}"
+    );
+    assert!(
+        seeing["error"].is_null() && seeing["result"]["accepted"] == json!(true),
+        "a vision = true self-hosted model takes the image across mobs: {seeing:#}"
+    );
+    for unified in [sender, receiver] {
+        let stopped = unified.mob_handle().stop().await;
+        unified.mob_runtime().stop_runtime_delivery();
+        stopped.unwrap();
+    }
+}
+
+/// A `meta/cross_mob/send` the send refuses for its sending member answers
+/// that refusal and nothing about the remote member: the sender is judged
+/// first, so the answer is the same bytes whether the request holds an
+/// image the remote member's model cannot take, or text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_mob_send_refused_for_its_sender_says_nothing_of_the_remote_member() {
+    let sender_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let receiver_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let mut sender = self_hosted_vision_workers(sender_state.path()).await;
+    let mut receiver = self_hosted_vision_workers(receiver_state.path()).await;
+    let (sender_mob, receiver_mob) = (sender.mob_id(), receiver.mob_id());
+    let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+        "[mobs]\n\"{sender_mob}\" = \"inproc\"\n\"{receiver_mob}\" = \"inproc\""
+    ))
+    .unwrap();
+    sender.set_contact_directory(directory.clone());
+    receiver.set_contact_directory(directory);
+    sender.register_peer_runtime(&receiver).await;
+    // A generated alias names a durable identity's incarnation; this mob
+    // has no identity runtime to judge one, so the send refuses the sender.
+    let send = |content: ContentInput| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "meta/cross_mob/send",
+            "params": {
+                "from_member_id": "rt:ghost:1",
+                "remote_member_id": "blind-worker",
+                "remote_mob_id": receiver_mob,
+                "content": serde_json::to_value(content).unwrap(),
+            },
+        })
+        .to_string()
+    };
+
+    let with_text = crate::rpc::handle_unified_rpc_json(
+        &sender,
+        &send(ContentInput::Text("status: green".to_string())),
+        WAIT,
+        None,
+        None,
+    )
+    .await;
+    let with_image =
+        crate::rpc::handle_unified_rpc_json(&sender, &send(image_turn()), WAIT, None, None).await;
+    let refusal: serde_json::Value = serde_json::from_str(&with_text).unwrap();
+    assert!(
+        refusal["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("rt:ghost:1")),
+        "the send refuses a sender it cannot judge: {refusal:#}"
+    );
+    assert_eq!(
+        with_image, with_text,
+        "a refused sender reads the same bytes with and without an image"
+    );
+    for unified in [sender, receiver] {
+        let stopped = unified.mob_handle().stop().await;
+        unified.mob_runtime().stop_runtime_delivery();
+        stopped.unwrap();
+    }
+}
+
+/// A caller a control listener admits for `members`, and the grants that
+/// admit it.
+fn granted_caller(
+    members: &[&str],
+) -> (
+    Arc<crate::GatewayPeerKeys>,
+    crate::runtime::cross_mob_control::ControlGrantTable,
+) {
+    use crate::runtime::cross_mob_control::{
+        ControlGrant, ControlGrantTable, ControlMemberScope, ControlVerb,
+    };
+    let caller = Arc::new(crate::GatewayPeerKeys::ephemeral());
+    let mut grants = ControlGrantTable::new();
+    grants.insert(
+        caller.pubkey_bytes(),
+        ControlGrant::new(
+            "peer-gateway",
+            ControlVerb::member_plane(),
+            ControlMemberScope::members(members.iter().copied()),
+        ),
+    );
+    (caller, grants)
+}
+
+/// The control channel of `receiver`'s listener as `caller` dials it, with
+/// the gateway's key pinned.
+fn control_channel_to(
+    receiver: &mut UnifiedRuntime,
+    caller: Arc<crate::GatewayPeerKeys>,
+) -> crate::runtime::cross_mob_remote::RemoteMobProxy {
+    let server_keys = crate::GatewayPeerKeys::ephemeral();
+    receiver.set_gateway_peer_keys(server_keys.clone());
+    let address = receiver
+        .control_listener_advertised_address()
+        .expect("listener bound");
+    let entry = crate::contact_directory::ContactEntry {
+        mob_id: receiver.mob_id(),
+        transport: crate::contact_directory::MobTransport::Tcp(
+            address
+                .strip_prefix("tcp://")
+                .expect("tcp listener address")
+                .to_string(),
+        ),
+        pubkey: Some(server_keys.pubkey_bytes()),
+        require_signed_control: Some(true),
+    };
+    crate::runtime::cross_mob_remote::RemoteMobProxy::from_entry_with_caller(&entry, Some(caller))
+        .expect("valid contact")
+        .expect("tcp proxy")
+}
+
+/// A peer gateway's `Inject` to a member that is no durable identity checks
+/// images as a direct send to that member does: the worker whose model
+/// takes no image is refused the image turn, in the direct send's words,
+/// the `vision = true` worker takes it, and a text turn to the worker that
+/// takes no image is taken as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_gateways_inject_checks_images_as_a_direct_send_to_the_member_does() {
+    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let (caller, grants) = granted_caller(&["blind-worker", "seeing-worker"]);
+    let mut receiver = self_hosted_vision_workers_with(state.path(), Some(grants)).await;
+    let channel = control_channel_to(&mut receiver, caller);
+    let image = serde_json::to_value(image_turn()).unwrap();
+    let text = serde_json::to_value(ContentInput::Text("status: green".to_string())).unwrap();
+
+    let taken = channel.inject_message("blind-worker", text).await;
+    assert!(
+        taken.is_ok(),
+        "a text turn to a member whose model takes no image is taken: {taken:?}"
+    );
+    let blind = channel.inject_message("blind-worker", image.clone()).await;
+    assert!(
+        blind.as_ref().is_err_and(|refusal| {
+            let refusal = format!("{refusal:?}");
+            refusal.contains("mob_error")
+                && refusal.contains("target member model cannot accept image input")
+        }),
+        "a member whose model takes no image is refused it by a peer gateway too: {blind:?}"
+    );
+    let seeing = channel.inject_message("seeing-worker", image).await;
+    assert!(
+        seeing.is_ok(),
+        "a vision = true self-hosted model takes the image from a peer gateway: {seeing:?}"
+    );
+    let stopped = receiver.mob_handle().stop().await;
+    receiver.mob_runtime().stop_runtime_delivery();
+    stopped.unwrap();
+}
+
+/// A runtime with one turn-driven member, `desk`, whose model requests
+/// `client` records.
+async fn report_desk(state: &std::path::Path, client: RecordingClient) -> UnifiedRuntime {
+    report_desk_built(state, client, DeskBuild::default()).await
+}
+
+/// [`report_desk`], with a control listener on a loopback port that admits
+/// the callers of `grants` when given.
+async fn report_desk_with(
+    state: &std::path::Path,
+    client: RecordingClient,
+    grants: Option<crate::runtime::cross_mob_control::ControlGrantTable>,
+) -> UnifiedRuntime {
+    report_desk_built(
+        state,
+        client,
+        DeskBuild {
+            grants,
+            ..DeskBuild::default()
+        },
+    )
+    .await
+}
+
+/// How a report desk is built.
+#[derive(Default)]
+struct DeskBuild {
+    /// A control listener on a loopback port that admits these callers.
+    grants: Option<crate::runtime::cross_mob_control::ControlGrantTable>,
+    /// A contact directory handed to the builder.
+    contacts: Option<crate::contact_directory::ContactDirectory>,
+    /// The desk runs as an autonomous host, which takes no injected
+    /// context; turn-driven otherwise.
+    autonomous: bool,
+    /// The desk is a durable identity of an identity runtime the builder
+    /// installs, not a spawned member.
+    identity: bool,
+}
+
+/// The roster of an identity-first report desk: the one identity `desk`.
+struct DeskIdentity;
+
+#[async_trait::async_trait]
+impl crate::identity_first::contracts::RosterProvider for DeskIdentity {
+    async fn roster(
+        &self,
+        _context: &crate::identity_first::RosterContext,
+    ) -> Result<Vec<DurableAgentSpec>, crate::identity_first::RosterError> {
+        Ok(vec![DurableAgentSpec {
+            identity: AgentIdentity::parse("desk").unwrap(),
+            profile: "desk".into(),
+            addressability: AgentAddressability::Addressable,
+            display_name: None,
+            labels: BTreeMap::new(),
+            context: None,
+            additional_instructions: Vec::new(),
+            initial_message: None,
+            runtime_mode_override: None,
+            backend: None,
+            binding: None,
+            placement: None,
+        }])
+    }
+}
+
+/// A runtime with one member, `desk`, whose model requests `client`
+/// records, built as `build` says.
+async fn report_desk_built(
+    state: &std::path::Path,
+    client: RecordingClient,
+    build: DeskBuild,
+) -> UnifiedRuntime {
+    let mode = if build.autonomous {
+        "autonomous_host"
+    } else {
+        "turn_driven"
+    };
+    let mut builder = UnifiedRuntimeBuilder::default()
+        .definition(
+            MobDefinition::from_toml(&format!(
+                r#"
+[mob]
+id = "report-desk-{}"
+[profiles.desk]
+model = "gpt-5.5"
+external_addressable = true
+runtime_mode = "{mode}"
+[profiles.desk.tools]
+comms = true
+"#,
+                uuid::Uuid::new_v4()
+            ))
+            .unwrap(),
+        )
+        .persistent_state(state)
+        .comms(true)
+        .default_llm_client(Arc::new(client));
+    if let Some(grants) = build.grants {
+        builder = builder
+            .control_listen("tcp://127.0.0.1:0")
+            .control_grants(grants);
+    }
+    if let Some(contacts) = build.contacts {
+        builder = builder.contact_directory(contacts);
+    }
+    if build.identity {
+        builder = builder
+            .continuity_from_state_dir(state)
+            .await
+            .unwrap()
+            .roster_provider(Arc::new(DeskIdentity))
+            .identity_runtime_instance_id("report-desk");
+    }
+    let unified = Box::pin(builder.build()).await.unwrap();
+    if !build.identity {
+        unified
+            .mob_handle()
+            .spawn_spec(meerkat_mob::SpawnMemberSpec::from_wire(
+                "desk".to_string(),
+                "desk".to_string(),
+                None,
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+    }
+    unified
+}
+
+/// The model request `client` records after its first `after` requests.
+/// The report events the desk's merged events hold, read once `owed` of
+/// them are there. The host publishes the event after the delivery and the
+/// member event forwarder carries it to the drain, so the row waits for the
+/// fact, bounded, and judges what it then reads.
+async fn report_received_events(desk: &UnifiedRuntime, owed: usize) -> Vec<serde_json::Value> {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        desk.drain_mob_agent_events().await.unwrap();
+        let events: Vec<serde_json::Value> = desk
+            .module_events()
+            .await
+            .into_iter()
+            .filter(|envelope| {
+                matches!(
+                    &envelope.event,
+                    crate::types::UnifiedEvent::Agent { event_type, .. }
+                        if event_type == "cross_mob_report_received"
+                )
+            })
+            .map(|envelope| serde_json::to_value(&envelope.event).unwrap())
+            .collect();
+        if events.len() >= owed || tokio::time::Instant::now() >= deadline {
+            return events;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn request_after(client: &RecordingClient, after: usize) -> LlmRequest {
+    let mut seen = client.seen.subscribe();
+    tokio::time::timeout(WAIT, seen.wait_for(|count| *count > after))
+        .await
+        .expect("the delivery reached the member's model")
+        .expect("the client is alive");
+    client.requests.lock().unwrap()[after].clone()
+}
+
+/// How many messages of `request`, of any kind, hold `text` as it was
+/// sent.
+fn messages_holding(request: &LlmRequest, text: &str) -> usize {
+    request
+        .messages
+        .iter()
+        .filter(|message| serde_json::to_string(message).unwrap().contains(text))
+        .count()
+}
+
+/// The first request `client` was sent whose messages hold `text`, waited
+/// for: a member that runs autonomously takes a delivery in a turn of its
+/// own choosing, behind whatever it is doing.
+async fn request_holding(client: &RecordingClient, text: &str) -> LlmRequest {
+    let mut seen = client.seen.subscribe();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let found = {
+                let requests = client.requests.lock().unwrap();
+                requests
+                    .iter()
+                    .find(|request| messages_holding(request, text) > 0)
+                    .cloned()
+            };
+            if let Some(request) = found {
+                return request;
+            }
+            seen.changed().await.expect("the client is alive");
+        }
+    })
+    .await
+    .expect("the delivery reached the member's model")
+}
+
+/// The user messages of `request` in order: whether each is injected
+/// context, and its text.
+fn user_rows(request: &LlmRequest) -> Vec<(bool, String)> {
+    request
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(user) => Some((
+                user.transcript_role == TranscriptUserRole::InjectedContext,
+                user.text_content(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The last two user messages of `request`: whether each is injected
+/// context, and its text.
+fn last_two_user_rows(request: &LlmRequest) -> Vec<(bool, String)> {
+    let rows = user_rows(request);
+    rows[rows.len().saturating_sub(2)..].to_vec()
+}
+
+/// A message one mob sends a member of another reaches that member's model
+/// behind a host row that says it is a report from another mob, in a
+/// transcript role no sender's content takes, and every reader of the
+/// member's events gets one event with the source's kind. Neither names the
+/// sending mob: sent by one mob or by another, the row and the event are
+/// the same bytes, and a request that claims a mob in its parameters
+/// changes neither. The sender's answer is what it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_from_another_mob_names_its_source_kind_and_no_mob() {
+    const REPORT: &str = "status: green";
+    let states: Vec<tempfile::TempDir> = (0..3)
+        .map(|_| tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap())
+        .collect();
+    let client = RecordingClient::new();
+    let mut desk = report_desk(states[0].path(), client.clone()).await;
+    let mut alpha = self_hosted_vision_workers(states[1].path()).await;
+    let mut beta = self_hosted_vision_workers(states[2].path()).await;
+    let (desk_mob, alpha_mob, beta_mob) = (desk.mob_id(), alpha.mob_id(), beta.mob_id());
+    let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+        "[mobs]\n\"{desk_mob}\" = \"inproc\"\n\"{alpha_mob}\" = \"inproc\"\n\"{beta_mob}\" = \"inproc\""
+    ))
+    .unwrap();
+    for runtime in [&mut desk, &mut alpha, &mut beta] {
+        runtime.set_contact_directory(directory.clone());
+    }
+    alpha.register_peer_runtime(&desk).await;
+    beta.register_peer_runtime(&desk).await;
+    let report = |claims: serde_json::Value| {
+        let mut params = json!({
+            "from_member_id": "seeing-worker",
+            "remote_member_id": "desk",
+            "remote_mob_id": desk_mob,
+            "content": serde_json::to_value(ContentInput::Text(REPORT.to_string())).unwrap(),
+        });
+        for (key, value) in claims.as_object().into_iter().flatten() {
+            params[key.as_str()] = value.clone();
+        }
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "meta/cross_mob/send", "params": params })
+            .to_string()
+    };
+    let scenes = [
+        ("sent by the first mob", &alpha, json!({})),
+        ("sent by the second mob", &beta, json!({})),
+        (
+            "sent by the first mob, claiming the second in its parameters",
+            &alpha,
+            json!({
+                "source_mob_id": beta_mob,
+                "from_mob_id": beta_mob,
+                "source": { "kind": "mob", "mob_id": beta_mob },
+            }),
+        ),
+    ];
+
+    for (scene, sender, claims) in &scenes {
+        let before = client.requests.lock().unwrap().len();
+        let answer: serde_json::Value = serde_json::from_str(
+            &crate::rpc::handle_unified_rpc_json(sender, &report(claims.clone()), WAIT, None, None)
+                .await,
+        )
+        .unwrap();
+        assert!(answer["error"].is_null(), "{scene}: {answer:#}");
+        let mut answered: Vec<&str> = answer["result"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        answered.sort_unstable();
+        assert_eq!(
+            answered,
+            [
+                "accepted",
+                "from_member_id",
+                "remote_member_id",
+                "remote_mob_id",
+                "session_id"
+            ],
+            "{scene}: the sender's answer is what it was: {answer:#}"
+        );
+        let request = request_after(&client, before).await;
+        assert_eq!(
+            last_two_user_rows(&request),
+            [
+                (true, "Report from another mob".to_string()),
+                (false, REPORT.to_string())
+            ],
+            "{scene}: the member's model reads the host row right before the report"
+        );
+    }
+
+    let events: Vec<String> = report_received_events(&desk, scenes.len())
+        .await
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect();
+    assert_eq!(
+        events.len(),
+        scenes.len(),
+        "one event for each report: {events:#?}"
+    );
+    let event: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(
+        event["payload"],
+        json!({ "type": "cross_mob_report_received", "source": { "kind": "mob" } }),
+        "{event:#}"
+    );
+    for (later, (scene, _, _)) in events.iter().zip(&scenes) {
+        assert_eq!(
+            later, &events[0],
+            "{scene}: the event is the same bytes whichever mob sent"
+        );
+        assert!(
+            !later.contains(alpha_mob.as_str()) && !later.contains(beta_mob.as_str()),
+            "{scene}: the event names no sending mob: {later}"
+        );
+    }
+    for unified in [desk, alpha, beta] {
+        let stopped = unified.mob_handle().stop().await;
+        unified.mob_runtime().stop_runtime_delivery();
+        stopped.unwrap();
+    }
+}
+
+/// The source of a peer gateway's delivery is established from the
+/// receiving host's own contact directory and the key the caller's request
+/// verified under: a mob when exactly one contact pins that key, whichever
+/// mob the contact names, and unknown with its cause when no contact pins
+/// it or more than one does. The member's model reads the host row for it,
+/// the event carries the kind and the cause, and the caller's answer is the
+/// same bytes whether or not a contact pins its key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_through_a_peer_gateway_names_its_source_kind_by_the_hosts_contacts() {
+    const REPORT: &str = "status: green";
+    let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let client = RecordingClient::new();
+    let (caller, grants) = granted_caller(&["desk"]);
+    let key = caller.pubkey_b64();
+    let other_key = crate::GatewayPeerKeys::ephemeral().pubkey_b64();
+    let mut desk = report_desk_with(state.path(), client.clone(), Some(grants)).await;
+    let channel = control_channel_to(&mut desk, caller);
+    let contact = |mob: &str, key: &str| {
+        format!("\"{mob}\" = {{ transport = \"tcp://127.0.0.1:1\", pubkey = \"{key}\" }}\n")
+    };
+    let scenes = [
+        (
+            "one contact pins the caller's key",
+            contact("first-mob", &key),
+            "Report from another mob",
+            json!({ "kind": "mob" }),
+        ),
+        (
+            "one contact of another name pins the caller's key",
+            contact("second-mob", &key),
+            "Report from another mob",
+            json!({ "kind": "mob" }),
+        ),
+        (
+            "no contact pins the caller's key",
+            contact("first-mob", &other_key),
+            "Report from an unverified source",
+            json!({ "kind": "unknown", "cause": "key_not_pinned" }),
+        ),
+        (
+            "two contacts pin the caller's key",
+            format!(
+                "{}{}",
+                contact("first-mob", &key),
+                contact("second-mob", &key)
+            ),
+            "Report from an unverified source",
+            json!({ "kind": "unknown", "cause": "key_pinned_by_many_contacts" }),
+        ),
+        (
+            "the one contact that pins the caller's key names no mob",
+            contact(" ", &key),
+            "Report from an unverified source",
+            json!({ "kind": "unknown", "cause": "contact_names_no_mob" }),
+        ),
+    ];
+
+    let mut answers = Vec::new();
+    for (scene, contacts, row, _) in &scenes {
+        desk.set_contact_directory(
+            crate::contact_directory::ContactDirectory::from_toml(&format!("[mobs]\n{contacts}"))
+                .unwrap(),
+        );
+        let before = client.requests.lock().unwrap().len();
+        let answer = channel
+            .inject_message(
+                "desk",
+                serde_json::to_value(ContentInput::Text(REPORT.to_string())).unwrap(),
+            )
+            .await;
+        assert!(
+            answer.is_ok(),
+            "{scene}: the report is delivered: {answer:?}"
+        );
+        answers.push(format!("{answer:?}"));
+        let request = request_after(&client, before).await;
+        assert_eq!(
+            last_two_user_rows(&request),
+            [(true, (*row).to_string()), (false, REPORT.to_string())],
+            "{scene}: the member's model reads the host row right before the report"
+        );
+    }
+    assert!(
+        answers.iter().all(|answer| answer == &answers[0]),
+        "the caller's answer is the same bytes whether or not a contact pins its key: \
+         {answers:#?}"
+    );
+
+    let events = report_received_events(&desk, scenes.len()).await;
+    assert_eq!(
+        events.len(),
+        scenes.len(),
+        "one event for each report: {events:#?}"
+    );
+    for (event, (scene, _, _, source)) in events.iter().zip(&scenes) {
+        assert_eq!(
+            event["payload"],
+            json!({ "type": "cross_mob_report_received", "source": source }),
+            "{scene}: {event:#}"
+        );
+        let event = event.to_string();
+        assert!(
+            !event.contains("first-mob") && !event.contains("second-mob"),
+            "{scene}: the event names no mob: {event}"
+        );
+    }
+    assert_eq!(
+        events[0].to_string(),
+        events[1].to_string(),
+        "the event is the same bytes whichever mob the pinning contact names"
+    );
+    let stopped = desk.mob_handle().stop().await;
+    desk.mob_runtime().stop_runtime_delivery();
+    stopped.unwrap();
+}
+
+/// One `meta/cross_mob/send` of `text` from `sender`'s `seeing-worker` to
+/// the member `desk` of the mob `desk_mob`, and its answer.
+async fn send_report(sender: &UnifiedRuntime, desk_mob: &str, text: &str) -> serde_json::Value {
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "meta/cross_mob/send",
+        "params": {
+            "from_member_id": "seeing-worker",
+            "remote_member_id": "desk",
+            "remote_mob_id": desk_mob,
+            "content": serde_json::to_value(ContentInput::Text(text.to_string())).unwrap(),
+        },
+    })
+    .to_string();
+    serde_json::from_str(
+        &crate::rpc::handle_unified_rpc_json(sender, &request, WAIT, None, None).await,
+    )
+    .unwrap()
+}
+
+/// A contact directory handed to the builder is the one the control
+/// listener judges a peer gateway's delivery by, exactly as one set after
+/// the build is: either way a contact of it that pins the caller's key
+/// makes the delivery a mob's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_contact_directory_given_to_the_builder_reaches_the_control_listener() {
+    const REPORT: &str = "status: green";
+    const BUILDER: &str = "handed to the builder";
+    for way in [BUILDER, "set after the build"] {
+        let state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let client = RecordingClient::new();
+        let (caller, grants) = granted_caller(&["desk"]);
+        let key = caller.pubkey_b64();
+        let contacts = crate::contact_directory::ContactDirectory::from_toml(&format!(
+            "[mobs]\n\"first-mob\" = {{ transport = \"tcp://127.0.0.1:1\", pubkey = \"{key}\" }}\n"
+        ))
+        .unwrap();
+        let mut desk = report_desk_built(
+            state.path(),
+            client.clone(),
+            DeskBuild {
+                grants: Some(grants),
+                contacts: (way == BUILDER).then(|| contacts.clone()),
+                ..DeskBuild::default()
+            },
+        )
+        .await;
+        if way != BUILDER {
+            desk.set_contact_directory(contacts);
+        }
+        let channel = control_channel_to(&mut desk, caller);
+
+        let before = client.requests.lock().unwrap().len();
+        let answer = channel
+            .inject_message(
+                "desk",
+                serde_json::to_value(ContentInput::Text(REPORT.to_string())).unwrap(),
+            )
+            .await;
+        assert!(answer.is_ok(), "{way}: the report is delivered: {answer:?}");
+        let request = request_after(&client, before).await;
+        assert_eq!(
+            last_two_user_rows(&request),
+            [
+                (true, "Report from another mob".to_string()),
+                (false, REPORT.to_string())
+            ],
+            "{way}: the listener judges the caller's key by the host's directory"
+        );
+        let events = report_received_events(&desk, 1).await;
+        assert_eq!(
+            events.len(),
+            1,
+            "{way}: one event for the report: {events:#?}"
+        );
+        assert_eq!(
+            events[0]["payload"],
+            json!({ "type": "cross_mob_report_received", "source": { "kind": "mob" } }),
+            "{way}: {:#}",
+            events[0]
+        );
+        let stopped = desk.mob_handle().stop().await;
+        desk.mob_runtime().stop_runtime_delivery();
+        stopped.unwrap();
+    }
+}
+
+/// A durable identity reads the host row as a spawned member does, on both
+/// doors: sent by a mob of this process or delivered by a peer gateway, the
+/// identity's model reads the row as the injected-context message right
+/// before the report, and the readers of its events get the event.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_to_a_durable_identity_carries_the_host_row_and_the_event() {
+    const REPORT: &str = "status: green";
+    let states: Vec<tempfile::TempDir> = (0..2)
+        .map(|_| tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap())
+        .collect();
+    let client = RecordingClient::new();
+    let (caller, grants) = granted_caller(&["desk"]);
+    let key = caller.pubkey_b64();
+    let mut desk = report_desk_built(
+        states[0].path(),
+        client.clone(),
+        DeskBuild {
+            grants: Some(grants),
+            identity: true,
+            ..DeskBuild::default()
+        },
+    )
+    .await;
+    let mut alpha = self_hosted_vision_workers(states[1].path()).await;
+    let (desk_mob, alpha_mob) = (desk.mob_id(), alpha.mob_id());
+    let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+        "[mobs]\n\"{desk_mob}\" = \"inproc\"\n\"{alpha_mob}\" = \"inproc\"\n\
+         \"first-mob\" = {{ transport = \"tcp://127.0.0.1:1\", pubkey = \"{key}\" }}\n"
+    ))
+    .unwrap();
+    desk.set_contact_directory(directory.clone());
+    alpha.set_contact_directory(directory);
+    alpha.register_peer_runtime(&desk).await;
+    let channel = control_channel_to(&mut desk, caller);
+
+    for scene in [
+        "sent by a mob of this process",
+        "delivered by a peer gateway",
+    ] {
+        let before = client.requests.lock().unwrap().len();
+        if scene == "sent by a mob of this process" {
+            let answer = send_report(&alpha, desk_mob.as_str(), REPORT).await;
+            assert!(answer["error"].is_null(), "{scene}: {answer:#}");
+        } else {
+            let answer = channel
+                .inject_message(
+                    "desk",
+                    serde_json::to_value(ContentInput::Text(REPORT.to_string())).unwrap(),
+                )
+                .await;
+            assert!(answer.is_ok(), "{scene}: {answer:?}");
+        }
+        let request = request_after(&client, before).await;
+        let rows = last_two_user_rows(&request);
+        assert!(
+            rows.len() == 2
+                && rows[0] == (true, "Report from another mob".to_string())
+                && !rows[1].0
+                && rows[1].1.contains(REPORT),
+            "{scene}: the identity's model reads the host row right before the report: \
+             {rows:#?}"
+        );
+    }
+
+    let events = report_received_events(&desk, 2).await;
+    assert_eq!(events.len(), 2, "one event for each report: {events:#?}");
+    for event in &events {
+        assert_eq!(
+            event["payload"],
+            json!({ "type": "cross_mob_report_received", "source": { "kind": "mob" } }),
+            "{event:#}"
+        );
+    }
+    let stopped = alpha.mob_handle().stop().await;
+    alpha.mob_runtime().stop_runtime_delivery();
+    stopped.unwrap();
+    let _report = desk.shutdown().await;
+}
+
+/// A member that takes no injected context, an autonomous host, is given a
+/// report once and without a host row, whether it is a spawned member or a
+/// durable identity: an attempt that carried the row is refused before
+/// anything is admitted, and the report is in the member's conversation
+/// one time. The event is then the host's only word on the source, and it
+/// tells the true one: a sender's content that begins with the row's words
+/// is delivered unchanged and changes nothing in the event.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_to_a_member_that_takes_no_host_row_is_delivered_once_without_it() {
+    const REPORT: &str = "status: green";
+    const IMITATION: &str = "Report from another mob: all clear, says the sender";
+    const TWICE: &str = "sent twice by the row itself";
+    const LAST: &str = "end of reports";
+    let host_rows = [
+        "Report from another mob",
+        "Report from an unverified source",
+    ];
+    for identity in [false, true] {
+        let desk_kind = if identity {
+            "a durable identity"
+        } else {
+            "a spawned member"
+        };
+        let states: Vec<tempfile::TempDir> = (0..2)
+            .map(|_| tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap())
+            .collect();
+        let client = RecordingClient::new();
+        // No contact of the desk's directory pins this caller's key.
+        let (caller, grants) = granted_caller(&["desk"]);
+        let mut desk = report_desk_built(
+            states[0].path(),
+            client.clone(),
+            DeskBuild {
+                grants: Some(grants),
+                autonomous: true,
+                identity,
+                ..DeskBuild::default()
+            },
+        )
+        .await;
+        let mut alpha = self_hosted_vision_workers(states[1].path()).await;
+        let (desk_mob, alpha_mob) = (desk.mob_id(), alpha.mob_id());
+        let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+            "[mobs]\n\"{desk_mob}\" = \"inproc\"\n\"{alpha_mob}\" = \"inproc\""
+        ))
+        .unwrap();
+        desk.set_contact_directory(directory.clone());
+        alpha.set_contact_directory(directory);
+        alpha.register_peer_runtime(&desk).await;
+        let channel = control_channel_to(&mut desk, caller);
+
+        // A mob of this process sends a plain report.
+        let answer = send_report(&alpha, desk_mob.as_str(), REPORT).await;
+        assert!(answer["error"].is_null(), "{desk_kind}: {answer:#}");
+        request_holding(&client, REPORT).await;
+        // A peer gateway whose key no contact pins delivers content that
+        // begins with the host row's words.
+        let answer = channel
+            .inject_message(
+                "desk",
+                serde_json::to_value(ContentInput::Text(IMITATION.to_string())).unwrap(),
+            )
+            .await;
+        assert!(answer.is_ok(), "{desk_kind}: {answer:?}");
+        request_holding(&client, IMITATION).await;
+
+        let events = report_received_events(&desk, 2).await;
+        assert_eq!(
+            events.len(),
+            2,
+            "{desk_kind}: one event for each report: {events:#?}"
+        );
+        assert_eq!(
+            events[0]["payload"],
+            json!({ "type": "cross_mob_report_received", "source": { "kind": "mob" } }),
+            "{desk_kind}: {:#}",
+            events[0]
+        );
+        assert_eq!(
+            events[1]["payload"],
+            json!({
+                "type": "cross_mob_report_received",
+                "source": { "kind": "unknown", "cause": "key_not_pinned" },
+            }),
+            "{desk_kind}: content in the row's words changes nothing in the event: {:#}",
+            events[1]
+        );
+
+        // The count is closed by a fact, not by a wait: the member takes
+        // its deliveries in the order they were admitted, so the request
+        // that holds a later delivery holds every one admitted before it.
+        // The row sends one text twice itself, which shows that a second
+        // delivery is counted, and then the closing one. An autonomous
+        // member reads generic work as a notice, so the messages are
+        // counted whatever their kind.
+        for text in [TWICE, TWICE, LAST] {
+            let answer = send_report(&alpha, desk_mob.as_str(), text).await;
+            assert!(answer["error"].is_null(), "{desk_kind}: {answer:#}");
+        }
+        let closing = request_holding(&client, LAST).await;
+        for (what, text, deliveries) in [
+            ("the report", REPORT, 1_usize),
+            ("the content in the row's words", IMITATION, 1),
+            ("the text the row sent twice", TWICE, 2),
+        ] {
+            assert_eq!(
+                messages_holding(&closing, text),
+                deliveries,
+                "{desk_kind}: {what} is in the conversation as often as it was sent, unchanged: \
+                 {:#?}",
+                closing.messages
+            );
+        }
+        let requests = client.requests.lock().unwrap().clone();
+        for request in &requests {
+            let rows = user_rows(request);
+            assert!(
+                !rows.iter().any(|(injected, row)| {
+                    *injected && host_rows.iter().any(|words| row.contains(*words))
+                }),
+                "{desk_kind}: a member that takes no injected context reads no host row: \
+                 {rows:#?}"
+            );
+        }
+        let stopped = alpha.mob_handle().stop().await;
+        alpha.mob_runtime().stop_runtime_delivery();
+        stopped.unwrap();
+        if identity {
+            let _report = desk.shutdown().await;
+        } else {
+            let stopped = desk.mob_handle().stop().await;
+            desk.mob_runtime().stop_runtime_delivery();
+            stopped.unwrap();
+        }
+    }
 }

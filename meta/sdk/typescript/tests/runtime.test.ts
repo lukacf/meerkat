@@ -3281,14 +3281,14 @@ describe("MobHandle.workgraphUpdate()", () => {
 });
 
 describe("MobHandle finish-by verification", () => {
-  for (const operation of ["create", "goal-create", "set", "clear", "malformed", "unrecognized-timestamp"] as const) {
+  for (const operation of ["create", "goal-create", "set", "clear", "malformed"] as const) {
     it(`finish-by ${operation} mismatch preserves the returned item for read recovery`, async () => {
       const { handle, calls, setResponse } = createMockRuntime();
       const value = "2030-01-02T03:04:05Z";
-      const returned = { ...WG_ITEM_WIRE, id: "work_returned", revision: 9, finish_by: ["clear", "unrecognized-timestamp"].includes(operation) ? value : null };
+      const returned = { ...WG_ITEM_WIRE, id: "work_returned", revision: 9, finish_by: operation === "clear" ? value : null };
       setResponse(() => ({ item: returned, attention: WG_ATTENTION_WIRE }));
-      const result = operation === "create" || operation === "unrecognized-timestamp"
-        ? handle.workgraphCreate("Target", { finishBy: operation === "create" ? value : "server-accepted-spelling-outside-comparator" })
+      const result = operation === "create"
+        ? handle.workgraphCreate("Target", { finishBy: value })
         : operation === "goal-create"
           ? handle.workgraphGoalCreate("Target", { kind: "session", sessionId: "session_1" }, { finishBy: value })
           : handle.workgraphUpdate("work_requested", 1, { finishBy: operation === "set" ? { op: "set", value } : operation === "clear" ? { op: "clear" } : { op: "clear", value: null } as never });
@@ -3306,9 +3306,46 @@ describe("MobHandle finish-by verification", () => {
       const recovered = await handle.workgraphGet(mismatch.returnedItemId!);
       assert.equal(recovered.id, mismatch.returnedItemId);
       assert.equal(recovered.revision, mismatch.returnedItemRevision);
-      const method = operation === "goal-create" ? "goal/create" : operation === "create" || operation === "unrecognized-timestamp" ? "create" : "update";
+      const method = operation === "goal-create" ? "goal/create" : operation === "create" ? "create" : "update";
       assert.deepEqual(calls.map((call) => call.method), [`meta/workgraph/${method}`, "meta/workgraph/get"]);
       assert.deepEqual(calls[1].params, { id: "work_returned" });
+    });
+  }
+
+  for (const operation of ["create", "goal-create"] as const) {
+    it(`a host that drops finish-by on ${operation} answers the committed item without it`, async () => {
+      // A gateway of an earlier release reads past the member: it commits the
+      // item and answers it with no finish_by key. The caller learns that
+      // from the answer of its one call, which names the committed item. A
+      // read by that id shows the item without the target, and the create is
+      // sent once.
+      const { handle, calls, setResponse } = createMockRuntime();
+      const value = "2030-01-02T03:04:05Z";
+      const committed = { ...WG_ITEM_WIRE, id: "work_committed", revision: 1 };
+      assert.equal("finish_by" in committed, false);
+      setResponse(() => ({ item: committed, attention: WG_ATTENTION_WIRE }));
+      const result = operation === "create"
+        ? handle.workgraphCreate("Target", { finishBy: value })
+        : handle.workgraphGoalCreate("Target", { kind: "session", sessionId: "session_1" }, { finishBy: value });
+      let mismatch: unknown;
+      await assert.rejects(result, (error: unknown) => {
+        assert.ok(error instanceof ContractMismatchError);
+        assert.match(error.message, /may already have committed/);
+        mismatch = error;
+        return true;
+      });
+      assert.ok(mismatch instanceof ContractMismatchError);
+      const method = `meta/workgraph/${operation === "create" ? "create" : "goal/create"}`;
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].method, method);
+      assert.equal((calls[0].params as Record<string, unknown>).finish_by, value);
+      assert.equal(mismatch.returnedItemId, "work_committed");
+      assert.equal(mismatch.returnedItemRevision, 1);
+      const recovered = await handle.workgraphGet(mismatch.returnedItemId!);
+      assert.equal(recovered.id, "work_committed");
+      assert.equal(recovered.revision, 1);
+      assert.equal(recovered.finishBy, null);
+      assert.deepEqual(calls.map((call) => call.method), [method, "meta/workgraph/get"]);
     });
   }
 
@@ -3345,19 +3382,26 @@ describe("MobHandle finish-by verification", () => {
     });
   }
 
-  it("finish-by preserves nanoseconds and accepts equivalent timezone/fraction spellings", async () => {
+  it("finish-by is confirmed by presence and type; no timestamp text is read", async () => {
     const { handle, setResponse } = createMockRuntime();
-    const value = "2030-01-02T04:04:05.123456789+01:00";
-    const echoed = "2030-01-02T03:04:05.123456789Z";
-    setResponse(() => ({ item: { ...WG_ITEM_WIRE, title: "Concurrent title", revision: 99, finish_by: echoed }, attention: WG_ATTENTION_WIRE }));
-    assert.equal((await handle.workgraphCreate("Target", { finishBy: value })).finishBy, echoed);
-    assert.equal((await handle.workgraphGoalCreate("Target", { kind: "session", sessionId: "session_1" }, { finishBy: value })).item.finishBy, echoed);
-    assert.equal((await handle.workgraphUpdate("work_1", 1, { finishBy: { op: "set", value } })).finishBy, echoed);
-    setResponse(() => ({ item: { ...WG_ITEM_WIRE, finish_by: "2030-01-02T03:04:05.1200Z" } }));
-    await handle.workgraphUpdate("work_1", 1, { finishBy: { op: "set", value: "2030-01-02T03:04:05.12+00:00" } });
-    setResponse(() => ({ item: { ...WG_ITEM_WIRE, finish_by: "2030-01-02T03:04:05.123456788Z" } }));
+    for (const [value, echoed] of [
+      // The gateway's own form of the same target.
+      ["2030-01-02T04:04:05.123456789+01:00", "2030-01-02T03:04:05.123456789Z"],
+      // Text the SDK has no reader for: the returned target still confirms.
+      ["server-accepted-spelling", "2030-01-02T03:04:05Z"],
+      ["2030-01-02T03:04:05Z", "gateway-form-the-sdk-does-not-read"],
+    ]) {
+      setResponse(() => ({ item: { ...WG_ITEM_WIRE, title: "Concurrent title", revision: 99, finish_by: echoed }, attention: WG_ATTENTION_WIRE }));
+      assert.equal((await handle.workgraphCreate("Target", { finishBy: value })).finishBy, echoed);
+      assert.equal((await handle.workgraphGoalCreate("Target", { kind: "session", sessionId: "session_1" }, { finishBy: value })).item.finishBy, echoed);
+      assert.equal((await handle.workgraphUpdate("work_1", 1, { finishBy: { op: "set", value } })).finishBy, echoed);
+    }
+    // A member of another kind is not a target, after a set or after a clear.
+    setResponse(() => ({ item: { ...WG_ITEM_WIRE, finish_by: 42 }, attention: WG_ATTENTION_WIRE }));
+    const value = "2030-01-02T03:04:05Z";
+    await assert.rejects(handle.workgraphCreate("Target", { finishBy: value }), ContractMismatchError);
+    await assert.rejects(handle.workgraphGoalCreate("Target", { kind: "session", sessionId: "session_1" }, { finishBy: value }), ContractMismatchError);
     await assert.rejects(handle.workgraphUpdate("work_1", 1, { finishBy: { op: "set", value } }), ContractMismatchError);
-    setResponse(() => ({ item: { ...WG_ITEM_WIRE, finish_by: 42 } }));
     await assert.rejects(handle.workgraphUpdate("work_1", 1, { finishBy: { op: "clear" } }), ContractMismatchError);
   });
 
@@ -3367,22 +3411,6 @@ describe("MobHandle finish-by verification", () => {
     setResponse(() => ({ item: { ...WG_ITEM_WIRE, finish_by: value } }));
     assert.equal((await handle.workgraphUpdate("work_1", 1)).finishBy, value);
     assert.equal((await handle.workgraphUpdate("work_1", 2, { finishBy: null })).finishBy, value);
-  });
-
-  it("finish-by accepts Chrono-normalized relaxed forms and signed years", async () => {
-    const { handle, setResponse } = createMockRuntime();
-    for (const [value, echoed] of [
-      ["2030- 1-2 3:4:5.1200000009 UTC", "2030-01-02T03:04:05.120Z"],
-      ["0000-01-02T01:02:03.4+01:00", "0000-01-02T00:02:03.400Z"],
-      ["0000-01-01T00:30:00+01:00", "-0001-12-31T23:30:00Z"],
-      ["2000-03-01T00:30:00+01:00", "2000-02-29T23:30:00Z"],
-      ["1900-03-01T00:30:00+01:00", "1900-02-28T23:30:00Z"],
-      ["+10000-01-02T01:02:03.1234567899+0100", "+10000-01-02T00:02:03.123456789Z"],
-      ["2016-12-31T23:59:60Z", "2016-12-31T23:59:60+00:00"],
-    ]) {
-      setResponse(() => ({ item: { ...WG_ITEM_WIRE, finish_by: echoed } }));
-      assert.equal((await handle.workgraphUpdate("work_1", 1, { finishBy: { op: "set", value } })).finishBy, echoed);
-    }
   });
 });
 

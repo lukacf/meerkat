@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # usage: machine_verify_all_tlc_test.sh <xtask-bin> [--part <part>]
-#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab
+#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-at
 # The canonical TLC lane, split into parts so each fits a CI job limit:
 #   machine-verify  the bounded adaptive witness plus `machine-verify --all`
 #   audits-a        hand-written audit shard A
@@ -32,10 +32,11 @@ set -euo pipefail
 #   audits-z        hand-written audit shard Z
 #   audits-aa       hand-written audit shard AA
 #   audits-ab       hand-written audit shard AB
+#   audits-at       hand-written audit shard AT
 #   all             every part (the default: `make machine-verify` without
 #                   MACHINE_VERIFY_PART, and the release gate); the nightly
 #                   bounded TLC job runs the machine-verify part only
-# Bazel runs the twenty-eight parts as separate targets
+# Bazel runs the twenty-nine parts as separate targets
 # (machine_verify_all_tlc_test, machine_verify_audits_a_tlc_test,
 # machine_verify_audits_b_tlc_test, machine_verify_audits_c_tlc_test,
 # machine_verify_audits_d_tlc_test, machine_verify_audits_e_tlc_test,
@@ -49,14 +50,15 @@ set -euo pipefail
 # machine_verify_audits_u_tlc_test, machine_verify_audits_v_tlc_test,
 # machine_verify_audits_w_tlc_test, machine_verify_audits_x_tlc_test,
 # machine_verify_audits_y_tlc_test, machine_verify_audits_z_tlc_test,
-# machine_verify_audits_aa_tlc_test, machine_verify_audits_ab_tlc_test) so the
+# machine_verify_audits_aa_tlc_test, machine_verify_audits_ab_tlc_test,
+# machine_verify_audits_at_tlc_test) so the
 # BuildBuddy machine-authority lane runs them in parallel; together they are
-# exactly `all`. CI's tlc-audits job runs the twenty-seven audit shards, one
+# exactly `all`. CI's tlc-audits job runs the twenty-eight audit shards, one
 # job each.
 # The audit shards never execute xtask, so they alone may omit its path.
 audit_shard() {
   case "$1" in
-    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab) return 0 ;;
+    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-at) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -65,13 +67,13 @@ if [[ "${1:-}" == "--part" ]] && audit_shard "${2:-}"; then
   xtask_bin=""
   lane_part="$2"
 else
-  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa or audits-ab may omit it)}"
+  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab or audits-at may omit it)}"
   if [[ "${2:-}" == "--part" ]]; then
-    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa, audits-ab) or all}"
+    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-at) or all}"
   fi
 fi
 if [[ "${lane_part}" != "machine-verify" && "${lane_part}" != "all" ]] && ! audit_shard "${lane_part}"; then
-  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa, audits-ab, all)" >&2
+  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-at, all)" >&2
   exit 2
 fi
 # run_part <part>: whether this invocation runs <part>.
@@ -460,19 +462,28 @@ if run_part audits-c; then
 fi
 
 # The live-context result barrier: a delegation result on a channel with a
-# late bootstrap summary is released after the summary's provider
-# acknowledgement and only after it, never held by queued context rows (S99).
-# Readiness and the result-delivery authorization guard state the same rule;
-# when they disagreed, the release task spun on refused authorizations. A
-# hand-written audit over the same generated model drives one experimental
-# channel's summary into delivery behind a queued row, with a released
-# delegation result, and explores the summary's ACK and result authorization
-# under every generated invariant plus "a result is authorized only after the
-# summary ACK", and requires a result authorized while the row is still
-# queued. It also refuses two seeded defects (--mutants): restoring the old
-# tail-drain conjuncts in the authorization guard must make that goal
-# unreachable, and dropping the summary conjunct must break the ACK rule.
-# 21 steps reach the goal.
+# late bootstrap summary is released once the summary has settled and only
+# then, never held by queued context rows (S99). The summary settles by its
+# provider acknowledgement or by a failed preparation: a failure is terminal
+# for the channel, so a result held for the summary was held for the rest of
+# the call, and a failed bootstrap forgoes its reserved history prefix so the
+# rows queued during the call are delivered too. Readiness and the
+# result-delivery authorization guard state the same rule; when they
+# disagreed, the release task spun on refused authorizations. A hand-written
+# audit over the same generated model drives one experimental channel's
+# summary into delivery behind a queued row, with a released delegation
+# result, and explores the summary's ACK, its rejected resolution, its failed
+# preparation, the forgone prefix, the queued row's delivery and result
+# authorization under every generated invariant plus "a result is authorized
+# only after the summary settled" and "the queued row is delivered only
+# across a closed prefix". It requires four goals: a result authorized while
+# the row is still queued, a result authorized behind a failed summary, the
+# forgone prefix, and the queued row delivered behind a failed summary. It
+# also refuses three seeded defects (--mutants): restoring the old tail-drain
+# conjuncts in the authorization guard must make the first goal unreachable,
+# restoring the acknowledgement-only guard must make the second unreachable,
+# and dropping the conjunct must break the settlement rule. 21 steps reach
+# the deepest goal.
 live_result_barrier_audit="${workspace_root}/specs/machines/meerkat_machine/live_context_result_barrier_audit.sh"
 if [[ ! -x "${live_result_barrier_audit}" ]]; then
   echo "error: live-context result barrier audit runner is missing from workspace runfiles: ${live_result_barrier_audit}" >&2
@@ -1066,13 +1077,13 @@ fi
 # finish, and a replay that keeps the edges a same-session terminal records
 # again, with the ASSUME over the wake refusal helper. It runs with TLC
 # coverage and requires every listed arm to fire and a floor of distinct
-# states per run, and requires its forty-eight witnesses reached. Its
-# --mutants mode (run by hand, outside the shards' budget) refuses
-# seventy-two seeded defects, one per residency invariant and property (a
-# same-session start or replay that records no started role, and a terminal
-# that keeps it, among them). The lane runs it
-# in two parts: its whole-space runs in shard audits-g (--part spaces) and
-# its witness runs in shard audits-i (--part witnesses).
+# states per run, and requires its forty-eight witnesses reached. With
+# --mutants it refuses seventy-two seeded defects, one per residency invariant
+# and property (a same-session start or replay that records no started
+# role, and a terminal that keeps it, among them). The lane runs it in
+# three parts, each with --mutants: its whole-space runs in shard audits-g
+# (--part spaces), its witness runs in shard audits-i (--part witnesses)
+# and its seeded defects in shard audits-at (--part mutants).
 member_residency_audit="${workspace_root}/specs/machines/mob_machine/member_residency_audit.sh"
 if [[ ! -x "${member_residency_audit}" ]]; then
   echo "error: member residency audit runner is missing from workspace runfiles: ${member_residency_audit}" >&2
@@ -1080,11 +1091,15 @@ if [[ ! -x "${member_residency_audit}" ]]; then
 fi
 if run_part audits-g; then
   echo "running bounded member residency whole-space TLC audit"
-  TLC_WORKERS="${tlc_workers}" "${member_residency_audit}" --part spaces
+  TLC_WORKERS="${tlc_workers}" "${member_residency_audit}" --mutants --part spaces
 fi
 if run_part audits-i; then
   echo "running bounded member residency witness TLC audit"
-  TLC_WORKERS="${tlc_workers}" "${member_residency_audit}" --part witnesses
+  TLC_WORKERS="${tlc_workers}" "${member_residency_audit}" --mutants --part witnesses
+fi
+if run_part audits-at; then
+  echo "running bounded member residency mutants TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${member_residency_audit}" --mutants --part mutants
 fi
 
 # MobMachine identity entries (an identity the host declared as its own,
@@ -1803,6 +1818,14 @@ run_machine_verify() {
 # audits-u, and the scoped tool grant gate audit, from audits-s: 429 s
 # and 461 s of those shards on those runs, so about 450-480 s, and about
 # 680 s at the pace of those shards' slowest runs (337 s locally);
+# audits-at = member residency's seeded defects (--mutants --part mutants),
+# alone: seventy-two TLC runs, 400 s locally with 4 TLC workers on a loaded
+# host. It has not run on a hosted runner. An estimate, not a measurement:
+# about 440-740 s at 1.1-1.85x (the instruction boundary audit with --mutants
+# took 38 s on that host and 41-70 s hosted). The top of that range is above
+# the 720 s a shard is sized to and under the pull request budget: the shard
+# stays one, and if its first hosted run passes 720 s the seeded defects are
+# cut over two shards; that run replaces the estimate;
 # audits-k, audits-m, audits-n and audits-o = the identity entry audit's
 # declared apply parts with --mutants, each alone: apply 384-460 (the shard
 # 396-484 s), legacy 596-726 (605-751 s), roles 563-740 (604-745 s, and

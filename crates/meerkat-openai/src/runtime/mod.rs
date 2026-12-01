@@ -2400,6 +2400,47 @@ mod tests {
         server.abort();
     }
 
+    /// On GitHub Copilot's Chat Completions routes a tool call that arrived
+    /// whole beside a `stop` finish is completed and the response ends as a
+    /// tool round, on an OpenAI model's route and on a Gemini model's.
+    #[cfg(feature = "copilot")]
+    #[tokio::test]
+    async fn copilot_chat_stop_finish_beside_a_whole_tool_call_completes_the_call() {
+        let stop = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+        let (base, server) = spawn_copilot_chat_stub(&[COPILOT_CHAT_CALL, stop, "[DONE]"]).await;
+        for (route, client) in copilot_chat_clients(&base) {
+            let events = copilot_chat_events(&client).await;
+            let completed = events
+                .iter()
+                .filter_map(|event| match event {
+                    Ok(meerkat_llm_core::LlmEvent::ToolCallComplete { id, name, args, .. }) => {
+                        Some((id.as_str(), name.as_str(), args.clone()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                completed,
+                vec![("call_1", "lookup", serde_json::json!({}))],
+                "{route}: the whole call is completed"
+            );
+            assert!(
+                matches!(
+                    events.last(),
+                    Some(Ok(meerkat_llm_core::LlmEvent::Done {
+                        outcome: meerkat_llm_core::LlmDoneOutcome::Success {
+                            stop_reason: meerkat_core::StopReason::ToolUse,
+                            ..
+                        }
+                    }))
+                ),
+                "{route}: a response with a completed call stops as a tool round: {:?}",
+                events.last()
+            );
+        }
+        server.abort();
+    }
+
     /// On GitHub Copilot's Chat Completions routes only the first choice is
     /// read: a stream that carries another choice, before or after the first
     /// one's finish reason, is refused as an incomplete response, neither

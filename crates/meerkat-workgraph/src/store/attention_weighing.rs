@@ -6873,7 +6873,6 @@ pub(super) mod tests {
                     due_at: None,
                     not_before: None,
                     snoozed_until: None,
-                    finish_by: None,
                     external_refs: Vec::new(),
                     evidence_refs: Vec::new(),
                     status: None,
@@ -6973,7 +6972,6 @@ pub(super) mod tests {
                     due_at: None,
                     not_before: None,
                     snoozed_until: None,
-                    finish_by: None,
                     external_refs: Vec::new(),
                 })
                 .await
@@ -7841,7 +7839,6 @@ pub(super) mod tests {
             due_at: None,
             not_before: None,
             snoozed_until: None,
-            finish_by: None,
             external_refs: Vec::new(),
             evidence_refs: Vec::new(),
             status: None,
@@ -7988,7 +7985,6 @@ pub(super) mod tests {
                     due_at: None,
                     not_before: None,
                     snoozed_until: None,
-                    finish_by: None,
                     external_refs: Vec::new(),
                 })
                 .await
@@ -15838,7 +15834,6 @@ pub(super) mod tests {
                 priority: Default::default(),
                 labels: Default::default(),
                 due_at: None,
-                finish_by: None,
                 not_before: None,
                 snoozed_until: None,
                 external_refs: Vec::new(),
@@ -17724,7 +17719,6 @@ pub(super) mod tests {
                 due_at: None,
                 not_before: None,
                 snoozed_until: None,
-                finish_by: None,
                 external_refs: Vec::new(),
             },
             Utc::now(),
@@ -19974,7 +19968,6 @@ pub(super) mod tests {
                         due_at: None,
                         not_before: Some(gate),
                         snoozed_until: None,
-                        finish_by: None,
                         external_refs: Vec::new(),
                     })
                     .await
@@ -20213,7 +20206,6 @@ pub(super) mod tests {
                             due_at: None,
                             not_before: Some(gate),
                             snoozed_until: None,
-                            finish_by: None,
                             external_refs: Vec::new(),
                         })
                         .await
@@ -21512,7 +21504,6 @@ pub(super) mod tests {
                 due_at: None,
                 not_before: None,
                 snoozed_until: None,
-                finish_by: None,
                 external_refs: Vec::new(),
             })
             .await
@@ -21971,7 +21962,6 @@ pub(super) mod tests {
                     due_at: None,
                     not_before: None,
                     snoozed_until: None,
-                    finish_by: None,
                     external_refs: Vec::new(),
                 })
                 .await

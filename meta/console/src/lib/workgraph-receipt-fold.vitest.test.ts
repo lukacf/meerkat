@@ -757,3 +757,83 @@ describe("a work card and a receipt that says more than it knows", () => {
     });
   });
 });
+
+// A write asked for the whole item answers the item as the write left it.
+// Its targets are read after the write; where that read failed the answer
+// carries the item without them and says so beside it:
+// `{"item": {...}, "targets_not_read": {"cause": "read_failed_after_write"}}`.
+// The item then names no target, and that is not "the item has none".
+
+function wholeAnswer(revision: number, more: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: ITEM,
+    title: "Review the rollout",
+    description: "The description a read of the item carried.",
+    status: "in_progress",
+    priority: "high",
+    due_at: DUE,
+    labels: ["release", "notes"],
+    revision,
+    created_at: "2026-11-30T09:00:00Z",
+    updated_at: `2026-11-30T10:00:0${revision}Z`,
+    ...more,
+  };
+}
+
+describe("a work card and a whole answer whose targets could not be read", () => {
+  test("an item answered with targets_not_read shows no target and owes a whole read", () => {
+    const row = rowAfter([
+      readAt(1, { finish_by: FINISH }),
+      {
+        name: "workgraph_claim",
+        args: { id: ITEM, expected_revision: 1, answer: "full" },
+        result: {
+          item: wholeAnswer(2),
+          targets_not_read: { cause: "read_failed_after_write" },
+        },
+      },
+    ]);
+    expect(row).toMatchObject({
+      status: "in_progress",
+      revision: 2,
+      description: "The description a read of the item carried.",
+      // The answer could not read the target: the card does not show the
+      // one it held as this revision's, nor "none" as a fact.
+      finishBy: null,
+      detailOwed: true,
+    });
+  });
+
+  test("the same answer with its targets read shows the target and owes nothing", () => {
+    const row = rowAfter([
+      readAt(1, { finish_by: FINISH }),
+      {
+        name: "workgraph_claim",
+        args: { id: ITEM, expected_revision: 1, answer: "full" },
+        result: { item: wholeAnswer(2, { finish_by: LATER_FINISH }) },
+      },
+    ]);
+    expect(row).toMatchObject({ status: "in_progress", revision: 2, finishBy: LATER_FINISH });
+    expect(row.detailOwed).toBeUndefined();
+  });
+
+  test("a read of the whole item settles a row whose targets were not read", () => {
+    const row = rowAfter([
+      {
+        name: "workgraph_claim",
+        args: { id: ITEM, expected_revision: 1, answer: "full" },
+        result: {
+          item: wholeAnswer(2),
+          targets_not_read: { cause: "read_failed_after_write" },
+        },
+      },
+      {
+        name: "workgraph_get",
+        args: { id: ITEM },
+        result: { item: wholeAnswer(2, { finish_by: FINISH }) },
+      },
+    ]);
+    expect(row).toMatchObject({ revision: 2, finishBy: FINISH });
+    expect(row.detailOwed).toBeUndefined();
+  });
+});

@@ -1640,10 +1640,16 @@ function workGraphEvidenceLines(record: Record<string, unknown>): string[] | und
   return lines.length > 0 ? lines : undefined;
 }
 
+// The whole item of a read, or of a write asked for it. `targetsNotRead`
+// says the answer carried `targets_not_read` beside the item: the write
+// committed and its targets could not be read after it, so the item names
+// no target and that is not "the item has none". The row then shows no
+// target and owes a read of the whole item.
 function foldWorkGraphItem(
   state: WorkGraphFoldState,
   value: unknown,
   frameIso: string | undefined,
+  targetsNotRead = false,
 ): string | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
@@ -1670,7 +1676,7 @@ function foldWorkGraphItem(
     ownerLabel: workGraphOwnerLabel(record),
     revision,
     dueAt: workGraphString(record.due_at),
-    finishBy: workGraphString(record.finish_by),
+    finishBy: targetsNotRead ? undefined : workGraphString(record.finish_by),
     description: workGraphString(record.description),
     labels: Array.isArray(record.labels)
       ? record.labels.filter((label): label is string => typeof label === "string")
@@ -1679,6 +1685,7 @@ function foldWorkGraphItem(
     createdAt: workGraphString(record.created_at),
     updatedAt: workGraphString(record.updated_at),
     lastEventAt: frameIso || existing?.lastEventAt,
+    ...(targetsNotRead ? { detailOwed: true } : {}),
   });
   return itemId;
 }
@@ -2431,9 +2438,9 @@ function buildWorkGraphEntries(
         };
         // `bulk` marks snapshot/list observations — they fold state but
         // never mark a tree as directly worked (see directItemIds).
-        const foldItem = (value: unknown, bulk = false) => {
+        const foldItem = (value: unknown, bulk = false, targetsNotRead = false) => {
           if (isRefresh && !knownItem(value)) return;
-          const itemId = foldWorkGraphItem(state, value, frameIso);
+          const itemId = foldWorkGraphItem(state, value, frameIso, targetsNotRead);
           if (itemId) {
             contribution.itemIds.push(itemId);
             if (!bulk && !isRefresh) state.directItemIds.add(itemId);
@@ -2444,7 +2451,13 @@ function buildWorkGraphEntries(
           const bindingId = foldWorkGraphBinding(state, value, frameIso);
           if (bindingId) contribution.bindingIds.push(bindingId);
         };
-        foldItem(result.item);
+        // A write asked whole whose targets could not be read after it says
+        // so beside the item.
+        foldItem(
+          result.item,
+          false,
+          Boolean(result.targets_not_read && typeof result.targets_not_read === "object"),
+        );
         // A mutation's answer: its receipt, folded onto the item's row. A
         // refresh echo is a re-read and carries none.
         if (!isRefresh) {

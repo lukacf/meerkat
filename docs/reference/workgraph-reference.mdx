@@ -567,6 +567,24 @@ with what it asked for, as it compares the returned item's `finish_by` in a
 whole answer. `answer: "full"` answers the item with its target for every
 write, a claim, a release or a close included.
 
+A whole answer is the item as the write left it. Its targets are read after
+the write, and a write that committed is never answered as a failure because
+that read failed: the call then succeeds and answers the item with its other
+members and no target, with `targets_not_read` beside it:
+
+```json
+{
+  "item": { "id": "0190f3c2-7d1e-7c55-9d2b-5a1f0c3e9a10", "revision": 5, "status": "in_progress" },
+  "targets_not_read": { "cause": "read_failed_after_write" }
+}
+```
+
+The item there names no `finish_by`, and that does not say the item has none:
+read the item with `workgraph_get`, and do not repeat the write. `cause` is
+that one word whatever made the read fail. A create and an update that sets or
+clears the target answer the target from their own write and never answer
+this. A receipt reads no targets.
+
 Read the whole item with `workgraph_get`. `workgraph_link` and
 `workgraph_attention_reassign` answer as before and take no `answer`.
 

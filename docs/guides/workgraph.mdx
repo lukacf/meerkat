@@ -84,7 +84,10 @@ since). A create or an update that changes the item's finish-by target names
 it in `changed.finish_by`. It never repeats the description, the labels or the evidence, so
 writing to an item with a long history costs no more than writing to a new
 one. Read the whole item with `workgraph_get` when you need it, or pass
-`"answer": "full"` on a write to get the whole item as its answer. A host that
+`"answer": "full"` on a write to get the whole item as its answer. If that
+answer carries `targets_not_read` beside the item, the write happened and the
+item's finish-by target could not be read after it: read the item again, and
+do not repeat the write. A host that
 calls these tools directly through the MCP server gets the whole item when it
 names no `answer`, as before, and the receipt with `"answer": "receipt"`. The
 [reference](/reference/workgraph-reference#mutation-receipts) lists every

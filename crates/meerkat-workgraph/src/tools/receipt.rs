@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::targets::{WorkItemTargetsUpdate, WorkItemView};
+use crate::targets::{WorkItemTargets, WorkItemTargetsUpdate, WorkItemView};
 use crate::types::{
     UpdateWorkItemRequest, WorkEvidenceRef, WorkOwner, WorkOwnerKind, WorkPriority, WorkStatus,
 };
@@ -152,11 +152,13 @@ impl Change {
     /// The fields `request` set and what `targets` did to the item's
     /// targets. The title, the priority, the due time and the finish-by
     /// target are short and are repeated as the item holds them after the
-    /// write.
+    /// write: `item` is the item, `after` its targets, as the write left
+    /// them. An update that keeps every target reads none of `after`.
     pub(super) fn updated(
         request: &UpdateWorkItemRequest,
         targets: &WorkItemTargetsUpdate,
-        view: &WorkItemView,
+        item: &WorkItem,
+        after: &WorkItemTargets,
     ) -> Self {
         let UpdateWorkItemRequest {
             id: _,
@@ -174,7 +176,6 @@ impl Change {
             external_refs,
         } = request;
         let WorkItemTargetsUpdate { finish_by } = targets;
-        let item = &view.item;
         let set = [
             ("title", title.is_some()),
             ("description", description.is_some()),
@@ -195,7 +196,7 @@ impl Change {
             title: title.as_ref().map(|_| head(&item.title)),
             priority: priority.as_ref().map(|_| item.priority),
             due_at: due_at.as_ref().and(item.due_at),
-            finish_by: finish_by.as_ref().and(view.targets.finish_by),
+            finish_by: finish_by.as_ref().and(after.finish_by),
         }
     }
 
@@ -231,14 +232,61 @@ struct Receipt<'a> {
     seq: Option<i64>,
 }
 
+/// The cause a whole answer names when the targets of a committed write
+/// could not be read. One word, whatever made the read fail.
+const TARGETS_NOT_READ_CAUSE: &str = "read_failed_after_write";
+
+impl WorkGraphService {
+    /// The whole answer of a write that committed and left `item`: the
+    /// object a surface answers a caller that asked for the item.
+    ///
+    /// The item is answered as the write left it, with its released
+    /// members. Its targets are read after the write, through this
+    /// service and in its scope, only for this answer:
+    ///
+    /// - the read answers: `{"item": <the item with its targets>}`, the
+    ///   targets flattened beside the released members as every read of an
+    ///   item answers them;
+    /// - the read fails: `{"item": <the item, its released members only>,
+    ///   "targets_not_read": {"cause": "read_failed_after_write"}}`. The
+    ///   item names no target, and that is not "the item has none": the
+    ///   caller reads the item again, and does not repeat the write.
+    ///
+    /// The write is committed when this is called, so it never fails: a
+    /// failed answer would have its caller repeat a write that happened.
+    /// The cause is the same word for every failure of the read, and the
+    /// log line of the failure names its kind and nothing of the item.
+    pub async fn written_item_answer(&self, item: WorkItem) -> Value {
+        match self.item_targets(std::slice::from_ref(&item)).await {
+            Ok(mut targets) => {
+                let targets = targets.pop().unwrap_or_default();
+                json!({ "item": WorkItemView::new(item, targets) })
+            }
+            Err(error) => {
+                tracing::warn!(
+                    cause = TARGETS_NOT_READ_CAUSE,
+                    error_kind = %map_error(error).code,
+                    "the targets of a committed WorkGraph write could not be read; the whole answer carries the item without them"
+                );
+                json!({
+                    "item": item,
+                    "targets_not_read": { "cause": TARGETS_NOT_READ_CAUSE },
+                })
+            }
+        }
+    }
+}
+
 /// The answer of a mutation tool whose write left `item`: its receipt, or
-/// the whole item when the call asked for it. The whole item is answered
-/// as a read answers it, with its targets beside its released members;
-/// they are read only for that answer, so a receipt costs no read of them.
+/// the whole item when the call asked for it. The whole answer is the item
+/// as the write left it, with its targets read after the write
+/// ([`WorkGraphService::written_item_answer`]); a receipt costs no read of
+/// the targets.
 ///
-/// The write is committed when this is called, so a store that cannot say
-/// which event it appended does not fail the call: the receipt is answered
-/// without a sequence and the failure is logged.
+/// The write is committed when this is called, so no read made after it
+/// fails the call. A store that cannot say which event it appended answers
+/// the receipt without a sequence, and one that cannot read the targets
+/// answers the item with `targets_not_read`; each failure is logged.
 pub(crate) async fn mutation_answer(
     service: &WorkGraphService,
     answer: MutationAnswer,
@@ -246,16 +294,14 @@ pub(crate) async fn mutation_answer(
     changed: Change,
 ) -> Result<Value, WorkGraphToolError> {
     match answer {
-        MutationAnswer::Full => {
-            let view = service.item_view(item).await.map_err(map_error)?;
-            Ok(json!({ "item": view }))
-        }
+        MutationAnswer::Full => Ok(service.written_item_answer(item).await),
         MutationAnswer::Receipt => receipt_of(service, &item, changed).await,
     }
 }
 
-/// [`mutation_answer`] for a write that already answered the item with
-/// its targets (a create, an update): the whole answer is that view.
+/// [`mutation_answer`] for a write that itself answered the item with its
+/// targets (a create, an update that names a target): the whole answer is
+/// that view, and no read follows the write.
 pub(super) async fn view_mutation_answer(
     service: &WorkGraphService,
     answer: MutationAnswer,

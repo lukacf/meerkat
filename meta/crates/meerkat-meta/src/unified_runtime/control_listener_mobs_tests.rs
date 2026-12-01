@@ -2244,6 +2244,8 @@ async fn the_handler_of_a_keyed_verb_is_built_without_a_wait_for_the_mobs_first_
         mobs: host.runtime.mob_resolver_of_its_own_task(),
         keyed_inject: Arc::clone(&host.runtime.keyed_inject_slot),
         candidate_launch: false,
+        contacts: Arc::clone(&host.runtime.control_contacts),
+        host_events: host.runtime.host_member_events(),
     };
 
     let _owed = record.owe_a_first_read_in_tests();

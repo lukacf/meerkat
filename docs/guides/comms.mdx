@@ -280,16 +280,30 @@ A message, request or response to a peer over TCP or UDS has to fit one
 frame: `max_message_bytes` (1,048,576 by default, and never more than that).
 The size is counted on the encoded envelope as it would be written, with
 every image the message carries: an image named by `image_ref` travels as its
-bytes, so it counts in full.
+bytes, so it counts in full. A message's delivery marks are written into the
+same frame and count too.
 
 A send that does not fit is refused before a connection is opened. The send
 fails with `SendError::MessageTooLarge { limit_bytes, actual_bytes,
 largest_attachment }`, and the comms tools answer an error that begins with
 `message_too_large`, with the message's size, the limit and, where the
 message carries inline media, the size and media type of the largest one.
+`largest_attachment` is about inline images and video only: an attachment a
+delivery mark names is a description (a name, a media type, a size, and
+where its content is or that it was too large to carry), it counts in the
+frame as that description, and it is never what `largest_attachment`
+reports.
 Nothing was sent and nothing is cut to fit. The same message is refused
 again, so the sender has to send less or send it in parts. The receiver is
 told nothing, because nothing reached it.
+
+The acknowledgement comes back as a frame of its own, and the sender reads it
+under the same limit. An acknowledgement that names the delivery marks the
+receiver took is a little larger than a plain one. With a limit set so low
+that the acknowledgement does not fit, the message is delivered and its send
+still fails, as for an acknowledgement that was lost; at such a limit a
+marked message can fail that way where the same message without marks is
+acknowledged.
 
 The size is judged only after the sender's own trust store has named the
 peer, so the answer says nothing about a peer the sender does not trust: a
@@ -817,17 +831,63 @@ learned nothing about its input.
 
 - An owed answer is held in memory. It stops being owed when the receiving
   runtime claims it to send it, before the transport is tried: when the
-  input's own end is observed, or in the pass an end of its session runs.
+  exact cancel of a queued input has ended it, when the input's own end is
+  observed, or in the pass an end of its session runs.
   A claimed answer's send is tried once, no timer sends what stays owed, and
   no store holds it.
-- That pass is bounded at 5 seconds. An answer whose send is in flight when
-  the bound is reached is already claimed: it is not owed any more and its
-  send is not repeated. The send is cut where it stands, and the runtime
-  that owed the answer does not learn whether it reached the peer. An answer
-  the pass had not reached stays owed and is sent at the next end of the
-  same registration, if one comes. The wait for a change to the session that
-  is under way when the pass starts counts in the bound: a pass that waits
-  past it sends nothing and leaves everything owed as it was.
+- The exact cancel of a queued input sends what the session owes before it
+  resolves the input's waiter, and a retire sends what it made owed before
+  it answers. Both send in work the runtime owns, and their sends are not
+  cut: a pass waits for its sends for 5 seconds and starts no further send
+  after that, so an answer it had not claimed stays owed, while a send it
+  has started stays with its transport until the transport answers. A send
+  to a peer on a socket ends at the send budget of its route (the configured
+  acknowledgement timeout, 30 seconds by default; a timeout configured as
+  zero sets no bound). A response handed to a
+  peer in the same process waits for room in that peer's queue and has no
+  bound of its own. The exact cancel and the retire answer their callers at
+  the bound of their pass, whatever is still in flight: a retire always
+  answers. A caller that is about to take the wire away waits for the
+  session's sends in flight first, under a bound of its own
+  (`MeerkatMachine::wait_owed_peer_end_answer_sends`).
+- A mob's retirement of a member does that: it cancels the member's queued
+  inputs by the exact cancel of each and its active turn, then waits until
+  none of the session's owed answers has its send in flight, for at most 10
+  seconds (a third of the 30 seconds a retire gives its caller), and then
+  detaches the member and removes it from its peers' trust. A retirement
+  that is taken up again waits those 10 seconds once. So an answer is handed
+  to its transport while its sender still accepts the member's frames,
+  unless its send outlasts that wait: the retirement goes on, the answer is
+  no longer owed, and it may meet a peer that no longer trusts the member
+  and drops it. A requester whose own queue is full and never drained for
+  that whole wait gets no answer from a retiring member. A peer's input that
+  arrives at the member after the retirement's cancels and before its
+  detach is not ended by those cancels, and it is not established that its
+  sender is answered before the trust is removed; that window is older than
+  the wait, which widens it to at most those 10 seconds, only while a send
+  is in flight. The cancels run one
+  after another and each can take up to the bound of its pass, so over
+  several queued inputs the cancels and the wait can outlast those 30
+  seconds: the retire then answers that the retirement is in progress and
+  names its stage. From its durable start the retirement is the mob's own
+  and runs on to its end without another retire, the sends go on, and a
+  retire made while it runs is answered its stage at once.
+  The observer of an input's own end is a task nothing waits for, and it
+  claims before it sends. Where it is the first to claim and the wire to
+  the sender is taken away before its send, the claimed answer reaches
+  nobody and is not sent again. Two ends are still claimed by that observer
+  first: an input that a run had only staged when a retirement cancelled the
+  run, and an input recalled just before a retirement.
+- The pass of a stop, of an unregister, of a destroy and of the sweep of a
+  retired runtime is bounded at 5 seconds and ends its sends there. An
+  answer whose send is in flight when that bound is reached is already
+  claimed: it is not owed any more and its send is not repeated. The send is
+  cut where it stands, and the runtime that owed the answer does not learn
+  whether it reached the peer. An answer a pass had not reached stays owed
+  and is sent at the next end of the same registration, if one comes. The
+  wait for a change to the session that is under way when a pass starts
+  counts in its bound: a pass that waits past it sends nothing and leaves
+  everything owed as it was.
 - An input whose run failed and that went back to its lane has not ended,
   and the peer's record stands. Its delivery has no waiter left to observe a
   later end: when it ends while its session lives on, its answer is owed and

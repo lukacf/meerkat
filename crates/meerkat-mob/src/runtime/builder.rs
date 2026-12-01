@@ -11372,10 +11372,16 @@ impl MobBuilder {
         // The host's build preparer reads through this restore's own handle,
         // the launch's owner authority, as every wake's preparation does.
         let host_read_handle = tool_handle.read_handle();
+        // The restored sessions are built with the accept of their comms
+        // listeners held. Each restore hands this guard the member's comms
+        // runtime; the listeners are released once the trust batch below has
+        // run, and on every earlier way out of this start.
+        let held_member_listeners = RestoredMemberListeners::default();
         let restore_context = ResumeMemberRestoreContext {
             definition,
             session_service,
             provisioner,
+            restored_listeners: Some(&held_member_listeners),
             active_ids: &active_ids,
             recorded_continuity: &recorded_continuity,
             spawn_member_customizer,
@@ -11736,6 +11742,9 @@ impl MobBuilder {
             &tool_handle.restore_diagnostics,
         )
         .await?;
+        // The trust batch restored the rows of the edges MobMachine holds:
+        // the restored members' listeners begin to accept.
+        drop(held_member_listeners);
         // The boot set settled (each member is bound or Broken) and every
         // legacy member's endpoint is recovered: seal the plan. From here on
         // every Dormant or Waking member has a durable endpoint or owes one,
@@ -13021,6 +13030,11 @@ pub(super) struct ResumeMemberRestoreContext<'a> {
     pub(super) definition: &'a Arc<MobDefinition>,
     pub(super) session_service: &'a Arc<dyn MobSessionService>,
     pub(super) provisioner: &'a MultiBackendProvisioner,
+    /// A cold resume's guard over the listeners of the members it restores
+    /// ([`RestoredMemberListeners`]): each restore hands it the member's
+    /// comms runtime as soon as its provision returns. `None` on a wake,
+    /// whose own steps release the member's listeners.
+    pub(super) restored_listeners: Option<&'a RestoredMemberListeners>,
     /// The sessions with a live actor when the resume began.
     pub(super) active_ids: &'a HashSet<SessionId>,
     pub(super) recorded_continuity: &'a RecordedContinuity,
@@ -13568,6 +13582,55 @@ fn member_restore_reapplied<T>(
             entry.agent_identity
         ))
     })
+}
+
+/// The comms runtimes of the members a cold resume restored. Their sessions
+/// were built with the accept of their comms listeners held
+/// (`RuntimeRevivalIntent::ColdRestore`), because the resume restores their
+/// trust rows afterwards, in its trust batch. Dropping this releases them
+/// (`CommsRuntime::release_held_listeners`). The resume makes it before its
+/// first restore and each restore hands it the member's comms runtime as
+/// soon as its provision returns; the resume drops it once the trust batch
+/// has run, and a resume that fails or is dropped before that drops it on
+/// its way out, so a member whose restore handed its runtime over is not
+/// left with listeners that are bound and never accept. (A member whose
+/// provision is still in flight when the resume is dropped has not been
+/// handed over.) A runtime with no held listener is left as it is.
+#[cfg(feature = "runtime-adapter")]
+#[derive(Default)]
+pub(super) struct RestoredMemberListeners(
+    std::sync::Mutex<Vec<Arc<dyn meerkat_core::agent::CommsRuntime>>>,
+);
+
+#[cfg(feature = "runtime-adapter")]
+impl RestoredMemberListeners {
+    /// Take the comms runtime of the member a restore just provisioned.
+    pub(super) async fn take(&self, provisioner: &MultiBackendProvisioner, member_ref: &MemberRef) {
+        if let Some(comms) = MobProvisioner::comms_runtime(provisioner, member_ref).await {
+            self.hold(comms);
+        }
+    }
+
+    /// Hold `comms` until this guard is dropped.
+    pub(super) fn hold(&self, comms: Arc<dyn meerkat_core::agent::CommsRuntime>) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(comms);
+    }
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl Drop for RestoredMemberListeners {
+    fn drop(&mut self) {
+        let runtimes = self
+            .0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for comms in runtimes.drain(..) {
+            comms.release_held_listeners();
+        }
+    }
 }
 
 /// Restore `restore_set` (see [`resume_restore_set`]) in a cold resume.
@@ -14891,6 +14954,9 @@ pub(super) async fn provision_durable_member_restore(
         .await
     {
         Ok(receipt) => {
+            if let Some(held) = ctx.restored_listeners {
+                held.take(ctx.provisioner, &receipt.member_ref).await;
+            }
             let created_bridge_session_id = receipt
                 .member_ref
                 .bridge_session_id()
@@ -15316,7 +15382,12 @@ async fn provision_fresh_member_session(
         return Ok(outcome);
     }
     let receipt = match ctx.provisioner.provision_member(provision_request).await {
-        Ok(receipt) => receipt,
+        Ok(receipt) => {
+            if let Some(held) = ctx.restored_listeners {
+                held.take(ctx.provisioner, &receipt.member_ref).await;
+            }
+            receipt
+        }
         Err(error) => {
             unstage_member_build_hold(ctx, &admitted_bridge_session_id).await;
             // A host refusal of this member's registration breaks only this

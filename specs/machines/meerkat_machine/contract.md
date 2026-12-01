@@ -366,9 +366,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `live_close_observation_sequence_by_channel`: `Map<String, u64>`
 - `live_close_status_by_channel`: `Map<String, LiveClosePublicStatus>`
 - `live_close_settlement_deferred_channels`: `Set<String>`
-- `live_close_replay_running_channels`: `Set<String>`
-- `live_close_replay_outcome_by_channel`: `Map<String, LiveCloseReplayOutcome>`
-- `live_close_replay_subject_channel`: `Option<String>`
 - `live_command_result_sequence`: `u64`
 - `live_command_acceptance_sequence_by_channel`: `Map<String, u64>`
 - `live_command_kind_by_channel`: `Map<String, LiveCommandPublicKind>`
@@ -504,6 +501,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `compaction_requested`: `Bool`
 - `staged_rollback_ended_run`: `Option<RunId>`
 - `staged_rollback_ended_inputs`: `Set<String>`
+- `live_close_replay_running_channels`: `Set<String>`
+- `live_close_replay_outcome_by_channel`: `Map<String, LiveCloseReplayOutcome>`
+- `live_close_replay_subject_channel`: `Option<String>`
 
 ## Inputs
 - `RegisterSession`(session_id: SessionId, runtime_epoch_id: Option<RuntimeEpochId>, initial_run_start_holds: Set<RunStartHoldReason>)

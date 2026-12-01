@@ -1162,10 +1162,7 @@ impl Router {
         // receiver's queue took the marks with the envelope, so the marks
         // sent are the marks taken.
         let took = match &result {
-            Ok(_) if sent_in_process => PeerMessageMember::taken(
-                extras.marks.brief.is_some(),
-                extras.marks.attachments.is_some(),
-            ),
+            Ok(_) if sent_in_process => PeerMessageMember::taken(&extras.marks),
             _ => took,
         };
         result.map(|outcome| (outcome, took))
@@ -1228,7 +1225,7 @@ mod tests {
                 sig: crate::identity::Signature::new([0u8; 64]),
             };
             envelope.sign(&router.keypair);
-            let named = PeerMessageMember::taken(true, false);
+            let named = Some(vec![PeerMessageMember::Brief]);
             let naming = named.clone();
 
             let (mut client, server) = tokio::io::duplex(4096);

@@ -164,10 +164,7 @@ where
     };
     // What an acknowledgement names as taken: the marks this receiver read
     // from the verified frame. A mark that did not read is not among them.
-    let took = PeerMessageMember::taken(
-        message_marks.brief.is_some(),
-        message_marks.attachments.is_some(),
-    );
+    let took = PeerMessageMember::taken(&message_marks);
     let envelope = frame.envelope;
 
     // Verify the envelope is addressed to a resolvable local identity. One

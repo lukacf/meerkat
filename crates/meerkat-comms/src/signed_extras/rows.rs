@@ -317,7 +317,10 @@ fn a_released_reader_takes_a_marked_message_as_an_ordinary_one() {
 fn a_released_reader_takes_an_acknowledgement_that_names_marks_as_an_ordinary_one() {
     let receiver = Keypair::generate();
     let answered = Uuid::new_v4();
-    let took = SignedKindExtras::took(PeerMessageMember::taken(true, true));
+    let took = SignedKindExtras::took(Some(vec![
+        PeerMessageMember::Brief,
+        PeerMessageMember::Attachments,
+    ]));
     let (_, bytes) = sent_bytes(
         &receiver,
         MessageKind::Ack {
@@ -504,7 +507,7 @@ fn marks_changed_removed_or_added_after_signing_fail_the_check_as_received() {
     let naming = with_kind_edited(&ack, |kind| {
         kind.push((
             Value::Text("took".to_string()),
-            Value::serialized(&PeerMessageMember::taken(true, false)).expect("members encode"),
+            Value::serialized(&Some(vec![PeerMessageMember::Brief])).expect("members encode"),
         ));
     });
     assert!(
@@ -521,7 +524,10 @@ fn marks_changed_removed_or_added_after_signing_fail_the_check_as_received() {
 fn the_extras_ride_only_the_kinds_they_belong_to() {
     let sender = Keypair::generate();
     let marks = SignedKindExtras::marks(both_marks());
-    let took = SignedKindExtras::took(PeerMessageMember::taken(true, true));
+    let took = SignedKindExtras::took(Some(vec![
+        PeerMessageMember::Brief,
+        PeerMessageMember::Attachments,
+    ]));
     let request = MessageKind::Request {
         intent: "review".to_string(),
         params: serde_json::json!({}),
@@ -574,8 +580,11 @@ fn the_extras_ride_only_the_kinds_they_belong_to() {
     // A request whose kind map was given marks by its signer, and a message
     // given taken marks: signed, verified, and read as nothing.
     let marks_value = Value::serialized(&both_marks()).expect("marks encode");
-    let took_value =
-        Value::serialized(&PeerMessageMember::taken(true, true)).expect("members encode");
+    let took_value = Value::serialized(&Some(vec![
+        PeerMessageMember::Brief,
+        PeerMessageMember::Attachments,
+    ]))
+    .expect("members encode");
     for (kind, key, value) in [
         (request, "marks", marks_value),
         (message("hello"), "took", took_value),
@@ -617,7 +626,7 @@ fn a_mark_that_does_not_read_is_absent_and_the_frame_still_verifies() {
             "a brief this build refuses beside attachments it reads",
             Value::Map(vec![
                 (Value::Text("brief".to_string()), empty_topic),
-                (Value::Text("attachments".to_string()), attachments.clone()),
+                (Value::Text("attachments".to_string()), attachments),
             ]),
             PeerMessageMarks::default().with_attachments(
                 both_marks()

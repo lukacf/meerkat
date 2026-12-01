@@ -198,11 +198,86 @@ async fn a_marked_message_reaches_the_claim_and_its_acknowledgement_names_what_w
     );
     assert_eq!(
         SignedKindExtras::of_received(&ack).took,
-        PeerMessageMember::taken(true, true)
+        Some(vec![
+            PeerMessageMember::Brief,
+            PeerMessageMember::Attachments
+        ])
     );
 }
 
-/// A fenced message carries its marks to the claim as a plain one does.
+/// A fenced message carries its marks as a plain one does: its receiver,
+/// placed as the member the fence names, admits it with both marks on the
+/// entry and the claim, and the signed acknowledgement names both as taken.
+#[tokio::test]
+async fn a_marked_fenced_message_is_admitted_with_its_marks_and_acknowledged_with_what_was_taken() {
+    let sender = make_keypair();
+    let receiver = make_keypair();
+    let receiver_key = receiver.public_key();
+    let trusted = make_trusted_peers(&sender.public_key());
+    let (inbox, inbox_sender, finalizer) = classified_inbox_for_trust_with_runtime(&trusted, true);
+    let expected_recipient = finalizer
+        .place_test_member()
+        .await
+        .expect("the receiving session is placed as a member");
+    let frame = marked_frame(
+        &sender,
+        receiver_key,
+        MessageKind::IncarnationFencedMessage {
+            objective_id: None,
+            content_taint: None,
+            blocks: None,
+            body: "fenced work".to_string(),
+            handling_mode: None,
+            expected_recipient,
+        },
+        both_marks(),
+    );
+    let sent_id = frame.envelope.id;
+    let bytes = length_prefixed(&frame.raw);
+    let claim = spawn_claim_marks(Arc::new(inbox), finalizer);
+
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    tokio::spawn(async move {
+        client_write.write_all(&bytes).await.unwrap();
+    });
+    let handle =
+        tokio::spawn(
+            async move { handle_connection(server, true, &receiver, &inbox_sender).await },
+        );
+    let ack = read_one_frame(&mut client_read).await;
+    handle
+        .await
+        .unwrap()
+        .expect("the fenced message is admitted");
+
+    let claimed = claim.await.unwrap();
+    assert_eq!(claimed.entry_marks, both_marks());
+    assert_eq!(claimed.claim_marks, both_marks());
+    assert_eq!(claimed.candidate.interaction.id.0, sent_id);
+    assert!(matches!(
+        claimed.candidate.interaction.content,
+        meerkat_core::InteractionContent::IncarnationFencedMessage { .. }
+    ));
+    assert!(
+        matches!(ack.envelope.kind, MessageKind::Ack { in_reply_to } if in_reply_to == sent_id)
+    );
+    assert_eq!(ack.envelope.from, receiver_key);
+    assert!(
+        ack.verify_signature(),
+        "the naming acknowledgement is signed"
+    );
+    assert_eq!(
+        SignedKindExtras::of_received(&ack).took,
+        Some(vec![
+            PeerMessageMember::Brief,
+            PeerMessageMember::Attachments
+        ])
+    );
+}
+
+/// A fenced message whose fence does not hold is not acknowledged; the claim
+/// the receiver refused it from was built with its marks.
 #[tokio::test]
 async fn a_marked_fenced_message_reaches_the_claim_with_its_marks() {
     let sender = make_keypair();
@@ -362,7 +437,7 @@ async fn a_mark_that_does_not_read_is_absent_and_the_acknowledgement_names_only_
     assert!(ack.verify_signature());
     assert_eq!(
         SignedKindExtras::of_received(&ack).took,
-        PeerMessageMember::taken(false, true)
+        Some(vec![PeerMessageMember::Attachments])
     );
 }
 
@@ -483,7 +558,13 @@ async fn a_marked_send_over_a_socket_returns_the_marks_its_receiver_took() {
         outcome.delivery,
         meerkat_core::comms::PeerDeliveryOutcome::Acked
     );
-    assert_eq!(took, PeerMessageMember::taken(true, true));
+    assert_eq!(
+        took,
+        Some(vec![
+            PeerMessageMember::Brief,
+            PeerMessageMember::Attachments
+        ])
+    );
     serving
         .await
         .unwrap()

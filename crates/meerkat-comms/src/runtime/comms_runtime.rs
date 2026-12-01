@@ -1255,7 +1255,8 @@ impl CoreCommsRuntime for CommsRuntime {
     /// The one send path of this runtime. `marks` ride a peer message, plain
     /// or fenced, to its receiver: as signed entries of the envelope's kind
     /// over a socket, beside the envelope in process. A command of another
-    /// kind given marks is refused; it is never sent without them.
+    /// kind given marks is refused; it is never sent without them. The
+    /// receipt's marks delivery holds the marks the receiver named as taken.
     async fn send_marked(
         &self,
         cmd: CommsCommand,
@@ -1273,6 +1274,8 @@ impl CoreCommsRuntime for CommsRuntime {
                 "delivery marks are carried by a peer message only".into(),
             ));
         }
+        // What the receiver of a peer message named as taken of its marks.
+        let mut taken = None;
         let receipt: Result<SendReceipt, SendError> = match cmd {
             CommsCommand::Input {
                 body,
@@ -1360,9 +1363,12 @@ impl CoreCommsRuntime for CommsRuntime {
                     crate::signed_extras::SignedKindExtras::marks(marks),
                 )
                 .await
-                .map(|(outcome, _took)| SendReceipt::PeerMessageSent {
-                    envelope_id: outcome.envelope_id,
-                    delivery: outcome.delivery,
+                .map(|(outcome, took)| {
+                    taken = took;
+                    SendReceipt::PeerMessageSent {
+                        envelope_id: outcome.envelope_id,
+                        delivery: outcome.delivery,
+                    }
                 })
             }
             CommsCommand::IncarnationFencedPeerMessage {
@@ -1392,9 +1398,12 @@ impl CoreCommsRuntime for CommsRuntime {
                     crate::signed_extras::SignedKindExtras::marks(marks),
                 )
                 .await
-                .map(|(outcome, _took)| SendReceipt::PeerMessageSent {
-                    envelope_id: outcome.envelope_id,
-                    delivery: outcome.delivery,
+                .map(|(outcome, took)| {
+                    taken = took;
+                    SendReceipt::PeerMessageSent {
+                        envelope_id: outcome.envelope_id,
+                        delivery: outcome.delivery,
+                    }
                 })
             }
             CommsCommand::PeerLifecycle { to, kind, params } => self
@@ -1573,12 +1582,10 @@ impl CoreCommsRuntime for CommsRuntime {
                 })
             }
         };
-        // What the receiver took of each mark is a member of the marks
-        // delivery; it names none, so the value is the empty one.
         receipt.map(|receipt| {
             meerkat_core::comms::MarkedSendReceipt::new(
                 receipt,
-                meerkat_core::comms::PeerMessageMarksDelivery::default(),
+                meerkat_core::comms::PeerMessageMarksDelivery::default().with_taken(taken),
             )
         })
     }
@@ -4917,6 +4924,10 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[path = "inbox_read_rows.rs"]
     mod inbox_read_rows;
+
+    #[cfg(feature = "workspace-tests")]
+    #[path = "marks_receipt_rows.rs"]
+    mod marks_receipt_rows;
 
     async fn snapshot_runtime_candidates(
         runtime: &CommsRuntime,

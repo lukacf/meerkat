@@ -664,6 +664,7 @@ modules = [
     "mcp::tools::tests::marks_carry_rows",
     "plain_listener",
     "runtime::comms_runtime::tests::inbox_read_rows",
+    "runtime::comms_runtime::tests::marks_receipt_rows",
 ]
 tests = [
     "classify::tests::a_response_is_queued_only_when_its_signer_is_admitted",

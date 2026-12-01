@@ -82,7 +82,20 @@ async fn a_marked_send_through_the_runtime_carries_the_marks_to_the_receivers_cl
         "{:?}",
         marked.receipt
     );
-    assert!(marked.marks_delivery.is_empty());
+    // The receipt says what the receiver took: both marks.
+    assert_eq!(
+        marked.marks_delivery.taken,
+        Some(vec![
+            meerkat_core::comms::PeerMessageMember::Brief,
+            meerkat_core::comms::PeerMessageMember::Attachments,
+        ])
+    );
+    assert_eq!(
+        marked
+            .marks_delivery
+            .took(&meerkat_core::comms::PeerMessageMember::Brief),
+        Some(true)
+    );
 
     let (marks, candidate) = read.await.expect("claim task");
     assert_eq!(marks, both_marks());
@@ -282,9 +295,17 @@ async fn an_unmarked_send_carries_no_mark_and_only_a_peer_message_takes_one() {
         make_runtime_less_inproc_delivery_pair().await;
     let read = spawn_claim_read(receiver, finalizer);
 
-    CoreCommsRuntime::send(sender.as_ref(), command(peer_id, None))
-        .await
-        .expect("the runtime sends the message");
+    // A send given no mark through the marked send is the plain send: the
+    // claim holds no mark and the receipt names none as taken.
+    let unmarked = CoreCommsRuntime::send_marked(
+        sender.as_ref(),
+        command(peer_id, None),
+        PeerMessageMarks::default(),
+        None,
+    )
+    .await
+    .expect("the runtime sends the message");
+    assert!(unmarked.marks_delivery.is_empty());
     let (marks, _candidate) = read.await.expect("claim task");
     assert!(marks.is_empty(), "{marks:?}");
 

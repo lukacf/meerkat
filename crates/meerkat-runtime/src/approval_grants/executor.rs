@@ -8,11 +8,13 @@
 //! is retired, the controller grant revoked and the fact settled
 //! (`DurableDecisionService::settle_cleanup`). Every path that ends the
 //! approved work (its watcher, a refused admission, an ended decision's
-//! notice) cleans up the same way, and Core's pass sweeps whatever a path
-//! left: it reads the unrevoked branch controller grants from the grant
-//! owner and the open branches from the host, and reads each one's decision.
+//! notice) cleans up the same way; the watcher attempts its cleanup again
+//! until it is done, and Core's pass sweeps whatever a path left: it reads
+//! the unrevoked branch controller grants from the grant owner and the open
+//! branches from the host, and reads each one's decision.
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -147,6 +149,23 @@ pub(crate) enum Cleanup {
     Done,
     /// A step could not be taken now; the next pass takes it.
     Pending,
+}
+
+/// The pause before a watcher makes its second attempt at a cleanup.
+const CLEANUP_RETRY_FIRST: Duration = Duration::from_millis(10);
+/// The longest pause between two attempts of a watcher at a cleanup.
+const CLEANUP_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// How a watcher's attempts at a cleanup ended
+/// ([`ApprovalGrants::clean_up_until_done`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchedCleanup {
+    /// The cleanup is done.
+    Done,
+    /// The runtime's custody or the composition is gone: the runtime the
+    /// branch ran in has ended, with the cleanup left to the next runtime's
+    /// pass.
+    RuntimeEnded,
 }
 
 /// Whether the cleanup of a decision is due now, as a sweep reads it.
@@ -459,13 +478,56 @@ impl ApprovalGrants {
                     () = ended => {}
                     () = crate::tokio::time::sleep(Duration::from_millis(left_ms)) => {}
                 }
-                let _ = watcher.clean_up(&decision_id).await;
-                if let Ok(mut watched) = watcher.0.watched.lock() {
-                    watched.remove(&decision_id);
-                }
+                // Held weakly from here on: the watcher keeps nothing of the
+                // host alive while it waits to attempt the cleanup again.
+                let composition = Arc::downgrade(&watcher.0);
+                drop(watcher);
+                Self::clean_up_until_done(composition, &decision_id).await;
             });
         }
         Some(receipt)
+    }
+
+    /// The watcher's cleanup of `decision`, attempted until it is done: one
+    /// attempt does not discharge it. While an attempt answers
+    /// [`Cleanup::Pending`] (a step could not be taken now: the grant
+    /// owner's state or the runtime's custody was held for a moment, or work
+    /// still runs under the branch's controller grant), it is made again
+    /// after a pause, which doubles from [`CLEANUP_RETRY_FIRST`] up to
+    /// [`CLEANUP_RETRY_MAX`]. Nothing is held across a pause, the
+    /// composition included. Every step of the cleanup is idempotent, so a
+    /// pass that cleans the decision up first makes the next attempt answer
+    /// done; the pass stays the backstop for a process that stopped. The
+    /// attempts end without the cleanup only when the runtime's custody or
+    /// this composition is gone: the runtime the branch ran in has ended,
+    /// and the next runtime's pass sweeps what is left.
+    pub(super) async fn clean_up_until_done(
+        composition: Weak<super::Inner>,
+        decision: &DecisionId,
+    ) -> WatchedCleanup {
+        let mut pause = CLEANUP_RETRY_FIRST;
+        loop {
+            let Some(inner) = composition.upgrade() else {
+                return WatchedCleanup::RuntimeEnded;
+            };
+            let watcher = Self(inner);
+            let end = if watcher.clean_up(decision).await == Cleanup::Done {
+                Some(WatchedCleanup::Done)
+            } else if watcher.0.controller_custody.upgrade().is_none() {
+                Some(WatchedCleanup::RuntimeEnded)
+            } else {
+                None
+            };
+            if let Some(end) = end {
+                if let Ok(mut watched) = watcher.0.watched.lock() {
+                    watched.remove(decision);
+                }
+                return end;
+            }
+            drop(watcher);
+            crate::tokio::time::sleep(pause).await;
+            pause = pause.saturating_mul(2).min(CLEANUP_RETRY_MAX);
+        }
     }
 
     /// The approved work of `decision_id` cannot be admitted for good: tell

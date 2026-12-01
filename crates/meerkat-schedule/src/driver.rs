@@ -3742,6 +3742,731 @@ mod tests {
         assert!(!report.fault_fingerprint().is_empty());
     }
 
+    /// A schedule that is due every ten seconds and plans one occurrence at
+    /// a time, started far enough back that the due times of the rows below
+    /// are all in the past and inside its catch-up window.
+    fn every_ten_seconds_request() -> CreateScheduleRequest {
+        let start_at_utc = DateTime::<Utc>::from_timestamp_millis(
+            (Utc::now() - Duration::seconds(100)).timestamp_millis(),
+        )
+        .expect("a timestamp");
+        CreateScheduleRequest {
+            name: Some("every-ten-seconds".into()),
+            description: None,
+            trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                start_at_utc,
+                every_seconds: 10,
+                end_at_utc: None,
+            }),
+            target: materialize_on_demand_target("scheduled prompt"),
+            misfire_policy: MisfirePolicy::CatchUpWithin { window_seconds: 60 },
+            overlap_policy: OverlapPolicy::AllowConcurrent,
+            missing_target_policy: MissingTargetPolicy::MarkMisfired,
+            labels: BTreeMap::new(),
+            planning_horizon_days: Some(1),
+            planning_horizon_occurrences: Some(1),
+        }
+    }
+
+    fn completing_driver(
+        store: Arc<dyn ScheduleStore>,
+        delivery: Arc<CompletingDelivery>,
+    ) -> ScheduleDriver {
+        ScheduleDriver::new(
+            ScheduleService::new(store.clone()),
+            store,
+            Arc::new(ReadyProbe),
+            delivery,
+            "driver-owner",
+            ScheduleDriverConfig {
+                claim_limit: 8,
+                lease_duration: Duration::seconds(30),
+            },
+        )
+    }
+
+    /// The due times of every occurrence the store holds for the schedule,
+    /// in the store's order.
+    async fn due_times_of(
+        service: &ScheduleService,
+        schedule_id: &crate::ScheduleId,
+    ) -> Vec<DateTime<Utc>> {
+        service
+            .list_occurrences(schedule_id)
+            .await
+            .expect("occurrences")
+            .into_iter()
+            .map(|occurrence| occurrence.due_at_utc)
+            .collect()
+    }
+
+    fn assert_one_occurrence_for_each_due_time(due_times: &[DateTime<Utc>]) {
+        let distinct: BTreeSet<_> = due_times.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            due_times.len(),
+            "a due time has two occurrences: {due_times:?}"
+        );
+    }
+
+    /// The state a refill's first plan cannot see. The planner plans from a
+    /// schedule's pending occurrences and its planning cursor. Here the
+    /// schedule's first due time is planned (the cursor stands at it), and
+    /// another writer wrote the next due time's occurrence straight through
+    /// the store and claimed it: the revision holds an occurrence beyond its
+    /// cursor that is not pending.
+    struct HeldBeyondTheCursor {
+        store: Arc<dyn ScheduleStore>,
+        service: ScheduleService,
+        schedule: crate::Schedule,
+        first: Occurrence,
+        held: Occurrence,
+    }
+
+    async fn a_due_time_held_beyond_the_planning_cursor() -> HeldBeyondTheCursor {
+        held_beyond_the_planning_cursor_of(every_ten_seconds_request(), Duration::seconds(10)).await
+    }
+
+    /// The same state for a schedule made from `request`, whose due times
+    /// are `step` apart.
+    async fn held_beyond_the_planning_cursor_of(
+        request: CreateScheduleRequest,
+        step: Duration,
+    ) -> HeldBeyondTheCursor {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::default());
+        let service = ScheduleService::new(store.clone());
+        let created = service.create(request).await.expect("create schedule");
+        let schedule = service.get(&created.schedule_id).await.expect("schedule");
+        let mut planned = service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("occurrences");
+        assert_eq!(planned.len(), 1);
+        let first = planned.remove(0);
+        assert_eq!(schedule.planning_cursor_utc, Some(first.due_at_utc));
+
+        let foreign = Occurrence::planned_write_from_schedule(
+            &schedule,
+            schedule.next_occurrence_ordinal,
+            first.due_at_utc + step,
+        )
+        .expect("a planned occurrence");
+        let held = foreign.occurrence().clone();
+        let _written = store
+            .commit_occurrence_write(foreign)
+            .await
+            .expect("the next due time's first occurrence is written");
+        let now_utc = Utc::now();
+        let claim = held
+            .clone()
+            .apply(OccurrenceLifecycleInput::Claim {
+                owner_id: "another-writer".into(),
+                at_utc: now_utc,
+                lease_expires_at_utc: now_utc + Duration::minutes(10),
+                claim_token: Uuid::now_v7(),
+                admission_evidence: crate::AdmissionEvidence::None,
+            })
+            .expect("claim");
+        let _claimed = store
+            .commit_occurrence_write(claim.into_authorized_write())
+            .await
+            .expect("the claim is written");
+        HeldBeyondTheCursor {
+            store,
+            service,
+            schedule,
+            first,
+            held,
+        }
+    }
+
+    /// The planner's side of the store's rule, in a driver tick. A refill
+    /// whose first plan holds a due time the revision already has (see
+    /// [`a_due_time_held_beyond_the_planning_cursor`]) is refused by the
+    /// store. The refill then reads the schedule and what the revision holds
+    /// from the store and plans once more: the tick reports no refill fault,
+    /// the due time after the held one is planned, the held due time keeps
+    /// its one occurrence and nothing is delivered for it a second time.
+    #[tokio::test]
+    async fn a_refused_refill_plans_again_from_the_store_and_the_held_due_time_fires_once() {
+        let HeldBeyondTheCursor {
+            store,
+            service,
+            schedule,
+            first,
+            held,
+        } = a_due_time_held_beyond_the_planning_cursor().await;
+        let delivery = Arc::new(CompletingDelivery::default());
+        let dispatched = Arc::clone(&delivery.dispatched_occurrences);
+        let driver = completing_driver(store.clone(), delivery);
+
+        // First tick: the first due time fires and leaves pending, so the
+        // schedule owes a refill.
+        let tick = driver.tick_once().await.expect("first tick");
+        assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
+        assert!(tick.refill_faults.is_empty(), "{tick:?}");
+
+        // Second tick: the refill's first plan is the held due time, the
+        // store refuses it, and the refill plans from the store.
+        let tick = driver.tick_once().await.expect("second tick");
+        assert!(tick.refill_faults.is_empty(), "{tick:?}");
+        assert_eq!(tick.planned_occurrences, 1, "{tick:?}");
+        let occurrences = service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("occurrences");
+        let of_the_held_due_time: Vec<_> = occurrences
+            .iter()
+            .filter(|occurrence| occurrence.due_at_utc == held.due_at_utc)
+            .map(|occurrence| occurrence.occurrence_id.clone())
+            .collect();
+        assert_eq!(
+            of_the_held_due_time,
+            std::slice::from_ref(&held.occurrence_id),
+            "the held due time has its one occurrence"
+        );
+        let after_the_held_one: Vec<_> = occurrences
+            .iter()
+            .filter(|occurrence| occurrence.due_at_utc > held.due_at_utc)
+            .collect();
+        assert_eq!(after_the_held_one.len(), 1, "{occurrences:?}");
+        assert_eq!(
+            after_the_held_one[0].due_at_utc,
+            held.due_at_utc + Duration::seconds(10),
+            "the due time after the held one is planned"
+        );
+        assert_eq!(
+            dispatched.lock().await.as_slice(),
+            [
+                first.occurrence_id.clone(),
+                after_the_held_one[0].occurrence_id.clone()
+            ],
+            "this driver delivered the first due time and the one after the held one, \
+             and nothing for the held one"
+        );
+
+        // Third tick: the planning cursor is past the held due time, so the
+        // refill's first plan is accepted.
+        let tick = driver.tick_once().await.expect("third tick");
+        assert_eq!(
+            (tick.planned_occurrences, tick.refill_faults.len()),
+            (1, 0),
+            "{tick:?}"
+        );
+        assert_one_occurrence_for_each_due_time(
+            &due_times_of(&service, &schedule.schedule_id).await,
+        );
+    }
+
+    /// The same refusal through `refill_horizon`: the call plans again from
+    /// the store and answers the occurrence it wrote, not the refusal.
+    #[tokio::test]
+    async fn a_refused_refill_horizon_plans_again_from_the_store() {
+        let HeldBeyondTheCursor {
+            store,
+            service,
+            schedule,
+            first: _,
+            held,
+        } = a_due_time_held_beyond_the_planning_cursor().await;
+        // The first due time is claimed, so the schedule holds no pending
+        // occurrence and a refill has one to plan.
+        let executor_lease = test_executor_lease(&store).await;
+        let claimed = store
+            .claim_due_occurrences(
+                &executor_lease,
+                ClaimDueRequest {
+                    owner_id: "driver-owner".to_string(),
+                    limit: 8,
+                    lease_duration: Duration::seconds(30),
+                },
+            )
+            .await
+            .expect("claim the first due time");
+        assert_eq!(claimed.transitions.len(), 1);
+        assert!(claimed.row_faults.is_empty());
+
+        let planned = service
+            .refill_horizon(&schedule.schedule_id)
+            .await
+            .expect("a refused first plan is planned again from the store");
+        let planned_due_times: Vec<_> = planned
+            .iter()
+            .map(|occurrence| occurrence.due_at_utc)
+            .collect();
+        assert_eq!(
+            planned_due_times,
+            [held.due_at_utc + Duration::seconds(10)],
+            "the due time after the held one is planned"
+        );
+        assert_one_occurrence_for_each_due_time(
+            &due_times_of(&service, &schedule.schedule_id).await,
+        );
+    }
+
+    /// A refill that another writer overtook, on the in-memory store. A
+    /// tick reads its refill candidates first and plans from that read.
+    /// Here another service on the same store refills the schedule and its
+    /// new due time is delivered between this one's read and its refill.
+    /// This one's plan is then the due time the other already planned, with
+    /// a schedule write whose precondition no longer holds. The in-memory
+    /// store answers that as `Concurrency`, and the refill plans from the
+    /// store, after the other's planning cursor, in the same call: no
+    /// refill fault. The SQLite store answers the same class; its rows,
+    /// through a driver tick, are in `meerkat-store`
+    /// (`tests/schedule_lost_precondition_class.rs`).
+    #[tokio::test]
+    async fn a_refused_refill_overtaken_on_the_memory_store_plans_from_the_winners_cursor() {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::default());
+        let winner = ScheduleService::new(store.clone());
+        let loser = ScheduleService::new(store.clone());
+        let created = winner
+            .create(every_ten_seconds_request())
+            .await
+            .expect("create schedule");
+        let schedule_id = created.schedule_id.clone();
+        let delivery = Arc::new(CompletingDelivery::default());
+        let winners_driver = completing_driver(store.clone(), delivery);
+        let tick = winners_driver.tick_once().await.expect("first tick");
+        assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
+
+        // The overtaken side reads its candidates: the schedule owes a refill.
+        let read = store
+            .read_due_refill_candidates(8)
+            .await
+            .expect("refill candidates");
+        let candidate = read
+            .candidates
+            .into_iter()
+            .find(|candidate| candidate.schedule.schedule_id == schedule_id)
+            .expect("the schedule owes a refill");
+        assert!(candidate.pending_occurrences.is_empty());
+
+        // The other service refills first, and its due time fires.
+        let won = winner
+            .refill_horizon(&schedule_id)
+            .await
+            .expect("the winner's refill");
+        assert_eq!(won.len(), 1);
+        let tick = winners_driver.tick_once().await.expect("second tick");
+        assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
+        assert!(tick.refill_faults.is_empty(), "{tick:?}");
+        let winners_cursor = winner
+            .get(&schedule_id)
+            .await
+            .expect("schedule")
+            .planning_cursor_utc;
+        assert_eq!(winners_cursor, Some(won[0].due_at_utc));
+
+        // The overtaken side refills from what it read before.
+        let planned = loser
+            .refill_candidate(candidate, read.store_now_utc)
+            .await
+            .expect("an overtaken refill is no refill fault on this store");
+        let planned_due_times: Vec<_> = planned
+            .iter()
+            .map(|occurrence| occurrence.due_at_utc)
+            .collect();
+        assert_eq!(
+            planned_due_times,
+            [won[0].due_at_utc + Duration::seconds(10)],
+            "the loser plans the due time after the winner's cursor"
+        );
+        assert_one_occurrence_for_each_due_time(&due_times_of(&winner, &schedule_id).await);
+    }
+
+    /// The same overtaken refill where the other service's occurrence is
+    /// still pending: planned again from the store, the refill has nothing
+    /// to plan. The schedule was written since this side read it, so the
+    /// refill deadline in the store is the other service's and this side
+    /// records none against the deadline it read: the call answers no
+    /// occurrence and no error, and the schedule is not offered for a
+    /// refill again.
+    #[tokio::test]
+    async fn a_refused_refill_overtaken_with_nothing_left_to_plan_leaves_the_winners_deadline() {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::default());
+        let winner = ScheduleService::new(store.clone());
+        let loser = ScheduleService::new(store.clone());
+        let created = winner
+            .create(every_ten_seconds_request())
+            .await
+            .expect("create schedule");
+        let schedule_id = created.schedule_id.clone();
+        let winners_driver =
+            completing_driver(store.clone(), Arc::new(CompletingDelivery::default()));
+        let tick = winners_driver.tick_once().await.expect("first tick");
+        assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
+
+        let read = store
+            .read_due_refill_candidates(8)
+            .await
+            .expect("refill candidates");
+        let candidate = read
+            .candidates
+            .into_iter()
+            .find(|candidate| candidate.schedule.schedule_id == schedule_id)
+            .expect("the schedule owes a refill");
+
+        let won = winner
+            .refill_horizon(&schedule_id)
+            .await
+            .expect("the winner's refill");
+        assert_eq!(won.len(), 1);
+
+        let planned = loser
+            .refill_candidate(candidate, read.store_now_utc)
+            .await
+            .expect("an overtaken refill with nothing left to plan is no error on this store");
+        assert!(planned.is_empty(), "{planned:?}");
+        assert_eq!(
+            due_times_of(&winner, &schedule_id).await.len(),
+            2,
+            "the first due time and the winner's, nothing else"
+        );
+        let offered_again = store
+            .read_due_refill_candidates(8)
+            .await
+            .expect("refill candidates")
+            .candidates
+            .into_iter()
+            .any(|candidate| candidate.schedule.schedule_id == schedule_id);
+        assert!(
+            !offered_again,
+            "the winner's refill deadline stands: its occurrence is pending, no refill is owed"
+        );
+    }
+
+    /// A refused refill with nothing left to plan, on a schedule nobody else
+    /// wrote. The schedule's trigger ends after its second planned due
+    /// time, and that due time is held beyond the planning cursor
+    /// ([`held_beyond_the_planning_cursor_of`]). The refill's first plan is
+    /// the held due time; planned again from the store there is nothing
+    /// after it. The refill then records the schedule's refill deadline
+    /// against the one it was offered under: no refill fault, and the next
+    /// tick is not offered the schedule again.
+    #[tokio::test]
+    async fn a_refused_refill_with_nothing_left_to_plan_records_the_refill_deadline() {
+        // Every ten seconds like the other rows, and ended after the second
+        // due time the create's walk reaches.
+        let request = every_ten_seconds_request();
+        let TriggerSpec::Interval(mut interval) = request.trigger.clone() else {
+            unreachable!("an interval trigger");
+        };
+        interval.end_at_utc = Some(interval.start_at_utc + Duration::seconds(65));
+        let request = CreateScheduleRequest {
+            name: Some("two-due-times".into()),
+            trigger: TriggerSpec::Interval(interval.clone()),
+            ..request
+        };
+        let HeldBeyondTheCursor {
+            store,
+            service,
+            schedule,
+            first,
+            held,
+        } = held_beyond_the_planning_cursor_of(request, Duration::seconds(10)).await;
+        assert_eq!(
+            (first.due_at_utc, held.due_at_utc),
+            (
+                interval.start_at_utc + Duration::seconds(50),
+                interval.start_at_utc + Duration::seconds(60)
+            ),
+            "the trigger's last two due times"
+        );
+        let driver = completing_driver(store.clone(), Arc::new(CompletingDelivery::default()));
+
+        // First tick: the first due time fires, so the schedule owes a refill.
+        let tick = driver.tick_once().await.expect("first tick");
+        assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
+        let owes_a_refill = |batch: crate::ScheduleRefillBatch| {
+            batch
+                .candidates
+                .iter()
+                .any(|candidate| candidate.schedule.schedule_id == schedule.schedule_id)
+        };
+        assert!(owes_a_refill(
+            store
+                .read_due_refill_candidates(8)
+                .await
+                .expect("refill candidates")
+        ));
+
+        // Second tick: the first plan is refused, the second plans nothing.
+        let tick = driver.tick_once().await.expect("second tick");
+        assert_eq!(
+            (tick.planned_occurrences, tick.refill_faults.len()),
+            (0, 0),
+            "{tick:?}"
+        );
+        assert_eq!(
+            due_times_of(&service, &schedule.schedule_id).await,
+            [first.due_at_utc, held.due_at_utc],
+            "nothing was planned after the held due time"
+        );
+        assert!(
+            !owes_a_refill(
+                store
+                    .read_due_refill_candidates(8)
+                    .await
+                    .expect("refill candidates")
+            ),
+            "the refill deadline is recorded: the schedule is not offered again"
+        );
+    }
+
+    /// A store on which another writer wins every refill: each
+    /// `commit_schedule_refill` is refused as a failed precondition and
+    /// counted. Everything else is the inner store's.
+    struct RefillRefusingStore {
+        inner: Arc<dyn ScheduleStore>,
+        refill_commits: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ScheduleStore for RefillRefusingStore {
+        fn kind(&self) -> crate::ScheduleStoreKind {
+            self.inner.kind()
+        }
+
+        fn wake_mode(&self) -> crate::ScheduleStoreWakeMode {
+            self.inner.wake_mode()
+        }
+
+        async fn wait_for_durable_wake(&self) -> Result<(), ScheduleStoreError> {
+            self.inner.wait_for_durable_wake().await
+        }
+
+        async fn acquire_executor_lease(
+            &self,
+            request: crate::AcquireScheduleExecutorLeaseRequest,
+        ) -> Result<crate::AcquireScheduleExecutorLeaseOutcome, ScheduleStoreError> {
+            self.inner.acquire_executor_lease(request).await
+        }
+
+        async fn renew_executor_lease(
+            &self,
+            request: crate::RenewScheduleExecutorLeaseRequest,
+        ) -> Result<crate::RenewScheduleExecutorLeaseOutcome, ScheduleStoreError> {
+            self.inner.renew_executor_lease(request).await
+        }
+
+        async fn release_executor_lease(
+            &self,
+            lease: crate::ScheduleExecutorLease,
+        ) -> Result<(), ScheduleStoreError> {
+            self.inner.release_executor_lease(lease).await
+        }
+
+        async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, ScheduleStoreError> {
+            self.inner.get_store_time_utc().await
+        }
+
+        async fn next_action_time_utc(
+            &self,
+        ) -> Result<crate::ScheduleStoreActionTime, ScheduleStoreError> {
+            self.inner.next_action_time_utc().await
+        }
+
+        async fn read_due_refill_candidates(
+            &self,
+            limit: usize,
+        ) -> Result<crate::ScheduleRefillBatch, ScheduleStoreError> {
+            self.inner.read_due_refill_candidates(limit).await
+        }
+
+        async fn commit_schedule_write(
+            &self,
+            write: crate::AuthorizedScheduleWrite,
+        ) -> Result<crate::ScheduleTransitionCommit, ScheduleStoreError> {
+            self.inner.commit_schedule_write(write).await
+        }
+
+        async fn get_schedule(
+            &self,
+            schedule_id: &crate::ScheduleId,
+        ) -> Result<Option<crate::Schedule>, ScheduleStoreError> {
+            self.inner.get_schedule(schedule_id).await
+        }
+
+        async fn list_schedules(
+            &self,
+            filter: crate::ScheduleFilter,
+        ) -> Result<Vec<crate::Schedule>, ScheduleStoreError> {
+            self.inner.list_schedules(filter).await
+        }
+
+        async fn commit_occurrence_write(
+            &self,
+            write: crate::AuthorizedOccurrenceWrite,
+        ) -> Result<crate::OccurrenceTransitionCommit, ScheduleStoreError> {
+            self.inner.commit_occurrence_write(write).await
+        }
+
+        async fn commit_occurrence_writes(
+            &self,
+            writes: Vec<crate::AuthorizedOccurrenceWrite>,
+        ) -> Result<Vec<crate::OccurrenceTransitionCommit>, ScheduleStoreError> {
+            self.inner.commit_occurrence_writes(writes).await
+        }
+
+        async fn commit_schedule_mutation(
+            &self,
+            schedule: crate::AuthorizedScheduleWrite,
+            occurrences: Vec<crate::AuthorizedOccurrenceWrite>,
+        ) -> Result<crate::ScheduleMutationCommit, ScheduleStoreError> {
+            self.inner
+                .commit_schedule_mutation(schedule, occurrences)
+                .await
+        }
+
+        async fn commit_schedule_refill(
+            &self,
+            _schedule: crate::AuthorizedScheduleWrite,
+            _occurrences: Vec<crate::AuthorizedOccurrenceWrite>,
+            _next_refill_at_utc: Option<DateTime<Utc>>,
+        ) -> Result<crate::ScheduleMutationCommit, ScheduleStoreError> {
+            self.refill_commits.fetch_add(1, Ordering::SeqCst);
+            Err(ScheduleStoreError::Concurrency(
+                "another writer committed first".to_string(),
+            ))
+        }
+
+        async fn record_refill_deadline_if_current(
+            &self,
+            schedule_id: &crate::ScheduleId,
+            expected_revision: crate::ScheduleRevision,
+            expected_refill_at_utc: DateTime<Utc>,
+            next_refill_at_utc: Option<DateTime<Utc>>,
+        ) -> Result<(), ScheduleStoreError> {
+            self.inner
+                .record_refill_deadline_if_current(
+                    schedule_id,
+                    expected_revision,
+                    expected_refill_at_utc,
+                    next_refill_at_utc,
+                )
+                .await
+        }
+
+        async fn get_occurrence(
+            &self,
+            occurrence_id: &crate::OccurrenceId,
+        ) -> Result<Option<Occurrence>, ScheduleStoreError> {
+            self.inner.get_occurrence(occurrence_id).await
+        }
+
+        async fn list_occurrences(
+            &self,
+            filter: crate::OccurrenceFilter,
+        ) -> Result<Vec<Occurrence>, ScheduleStoreError> {
+            self.inner.list_occurrences(filter).await
+        }
+
+        async fn list_receipts(
+            &self,
+            occurrence_id: &crate::OccurrenceId,
+        ) -> Result<Vec<DeliveryReceipt>, ScheduleStoreError> {
+            self.inner.list_receipts(occurrence_id).await
+        }
+
+        async fn claim_due_occurrences(
+            &self,
+            lease: &crate::ScheduleExecutorLease,
+            request: ClaimDueRequest,
+        ) -> Result<crate::ClaimDueResult, ScheduleStoreError> {
+            self.inner.claim_due_occurrences(lease, request).await
+        }
+
+        async fn renew_occurrence_lease_if_current(
+            &self,
+            request: crate::RenewOccurrenceLeaseRequest,
+        ) -> Result<crate::RenewOccurrenceLeaseResult, ScheduleStoreError> {
+            self.inner.renew_occurrence_lease_if_current(request).await
+        }
+
+        async fn transition_occurrence_if_current(
+            &self,
+            occurrence_id: &crate::OccurrenceId,
+            expected_attempt: u32,
+            expected_claim_token: Option<Uuid>,
+            transition: OccurrenceLifecycleInput,
+        ) -> Result<Option<crate::OccurrenceTransitionCommit>, ScheduleStoreError> {
+            self.inner
+                .transition_occurrence_if_current(
+                    occurrence_id,
+                    expected_attempt,
+                    expected_claim_token,
+                    transition,
+                )
+                .await
+        }
+
+        async fn transition_occurrence_with_receipt_if_current(
+            &self,
+            occurrence_id: &crate::OccurrenceId,
+            expected_attempt: u32,
+            expected_claim_token: Option<Uuid>,
+            transition: OccurrenceLifecycleInput,
+            runtime_outcome: Option<RuntimeDeliveryOutcome>,
+        ) -> Result<Option<crate::OccurrenceTransitionCommit>, ScheduleStoreError> {
+            self.inner
+                .transition_occurrence_with_receipt_if_current(
+                    occurrence_id,
+                    expected_attempt,
+                    expected_claim_token,
+                    transition,
+                    runtime_outcome,
+                )
+                .await
+        }
+    }
+
+    /// One re-read, no loop. On a store that refuses every refill, a tick's
+    /// refill commits its first plan, is refused, plans again from the store
+    /// and commits once more; that second refusal is the schedule's refill
+    /// fault in the tick's report, and the refill is not tried a third time.
+    #[tokio::test]
+    async fn a_refused_refill_refused_again_is_a_refill_fault_and_is_not_tried_a_third_time() {
+        let memory: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::default());
+        let created = ScheduleService::new(memory.clone())
+            .create(every_ten_seconds_request())
+            .await
+            .expect("create schedule");
+        let refill_commits = Arc::new(AtomicUsize::new(0));
+        let store: Arc<dyn ScheduleStore> = Arc::new(RefillRefusingStore {
+            inner: memory,
+            refill_commits: Arc::clone(&refill_commits),
+        });
+        let service = ScheduleService::new(store.clone());
+        let driver = completing_driver(store, Arc::new(CompletingDelivery::default()));
+
+        // First tick: the first due time fires; no refill is owed before it.
+        let tick = driver.tick_once().await.expect("first tick");
+        assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
+        assert_eq!(refill_commits.load(Ordering::SeqCst), 0, "{tick:?}");
+
+        let tick = driver.tick_once().await.expect("second tick");
+        assert_eq!(tick.planned_occurrences, 0, "{tick:?}");
+        assert_eq!(tick.refill_faults.len(), 1, "{tick:?}");
+        assert_eq!(tick.refill_faults[0].schedule_id, created.schedule_id);
+        assert!(
+            tick.refill_faults[0]
+                .detail
+                .contains("another writer committed first"),
+            "{tick:?}"
+        );
+        assert_eq!(
+            refill_commits.load(Ordering::SeqCst),
+            2,
+            "the first plan and one plan from the store, no third: {tick:?}"
+        );
+        assert_eq!(
+            due_times_of(&service, &created.schedule_id).await.len(),
+            1,
+            "nothing was written for the refused refill"
+        );
+    }
+
     /// A delivery adapter fault on one claimed occurrence fails the tick only
     /// after the rest of the claimed batch is delivered: the other due
     /// occurrence still fires, and the tick returns the fault.

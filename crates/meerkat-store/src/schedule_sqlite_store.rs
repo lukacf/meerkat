@@ -1076,10 +1076,11 @@ impl SqliteScheduleStore {
         schedule: AuthorizedScheduleWrite,
         occurrences: Vec<AuthorizedOccurrenceWrite>,
         refill_deadline: ScheduleRefillDeadlineProjection,
-    ) -> Result<ScheduleMutationCommit, StoreError> {
+    ) -> Result<Result<ScheduleMutationCommit, SecondOccurrenceForDueTime>, StoreError> {
         self.with_conn(move |conn| {
             let tx = begin_immediate_transaction(conn)?;
             verify_authorized_schedule_write_in_txn(&tx, &schedule)?;
+            let mut new_in_batch = std::collections::BTreeSet::new();
             for occurrence in &occurrences {
                 if occurrence.has_generated_outputs() {
                     return Err(StoreError::Internal(
@@ -1087,7 +1088,13 @@ impl SqliteScheduleStore {
                             .to_string(),
                     ));
                 }
-                verify_authorized_occurrence_write_in_txn(&tx, occurrence)?;
+                if let Some(refusal) =
+                    verify_occurrence_write_in_txn(&tx, occurrence, &mut new_in_batch)?
+                {
+                    // Dropping the transaction rolls it back: nothing of the
+                    // call is written.
+                    return Ok(Err(refusal));
+                }
             }
             let supersession = schedule.pending_supersession().cloned();
             let mut committed_schedule = schedule.schedule().clone();
@@ -1114,13 +1121,13 @@ impl SqliteScheduleStore {
                 set_schedule_refill_deadline_in_txn(&tx, &committed_schedule, next_refill_at_utc)?;
             }
             tx.commit()?;
-            Ok(ScheduleMutationCommit::new(
+            Ok(Ok(ScheduleMutationCommit::new(
                 schedule.into_transition_commit_after_store_commit(committed_schedule),
                 supersession_writes
                     .into_iter()
                     .map(AuthorizedOccurrenceWrite::into_transition_commit_after_store_commit)
                     .collect(),
-            ))
+            )))
         })
         .await
     }
@@ -1242,13 +1249,17 @@ impl SqliteScheduleStore {
     async fn commit_occurrence_write_impl(
         &self,
         write: AuthorizedOccurrenceWrite,
-    ) -> Result<OccurrenceTransitionCommit, StoreError> {
+    ) -> Result<Result<OccurrenceTransitionCommit, SecondOccurrenceForDueTime>, StoreError> {
         self.with_conn(move |conn| {
             let tx = begin_immediate_transaction(conn)?;
-            verify_authorized_occurrence_write_in_txn(&tx, &write)?;
+            if let Some(refusal) =
+                verify_occurrence_write_in_txn(&tx, &write, &mut std::collections::BTreeSet::new())?
+            {
+                return Ok(Err(refusal));
+            }
             write_occurrence_in_txn(&tx, write.occurrence())?;
             tx.commit()?;
-            Ok(write.into_transition_commit_after_store_commit())
+            Ok(Ok(write.into_transition_commit_after_store_commit()))
         })
         .await
     }
@@ -1256,20 +1267,26 @@ impl SqliteScheduleStore {
     async fn commit_occurrence_writes_impl(
         &self,
         writes: Vec<AuthorizedOccurrenceWrite>,
-    ) -> Result<Vec<OccurrenceTransitionCommit>, StoreError> {
+    ) -> Result<Result<Vec<OccurrenceTransitionCommit>, SecondOccurrenceForDueTime>, StoreError>
+    {
         self.with_conn(move |conn| {
             let tx = begin_immediate_transaction(conn)?;
+            let mut new_in_batch = std::collections::BTreeSet::new();
             for write in &writes {
-                verify_authorized_occurrence_write_in_txn(&tx, write)?;
+                if let Some(refusal) =
+                    verify_occurrence_write_in_txn(&tx, write, &mut new_in_batch)?
+                {
+                    return Ok(Err(refusal));
+                }
             }
             for write in &writes {
                 write_occurrence_in_txn(&tx, write.occurrence())?;
             }
             tx.commit()?;
-            Ok(writes
+            Ok(Ok(writes
                 .into_iter()
                 .map(AuthorizedOccurrenceWrite::into_transition_commit_after_store_commit)
-                .collect())
+                .collect()))
         })
         .await
     }
@@ -2014,7 +2031,8 @@ impl ScheduleStore for SqliteScheduleStore {
     ) -> Result<OccurrenceTransitionCommit, ScheduleStoreError> {
         self.commit_occurrence_write_impl(write)
             .await
-            .map_err(into_schedule_store_error)
+            .map_err(into_schedule_store_error)?
+            .map_err(SecondOccurrenceForDueTime::into_schedule_store_error)
     }
 
     async fn commit_occurrence_writes(
@@ -2023,7 +2041,8 @@ impl ScheduleStore for SqliteScheduleStore {
     ) -> Result<Vec<OccurrenceTransitionCommit>, ScheduleStoreError> {
         self.commit_occurrence_writes_impl(writes)
             .await
-            .map_err(into_schedule_store_error)
+            .map_err(into_schedule_store_error)?
+            .map_err(SecondOccurrenceForDueTime::into_schedule_store_error)
     }
 
     async fn commit_schedule_mutation(
@@ -2037,7 +2056,8 @@ impl ScheduleStore for SqliteScheduleStore {
             ScheduleRefillDeadlineProjection::Derive,
         )
         .await
-        .map_err(into_schedule_store_error)
+        .map_err(into_schedule_store_error)?
+        .map_err(SecondOccurrenceForDueTime::into_schedule_store_error)
     }
 
     async fn commit_schedule_refill(
@@ -2052,7 +2072,8 @@ impl ScheduleStore for SqliteScheduleStore {
             ScheduleRefillDeadlineProjection::Exact(next_refill_at_utc),
         )
         .await
-        .map_err(into_schedule_store_error)
+        .map_err(into_schedule_store_error)?
+        .map_err(SecondOccurrenceForDueTime::into_schedule_store_error)
     }
 
     async fn record_refill_deadline_if_current(
@@ -2419,15 +2440,86 @@ fn verify_authorized_schedule_write_in_txn(
         .map_err(StoreError::Internal)
 }
 
-fn verify_authorized_occurrence_write_in_txn(
+/// A new occurrence the store refuses under its rule of one occurrence per
+/// schedule revision and due time (see `meerkat_schedule::ScheduleStore`).
+/// The trait answers it as `ScheduleStoreError::Concurrency`, the class of a
+/// failed write precondition, with this text. It is carried beside
+/// `StoreError`, which has no such class.
+#[derive(Debug)]
+struct SecondOccurrenceForDueTime(String);
+
+impl SecondOccurrenceForDueTime {
+    fn into_schedule_store_error(self) -> ScheduleStoreError {
+        ScheduleStoreError::Concurrency(self.0)
+    }
+}
+
+/// An occurrence's schedule, schedule revision and due time in milliseconds.
+type OccurrenceDueKey = (String, i64, i64);
+
+/// Reads through `schedule_occurrences_schedule_idx` (schedule, due time),
+/// an index of every schema version this store opens: the rows of one
+/// schedule and one due time, however many occurrences the schedule holds.
+const OCCURRENCE_OF_REVISION_AND_DUE_TIME_SQL: &str = r"
+SELECT occurrence_id
+FROM schedule_occurrences INDEXED BY schedule_occurrences_schedule_idx
+WHERE schedule_id = ?1
+  AND due_at_ms = ?2
+  AND schedule_revision = ?3
+LIMIT 1";
+
+/// The authorized write's own prior check, then the store's rule on new
+/// occurrences, both inside the write's transaction. A write that brings a
+/// new occurrence (no row has its id) is refused when a row of the same
+/// schedule, revision and due time exists, or an earlier new occurrence of
+/// the same call (`new_in_batch`) has them. A write that changes a row the
+/// store holds is never refused here, so a file that already holds such a
+/// pair keeps serving it.
+fn verify_occurrence_write_in_txn(
     tx: &rusqlite::Transaction<'_>,
     write: &AuthorizedOccurrenceWrite,
-) -> Result<(), StoreError> {
+    new_in_batch: &mut std::collections::BTreeSet<OccurrenceDueKey>,
+) -> Result<Option<SecondOccurrenceForDueTime>, StoreError> {
     let current = read_occurrence_in_txn(tx, write.occurrence_id())?;
     write
         .precondition()
         .check_current(current.as_ref())
-        .map_err(StoreError::Internal)
+        .map_err(StoreError::Internal)?;
+    if current.is_some() {
+        return Ok(None);
+    }
+    let occurrence = write.occurrence();
+    let key: OccurrenceDueKey = (
+        occurrence.schedule_id.to_string(),
+        i64::try_from(occurrence.schedule_revision.0).unwrap_or(i64::MAX),
+        millis(occurrence.due_at_utc),
+    );
+    let held: Option<String> = tx
+        .query_row(
+            OCCURRENCE_OF_REVISION_AND_DUE_TIME_SQL,
+            params![key.0, key.2, key.1],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let held = match held {
+        Some(held) => Some(held),
+        None if new_in_batch.contains(&key) => {
+            Some("another new occurrence of this write".to_string())
+        }
+        None => None,
+    };
+    if let Some(held) = held {
+        return Ok(Some(SecondOccurrenceForDueTime(format!(
+            "schedule {} revision {} already has an occurrence due at {} ({held}); \
+             a second one ({}) is refused",
+            occurrence.schedule_id,
+            occurrence.schedule_revision.0,
+            occurrence.due_at_utc.to_rfc3339(),
+            occurrence.occurrence_id
+        ))));
+    }
+    new_in_batch.insert(key);
+    Ok(None)
 }
 
 fn write_schedule_in_txn(
@@ -3363,6 +3455,36 @@ mod tests {
         assert_action_index_plan(
             &explain_query_plan(&conn, NEXT_OCCURRENCE_ACTION_TIME_SQL, []),
             false,
+        );
+    }
+
+    /// The check a new occurrence's write makes for a second occurrence of
+    /// its schedule, revision and due time is one search of the schedule and
+    /// due time index, not a scan of the schedule's occurrences.
+    #[test]
+    fn the_second_occurrence_check_searches_the_schedule_and_due_time_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("schedule.sqlite3");
+        let _store = SqliteScheduleStore::open(&path).expect("open store");
+        let conn = open_schedule_operation_connection(&path).expect("open operation connection");
+
+        let plan = explain_query_plan(
+            &conn,
+            OCCURRENCE_OF_REVISION_AND_DUE_TIME_SQL,
+            params!["schedule", 1_000_i64, 1_i64],
+        );
+        let rendered = plan.join("\n");
+        assert!(
+            plan.iter().any(|detail| {
+                detail.contains("USING INDEX schedule_occurrences_schedule_idx")
+                    && detail.contains("schedule_id=?")
+                    && detail.contains("due_at_ms=?")
+            }),
+            "the check must search the index by schedule and due time:\n{rendered}"
+        );
+        assert!(
+            !plan.iter().any(|detail| detail.starts_with("SCAN")),
+            "the check must not scan the occurrence table:\n{rendered}"
         );
     }
 

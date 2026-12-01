@@ -1093,7 +1093,7 @@ async fn dispatch(
     command: CommsCommand,
     governed_origin: Option<meerkat_core::GovernedSendOrigin>,
 ) -> Result<Value, CommsToolCallError> {
-    // No tool has an argument for a mark.
+    // A request and a response carry no mark.
     dispatch_marked(
         ctx,
         command,

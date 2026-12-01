@@ -808,7 +808,7 @@ impl Router {
     /// marks of a peer message), else the envelope's own encoding. A marked
     /// message is judged with its marks. The refusal's `largest_attachment`
     /// is the largest inline image or video of the kind; the attachments a
-    /// mark names are references and are never reported there.
+    /// mark names are descriptions and are never reported there.
     #[cfg(not(target_arch = "wasm32"))]
     fn fits_one_frame(
         &self,

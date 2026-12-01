@@ -288,9 +288,11 @@ fails with `SendError::MessageTooLarge { limit_bytes, actual_bytes,
 largest_attachment }`, and the comms tools answer an error that begins with
 `message_too_large`, with the message's size, the limit and, where the
 message carries inline media, the size and media type of the largest one.
-`largest_attachment` is about inline images and video only: the attachments a
-delivery mark names are references to stored blobs, they add a few bytes
-each to the frame, and they are never what it reports.
+`largest_attachment` is about inline images and video only: an attachment a
+delivery mark names is a description (a name, a media type, a size, and
+where its content is or that it was too large to carry), it counts in the
+frame as that description, and it is never what `largest_attachment`
+reports.
 Nothing was sent and nothing is cut to fit. The same message is refused
 again, so the sender has to send less or send it in parts. The receiver is
 told nothing, because nothing reached it.

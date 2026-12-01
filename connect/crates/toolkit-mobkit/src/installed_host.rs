@@ -1025,7 +1025,7 @@ impl MemberRuntimeRegistrationHook for InstalledMemberRegistration {
                 MobError::WiringError("dynamic native surface is unavailable".into())
             })?;
             if surface.iter().any(|tool| {
-                !native_surface.contains(&tool.identity())
+                !tool_policy::recorded_or_catalog_control(native_surface, &tool.identity())
                     || admission
                         .class
                         .callbacks
@@ -1059,7 +1059,7 @@ impl MemberRuntimeRegistrationHook for InstalledMemberRegistration {
         let installed = &self.surfaces[index];
         if surface
             .iter()
-            .any(|tool| !installed.contains(&tool.identity()))
+            .any(|tool| !tool_policy::recorded_or_catalog_control(installed, &tool.identity()))
         {
             return Err(MobError::WiringError(
                 "visible tool has no selected installed-artifact association".into(),

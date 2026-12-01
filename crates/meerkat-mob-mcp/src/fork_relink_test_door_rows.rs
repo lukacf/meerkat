@@ -4,12 +4,7 @@
 //! library without `cfg(test)` and cannot reach those doors, so their rows
 //! are unit tests. The fixtures are the integration tests' own
 //! (`tests/support`, `tests/fork_relink_support`).
-#![allow(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::disallowed_methods
-)]
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 #[path = "../tests/fork_relink_support/mod.rs"]
 mod fork_relink_support;

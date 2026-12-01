@@ -6271,6 +6271,31 @@ impl DriverEntry {
         }
     }
 
+    /// [`Self::abandon_pending_inputs`] for an end that owes a pass for the
+    /// answers its sweep makes owed: `peer_end_answers` is owed where the
+    /// abandonment is committed, at the durable commit of a store-backed
+    /// driver, whatever the archival after it does, and at the abandonment
+    /// itself for an ephemeral one. An abandonment that ends no input owes
+    /// it too: the sweep is the session's end for the peer records the
+    /// machine holds marked.
+    pub(crate) async fn abandon_pending_inputs_owing_peer_end_answers(
+        &mut self,
+        reason: crate::input_state::InputAbandonReason,
+        peer_end_answers: &mut super::OwedPeerEndAnswerPass,
+    ) -> Result<usize, RuntimeDriverError> {
+        match self {
+            DriverEntry::Ephemeral(d) => {
+                let abandoned = d.abandon_pending_inputs(reason)?;
+                peer_end_answers.owe();
+                Ok(abandoned)
+            }
+            DriverEntry::Persistent(d) => {
+                d.abandon_pending_inputs_owing_peer_end_answers(reason, peer_end_answers)
+                    .await
+            }
+        }
+    }
+
     /// [`Self::abandon_pending_inputs`] whose one durable commit also writes
     /// the rows of `terminal_rows`, the terminal inputs whose batches the
     /// caller staged under the same checkpoint. An ephemeral driver has
@@ -6538,19 +6563,31 @@ impl DriverEntry {
         }
     }
 
+    /// Commit a prepared destroy. `peer_end_answers` is owed where the
+    /// destroy is committed: at the durable commit of a store-backed driver,
+    /// whatever the archival after it does, and at once for an ephemeral
+    /// one, whose prepared destroy is its commit.
     pub(crate) async fn commit_prepared_destroy_lifecycle(
         &mut self,
         lifecycle: PreparedDestroyLifecycle,
         runless_terminal: &mut super::RunlessTerminalAnnouncement,
+        peer_end_answers: &mut super::OwedPeerEndAnswerPass,
     ) -> Result<(), RuntimeDriverError> {
         match (self, lifecycle) {
-            (DriverEntry::Ephemeral(_), PreparedDestroyLifecycle::Ephemeral(_)) => Ok(()),
+            (DriverEntry::Ephemeral(_), PreparedDestroyLifecycle::Ephemeral(_)) => {
+                peer_end_answers.owe();
+                Ok(())
+            }
             (
                 DriverEntry::Persistent(driver),
                 PreparedDestroyLifecycle::PersistentFailStop { changed_input_ids },
             ) => {
                 driver
-                    .commit_prepared_destroy_lifecycle(changed_input_ids, runless_terminal)
+                    .commit_prepared_destroy_lifecycle(
+                        changed_input_ids,
+                        runless_terminal,
+                        peer_end_answers,
+                    )
                     .await
             }
             _ => Err(RuntimeDriverError::Internal(
@@ -10618,13 +10655,21 @@ pub(crate) fn machine_prepare_destroy(
 }
 
 /// Commit a prepared destroy. A durable commit of the inputs the destroy
-/// abandoned owes `runless_terminal` before the fallible steps after it.
+/// abandoned owes `runless_terminal` before the fallible steps after it, and
+/// the commit itself owes `peer_end_answers`: the pass for the answers the
+/// destroy's sweep made owed.
 pub(crate) async fn machine_commit_prepared_destroy(
     driver: &mut DriverEntry,
     lifecycle: PreparedDestroyLifecycle,
     runless_terminal: &mut super::RunlessTerminalAnnouncement,
+    peer_end_answers: &mut super::OwedPeerEndAnswerPass,
 ) -> Result<(), RuntimeDriverError> {
-    Box::pin(driver.commit_prepared_destroy_lifecycle(lifecycle, runless_terminal)).await?;
+    Box::pin(driver.commit_prepared_destroy_lifecycle(
+        lifecycle,
+        runless_terminal,
+        peer_end_answers,
+    ))
+    .await?;
     driver.sync_control_projection_from_dsl_authority();
     Ok(())
 }

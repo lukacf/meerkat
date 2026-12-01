@@ -114,6 +114,9 @@ pub struct HostAcceptorRegistrationMaterial {
 /// two-layer split the trust seam uses.
 pub struct HostAcceptorIdentityRegistry {
     state: RwLock<HostAcceptorIdentityRegistryState>,
+    /// How many accepted connections the acceptor currently keeps open
+    /// without having answered or refused their envelope.
+    parked: watch::Sender<usize>,
 }
 
 struct HostAcceptorIdentityRegistryState {
@@ -310,7 +313,15 @@ impl HostAcceptorIdentityRegistry {
                 reservation: None,
                 replacement_reservation: None,
             }),
+            parked: watch::channel(0).0,
         }
+    }
+
+    /// Watch the number of connections the acceptor keeps open with their
+    /// envelope neither answered nor refused. A reading, not an authority:
+    /// nothing is decided from it.
+    pub fn parked_connections(&self) -> watch::Receiver<usize> {
+        self.parked.subscribe()
     }
 
     fn reservation_in_progress(state: &HostAcceptorIdentityRegistryState) -> bool {

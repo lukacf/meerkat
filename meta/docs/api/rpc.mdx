@@ -5935,10 +5935,18 @@ past it (`-32009`, `schedule_revision_conflict`), so a change made from an
 older read never overwrites a change made meanwhile; the stock Console
 always sends the revision it showed. One that leaves it out acts on the
 schedule's current revision: the last writer wins. Either way they write at
-the revision they read: one that raced another change answers the same
-refusal and changes nothing, so it never puts back what the other change
-replaced. Read the schedule again and repeat it. A pause and a delete take
-no revision: they act on the schedule as it is. A pause, a delete or a
+the revision they read: when another change moved the schedule to a new
+revision meanwhile (another message, time or target), the write answers the
+same refusal and changes nothing, so it never puts back what that change
+replaced. Read the schedule again and repeat it. A change that made no new
+revision meanwhile (a rename, for one, or the schedule host's own planning)
+does not refuse the write: the schedule service applies it again to the
+schedule as that change left it, and both stand. Only a write that another
+writer overtakes at every one of the service's four attempts still answers
+the refusal, then with `actual_revision` equal to `expected_revision`.
+
+A pause and a delete take no revision: they act on the schedule as it is.
+A pause, a delete or a
 create that names `expected_revision` or `take_over_sender` is refused
 (`-32602`, `unsupported_param`) rather than read as a condition it would
 not keep.
@@ -5973,7 +5981,7 @@ long as it fails; ask again.
 | `-32004` | `governed_target` | The agent's input is governed: a governed send needs its Console human present, and a fire has none. A capability refusal, unlike the `-32003` a live send to a governed agent answers, since no human can be present at a fire |
 | `-32004` | `schedule_host_unavailable` | No schedule firing host sends the gateway's schedules, or the schedule store is unavailable. Also a create, update or resume that names an agent of a mob other than the default mob: the gateway sends the console schedules of its default mob's agents only, the schedule would never be sent, and the message says so; nothing is stored or changed |
 | `-32603` | `identity_archived` | From 0.9.15. A create or an update names an archived agent (with `identity` and `remedy: "unarchive_identity"`); nothing changed. A pause, a resume and a delete of its schedules stay |
-| `-32009` | `schedule_revision_conflict` | An update or resume named an `expected_revision` the schedule moved past, or raced another change of the schedule (with `expected_revision` and `actual_revision`); nothing changed |
+| `-32009` | `schedule_revision_conflict` | An update or resume named an `expected_revision` the schedule moved past; or the schedule moved to a new revision between the call's read and its write; or the write lost a race to another writer at every one of the schedule service's four attempts (then `actual_revision` equals `expected_revision`). With `expected_revision` and `actual_revision`; nothing changed |
 | `-32009` | `sender_takeover_required` | An update or resume by another caller than the schedule's sender without `take_over_sender: true` (with `sender`, who it sends as now); nothing changed |
 | `-32602` | `unsupported_param` | A pause, a delete or a create that names `expected_revision` or `take_over_sender` (with `param`, the one it named); nothing changed |
 | `-32602` | none | A blank `content`, an interval under 60 seconds, an invalid `trigger` (an unknown time zone among them), an `expected_revision` that is not a non-negative integer, a `take_over_sender` that is not a boolean, or a resume of a schedule that is not paused. Pausing a paused schedule answers it as it is |

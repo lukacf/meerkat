@@ -23,6 +23,11 @@
 //!   a pause by name answers the schedule unchanged and writes nothing;
 //! - an operation overtaken at every commit ends at the bound with the
 //!   store's refusal, having written nothing of its own;
+//! - an update is applied again too, and its caller's precondition is kept:
+//!   overtaken by a writer that moved no revision it is applied to the
+//!   schedule that writer left; one that names a revision and is overtaken
+//!   by a revise answers the revision mismatch, as without a race; one that
+//!   names none is applied to the revision the revise left;
 //! - the schedule tool door (`meerkat_schedule_pause`) answers the paused
 //!   schedule for a pause that was overtaken once.
 
@@ -133,8 +138,39 @@ enum OtherWriter {
     Pauses,
     /// It resumes the schedule by name.
     Resumes,
+    /// It revises the schedule: it gives it another trigger, which raises
+    /// the schedule's revision.
+    Revises,
     /// It deletes the schedule.
     Deletes,
+}
+
+/// Due every twenty minutes from an hour ago: another trigger than the
+/// schedule was created with, so an update to it is a revise.
+fn every_twenty_minutes() -> TriggerSpec {
+    let start_at_utc = DateTime::<Utc>::from_timestamp_millis(
+        (Utc::now() - Duration::hours(1)).timestamp_millis(),
+    )
+    .expect("a timestamp");
+    TriggerSpec::Interval(IntervalTriggerSpec {
+        start_at_utc,
+        every_seconds: 1200,
+        end_at_utc: None,
+    })
+}
+
+/// A rename by a caller that read the schedule at `read`: it names that
+/// revision. A rename moves no revision.
+fn rename_at(read: &Schedule) -> UpdateScheduleRequest {
+    UpdateScheduleRequest {
+        expected_revision: Some(read.revision),
+        name: Some("renamed".to_string()),
+        ..UpdateScheduleRequest::default()
+    }
+}
+
+fn renamed(schedule: &Schedule) -> bool {
+    schedule.config.name.as_deref() == Some("renamed")
 }
 
 /// The inner store with another writer that commits to the schedule first:
@@ -209,6 +245,18 @@ impl OvertakenCommits {
                     .resume(&self.schedule_id)
                     .await
                     .expect("the other writer resumes the schedule");
+            }
+            OtherWriter::Revises => {
+                other
+                    .update(
+                        &self.schedule_id,
+                        UpdateScheduleRequest {
+                            trigger: Some(every_twenty_minutes()),
+                            ..UpdateScheduleRequest::default()
+                        },
+                    )
+                    .await
+                    .expect("the other writer revises the schedule");
             }
             OtherWriter::Deletes => {
                 other
@@ -725,6 +773,195 @@ async fn a_pause_overtaken_at_every_commit_ends_at_the_bound_with_the_stores_ref
     assert!(described_by_the_other_writer(&held), "{held:?}");
 }
 
+/// An update whose commit another writer overtook is applied again when the
+/// revision its caller named still holds: the other writer described the
+/// schedule, which moves no revision, so the rename is applied to the
+/// schedule that writer left and both changes stand.
+async fn an_update_overtaken_by_a_writer_that_moved_no_revision_is_applied(inner: Store) {
+    let (service, overtaken, schedule_id) =
+        overtaken_service(&inner, OtherWriter::Describes, 1, false).await;
+    let read = stored(&inner, &schedule_id).await;
+
+    let updated = service
+        .update(&schedule_id, rename_at(&read))
+        .await
+        .expect("an update whose named revision still holds is applied again when overtaken");
+
+    assert!(renamed(&updated), "{updated:?}");
+    assert!(described_by_the_other_writer(&updated), "{updated:?}");
+    assert_eq!(
+        updated.revision, read.revision,
+        "a rename moves no revision"
+    );
+    assert_eq!(overtaken.commits(), 2, "the overtaken commit and one more");
+    let held = stored(&inner, &schedule_id).await;
+    assert!(renamed(&held), "{held:?}");
+    assert!(described_by_the_other_writer(&held), "{held:?}");
+    assert_eq!(held.revision, read.revision);
+}
+
+/// An update that names a revision and is overtaken by a revise answers the
+/// revision mismatch: what the same update answers without a race for a
+/// schedule that was revised after its caller read it. It is not an internal
+/// error, and nothing of the update is written.
+async fn an_update_overtaken_by_a_revise_answers_the_revision_mismatch(
+    inner: Store,
+    without_a_race: Store,
+) {
+    let (unraced, counted, revised_id) =
+        overtaken_service(&without_a_race, OtherWriter::Describes, 0, false).await;
+    let read_before_the_revise = stored(&without_a_race, &revised_id).await;
+    ScheduleService::new(Arc::clone(&without_a_race))
+        .update(
+            &revised_id,
+            UpdateScheduleRequest {
+                trigger: Some(every_twenty_minutes()),
+                ..UpdateScheduleRequest::default()
+            },
+        )
+        .await
+        .expect("the revise");
+    let an_update_at_a_stale_revision = answer(
+        &unraced
+            .update(&revised_id, rename_at(&read_before_the_revise))
+            .await,
+    )
+    .replace(&revised_id.to_string(), "<the schedule>");
+
+    let (service, overtaken, schedule_id) =
+        overtaken_service(&inner, OtherWriter::Revises, 1, false).await;
+    let read = stored(&inner, &schedule_id).await;
+
+    let updated = service.update(&schedule_id, rename_at(&read)).await;
+
+    assert!(
+        matches!(&updated, Err(ScheduleDomainError::InvalidSchedule(_))),
+        "an update whose named revision moved answers the revision mismatch: {updated:?}"
+    );
+    assert_eq!(
+        answer(&updated).replace(&schedule_id.to_string(), "<the schedule>"),
+        an_update_at_a_stale_revision,
+        "the update read the schedule again and answered for the revision it found"
+    );
+    assert_eq!(
+        overtaken.commits(),
+        1 + counted.commits(),
+        "the overtaken commit, and what an update at a stale revision commits without a race"
+    );
+    let held = stored(&inner, &schedule_id).await;
+    assert!(
+        held.revision > read.revision,
+        "the other writer's revise stands"
+    );
+    assert!(
+        !renamed(&held),
+        "nothing of the update was written: {held:?}"
+    );
+}
+
+/// An update that names no revision acts on the schedule as it is: overtaken
+/// by a revise, it is applied to the revision that writer left.
+async fn an_update_that_names_no_revision_is_applied_to_the_revision_a_revise_left(inner: Store) {
+    let (service, overtaken, schedule_id) =
+        overtaken_service(&inner, OtherWriter::Revises, 1, false).await;
+    let read = stored(&inner, &schedule_id).await;
+
+    let updated = service
+        .update(
+            &schedule_id,
+            UpdateScheduleRequest {
+                name: Some("renamed".to_string()),
+                ..UpdateScheduleRequest::default()
+            },
+        )
+        .await
+        .expect("an update that names no revision is applied again when overtaken");
+
+    assert!(renamed(&updated), "{updated:?}");
+    assert!(
+        updated.revision > read.revision,
+        "the other writer's revise stands"
+    );
+    assert!(
+        matches!(&updated.trigger, TriggerSpec::Interval(interval) if interval.every_seconds == 1200),
+        "the other writer's trigger stands: {:?}",
+        updated.trigger
+    );
+    assert_eq!(overtaken.commits(), 2);
+    let held = stored(&inner, &schedule_id).await;
+    assert!(renamed(&held), "{held:?}");
+    assert_eq!(held.revision, updated.revision);
+}
+
+/// A revising update (another trigger) that is overtaken by a writer that
+/// moved no revision is applied again and plans the new revision once: no
+/// due time twice.
+async fn a_revising_update_overtaken_once_plans_the_new_revision_once(inner: Store) {
+    let (service, overtaken, schedule_id) =
+        overtaken_service(&inner, OtherWriter::Describes, 1, false).await;
+    let read = stored(&inner, &schedule_id).await;
+
+    let updated = service
+        .update(
+            &schedule_id,
+            UpdateScheduleRequest {
+                expected_revision: Some(read.revision),
+                trigger: Some(every_twenty_minutes()),
+                ..UpdateScheduleRequest::default()
+            },
+        )
+        .await
+        .expect("a revise whose named revision still holds is applied again when overtaken");
+
+    assert!(updated.revision > read.revision, "the update is a revise");
+    assert!(described_by_the_other_writer(&updated), "{updated:?}");
+    assert_eq!(overtaken.commits(), 2);
+    let held = stored(&inner, &schedule_id).await;
+    assert_eq!(held.revision, updated.revision);
+    let due_times = pending_due_times(&inner, &held).await;
+    assert!(
+        !due_times.is_empty(),
+        "the revise planned the new revision's occurrences"
+    );
+    assert_eq!(
+        due_times.iter().collect::<BTreeSet<_>>().len(),
+        due_times.len(),
+        "no due time is planned twice: {due_times:?}"
+    );
+}
+
+/// An update another writer overtakes at every commit ends at the bound with
+/// the store's refusal, and the schedule holds nothing of it.
+async fn an_update_overtaken_at_every_commit_ends_at_the_bound_with_the_stores_refusal(
+    inner: Store,
+) {
+    let (service, overtaken, schedule_id) =
+        overtaken_service(&inner, OtherWriter::Describes, usize::MAX, false).await;
+    let read = stored(&inner, &schedule_id).await;
+
+    let updated = service.update(&schedule_id, rename_at(&read)).await;
+
+    assert!(
+        matches!(
+            &updated,
+            Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(detail)))
+                if detail.contains("write precondition")
+        ),
+        "an update that is overtaken every time answers the store's concurrency loss: {updated:?}"
+    );
+    assert_eq!(
+        overtaken.commits(),
+        COMMITS_AT_THE_BOUND,
+        "the update is committed once and applied again three times"
+    );
+    let held = stored(&inner, &schedule_id).await;
+    assert!(
+        !renamed(&held),
+        "nothing of the update was written: {held:?}"
+    );
+    assert!(described_by_the_other_writer(&held), "{held:?}");
+}
+
 /// The schedule tool door (the `meerkat_schedule_*` tools the MCP server,
 /// the CLI and JSON-RPC's schedule call serve) answers a pause that was
 /// overtaken once with the paused schedule, not with an internal error.
@@ -899,11 +1136,75 @@ async fn sqlite_the_schedule_tool_door_answers_an_overtaken_pause_with_the_pause
     the_schedule_tool_door_answers_an_overtaken_pause_with_the_paused_schedule(store).await;
 }
 
-/// The five operations still run inside a spawned task, which takes only a
-/// future that can move between threads: a host calls them from its request
-/// handlers and from tasks of its own. This row is a compile-time guard
-/// first (a future that could no longer be sent would not build here); it
-/// then runs the five on a schedule nobody else writes.
+#[tokio::test]
+async fn memory_an_update_overtaken_by_a_writer_that_moved_no_revision_is_applied() {
+    let (store, _dir) = memory_store();
+    an_update_overtaken_by_a_writer_that_moved_no_revision_is_applied(store).await;
+}
+
+#[tokio::test]
+async fn sqlite_an_update_overtaken_by_a_writer_that_moved_no_revision_is_applied() {
+    let (store, _dir) = sqlite_store();
+    an_update_overtaken_by_a_writer_that_moved_no_revision_is_applied(store).await;
+}
+
+#[tokio::test]
+async fn memory_an_update_overtaken_by_a_revise_answers_the_revision_mismatch() {
+    let (store, _dir) = memory_store();
+    let (without_a_race, _other_dir) = memory_store();
+    an_update_overtaken_by_a_revise_answers_the_revision_mismatch(store, without_a_race).await;
+}
+
+#[tokio::test]
+async fn sqlite_an_update_overtaken_by_a_revise_answers_the_revision_mismatch() {
+    let (store, _dir) = sqlite_store();
+    let (without_a_race, _other_dir) = sqlite_store();
+    an_update_overtaken_by_a_revise_answers_the_revision_mismatch(store, without_a_race).await;
+}
+
+#[tokio::test]
+async fn memory_an_update_that_names_no_revision_is_applied_to_the_revision_a_revise_left() {
+    let (store, _dir) = memory_store();
+    an_update_that_names_no_revision_is_applied_to_the_revision_a_revise_left(store).await;
+}
+
+#[tokio::test]
+async fn sqlite_an_update_that_names_no_revision_is_applied_to_the_revision_a_revise_left() {
+    let (store, _dir) = sqlite_store();
+    an_update_that_names_no_revision_is_applied_to_the_revision_a_revise_left(store).await;
+}
+
+#[tokio::test]
+async fn memory_a_revising_update_overtaken_once_plans_the_new_revision_once() {
+    let (store, _dir) = memory_store();
+    a_revising_update_overtaken_once_plans_the_new_revision_once(store).await;
+}
+
+#[tokio::test]
+async fn sqlite_a_revising_update_overtaken_once_plans_the_new_revision_once() {
+    let (store, _dir) = sqlite_store();
+    a_revising_update_overtaken_once_plans_the_new_revision_once(store).await;
+}
+
+#[tokio::test]
+async fn memory_an_update_overtaken_at_every_commit_ends_at_the_bound_with_the_stores_refusal() {
+    let (store, _dir) = memory_store();
+    an_update_overtaken_at_every_commit_ends_at_the_bound_with_the_stores_refusal(store).await;
+}
+
+#[tokio::test]
+async fn sqlite_an_update_overtaken_at_every_commit_ends_at_the_bound_with_the_stores_refusal() {
+    let (store, _dir) = sqlite_store();
+    an_update_overtaken_at_every_commit_ends_at_the_bound_with_the_stores_refusal(store).await;
+}
+
+/// The operations that are applied again (a pause, a resume and a delete,
+/// the two calls for the target, and an update) still run inside a spawned
+/// task, which takes only a future that can move between threads: a host
+/// calls them from its request handlers and from tasks of its own. This row
+/// is a compile-time guard first (a future that could no longer be sent
+/// would not build here); it then runs them on a schedule nobody else
+/// writes.
 #[tokio::test]
 async fn the_operations_that_act_on_the_schedule_as_it_is_run_in_a_spawned_task() {
     let (store, _dir) = memory_store();
@@ -923,12 +1224,22 @@ async fn the_operations_that_act_on_the_schedule_as_it_is_run_in_a_spawned_task(
         assert_eq!(resumed.phase, SchedulePhase::Active);
         service.pause(&schedule_id).await?;
         service.resume(&schedule_id).await?;
+        let updated = service
+            .update(
+                &schedule_id,
+                UpdateScheduleRequest {
+                    name: Some("renamed".to_string()),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await?;
+        assert!(renamed(&updated));
         service.delete(&schedule_id).await
     });
 
     let deleted = task
         .await
         .expect("the task ran to its end")
-        .expect("each of the five operations answered the schedule");
+        .expect("each of the operations answered the schedule");
     assert_eq!(deleted.phase, SchedulePhase::Deleted);
 }

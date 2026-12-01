@@ -310,6 +310,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   second schedule service committing between the door's read and its
   write; not run with two gateway processes on one store.
 
+- Console schedules: a `meta/schedule/update`, or the first write of a
+  `meta/schedule/resume`, that loses one race to a writer that made no new
+  revision (a rename, for one, or the schedule host's own planning) now
+  succeeds, where the entry above answers `-32009` with `actual_revision`
+  equal to `expected_revision`. Core's schedule service now applies an
+  overtaken update again from a new read, with the revision the door read
+  checked again each time (the root changelog has the whole of it), so the
+  write is applied to the schedule as that writer left it and both changes
+  stand. `-32009` `schedule_revision_conflict` is still the answer when the
+  schedule moved to a new revision between the call's read and its write,
+  and when the write is overtaken at every one of the service's four
+  attempts (then with equal revisions, as above). The door's code is not
+  changed; "Changes made meanwhile" in `docs/api/rpc.mdx` says what it now
+  answers.
+
 ### Security
 
 - The dependency audit of Meta's feature sets passes again. `meta/deny.toml`

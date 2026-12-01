@@ -512,23 +512,43 @@ answer: the operation reads the schedule again and is applied again, to the
 schedule the other writer left, and a resume plans its occurrences again
 from the store. An operation the other writer already made answers what it
 answers for that state: a pause of a schedule that writer paused answers
-the paused schedule, a delete of one it deleted the deleted schedule. The
-operation is applied once and at most three more times. A refusal of the
-last one is the answer: the store's concurrency refusal
-(`ScheduleStoreError::Concurrency` from `ScheduleService`), which the
-schedule tools, JSON-RPC, REST and the MCP server answer as their internal
-error, and nothing of the operation is written. It takes another writer's
-commit between each of the four reads and its commit to get there; making
-the call again is safe. Every refusal the store answers as a concurrency
-refusal is taken this way. One of them is not about another writer: the
-store's rule of one occurrence for one due time, for the occurrences a
-resume plans. A resume that meets it plans again from the store each time,
-and where it is refused every time that refusal is its answer. An update is
-not applied again this way: it carries
-one caller's changes, made against the schedule that caller read. An update
-that names a revision (`expected_revision`) is refused when the schedule
-moved past it, and an update whose commit another writer overtook answers
-the store's refusal, as before.
+the paused schedule, a delete of one it deleted the deleted schedule.
+
+An update is applied again in the same way, and its caller's precondition
+is kept. Each time, the update is applied to the schedule as it is then
+read, and an update that names a revision (`expected_revision`) is refused
+when the schedule no longer holds that revision. So an update that another
+writer overtook goes on when that writer moved no revision (it renamed or
+described the schedule, for one), and both changes stand. When that writer
+revised the schedule (another trigger, target or policy), an update that
+names the earlier revision answers the revision mismatch, as it does
+without a race, and writes nothing. An update that names no revision is
+applied to the schedule the other writer left, a revise included: the
+later writer's fields stand, as they do when the two calls arrive one
+after the other.
+
+Each of these operations is applied once and at most three more times. A
+refusal of the last one is the answer, and nothing of the operation is
+written: the store's concurrency refusal
+(`ScheduleStoreError::Concurrency` from `ScheduleService`). It takes
+another writer's commit between each of the four reads and its commit to
+get there; making the call again is safe. What a caller of a surface reads
+then:
+
+| Surface | Answer after the last refusal |
+|---------|-------------------------------|
+| REST, the `/schedules` routes | `409` with the code `CONFLICT` and the store's text |
+| JSON-RPC, the `schedule/*` methods other than `schedule/call` | the internal error (`-32603`) with the store's text |
+| The schedule tools (`meerkat_schedule_*`): an agent's tool call, `schedule/call` over JSON-RPC, `POST /schedule/call` over REST, the MCP server | the tools' internal error (code `-32000`; `500` over REST) with the store's text |
+
+JSON-RPC and the schedule tools have no conflict answer of REST's kind, so
+they answer as they did before.
+
+Every refusal the store answers as a concurrency refusal is taken this way.
+One of them is not about another writer: the store's rule of one occurrence
+for one due time, for the occurrences a resume or an update plans. An
+operation that meets it plans again from the store each time, and where it
+is refused every time that refusal is its answer.
 
 Occurrence phase is more detailed:
 

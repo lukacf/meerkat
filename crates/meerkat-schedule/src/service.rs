@@ -98,11 +98,12 @@ fn newest_planned_due_utc(
 const FIRST_SCHEDULE_REVISION: ScheduleRevision = ScheduleRevision(1);
 
 /// How many more times an operation that acts on the schedule as it is (a
-/// pause, a resume or a delete) is applied after the store refused its
-/// commit as overtaken by another writer. Each further time needs another
-/// writer's commit between this operation's read and its commit, and the
-/// service's own operations wait for one another, so a few cover the
-/// writers of another process; a refusal of the last one is the answer.
+/// pause, a resume or a delete), or an update, is applied after the store
+/// refused its commit as overtaken by another writer. Each further time
+/// needs another writer's commit between this operation's read and its
+/// commit, and the service's own operations wait for one another, so a few
+/// cover the writers of another process; a refusal of the last one is the
+/// answer.
 const AS_IT_IS_FURTHER_ATTEMPTS: usize = 3;
 
 impl ScheduleService {
@@ -520,6 +521,16 @@ impl ScheduleService {
         self.store.list_schedules(filter).await.map_err(Into::into)
     }
 
+    /// Update the schedule. An update whose commit another writer overtook
+    /// (the store refuses it as a concurrent write) is applied again from a
+    /// new read of the schedule, a small bounded number of times, and the
+    /// caller's precondition is judged again on each read: an update that
+    /// names a revision (`expected_revision`) goes on only while the
+    /// schedule still holds that revision, and answers the revision
+    /// mismatch once another writer moved it (a revise does; a rename, a
+    /// pause or a planning commit does not). An update that names no
+    /// revision is applied to the schedule the other writer left. Only a
+    /// refusal of the last time is the answer.
     pub async fn update(
         &self,
         schedule_id: &ScheduleId,
@@ -532,6 +543,17 @@ impl ScheduleService {
             self.refuse_undeliverable_identity_target(target).await?;
         }
         let _planning_guard = self.planning_lock.lock().await;
+        Self::act_on_the_schedule_as_it_is(schedule_id, "update", || {
+            self.update_once(schedule_id, request.clone())
+        })
+        .await
+    }
+
+    async fn update_once(
+        &self,
+        schedule_id: &ScheduleId,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
         let current = self.get(schedule_id).await?;
         let store_now = self.store.get_store_time_utc().await?;
         let mut mutator = Schedule::apply(
@@ -580,13 +602,21 @@ impl ScheduleService {
     /// the schedule, or deleted it) answers what the operation answers for
     /// that state.
     ///
+    /// An update runs this way too. One that names no revision acts on the
+    /// schedule as it is, like the others. One that names a revision keeps
+    /// that precondition, because each attempt applies the update to the
+    /// schedule it reads and the lifecycle refuses an update whose named
+    /// revision the schedule no longer holds: applied again after a writer
+    /// that moved no revision it goes on, and after a revise it answers the
+    /// revision mismatch, as it does without a race.
+    ///
     /// The operation runs once and at most [`AS_IT_IS_FURTHER_ATTEMPTS`]
     /// more times; a refusal of the last one is its answer. The caller
     /// holds the planning lock across all of them. Every refusal the store
     /// answers as `Concurrency` is taken this way, also one that is not
     /// about another writer (the store's rule of one occurrence for one due
-    /// time, for a resume's planned occurrences): that one is refused again
-    /// each time and is the answer at the bound.
+    /// time, for the occurrences a resume or an update plans): that one is
+    /// refused again each time and is the answer at the bound.
     async fn act_on_the_schedule_as_it_is<T, Attempt, Running>(
         schedule_id: &ScheduleId,
         operation: &'static str,

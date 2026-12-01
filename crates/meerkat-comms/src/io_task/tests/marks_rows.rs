@@ -507,6 +507,168 @@ async fn the_queue_entry_of_an_unverified_sender_holds_no_mark() {
     }
 }
 
+/// The body of the sends judged against a frame limit: long enough that a
+/// limit of the message's own size also admits the acknowledgement the
+/// sender reads back, which is a frame under the same limit.
+fn sized_body() -> String {
+    "status: all done. ".repeat(24)
+}
+
+/// One send of [`sized_body`] over TCP, from a router whose frame limit
+/// is `limit`, to a receiver that authenticates: the router's answer, and
+/// whether the receiver saw a connection at all.
+async fn send_under_frame_limit(
+    limit: u64,
+    marks: PeerMessageMarks,
+) -> (
+    Result<(crate::router::SendOutcome, Option<Vec<PeerMessageMember>>), crate::router::SendError>,
+    bool,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let sender = make_keypair();
+    let receiver = make_keypair();
+    let receiver_key = receiver.public_key();
+    let trusted = make_trusted_peers(&sender.public_key());
+    let (inbox, inbox_sender, finalizer) = classified_inbox_for_trust_with_runtime(&trusted, true);
+    let claim = spawn_claim_marks(Arc::new(inbox), finalizer);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the receiver's listener");
+    let address = format!("tcp://{}", listener.local_addr().expect("listener address"));
+    let connected = Arc::new(AtomicBool::new(false));
+    let serving = tokio::spawn({
+        let connected = Arc::clone(&connected);
+        async move {
+            let (stream, _) = listener.accept().await.expect("accept the connection");
+            connected.store(true, Ordering::SeqCst);
+            handle_connection(stream, true, &receiver, &inbox_sender).await
+        }
+    });
+
+    let peers = Arc::new(RwLock::new(TrustStore::new()));
+    let (_sender_inbox, sender_inbox_sender) = Inbox::new_transport_only();
+    let router = crate::router::Router::with_shared_peers(
+        sender,
+        peers.clone(),
+        crate::router::CommsConfig {
+            max_message_bytes: u32::try_from(limit).expect("the limit fits"),
+            ..crate::router::CommsConfig::default()
+        },
+        sender_inbox_sender,
+        true,
+    );
+    peers
+        .write()
+        .insert(test_trust_entry("receiver", &receiver_key, &address))
+        .expect("the receiver's trust entry inserts");
+
+    let answer = router
+        .send_with_extras(
+            receiver_key.to_peer_id(),
+            Uuid::new_v4(),
+            message(&sized_body()),
+            None,
+            None,
+            SignedKindExtras::marks(marks),
+        )
+        .await;
+    if answer.is_ok() {
+        serving
+            .await
+            .unwrap()
+            .expect("the receiver handles the connection");
+        claim.await.unwrap();
+    } else {
+        // A connection, had the refused send made one, is seen by now.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        serving.abort();
+        claim.abort();
+    }
+    (answer, connected.load(Ordering::SeqCst))
+}
+
+/// The size judgement of a send counts the frame as it is written: a marked
+/// message is judged with its marks. A marked message that fits the frame
+/// limit only without its marks is refused as too large, with the marked
+/// frame's size, before any connection; its unmarked twin of the same body
+/// is sent. At the boundary a marked frame of exactly the limit is sent, and
+/// a limit one byte smaller refuses it.
+#[tokio::test]
+async fn a_marked_message_is_judged_against_the_frame_limit_with_its_marks() {
+    let probe = make_keypair();
+    let to = make_keypair().public_key();
+    let unmarked_bytes = {
+        let envelope = make_signed_envelope(&probe, to, message(&sized_body()));
+        let mut encoded = Vec::new();
+        ciborium::into_writer(&envelope, &mut encoded).unwrap();
+        u64::try_from(encoded.len()).unwrap()
+    };
+    let marked_bytes = u64::try_from(
+        marked_frame(&probe, to, message(&sized_body()), both_marks())
+            .raw
+            .len(),
+    )
+    .unwrap();
+    assert!(unmarked_bytes < marked_bytes);
+
+    // The limit is the unmarked message's own size.
+    let (answer, connected) = send_under_frame_limit(unmarked_bytes, both_marks()).await;
+    assert!(
+        matches!(
+            &answer,
+            Err(crate::router::SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                ..
+            }) if *limit_bytes == unmarked_bytes && *actual_bytes == marked_bytes
+        ),
+        "the marked message is refused with the marked frame's size: {answer:?}"
+    );
+    assert!(!connected, "nothing was connected or written");
+
+    let (answer, connected) =
+        send_under_frame_limit(unmarked_bytes, PeerMessageMarks::default()).await;
+    let (outcome, took) = answer.expect("the unmarked twin of the same body is sent");
+    assert_eq!(
+        outcome.delivery,
+        meerkat_core::comms::PeerDeliveryOutcome::Acked
+    );
+    assert_eq!(took, None);
+    assert!(connected);
+
+    // The boundary: a marked frame of exactly the limit is sent.
+    let (answer, _) = send_under_frame_limit(marked_bytes, both_marks()).await;
+    let (outcome, took) = answer.expect("a marked frame of exactly the limit is sent");
+    assert_eq!(
+        outcome.delivery,
+        meerkat_core::comms::PeerDeliveryOutcome::Acked
+    );
+    assert_eq!(
+        took,
+        Some(vec![
+            PeerMessageMember::Brief,
+            PeerMessageMember::Attachments
+        ])
+    );
+
+    // One byte over the limit is refused.
+    let (answer, connected) = send_under_frame_limit(marked_bytes - 1, both_marks()).await;
+    assert!(
+        matches!(
+            &answer,
+            Err(crate::router::SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                ..
+            }) if *limit_bytes == marked_bytes - 1 && *actual_bytes == marked_bytes
+        ),
+        "{answer:?}"
+    );
+    assert!(!connected);
+}
+
 /// A sender's router and a receiver's listener, both authenticating, over a
 /// TCP connection: the marks sent reach the receiver's claim, and the send
 /// returns the marks the receiver named as taken.

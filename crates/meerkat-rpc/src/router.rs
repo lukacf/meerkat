@@ -17518,6 +17518,133 @@ mod tests {
         );
     }
 
+    /// The misses of the member read are one line in the host's log too: the
+    /// handler's own lines for a job of another session, for a member that
+    /// never existed and for a mob that does not exist are those of an
+    /// unknown job id, they are not empty, and they name nothing of the
+    /// request (no job id, no mob, no member). A line that carried an id
+    /// beside the reason would tell a reader of the log what the answer
+    /// keeps from the caller.
+    ///
+    /// RED (while each miss wrote its own line with the job id and the
+    /// reason): the lines differ between the cases and hold the id.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_job_logs_every_miss_with_one_line_that_names_nothing() {
+        #[derive(Clone, Default)]
+        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (router, _notif_rx, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-job-log", Some("realm-a")).await;
+        let service = router.runtime.detached_job_service();
+        let members_job = service
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &session_id,
+                "member-job",
+            ))
+            .await
+            .unwrap()
+            .job_id
+            .to_string();
+        let another_sessions_job = service
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &meerkat_core::SessionId::new(),
+                "another-session-job",
+            ))
+            .await
+            .unwrap()
+            .job_id
+            .to_string();
+
+        // The handler's own log lines for one call that misses.
+        let lines_of = |mob_id: &'static str, identity: &'static str, job_id: String| {
+            let router = &router;
+            async move {
+                let capture = Capture::default();
+                let writer = capture.clone();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_ansi(false)
+                    .without_time()
+                    .with_writer(move || writer.clone())
+                    .finish();
+                let guard = tracing::subscriber::set_default(subscriber);
+                let response = member_job(router, mob_id, identity, &job_id).await;
+                drop(guard);
+                assert!(response.error.is_some(), "staging: the call misses");
+                let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+                text.lines()
+                    .filter(|line| line.contains("meerkat_rpc::handlers::jobs"))
+                    .map(str::to_string)
+                    .collect::<Vec<String>>()
+            }
+        };
+        let unknown_job = lines_of(
+            "mob-member-job-log",
+            "worker-1",
+            "job-nobody-submitted".to_string(),
+        )
+        .await;
+        assert!(
+            !unknown_job.is_empty(),
+            "the handler logs a miss (and the capture reads its lines)"
+        );
+        for (case, lines) in [
+            (
+                "a job of another session under the mob's realm tag",
+                lines_of(
+                    "mob-member-job-log",
+                    "worker-1",
+                    another_sessions_job.clone(),
+                )
+                .await,
+            ),
+            (
+                "a member that never existed",
+                lines_of("mob-member-job-log", "ghost", members_job.clone()).await,
+            ),
+            (
+                "a mob that does not exist",
+                lines_of(
+                    "mob-member-job-no-such-mob",
+                    "worker-1",
+                    members_job.clone(),
+                )
+                .await,
+            ),
+        ] {
+            assert_eq!(
+                lines, unknown_job,
+                "{case}: the handler's log lines are those of an unknown job id"
+            );
+        }
+        for name in [
+            members_job.as_str(),
+            another_sessions_job.as_str(),
+            "job-nobody-submitted",
+            "mob-member-job-log",
+            "mob-member-job-no-such-mob",
+            "worker-1",
+            "ghost",
+        ] {
+            assert!(
+                unknown_job.iter().all(|line| !line.contains(name)),
+                "the handler's log lines name nothing of the request, found {name}: {unknown_job:?}"
+            );
+        }
+    }
+
     /// The `mob/member_job` answer for `job_id` of `identity` in `mob_id`.
     #[cfg(feature = "mob")]
     async fn member_job(

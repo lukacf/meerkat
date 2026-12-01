@@ -142,12 +142,21 @@ pub async fn handle_member_job(
     };
     match member_job(&params.member_ref, &job_id, state, runtime).await {
         Some(job) => RpcResponse::success(id, JobsGetResult { job }),
-        None => response_error(id, DetachedJobError::NotFound(job_id)),
+        None => {
+            // One line for every miss, with no id and no reason: the answer
+            // keeps the cases apart from the caller, and a line that named
+            // the job beside the reason would tell a reader of the log what
+            // the answer withholds.
+            tracing::debug!("mob/member_job: not answered");
+            response_error(id, DetachedJobError::NotFound(job_id))
+        }
     }
 }
 
 /// The job `job_id` when it is a job of the member `member_ref` names, and
-/// nothing in every other case (see [`handle_member_job`]).
+/// nothing in every other case (see [`handle_member_job`]). It writes no
+/// log line that names the request: a store that could not be read is one
+/// constant warning.
 #[cfg(feature = "mob")]
 async fn member_job(
     member_ref: &meerkat_contracts::WireMemberRef,
@@ -161,42 +170,23 @@ async fn member_job(
     let identity = meerkat_mob::AgentIdentity::from(identity);
     // The mob's gate first, before any job is looked up: a mob that does
     // not exist and a caller the mob does not let read a member's history
-    // end here. A refusal is the miss, not a fault, and is not logged as
-    // one.
-    if let Err(error) = state.mob_admit_member_history_read(&mob_id).await {
-        tracing::debug!(
-            job_id = %job_id,
-            error = %error,
-            "a member's job was not answered: the mob's gate refused the read"
-        );
-        return None;
-    }
+    // end here.
+    state.mob_admit_member_history_read(&mob_id).await.ok()?;
     let jobs = runtime.detached_job_service();
     // Then the job: an id no job of this mob's realm tag holds costs no read
     // of the mob's journal.
     let description = match jobs.describe_for_realm(realm_tag.as_str(), job_id).await {
         Ok(description) => description?,
-        Err(error) => {
-            tracing::warn!(
-                job_id = %job_id,
-                error = %error,
-                "a member's job could not be read; answered as not found"
-            );
+        Err(_) => {
+            tracing::warn!("mob/member_job: the job store could not be read");
             return None;
         }
     };
     // Then the mob's word on whose session started it.
-    let sessions = match state.mob_member_recorded_sessions(&mob_id, &identity).await {
-        Ok(sessions) => sessions,
-        Err(error) => {
-            tracing::debug!(
-                job_id = %job_id,
-                error = %error,
-                "a member's job was not answered: the mob did not give the member's sessions"
-            );
-            return None;
-        }
-    };
+    let sessions = state
+        .mob_member_recorded_sessions(&mob_id, &identity)
+        .await
+        .ok()?;
     let reference = meerkat::JobReference::new(realm_tag.as_str(), job_id.clone()).ok()?;
     for session_id in &sessions {
         match jobs
@@ -205,12 +195,8 @@ async fn member_job(
         {
             Ok(_) => return Some(meerkat::project_job_description(description)),
             Err(DetachedJobError::NotFound(_)) => {}
-            Err(error) => {
-                tracing::warn!(
-                    job_id = %job_id,
-                    error = %error,
-                    "a member's job could not be read; answered as not found"
-                );
+            Err(_) => {
+                tracing::warn!("mob/member_job: the job store could not be read");
                 return None;
             }
         }

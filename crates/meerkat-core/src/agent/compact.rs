@@ -4849,7 +4849,8 @@ mod tests {
     /// same block, byte for byte, in memory and as stored. What this version
     /// reads of it, it uses: the row's handover reads with its known
     /// members, and a call the next fold folds replaces the member it names
-    /// in that block and leaves the rest of the block as it was read.
+    /// in that block and leaves the rest of the block as it was read, a
+    /// member whose value is null or an empty list included.
     #[test]
     fn a_block_with_a_member_this_version_does_not_know_goes_through_a_fold_unchanged() {
         let run = crate::lifecycle::RunId::new();
@@ -4858,6 +4859,8 @@ mod tests {
                 "obligations": ["Answer the release owner."],
                 "ids": [{"label": "work item", "id": "work_1", "url": "https://example.test/work_1"}],
                 "risks": ["a member of a later version"],
+                "notes": [],
+                "owner": null,
             },
             "written_by": "a later version",
         }))
@@ -4932,6 +4935,8 @@ mod tests {
                     "obligations": ["Tell the owner the legs are green."],
                     "ids": [{"label": "work item", "id": "work_1", "url": "https://example.test/work_1"}],
                     "risks": ["a member of a later version"],
+                    "notes": [],
+                    "owner": null,
                 },
                 "written_by": "a later version",
             }))

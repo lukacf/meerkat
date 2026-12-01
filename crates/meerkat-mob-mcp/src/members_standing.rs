@@ -33,6 +33,17 @@
 //! way. A member with no session in this process that the mob does not
 //! hold so (another host serves it, or it is broken) is not read.
 //!
+//! AN OWED KICKOFF. A kickoff the mob holds owed to a member (recorded, or
+//! marked starting, and its input not yet admitted on the member's session)
+//! is work of that member that no session holds yet: the mob's journal
+//! holds it, the mob's machine recovers it at a start and wakes the member
+//! for it, and the mob's own observation counts it. A named member with
+//! one is `busy`, and its session is not asked. A loaded mob says so from
+//! the kickoff phase its machine publishes for the member, a mob that is
+//! not loaded from the stored row (`StoredRosterMember::kickoff_owed`):
+//! one rule, so a member does not read idle between its mob's load and
+//! the kickoff's admission, nor for as long as nobody loads the mob.
+//!
 //! WHAT IS LEFT OUT. The mob's own observation is not asked. No member
 //! outside the list is read, no mob below, and none of the mob's own work.
 //! Of a named session, every operation of the member kind is left out, in
@@ -47,9 +58,9 @@
 //!   fact: an entry waiting in its inbox, an input it accepted, a run in
 //!   flight, a live channel or its close replay, an open operation of
 //!   another kind, durable work the store holds for a member that was not
-//!   woken. Nothing in the answer tells these apart: no cause, count
-//!   or flag says whether an entry waits or a run is open, or who sent the
-//!   entry.
+//!   woken, a kickoff the mob holds owed to it. Nothing in the answer tells
+//!   these apart: no cause, count or flag says whether an entry waits or a
+//!   run is open, or who sent the entry.
 //! - `unknown`, with causes: no named member was seen with work, and one
 //!   could not be read. `sessions_not_readable`: nothing in this process
 //!   holds a named member's session and nothing says what it holds (the
@@ -74,6 +85,7 @@
 //! A MOB THAT IS NOT LOADED answers the same word, from what its store
 //! holds: the stored roster's rows of the named members
 //! ([`MobMcpState::stored_members`], which loads nothing) and, for each,
+//! the kickoff the row holds owed or else
 //! the read of a member that was not woken since its mob was loaded: a
 //! session this process holds is read live, any other from what the store
 //! holds for it. So a named member reads the same whether its mob is
@@ -186,6 +198,17 @@ impl MembersStandingView {
             members_read,
         }
     }
+}
+
+/// Whether a loaded mob holds a kickoff of a member as owed, by the kickoff
+/// its machine publishes on the member's roster entry: recorded
+/// (`Pending`), or marked starting before its input was admitted
+/// (`Starting`). It is the rule of the stored row
+/// (`StoredRosterMember::kickoff_owed`), for the two phases the mob's
+/// machine holds as owed; every later phase records the kickoff's outcome.
+fn kickoff_is_owed(kickoff: Option<&meerkat_mob::MobMemberKickoffSnapshot>) -> bool {
+    use meerkat_mob::MobMemberKickoffPhase as Phase;
+    kickoff.is_some_and(|kickoff| matches!(kickoff.phase, Phase::Pending | Phase::Starting))
 }
 
 /// What was read of one named member.
@@ -365,13 +388,14 @@ impl MobMcpState {
         // the mob machine holds the member seated and not materialized in
         // this process (the state its actor last published, read without a
         // command; reading it wakes nothing).
-        let asked: Vec<(Option<SessionId>, bool)> = roster
+        let asked: Vec<(Option<SessionId>, bool, bool)> = roster
             .iter()
             .filter(|entry| named.contains(&entry.agent_identity))
             .map(|entry| {
                 (
                     entry.bridge_session_id().cloned(),
                     handle.member_unmaterialized(&entry.agent_identity),
+                    kickoff_is_owed(entry.kickoff.as_ref()),
                 )
             })
             .collect();
@@ -381,8 +405,11 @@ impl MobMcpState {
         };
         let store_reads_until = Instant::now() + MEMBER_STORE_READ_BOUND;
         let mut readings = Vec::with_capacity(asked.len());
-        for (session_id, unmaterialized) in &asked {
+        for (session_id, unmaterialized, kickoff_owed) in &asked {
             readings.push(match session_id {
+                // A kickoff the mob holds owed is the member's own work,
+                // and no session holds it yet: the session is not asked.
+                Some(_) if *kickoff_owed => MemberReading::Busy,
                 Some(session_id) => {
                     self.member_reading(runtime, session_id, *unmaterialized, store_reads_until)
                         .await
@@ -444,6 +471,10 @@ impl MobMcpState {
             .filter(|row| named.contains(&row.agent_identity))
         {
             readings.push(match (&row.bridge_session_id, row.retirement_started) {
+                // A kickoff the journal holds owed is the member's own
+                // work, and no session holds it yet: a start would wake
+                // the member for it. The session is not asked.
+                (Some(_), false) if row.kickoff_owed => MemberReading::Busy,
                 // A member of a mob that is not loaded was not woken since
                 // its mob was loaded: read as one, live where this process
                 // still holds its session.
@@ -603,6 +634,48 @@ mod tests {
             member_reading(Some(true), OwnWork::Unread),
             MemberReading::Busy
         );
+    }
+
+    /// WHICH KICKOFF A LOADED MOB HOLDS OWED. A kickoff its machine
+    /// publishes at pending or starting is owed to the member; no kickoff,
+    /// and one whose outcome is recorded, is not. They are the two phases
+    /// the stored row marks (`StoredRosterMember::kickoff_owed`).
+    #[test]
+    fn a_kickoff_is_owed_at_pending_and_at_starting_alone() {
+        let at = |phase: &str| -> meerkat_mob::MobMemberKickoffSnapshot {
+            serde_json::from_value(json!({
+                "phase": phase,
+                "updated_at": { "secs_since_epoch": 0, "nanos_since_epoch": 0 },
+            }))
+            .expect("a kickoff snapshot")
+        };
+        let owed: Vec<(&str, bool)> = [
+            "pending",
+            "starting",
+            "started",
+            "callback_pending",
+            "failed",
+            "cancelled",
+        ]
+        .into_iter()
+        .map(|phase| (phase, kickoff_is_owed(Some(&at(phase)))))
+        .collect();
+        println!(
+            "ROW the kickoff phases a loaded mob holds owed: {owed:?}; no kickoff: {}",
+            kickoff_is_owed(None)
+        );
+        assert_eq!(
+            owed,
+            [
+                ("pending", true),
+                ("starting", true),
+                ("started", false),
+                ("callback_pending", false),
+                ("failed", false),
+                ("cancelled", false),
+            ]
+        );
+        assert!(!kickoff_is_owed(None));
     }
 
     /// THE WORD OVER THE NAMED MEMBERS. `idle` needs every named member

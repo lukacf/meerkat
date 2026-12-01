@@ -256,8 +256,9 @@ pub enum StoredMobCreation {
 ///
 /// It holds what a start of the mob would read on its roster entry from
 /// the store alone: who the member is, which incarnation, the role it was
-/// seated under, its labels, who spawned it, what it was forked from, and
-/// its session. It is as of the last event the journal committed and the
+/// seated under, its labels, who spawned it, what it was forked from,
+/// its session, and whether its retirement or its kickoff is still owed.
+/// It is as of the last event the journal committed and the
 /// identity rows as they stood at the read.
 ///
 /// What a cold row CANNOT hold, so that it is not read as a loaded mob's
@@ -306,6 +307,14 @@ pub struct StoredRosterMember {
     /// journal's last reset, and a row whose retirement ended, do not mark
     /// a member seated since.
     pub retirement_started: bool,
+    /// Whether a start of the mob would hold a kickoff of this member as
+    /// owed: the journal's last kickoff row of the incarnation it holds
+    /// seated is at `pending` or `starting` (the kickoff was recorded, and
+    /// no later row says its input was admitted or that it ended). A
+    /// start recovers such a kickoff and wakes the member to run it.
+    /// Until then the work is held by the mob's store alone: the store of
+    /// the member's session holds nothing of it.
+    pub kickoff_owed: bool,
 }
 
 /// Storage bundle for a mob.

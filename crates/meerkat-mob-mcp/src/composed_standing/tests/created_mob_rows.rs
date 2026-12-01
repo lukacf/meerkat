@@ -709,6 +709,230 @@ async fn a_named_member_reads_the_same_whether_its_mob_is_loaded_or_not() {
     destroy_all(&state).await;
 }
 
+/// AN OWED KICKOFF IS THE NAMED MEMBER'S OWN WORK, WHETHER ITS MOB IS
+/// LOADED OR NOT. The planner is seated and quiet and its mob is unloaded.
+/// The row then writes into the mob's journal a kickoff of the planner at
+/// `pending`: the row a seat writes for a kickoff it owes, as a process
+/// that ended before the kickoff's input was admitted leaves the journal.
+/// No session holds that work: the store of the planner's session has
+/// nothing of it.
+///
+/// NOT LOADED, the planner reads `busy`, one member read, from the stored
+/// row alone, and the read loads nothing. A start would wake the planner
+/// for that kickoff, so `idle` would be said over work that is owed.
+///
+/// LOADED, the mob's machine recovers the kickoff. The host holds the
+/// planner's run starts while it recovers it (its own hold on a restored
+/// member, staged before the load), and the mob does not start a held
+/// member's kickoff: the kickoff stays owed on a session with no work of
+/// its own. Three answers are taken while the machine publishes the
+/// kickoff owed (read before and after each answer): each is the same
+/// bytes as the answer of the mob that was not loaded. Then the host
+/// releases its hold, the mob starts the kickoff, and once its outcome is
+/// recorded the planner is read from its session again and ends quiet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_member_with_a_kickoff_owed_reads_busy_whether_its_mob_is_loaded_or_not() {
+    use meerkat_mob::MobEventStore as _;
+    use meerkat_mob::MobMemberKickoffPhase as Phase;
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let (launch, helper) =
+        planner_owning_a_quiet_helper(&state, "named-kickoff", "named-kickoff-helper").await;
+    unload(&state, &[&launch, &helper]).await;
+    let planner = AgentIdentity::from("planner");
+    // The row carries the kickoff's objective, as a seat's row does: a
+    // start binds the member to it, and the kickoff cannot be marked
+    // starting without it.
+    let kickoff: meerkat_mob::MobMemberKickoffSnapshot = serde_json::from_value(json!({
+        "objective_id": meerkat_core::interaction::ObjectiveId::new(),
+        "phase": "pending",
+        "updated_at": { "secs_since_epoch": 0, "nanos_since_epoch": 0 },
+    }))
+    .expect("a kickoff row at pending");
+    let mob_root = MobMcpState::persistent_mob_root(&root.path().join("mob-stores"));
+    meerkat_mob::SqliteMobStores::open(MobMcpState::persistent_storage_path(&mob_root, &launch))
+        .expect("open the launch's store")
+        .event_store()
+        .append(meerkat_mob::NewMobEvent::for_test(
+            launch.clone(),
+            meerkat_mob::MobEventKind::MemberKickoffUpdated {
+                member: planner.clone(),
+                kickoff,
+            },
+        ))
+        .await
+        .expect("record the owed kickoff");
+    let named = [planner.clone()];
+    let (host, mob, members) = (&state, &launch, &named);
+    let asked = || async move {
+        json!(
+            host.members_standing(mob, members)
+                .await
+                .expect("the named members' standing")
+        )
+    };
+    let read_busy = json!({ "standing": "busy", "members_read": 1 });
+    let read_quiet = json!({ "standing": "idle", "members_read": 1 });
+    assert!(
+        not_loaded(&state, &launch).await,
+        "the host holds the launch's mob not loaded"
+    );
+    let stored: Vec<(String, bool, Option<meerkat_core::SessionId>)> = state
+        .stored_members(&launch)
+        .await
+        .expect("the read is the console owner's")
+        .expect("the stored roster of a mob that is not loaded")
+        .iter()
+        .map(|row| {
+            (
+                row.agent_identity.to_string(),
+                row.kickoff_owed,
+                row.bridge_session_id.clone(),
+            )
+        })
+        .collect();
+    println!("ROW the stored rows: member, kickoff owed, session: {stored:?}");
+    let cold = asked().await;
+    println!("ROW the planner, a kickoff owed, its mob not loaded: {cold}");
+    let still_not_loaded = not_loaded(&state, &launch).await;
+
+    // The host holds the planner's run starts while it recovers it (its
+    // own hold on a restored member), staged before the mob is loaded: the
+    // mob does not start a held member's kickoff, so the kickoff stays
+    // owed, on a session with no work, until the row releases the hold.
+    let session = stored
+        .first()
+        .and_then(|(_, _, session)| session.clone())
+        .expect("the planner's stored session");
+    state
+        .runtime_adapter
+        .as_ref()
+        .expect("the host's runtime")
+        .stage_registration_run_start_hold_only(
+            &session,
+            meerkat_runtime::RunStartHoldReason::HostRecovery,
+        );
+    let handle = state.handle_for(&launch).await.expect("the mob loads");
+    // What the machine publishes for the planner's kickoff, read before
+    // and after every answer.
+    let owed_now = || async {
+        handle
+            .list_all_members()
+            .await
+            .iter()
+            .find(|entry| entry.agent_identity == planner)
+            .and_then(|entry| entry.kickoff.as_ref().map(|kickoff| kickoff.phase))
+            .is_some_and(|phase| matches!(phase, Phase::Pending | Phase::Starting))
+    };
+    // What the mob holds of the planner: its status, its kickoff as the
+    // machine publishes it, and whether it is seated and not materialized.
+    let entry_now = || async {
+        let status = handle
+            .member_status(&planner)
+            .await
+            .map(|snapshot| snapshot.status)
+            .map_err(|error| error.to_string());
+        let kickoff = handle
+            .list_all_members()
+            .await
+            .iter()
+            .find(|entry| entry.agent_identity == planner)
+            .and_then(|entry| {
+                entry
+                    .kickoff
+                    .as_ref()
+                    .map(|kickoff| (kickoff.phase, kickoff.error.clone()))
+            });
+        format!(
+            "status {status:?}, kickoff {kickoff:?}, not materialized {}",
+            handle.member_unmaterialized(&planner)
+        )
+    };
+    let mut while_owed = Vec::new();
+    let held = tokio::time::timeout(Duration::from_secs(30), async {
+        while while_owed.len() < 3 {
+            let before = owed_now().await;
+            let words = asked().await;
+            if before && owed_now().await {
+                while_owed.push(words.to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    println!(
+        "ROW the planner, its mob loaded and its run starts held, the answers while its \
+         machine held the kickoff owed: {while_owed:?}"
+    );
+    println!("ROW the planner's entry while held: {}", entry_now().await);
+
+    // The gate opens: the host releases its hold, the mob starts the
+    // kickoff, and once its outcome is recorded the planner is read from
+    // its session again.
+    let released = handle
+        .release_member_run_starts(&planner, meerkat_mob::HostRunStartHoldReason::HostRecovery)
+        .await;
+    let settled = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let words = asked().await;
+            if !owed_now().await && words == read_quiet {
+                break words;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    println!(
+        "ROW the planner, the hold released ({released:?}) and the kickoff's outcome recorded: \
+         {settled:?}"
+    );
+    println!(
+        "ROW the planner's entry after the release: {}; its last answer: {}",
+        entry_now().await,
+        asked().await
+    );
+
+    // Every check is judged, and the failure names each one that failed.
+    let busy = read_busy.to_string();
+    let checks = [
+        (
+            "the stored row marks the kickoff owed",
+            stored
+                .iter()
+                .map(|(member, owed, _)| (member.as_str(), *owed))
+                .collect::<Vec<_>>()
+                == [("planner", true)],
+        ),
+        ("not loaded: busy, one member read", cold == read_busy),
+        ("not loaded: the read loaded nothing", still_not_loaded),
+        (
+            "loaded and held: an answer was taken while the kickoff was owed",
+            held.is_ok() && !while_owed.is_empty(),
+        ),
+        (
+            "loaded and held: every such answer is busy, one member read",
+            while_owed.iter().all(|words| *words == busy),
+        ),
+        (
+            "loaded and not loaded: the same bytes",
+            while_owed.first() == Some(&cold.to_string()),
+        ),
+        ("the host's release is taken", released.is_ok()),
+        (
+            "after the release: the kickoff's outcome is recorded and the planner reads quiet",
+            settled.is_ok(),
+        ),
+    ];
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(check, _)| *check)
+        .collect();
+    assert!(failed.is_empty(), "the checks that failed: {failed:#?}");
+    drop(handle);
+    destroy_all(&state).await;
+}
+
 /// WHAT THE NAMED MEMBERS' WORD IS FOR A MOB THAT IS NOT SERVED AND NOT
 /// SIMPLY NOT LOADED. A mob of the id exists and its store may not be read
 /// now (its unload or its load is in flight, it is held, quarantined or

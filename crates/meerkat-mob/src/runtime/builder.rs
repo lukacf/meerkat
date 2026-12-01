@@ -19859,6 +19859,117 @@ mod tests {
         ));
     }
 
+    /// THE KICKOFF MARK OF A COLD ROW IS THE START'S OWN FACT. Each journal
+    /// is replayed into MobMachine as a start replays it, and read cold.
+    /// The cold row says a kickoff is owed exactly when the machine then
+    /// holds the member's kickoff pending or starting: the two it counts as
+    /// work of the mob and wakes the member for.
+    #[test]
+    fn a_cold_row_marks_a_kickoff_owed_exactly_where_a_start_holds_it() {
+        use MobMemberKickoffPhase as Phase;
+        let definition = MobDefinition::explicit("test-mob");
+        let identity = AgentIdentity::from("worker");
+        let session = meerkat_core::types::SessionId::new();
+        let seat = MobEventKind::MemberSpawned(
+            MemberSpawnedEvent::new(
+                identity.clone(),
+                Generation::INITIAL,
+                FenceToken::new(1),
+                AgentRuntimeId::initial(identity.clone()),
+                ProfileName::from("worker"),
+            )
+            .with_bridge_member_ref(Some(
+                crate::event::MemberRef::from_bridge_session_id(session),
+            )),
+        );
+        let kickoff = |phase: Phase| MobEventKind::MemberKickoffUpdated {
+            member: identity.clone(),
+            kickoff: MobMemberKickoffSnapshot {
+                objective_id: None,
+                phase,
+                error: (phase == Phase::Failed).then(|| "refused".to_string()),
+                updated_at: UNIX_EPOCH,
+            },
+        };
+        let journals: Vec<(&str, Vec<MobEventKind>)> = vec![
+            ("no kickoff row", vec![]),
+            ("pending", vec![kickoff(Phase::Pending)]),
+            (
+                "starting",
+                vec![kickoff(Phase::Pending), kickoff(Phase::Starting)],
+            ),
+            (
+                "started",
+                vec![
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::Started),
+                ],
+            ),
+            (
+                "callback pending",
+                vec![
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::CallbackPending),
+                ],
+            ),
+            (
+                "failed",
+                vec![
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::Failed),
+                ],
+            ),
+            (
+                "cancelled",
+                vec![kickoff(Phase::Pending), kickoff(Phase::Cancelled)],
+            ),
+        ];
+        let dsl_identity = crate::machines::mob_machine::AgentIdentity::from_domain(&identity);
+        let mut readings = Vec::new();
+        for (journal, tail) in journals {
+            let events: Vec<MobEvent> = std::iter::once(seat.clone())
+                .chain(tail)
+                .zip(1..)
+                .map(|(kind, cursor)| MobEvent {
+                    cursor,
+                    timestamp: Utc::now(),
+                    mob_id: definition.id.clone(),
+                    kind,
+                })
+                .collect();
+            let mut authority = seed_mob_authority();
+            seed_mob_authority_sync_from_events(
+                &mut authority,
+                &events,
+                &definition,
+                false,
+                &BTreeSet::new(),
+            )
+            .unwrap_or_else(|error| panic!("{journal}: a start replays the journal: {error}"));
+            let state = authority.state();
+            let held = state.member_kickoff_pending.contains(&dsl_identity)
+                || state.member_kickoff_starting.contains(&dsl_identity);
+            let rows = crate::roster::Roster::stored_members(&events, &[]);
+            assert_eq!(rows.len(), 1, "{journal}: {rows:?}");
+            readings.push((journal, held, rows[0].kickoff_owed));
+        }
+        println!("ROW journal, the start holds the kickoff owed, the cold row: {readings:?}");
+        for (journal, held, cold) in &readings {
+            assert_eq!(cold, held, "{journal}: {readings:?}");
+        }
+        assert_eq!(
+            readings
+                .iter()
+                .map(|(_, held, _)| *held)
+                .collect::<Vec<_>>(),
+            [false, true, true, false, false, false, false],
+            "what a start holds, the control: {readings:?}"
+        );
+    }
+
     /// The endpoint of `identity` that carries the key `key` under the
     /// member's own name and address.
     fn member_endpoint_with_key(

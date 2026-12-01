@@ -304,6 +304,21 @@ pub struct Roster {
     sessions_with_recorded_endpoint: BTreeSet<SessionId>,
 }
 
+/// Whether a kickoff whose last journal row is at `phase` is one a start
+/// holds as owed. MobMachine holds two phases so (`member_kickoff_pending`,
+/// `member_kickoff_starting`), counts them as work of the mob and wakes
+/// the member for them: `Pending` (the kickoff was recorded) and `Starting`
+/// (it was marked before its input was admitted; the row says the
+/// admission was about to be made, not that it was). Every later row
+/// (`Started`, `CallbackPending`, `Failed`, `Cancelled`) records the
+/// kickoff's outcome.
+pub(crate) fn kickoff_row_is_owed(phase: MobMemberKickoffPhase) -> bool {
+    matches!(
+        phase,
+        MobMemberKickoffPhase::Pending | MobMemberKickoffPhase::Starting
+    )
+}
+
 /// Where the journal's last epoch starts: after its last `MobReset`, or at
 /// its first event when it holds none. A start replays member lifecycle
 /// from there.
@@ -389,6 +404,10 @@ impl Roster {
     ///   identity and generation with no retired row of the same pair. A
     ///   row before the last reset, and a row of a pair whose retirement
     ///   ended, say nothing of the member seated now.
+    /// - `kickoff_owed` marks the member whose kickoff a start would hold
+    ///   as owed ([`kickoff_row_is_owed`]): the entry's last kickoff row is
+    ///   the one a start replays last for it, and a seat row of a later
+    ///   incarnation starts the entry with none.
     pub(crate) fn stored_members(
         events: &[MobEvent],
         label_rows: &[(AgentIdentity, crate::identity::SeatLabelRow<'_>)],
@@ -435,6 +454,10 @@ impl Roster {
                 fork_source: entry.fork_source.clone(),
                 bridge_session_id: entry.member_ref.bridge_session_id().cloned(),
                 retirement_started: retiring.contains(&(&entry.agent_identity, entry.generation)),
+                kickoff_owed: entry
+                    .kickoff
+                    .as_ref()
+                    .is_some_and(|kickoff| kickoff_row_is_owed(kickoff.phase)),
             })
             .collect()
     }
@@ -2552,6 +2575,115 @@ mod tests {
         for ((phase, marked), expected) in readings.iter().zip(expected) {
             assert_eq!(*marked, expected, "{phase}: {readings:?}");
         }
+    }
+
+    /// THE KICKOFF MARK OF A COLD ROW. The row says a kickoff is owed while
+    /// the journal's last kickoff row of the seated incarnation is at
+    /// pending or starting, and no longer once a later row records its
+    /// outcome. A seat row of a later incarnation starts with none: the
+    /// earlier incarnation's kickoff is not the later one's, and a kickoff
+    /// row written after the later seat row is.
+    #[test]
+    fn a_cold_read_marks_a_kickoff_owed_until_a_row_records_its_outcome() {
+        use MobMemberKickoffPhase as Phase;
+        let desk = AgentIdentity::from("desk");
+        let session = session_id();
+        let kickoff = |phase: Phase| MobEventKind::MemberKickoffUpdated {
+            member: desk.clone(),
+            kickoff: MobMemberKickoffSnapshot {
+                objective_id: None,
+                phase,
+                error: None,
+                updated_at: std::time::UNIX_EPOCH,
+            },
+        };
+        let first = |fence: u64| seat_row(&desk, Generation::INITIAL, fence, &session);
+        let second = |fence: u64| seat_row(&desk, Generation::new(1), fence, &session);
+        let mark = |kinds: Vec<MobEventKind>| {
+            let events: Vec<MobEvent> = kinds
+                .into_iter()
+                .zip(1..)
+                .map(|(kind, cursor)| make_event(cursor, kind))
+                .collect();
+            let rows = Roster::stored_members(&events, &[]);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            (rows[0].generation, rows[0].kickoff_owed)
+        };
+        let readings = [
+            ("no kickoff row", mark(vec![first(1)])),
+            ("pending", mark(vec![first(1), kickoff(Phase::Pending)])),
+            (
+                "starting",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                ]),
+            ),
+            (
+                "started",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::Started),
+                ]),
+            ),
+            (
+                "callback pending",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::CallbackPending),
+                ]),
+            ),
+            (
+                "failed",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::Failed),
+                ]),
+            ),
+            (
+                "cancelled",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Cancelled),
+                ]),
+            ),
+            (
+                "pending, then a later incarnation's seat row",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    retired_kind("desk", "worker"),
+                    second(2),
+                ]),
+            ),
+            (
+                "a later incarnation's seat row, then pending",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    kickoff(Phase::Started),
+                    retired_kind("desk", "worker"),
+                    second(2),
+                    kickoff(Phase::Pending),
+                ]),
+            ),
+        ];
+        println!("ROW the cold row's kickoff mark by journal: {readings:?}");
+        let expected = [false, true, true, false, false, false, false, false, true];
+        for ((journal, (_, owed)), expected) in readings.iter().zip(expected) {
+            assert_eq!(*owed, expected, "{journal}: {readings:?}");
+        }
+        assert_eq!(readings[7].1.0, Generation::new(1), "{readings:?}");
+        assert_eq!(readings[8].1.0, Generation::new(1), "{readings:?}");
     }
 
     #[test]

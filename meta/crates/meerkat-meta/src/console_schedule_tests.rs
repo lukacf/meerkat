@@ -3668,6 +3668,138 @@ async fn sqlite_a_resume_overtaken_at_every_attempt_of_its_second_write_answers_
     .await
 }
 
+/// What a resume may change of a console schedule, as the store holds it:
+/// who it sends as, its phase and its revision.
+async fn sender_phase_and_revision(
+    fixture: &Fixture,
+    inner: &Arc<dyn ScheduleStore>,
+    schedule_id: &str,
+) -> Result<(Option<String>, meerkat::SchedulePhase, u64), Box<dyn std::error::Error + Send + Sync>>
+{
+    let sender = stored_send(fixture, schedule_id)
+        .await?
+        .sender
+        .principal()
+        .map(str::to_string);
+    let (schedule, _occurrences) = held_in(inner, &ScheduleId::parse(schedule_id)?).await;
+    Ok((sender, schedule.phase, schedule.revision.0))
+}
+
+/// A resume is whole: it records its caller as the sender and resumes the
+/// schedule, or it does neither. Here another caller resumes a paused
+/// schedule and takes its sender over, while another writer renames the
+/// schedule before the commits `overtakes` names. A resume that answers an
+/// error has left the sender, the phase and the revision as they were; one
+/// that answers a result has made its caller the sender and the schedule
+/// active.
+async fn a_takeover_resume_is_whole(
+    mob_id: &str,
+    inner: Arc<dyn ScheduleStore>,
+    overtakes: Overtakes,
+) -> TestResult {
+    let overtaking = OvertakingStore::over(Arc::clone(&inner));
+    let fixture = overtaken_fixture(mob_id, &overtaking).await?;
+    let schedule_id = create_as(&fixture, Caller::human(ERIN)).await?;
+    let id = ScheduleId::parse(&schedule_id)?;
+    let paused = call(
+        &fixture,
+        Caller::human(ERIN),
+        "meta/schedule/pause",
+        json!({ "identity": "alpha", "schedule_id": schedule_id }),
+    )
+    .await;
+    assert_eq!(paused["result"]["phase"], json!("paused"), "{paused:#?}");
+    let before = sender_phase_and_revision(&fixture, &inner, &schedule_id).await?;
+    assert_eq!(
+        (before.0.as_deref(), before.1),
+        (Some(ERIN), meerkat::SchedulePhase::Paused),
+        "before the resume the schedule is paused and sends as its creator"
+    );
+    overtaking.arm_for(&id, Meanwhile::Renamed, overtakes);
+    let answer = call(
+        &fixture,
+        Caller::human(FRANK),
+        "meta/schedule/resume",
+        json!({
+            "identity": "alpha",
+            "schedule_id": schedule_id,
+            "take_over_sender": true,
+        }),
+    )
+    .await;
+    let after = sender_phase_and_revision(&fixture, &inner, &schedule_id).await?;
+    let others_commits = overtaking.others_commits();
+    if answer["error"].is_null() {
+        assert_eq!(answer["result"]["phase"], json!("active"), "{answer:#?}");
+        assert_eq!(
+            (after.0.as_deref(), after.1),
+            (Some(FRANK), meerkat::SchedulePhase::Active),
+            "a resume that answers a result made its caller the sender and resumed the schedule \
+             (the other writer committed {others_commits} times): {answer:#?}"
+        );
+    } else {
+        assert_eq!(
+            after, before,
+            "a resume that answers an error wrote nothing: the sender, the phase and the \
+             revision are as before the call (the other writer committed {others_commits} \
+             times): {answer:#?}"
+        );
+    }
+    fixture.stop().await;
+    Ok(())
+}
+
+/// The other writer overtakes every commit the resume makes of the schedule
+/// after its first one.
+const EVERY_COMMIT_AFTER_THE_FIRST: Overtakes = Overtakes {
+    after: 1,
+    every: true,
+};
+
+#[tokio::test]
+async fn memory_a_takeover_resume_overtaken_after_its_first_commit_is_whole() -> TestResult {
+    let (store, _dir) = memory_store();
+    a_takeover_resume_is_whole(
+        "console-schedules-overtaken-resume-9",
+        store,
+        EVERY_COMMIT_AFTER_THE_FIRST,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_a_takeover_resume_overtaken_after_its_first_commit_is_whole() -> TestResult {
+    let (store, _dir) = sqlite_store();
+    a_takeover_resume_is_whole(
+        "console-schedules-overtaken-resume-10",
+        store,
+        EVERY_COMMIT_AFTER_THE_FIRST,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn memory_a_takeover_resume_overtaken_at_every_commit_is_whole() -> TestResult {
+    let (store, _dir) = memory_store();
+    a_takeover_resume_is_whole(
+        "console-schedules-overtaken-resume-11",
+        store,
+        Overtakes::EVERY_COMMIT,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_a_takeover_resume_overtaken_at_every_commit_is_whole() -> TestResult {
+    let (store, _dir) = sqlite_store();
+    a_takeover_resume_is_whole(
+        "console-schedules-overtaken-resume-12",
+        store,
+        Overtakes::EVERY_COMMIT,
+    )
+    .await
+}
+
 /// Changing who a schedule sends as is an explicit takeover. Another
 /// caller's update or resume without `take_over_sender` is refused, names
 /// who the schedule sends as, and changes nothing; with it, the caller

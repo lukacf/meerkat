@@ -10,23 +10,23 @@
 //! sweep sends what it made owed, through the runtime the session's drain
 //! serves.
 //!
-//! The sweep's pass runs only once its durable step has succeeded and its
-//! publication has been prepared; from there it runs whatever that
-//! publication answers. A sweep that fails earlier returns before the pass
-//! and sends nothing. A sweep that is refused before it starts (the runtime
-//! is not retired, its registration is gone, or the session is degraded)
-//! ends no input. The pass runs in the future that called the sweep, so a
-//! caller dropped before it runs none. All of that is stated from the
-//! source alone, and the `unanswered_ends` module lists it.
+//! The sweep's pass is owed where its durable commit lands and is the
+//! sweep's own: it runs whatever the steps after that commit answer and
+//! whether or not the sweep's caller is still there (the rows in
+//! `pass_owned_by_the_end` and `failing_ends`). A sweep whose commit does
+//! not land runs no pass and sends nothing. A sweep that is refused before
+//! it starts (the runtime is not retired, its registration is gone, or the
+//! session is degraded) ends no input; that is stated from the source
+//! alone, and the `unanswered_ends` module lists it.
 
 use super::session_ends::record_left;
 use super::*;
 
 /// Executor whose apply reports the run it was started for and the inputs
 /// that run took, waits to be released, and then ends as a cancelled run.
-struct CancelledWhenReleased {
-    started: crate::tokio::sync::mpsc::UnboundedSender<(RunId, Vec<InputId>)>,
-    release: Arc<crate::tokio::sync::Semaphore>,
+pub(super) struct CancelledWhenReleased {
+    pub(super) started: crate::tokio::sync::mpsc::UnboundedSender<(RunId, Vec<InputId>)>,
+    pub(super) release: Arc<crate::tokio::sync::Semaphore>,
 }
 
 #[async_trait::async_trait]

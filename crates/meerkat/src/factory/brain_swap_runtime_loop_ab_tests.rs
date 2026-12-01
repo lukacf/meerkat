@@ -646,6 +646,9 @@ struct AbHarness {
     service: Arc<PersistentSessionService<FactoryAgentBuilder>>,
     adapter: Arc<MeerkatMachine>,
     runtime_store: Arc<dyn RuntimeStore>,
+    /// The bundle the service was composed over: a second composition over
+    /// it stands on the same machine.
+    persistence: PersistenceBundle,
     session_id: SessionId,
     runtime_id: LogicalRuntimeId,
     environment: Arc<AbEnvironment>,
@@ -848,6 +851,28 @@ impl AbHarness {
             .is_empty()
     }
 
+    /// A second service composed over this harness's own bundle through the
+    /// production builder, as a host composes a second surface over the
+    /// bundle of its first. It stands on the same machine, installs its
+    /// reconfigure host there too, and holds no session of this harness.
+    fn second_service_over_the_same_machine(
+        &self,
+    ) -> Arc<PersistentSessionService<FactoryAgentBuilder>> {
+        let (service, adapter) =
+            crate::surface::build_runtime_backed_service_with_default_reconfigure_host(
+                ab_builder(&self.environment),
+                4,
+                self.persistence.clone(),
+                self.environment.temp.path().join("config_state.json"),
+            )
+            .expect("compose a second runtime-backed service over the same bundle");
+        assert!(
+            Arc::ptr_eq(&adapter, &self.adapter),
+            "a second composition over one bundle stands on the bundle's one machine"
+        );
+        service
+    }
+
     async fn cold_restart(self) -> Self {
         let (environment, session_id) = self.detach().await;
         attach_harness(environment, Some(session_id)).await
@@ -943,12 +968,11 @@ async fn attach_harness(
         .expect("materialize the runtime-backed session with a real executor")
 }
 
-/// Attach `session` through the production composition, answering a
-/// materialization failure instead of panicking on it.
-async fn try_attach_harness(
-    environment: Arc<AbEnvironment>,
-    session: HarnessSession,
-) -> Result<AbHarness, String> {
+/// The builder a composition over `environment` is made from: the scripted
+/// provider runtimes and the route's configuration. Every builder of one
+/// environment writes its provider calls and client builds to the same
+/// records.
+fn ab_builder(environment: &AbEnvironment) -> FactoryAgentBuilder {
     let route = environment.route;
     let mut factory = AgentFactory::new(environment.temp.path().join("factory-sessions"))
         .without_provider_auth_persistence()
@@ -999,6 +1023,17 @@ async fn try_attach_harness(
         builder.default_llm_client.is_none(),
         "the A->B proof must resolve every client through the provider registry"
     );
+    builder
+}
+
+/// Attach `session` through the production composition, answering a
+/// materialization failure instead of panicking on it.
+async fn try_attach_harness(
+    environment: Arc<AbEnvironment>,
+    session: HarnessSession,
+) -> Result<AbHarness, String> {
+    let route = environment.route;
+    let builder = ab_builder(&environment);
 
     let sqlite_path = environment.temp.path().join("sessions.sqlite3");
     let (session_store, runtime_store): (Arc<dyn SessionStore>, Arc<dyn RuntimeStore>) =
@@ -1041,7 +1076,7 @@ async fn try_attach_harness(
         crate::surface::build_runtime_backed_service_with_default_reconfigure_host(
             builder,
             4,
-            persistence,
+            persistence.clone(),
             environment.temp.path().join("config_state.json"),
         )
         .expect("compose the runtime-backed service");
@@ -1078,6 +1113,7 @@ async fn try_attach_harness(
         service,
         adapter,
         runtime_store,
+        persistence,
         session_id,
         runtime_id,
         environment,
@@ -1307,6 +1343,135 @@ async fn whole_blob_brain_swap_moves_the_next_provider_call_from_a_to_b() {
 #[tokio::test]
 async fn head_canonical_brain_swap_moves_the_next_provider_call_from_a_to_b() {
     brain_swap_moves_the_next_provider_call_from_a_to_b(PersistenceProfile::HeadCanonical).await;
+}
+
+/// A committed `brain_swap` is carried out for a session whose host composed
+/// a second service over the same machine, as `rkat run` with mob tools on
+/// composes its persistent surface after the run's own service.
+///
+/// The machine holds one reconfigure host and each composition installs its
+/// own. The second service holds no live actor for the first one's session,
+/// so a handoff asked of its host alone stops the session's loop at the next
+/// input: the input stays unattempted and its caller is answered "runtime
+/// stopped". The handoff belongs to the service that holds the session: the
+/// next input runs, and its provider call is on B, through B's own binding.
+async fn a_brain_swap_is_carried_out_for_a_session_whose_host_composed_a_second_service(
+    profile: PersistenceProfile,
+) {
+    let route = CROSS_PROVIDER_ROUTE;
+    let harness = build_harness_for(profile, route).await;
+    // Composed before the first turn, as the command composes both before it
+    // runs anything, and kept for the whole row.
+    let second = harness.second_service_over_the_same_machine();
+    assert!(
+        matches!(
+            second.live_session_llm_identity(&harness.session_id).await,
+            Err(meerkat_core::service::SessionError::NotFound { .. })
+        ),
+        "the second service holds no live actor for the first one's session"
+    );
+
+    let proof = commit_brain_swap_request(&harness).await;
+
+    let next = harness.run_prompt("continue").await;
+    assert!(
+        matches!(next, CompletionOutcome::Completed(ref run) if run.text == NEXT_TURN_TEXT),
+        "the input after the committed handoff must run: {next:?}"
+    );
+    assert_eq!(
+        harness.requested_calls(),
+        vec![
+            ProviderCall {
+                provider: route.provider_a,
+                model: route.model_a.to_string(),
+            },
+            ProviderCall {
+                provider: route.provider_a,
+                model: route.model_a.to_string(),
+            },
+            ProviderCall {
+                provider: route.provider_b,
+                model: route.model_b.to_string(),
+            },
+        ],
+        "the provider calls are A, A, B"
+    );
+    assert_eq!(harness.live_identity().await.model, route.model_b);
+    assert_eq!(harness.durable_identity().await.model, route.model_b);
+    assert_exact_realized_terminal(&harness.durable_routing_records().await, &proof);
+    assert!(
+        matches!(
+            second.live_session_llm_identity(&harness.session_id).await,
+            Err(meerkat_core::service::SessionError::NotFound { .. })
+        ),
+        "carrying the handoff out gave the second service no actor for the session"
+    );
+}
+
+#[tokio::test]
+async fn whole_blob_a_brain_swap_is_carried_out_for_a_session_whose_host_composed_a_second_service()
+{
+    a_brain_swap_is_carried_out_for_a_session_whose_host_composed_a_second_service(
+        PersistenceProfile::WholeBlob,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn head_canonical_a_brain_swap_is_carried_out_for_a_session_whose_host_composed_a_second_service()
+ {
+    a_brain_swap_is_carried_out_for_a_session_whose_host_composed_a_second_service(
+        PersistenceProfile::HeadCanonical,
+    )
+    .await;
+}
+
+/// A session is served after a later service composed over its machine is
+/// gone, with no handoff committed at all.
+///
+/// The later composition installed its reconfigure host over the first
+/// one's, and that host holds its service weakly. The runtime loop reads the
+/// handoff log through the machine's host before every input: asked of the
+/// later host alone, the read answers that its service is gone, the loop
+/// stops, and the caller is answered "runtime stopped". A host whose own
+/// service is gone holds nothing: the session's own service answers.
+async fn a_session_is_served_after_a_later_service_over_its_machine_is_gone(
+    profile: PersistenceProfile,
+) {
+    let harness = build_harness(profile).await;
+    let later = harness.second_service_over_the_same_machine();
+    let gone = Arc::downgrade(&later);
+    drop(later);
+    assert!(
+        gone.upgrade().is_none(),
+        "nothing but its composer holds the later service"
+    );
+
+    let served = harness.run_prompt("please switch after this turn").await;
+    assert!(
+        matches!(served, CompletionOutcome::Completed(ref run) if run.text == AUTHORING_TEXT),
+        "the session's input must run: {served:?}"
+    );
+    assert_eq!(
+        harness.requested_models(),
+        vec![MODEL_A.to_string(), MODEL_A.to_string()]
+    );
+}
+
+#[tokio::test]
+async fn whole_blob_a_session_is_served_after_a_later_service_over_its_machine_is_gone() {
+    a_session_is_served_after_a_later_service_over_its_machine_is_gone(
+        PersistenceProfile::WholeBlob,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn head_canonical_a_session_is_served_after_a_later_service_over_its_machine_is_gone() {
+    a_session_is_served_after_a_later_service_over_its_machine_is_gone(
+        PersistenceProfile::HeadCanonical,
+    )
+    .await;
 }
 
 fn assert_exact_realized_terminal(

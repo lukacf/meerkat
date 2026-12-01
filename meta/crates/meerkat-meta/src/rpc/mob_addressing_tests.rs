@@ -1341,9 +1341,10 @@ async fn a_host_scoped_request_that_names_a_dormant_mob_loads_nothing() {
             }
             Some(_) => {}
         }
-        if dormant.is_not_loaded().await {
+        if let Some(found) = dormant.found_not_loaded().await {
             wrong.push(format!(
-                "stdio, {method}: a read with a part of the named mob did not load it"
+                "stdio, {method}: after a read with a part of the named mob the mob is not \
+                 loaded: {found}"
             ));
         }
     }
@@ -1414,6 +1415,24 @@ impl DormantMob {
     /// set holds before activation, one it quarantined and one it lists
     /// nowhere fail the same check.
     async fn found_not_dormant(&self) -> Option<String> {
+        let (managed, dormant, found) = self.where_the_set_has_it().await;
+        (!(dormant && !managed)).then_some(found)
+    }
+
+    /// `None` while the mob set's inventory has the mob managed, which is
+    /// what loaded means. Otherwise where the set has the mob, from the
+    /// same one read: a mob that is dormant, held before activation,
+    /// quarantined or listed nowhere is not loaded, and the check that
+    /// requires a load says which of them it found.
+    async fn found_not_loaded(&self) -> Option<String> {
+        let (managed, _, found) = self.where_the_set_has_it().await;
+        (!managed).then_some(found)
+    }
+
+    /// One read of the mob set's inventory: whether it has the mob managed,
+    /// whether it has it dormant, and a sentence that names every one of
+    /// the inventory's four sets that holds the mob, or that none does.
+    async fn where_the_set_has_it(&self) -> (bool, bool, String) {
         let inventory = self
             .host
             .mob_runtime()
@@ -1427,9 +1446,6 @@ impl DormantMob {
             .iter()
             .find(|(mob_id, _)| *mob_id == self.mob_id);
         let dormant = inventory.dormant.contains(&self.mob_id);
-        if dormant && managed.is_none() {
-            return None;
-        }
         let mut sets = Vec::new();
         if let Some((_, lifecycle)) = managed {
             sets.push(format!("managed, that is loaded ({lifecycle:?})"));
@@ -1449,13 +1465,14 @@ impl DormantMob {
             sets.push(format!("quarantined as {}", row.class));
         }
         if dormant {
-            sets.push("dormant".to_string());
+            sets.push("dormant, that is not loaded".to_string());
         }
-        Some(if sets.is_empty() {
+        let found = if sets.is_empty() {
             "the mob set's inventory lists the mob in none of its four sets".to_string()
         } else {
             format!("the mob set's inventory has the mob {}", sets.join(" and "))
-        })
+        };
+        (managed.is_some(), dormant, found)
     }
 
     /// Have the mob set unload the mob, asked until the mob is idle for

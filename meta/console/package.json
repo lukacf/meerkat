@@ -40,7 +40,7 @@
     "contracts:timeline-incremental": "node timeline-incremental-oracle.cjs",
     "e2e:live": "node live-e2e.cjs",
     "e2e:live:list": "node live-e2e.cjs --list",
-    "typecheck:contracts": "node typecheck-contracts.cjs",
+    "typecheck:contracts": "node --test typecheck-contracts.test.cjs && node typecheck-contracts.cjs",
     "typecheck:vitest": "node --test typecheck-vitest.test.cjs && node typecheck-vitest.cjs"
   },
   "dependencies": {

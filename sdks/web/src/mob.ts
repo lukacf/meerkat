@@ -1732,12 +1732,15 @@ export class Mob {
    * inputs: at most `endedTail` of them, 16 when left out, never more than
    * 512); `senders` counts per sender.
    *
-   * Each part, and each sender's `delivered_kept`, is in one of three
-   * states: `{ state: "observed", value }`, `{ state: "not_observed",
-   * cause }` (it could not be read; nothing is said of its value) or
+   * Each part, and each of a sender's counts (`queued`, `waiting`,
+   * `running`, `delivered_kept`), is in one of three states:
+   * `{ state: "observed", value }`, `{ state: "not_observed", cause }` (it
+   * could not be read; nothing is said of its value) or
    * `{ state: "hidden" }`. A part that is not observed is never an empty
-   * list: read a part with `memberInboxPartValue`, which answers
-   * `undefined` for both other states. The answer holds no total.
+   * list or a zero: read a part with `memberInboxPartValue`, which answers
+   * `undefined` for both other states. `senders` is left out when nothing a
+   * sender is counted in was read; that is not the empty list. The answer
+   * holds no total.
    *
    * The read is made with no caller member: the mob's member tool audience
    * is asked as for any call made by no member of the mob. A mob without an
@@ -1746,18 +1749,28 @@ export class Mob {
    * every member, and it does not say whether anything was left out
    * (`memberInboxIsComplete` is true only for `complete`). A member the
    * audience hides and a member the mob does not hold are refused with the
-   * same error. An answer whose part names no known state throws.
+   * same error; `listMembers` and `memberStatus` do not ask the audience, so
+   * a member they list can be refused here as not found. An answer whose part
+   * names no known state throws, and so does an `endedTail` that is not a
+   * whole number from 0 to 4294967295, before the runtime is called.
    */
   async memberInbox(
     agentIdentity: string,
     options?: { endedTail?: number },
   ): Promise<MobMemberInboxResult> {
-    const endedTail = options?.endedTail;
-    const json = await this.bindings.mob_member_inbox(
-      this.mobId,
-      agentIdentity,
-      endedTail === null ? undefined : endedTail,
-    );
+    const endedTail = options?.endedTail ?? undefined;
+    if (
+      endedTail !== undefined &&
+      (typeof endedTail !== 'number' ||
+        !Number.isInteger(endedTail) ||
+        endedTail < 0 ||
+        endedTail > 0xffff_ffff)
+    ) {
+      throw new Error(
+        'Invalid mob member_inbox request: endedTail must be a whole number from 0 to 4294967295',
+      );
+    }
+    const json = await this.bindings.mob_member_inbox(this.mobId, agentIdentity, endedTail);
     const context = 'Invalid mob member_inbox response';
     return parseMemberInbox(parseJsonPayload(json, context), context);
   }

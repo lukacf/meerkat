@@ -81,9 +81,9 @@ COMPLETE_ANSWER: dict[str, Any] = {
     "senders": [
         {
             "from": SCOUT,
-            "queued": 1,
-            "waiting": 0,
-            "running": 0,
+            "queued": {"state": "observed", "value": 1},
+            "waiting": {"state": "observed", "value": 0},
+            "running": {"state": "observed", "value": 0},
             "delivered_kept": {"state": "observed", "value": 1},
         }
     ],
@@ -101,12 +101,25 @@ RESTRICTED_ANSWER: dict[str, Any] = {
     "senders": [
         {
             "from": SCOUT,
-            "queued": 0,
-            "waiting": 0,
-            "running": 0,
+            "queued": {"state": "observed", "value": 0},
+            "waiting": {"state": "not_observed", "cause": "no_runtime_adapter"},
+            "running": {"state": "not_observed", "cause": "no_runtime_adapter"},
             "delivered_kept": {"state": "hidden"},
         }
     ],
+}
+
+# A member that is not built: nothing was read, so the answer names no
+# senders at all. An absent list is not an empty one.
+UNREAD_ANSWER: dict[str, Any] = {
+    "mob_id": "mob-1",
+    "agent_identity": "desk",
+    "completeness": "complete",
+    "queued": {"state": "not_observed", "cause": "member_not_built"},
+    "waiting": {"state": "not_observed", "cause": "member_not_built"},
+    "running": {"state": "not_observed", "cause": "member_not_built"},
+    "delivered": {"state": "not_observed", "cause": "member_not_built"},
+    "ended": {"state": "not_observed", "cause": "member_not_built"},
 }
 
 
@@ -198,9 +211,9 @@ async def test_a_complete_answer_is_returned_row_by_row() -> None:
     assert inbox.senders == [
         meerkat.WireMemberInboxSenderCounts(
             from_=SCOUT,
-            queued=1,
-            waiting=0,
-            running=0,
+            queued={"state": "observed", "value": 1},
+            waiting={"state": "observed", "value": 0},
+            running={"state": "observed", "value": 0},
             delivered_kept={"state": "observed", "value": 1},
         )
     ]
@@ -225,6 +238,15 @@ async def test_hidden_and_unread_parts_are_neither_empty_nor_zero() -> None:
     assert meerkat.member_inbox_part_value(inbox.delivered) is None
     assert inbox.senders[0].delivered_kept == {"state": "hidden"}
     assert meerkat.member_inbox_part_value(inbox.senders[0].delivered_kept) is None
+    # A sender's count for a part that was not read is no number: it takes
+    # the part's state, and its value is not zero.
+    sender = inbox.senders[0]
+    assert sender.queued == {"state": "observed", "value": 0}
+    assert meerkat.member_inbox_part_value(sender.queued) == 0
+    assert sender.waiting == {"state": "not_observed", "cause": "no_runtime_adapter"}
+    assert sender.running == {"state": "not_observed", "cause": "no_runtime_adapter"}
+    assert meerkat.member_inbox_part_value(sender.waiting) is None
+    assert meerkat.member_inbox_part_value(sender.running) is None
     # The three states stay three.
     states = {
         name: getattr(inbox, name)["state"] for name in meerkat.MEMBER_INBOX_PARTS
@@ -237,6 +259,25 @@ async def test_hidden_and_unread_parts_are_neither_empty_nor_zero() -> None:
         "ended": "hidden",
     }
     assert set(states.values()) == set(meerkat.MEMBER_INBOX_PART_STATES)
+
+
+@pytest.mark.asyncio
+async def test_an_inbox_that_was_not_read_names_no_senders() -> None:
+    client, _calls = fake_client(UNREAD_ANSWER)
+
+    inbox = await mob_over(client).member_inbox("desk")
+
+    # No sender list at all: not an empty one.
+    assert inbox.senders is None
+    for name in meerkat.MEMBER_INBOX_PARTS:
+        part = getattr(inbox, name)
+        assert part == {"state": "not_observed", "cause": "member_not_built"}
+        assert meerkat.member_inbox_part_value(part) is None
+    # An empty list is another answer: senders were looked for, none was seen.
+    looked = parse_member_inbox(
+        {**copy.deepcopy(COMPLETE_ANSWER), "senders": []}, CONTEXT
+    )
+    assert looked.senders == []
 
 
 def with_member(answer: dict[str, Any], path: list[Any], value: Any) -> dict[str, Any]:
@@ -276,7 +317,15 @@ def with_member(answer: dict[str, Any], path: list[Any], value: Any) -> dict[str
         (["senders", 0, "delivered_kept"], {"state": "counted", "value": 1}),
         (["senders", 0, "delivered_kept"], ...),
         (["senders", 0, "queued"], "1"),
-        (["senders"], None),
+        # A sender's count is a part in one of the three states, never a
+        # bare number: a bare number could be a zero said of an unread part.
+        (["senders", 0, "queued"], 1),
+        (["senders", 0, "waiting"], 0),
+        (["senders", 0, "running"], 0),
+        (["senders", 0, "waiting"], ...),
+        (["senders", 0, "running"], {"state": "counted", "value": 0}),
+        (["senders"], {}),
+        (["senders"], "none"),
         # Rows.
         (["queued", "value", 0], "request"),
         (["queued", "value", 0, "from"], ...),

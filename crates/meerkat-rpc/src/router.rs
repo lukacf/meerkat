@@ -17202,11 +17202,13 @@ mod tests {
 
     /// `mob/member_inbox` answers one member's inbox in the wire's members
     /// and no others: every part names one of its three states, nothing is a
-    /// total, and a member the mob does not hold is refused with the very
-    /// error `mob/member_status` gives for it.
+    /// total, the sender list is there exactly when a part a sender is
+    /// counted in was read, and a sender's count is a part too, never a bare
+    /// number. A member the mob does not hold is refused with the mob's
+    /// member-not-found error, the same for any name.
     #[cfg(feature = "mob")]
     #[tokio::test]
-    async fn mob_member_inbox_answers_parts_in_three_states_and_an_absent_member_as_status_does() {
+    async fn mob_member_inbox_answers_parts_in_three_states_and_refuses_an_absent_member() {
         let (router, _notif_rx) = test_router().await;
 
         let create_resp = router
@@ -17255,12 +17257,13 @@ mod tests {
             .await
             .unwrap();
         let inbox = result_value(&inbox_resp);
-        let members: std::collections::BTreeSet<&str> = inbox
+        let mut members: std::collections::BTreeSet<&str> = inbox
             .as_object()
             .expect("the answer is an object")
             .keys()
             .map(String::as_str)
             .collect();
+        let has_senders = members.remove("senders");
         assert_eq!(
             members,
             std::collections::BTreeSet::from([
@@ -17271,10 +17274,10 @@ mod tests {
                 "mob_id",
                 "queued",
                 "running",
-                "senders",
                 "waiting",
             ]),
-            "the answer holds the wire's members and nothing else: no total, no note"
+            "beside the sender list the answer holds the wire's members and nothing else: \
+             no total, no note"
         );
         assert_eq!(inbox["mob_id"], mob_id.as_str());
         assert_eq!(inbox["agent_identity"], "worker-1");
@@ -17298,7 +17301,24 @@ mod tests {
                 other => panic!("{part} is in no state the wire names: {other}"),
             }
         }
-        assert!(inbox["senders"].is_array());
+        // The sender list is there exactly when a part a sender is counted
+        // in was read: an inbox that was not read names no senders, which is
+        // not an empty list. A sender's count is a part in one of the three
+        // states, never a bare number.
+        let counted_part_was_read = ["queued", "waiting", "running"]
+            .iter()
+            .any(|part| inbox[*part]["state"] == "observed");
+        assert_eq!(has_senders, counted_part_was_read, "{inbox}");
+        if has_senders {
+            for sender in inbox["senders"].as_array().expect("senders is a list") {
+                for count in ["queued", "waiting", "running", "delivered_kept"] {
+                    assert!(
+                        sender[count]["state"].is_string(),
+                        "a sender's {count} is a part: {inbox}"
+                    );
+                }
+            }
+        }
 
         // A member the mob does not hold: the mob's member-not-found error
         // as this door writes every mob error, value for value, and the

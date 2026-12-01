@@ -80,9 +80,9 @@ const COMPLETE_ANSWER = {
   senders: [
     {
       from: SCOUT,
-      queued: 1,
-      waiting: 0,
-      running: 0,
+      queued: { state: "observed", value: 1 },
+      waiting: { state: "observed", value: 0 },
+      running: { state: "observed", value: 0 },
       delivered_kept: { state: "observed", value: 1 },
     },
   ],
@@ -100,12 +100,25 @@ const RESTRICTED_ANSWER = {
   senders: [
     {
       from: SCOUT,
-      queued: 0,
-      waiting: 0,
-      running: 0,
+      queued: { state: "observed", value: 0 },
+      waiting: { state: "not_observed", cause: "no_runtime_adapter" },
+      running: { state: "not_observed", cause: "no_runtime_adapter" },
       delivered_kept: { state: "hidden" },
     },
   ],
+};
+
+// A member that is not built: nothing was read, so the answer names no
+// senders at all. An absent list is not an empty one.
+const UNREAD_ANSWER = {
+  mob_id: "mob-1",
+  agent_identity: "desk",
+  completeness: "complete",
+  queued: { state: "not_observed", cause: "member_not_built" },
+  waiting: { state: "not_observed", cause: "member_not_built" },
+  running: { state: "not_observed", cause: "member_not_built" },
+  delivered: { state: "not_observed", cause: "member_not_built" },
+  ended: { state: "not_observed", cause: "member_not_built" },
 };
 
 function fakeClient(result) {
@@ -202,6 +215,26 @@ describe("the member inbox read", () => {
     assert.deepEqual(new Set(Object.values(states)), new Set(MEMBER_INBOX_PART_STATES));
   });
 
+  it("gives a sender no number for a part that was not read", async () => {
+    const { client } = fakeClient(RESTRICTED_ANSWER);
+    const [sender] = (await mobOver(client).memberInbox("desk")).senders;
+    assert.equal(memberInboxPartValue(sender.queued), 0);
+    assert.deepEqual(sender.waiting, { state: "not_observed", cause: "no_runtime_adapter" });
+    assert.equal(memberInboxPartValue(sender.waiting), undefined);
+    assert.equal(memberInboxPartValue(sender.running), undefined);
+  });
+
+  it("names no senders for an inbox that was not read", async () => {
+    const { client } = fakeClient(UNREAD_ANSWER);
+    const inbox = await mobOver(client).memberInbox("desk");
+    // No sender list at all: not an empty one.
+    assert.equal("senders" in inbox, false);
+    assert.deepEqual(inbox, UNREAD_ANSWER);
+    // An empty list is another answer: senders were looked for, none was seen.
+    const looked = parseMemberInbox({ ...structuredClone(COMPLETE_ANSWER), senders: [] }, CONTEXT);
+    assert.deepEqual(looked.senders, []);
+  });
+
   for (const [path, value] of [
     // A part that names no state, or one this SDK does not know.
     [["queued"], { value: [] }],
@@ -226,7 +259,15 @@ describe("the member inbox read", () => {
     [["senders", 0, "delivered_kept"], { state: "counted", value: 1 }],
     [["senders", 0, "delivered_kept"], REMOVED],
     [["senders", 0, "queued"], "1"],
-    [["senders"], null],
+    // A sender's count is a part in one of the three states, never a
+    // bare number: a bare number could be a zero said of an unread part.
+    [["senders", 0, "queued"], 1],
+    [["senders", 0, "waiting"], 0],
+    [["senders", 0, "running"], 0],
+    [["senders", 0, "waiting"], REMOVED],
+    [["senders", 0, "running"], { state: "counted", value: 0 }],
+    [["senders"], {}],
+    [["senders"], "none"],
     // Rows.
     [["queued", "value", 0], "request"],
     [["queued", "value", 0, "from"], REMOVED],

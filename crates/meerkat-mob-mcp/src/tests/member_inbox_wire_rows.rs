@@ -149,9 +149,11 @@ async fn a_hidden_member_and_an_absent_one_are_refused_alike() {
 /// the door's answer says that it may be incomplete and withholds what the
 /// read withholds from such a caller; it holds the wire's members and no
 /// total. A mob without an audience answers complete, with nothing hidden.
+/// The sender list is there exactly when one of the parts a sender is
+/// counted in was read.
 #[tokio::test]
 async fn the_door_says_may_be_incomplete_under_an_audience_and_complete_without_one() {
-    const MEMBERS: [&str; 9] = [
+    const MEMBERS: [&str; 8] = [
         "agent_identity",
         "completeness",
         "delivered",
@@ -159,10 +161,10 @@ async fn the_door_says_may_be_incomplete_under_an_audience_and_complete_without_
         "mob_id",
         "queued",
         "running",
-        "senders",
         "waiting",
     ];
-    let members_of = |answer: &serde_json::Value| -> Vec<String> {
+    // The answer's members, without the sender list, and whether it has one.
+    let members_of = |answer: &serde_json::Value| -> (Vec<String>, bool) {
         let mut members: Vec<String> = answer
             .as_object()
             .expect("the answer is an object")
@@ -170,7 +172,14 @@ async fn the_door_says_may_be_incomplete_under_an_audience_and_complete_without_
             .cloned()
             .collect();
         members.sort();
-        members
+        let senders = members.iter().any(|member| member == "senders");
+        members.retain(|member| member != "senders");
+        (members, senders)
+    };
+    let counted_part_was_read = |answer: &serde_json::Value| {
+        ["queued", "waiting", "running"]
+            .iter()
+            .any(|part| state_of(answer, part) == "observed")
     };
 
     let (guarded, guarded_id) = hosted_mob(
@@ -180,7 +189,9 @@ async fn the_door_says_may_be_incomplete_under_an_audience_and_complete_without_
     )
     .await;
     let answer = wire_answer(&guarded, &guarded_id, "desk").await;
-    assert_eq!(members_of(&answer), MEMBERS);
+    let (members, senders) = members_of(&answer);
+    assert_eq!(members, MEMBERS);
+    assert_eq!(senders, counted_part_was_read(&answer), "{answer}");
     assert_eq!(answer["mob_id"], guarded_id.as_str());
     assert_eq!(answer["completeness"], "may_be_incomplete");
     assert_eq!(answer["delivered"], serde_json::json!({"state": "hidden"}));
@@ -196,7 +207,9 @@ async fn the_door_says_may_be_incomplete_under_an_audience_and_complete_without_
 
     let (open, open_id) = hosted_mob("inbox-door-open", None, &[("desk", None)]).await;
     let answer = wire_answer(&open, &open_id, "desk").await;
-    assert_eq!(members_of(&answer), MEMBERS);
+    let (members, senders) = members_of(&answer);
+    assert_eq!(members, MEMBERS);
+    assert_eq!(senders, counted_part_was_read(&answer), "{answer}");
     assert_eq!(answer["completeness"], "complete");
     for part in ["queued", "waiting", "running", "delivered", "ended"] {
         let state = state_of(&answer, part);
@@ -231,4 +244,76 @@ async fn a_host_that_shows_its_own_calls_every_member_says_so_through_its_audien
     let kept = wire_answer(&state, &mob_id, "kept").await;
     assert_eq!(kept["agent_identity"], "kept");
     assert_eq!(kept["completeness"], "complete");
+}
+
+fn unread<T>() -> meerkat_core::Observed<T, meerkat_mob::MemberInboxUnread> {
+    meerkat_core::Observed::NotObserved {
+        cause: meerkat_mob::MemberInboxUnread::MemberNotBuilt,
+    }
+}
+
+/// An inbox that was not read names no senders: the answer has no sender
+/// list at all, which is not an empty one. As soon as one of the three parts
+/// a sender is counted in was read, the list is there, and empty where no
+/// sender was seen.
+#[tokio::test]
+async fn an_unread_inbox_names_no_senders_and_a_read_one_may_name_none() {
+    let (state, mob_id) = hosted_mob("inbox-door-unread", None, &[("desk", None)]).await;
+    let mut read = tokio::time::timeout(
+        STEP,
+        state.mob_member_inbox(&mob_id, &AgentIdentity::from("desk"), ENDED_TAIL),
+    )
+    .await
+    .expect("the read answers")
+    .expect("the member is shown");
+    let wire = |read: &meerkat_mob::MemberInboxRead| {
+        serde_json::to_value(member_inbox_result(&mob_id, read).expect("the read has a wire form"))
+            .expect("the answer serializes")
+    };
+
+    // The read of a member that is not built: no part was read.
+    read.arriving = unread();
+    read.waiting = unread();
+    read.running = unread();
+    read.delivered = unread();
+    read.ended_tail = unread();
+    read.senders.clear();
+    let answer = wire(&read);
+    assert!(
+        answer.get("senders").is_none(),
+        "an unread inbox has no sender list, not an empty one: {answer}"
+    );
+    for part in ["queued", "waiting", "running", "delivered", "ended"] {
+        assert_eq!(
+            answer[part],
+            serde_json::json!({"state": "not_observed", "cause": "member_not_built"}),
+            "{part}: {answer}"
+        );
+    }
+
+    // Each of the three counted parts alone, once read, brings the list.
+    let mut queue_read = read.clone();
+    queue_read.arriving = meerkat_core::Observed::Observed { value: Vec::new() };
+    let mut waiting_read = read.clone();
+    waiting_read.waiting = meerkat_core::Observed::Observed { value: Vec::new() };
+    let mut running_read = read.clone();
+    running_read.running = meerkat_core::Observed::Observed { value: Vec::new() };
+    for (what, read) in [
+        ("queued", &queue_read),
+        ("waiting", &waiting_read),
+        ("running", &running_read),
+    ] {
+        let answer = wire(read);
+        assert_eq!(
+            answer.get("senders"),
+            Some(&serde_json::json!([])),
+            "{what} was read and no sender was seen: {answer}"
+        );
+    }
+
+    // The two history parts count no sender: reading them alone brings none.
+    let mut history_read = read.clone();
+    history_read.delivered = meerkat_core::Observed::Observed { value: Vec::new() };
+    history_read.ended_tail = meerkat_core::Observed::Observed { value: Vec::new() };
+    assert!(wire(&history_read).get("senders").is_none());
 }

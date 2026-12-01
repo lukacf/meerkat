@@ -72,9 +72,9 @@ const COMPLETE_ANSWER = {
   senders: [
     {
       from: SCOUT,
-      queued: 1,
-      waiting: 0,
-      running: 0,
+      queued: { state: 'observed', value: 1 },
+      waiting: { state: 'observed', value: 0 },
+      running: { state: 'observed', value: 0 },
       delivered_kept: { state: 'observed', value: 1 },
     },
   ],
@@ -92,12 +92,25 @@ const RESTRICTED_ANSWER = {
   senders: [
     {
       from: SCOUT,
-      queued: 0,
-      waiting: 0,
-      running: 0,
+      queued: { state: 'observed', value: 0 },
+      waiting: { state: 'not_observed', cause: 'no_runtime_adapter' },
+      running: { state: 'not_observed', cause: 'no_runtime_adapter' },
       delivered_kept: { state: 'hidden' },
     },
   ],
+};
+
+// A member that is not built: nothing was read, so the answer names no
+// senders at all. An absent list is not an empty one.
+const UNREAD_ANSWER = {
+  mob_id: 'mob-1',
+  agent_identity: 'desk',
+  completeness: 'complete',
+  queued: { state: 'not_observed', cause: 'member_not_built' },
+  waiting: { state: 'not_observed', cause: 'member_not_built' },
+  running: { state: 'not_observed', cause: 'member_not_built' },
+  delivered: { state: 'not_observed', cause: 'member_not_built' },
+  ended: { state: 'not_observed', cause: 'member_not_built' },
 };
 
 function mobAnswering(answer, calls = []) {
@@ -158,6 +171,34 @@ test('memberInbox keeps hidden and unread parts apart from empty and zero', asyn
   assert.deepEqual(new Set(Object.values(states)), new Set(MEMBER_INBOX_PART_STATES));
 });
 
+test('memberInbox gives a sender no number for an unread part, and an unread inbox no senders', async () => {
+  const [sender] = (await mobAnswering(RESTRICTED_ANSWER).memberInbox('desk')).senders;
+  assert.equal(memberInboxPartValue(sender.queued), 0);
+  assert.deepEqual(sender.waiting, { state: 'not_observed', cause: 'no_runtime_adapter' });
+  assert.equal(memberInboxPartValue(sender.waiting), undefined);
+  assert.equal(memberInboxPartValue(sender.running), undefined);
+
+  const inbox = await mobAnswering(UNREAD_ANSWER).memberInbox('desk');
+  // No sender list at all: not an empty one.
+  assert.equal('senders' in inbox, false);
+  assert.deepEqual(inbox, UNREAD_ANSWER);
+});
+
+test('memberInbox refuses an ended tail that is no count before it calls the runtime', async () => {
+  const calls = [];
+  const mob = mobAnswering(COMPLETE_ANSWER, calls);
+  for (const endedTail of [-1, 1.5, Number.NaN, 2 ** 32, '4']) {
+    await assert.rejects(
+      () => mob.memberInbox('desk', { endedTail }),
+      /Invalid mob member_inbox request: endedTail/,
+      String(endedTail),
+    );
+  }
+  assert.deepEqual(calls, []);
+  await mob.memberInbox('desk', { endedTail: 0 });
+  assert.deepEqual(calls, [['mob-1', 'desk', 0]]);
+});
+
 test('memberInbox refuses an answer whose part names none of the three states', async () => {
   for (const [path, value] of [
     [['queued'], { value: [] }],
@@ -172,7 +213,10 @@ test('memberInbox refuses an answer whose part names none of the three states', 
     [['senders', 0, 'delivered_kept'], { state: 'observed', value: -1 }],
     [['senders', 0, 'delivered_kept'], { state: 'counted', value: 1 }],
     [['senders', 0, 'delivered_kept'], REMOVED],
-    [['senders'], null],
+    [['senders', 0, 'queued'], 1],
+    [['senders', 0, 'waiting'], 0],
+    [['senders', 0, 'running'], { state: 'counted', value: 0 }],
+    [['senders'], {}],
     [['queued', 'value', 0, 'from'], { kind: 'member' }],
     [['waiting', 'value', 0, 'phase'], null],
     [['ended', 'value', 0, 'outcome'], { reason: 'stopped' }],

@@ -9,6 +9,7 @@ import type {
   MobMemberInboxResult,
   WireMemberInboxInputRow,
   WireMemberInboxQueuedRow,
+  WireMemberInboxSenderCounts,
 } from "../src/index.js";
 import { memberInboxIsComplete, memberInboxPartValue } from "../src/index.js";
 import type { MobMemberInboxResult as GeneratedMobMemberInboxResult } from "../src/generated/types.js";
@@ -37,9 +38,30 @@ if (inbox.queued.state === "observed") {
 }
 // @ts-expect-error A part that may be hidden or unread has no value to read.
 void inbox.delivered.value;
+
+// An answer may have no sender list: an inbox that was not read names none.
+// @ts-expect-error The sender list may be left out.
+const always_listed: readonly WireMemberInboxSenderCounts[] = inbox.senders;
+void always_listed;
+const listed: readonly WireMemberInboxSenderCounts[] | null | undefined = inbox.senders;
+void listed;
+
+// Each of a sender's four counts is a part, never a bare number.
+declare const sender: WireMemberInboxSenderCounts;
 // @ts-expect-error A count that may be hidden or unread is no number.
-const kept: number = inbox.senders[0].delivered_kept;
+const kept: number = sender.delivered_kept;
 void kept;
+// @ts-expect-error A sender's queued count is a part.
+const queuedCount: number = sender.queued;
+void queuedCount;
+// @ts-expect-error A sender's waiting count is a part.
+const waitingCount: number = sender.waiting;
+void waitingCount;
+// @ts-expect-error A sender's running count is a part.
+const runningCount: number = sender.running;
+void runningCount;
+const runningOrNone: number | undefined = memberInboxPartValue(sender.running);
+void runningOrNone;
 
 // The helper answers the value or undefined, never a made-up empty value.
 const waiting: readonly WireMemberInboxInputRow[] | undefined = memberInboxPartValue(inbox.waiting);

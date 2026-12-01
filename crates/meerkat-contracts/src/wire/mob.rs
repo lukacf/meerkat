@@ -3923,17 +3923,18 @@ member_inbox_part! {
 }
 
 /// What one sender has with the member now, counted over the rows the
-/// answer shows.
+/// answer shows. Each count is a part: a count of a part that was not read
+/// is `not_observed` with that part's cause, never a zero.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WireMemberInboxSenderCounts {
     pub from: WireMemberInboxSender,
     /// Items of this sender the comms queue holds now.
-    pub queued: u64,
+    pub queued: WireMemberInboxCountPart,
     /// Admitted inputs of this sender that wait for a run.
-    pub waiting: u64,
+    pub waiting: WireMemberInboxCountPart,
     /// Admitted inputs of this sender a run has taken.
-    pub running: u64,
+    pub running: WireMemberInboxCountPart,
     /// How many of this sender's hand-offs the queue keeps a row of now. It
     /// is no count of what the sender ever sent.
     pub delivered_kept: WireMemberInboxCountPart,
@@ -3959,8 +3960,13 @@ pub struct MobMemberInboxResult {
     pub delivered: WireMemberInboxDeliveredPart,
     /// The inputs that ended most recently, oldest first.
     pub ended: WireMemberInboxInputsPart,
-    /// Counts per sender the answer shows, ordered by sender.
-    pub senders: Vec<WireMemberInboxSenderCounts>,
+    /// Counts per sender the answer shows, ordered by sender: the senders
+    /// seen in the parts that were read. Left out when none of `queued`,
+    /// `waiting` and `running` was read: such an answer names no senders,
+    /// and an absent list is not an empty one. An empty list says that what
+    /// was read of them held no sender's item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub senders: Option<Vec<WireMemberInboxSenderCounts>>,
 }
 
 #[cfg(test)]
@@ -4012,13 +4018,15 @@ mod member_inbox_wire_tests {
             },
             delivered: WireMemberInboxDeliveredPart::Hidden,
             ended: WireMemberInboxInputsPart::Hidden,
-            senders: vec![WireMemberInboxSenderCounts {
+            senders: Some(vec![WireMemberInboxSenderCounts {
                 from: member("scout"),
-                queued: 1,
-                waiting: 0,
-                running: 0,
+                queued: WireMemberInboxCountPart::Observed { value: 1 },
+                waiting: WireMemberInboxCountPart::Observed { value: 0 },
+                running: WireMemberInboxCountPart::NotObserved {
+                    cause: WireMemberInboxUnreadCause::NoRuntimeAdapter,
+                },
                 delivered_kept: WireMemberInboxCountPart::Hidden,
-            }],
+            }]),
         };
         let wire = json!({
             "mob_id": "mob-1",
@@ -4038,7 +4046,9 @@ mod member_inbox_wire_tests {
             "ended": {"state": "hidden"},
             "senders": [
                 {"from": {"kind": "member", "agent_identity": "scout"},
-                 "queued": 1, "waiting": 0, "running": 0,
+                 "queued": {"state": "observed", "value": 1},
+                 "waiting": {"state": "observed", "value": 0},
+                 "running": {"state": "not_observed", "cause": "no_runtime_adapter"},
                  "delivered_kept": {"state": "hidden"}}
             ]
         });
@@ -4081,6 +4091,69 @@ mod member_inbox_wire_tests {
             serde_json::to_value(WireMemberInboxSender::NotKnown).expect("serialize"),
             json!({"kind": "not_known"})
         );
+    }
+
+    /// A sender's count is a part too: a bare number is refused, so a zero
+    /// can never be said of a part that was not read. An answer that read
+    /// nothing names no senders: the member is left out, and an absent list
+    /// is not an empty one.
+    #[test]
+    fn a_senders_count_is_a_part_and_an_unread_inbox_names_no_senders() {
+        let sender = |queued: serde_json::Value| {
+            json!({
+                "from": {"kind": "member", "agent_identity": "scout"},
+                "queued": queued,
+                "waiting": {"state": "not_observed", "cause": "no_runtime_adapter"},
+                "running": {"state": "not_observed", "cause": "no_runtime_adapter"},
+                "delivered_kept": {"state": "hidden"}
+            })
+        };
+        let counts: WireMemberInboxSenderCounts =
+            serde_json::from_value(sender(json!({"state": "observed", "value": 0})))
+                .expect("counts");
+        assert_eq!(counts.queued.value(), Some(&0));
+        assert_eq!(counts.waiting.value(), None);
+        assert_eq!(counts.running.value(), None);
+        for bare in [json!(0), json!(1), json!("1"), json!(null)] {
+            assert!(
+                serde_json::from_value::<WireMemberInboxSenderCounts>(sender(bare.clone()))
+                    .is_err(),
+                "a bare {bare} is no count of a part"
+            );
+        }
+
+        let unread = || WireMemberInboxInputsPart::NotObserved {
+            cause: WireMemberInboxUnreadCause::MemberNotBuilt,
+        };
+        let result = MobMemberInboxResult {
+            mob_id: "mob-1".to_owned(),
+            agent_identity: "desk".to_owned(),
+            completeness: WireMemberInboxCompleteness::Complete,
+            queued: WireMemberInboxQueuedPart::NotObserved {
+                cause: WireMemberInboxUnreadCause::MemberNotBuilt,
+            },
+            waiting: unread(),
+            running: unread(),
+            delivered: WireMemberInboxDeliveredPart::NotObserved {
+                cause: WireMemberInboxUnreadCause::MemberNotBuilt,
+            },
+            ended: unread(),
+            senders: None,
+        };
+        let wire = serde_json::to_value(&result).expect("serialize");
+        assert!(
+            wire.get("senders").is_none(),
+            "an answer that read nothing names no senders: {wire}"
+        );
+        assert_eq!(
+            serde_json::from_value::<MobMemberInboxResult>(wire.clone()).expect("deserialize"),
+            result
+        );
+        let mut looked = wire;
+        looked["senders"] = json!([]);
+        let looked: MobMemberInboxResult = serde_json::from_value(looked).expect("deserialize");
+        assert_eq!(looked.senders, Some(Vec::new()));
+        assert_ne!(looked, result, "an empty list is not an absent one");
     }
 
     /// A part keeps its three states apart: an observed empty list is not a

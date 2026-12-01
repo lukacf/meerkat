@@ -142782,7 +142782,7 @@
         ]
       },
       "WireMemberInboxSenderCounts": {
-        "description": "What one sender has with the member now, counted over the rows the\nanswer shows.",
+        "description": "What one sender has with the member now, counted over the rows the\nanswer shows. Each count is a part: a count of a part that was not read\nis `not_observed` with that part's cause, never a zero.",
         "properties": {
           "delivered_kept": {
             "$ref": "#/$defs/WireMemberInboxCountPart",
@@ -142792,22 +142792,16 @@
             "$ref": "#/$defs/WireMemberInboxSender"
           },
           "queued": {
-            "description": "Items of this sender the comms queue holds now.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+            "$ref": "#/$defs/WireMemberInboxCountPart",
+            "description": "Items of this sender the comms queue holds now."
           },
           "running": {
-            "description": "Admitted inputs of this sender a run has taken.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+            "$ref": "#/$defs/WireMemberInboxCountPart",
+            "description": "Admitted inputs of this sender a run has taken."
           },
           "waiting": {
-            "description": "Admitted inputs of this sender that wait for a run.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+            "$ref": "#/$defs/WireMemberInboxCountPart",
+            "description": "Admitted inputs of this sender that wait for a run."
           }
         },
         "required": [
@@ -142888,11 +142882,14 @@
         "description": "The admitted inputs a run has taken and not consumed yet."
       },
       "senders": {
-        "description": "Counts per sender the answer shows, ordered by sender.",
+        "description": "Counts per sender the answer shows, ordered by sender: the senders\nseen in the parts that were read. Left out when none of `queued`,\n`waiting` and `running` was read: such an answer names no senders,\nand an absent list is not an empty one. An empty list says that what\nwas read of them held no sender's item.",
         "items": {
           "$ref": "#/$defs/WireMemberInboxSenderCounts"
         },
-        "type": "array"
+        "type": [
+          "array",
+          "null"
+        ]
       },
       "waiting": {
         "$ref": "#/$defs/WireMemberInboxInputsPart",
@@ -142907,8 +142904,7 @@
       "waiting",
       "running",
       "delivered",
-      "ended",
-      "senders"
+      "ended"
     ],
     "title": "MobMemberInboxResult",
     "type": "object"
@@ -206612,7 +206608,7 @@
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "description": "What one sender has with the member now, counted over the rows the\nanswer shows.",
+    "description": "What one sender has with the member now, counted over the rows the\nanswer shows. Each count is a part: a count of a part that was not read\nis `not_observed` with that part's cause, never a zero.",
     "properties": {
       "delivered_kept": {
         "$ref": "#/$defs/WireMemberInboxCountPart",
@@ -206622,22 +206618,16 @@
         "$ref": "#/$defs/WireMemberInboxSender"
       },
       "queued": {
-        "description": "Items of this sender the comms queue holds now.",
-        "format": "uint64",
-        "minimum": 0,
-        "type": "integer"
+        "$ref": "#/$defs/WireMemberInboxCountPart",
+        "description": "Items of this sender the comms queue holds now."
       },
       "running": {
-        "description": "Admitted inputs of this sender a run has taken.",
-        "format": "uint64",
-        "minimum": 0,
-        "type": "integer"
+        "$ref": "#/$defs/WireMemberInboxCountPart",
+        "description": "Admitted inputs of this sender a run has taken."
       },
       "waiting": {
-        "description": "Admitted inputs of this sender that wait for a run.",
-        "format": "uint64",
-        "minimum": 0,
-        "type": "integer"
+        "$ref": "#/$defs/WireMemberInboxCountPart",
+        "description": "Admitted inputs of this sender that wait for a run."
       }
     },
     "required": [

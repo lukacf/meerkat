@@ -1358,7 +1358,8 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
         ]);
     }
 
-    // The member inbox read is a mob method. It stands last in the catalog.
+    // The member inbox read is a mob method. It is appended after the last
+    // method the catalog held at the last release (`comms/peers`).
     if options.mob_enabled {
         methods.push(RpcMethodDescriptor::typed(
             "mob/member_inbox",
@@ -2422,10 +2423,11 @@ mod tests {
     }
 
     /// The member inbox read: one mob method with its typed request and
-    /// result, answered inline, last in the catalog and absent without the
-    /// mob surface.
+    /// result, answered inline, appended after the last method of the
+    /// released catalog (`comms/peers`) and absent without the mob surface.
+    /// It does not have to be the last: another appended method may follow.
     #[test]
-    fn member_inbox_method_stands_last_and_follows_the_mob_surface() {
+    fn member_inbox_method_follows_the_released_methods_and_the_mob_surface() {
         let methods = rpc_method_catalog(RpcMethodCatalogOptions::documented_surface());
         let descriptors: Vec<_> = methods
             .iter()
@@ -2443,10 +2445,15 @@ mod tests {
             RequestLifecycle::InlineObservation,
             "mob/member_inbox answers inline"
         );
-        assert_eq!(
-            methods.last().map(|method| method.name),
-            Some("mob/member_inbox"),
-            "the member inbox read is appended last"
+        let position = |name: &str| {
+            methods
+                .iter()
+                .position(|method| method.name == name)
+                .unwrap_or_else(|| panic!("{name} is in the catalog"))
+        };
+        assert!(
+            position("mob/member_inbox") > position("comms/peers"),
+            "the member inbox read is appended after the released methods"
         );
         let without_mob = rpc_method_names(RpcMethodCatalogOptions {
             mob_enabled: false,

@@ -7,12 +7,20 @@
  * (`running`), the hand-offs the queue keeps (`delivered`), the most
  * recently ended inputs (`ended`) and counts per sender (`senders`).
  *
- * Each of the five parts, and each sender's `delivered_kept`, is in one of
- * three states, and this module keeps them apart: `observed` with its
- * value, `not_observed` with the cause it could not be read, or `hidden`
- * from this caller. A part that is not observed is never an empty list and
- * never a zero: `memberInboxPartValue` answers `undefined` for both other
- * states.
+ * Each of the five parts, and each of a sender's four counts (`queued`,
+ * `waiting`, `running`, `delivered_kept`), is in one of three states, and
+ * this module keeps them apart: `observed` with its value, `not_observed`
+ * with the cause it could not be read, or `hidden` from this caller. A part
+ * that is not observed is never an empty list and never a zero:
+ * `memberInboxPartValue` answers `undefined` for both other states. A
+ * sender's count is such a part, never a bare number. `senders` itself is
+ * left out when nothing a sender is counted in was read (a member that is
+ * not built, for one): that is not the empty list, which says senders were
+ * looked for and none was seen.
+ *
+ * This read follows the mob's member audience; `mob/members` and
+ * `mob/member_status` do not. A member those two list can therefore be
+ * refused here as not found.
  */
 
 import type {
@@ -235,36 +243,48 @@ function rows<T>(
   };
 }
 
+/**
+ * A sender's count for one part: a part holding a non-negative integer. A
+ * bare number is refused: it could be a zero said of a part that was not
+ * read.
+ */
+function countPart(value: unknown, context: string, name: string): WireMemberInboxCountPart {
+  return part(value, context, name, (n) => count(n, context, name)) as WireMemberInboxCountPart;
+}
+
 function senderCounts(value: unknown, context: string): WireMemberInboxSenderCounts {
   const counts = object(value, context, "a sender's counts");
   return {
     from: sender(counts.from, context, "a sender's from"),
-    queued: count(counts.queued, context, "a sender's queued"),
-    waiting: count(counts.waiting, context, "a sender's waiting"),
-    running: count(counts.running, context, "a sender's running"),
-    delivered_kept: part(counts.delivered_kept, context, "a sender's delivered_kept", (kept) =>
-      count(kept, context, "a sender's delivered_kept"),
-    ) as WireMemberInboxCountPart,
+    queued: countPart(counts.queued, context, "a sender's queued"),
+    waiting: countPart(counts.waiting, context, "a sender's waiting"),
+    running: countPart(counts.running, context, "a sender's running"),
+    delivered_kept: countPart(counts.delivered_kept, context, "a sender's delivered_kept"),
   };
 }
 
 /**
  * Parse a `mob/member_inbox` answer.
  *
- * Every part must be in one of its three states, with its value when it is
- * observed and its cause when it is not: an answer that says otherwise
- * throws, so a part this SDK cannot read is never
- * returned as observed, empty or zero. The words that may grow
+ * Every part, and every count of a sender, must be in one of its three
+ * states, with its value when it is observed and its cause when it is not:
+ * an answer that says otherwise throws, so a part this
+ * SDK cannot read is never returned as observed, empty or zero. An answer
+ * without a sender list (nothing a sender is counted in was read) is
+ * returned without one; it is never made an empty list.
+ *
+ * The words that may grow
  * (`completeness`, a cause, a row's `kind` and `phase`, an input's outcome,
  * a sender's or a hand-off's kind) are kept as they were sent. Members this
  * SDK does not know are left out.
  */
 export function parseMemberInbox(result: unknown, context: string): MobMemberInboxResult {
   const answer = object(result, context, "the answer");
-  if (!Array.isArray(answer.senders)) {
-    throw refuse(context, "senders must be a list");
+  const senders = answer.senders;
+  if (senders !== undefined && senders !== null && !Array.isArray(senders)) {
+    throw refuse(context, "senders must be a list when the answer has one");
   }
-  return {
+  return present({
     mob_id: string(answer.mob_id, context, "mob_id"),
     agent_identity: string(answer.agent_identity, context, "agent_identity"),
     completeness: string(answer.completeness, context, "completeness"),
@@ -298,6 +318,9 @@ export function parseMemberInbox(result: unknown, context: string): MobMemberInb
       "ended",
       rows(context, "ended", inputRow),
     ) as WireMemberInboxInputsPart,
-    senders: answer.senders.map((counts) => senderCounts(counts, context)),
-  };
+    // No sender list in the answer: none in the result, never an empty one.
+    senders: Array.isArray(senders)
+      ? senders.map((counts) => senderCounts(counts, context))
+      : undefined,
+  });
 }

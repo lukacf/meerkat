@@ -705,13 +705,17 @@ class Mob:
         most recently ended inputs: at most ``ended_tail`` of them, 16 when
         left out, never more than 512); ``senders`` counts per sender.
 
-        Each part, and each sender's ``delivered_kept``, is a dict in one of
-        three states: ``{"state": "observed", "value": ...}``,
+        Each part, and each of a sender's counts (``queued``, ``waiting``,
+        ``running``, ``delivered_kept``), is a dict in one of three states:
+        ``{"state": "observed", "value": ...}``,
         ``{"state": "not_observed", "cause": "..."}`` (it could not be read;
         nothing is said of its value) or ``{"state": "hidden"}``. A part
-        that is not observed is never an empty list: read a part with
-        :func:`meerkat.member_inbox_part_value`, which answers ``None`` for
-        both other states. The answer holds no total.
+        that is not observed is never an empty list or a zero: read a part
+        with :func:`meerkat.member_inbox_part_value`, which answers ``None``
+        for both other states. ``senders`` is ``None`` when nothing a sender
+        is counted in was read (a member that is not built, for one); that
+        is not the empty list, which says senders were looked for and none
+        was seen. The answer holds no total.
 
         The read is made with no caller member: the mob's member tool
         audience is asked as for any call made by no member of the mob. A
@@ -723,7 +727,10 @@ class Mob:
         does not say whether anything was left out
         (:func:`meerkat.member_inbox_is_complete` is true only for
         ``complete``). A member the audience hides and a member the mob does
-        not hold are refused with the same error.
+        not hold are refused with the same error. This read follows the
+        mob's member audience while :meth:`members` and
+        :meth:`member_status` (``mob/members``, ``mob/member_status``) do
+        not, so a member listed there can be refused here as not found.
 
         The words that may grow (``completeness``, a cause, a row's ``kind``
         and ``phase``, an input's ``outcome``, a sender's kind) are kept as

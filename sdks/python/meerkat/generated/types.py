@@ -4259,8 +4259,8 @@ no total and no count of what it leaves out."""
     mob_id: str
     queued: WireMemberInboxQueuedPart
     running: WireMemberInboxInputsPart
-    senders: list[WireMemberInboxSenderCounts]
     waiting: WireMemberInboxInputsPart
+    senders: Optional[list[WireMemberInboxSenderCounts]] = None
 
 
 @dataclass
@@ -5384,12 +5384,13 @@ of its sender."""
 @dataclass
 class WireMemberInboxSenderCounts:
     """What one sender has with the member now, counted over the rows the
-answer shows."""
+answer shows. Each count is a part: a count of a part that was not read
+is `not_observed` with that part's cause, never a zero."""
     delivered_kept: WireMemberInboxCountPart
     from_: WireMemberInboxSender
-    queued: int
-    running: int
-    waiting: int
+    queued: WireMemberInboxCountPart
+    running: WireMemberInboxCountPart
+    waiting: WireMemberInboxCountPart
 
 
 @dataclass

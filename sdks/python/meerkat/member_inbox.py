@@ -6,8 +6,9 @@ content of any message, the items the member's comms queue holds
 has taken (``running``), the hand-offs the queue keeps (``delivered``), the
 most recently ended inputs (``ended``) and counts per sender (``senders``).
 
-Each of the five parts, and each sender's ``delivered_kept``, is in one of
-three states, and this module keeps them apart:
+Each of the five parts, and each of a sender's four counts (``queued``,
+``waiting``, ``running``, ``delivered_kept``), is in one of three states, and
+this module keeps them apart:
 
 - ``{"state": "observed", "value": ...}``: the part was read;
 - ``{"state": "not_observed", "cause": "..."}``: it could not be read, and
@@ -16,9 +17,17 @@ three states, and this module keeps them apart:
 
 A part that is not observed is never an empty list and never a zero: use
 :func:`member_inbox_part_value`, which answers ``None`` for both other
-states. ``completeness`` says whether the answer may leave something out
-because of who asked; only :func:`member_inbox_is_complete` reads it as
-complete, and only for the word ``complete``.
+states. A sender's count is such a part, never a bare number. ``senders``
+itself is ``None`` when nothing a sender is counted in was read (a member
+that is not built, for one): that is not the empty list, which says senders
+were looked for and none was seen. ``completeness`` says whether the answer
+may leave something out because of who asked; only
+:func:`member_inbox_is_complete` reads it as complete, and only for the word
+``complete``.
+
+This read follows the mob's member audience; ``mob/members`` and
+``mob/member_status`` do not. A member those two list can therefore be
+refused here as not found.
 """
 
 from __future__ import annotations
@@ -241,18 +250,24 @@ def _rows(
     return read
 
 
+def _count_part(value: Any, context: str, name: str) -> dict[str, Any]:
+    """A sender's count for one part: a part holding a non-negative integer.
+
+    A bare number is refused: it could be a zero said of a part that was not
+    read.
+    """
+    return _part(value, context, name, lambda count: _count(count, context, name))
+
+
 def _sender_counts(value: Any, context: str) -> WireMemberInboxSenderCounts:
     counts = _object(value, context, "a sender's counts")
     return WireMemberInboxSenderCounts(
         from_=_sender(counts.get("from"), context, "a sender's from"),
-        queued=_count(counts.get("queued"), context, "a sender's queued"),
-        waiting=_count(counts.get("waiting"), context, "a sender's waiting"),
-        running=_count(counts.get("running"), context, "a sender's running"),
-        delivered_kept=_part(
-            counts.get("delivered_kept"),
-            context,
-            "a sender's delivered_kept",
-            lambda count: _count(count, context, "a sender's delivered_kept"),
+        queued=_count_part(counts.get("queued"), context, "a sender's queued"),
+        waiting=_count_part(counts.get("waiting"), context, "a sender's waiting"),
+        running=_count_part(counts.get("running"), context, "a sender's running"),
+        delivered_kept=_count_part(
+            counts.get("delivered_kept"), context, "a sender's delivered_kept"
         ),
     )
 
@@ -260,18 +275,21 @@ def _sender_counts(value: Any, context: str) -> WireMemberInboxSenderCounts:
 def parse_member_inbox(result: Any, context: str) -> MobMemberInboxResult:
     """Parse a ``mob/member_inbox`` answer.
 
-    Every part must be in one of its three states, with its value when it is
-    observed and its cause when it is not: an answer that says otherwise
-    raises :class:`MeerkatError` (``INVALID_RESPONSE``), so a part this SDK
-    cannot read is never returned as observed, empty or zero. The words that
-    may grow (``completeness``, a cause, a row's ``kind`` and ``phase``, an
-    input's outcome, a sender's or a hand-off's kind) are kept as they were
-    sent. Members this SDK does not know are left out.
+    Every part, and every count of a sender, must be in one of its three
+    states, with its value when it is observed and its cause when it is not:
+    an answer that says otherwise raises :class:`MeerkatError`
+    (``INVALID_RESPONSE``), so a part this SDK cannot read is never returned
+    as observed, empty or zero. ``senders`` is ``None`` when the answer has
+    no sender list (nothing a sender is counted in was read); it is never
+    made an empty list. The words that may grow (``completeness``, a cause, a
+    row's ``kind`` and ``phase``, an input's outcome, a sender's or a
+    hand-off's kind) are kept as they were sent. Members this SDK does not
+    know are left out.
     """
     answer = _object(result, context, "the answer")
     senders = answer.get("senders")
-    if not isinstance(senders, list):
-        raise _refuse(context, "senders must be a list")
+    if senders is not None and not isinstance(senders, list):
+        raise _refuse(context, "senders must be a list when the answer has one")
     return MobMemberInboxResult(
         mob_id=_string(answer.get("mob_id"), context, "mob_id"),
         agent_identity=_string(answer.get("agent_identity"), context, "agent_identity"),
@@ -294,5 +312,9 @@ def parse_member_inbox(result: Any, context: str) -> MobMemberInboxResult:
         ended=_part(
             answer.get("ended"), context, "ended", _rows(context, "ended", _input_row)
         ),
-        senders=[_sender_counts(counts, context) for counts in senders],
+        senders=(
+            None
+            if senders is None
+            else [_sender_counts(counts, context) for counts in senders]
+        ),
     )

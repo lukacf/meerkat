@@ -3307,7 +3307,7 @@ export interface MobMemberInboxResult {
   mob_id: string;
   queued: WireMemberInboxQueuedPart;
   running: WireMemberInboxInputsPart;
-  senders: WireMemberInboxSenderCounts[];
+  senders?: WireMemberInboxSenderCounts[] | null;
   waiting: WireMemberInboxInputsPart;
 }
 
@@ -4081,9 +4081,9 @@ export interface WireMemberInboxDeliveredRow {
 export interface WireMemberInboxSenderCounts {
   delivered_kept: WireMemberInboxCountPart;
   from: WireMemberInboxSender;
-  queued: number;
-  running: number;
-  waiting: number;
+  queued: WireMemberInboxCountPart;
+  running: WireMemberInboxCountPart;
+  waiting: WireMemberInboxCountPart;
 }
 
 export interface AttentionBindingRequest {

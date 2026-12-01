@@ -56,8 +56,12 @@ calendar. Schedules own time and delivery. They do not own live work state.
 - A write (create, update, pause, resume, delete) answers a short receipt, not
   the schedule: `schedule_id`, the `phase` and `revision` after the write,
   what `changed` (an update names the `fields` it set), and
-  `next_occurrence_ordinal`. Keep the `schedule_id`. Read the whole schedule
-  with `meerkat_schedule_get` when you need its trigger, target or policies;
+  `next_occurrence_ordinal`. A create, and an update that sets the target,
+  also answer `target`: the kind and ids of the target as it is stored,
+  without its action. Read it: a host can store a target in another form
+  than you wrote, for example a session that a mob member holds as that
+  member's target. Keep the `schedule_id`. Read the whole schedule
+  with `meerkat_schedule_get` when you need its trigger, action or policies;
   pass `answer: "full"` on a write only when you need the whole schedule in
   that answer.
 

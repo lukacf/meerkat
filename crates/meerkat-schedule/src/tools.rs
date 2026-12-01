@@ -188,7 +188,7 @@ pub fn schedule_tools_list() -> Vec<Value> {
                 "Use this for reminders, recurring automation, follow-ups, monitors, ",
                 "and wakeups. For authoring guidance, load the schedule-workflow ",
                 "companion skill when available.",
-                " Answers a short receipt (schedule_id, the phase and revision after the write, what changed, next_occurrence_ordinal) or, with answer: \"full\", the whole schedule as meerkat_schedule_get reads it. A call that names no answer gets the receipt from an agent's tool call and the whole schedule from a host's direct call.",
+                " Answers a short receipt (schedule_id, the phase and revision after the write, what changed, next_occurrence_ordinal, and target: the kind and ids of the target as it is stored, which can differ in form from the one written) or, with answer: \"full\", the whole schedule as meerkat_schedule_get reads it. A call that names no answer gets the receipt from an agent's tool call and the whole schedule from a host's direct call.",
             ),
             create_schedule_schema(),
         ),
@@ -218,7 +218,7 @@ pub fn schedule_tools_list() -> Vec<Value> {
         ),
         tool_descriptor(
             "meerkat_schedule_update",
-            "Update a live schedule by schedule_id. Only the fields you provide are changed; omitted fields keep their current values. The trigger and target must use the same JSON shapes as meerkat_schedule_create. Updating the trigger replans future occurrences. The schedule revision increments on each successful update. Answers a short receipt (schedule_id, the phase and revision after the write, what changed, next_occurrence_ordinal) or, with answer: \"full\", the whole schedule as meerkat_schedule_get reads it. A call that names no answer gets the receipt from an agent's tool call and the whole schedule from a host's direct call.",
+            "Update a live schedule by schedule_id. Only the fields you provide are changed; omitted fields keep their current values. The trigger and target must use the same JSON shapes as meerkat_schedule_create. Updating the trigger replans future occurrences. The schedule revision increments on each successful update. Answers a short receipt (schedule_id, the phase and revision after the write, what changed, next_occurrence_ordinal, and, when the update sets the target, target: the kind and ids of the target as it is stored) or, with answer: \"full\", the whole schedule as meerkat_schedule_get reads it. A call that names no answer gets the receipt from an agent's tool call and the whole schedule from a host's direct call.",
             update_schedule_schema(),
         ),
         tool_descriptor(
@@ -1455,18 +1455,34 @@ impl ScheduleChange {
                 .collect(),
         }
     }
+    /// Whether the write stated a target: a create always does, an update
+    /// does when it set one.
+    fn states_target(&self) -> bool {
+        match self {
+            Self::Created => true,
+            Self::Updated { fields } => fields.contains(&"target"),
+            Self::Paused | Self::Resumed | Self::Deleted => false,
+        }
+    }
 }
 
 /// The receipt of a write to a schedule: enough to go on, and never the
 /// schedule. It names the schedule, its phase and revision after the write,
 /// what the write changed, and the ordinal its next planned occurrence gets.
-/// The trigger, the target with its action and the policies are one
+/// The trigger, the target's action and the policies are one
 /// `meerkat_schedule_get` away.
 ///
 /// It is answered flat: `schedule_id`, `phase`, `revision` and
 /// `next_occurrence_ordinal` are the members of the same name the whole
 /// schedule has, where it has them, so a caller that reads only those reads
 /// either answer. `changed` is the receipt's own.
+///
+/// A write that stated a target (a create, and an update that set one) also
+/// answers `target`: where the schedule is aimed as it is stored after the
+/// write, by the target's kind and ids and nothing of its action. That is
+/// not always the form the call wrote (a host can store a session target as
+/// the target of the member that holds the session), and a receipt is never
+/// silent about it.
 #[derive(Serialize)]
 struct ScheduleReceipt<'a> {
     schedule_id: &'a ScheduleId,
@@ -1474,6 +1490,18 @@ struct ScheduleReceipt<'a> {
     revision: ScheduleRevision,
     changed: ScheduleChange,
     next_occurrence_ordinal: OccurrenceOrdinal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<Value>,
+}
+
+/// Where `schedule` is aimed as it is stored: its target's kind and ids,
+/// exactly the `target` of its row in `meerkat_schedule_list`
+/// (`summary_target`), without the action, the prompt or any other payload.
+fn receipt_target(name: &str, schedule: &Schedule) -> Result<Value, ScheduleToolError> {
+    Ok(Value::Object(summary_target(&encode(
+        name,
+        &schedule.target,
+    )?)))
 }
 
 /// The answer of a tool whose write left `schedule`: its receipt, or the
@@ -1486,16 +1514,24 @@ fn mutation_answer(
 ) -> Result<Value, ScheduleToolFailure> {
     Ok(match answer {
         MutationAnswer::Full => encode(name, ScheduleDetail::of(schedule))?,
-        MutationAnswer::Receipt => encode(
-            name,
-            ScheduleReceipt {
-                schedule_id: &schedule.schedule_id,
-                phase: schedule.phase,
-                revision: schedule.revision,
-                changed,
-                next_occurrence_ordinal: schedule.next_occurrence_ordinal,
-            },
-        )?,
+        MutationAnswer::Receipt => {
+            let target = if changed.states_target() {
+                Some(receipt_target(name, schedule)?)
+            } else {
+                None
+            };
+            encode(
+                name,
+                ScheduleReceipt {
+                    schedule_id: &schedule.schedule_id,
+                    phase: schedule.phase,
+                    revision: schedule.revision,
+                    changed,
+                    next_occurrence_ordinal: schedule.next_occurrence_ordinal,
+                    target,
+                },
+            )?
+        }
     })
 }
 
@@ -2391,7 +2427,7 @@ fn answer_schema() -> Value {
     json!({
         "type": "string",
         "enum": ["receipt", "full"],
-        "description": "What the call answers. `receipt`: schedule_id, the phase and revision after the write, what changed, and next_occurrence_ordinal. `full`: the whole schedule, as meerkat_schedule_get reads it. A call that names none gets `receipt` from an agent's tool call and `full` from a host's direct call (schedule/call, POST /schedule/call, the MCP server).",
+        "description": "What the call answers. `receipt`: schedule_id, the phase and revision after the write, what changed, and next_occurrence_ordinal; a create, and an update that sets the target, also answer target, the kind and ids of the target as it is stored, without its action. `full`: the whole schedule, as meerkat_schedule_get reads it. A call that names none gets `receipt` from an agent's tool call and `full` from a host's direct call (schedule/call, POST /schedule/call, the MCP server).",
     })
 }
 
@@ -6065,6 +6101,26 @@ mod tests {
         "schedule_id",
     ];
 
+    /// The members of the receipt of a write that stated a target: a create,
+    /// and an update that set one.
+    const TARGET_RECEIPT_MEMBERS: [&str; 6] = [
+        "changed",
+        "next_occurrence_ordinal",
+        "phase",
+        "revision",
+        "schedule_id",
+        "target",
+    ];
+
+    /// The members the receipt of `name` holds in rows whose update sets the
+    /// target.
+    fn receipt_members(name: &str) -> &'static [&'static str] {
+        match name {
+            "meerkat_schedule_create" | "meerkat_schedule_update" => &TARGET_RECEIPT_MEMBERS,
+            _ => &RECEIPT_MEMBERS,
+        }
+    }
+
     /// The names of an answer's members, sorted.
     fn members(answer: &Value) -> Vec<String> {
         let mut names: Vec<String> = answer
@@ -6081,10 +6137,14 @@ mod tests {
     /// paused, resumed and deleted. Every one of those calls answers a
     /// receipt: the schedule's id, its phase and revision after the write,
     /// what the write changed, and the ordinal its next occurrence gets, flat,
-    /// under the names the whole schedule gives the same facts. It never
-    /// answers the schedule: no trigger, no target, no prompt, and the answer
-    /// stays under a fixed size however long the action is. The whole
-    /// schedule is one `meerkat_schedule_get` away.
+    /// under the names the whole schedule gives the same facts. A write that
+    /// stated a target (the create, and the update, which sets one) also
+    /// answers where the schedule is aimed as it is stored: the target's
+    /// kind and ids, exactly the `target` of the schedule's row in
+    /// `meerkat_schedule_list`, and nothing of its action. It never answers
+    /// the schedule: no trigger, no policy, no prompt, and the answer stays
+    /// under a fixed size however long the action is. The whole schedule is
+    /// one `meerkat_schedule_get` away.
     #[tokio::test]
     async fn a_schedule_mutation_answers_a_short_receipt_and_not_the_schedule() -> Result<(), String>
     {
@@ -6123,12 +6183,7 @@ mod tests {
                 (_, None) => return Err(format!("{name}: no schedule yet")),
             };
             let (receipt, bytes) = dispatched(&dispatcher, name, &arguments).await?;
-            for whole in [
-                "trigger",
-                "target",
-                "misfire_policy",
-                "planning_horizon_days",
-            ] {
+            for whole in ["trigger", "misfire_policy", "planning_horizon_days"] {
                 assert!(
                     receipt.get(whole).is_none(),
                     "{name} answers the schedule's {whole}, not a receipt: {bytes} bytes"
@@ -6136,9 +6191,33 @@ mod tests {
             }
             assert_eq!(
                 members(&receipt),
-                RECEIPT_MEMBERS,
+                receipt_members(name),
                 "{name}: a receipt's members and no other: {receipt}"
             );
+            if receipt_members(name).contains(&"target") {
+                let (listed, _) =
+                    dispatched(&dispatcher, "meerkat_schedule_list", &json!({})).await?;
+                let row_target = listed["schedules"]
+                    .as_array()
+                    .and_then(|rows| {
+                        rows.iter()
+                            .find(|row| row["schedule_id"] == receipt["schedule_id"])
+                    })
+                    .map(|row| row["target"].clone())
+                    .ok_or_else(|| format!("{name}: the schedule's row: {listed}"))?;
+                assert!(
+                    row_target["target_kind"].is_string(),
+                    "{name}: the row names its target's kind: {row_target}"
+                );
+                assert_eq!(
+                    receipt["target"], row_target,
+                    "{name}: the receipt's target is the schedule's row target"
+                );
+                assert!(
+                    receipt["target"].get("action").is_none(),
+                    "{name}: the receipt's target carries no action: {receipt}"
+                );
+            }
             assert!(
                 bytes <= RECEIPT_BYTES,
                 "{name}: the receipt takes {bytes} bytes, more than {RECEIPT_BYTES}: {receipt}"
@@ -6200,6 +6279,72 @@ mod tests {
         assert!(
             read_bytes > 4 * RECEIPT_BYTES,
             "the schedule itself is large: {read_bytes} bytes"
+        );
+        Ok(())
+    }
+
+    /// A RECEIPT NAMES THE STORED TARGET ONLY FOR A WRITE THAT STATED ONE.
+    /// An update that sets a name and no target answers the receipt without
+    /// a target; an update that sets the target answers the target the
+    /// schedule holds after it, by its kind and ids.
+    #[tokio::test]
+    async fn a_receipt_names_the_stored_target_only_for_a_write_that_stated_one()
+    -> Result<(), String> {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let dispatcher = ScheduleToolDispatcher::new(service.clone());
+        let create = serde_json::to_value(prompt_schedule_request("a first prompt"))
+            .map_err(|error| error.to_string())?;
+        let (created, _) = dispatched(&dispatcher, "meerkat_schedule_create", &create).await?;
+        let id = created["schedule_id"]
+            .as_str()
+            .ok_or_else(|| format!("the created schedule's id: {created}"))?
+            .to_string();
+        let stored = service
+            .list()
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .next()
+            .ok_or("the stored schedule")?;
+        let stored_target =
+            serde_json::to_value(&stored.target).map_err(|error| error.to_string())?;
+        assert_eq!(
+            created["target"]["target_kind"], stored_target["target_kind"],
+            "the create's receipt names the kind of the stored target: {created}"
+        );
+        assert_eq!(
+            Value::Object(summary_target(&stored_target)),
+            created["target"],
+            "the create's receipt carries the stored target's kind and ids"
+        );
+
+        let (renamed, _) = dispatched(
+            &dispatcher,
+            "meerkat_schedule_update",
+            &json!({ "schedule_id": id, "name": "renamed" }),
+        )
+        .await?;
+        assert_eq!(
+            members(&renamed),
+            RECEIPT_MEMBERS,
+            "an update that sets no target answers no target: {renamed}"
+        );
+
+        let mut retarget = serde_json::to_value(UpdateScheduleRequest {
+            target: Some(prompt_target("a second prompt")),
+            ..UpdateScheduleRequest::default()
+        })
+        .map_err(|error| error.to_string())?;
+        retarget["schedule_id"] = json!(id);
+        let (retargeted, _) = dispatched(&dispatcher, "meerkat_schedule_update", &retarget).await?;
+        assert_eq!(
+            members(&retargeted),
+            TARGET_RECEIPT_MEMBERS,
+            "an update that sets the target answers it: {retargeted}"
+        );
+        assert!(
+            !retargeted.to_string().contains("a second prompt"),
+            "the receipt's target carries no action text: {retargeted}"
         );
         Ok(())
     }
@@ -6322,7 +6467,7 @@ mod tests {
                 if asked == Some("receipt") {
                     assert_eq!(
                         members(&answer),
-                        RECEIPT_MEMBERS,
+                        receipt_members(name),
                         "{name}: asked for the receipt, a direct call answers it: {answer}"
                     );
                     for shared in [

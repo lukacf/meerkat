@@ -1436,8 +1436,9 @@ impl WorkGraphService {
     /// other item that read does not answer is left out. Readiness needs,
     /// of each linked item, its own children and blockers: their edges are
     /// one more read of the store's edges by the linked ids, and those
-    /// items are read by id too. Nothing here reads a namespace's items or
-    /// its history, so the cost follows the links asked for.
+    /// items are read by id too. Nothing here reads a list of a namespace's
+    /// items or its history; the edges are found as the store's
+    /// `list_edges_touching` finds them.
     pub(crate) async fn linked_items(
         &self,
         realm_id: &str,

@@ -547,11 +547,12 @@ pub trait WorkGraphStore: Send + Sync {
     /// Every edge of one namespace that starts or ends at one of `item_ids`.
     ///
     /// A read of one item's links asks it for the item and then for the
-    /// items linked to it, so its cost follows the edges asked for and not
-    /// the namespace's items or history. The default filters
-    /// [`Self::list_edges`], which reads every edge of the namespace; a
-    /// store that serves reads should select in the store, as the built-in
-    /// stores do.
+    /// items linked to it, and reads no list of the namespace's items and
+    /// no history. The default filters [`Self::list_edges`], which reads
+    /// every edge of the namespace; a store that serves reads should select
+    /// in the store. The bundled memory store filters the edges it holds,
+    /// and the bundled SQLite store passes over the namespace's edge rows by
+    /// their two id columns and decodes only the rows that match.
     async fn list_edges_touching(
         &self,
         realm_id: &str,

@@ -258,7 +258,9 @@ async callScheduleTool(request: ScheduleToolCallRequest): Promise<Record<string,
 // callScheduleTool answers a write tool (meerkat_schedule_create, _update, _pause,
 // _resume, _delete) with the whole schedule, as before; `answer: "receipt"` in its
 // arguments asks for a short receipt of the write (schedule_id, phase, revision,
-// next_occurrence_ordinal, changed). An agent's own call of these tools, and of the
+// next_occurrence_ordinal, changed, and on a create or an update that sets the
+// target also `target`: the kind and ids of the stored target, without its
+// action). An agent's own call of these tools, and of the
 // WorkGraph tools that write, is answered the receipt by default: a program that
 // reads an agent's tool result events finds the receipt there, not the whole
 // schedule or `item`.

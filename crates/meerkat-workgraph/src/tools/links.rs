@@ -9,7 +9,9 @@
 //!
 //! The read asks the store for the item's edges by its id and for the
 //! linked items by theirs. It reads no list of a namespace's items and no
-//! history, so its cost follows the links and not the namespace.
+//! history. How the edges are found is the store's: the bundled SQLite store
+//! passes over the namespace's edge rows by their two id columns and decodes
+//! only the rows that match.
 //!
 //! A caller confined to one item ([`LinkScope::Named`]) is answered nothing
 //! of another item: only the links to the items it was named, each as its

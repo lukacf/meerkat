@@ -188,7 +188,9 @@ updated = await client.patch_config(
 `call_schedule_tool` answers a write tool (`meerkat_schedule_create`, `_update`,
 `_pause`, `_resume`, `_delete`) with the whole schedule, as before. Pass
 `"answer": "receipt"` in `arguments` for a short receipt of the write instead:
-`schedule_id`, `phase`, `revision`, `next_occurrence_ordinal` and `changed`.
+`schedule_id`, `phase`, `revision`, `next_occurrence_ordinal` and `changed`,
+and on a create or an update that sets the target also `target` (the kind and
+ids of the stored target, without its action).
 An agent's own call of these tools, and of the WorkGraph tools that write, is
 answered the receipt by default: a program that reads an agent's tool result
 events finds the receipt there, not the whole schedule or `item`.

@@ -41,8 +41,11 @@
 //!     asked about who or what those come from.
 //!
 //!   However much, and however many, senders the caller is not shown send,
-//!   and whatever anybody who is no member sends, the caller's answer is the
-//!   same;
+//!   and whatever anybody who is no member sends, the read says the same of
+//!   the same shown items. What there is to show can still depend on other
+//!   senders, because the member has one queue and one run order: a full
+//!   queue refuses a shown sender's item, and a shown input waits behind
+//!   the inputs before it. The read adds no number, name or clock to that;
 //! - whether the answer may be incomplete is said from the caller's
 //!   entitlement alone, never from whether something was left out: a caller
 //!   who is not entitled to every member is told so on every read, with no

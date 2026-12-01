@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # usage: machine_verify_all_tlc_test.sh <xtask-bin> [--part <part>]
-#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-at
+#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-at|audits-av
 # The canonical TLC lane, split into parts so each fits a CI job limit:
 #   machine-verify  the bounded adaptive witness plus `machine-verify --all`
 #   audits-a        hand-written audit shard A
@@ -33,10 +33,11 @@ set -euo pipefail
 #   audits-aa       hand-written audit shard AA
 #   audits-ab       hand-written audit shard AB
 #   audits-at       hand-written audit shard AT
+#   audits-av       hand-written audit shard AV
 #   all             every part (the default: `make machine-verify` without
 #                   MACHINE_VERIFY_PART, and the release gate); the nightly
 #                   bounded TLC job runs the machine-verify part only
-# Bazel runs the twenty-nine parts as separate targets
+# Bazel runs the thirty parts as separate targets
 # (machine_verify_all_tlc_test, machine_verify_audits_a_tlc_test,
 # machine_verify_audits_b_tlc_test, machine_verify_audits_c_tlc_test,
 # machine_verify_audits_d_tlc_test, machine_verify_audits_e_tlc_test,
@@ -51,14 +52,15 @@ set -euo pipefail
 # machine_verify_audits_w_tlc_test, machine_verify_audits_x_tlc_test,
 # machine_verify_audits_y_tlc_test, machine_verify_audits_z_tlc_test,
 # machine_verify_audits_aa_tlc_test, machine_verify_audits_ab_tlc_test,
-# machine_verify_audits_at_tlc_test) so the
+# machine_verify_audits_at_tlc_test,
+# machine_verify_audits_av_tlc_test) so the
 # BuildBuddy machine-authority lane runs them in parallel; together they are
-# exactly `all`. CI's tlc-audits job runs the twenty-eight audit shards, one
+# exactly `all`. CI's tlc-audits job runs the twenty-nine audit shards, one
 # job each.
 # The audit shards never execute xtask, so they alone may omit its path.
 audit_shard() {
   case "$1" in
-    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-at) return 0 ;;
+    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-at|audits-av) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -67,13 +69,13 @@ if [[ "${1:-}" == "--part" ]] && audit_shard "${2:-}"; then
   xtask_bin=""
   lane_part="$2"
 else
-  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab or audits-at may omit it)}"
+  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-at or audits-av may omit it)}"
   if [[ "${2:-}" == "--part" ]]; then
-    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-at) or all}"
+    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-at, audits-av) or all}"
   fi
 fi
 if [[ "${lane_part}" != "machine-verify" && "${lane_part}" != "all" ]] && ! audit_shard "${lane_part}"; then
-  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-at, all)" >&2
+  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ab, audits-at, audits-av, all)" >&2
   exit 2
 fi
 # run_part <part>: whether this invocation runs <part>.
@@ -651,6 +653,30 @@ fi
 if run_part audits-ab; then
   echo "running bounded tool grant gate TLC audit"
   TLC_WORKERS="${tlc_workers}" "${tool_grant_gate_audit}" "${TOOL_GRANT_GATE_AUDIT_MAX_STEPS:-5}" --mutants
+fi
+
+# no_action_declaration_audit.sh keeps the generated MeerkatMachine model
+# unchanged and drives a conversation run through one tool round to its
+# boundary and its end, for two runs and two reasons, with a turn's
+# declaration of no action (DeclareNoActionRecorded) and the resumed run
+# that goes past its model request (ResumeDeclaredNoActionToBoundary) offered
+# for either run at every step. The generated ci.cfg binds no run id, so the
+# sweep enables neither arm; this audit is where they are checked: a declared
+# turn asks no model again and starts no extraction, the reason stands only
+# while the round waits, at its boundary or beside a completed turn, it is
+# cleared only with the turn, and it names the run that declared it (a
+# history variable of the audit, no field of the machine). One round registers
+# a barrier operation, so a declaration made while that operation is out is
+# driven too. It requires nine witnesses reached and refuses thirteen seeded
+# defects (--mutants). 8 steps reach every witness. It runs in shard audits-av.
+no_action_declaration_audit="${workspace_root}/specs/machines/meerkat_machine/no_action_declaration_audit.sh"
+if [[ ! -x "${no_action_declaration_audit}" ]]; then
+  echo "error: no-action declaration audit runner is missing from workspace runfiles: ${no_action_declaration_audit}" >&2
+  exit 1
+fi
+if run_part audits-av; then
+  echo "running bounded no-action declaration TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${no_action_declaration_audit}" "${NO_ACTION_DECLARATION_AUDIT_MAX_STEPS:-10}" --mutants
 fi
 
 # The empty-resume retirement verdict (a recovered registration whose resume
@@ -1817,6 +1843,10 @@ run_machine_verify() {
 # the 720 s a shard is sized to and under the pull request budget: the shard
 # stays one, and if its first hosted run passes 720 s the seeded defects are
 # cut over two shards; that run replaces the estimate;
+# audits-av = the no-action declaration audit with --mutants, alone:
+# twenty-three TLC runs, 160 s locally with 8 TLC workers on a loaded host.
+# It has not run on a hosted runner. An estimate, not a measurement: about
+# 180-300 s at 1.1-1.85x; the shard's first hosted run replaces the estimate;
 # audits-k, audits-m, audits-n and audits-o = the identity entry audit's
 # declared apply parts with --mutants, each alone: apply 384-460 (the shard
 # 396-484 s), legacy 596-726 (605-751 s), roles 563-740 (604-745 s, and

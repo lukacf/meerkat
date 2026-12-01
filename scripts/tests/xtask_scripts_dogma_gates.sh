@@ -337,6 +337,9 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # tool_grant_gate_audit.sh requires each of its ten reachability witnesses
 # violated, and with --mutants each of its nine seeded defects' property or
 # invariant.
+# no_action_declaration_audit.sh requires each of its nine reachability
+# witnesses violated, and with --mutants each of its thirteen seeded defects'
+# property or invariant.
 # generation_highwater_audit.sh requires each of its six reachability
 # witnesses violated, the success line for its reset run and its reset
 # witness violated, and with --mutants each seeded defect's property or
@@ -1404,6 +1407,20 @@ printf '%s\n' \
   'echo "Error: Action property AuditBuildPreparationRetryRefusesWakes is violated."' \
   'echo "Error: Action property AuditBuildPreparationRetryEndsOnlyItsCause is violated."' \
   'echo "Error: Invariant build_preparation_retry_belongs_to_a_member is violated."' \
+  'echo "Error: Action property NotAuditWitnessDeclared is violated."' \
+  'echo "Error: Action property NotAuditWitnessResumed is violated."' \
+  'echo "Error: Action property NotAuditWitnessDeclaredCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessDeclaredCommitted is violated."' \
+  'echo "Error: Action property NotAuditWitnessCancelWins is violated."' \
+  'echo "Error: Action property NotAuditWitnessReplaced is violated."' \
+  'echo "Error: Action property NotAuditWitnessNextRunStarted is violated."' \
+  'echo "Error: Action property NotAuditWitnessDeclaredBehindBarrier is violated."' \
+  'echo "Error: Action property NotAuditWitnessBarrierDeclaredCompleted is violated."' \
+  'echo "Error: Invariant no_action_reason_stands_only_at_a_round_end is violated."' \
+  'echo "Error: Invariant AuditReasonNamesItsDeclaringRun is violated."' \
+  'echo "Error: Action property AuditResumeGoesToTheBoundary is violated."' \
+  'echo "Error: Action property AuditReasonEndsOnlyWithTheTurn is violated."' \
+  'echo "Error: Invariant AuditCompletedReasonNamesItsRun is violated."' \
   'echo "State 1: <Initial predicate>"' \
   > "$tlc_env_tmp/tlc"
 chmod +x "$tlc_env_tmp/tlc"
@@ -1464,7 +1481,7 @@ lane_part_output() {
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-at"
+audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-at audits-av"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
 all_out="$(lane_part_output)" || failed_parts+=" all"

@@ -1,0 +1,282 @@
+---- MODULE no_action_declaration_audit ----
+\* Hand-written bounded audit of a turn's declaration of no action
+\* (DeclareNoAction, ResumeDeclaredNoAction).
+\*
+\* A run that finds nothing to act on declares so, with a reason, while its
+\* tool round waits (DeclareNoActionRecorded): the machine records the
+\* reason beside the open turn and changes nothing else. A run that a
+\* restart resumes with such a declaration already made goes past the model
+\* request it would otherwise make, straight to the round's boundary, with
+\* the same reason (ResumeDeclaredNoActionToBoundary). From then on the turn
+\* can only end: the arms that would ask the model again (the resolved tool
+\* calls going back to the model, the boundary continuing, the extraction)
+\* are refused while a reason stands. A turn that completes keeps the reason
+\* beside its completed terminal, which is what the service commits; a
+\* cancelled boundary, every other terminal and every run start clear it.
+\*
+\* This audit keeps the generated MeerkatMachine model unchanged and drives,
+\* for two runs and two reasons, a conversation run from its start through
+\* one tool round to its boundary and its end, with the declaration and the
+\* resume offered for either run at every step, the boundary cancel, the
+\* run's cancellation, the commit and the start of the next run. The
+\* generated ci.cfg binds no run id, so its own sweep enables none of these
+\* arms; this audit is where they are checked. Properties:
+\*
+\*   every generated invariant of ci.cfg (kept), among them
+\*     no_action_reason_stands_only_at_a_round_end: a reason stands only
+\*     while the round waits, at its boundary, or beside a completed turn;
+\*   AuditDeclareRecordsOnlyTheReason (action property): a declaration
+\*     fires only for the current run while its round waits, records its
+\*     reason, and leaves the lifecycle phase, the turn phase, the run and
+\*     the round's facts as they are;
+\*   AuditResumeGoesToTheBoundary (action property): a resume fires only
+\*     for the current run at its model request, moves the turn to the
+\*     boundary, records its own reason, and leaves the run and the
+\*     lifecycle phase as they are;
+\*   AuditReasonEndsOnlyWithTheTurn (action property): a standing reason is
+\*     cleared only by a terminal that is not the completed one, or by the
+\*     start of a run;
+\*   AuditCompletedReasonNamesItsRun (invariant): beside a completed turn a
+\*     standing reason has the terminal's run recorded, and while a run is
+\*     current that run is the terminal's;
+\*   AuditReasonNamesItsDeclaringRun (invariant, over a history variable of
+\*     this audit, no field of the machine): the run whose declaration or
+\*     resume last set the standing reason is the current run while the
+\*     round waits or is at its boundary, and the terminal's run once the
+\*     turn has completed.
+\*
+\* That a declared turn asks no model again, and that no reason crosses a
+\* run's start, are the generated invariant's own refusals; the audit seeds
+\* those defects against it and states no second property for them.
+\*
+\* AuditWitness* operators are reachability goals the runner checks as
+\* expected violations, so the properties are not vacuous: a declaration, a
+\* resume, a declared turn that completes with its reason, the commit of
+\* such a turn, a boundary cancel that wins over a declaration, a second
+\* declaration that replaces the first, the next run started after a
+\* declared completion, a declaration made while a barrier operation of the
+\* round is still out (where the resolved tool calls can go neither back to
+\* the model, by the declaration, nor to the boundary, by the barrier), and
+\* that turn completing with its reason once the barrier is satisfied. With
+\* --mutants the runner also checks that thirteen
+\* seeded defects are refused: the boundary, the resolved tool calls and
+\* the extraction each asking the model again after a declaration, a run
+\* start and a cancelled boundary that keep the reason, a resume that stays
+\* at the model request, a declaration and a resume for a run that is not
+\* current (each refused by the history invariant alone, with the action
+\* properties left out of that run), a declaration at the model request, a
+\* resume that records another reason than its own, a round registration
+\* and a satisfied barrier that each drop the reason, and a completion that
+\* records no run.
+\*
+\* The TLC config is DERIVED from the generated ci.cfg on every run by
+\* no_action_declaration_audit.sh.
+EXTENDS model
+
+CONSTANT AuditMaxSteps
+
+\* History of this audit, not a field of the machine: the run whose
+\* declaration or resume last set the standing reason; None while no reason
+\* stands.
+VARIABLE audit_declared_by
+
+\* History of this audit, not a field of the machine: whether a declaration
+\* of the standing reason was made while a barrier operation of its round
+\* was still out.
+VARIABLE audit_declared_behind_barrier
+
+AuditRuns == {"runid_1", "runid_2"}
+AuditFirstRun == "runid_1"
+AuditReasons == {"NothingToDo", "Superseded"}
+\* The one barrier operation a round may register.
+AuditBarrierOp == "opid_1"
+
+\* A conversation run's start, from the machine's first phase and from a
+\* session whose earlier turn ended.
+AuditStartFirst(r) ==
+    StartConversationRunInitializing(r, "ConversationTurn", "conversation", FALSE, FALSE, 0)
+AuditStartNext(r) ==
+    StartConversationRunRunning(r, "ConversationTurn", "conversation", FALSE, FALSE, 0)
+
+AuditDeclare(r, reason) == DeclareNoActionRecorded(r, reason)
+AuditResume(r, reason) == ResumeDeclaredNoActionToBoundary(r, reason)
+
+AuditPrefix ==
+    \/ model_step_count = 0 /\ AuditStartFirst(AuditFirstRun)
+    \/ model_step_count = 1 /\ PrimitiveAppliedConversation(AuditFirstRun)
+
+\* What a run's round, its declaration and its end may interleave. Every arm
+\* is offered for either run, so an arm that fires for a run that is not
+\* current is seen.
+\* The arms that set no reason.
+AuditQuietArm(r) ==
+    \/ LlmReturnedToolCallsPositive(r, 1)
+    \/ RegisterPendingOps(r, {}, {})
+    \/ RegisterPendingOps(r, {}, {AuditBarrierOp})
+    \/ OpsBarrierSatisfied(r, {AuditBarrierOp})
+    \/ ToolCallsResolvedToCalling(r)
+    \/ ToolCallsResolvedToBoundary(r)
+    \/ BoundaryContinueToCalling(r)
+    \/ BoundaryContinueToCancelled(r)
+    \/ BoundaryCompleteCompleted(r)
+    \/ BoundaryCompleteCancelled(r)
+    \/ EnterExtraction(r, 0)
+    \/ ExtractionStart(r)
+    \/ RequestCancelAfterBoundary(r)
+    \/ RunCancelled(r)
+    \/ ServiceTurnCommittedRunningToAttached(r)
+    \/ AuditStartNext(r)
+    \/ PrimitiveAppliedConversation(r)
+
+\* A step that sets no reason keeps the history while a reason stands and
+\* clears it wherever the reason is cleared.
+AuditHistoryKept ==
+    /\ audit_declared_by' =
+           IF turn_no_action_reason' = None THEN None ELSE audit_declared_by
+    /\ audit_declared_behind_barrier' =
+           IF turn_no_action_reason' = None THEN FALSE ELSE audit_declared_behind_barrier
+
+AuditRound ==
+    \E r \in AuditRuns :
+        \/ /\ AuditQuietArm(r)
+           /\ AuditHistoryKept
+        \/ /\ \E reason \in AuditReasons : AuditDeclare(r, reason)
+           /\ audit_declared_by' = Some(r)
+           /\ audit_declared_behind_barrier' =
+                  (audit_declared_behind_barrier
+                      \/ (has_barrier_ops = TRUE /\ barrier_satisfied = FALSE))
+        \/ /\ \E reason \in AuditReasons : AuditResume(r, reason)
+           /\ audit_declared_by' = Some(r)
+           /\ audit_declared_behind_barrier' = audit_declared_behind_barrier
+
+AuditNext ==
+    \/ AuditPrefix /\ AuditHistoryKept
+    \/ model_step_count >= 2 /\ AuditRound
+
+AuditSpec ==
+    /\ Init
+    /\ audit_declared_by = None
+    /\ audit_declared_behind_barrier = FALSE
+    /\ [][AuditNext]_<<vars, audit_declared_by, audit_declared_behind_barrier>>
+
+AuditStateConstraint == model_step_count <= AuditMaxSteps
+
+\* A declaration fires only for the current run while its round waits. It
+\* records its reason and leaves everything else of the turn as it is.
+AuditDeclareRecordsOnlyTheReason ==
+    [][\A r \in AuditRuns : \A reason \in AuditReasons :
+         AuditDeclare(r, reason) =>
+             /\ current_run_id = Some(r)
+             /\ turn_phase = "WaitingForOps"
+             /\ turn_no_action_reason' = Some(reason)
+             /\ UNCHANGED <<phase, turn_phase, current_run_id,
+                            terminal_outcome, turn_terminal_run_id,
+                            tool_calls_pending, boundary_count,
+                            barrier_satisfied, cancel_after_boundary>>
+      ]_vars
+
+\* A resume fires only for the current run at its model request. It moves
+\* the turn to the boundary with its own reason and leaves the run as it is.
+AuditResumeGoesToTheBoundary ==
+    [][\A r \in AuditRuns : \A reason \in AuditReasons :
+         AuditResume(r, reason) =>
+             /\ current_run_id = Some(r)
+             /\ turn_phase = "CallingLlm"
+             /\ turn_phase' = "DrainingBoundary"
+             /\ turn_no_action_reason' = Some(reason)
+             /\ UNCHANGED <<phase, current_run_id,
+                            terminal_outcome, turn_terminal_run_id,
+                            tool_calls_pending, boundary_count,
+                            barrier_satisfied, cancel_after_boundary>>
+      ]_vars
+
+\* While a reason stands, no step takes the turn to a model request or to
+\* extraction (a declared turn can only end), and no run start keeps a
+\* reason: both are what the generated invariant
+\* no_action_reason_stands_only_at_a_round_end refuses at the step's next
+\* state, so the audit states no property of its own for them and seeds the
+\* defects against that invariant.
+
+\* A standing reason is cleared only by a terminal that is not the completed
+\* one, or by the start of a run: nothing drops a declaration while its
+\* round waits or at its boundary.
+AuditReasonEndsOnlyWithTheTurn ==
+    [][(turn_no_action_reason # None /\ turn_no_action_reason' = None) =>
+           \/ turn_phase' = "Cancelled"
+           \/ turn_phase' = "Failed"
+           \/ turn_phase' = "ApplyingPrimitive"
+      ]_vars
+
+\* Beside a completed turn a standing reason has the terminal's run
+\* recorded, and while a run is still current that run is the terminal's.
+AuditCompletedReasonNamesItsRun ==
+    (turn_no_action_reason # None /\ turn_phase = "Completed") =>
+        /\ turn_terminal_run_id # None
+        /\ (current_run_id # None => current_run_id = turn_terminal_run_id)
+
+\* A standing reason was set by the run it is recorded for: while the round
+\* waits or is at its boundary that is the current run, and once the turn
+\* has completed it is the terminal's run. A declaration or a resume
+\* accepted for a run that is not current breaks the first half.
+AuditReasonNamesItsDeclaringRun ==
+    turn_no_action_reason # None =>
+        /\ audit_declared_by # None
+        /\ (turn_phase \in {"WaitingForOps", "DrainingBoundary"}
+              => audit_declared_by = current_run_id)
+        /\ (turn_phase = "Completed" => audit_declared_by = turn_terminal_run_id)
+
+\* Reachability goals (step goals), each checked as an expected violation of
+\* its negation.
+\* A declaration is recorded.
+AuditWitnessDeclaredStep ==
+    \E r \in AuditRuns : \E reason \in AuditReasons : AuditDeclare(r, reason)
+\* A resumed run goes past its model request.
+AuditWitnessResumedStep ==
+    \E r \in AuditRuns : \E reason \in AuditReasons : AuditResume(r, reason)
+\* A declared turn completes and keeps its reason.
+AuditWitnessDeclaredCompletedStep ==
+    /\ turn_no_action_reason # None
+    /\ \E r \in AuditRuns : BoundaryCompleteCompleted(r)
+\* The completed declared turn is committed.
+AuditWitnessDeclaredCommittedStep ==
+    /\ turn_no_action_reason # None
+    /\ \E r \in AuditRuns : ServiceTurnCommittedRunningToAttached(r)
+\* A boundary cancel wins over a declaration: the turn ends cancelled.
+AuditWitnessCancelWinsStep ==
+    /\ turn_no_action_reason # None
+    /\ \E r \in AuditRuns : BoundaryCompleteCancelled(r)
+\* A second declaration replaces the first.
+AuditWitnessReplacedStep ==
+    \E r \in AuditRuns : \E reason \in AuditReasons :
+        /\ turn_no_action_reason # None
+        /\ turn_no_action_reason # Some(reason)
+        /\ AuditDeclare(r, reason)
+\* The next run starts after a declared completion.
+AuditWitnessNextRunStartedStep ==
+    /\ turn_no_action_reason # None
+    /\ \E r \in AuditRuns : AuditStartNext(r)
+\* A declaration is made while a barrier operation of the round is still
+\* out: from here the resolved tool calls go neither back to the model (a
+\* reason stands) nor to the boundary (the barrier is not satisfied).
+AuditWitnessDeclaredBehindBarrierStep ==
+    /\ has_barrier_ops = TRUE
+    /\ barrier_satisfied = FALSE
+    /\ \E r \in AuditRuns : \E reason \in AuditReasons : AuditDeclare(r, reason)
+\* The turn of such a declaration completes with its reason, which it can
+\* only do once the barrier is satisfied and the resolved tool calls went
+\* to the boundary.
+AuditWitnessBarrierDeclaredCompletedStep ==
+    /\ audit_declared_behind_barrier
+    /\ turn_no_action_reason # None
+    /\ \E r \in AuditRuns : BoundaryCompleteCompleted(r)
+
+NotAuditWitnessDeclared == [][~AuditWitnessDeclaredStep]_vars
+NotAuditWitnessResumed == [][~AuditWitnessResumedStep]_vars
+NotAuditWitnessDeclaredCompleted == [][~AuditWitnessDeclaredCompletedStep]_vars
+NotAuditWitnessDeclaredCommitted == [][~AuditWitnessDeclaredCommittedStep]_vars
+NotAuditWitnessCancelWins == [][~AuditWitnessCancelWinsStep]_vars
+NotAuditWitnessReplaced == [][~AuditWitnessReplacedStep]_vars
+NotAuditWitnessNextRunStarted == [][~AuditWitnessNextRunStartedStep]_vars
+NotAuditWitnessDeclaredBehindBarrier == [][~AuditWitnessDeclaredBehindBarrierStep]_vars
+NotAuditWitnessBarrierDeclaredCompleted == [][~AuditWitnessBarrierDeclaredCompletedStep]_vars
+====

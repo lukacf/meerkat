@@ -977,6 +977,45 @@ impl<S> FirstFixture<S> {
     }
 }
 
+/// The installed member's recorded surface names four of the five comms
+/// tools this runtime mounts, as the record of a host does whose bundle was
+/// completed on a runtime that mounted fewer. The completed bundle starts,
+/// the member is built through the installed registration, and the comms
+/// tools it holds are exactly the recorded four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surface_recorded_without_one_native_tool_starts_its_member_without_it() {
+    const RECORDED: &[&str] = &[
+        "send_message",
+        "reply_to_peer",
+        "send_request",
+        "send_response",
+    ];
+    let fixture =
+        crate::installed_host::controller_first_input_fixture::RECORDED_COMMS_TOOLS_OF_THIS_HOST
+            .scope(RECORDED, FirstFixture::new(true))
+            .await;
+    let visible = fixture
+        .service
+        .live_visible_tool_defs(&fixture.session)
+        .await;
+    let cleanup = fixture.shutdown().await;
+    assert!(cleanup.is_ok(), "{cleanup:?}");
+    let visible = visible.expect("the member's session is live");
+    let mut comms: Vec<&str> = visible
+        .iter()
+        .filter(|tool| {
+            tool.provenance
+                .as_ref()
+                .is_some_and(|provenance| provenance.kind == meerkat_core::ToolSourceKind::Comms)
+        })
+        .map(|tool| tool.name.as_str())
+        .collect();
+    comms.sort_unstable();
+    let mut recorded = RECORDED.to_vec();
+    recorded.sort_unstable();
+    assert_eq!(comms, recorded);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unbound_first_conversation_uses_only_controller_authority_and_replays_exactly() {
     let fixture = FirstFixture::new(true).await;

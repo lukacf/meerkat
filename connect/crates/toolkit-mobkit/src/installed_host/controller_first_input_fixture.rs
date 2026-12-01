@@ -7,6 +7,23 @@ use meerkat_runtime::meerkat_machine::NativeGrantWorkConfiguration;
 use meerkat_toolkit::host_lifetime::policy::CompiledLocalPolicy;
 use toolkit_package::Id;
 
+/// The five comms tools the fixture records for its installed member.
+const RECORDED_COMMS_TOOLS: &[&str] = &[
+    "send_message",
+    "reply_to_peer",
+    "send_request",
+    "send_response",
+    "peers",
+];
+
+tokio::task_local! {
+    /// The comms tools a row records for the installed member in place of
+    /// [`RECORDED_COMMS_TOOLS`]: the record of a host whose runtime mounted
+    /// other comms tools than this one does. It is read where the member's
+    /// initial surface is provisioned, on the task that opens the host.
+    pub(crate) static RECORDED_COMMS_TOOLS_OF_THIS_HOST: &'static [&'static str];
+}
+
 pub(crate) struct Host {
     pub selection: HostBootstrapSelection,
     pub store: Arc<SqliteStore>,
@@ -925,25 +942,23 @@ fn provision_selected_source_with_workflow_members(
         assert!(native.routes[0].application_parent.is_none());
     }
     // The host explicitly selects the native comms package's five tool
-    // identities for its initial artifact surface. Visibility is not an
-    // operation grant, and the real registration hook checks built tools.
-    let mut surface: Vec<_> = [
-        "send_message",
-        "reply_to_peer",
-        "send_request",
-        "send_response",
-        "peers",
-    ]
-    .into_iter()
-    .map(|name| meerkat_core::ToolIdentity {
-        name: name.into(),
-        provenance: Some(meerkat_core::ToolProvenance {
-            kind: meerkat_core::ToolSourceKind::Comms,
-            source_id: "comms".into(),
-            artifact: None,
-        }),
-    })
-    .collect();
+    // identities for its initial artifact surface, or the ones the row that
+    // opens it names. Visibility is not an operation grant, and the real
+    // registration hook checks built tools.
+    let recorded_comms_tools = RECORDED_COMMS_TOOLS_OF_THIS_HOST
+        .try_with(|recorded| *recorded)
+        .unwrap_or(RECORDED_COMMS_TOOLS);
+    let mut surface: Vec<_> = recorded_comms_tools
+        .iter()
+        .map(|name| meerkat_core::ToolIdentity {
+            name: (*name).into(),
+            provenance: Some(meerkat_core::ToolProvenance {
+                kind: meerkat_core::ToolSourceKind::Comms,
+                source_id: "comms".into(),
+                artifact: None,
+            }),
+        })
+        .collect();
     if probe {
         surface.push(super::acquisition::ContextProbe::definition().identity());
     }

@@ -4468,6 +4468,145 @@ mod tests {
         );
     }
 
+    /// What a revise leaves of one due time: how many occurrences the store
+    /// holds for it, and how many of them this driver delivered.
+    async fn occurrences_and_deliveries_of(
+        service: &ScheduleService,
+        schedule_id: &crate::ScheduleId,
+        due_at_utc: DateTime<Utc>,
+        dispatched: &Mutex<Vec<crate::OccurrenceId>>,
+    ) -> (usize, usize) {
+        let of_the_due_time: Vec<_> = service
+            .list_occurrences(schedule_id)
+            .await
+            .expect("occurrences")
+            .into_iter()
+            .filter(|occurrence| occurrence.due_at_utc == due_at_utc)
+            .map(|occurrence| occurrence.occurrence_id)
+            .collect();
+        let dispatched = dispatched.lock().await;
+        let delivered = of_the_due_time
+            .iter()
+            .filter(|occurrence_id| dispatched.contains(occurrence_id))
+            .count();
+        (of_the_due_time.len(), delivered)
+    }
+
+    /// A revise within a minute of a due time that already fired. The
+    /// revise clears the planning cursor, and the new revision's walk starts
+    /// one minute before now, so it reaches the due time the old revision
+    /// already delivered. That due time is not planned again: it has its one
+    /// occurrence, the old revision's, it was delivered once, and the new
+    /// revision's first occurrence is the due time after it.
+    #[tokio::test]
+    async fn a_revise_plans_no_due_time_the_old_revision_already_fired() {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::default());
+        let service = ScheduleService::new(store.clone());
+        let created = service
+            .create(every_ten_seconds_request())
+            .await
+            .expect("create schedule");
+        let schedule_id = created.schedule_id.clone();
+        let fired_due_utc = due_times_of(&service, &schedule_id).await[0];
+        let delivery = Arc::new(CompletingDelivery::default());
+        let dispatched = Arc::clone(&delivery.dispatched_occurrences);
+        let driver = completing_driver(store.clone(), delivery);
+
+        let tick = driver.tick_once().await.expect("first tick");
+        assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
+        assert_eq!(
+            occurrences_and_deliveries_of(&service, &schedule_id, fired_due_utc, &dispatched).await,
+            (1, 1),
+            "the first due time fired"
+        );
+
+        let revised = service
+            .update(
+                &schedule_id,
+                UpdateScheduleRequest {
+                    target: Some(materialize_on_demand_target("another prompt")),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("revise");
+        assert!(revised.revision > created.revision, "a new revision");
+
+        let tick = driver.tick_once().await.expect("second tick");
+        assert!(tick.refill_faults.is_empty(), "{tick:?}");
+        assert_eq!(
+            occurrences_and_deliveries_of(&service, &schedule_id, fired_due_utc, &dispatched).await,
+            (1, 1),
+            "the due time that fired has its one occurrence and was delivered once"
+        );
+        let planned_by_the_revise: Vec<_> = service
+            .list_occurrences(&schedule_id)
+            .await
+            .expect("occurrences")
+            .into_iter()
+            .filter(|occurrence| occurrence.schedule_revision == revised.revision)
+            .map(|occurrence| occurrence.due_at_utc)
+            .collect();
+        assert_eq!(
+            planned_by_the_revise,
+            [fired_due_utc + Duration::seconds(10)],
+            "the new revision's first occurrence is the due time after the one that fired"
+        );
+    }
+
+    /// The same for a schedule that is due once. Its one due time fired; a
+    /// revise within the minute plans nothing, and nothing is delivered a
+    /// second time.
+    #[tokio::test]
+    async fn a_revise_of_a_once_schedule_that_fired_plans_nothing() {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::default());
+        let service = ScheduleService::new(store.clone());
+        let due_at_utc = DateTime::<Utc>::from_timestamp_millis(
+            (Utc::now() - Duration::seconds(5)).timestamp_millis(),
+        )
+        .expect("a timestamp");
+        let created = service
+            .create(CreateScheduleRequest {
+                name: Some("once".into()),
+                trigger: TriggerSpec::Once { due_at_utc },
+                ..every_ten_seconds_request()
+            })
+            .await
+            .expect("create schedule");
+        let schedule_id = created.schedule_id.clone();
+        let delivery = Arc::new(CompletingDelivery::default());
+        let dispatched = Arc::clone(&delivery.dispatched_occurrences);
+        let driver = completing_driver(store.clone(), delivery);
+
+        let tick = driver.tick_once().await.expect("first tick");
+        assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
+        assert_eq!(
+            occurrences_and_deliveries_of(&service, &schedule_id, due_at_utc, &dispatched).await,
+            (1, 1),
+            "the one due time fired"
+        );
+
+        let revised = service
+            .update(
+                &schedule_id,
+                UpdateScheduleRequest {
+                    target: Some(materialize_on_demand_target("another prompt")),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("revise");
+        assert!(revised.revision > created.revision, "a new revision");
+
+        let tick = driver.tick_once().await.expect("second tick");
+        assert_eq!(
+            occurrences_and_deliveries_of(&service, &schedule_id, due_at_utc, &dispatched).await,
+            (1, 1),
+            "the one due time has its one occurrence and was delivered once: {tick:?}"
+        );
+        assert_eq!(tick.claimed_occurrences, 0, "{tick:?}");
+    }
+
     /// A delivery adapter fault on one claimed occurrence fails the tick only
     /// after the rest of the claimed batch is delivered: the other due
     /// occurrence still fires, and the tick returns the fault.

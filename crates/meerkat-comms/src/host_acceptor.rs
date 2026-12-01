@@ -2131,7 +2131,7 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     async fn bytes_until_close(stream: &mut TcpStream) -> Vec<u8> {
         let mut bytes = Vec::new();
-        tokio::time::timeout(Duration::from_secs(60), stream.read_to_end(&mut bytes))
+        tokio::time::timeout(Duration::from_mins(1), stream.read_to_end(&mut bytes))
             .await
             .expect("the acceptor closes the connection")
             .expect("read until close");
@@ -2141,7 +2141,7 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     async fn wait_for_kept(kept: &mut watch::Receiver<usize>, exactly: usize) {
         tokio::time::timeout(
-            Duration::from_secs(60),
+            Duration::from_mins(1),
             kept.wait_for(|kept_open| *kept_open == exactly),
         )
         .await
@@ -2180,7 +2180,7 @@ mod tests {
             &mut stream,
             TransportCodec::new(crate::transport::MAX_PAYLOAD_SIZE),
         );
-        let ack = match tokio::time::timeout(Duration::from_secs(60), framed.next()).await {
+        let ack = match tokio::time::timeout(Duration::from_mins(1), framed.next()).await {
             Ok(Some(Ok(frame))) => frame.envelope,
             other => panic!("expected ack frame once the row landed, got {other:?}"),
         };
@@ -2283,7 +2283,7 @@ mod tests {
             &mut stream,
             TransportCodec::new(crate::transport::MAX_PAYLOAD_SIZE),
         );
-        let ack = match tokio::time::timeout(Duration::from_secs(60), framed.next()).await {
+        let ack = match tokio::time::timeout(Duration::from_mins(1), framed.next()).await {
             Ok(Some(Ok(frame))) => frame.envelope,
             other => panic!("expected ack frame, got {other:?}"),
         };

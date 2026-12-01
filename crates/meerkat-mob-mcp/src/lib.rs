@@ -33,6 +33,7 @@ mod identity_entry_doors_tests;
 pub mod lineage;
 #[cfg(all(feature = "openai-live", not(target_arch = "wasm32")))]
 pub mod live_delegation;
+mod members_standing;
 mod public_definition;
 mod public_mcp;
 pub mod run_accounting;
@@ -60,6 +61,7 @@ pub use detached_delivery::{
     DetachedCompletionDelivered, DetachedCompletionError, DetachedDeliveryUnavailable,
     DetachedOwnerError, DetachedOwnerHost, detached_completion_notice,
 };
+pub use members_standing::MembersStandingView;
 pub use public_definition::{decode_public_mob_definition, decode_public_profile};
 pub use public_mcp::{
     handle_public_tools_call, public_tool_names, public_tools_list,
@@ -640,10 +642,15 @@ pub const MOB_STANDING_ANSWER_BOUND: std::time::Duration = std::time::Duration::
 /// so that a tool result and a wire answer say the same. The words are the
 /// wire's ([`wire_mob_standing`]); the sentence is for a reader. `idle` is
 /// said only where the observation itself says idle: a quiet running mob
-/// whose evidence was not all read reads `unknown` with each cause. The one
-/// answer that is not the mob's own observation carries `composed`: the
-/// surface that hosts the mob read it together with the mobs its members
-/// own ([`MobMcpState::mob_standing`]).
+/// whose evidence was not all read reads `unknown` with each cause. Two
+/// answers are not the mob's own observation, both given by the surface
+/// that hosts the mob after it read the mobs below it
+/// ([`MobMcpState::mob_standing`]): a composed `idle` or `busy`, which
+/// carries `composed`; and `unknown` with the cause
+/// `owned_mob_members_unread` in place of an own `idle`, when a mob one of
+/// its members created was found and could not be read with it, in the
+/// words the mob's own observation uses while a session of it holds a
+/// member of that mob.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct MobStandingView {
@@ -666,8 +673,9 @@ pub struct MobStandingView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub counts: Option<meerkat_contracts::WireMobStandingCounts>,
     /// Present exactly when the surface composed `standing` (`idle` or
-    /// `busy`) over the mobs the mob's members own, with what the mob's own
-    /// observation said; absent when `standing` is the mob's own answer.
+    /// `busy`) over the mobs below the mob, with what the mob's own
+    /// observation said (`unknown` with the one cause, or `idle`); absent
+    /// beside every other answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub composed: Option<meerkat_contracts::WireMobStandingComposed>,
     /// The same answer as one sentence.
@@ -810,14 +818,15 @@ impl MobStandingWords {
         }
     }
 
-    /// The words of a served mob whose own observation named only the
-    /// members of the mobs its members own, once the surface that hosts
-    /// those mobs read them too ([`MobMcpState::mob_standing`]): `idle` or
-    /// `busy` in place of `unknown`, with no cause. The counts stay the
+    /// The words of a served mob once the surface that hosts it read it
+    /// together with the mobs below it ([`MobMcpState::mob_standing`]):
+    /// `idle` or `busy` over them, with no cause. The counts stay the
     /// mob's own, as its actor counted them, and the answer carries the
     /// mark of a composed answer with the mob's own words in it (its
-    /// standing and its causes), so the two answers are told apart and the
-    /// mob's own is not lost. No other answer carries the mark.
+    /// standing and its causes: `unknown` with the one cause while a
+    /// session of the mob holds a member of a mob below, `idle` when it
+    /// holds none), so the two answers are told apart and the mob's own is
+    /// not lost. No other answer carries the mark.
     fn composed(
         observation: &meerkat_mob::MobIdleObservation,
         composed: composed_standing::ComposedStanding,
@@ -839,28 +848,69 @@ impl MobStandingWords {
         }
     }
 
+    /// The words of a served mob whose own observation reads `idle` while a
+    /// mob that one of its members created was found and the surface could
+    /// not read it together with the mob (it is not loaded, the caller may
+    /// not view it, it stands otherwise than idle or busy, or something
+    /// moved while they were read): `unknown` with the one cause
+    /// `owned_mob_members_unread`, the mob's own counts and no mark. They
+    /// are the words the mob's own observation gives while the session
+    /// that seated a member below still holds it, so the answer is the
+    /// same before and after that session is registered anew.
+    fn created_mobs_unread(observation: &meerkat_mob::MobIdleObservation) -> Self {
+        Self {
+            standing: meerkat_contracts::WireMobStanding::Unknown,
+            causes: vec![meerkat_contracts::WireMobUnknownCause::OwnedMobMembersUnread],
+            ..Self::of_observation(observation)
+        }
+    }
+
     /// The same answer as one sentence.
     fn sentence(&self) -> String {
+        self.sentence_over("")
+    }
+
+    /// [`Self::sentence`], with `scope` after the mobs a composed `idle`
+    /// says it covers: empty for the host's own read, and for an agent's
+    /// tool the words that keep its answer to the mobs its caller may
+    /// read.
+    fn sentence_over(&self, scope: &str) -> String {
         use meerkat_contracts::{WireMobStanding as Word, WireMobUnknownCause as Cause};
         let reason = self.reason.as_ref().map_or(
             "reason not named",
             meerkat_contracts::WireMobStandingReason::as_str,
         );
+        // Under a composed answer: whether the mob's own observation read
+        // `idle` (it holds no member of a mob below) or `unknown`.
+        let own_idle = self
+            .composed
+            .as_ref()
+            .is_some_and(|composed| composed.own_standing == Word::Idle);
         match &self.standing {
+            Word::Busy if own_idle => {
+                "Work is in flight in a mob that a member of this mob created or owns on this \
+                 host. Nothing is in flight in this mob itself: by its own observation it reads \
+                 idle."
+                    .to_string()
+            }
+            Word::Idle if own_idle => format!(
+                "Nothing is in flight in this mob or in the mobs its members created or own on \
+                 this host{scope}: the host read them together, everything it looked at was read \
+                 and held still, and they are idle now. It may be busy again when you next act."
+            ),
             Word::Busy if self.composed.is_some() => {
                 "Work is in flight in a mob that a member of this mob owns on this host. \
                  Nothing was counted in flight in this mob itself: by its own observation it \
                  reads unknown, because it does not read the mobs its members own."
                     .to_string()
             }
-            Word::Idle if self.composed.is_some() => {
-                "Nothing is in flight in this mob or in the mobs its members own on this host: \
-                 the host read them together, everything it looked at was read and held still, \
-                 and they are idle now. By its own observation alone this mob reads unknown, \
-                 because it does not read the mobs its members own. It may be busy again when \
-                 you next act."
-                    .to_string()
-            }
+            Word::Idle if self.composed.is_some() => format!(
+                "Nothing is in flight in this mob or in the mobs its members own on this \
+                 host{scope}: the host read them together, everything it looked at was read and \
+                 held still, and they are idle now. By its own observation alone this mob reads \
+                 unknown, because it does not read the mobs its members own. It may be busy \
+                 again when you next act."
+            ),
             Word::Busy => "Work is in flight or owed in this mob.".to_string(),
             Word::Idle => "Nothing is in flight in this mob, and everything this read looks at \
                            was read and held still: the mob is idle now. It may be busy again \
@@ -921,8 +971,22 @@ impl MobStandingWords {
     }
 
     fn into_view(self) -> MobStandingView {
+        let sentence = self.sentence();
+        self.into_view_saying(sentence)
+    }
+
+    /// [`Self::into_view`] for an agent's mob tool. Its composed `idle`
+    /// covers the mobs below that the tool's caller may view and that are
+    /// loaded, and the sentence says so in the same words whether a mob
+    /// was left out of the read or not.
+    fn into_view_for_agent(self) -> MobStandingView {
+        let sentence = self.sentence_over(" that you may view and that are loaded");
+        self.into_view_saying(sentence)
+    }
+
+    fn into_view_saying(self, sentence: String) -> MobStandingView {
         MobStandingView {
-            sentence: self.sentence(),
+            sentence,
             standing: self.standing,
             reason: self.reason,
             causes: self.causes,
@@ -9851,6 +9915,16 @@ impl MobMcpState {
     ) -> Result<Option<meerkat_mob::MobProvenance>, MobError> {
         self.require_console_owner(ControlScope::List)?;
         self.ensure_restored().await?;
+        self.creation_of_unserved_mob(mob_id).await
+    }
+
+    /// [`Self::unloaded_mob_creation`] over the set as it is, after the
+    /// caller's own owner check: no census is started for it. `Err` is a
+    /// set that stood down.
+    async fn creation_of_unserved_mob(
+        &self,
+        mob_id: &MobId,
+    ) -> Result<Option<meerkat_mob::MobProvenance>, MobError> {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = mob_id;
@@ -14038,6 +14112,39 @@ impl MobMcpState {
         Ok(self.mob_idle_observation_served(mob_id).await?.0)
     }
 
+    /// What the set's records say of the mob `mob_id` without an actor's
+    /// answer. `None` for a mob that is served: its actor is asked. Besides
+    /// the set the id is in, two things a record already holds are read: a
+    /// record's stop for a mob that is not loaded, and the kept record of a
+    /// destroy this state ran, when no live record names the id
+    /// ([`MobMcpState::mob_destroyed_here`]'s read). Nothing is opened or
+    /// loaded for either, and both are read only by a caller that passed
+    /// the owner check.
+    fn unserved_mob_idle(
+        hosted: &hosted_set::HostedStores,
+        mob_id: &MobId,
+        complete: bool,
+    ) -> Option<HostedMobIdle> {
+        match hosted.hosted(mob_id) {
+            hosted_set::Hosted::Managed(_) => None,
+            hosted_set::Hosted::Unloading => Some(HostedMobIdle::Unloading),
+            hosted_set::Hosted::Held(_) => Some(HostedMobIdle::Held),
+            hosted_set::Hosted::Quarantined(_) => Some(HostedMobIdle::Quarantined),
+            hosted_set::Hosted::Dormant if hosted.stopped_unloaded(mob_id) => {
+                Some(HostedMobIdle::DormantStopped)
+            }
+            hosted_set::Hosted::Dormant => Some(HostedMobIdle::Dormant),
+            hosted_set::Hosted::Loading => Some(HostedMobIdle::Loading),
+            hosted_set::Hosted::Absent if !complete => Some(HostedMobIdle::SetIncomplete),
+            hosted_set::Hosted::Absent
+                if hosted.destroyed_here(mob_id) && !hosted.knows(mob_id) =>
+            {
+                Some(HostedMobIdle::Destroyed)
+            }
+            hosted_set::Hosted::Absent => Some(HostedMobIdle::Absent),
+        }
+    }
+
     /// [`Self::mob_idle_observation_asked`], with a watch of the actor that
     /// answered when the answer is that actor's observation
     /// ([`HostedMobIdle::Observed`]), and `None` beside every other answer.
@@ -14048,38 +14155,7 @@ impl MobMcpState {
         &self,
         mob_id: &MobId,
     ) -> Result<(HostedMobIdleAsked, Option<meerkat_mob::MobActorTaskWatch>), MobError> {
-        // What the set's records say without an actor's answer. `None` for
-        // a mob that is served: its actor is asked. Besides the set the id
-        // is in, two things a record already holds are read: a record's
-        // stop for a mob that is not loaded, and the kept record of a
-        // destroy this state ran, when no live record names the id
-        // ([`MobMcpState::mob_destroyed_here`]'s read). Nothing is opened
-        // or loaded for either, and both are read only by a caller that
-        // passed the owner check below.
-        fn of_the_record(
-            hosted: &hosted_set::HostedStores,
-            mob_id: &MobId,
-            complete: bool,
-        ) -> Option<HostedMobIdle> {
-            match hosted.hosted(mob_id) {
-                hosted_set::Hosted::Managed(_) => None,
-                hosted_set::Hosted::Unloading => Some(HostedMobIdle::Unloading),
-                hosted_set::Hosted::Held(_) => Some(HostedMobIdle::Held),
-                hosted_set::Hosted::Quarantined(_) => Some(HostedMobIdle::Quarantined),
-                hosted_set::Hosted::Dormant if hosted.stopped_unloaded(mob_id) => {
-                    Some(HostedMobIdle::DormantStopped)
-                }
-                hosted_set::Hosted::Dormant => Some(HostedMobIdle::Dormant),
-                hosted_set::Hosted::Loading => Some(HostedMobIdle::Loading),
-                hosted_set::Hosted::Absent if !complete => Some(HostedMobIdle::SetIncomplete),
-                hosted_set::Hosted::Absent
-                    if hosted.destroyed_here(mob_id) && !hosted.knows(mob_id) =>
-                {
-                    Some(HostedMobIdle::Destroyed)
-                }
-                hosted_set::Hosted::Absent => Some(HostedMobIdle::Absent),
-            }
-        }
+        let of_the_record = Self::unserved_mob_idle;
         self.require_console_owner(ControlScope::List)?;
         let _admission = self.admit("mob idle observation")?;
         // One read of the set. Nothing is applied to a record, and the
@@ -14159,26 +14235,39 @@ impl MobMcpState {
     /// the read's own refusals stay errors: the owner check, and a set
     /// that stood down, which refuses every read.
     ///
-    /// One answer is composed here and nowhere below: a mob whose own
+    /// One answer is composed here and nowhere below. A mob is read
+    /// together with the mobs below it (the mobs its members own, and the
+    /// mobs this state knows that its members created, by each mob's
+    /// creation record), which this state hosts and can ask, when its own
     /// observation is `unknown` with the one cause
-    /// `owned_mob_members_unread` (a member of it owns a mob with seated
-    /// members, which the mob's actor cannot read) is read together with
-    /// the mobs its members own, which this state serves and can ask. An
-    /// answer is composed only when every one of those mobs was read, each
-    /// stands idle, busy or `unknown` with that one cause, and their
-    /// members account for exactly the operations the mob did not match:
-    /// then it answers `busy` when one of them is busy, and `idle` when
-    /// none is and nothing moved while they were read. Otherwise it
-    /// answers `unknown` with the cause, as the mob's actor did, whatever
-    /// the other mobs are doing: a mob that is not loaded, or stands
-    /// stopped, closed, finished or unknown by another cause, or an
-    /// operation no owned mob accounts for, composes nothing, `busy`
-    /// included. The counts stay the mob's own. [`Self::mob_idle_observation`]
-    /// and a handle's [`MobStandingView::ask`] give the mob's own answer,
+    /// `owned_mob_members_unread` (a session of it holds a seated member
+    /// of another mob, which the mob's actor cannot read), or `idle` with
+    /// a mob found below it (that operation lasts only as long as the
+    /// session's registration: after an unload and load of the mob, or a
+    /// restart, its actor reads `idle` whatever the mob its member created
+    /// is doing). An answer is composed only when every one of those mobs
+    /// was read, each stands idle, busy or `unknown` with that one cause,
+    /// and their members account for exactly the operations the mob did
+    /// not match: then it answers `busy` when one of them is busy, and
+    /// `idle` when none is and nothing moved while they were read, with
+    /// the mark and the mob's own words in it. Otherwise it answers
+    /// `unknown` with the cause and no mark, whatever the other mobs are
+    /// doing: a mob below that is not loaded (nothing is loaded to answer),
+    /// or stands stopped, closed, finished or unknown by another cause, or
+    /// an operation no mob below accounts for, composes nothing, `busy`
+    /// included. Those are the mob's own words where its actor named the
+    /// cause, and the same words given here where its actor read `idle`
+    /// and a mob was found below it; a mob with no mob below it answers
+    /// its own bare `idle`. The counts stay the mob's own.
+    /// [`Self::mob_idle_observation`] and a
+    /// handle's [`MobStandingView::ask`] give the mob's own answer,
     /// uncomposed. All the reads of one answer share the one bound. The
     /// agent tool that carries a mob's standing (`mob_list_members` with
     /// `include_standing`) gives this answer too, by the same rule through
-    /// the same path, as far as its caller may view the mobs below itself.
+    /// the same path, over the mobs below that its caller may view itself:
+    /// a mob below that the caller may not view is left out of its read
+    /// as if it were absent, so the tool's answer does not move with such
+    /// a mob, not even with whether one exists.
     pub async fn mob_standing(
         &self,
         mob_id: &MobId,

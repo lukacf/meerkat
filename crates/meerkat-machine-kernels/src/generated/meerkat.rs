@@ -14940,10 +14940,6 @@ pub struct State {
     pub live_close_observation_sequence_by_channel: std::collections::BTreeMap<String, u64>,
     pub live_close_status_by_channel: std::collections::BTreeMap<String, LiveClosePublicStatus>,
     pub live_close_settlement_deferred_channels: std::collections::BTreeSet<String>,
-    pub live_close_replay_running_channels: std::collections::BTreeSet<String>,
-    pub live_close_replay_outcome_by_channel:
-        std::collections::BTreeMap<String, LiveCloseReplayOutcome>,
-    pub live_close_replay_subject_channel: Option<String>,
     pub live_command_result_sequence: u64,
     pub live_command_acceptance_sequence_by_channel: std::collections::BTreeMap<String, u64>,
     pub live_command_kind_by_channel: std::collections::BTreeMap<String, LiveCommandPublicKind>,
@@ -15093,6 +15089,10 @@ pub struct State {
     pub compaction_requested: bool,
     pub staged_rollback_ended_run: Option<RunId>,
     pub staged_rollback_ended_inputs: std::collections::BTreeSet<String>,
+    pub live_close_replay_running_channels: std::collections::BTreeSet<String>,
+    pub live_close_replay_outcome_by_channel:
+        std::collections::BTreeMap<String, LiveCloseReplayOutcome>,
+    pub live_close_replay_subject_channel: Option<String>,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -16277,18 +16277,6 @@ impl std::fmt::Debug for State {
                 &self.live_close_settlement_deferred_channels,
             )
             .field(
-                "live_close_replay_running_channels",
-                &self.live_close_replay_running_channels,
-            )
-            .field(
-                "live_close_replay_outcome_by_channel",
-                &self.live_close_replay_outcome_by_channel,
-            )
-            .field(
-                "live_close_replay_subject_channel",
-                &self.live_close_replay_subject_channel,
-            )
-            .field(
                 "live_command_result_sequence",
                 &self.live_command_result_sequence,
             )
@@ -16734,6 +16722,18 @@ impl std::fmt::Debug for State {
             .field(
                 "staged_rollback_ended_inputs",
                 &self.staged_rollback_ended_inputs,
+            )
+            .field(
+                "live_close_replay_running_channels",
+                &self.live_close_replay_running_channels,
+            )
+            .field(
+                "live_close_replay_outcome_by_channel",
+                &self.live_close_replay_outcome_by_channel,
+            )
+            .field(
+                "live_close_replay_subject_channel",
+                &self.live_close_replay_subject_channel,
             )
             .finish()
     }
@@ -27553,9 +27553,6 @@ pub fn initial_state() -> State {
         live_close_observation_sequence_by_channel: Default::default(),
         live_close_status_by_channel: Default::default(),
         live_close_settlement_deferred_channels: Default::default(),
-        live_close_replay_running_channels: Default::default(),
-        live_close_replay_outcome_by_channel: Default::default(),
-        live_close_replay_subject_channel: None,
         live_command_result_sequence: 0,
         live_command_acceptance_sequence_by_channel: Default::default(),
         live_command_kind_by_channel: Default::default(),
@@ -27691,5 +27688,8 @@ pub fn initial_state() -> State {
         compaction_requested: false,
         staged_rollback_ended_run: None,
         staged_rollback_ended_inputs: Default::default(),
+        live_close_replay_running_channels: Default::default(),
+        live_close_replay_outcome_by_channel: Default::default(),
+        live_close_replay_subject_channel: None,
     }
 }

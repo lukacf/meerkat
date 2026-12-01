@@ -1295,6 +1295,182 @@ async fn a_member_of_another_mob_seated_under_a_members_session_is_unknown() {
     assert_eq!(ended.unread.owned_mob_members_unread, 0, "{ended:?}");
 }
 
+/// THE MOB'S OWN ADMISSION, THE MEMBERS ITS MEMBERS SEAT LEFT OUT. The
+/// observation has a second word for a caller that may not be told of the
+/// mobs below this one (`standing_without_seated_members`). A member of
+/// another mob is being seated under a member's session, is seated, and is
+/// being retired: the mob's standing answers busy, then unknown with
+/// `owned_mob_members_unread`, then busy again; the second word answers
+/// idle through all three, as it does with no such member at all. Work
+/// of the session's own (an operation of another kind) is busy in both
+/// words, also while a member is being seated beside it.
+#[tokio::test]
+async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase() {
+    use meerkat_core::ops::OperationId;
+    use meerkat_core::ops_lifecycle::{
+        OperationKind, OperationSource, OperationSpec, OpsLifecycleRegistry,
+    };
+
+    let _serial = lock_real_comms_tests();
+    let scene = Scene::two_wired_members("seats").await;
+    let at_rest = scene.observed_idle().await;
+    assert_eq!(
+        at_rest.standing_without_seated_members(),
+        MobStanding::Idle,
+        "{at_rest:?}"
+    );
+    let registry = scene
+        .service
+        .runtime_adapter
+        .ops_lifecycle_registry(&scene.first_session)
+        .await
+        .expect("the first member's operations registry");
+    let member_spec = |operation_id: &OperationId| {
+        let other_mobs_member = SessionId::new();
+        OperationSpec {
+            id: operation_id.clone(),
+            kind: OperationKind::MobMemberChild,
+            owner_session_id: scene.first_session.clone(),
+            display_name: "a member of another mob".to_string(),
+            source_label: "idle-scan-row".to_string(),
+            operation_source: Some(OperationSource::session_child(other_mobs_member.clone())),
+            child_session_id: Some(other_mobs_member),
+            expect_peer_channel: false,
+        }
+    };
+    let words = |observed: &MobIdleObservation| {
+        format!(
+            "standing {} without seated members {}",
+            observed.standing().as_str(),
+            observed.standing_without_seated_members().as_str()
+        )
+    };
+
+    // Being seated.
+    let member = OperationId::new();
+    registry
+        .register_operation(member_spec(&member))
+        .expect("register the other mob's member");
+    let seating = scene
+        .observed_when("busy by a member being seated", |observed| {
+            observed.accounted.member_work == 1
+        })
+        .await;
+    eprintln!("ROW a member being seated: {}", words(&seating));
+    assert_eq!(seating.standing(), MobStanding::Busy, "{seating:?}");
+    assert_eq!(seating.accounted.member_work_seating_only, 1, "{seating:?}");
+    assert_eq!(
+        seating.standing_without_seated_members(),
+        MobStanding::Idle,
+        "{seating:?}"
+    );
+
+    // Seated.
+    registry
+        .provisioning_succeeded(&member)
+        .expect("the other mob's member is seated");
+    let seated = scene
+        .observed_when("unknown by a seated member", |observed| {
+            observed.unread.owned_mob_members_unread == 1 && observed.accounted.is_none()
+        })
+        .await;
+    eprintln!("ROW the member seated: {}", words(&seated));
+    assert_eq!(
+        causes_of(&seated),
+        [MobUnknownCause::OwnedMobMembersUnread],
+        "{seated:?}"
+    );
+    assert_eq!(
+        seated.standing_without_seated_members(),
+        MobStanding::Idle,
+        "{seated:?}"
+    );
+
+    // An operation of the session's own beside a second member being
+    // seated: busy in both words.
+    let own_operation = OperationId::new();
+    registry
+        .register_operation(OperationSpec {
+            id: own_operation.clone(),
+            kind: OperationKind::BackgroundToolOp,
+            owner_session_id: scene.first_session.clone(),
+            display_name: "the session's own operation".to_string(),
+            source_label: "idle-scan-row".to_string(),
+            operation_source: None,
+            child_session_id: None,
+            expect_peer_channel: false,
+        })
+        .expect("register the session's own operation");
+    let second_member = OperationId::new();
+    registry
+        .register_operation(member_spec(&second_member))
+        .expect("register a second member");
+    let own_work = scene
+        .observed_when("busy by the session's own operation", |observed| {
+            observed.accounted.member_work == 1
+        })
+        .await;
+    eprintln!(
+        "ROW its own operation beside a member being seated: {}",
+        words(&own_work)
+    );
+    assert_eq!(
+        own_work.accounted.member_work_seating_only, 0,
+        "{own_work:?}"
+    );
+    assert_eq!(own_work.standing(), MobStanding::Busy, "{own_work:?}");
+    assert_eq!(
+        own_work.standing_without_seated_members(),
+        MobStanding::Busy,
+        "{own_work:?}"
+    );
+    registry
+        .provisioning_succeeded(&own_operation)
+        .expect("the session's own operation runs");
+    registry
+        .fail_operation(&own_operation, "the row ends it".to_string())
+        .expect("the session's own operation ends");
+    registry
+        .provisioning_succeeded(&second_member)
+        .expect("the second member is seated");
+
+    // Being retired.
+    registry
+        .request_retire(&member)
+        .expect("the other mob's member retires");
+    let retiring = scene
+        .observed_when("busy by a member being retired", |observed| {
+            observed.accounted.member_work == 1
+        })
+        .await;
+    eprintln!("ROW a member being retired: {}", words(&retiring));
+    assert_eq!(retiring.standing(), MobStanding::Busy, "{retiring:?}");
+    assert_eq!(
+        retiring.accounted.member_work_seating_only, 1,
+        "{retiring:?}"
+    );
+    assert_eq!(
+        retiring.standing_without_seated_members(),
+        MobStanding::Idle,
+        "{retiring:?}"
+    );
+    registry
+        .mark_retired(&member)
+        .expect("the other mob's member has retired");
+    registry
+        .request_retire(&second_member)
+        .expect("the second member retires");
+    registry
+        .mark_retired(&second_member)
+        .expect("the second member has retired");
+    let ended = scene.observed_idle().await;
+    assert_eq!(
+        ended.standing_without_seated_members(),
+        MobStanding::Idle,
+        "{ended:?}"
+    );
+}
+
 /// A SEATED MEMBER WHOSE OPERATION ENDED BEHIND THE MOB'S BACK. The mob
 /// holds the member as seated; the registry of the session that owns the
 /// member's operation no longer holds it as running or in flight: unknown

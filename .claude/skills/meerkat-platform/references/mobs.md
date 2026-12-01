@@ -317,16 +317,26 @@ so on). It says `idle` only when every piece of evidence the observation
 reads was read, found nothing and held still; a quiet mob it could not read
 to the end is `unknown` with the causes that stand. A mob whose member owns a
 mob with members reads `unknown` with `owned_mob_members_unread` by itself;
-the host that serves both reads them together and answers `idle` (all
-quiet, and nothing moved while they were read) or `busy` (one of them
-working) in its place, with `composed` holding
+the host reads the mob together with the mobs its members own or created
+and answers `idle` (all quiet, and nothing moved while they were read) or
+`busy` (one of them working) over all of them, with `composed` holding
 the mob's own answer and `counts` still the mob's own; a composed answer has
 no `causes` of its own. It composes only when it read every mob below and
 their members account for exactly what the mob did not match; otherwise the
-answer stays the mob's own. After the mob was unloaded and loaded again, or
-the host restarted, its own observation no longer names those members and
-can read `idle` while they are seated: that answer is the mob's own, without
-`composed`, and says nothing of the mobs below.
+answer is `unknown` with that cause and no `composed`. The mobs below are
+found also after the mob was unloaded and loaded again, or the host
+restarted (its own observation then reads `idle`): every mob records the
+session that created it, read without loading the mob. A mob below that is
+not loaded is not called quiet, so the answer stays `unknown` with the cause
+until it is loaded again or destroyed; a mob that reads `idle` with no mob
+found below it answers a plain `idle`. The `standing` of `mob_list_members`
+is the same read as far as its caller's view goes: a mob below that the
+caller does not manage, whose host keeps a member from the caller's member
+tools, or that is not loaded is left out as if it were absent, and every
+such `standing` carries `covers`, which says so. A host that shows a caller
+only some members of a mob asks `MobMcpState::members_standing(mob_id,
+members)` instead: `busy`, `idle` or `unknown` from those members' own
+sessions alone.
 `MobMcpState::mob_inventory` reads the managed, held and quarantined
 mobs in one read (each id in exactly one), and `quarantined_mobs` and
 `held_child_mobs` fail rather than answer empty when the restore fails. A

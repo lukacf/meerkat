@@ -3748,14 +3748,18 @@ class MeerkatClient:
         the server's bound answers ``"unknown"`` with the cause
         ``"observation_timed_out"``. While a member of the mob owns a mob
         with members of its own, the mob by itself answers ``"unknown"``
-        with the cause ``"owned_mob_members_unread"``; a host that serves
-        those mobs too reads them together and, when it could read them
-        all, answers ``"idle"`` when they are all quiet and nothing moved
-        while they were read, or ``"busy"`` when one of them is working.
-        Such an answer carries ``composed``,
+        with the cause ``"owned_mob_members_unread"``; the host reads the
+        mob together with the mobs its members own or created and, when
+        it could read them all, answers ``"idle"`` when they are all
+        quiet and nothing moved while they were read, or ``"busy"`` when
+        one of them is working. Such an answer carries ``composed``,
         with what the mob said by itself (``own_standing``,
-        ``own_causes``), and its ``counts`` are still the mob's own; an
-        answer without ``composed`` is the mob's own. Read the causes of
+        ``own_causes``), and its ``counts`` are still the mob's own. An
+        answer without ``composed`` is the mob's own, with one
+        exception: ``"unknown"`` with ``"owned_mob_members_unread"`` is
+        also the host's word when the mob by itself reads idle and a
+        mob one of its members created could not be read with it (it is
+        not loaded, for one). Read the causes of
         an answer from its own ``causes``: a composed answer has none,
         and ``composed["own_causes"]`` are what the mob said by itself,
         not a reason why the answer is unknown. The three vocabularies

@@ -4618,23 +4618,6 @@ macro_rules! meerkat_catalog_machine_dsl {
             // was deferred past a running member turn; cleared when the
             // owner settles the playback row at the turn boundary.
             live_close_settlement_deferred_channels: Set<String>,
-            // Channels whose close detached a replay of deferred rows that
-            // has not ended yet. A channel enters while it is still bound,
-            // before its close is recorded, and leaves when the replay's
-            // owner reports the end, once.
-            live_close_replay_running_channels: Set<String>,
-            // How the replay of a channel's close ended, kept with its
-            // channel: written by the end of a replay whose channel is gone
-            // (closed, or its open abandoned), never by the end of a replay
-            // whose close was not recorded. A channel id is never bound
-            // again once it is gone, so an entry is written once and no later
-            // channel's replay touches it.
-            live_close_replay_outcome_by_channel: Map<String, Enum<LiveCloseReplayOutcome>>,
-            // The channel admitted last: the one whose close a read of the
-            // outcome speaks of. An earlier channel's outcome stays with
-            // that channel and is not what is read after a later open,
-            // whenever its replay ends.
-            live_close_replay_subject_channel: Option<String>,
             live_command_result_sequence: u64,
             live_command_acceptance_sequence_by_channel: Map<String, u64>,
             live_command_kind_by_channel: Map<String, Enum<LiveCommandPublicKind>>,
@@ -5011,6 +4994,31 @@ macro_rules! meerkat_catalog_machine_dsl {
             // earlier batch can come.
             staged_rollback_ended_run: Option<RunId>,
             staged_rollback_ended_inputs: Set<String>,
+
+            // The replay a live channel's close detaches (the live channel
+            // facts above hold the close itself). These three are declared
+            // last: the published kernel state is a struct with public
+            // fields, and a field declared after every field an earlier
+            // release published leaves that release's fields a prefix of
+            // this one's.
+            //
+            // Channels whose close detached a replay of deferred rows that
+            // has not ended yet. A channel enters while it is still bound,
+            // before its close is recorded, and leaves when the replay's
+            // owner reports the end, once.
+            live_close_replay_running_channels: Set<String>,
+            // How the replay of a channel's close ended, kept with its
+            // channel: written by the end of a replay whose channel is gone
+            // (closed, or its open abandoned), never by the end of a replay
+            // whose close was not recorded. A channel id is never bound
+            // again once it is gone, so an entry is written once and no later
+            // channel's replay touches it.
+            live_close_replay_outcome_by_channel: Map<String, Enum<LiveCloseReplayOutcome>>,
+            // The channel admitted last: the one whose close a read of the
+            // outcome speaks of. An earlier channel's outcome stays with
+            // that channel and is not what is read after a later open,
+            // whenever its replay ends.
+            live_close_replay_subject_channel: Option<String>,
         }
 
         init(Initializing) {

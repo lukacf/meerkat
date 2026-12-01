@@ -20,53 +20,112 @@
 //! when its caller could read that mob with its own tools: it manages the
 //! mob, and the mob's host hides none of its members from the caller. That
 //! is asked of every mob of a read before each observation of it, in the
-//! first round and again in the second. One mob the caller may not view
-//! ends the read, and the answer is the asked mob's own, the same words and
-//! counts whatever the mobs below are doing.
+//! first round and again in the second.
 //!
-//! THE RULE. When a mob's own answer is `unknown` and its ONLY cause is
-//! `owned_mob_members_unread`, an answer is composed only over a tree the
-//! read COVERS: every mob below it (a mob one of its members owns, or a mob
-//! a member of such a mob owns, and so on) was read, its observation and
-//! its roster; each of them stands idle, busy, or `unknown` with that one
-//! cause, by its own observation; and for every mob of the tree that
-//! stands `unknown` with that cause, the members of the mobs its members
-//! own account for EXACTLY the operations its observation did not match.
-//! Over a covered tree:
+//! AN AGENT'S ANSWER NEVER MOVES WITH A MOB ITS CALLER MAY NOT VIEW, not
+//! even with whether one exists. A mob below that the caller may not view
+//! (or that this state does not serve now, so that its view cannot be
+//! asked) is LEFT OUT of the read as if it were absent: it is not observed,
+//! nothing is looked for below it, and it is no part of the tree. A mob
+//! with such a mob below it is read by its own admission with the members
+//! seated in the left-out mobs left out
+//! ([`meerkat_mob::MobIdleObservation::without_seated_members`]): a member
+//! it is seating or retiring is not counted as its work, and its unmatched
+//! member operations are only those that name a member of a mob below that
+//! was read. So a caller that may view none of the mobs below reads the
+//! mob's own word, the same bytes with no mob below, with one and with
+//! several, and while a member below is being seated, is seated or is
+//! being retired; a caller that may view all of them reads the answer of
+//! `mob/standing`; and a caller that may view some reads the composition
+//! over those, the same bytes with and without the others. For that the
+//! tool also looks below a mob whose own word shows a seated member in any
+//! way (busy by a seating in flight, or the cause beside another one),
+//! which the console owner's read has no need to; where every mob found
+//! there is the caller's to view, that mob is read as the console owner's
+//! read reads it. A caller that may not view the mob it asked about is
+//! given that mob's own admission with every seated member left out, and
+//! nothing is looked for below.
+//!
+//! Three things of a left-out mob can still show. `unstable`: an
+//! observation answers it when what it read moved in every one of its
+//! attempts; it names nothing and any member's activity can cause it. A
+//! seating in flight: the runtime counts the members a session is seating
+//! or retiring and does not say for which mob, so under a mob that has a
+//! left-out mob below, a seating into a mob the caller may view is left
+//! out too until that member is seated. And an operation that nothing
+//! accounts for is left out beside a left-out mob, where without that mob
+//! it would keep the answer `unknown`.
+//!
+//! THE RULE. A mob is read together with the mobs below it when its own
+//! answer is `unknown` and its ONLY cause is `owned_mob_members_unread`,
+//! or when its own answer is `idle` (the operation that makes its actor
+//! name the cause lasts only as long as the registration of the session
+//! that seated the member: once that session was registered anew, by an
+//! unload and load of the mob or a restart, the actor reads `idle`
+//! whatever the mob its member created is doing). An answer is composed
+//! only over a tree the read COVERS: every mob below it (a mob one of its
+//! members owns or created, or a mob a member of such a mob owns or
+//! created, and so on) was read, its observation and its roster; each of
+//! them stands idle, busy, or `unknown` with that one cause, by its own
+//! observation; and for every mob of the tree that stands `unknown` with
+//! that cause, the members of the mobs found below it account for EXACTLY
+//! the operations its observation did not match. Over a covered tree:
 //!
 //! - the composed answer is `busy` when a mob below is busy;
 //! - it is `idle` when no mob is busy and nothing moved while the mobs were
 //!   read.
 //!
-//! In every other case the mob's own answer is given unchanged: `unknown`
-//! with the cause. A tree that is not covered composes nothing, `busy`
-//! included: a mob below that stands stopped, closed, finished or `unknown`
-//! by another cause, a mob that was not read, or one operation that nothing
-//! accounts for, keeps the answer as the mob's actor gave it, whatever the
-//! other mobs below are doing.
+//! A composed answer carries the mark with the mob's own words in it:
+//! `unknown` with the cause, or `idle`.
 //!
-//! The inputs are typed reads, and nothing is kept: each mob's own
-//! observation, each mob's roster, the owner session a mob records, and the
-//! runtime's read of a member session (the read the mob's own scan makes).
-//! Nothing here decides what a mob's observation means: a mob stands idle,
-//! busy or unknown as its actor said.
+//! In every other case nothing is composed, `busy` included: a mob below
+//! that stands stopped, closed or `unknown` by another cause, a mob that
+//! was not read (it is not loaded), or one operation that nothing accounts
+//! for. The answer is then
+//! `unknown` with the cause and no mark, whatever the other mobs below are
+//! doing: the mob's own answer unchanged where its actor named the cause,
+//! and the same words given here where its actor read `idle` and a mob
+//! was found below it. The two cannot be told apart, and need not be: the
+//! same mobs in the same state answer the same before and after the
+//! seating session was registered anew. A mob that reads `idle` with no
+//! mob found below it answers for itself: a bare `idle`.
 //!
-//! WHICH MOBS ARE READ. A mob is owned by a member when the session the mob
-//! records as its owner is the session of a member on the roster. Only mobs
-//! this state serves are found that way. A mob that is not loaded, or is
-//! served by another host, is not read: if one of its members is seated
-//! under a session of the mob that is asked about, that operation is
-//! accounted for by nothing and the answer stays `unknown`. The read loads
-//! no mob.
+//! The inputs are typed reads, and nothing is kept here: each mob's own
+//! observation, each mob's roster, the owner session a mob records, a
+//! mob's creation record, and the runtime's read of a member session (the
+//! read the mob's own scan makes). Nothing here decides what a mob's
+//! observation means: a mob stands idle, busy or unknown as its actor
+//! said.
 //!
-//! WHERE THE COMPOSITION ENDS. It starts from the cause, and the cause is a
-//! fact of the seating: the owning member's session holds the member of
-//! the other mob from its seating until that member ends or until the
-//! session is registered anew (the mob unloaded and loaded again, a
-//! restart). After that the mob's own observation can read `idle` while
-//! the member is still seated in its own mob. Nothing is composed then:
-//! the answer is the mob's own word, without the mark, and it says nothing
-//! of the mobs the mob's members own.
+//! WHICH MOBS ARE BELOW A MOB ([`MobMcpState::mobs_below`]). Two facts say
+//! it. A served mob records its owner: it is below when that session is
+//! the session of a member on the roster, and that fact alone speaks for
+//! it. And every mob records, once, at its creation, who created it: a mob
+//! this state knows that has no owner fact to read (it is not loaded, is
+//! being loaded or is held) is below when the session its creation record
+//! names is the session of a member on the roster. The first fact
+//! is the mob's own, read from its handle; the second is durable and is
+//! read without loading the mob (from what the set's record keeps, or by
+//! one open of a dormant store, which builds no actor and restores no
+//! member). A mob that is below and not loaded is not read: nothing is
+//! loaded to answer, a mob that is not loaded is not called quiet, and
+//! the answer stays `unknown`. A mob below that was read and has finished
+//! (completed or destroyed) takes no more work and holds none: it is left
+//! out of the tree, so a mob whose only mobs below have finished answers
+//! for itself. Nothing is looked for below a finished mob either: its
+//! members have ended, and a mob one of them created has no creator on a
+//! roster any more. A mob that reads `unknown` with the cause while a
+//! finished mob's members still stand under one of its sessions keeps that
+//! answer: nothing accounts for those operations. Three limits: a mob this
+//! state holds no
+//! record of (another host serves it, or this host has not read its
+//! stores yet) is not found; a mob whose creation record names no session
+//! (a host's own create, a creator that was ambiguous, a store from
+//! before the record existed) or cannot be read is below no mob and
+//! changes no other mob's answer; and a member that a session seated in a
+//! mob it neither owns nor created is tied to that session only by its
+//! operation, so after the session was registered anew that mob is not
+//! found from it.
 //!
 //! EXACT ACCOUNTING, BY IDENTITY. The observation carries the number of
 //! member operations it did not match. The surface reads the member
@@ -113,9 +172,9 @@
 //! was read is a witness whatever the asked mob's second observation says,
 //! and the read answers `busy`.
 //!
-//! A mob met twice in one read (its owner session is on two rosters of the
-//! tree, or the ownership runs in a circle) ends the read with the mob's
-//! own answer.
+//! A mob met twice in one read (sessions on two rosters of the tree own or
+//! created it, or the ownership runs in a circle) ends the read with
+//! nothing composed.
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -125,8 +184,8 @@ use meerkat_core::ops_lifecycle::OperationSource;
 use meerkat_core::service::SessionServiceCommsExt as _;
 use meerkat_core::types::SessionId;
 use meerkat_mob::{
-    CommandAuthority, MobActorTaskWatch, MobError, MobHandle, MobId, MobIdleObservation,
-    MobMachineStateChanges, MobStanding, MobUnknownCause,
+    CommandAuthority, ControlScope, MobActorTaskWatch, MobError, MobHandle, MobId,
+    MobIdleObservation, MobMachineStateChanges, MobProvenance, MobStanding, MobUnknownCause,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -186,12 +245,13 @@ fn own_reading(observation: &MobIdleObservation) -> OwnReading {
 }
 
 /// One mob of the tree, as the two rounds read it. The first entry of a
-/// tree is the mob that was asked about; every other entry is a mob that a
-/// member of an earlier entry owns.
+/// tree is the mob that was asked about; every other entry is a mob found
+/// below an earlier entry.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct TreeMob {
-    /// The session the mob records as its owner. `None` for the mob that
-    /// was asked about: whose it is plays no part.
+    /// The session of an earlier entry's roster that the mob was found by:
+    /// the owner it records, or the creator its creation record names.
+    /// `None` for the mob that was asked about: whose it is plays no part.
     owner: Option<SessionId>,
     /// The mob's own observation in the first round. `None` when its actor
     /// gave none (the mob is not served, or its actor refused the read).
@@ -209,43 +269,82 @@ struct TreeMob {
     /// member session was read both times and is equal, and the mob machine
     /// published no state.
     held_still: bool,
+    /// An agent's read found a mob below this one that its caller may not
+    /// view, and left it out. The mob is then read with the members seated
+    /// in the left-out mobs left out ([`leave_out_hidden`]).
+    hidden_below: bool,
+}
+
+/// The operations standing under the sessions of `mob` that name a member
+/// of a mob of `tree` found below it: a session that is no member of `mob`
+/// itself and is on the roster of a mob that a session of `roster` (the
+/// roster of `mob`) owns or created.
+fn accounted_below(tree: &[TreeMob], mob: &TreeMob, roster: &BTreeSet<SessionId>) -> usize {
+    let owned_members: BTreeSet<&SessionId> = tree
+        .iter()
+        .filter(|other| {
+            other
+                .owner
+                .as_ref()
+                .is_some_and(|owner| roster.contains(owner))
+        })
+        .filter_map(|other| other.roster.as_ref())
+        .flatten()
+        .collect();
+    mob.standing
+        .iter()
+        .flatten()
+        .filter(|child| !roster.contains(*child) && owned_members.contains(*child))
+        .count()
+}
+
+/// The tree as the caller of an agent's tool is given it. Every mob that a
+/// mob was left out below ([`TreeMob::hidden_below`]) reads, in both
+/// rounds, as its own admission with the members seated in the left-out
+/// mobs left out: its unmatched member operations are the ones that name a
+/// member of a mob below that was read (none, when its roster or its member
+/// sessions were not read), and a member it is seating or retiring is not
+/// counted as its work. A tree no mob was left out of is unchanged.
+fn leave_out_hidden(tree: &mut [TreeMob]) {
+    let kept: Vec<Option<usize>> = tree
+        .iter()
+        .map(|mob| {
+            mob.hidden_below.then(|| {
+                mob.roster
+                    .as_ref()
+                    .map_or(0, |roster| accounted_below(tree, mob, roster))
+            })
+        })
+        .collect();
+    for (mob, kept) in tree.iter_mut().zip(kept) {
+        if let Some(kept) = kept {
+            mob.first = mob.first.map(|read| read.without_seated_members(kept));
+            mob.second = mob.second.map(|read| read.without_seated_members(kept));
+        }
+    }
 }
 
 /// Whether the first round covers the tree: every mob of it was observed
-/// and its roster read, the mob that was asked about reads `unknown` with
-/// only the owned members unread, every mob below it reads idle, busy or
-/// `unknown` with only that cause, and for each mob that reads `unknown`
-/// the members of the mobs its members own account for exactly the
-/// operations it did not match. Nothing is composed over a tree that is
-/// not covered.
+/// and its roster read, the mob that was asked about reads idle or
+/// `unknown` with only the owned members unread, every mob below it reads
+/// idle, busy or `unknown` with only that cause, and for each mob that
+/// reads `unknown` the members of the mobs found below it account for
+/// exactly the operations it did not match. Nothing is composed over a
+/// tree that is not covered.
 fn first_round_covers(tree: &[TreeMob]) -> bool {
     tree.iter().enumerate().all(|(at, mob)| {
         let (Some(first), Some(roster)) = (mob.first.as_ref(), mob.roster.as_ref()) else {
             return false;
         };
         match own_reading(first) {
-            // The mob that was asked about answers for itself unless it
-            // reads `unknown` with the one cause.
-            OwnReading::Idle | OwnReading::Busy => at > 0,
+            // An idle mob matched every operation under its sessions:
+            // nothing of it is left to account for.
+            OwnReading::Idle => true,
+            // The mob that was asked about answers for itself when it
+            // reads busy.
+            OwnReading::Busy => at > 0,
             OwnReading::OwnedMembersUnread(unmatched) => {
-                let owned_members: BTreeSet<&SessionId> = tree
-                    .iter()
-                    .filter(|other| {
-                        other
-                            .owner
-                            .as_ref()
-                            .is_some_and(|owner| roster.contains(owner))
-                    })
-                    .filter_map(|other| other.roster.as_ref())
-                    .flatten()
-                    .collect();
-                let accounted = mob
-                    .standing
-                    .iter()
-                    .flatten()
-                    .filter(|child| !roster.contains(*child) && owned_members.contains(*child))
-                    .count();
-                accounted == unmatched
+                accounted_below(tree, mob, roster) == unmatched
             }
             OwnReading::Other => false,
         }
@@ -263,12 +362,16 @@ fn observed_below(tree: &[TreeMob]) -> impl Iterator<Item = OwnReading> + '_ {
 }
 
 /// The composition's one decision, over what the two rounds read. `None`:
-/// the mob's own answer stands.
+/// nothing is composed. The mob that was asked about reads `unknown` with
+/// only the owned members unread, or idle with a mob found below it; a mob
+/// with no mob below it answers for itself.
 fn compose(tree: &[TreeMob]) -> Option<ComposedStanding> {
     let asked = tree.first()?;
-    let OwnReading::OwnedMembersUnread(_) = own_reading(asked.first.as_ref()?) else {
-        return None;
-    };
+    match own_reading(asked.first.as_ref()?) {
+        OwnReading::OwnedMembersUnread(_) => {}
+        OwnReading::Idle if tree.len() > 1 => {}
+        _ => return None,
+    }
     // Nothing is composed over a tree the read does not cover, and a mob
     // below that reads anything but idle, busy or the one cause, in either
     // round, leaves the tree uncovered.
@@ -324,9 +427,9 @@ struct TreeWalk {
     next: VecDeque<(MobId, Option<SessionId>)>,
 }
 
-/// A mob the walk was about to read a second time: the session it records
-/// as its owner is on two rosters of the read, or the ownership runs in a
-/// circle. What was read is no tree.
+/// A mob the walk was about to read a second time: sessions on two rosters
+/// of the read own or created it, or the ownership runs in a circle. What
+/// was read is no tree.
 #[derive(Debug, PartialEq, Eq)]
 struct MetTwice(MobId);
 
@@ -338,9 +441,9 @@ impl TreeWalk {
         }
     }
 
-    /// The next mob to read, with the session it records as its owner
-    /// (`None` for the mob that was asked about). `Ok(None)` once every mob
-    /// that was found has been read.
+    /// The next mob to read, with the session it was found by (`None` for
+    /// the mob that was asked about). `Ok(None)` once every mob that was
+    /// found has been read.
     fn next_mob(&mut self) -> Result<Option<(MobId, Option<SessionId>)>, MetTwice> {
         let Some((mob_id, owner)) = self.next.pop_front() else {
             return Ok(None);
@@ -376,13 +479,51 @@ struct TreeRead {
 /// own observation said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MembersRead {
-    /// `unknown` with only the owned members unread: the roster, the facts
-    /// of each member session, and the mobs its members own.
-    WithOwnedMobs,
-    /// Idle: the roster and the facts of each member session.
-    Facts,
+    /// Idle, or `unknown` with only the owned members unread: the roster,
+    /// the facts of each member session, and the mobs below it.
+    WithMobsBelow,
     /// Busy: the roster alone.
     RosterOnly,
+}
+
+/// Whether a mob's own word shows a member that one of its members seats,
+/// is seating or is retiring in another mob: the word of its own admission
+/// with those members left out is another one.
+fn seated_members_show(observation: &MobIdleObservation) -> bool {
+    observation.without_seated_members(0).standing() != observation.standing()
+}
+
+/// What one read found below the mob that was asked about.
+enum OwnedTree {
+    /// The caller may not view the mob that was asked about: nothing was
+    /// looked for below it.
+    NotLooked,
+    /// Mobs were found below and what was read is no tree to compose over:
+    /// a mob was met twice, or the caller's view of a mob that was read was
+    /// withdrawn before the second round. With it, the first observation of
+    /// the mob that was asked about, as the caller is given it
+    /// ([`leave_out_hidden`]).
+    NothingComposed(MobIdleObservation),
+    /// The mobs that were read, the mob that was asked about first, as the
+    /// caller is given them ([`leave_out_hidden`]).
+    Read(Vec<TreeMob>),
+}
+
+/// The session a mob's creation record names as its creator: the member's
+/// session of a create a member made or a host made for it, or the bare
+/// session of a create no roster named. `None` for a record that names no
+/// session (a host's own create, a creator that was ambiguous, a store
+/// from before the record existed) and for a kind this crate does not
+/// know: such a mob is below no mob.
+fn creator_session(creation: &MobProvenance) -> Option<&SessionId> {
+    match creation {
+        MobProvenance::Member { owner_session, .. }
+        | MobProvenance::OperatorMember { owner_session, .. } => Some(owner_session),
+        MobProvenance::Session { session_id } | MobProvenance::OperatorSession { session_id } => {
+            Some(session_id)
+        }
+        _ => None,
+    }
 }
 
 struct FirstRound {
@@ -397,13 +538,14 @@ struct FirstRound {
 
 impl MobMcpState {
     /// The words of `mob/standing` for `mob_id`: the mob's own observation
-    /// ([`Self::mob_idle_observation`]), and, where that observation names
-    /// only the members of the mobs its members own, the answer composed
-    /// over those mobs (the module's rule). Every mob is read as
-    /// [`Self::mob_idle_observation`] reads it: nothing is loaded, opened,
-    /// closed or kept, and the console owner's check is each read's first
-    /// statement. `Err` is a read's own refusal: the owner check, or a set
-    /// that stood down.
+    /// ([`Self::mob_idle_observation`]), and, where that observation reads
+    /// idle or names only the members of the mobs its members own, the
+    /// answer over the mobs below it (the module's rule). Every mob is
+    /// read as [`Self::mob_idle_observation`] reads it: nothing is loaded
+    /// or closed, the one thing opened is a dormant store whose creation
+    /// record the set has not read yet (once; the set keeps it), and the
+    /// console owner's check is each read's first statement. `Err` is a
+    /// read's own refusal: the owner check, or a set that stood down.
     pub(crate) async fn mob_standing_over_owned_mobs(
         &self,
         mob_id: &MobId,
@@ -438,7 +580,12 @@ impl MobMcpState {
     /// that is not answered within the bound, the reads of the mobs below
     /// included, answers `unknown` with `observation_timed_out`; neither
     /// has counts. A read below that is refused composes nothing: the
-    /// answer is then the mob's own.
+    /// answer is then the mob's own admission with every seated member
+    /// left out.
+    ///
+    /// The view's sentence says what an agent's answer covers: the mobs
+    /// below that its caller may read, in the same words whether a mob was
+    /// left out or not.
     pub(crate) async fn mob_standing_for_agent(
         &self,
         mob_id: &MobId,
@@ -458,19 +605,24 @@ impl MobMcpState {
                 StandingCaller::Agent(tools),
             )
             .await
-            .unwrap_or_else(|_| MobStandingWords::of_observation(&observation))
+            // A read below that this state refuses is one whose view could
+            // not be asked: the caller's answer does not move with the
+            // mobs below.
+            .unwrap_or_else(|_| {
+                MobStandingWords::of_observation(&observation.without_seated_members(0))
+            })
         };
         tokio::time::timeout(crate::MOB_STANDING_ANSWER_BOUND, asked)
             .await
             .unwrap_or_else(|_| MobStandingWords::unanswered(Cause::ObservationTimedOut))
-            .into_view()
+            .into_view_for_agent()
     }
 
     /// The one path of a standing that may be composed: the words of
     /// `observation`, the own observation of `mob_id` that `actor` answered,
-    /// and, where it names only the members of the mobs its members own,
-    /// the answer composed over those mobs under `caller`'s view (the
-    /// module's rule). `Err` is a refusal of a read below.
+    /// and, where it reads idle or names only the members of the mobs its
+    /// members own, the answer over the mobs below it under `caller`'s view
+    /// (the module's rule). `Err` is a refusal of a read below.
     async fn standing_words_over_owned_mobs(
         &self,
         mob_id: &MobId,
@@ -478,16 +630,53 @@ impl MobMcpState {
         actor: MobActorTaskWatch,
         caller: StandingCaller<'_>,
     ) -> Result<MobStandingWords, MobError> {
-        if !matches!(own_reading(observation), OwnReading::OwnedMembersUnread(_)) {
+        let own = own_reading(observation);
+        // An agent's tool also looks below a mob whose own word shows a
+        // member that one of its members seats (the cause, or a seating or
+        // retirement in flight), whatever else that word says: a mob below
+        // that is not the caller's to view is left out, and with it those
+        // members.
+        let shows_seated_members =
+            matches!(caller, StandingCaller::Agent(_)) && seated_members_show(observation);
+        if !matches!(own, OwnReading::Idle | OwnReading::OwnedMembersUnread(_))
+            && !shows_seated_members
+        {
             return Ok(MobStandingWords::of_observation(observation));
         }
-        let tree = self
-            .read_owned_tree(mob_id, observation, actor, caller)
-            .await?;
-        Ok(match compose(&tree) {
-            Some(composed) => MobStandingWords::composed(observation, composed),
-            None => MobStandingWords::of_observation(observation),
-        })
+        // What stands where nothing is composed, over the mob's observation
+        // as the caller is given it: its `unknown` as it is; and in place
+        // of its `idle`, once a mob was found below it, `unknown` with the
+        // one cause.
+        let uncomposed = |own: &MobIdleObservation, found_below: bool| {
+            if found_below && own_reading(own) == OwnReading::Idle {
+                MobStandingWords::created_mobs_unread(own)
+            } else {
+                MobStandingWords::of_observation(own)
+            }
+        };
+        Ok(
+            match self
+                .read_owned_tree(mob_id, observation, actor, caller)
+                .await?
+            {
+                // The caller may not view the mob it asked about: its own
+                // admission with every seated member left out.
+                OwnedTree::NotLooked => {
+                    MobStandingWords::of_observation(&observation.without_seated_members(0))
+                }
+                OwnedTree::NothingComposed(own) => uncomposed(&own, true),
+                OwnedTree::Read(tree) => {
+                    let own = tree
+                        .first()
+                        .and_then(|asked| asked.first)
+                        .unwrap_or(*observation);
+                    match compose(&tree) {
+                        Some(composed) => MobStandingWords::composed(&own, composed),
+                        None => uncomposed(&own, tree.len() > 1),
+                    }
+                }
+            },
+        )
     }
 
     /// Whether `caller` may have `mob_id` read now for the standing it
@@ -516,37 +705,49 @@ impl MobMcpState {
 
     /// The two rounds over `mob_id` and every mob below it. `observation`
     /// is the first round's observation of `mob_id` itself, answered by
-    /// `actor`. Every mob is read under `caller`'s view: a mob an agent's
-    /// tool may not view ends the read before that mob is observed, with
-    /// nothing composed.
+    /// `actor`. Every mob is read under `caller`'s view: a mob below that
+    /// an agent's tool may not view is left out before it is observed, and
+    /// the mob it was found below is marked ([`TreeMob::hidden_below`]).
+    /// What is returned is the tree as the caller is given it
+    /// ([`leave_out_hidden`]).
     async fn read_owned_tree(
         &self,
         mob_id: &MobId,
         observation: &MobIdleObservation,
         actor: MobActorTaskWatch,
         caller: StandingCaller<'_>,
-    ) -> Result<Vec<TreeMob>, MobError> {
+    ) -> Result<OwnedTree, MobError> {
         let mut tree: Vec<TreeRead> = Vec::new();
         let mut walk = TreeWalk::from_asked(mob_id);
         let mut asked = Some((*observation, actor));
+        // What the caller is given of the mobs read so far.
+        let given = |tree: &[TreeRead]| {
+            let mut given: Vec<TreeMob> = tree.iter().map(|read| read.mob.clone()).collect();
+            leave_out_hidden(&mut given);
+            given
+        };
 
         // THE FIRST ROUND: each mob's observation, then its roster and the
-        // forward-only facts of its member sessions, then the mobs its
-        // members own.
+        // forward-only facts of its member sessions, then the mobs below
+        // it.
         loop {
             let (mob_id, owner) = match walk.next_mob() {
                 Ok(Some(next)) => next,
                 Ok(None) => break,
-                // Met twice: the tree is not one. The mob's own answer
-                // stands.
-                Err(MetTwice(_)) => return Ok(Vec::new()),
+                // Met twice: the tree is not one. Nothing is composed.
+                Err(MetTwice(_)) => {
+                    let own = given(&tree)
+                        .first()
+                        .and_then(|asked| asked.first)
+                        .unwrap_or(*observation);
+                    return Ok(OwnedTree::NothingComposed(own));
+                }
             };
-            // The caller's view, before the mob is observed (the mob that
-            // was asked about, before its members are read): a mob it may
-            // not view, or one this state does not serve now, ends the
-            // read. What that mob is doing is never looked at.
-            if !self.viewed_by(caller, &mob_id).await {
-                return Ok(Vec::new());
+            // The caller's view of the mob that was asked about, before its
+            // members are read. A mob below was asked for when it was
+            // found, before it entered the walk.
+            if tree.is_empty() && !self.viewed_by(caller, &mob_id).await {
+                return Ok(OwnedTree::NotLooked);
             }
             let observed = match asked.take() {
                 Some(observed) => Some(observed),
@@ -558,6 +759,16 @@ impl MobMcpState {
                     _ => None,
                 },
             };
+            // A mob below that has finished takes no more work and holds
+            // none: it is no part of the read, neither a witness nor in
+            // the way of the mobs beside it.
+            if !tree.is_empty()
+                && observed.as_ref().is_some_and(|(observation, _)| {
+                    matches!(observation.standing(), MobStanding::Finished(_))
+                })
+            {
+                continue;
+            }
             let mut read = TreeRead {
                 mob_id,
                 mob: TreeMob {
@@ -568,25 +779,78 @@ impl MobMcpState {
                 held: None,
             };
             if let Some((observation, actor)) = observed {
-                let members = match own_reading(&observation) {
-                    OwnReading::OwnedMembersUnread(_) => Some(MembersRead::WithOwnedMobs),
-                    OwnReading::Idle => Some(MembersRead::Facts),
-                    OwnReading::Busy => Some(MembersRead::RosterOnly),
-                    OwnReading::Other => None,
-                };
-                if let Some(members) = members {
-                    let owned = self.read_members(&mut read, actor, members).await;
-                    walk.found(owned);
+                let reading = own_reading(&observation);
+                let composes = matches!(
+                    reading,
+                    OwnReading::OwnedMembersUnread(_) | OwnReading::Idle
+                );
+                // For an agent's tool, a mob whose own word shows a member
+                // one of its members seats is looked below too, whatever
+                // that word is: a mob below it may be one the caller may
+                // not view.
+                let looks_below = composes
+                    || (matches!(caller, StandingCaller::Agent(_))
+                        && seated_members_show(&observation));
+                if looks_below {
+                    let found = self
+                        .read_members(&mut read, actor.clone(), MembersRead::WithMobsBelow)
+                        .await?;
+                    // The caller's view of each mob found below, before
+                    // that mob is observed: one it may not view, or one
+                    // this state does not serve now, is left out. What
+                    // that mob is doing is never looked at.
+                    let mut viewed = Vec::with_capacity(found.len());
+                    for (below, finder) in found {
+                        if self.viewed_by(caller, &below).await {
+                            viewed.push((below, finder));
+                        } else {
+                            read.mob.hidden_below = true;
+                        }
+                    }
+                    // What the mob reads once the left-out mobs' members
+                    // are left out decides what is read below it; a mob no
+                    // mob was left out below is read by its own word, as
+                    // the console owner's read reads it.
+                    let as_given = if read.mob.hidden_below {
+                        own_reading(&observation.without_seated_members(0))
+                    } else {
+                        reading
+                    };
+                    match as_given {
+                        OwnReading::OwnedMembersUnread(_) | OwnReading::Idle => walk.found(viewed),
+                        // A busy mob is a leaf: its roster alone.
+                        OwnReading::Busy => {
+                            read.held = None;
+                            read.mob.standing.clear();
+                            if read.mob.roster.is_none() {
+                                self.read_members(&mut read, actor, MembersRead::RosterOnly)
+                                    .await?;
+                            }
+                        }
+                        OwnReading::Other => {
+                            read.held = None;
+                            read.mob.standing.clear();
+                            read.mob.roster = None;
+                        }
+                    }
+                } else if reading == OwnReading::Busy {
+                    self.read_members(&mut read, actor, MembersRead::RosterOnly)
+                        .await?;
                 }
             }
             tree.push(read);
         }
-        let first_round: Vec<TreeMob> = tree.iter().map(|read| read.mob.clone()).collect();
-        if compose(&first_round).is_some() || !first_round_covers(&first_round) {
-            // Decided already (the tree is covered and a mob below is
-            // busy), or the tree is not covered: a second round changes
-            // neither.
-            return Ok(first_round);
+        let first_round = given(&tree);
+        if first_round.len() < 2
+            || compose(&first_round).is_some()
+            || !first_round_covers(&first_round)
+        {
+            // No mob was found below (an idle mob then answers for itself,
+            // and the operations of one that reads `unknown` are accounted
+            // for by nothing); or decided already (the tree is covered and
+            // a mob below is busy); or the tree is not covered. A second
+            // round changes none of them.
+            return Ok(OwnedTree::Read(first_round));
         }
 
         #[cfg(test)]
@@ -594,7 +858,7 @@ impl MobMcpState {
 
         // THE SECOND ROUND: each mob's observation again, then the same
         // facts again.
-        for read in &mut tree {
+        for (at, read) in tree.iter_mut().enumerate() {
             let Some(held) = read.held.as_mut() else {
                 continue;
             };
@@ -602,7 +866,16 @@ impl MobMcpState {
             // time: every read that contributes is made under it. A view
             // that was withdrawn since the first round ends the read.
             if !self.viewed_by(caller, &read.mob_id).await {
-                return Ok(Vec::new());
+                return Ok(if at == 0 {
+                    OwnedTree::NotLooked
+                } else {
+                    OwnedTree::NothingComposed(
+                        first_round
+                            .first()
+                            .and_then(|asked| asked.first)
+                            .unwrap_or(*observation),
+                    )
+                });
             }
             let (HostedMobIdleAsked::Answered(HostedMobIdle::Observed(observation)), Some(actor)) =
                 self.mob_idle_observation_served(&read.mob_id).await?
@@ -640,18 +913,21 @@ impl MobMcpState {
             let guards_still = held.guards.is_some() && guards_again == held.guards;
             read.mob.held_still = unchanged && silent && same_actor && guards_still;
         }
-        Ok(tree.into_iter().map(|read| read.mob).collect())
+        Ok(OwnedTree::Read(given(&tree)))
     }
 
     /// The first round's read of one mob's members, after `actor` answered
     /// its observation: a mark on the machine's published state, the
     /// roster, and the forward-only facts of each member session. For a
-    /// mob whose observation left member operations unmatched
-    /// ([`MembersRead::WithOwnedMobs`]) it returns the mobs this state
-    /// serves whose recorded owner is a session of the roster, each with
-    /// that session. Of a busy mob ([`MembersRead::RosterOnly`]) the roster
-    /// alone is read: the mob above it accounts its operations against it,
-    /// and a busy mob is not read a second time.
+    /// mob that reads idle or left member operations unmatched
+    /// ([`MembersRead::WithMobsBelow`]) it returns the mobs below it
+    /// ([`Self::mobs_below`]), each with the session of the roster it was
+    /// found by; they are found from the roster alone, also when a fact of
+    /// a member session could not be read. Of a busy mob
+    /// ([`MembersRead::RosterOnly`]) the roster alone is read: the mob
+    /// above it accounts its operations against it, and a busy mob is not
+    /// read a second time. `Err` is a refusal of the read of the mobs
+    /// below.
     ///
     /// A clone of the set's own handle of the mob is taken for the mark and
     /// the roster and dropped at once: it is no lease and no foreground
@@ -661,8 +937,8 @@ impl MobMcpState {
         read: &mut TreeRead,
         actor: MobActorTaskWatch,
         members_read: MembersRead,
-    ) -> Vec<(MobId, SessionId)> {
-        let expands = members_read == MembersRead::WithOwnedMobs;
+    ) -> Result<Vec<(MobId, SessionId)>, MobError> {
+        let expands = members_read == MembersRead::WithMobsBelow;
         // One read of the set: the handle of the mob while `actor` still
         // serves it, and, for a mob that expands, the owner each other
         // served mob records.
@@ -693,36 +969,46 @@ impl MobMcpState {
             (handle, owners)
         };
         let Some(handle) = handle else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         // The mark comes before the roster: a state the machine publishes
         // from here on is seen in the second round.
         let mut changes = handle.machine_state_changes();
         if matches!(changes.changed().now_or_never(), Some(Err(_))) {
             // The actor is gone.
-            return Vec::new();
+            return Ok(Vec::new());
         }
         // The mob's guarded work, before the roster too: a guard taken
         // from here on moves the mark the second round takes.
         let guards = handle.guarded_work_quiet_mark();
         let members = handle.list_all_members().await;
         drop(handle);
+        // The mobs below, by the sessions of the roster that are here.
+        let below = if expands {
+            let here: BTreeSet<SessionId> = members
+                .iter()
+                .filter_map(|member| member.bridge_session_id().cloned())
+                .collect();
+            self.mobs_below(&read.mob_id, owners, &here).await?
+        } else {
+            Vec::new()
+        };
         let Some(sessions) = members
             .iter()
             .map(|member| member.bridge_session_id().cloned())
             .collect::<Option<Vec<SessionId>>>()
         else {
-            return Vec::new();
+            return Ok(below);
         };
         let roster: BTreeSet<SessionId> = sessions.iter().cloned().collect();
         if members_read == MembersRead::RosterOnly {
             read.mob.roster = Some(roster);
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut witness = Vec::with_capacity(sessions.len());
         for session_id in &sessions {
             let Some(read_once) = self.session_witness(session_id).await else {
-                return Vec::new();
+                return Ok(below);
             };
             witness.push(read_once);
         }
@@ -738,10 +1024,6 @@ impl MobMcpState {
                 _ => None,
             })
             .collect();
-        let owned = owners
-            .into_iter()
-            .filter(|(_, owner)| roster.contains(owner))
-            .collect();
         read.mob.roster = Some(roster);
         read.held = Some(FirstRound {
             actor,
@@ -750,7 +1032,107 @@ impl MobMcpState {
             sessions,
             witness,
         });
-        owned
+        Ok(below)
+    }
+
+    /// The mobs below the mob `mob_id`, whose members sit under the
+    /// sessions `roster`: each with the session it was found by. Two facts
+    /// find them, and one mob is never found by both.
+    ///
+    /// - The owner a served mob records now (`owners`, read with the mob's
+    ///   handle): a session of the roster. A served mob that records an
+    ///   owner is found by that owner ALONE: its creation record is not
+    ///   asked, so a mob whose owner and whose creator are different
+    ///   sessions is not met from two rosters.
+    /// - The creation record of a mob with no owner fact to read (it is not
+    ///   loaded, is being loaded or is held, or is served and records
+    ///   none): the session it names as the mob's creator
+    ///   ([`creator_session`]) is a session of the roster. The record was
+    ///   written once, when the mob was created, and is the fact that
+    ///   still says whose the mob is after the session that seated its
+    ///   members was registered anew. It is taken from what a record of
+    ///   the set keeps under the mob's id, whatever that record's phase,
+    ///   or from the loaded mob's handle; for a dormant store the set has
+    ///   not read, by the one open of that store that
+    ///   [`Self::unloaded_mob_creation`] makes, which builds no actor,
+    ///   restores no member and keeps the answer. A mob whose record
+    ///   cannot be read is below no mob.
+    ///
+    /// Nothing is loaded. What one answer can open: the set's own sweep
+    /// over the dormant stores, which runs once the set is ready, reads
+    /// each store's creation record and keeps it, and so do a create and a
+    /// load. A read here opens a store only when it comes before that sweep
+    /// reached the store, once (the record keeps what it read); a store
+    /// that cannot be read is opened again by each read until its load
+    /// quarantines it. All of it is inside the one bound of a standing's
+    /// answer: a read that runs past it answers `observation_timed_out`,
+    /// and the next one goes on from what was kept.
+    ///
+    /// The console owner's check is the read's first statement, as it is
+    /// each observation's. An agent's tool reaches this read too; a
+    /// refusal here ends its read below as a refused observation does, and
+    /// the tool answers the mob's own admission
+    /// ([`Self::mob_standing_for_agent`]), never an error.
+    async fn mobs_below(
+        &self,
+        mob_id: &MobId,
+        owners: Vec<(MobId, SessionId)>,
+        roster: &BTreeSet<SessionId>,
+    ) -> Result<Vec<(MobId, SessionId)>, MobError> {
+        self.require_console_owner(ControlScope::List)?;
+        // The served mobs that record an owner: found by it alone.
+        let owned: BTreeSet<MobId> = owners.iter().map(|(owned, _)| owned.clone()).collect();
+        let mut below: Vec<(MobId, SessionId)> = owners
+            .into_iter()
+            .filter(|(_, owner)| roster.contains(owner))
+            .collect();
+        // One read of the set: what a record under each other known id
+        // keeps of the mob's creation, whatever the record's phase; the
+        // handle of a loaded mob whose record keeps nothing; and the ids
+        // that are not loaded and whose record keeps nothing.
+        let mut created: Vec<(MobId, MobProvenance)> = Vec::new();
+        let mut asked: Vec<(MobId, MobHandle)> = Vec::new();
+        let mut unserved: Vec<MobId> = Vec::new();
+        {
+            let hosted = self.hosted.read().await;
+            for other in hosted
+                .known_ids()
+                .filter(|other| *other != mob_id && !owned.contains(*other))
+            {
+                match hosted.kept_creation(other) {
+                    Some(creation) => created.push((other.clone(), creation.clone())),
+                    None if !hosted.is_loaded(other) => unserved.push(other.clone()),
+                    None => {}
+                }
+            }
+            for (other, store) in hosted.loaded_stores() {
+                if other != mob_id
+                    && !owned.contains(other)
+                    && store.creation().is_none()
+                    && let Some(handle) = store.loaded_handle()
+                {
+                    asked.push((other.clone(), handle.clone()));
+                }
+            }
+        }
+        for (other, handle) in asked {
+            if let Ok(creation) = handle.provenance().await {
+                created.push((other, creation));
+            }
+        }
+        for other in unserved {
+            if let Some(creation) = self.creation_of_unserved_mob(&other).await? {
+                created.push((other, creation));
+            }
+        }
+        for (other, creation) in created {
+            if let Some(creator) = creator_session(&creation)
+                && roster.contains(creator)
+            {
+                below.push((other, creator.clone()));
+            }
+        }
+        Ok(below)
     }
 
     /// The forward-only facts of one member session, read without waiting
@@ -835,6 +1217,9 @@ mod tests {
     use meerkat_core::types::ToolCallView;
     use meerkat_mob::{AgentIdentity, MobState, ProfileName};
     use serde_json::json;
+
+    mod created_mob_rows;
+    mod left_out_rows;
 
     /// A mob definition with the one profile `worker`.
     fn definition(mob_id: &str) -> meerkat_mob::MobDefinition {
@@ -1278,11 +1663,12 @@ mod tests {
     /// idle unload takes the helper mob alone: an owner lease keeps the
     /// launch's mob loaded through the pass. The planner's session still
     /// holds the helper mob's member, so the mob's own observation still
-    /// answers `unknown` with the cause. The read composes only over the
-    /// mobs this host serves now: no served mob accounts for that member,
-    /// so the answer is the mob's own `unknown`, without a mark, and the
-    /// read does not load the helper mob. Once the helper mob is loaded
-    /// again the answer is composed again.
+    /// answers `unknown` with the cause. The host finds the helper mob
+    /// below (by the record of its creation) and does not read it: a mob
+    /// that is not loaded is not a quiet one, and nothing is loaded to
+    /// answer. So the answer is the mob's own `unknown`, without a mark,
+    /// and the read does not load the helper mob. Once the helper mob is
+    /// loaded again the answer is composed again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_mob_below_that_is_not_loaded_keeps_the_mob_unknown_and_is_not_loaded() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -1396,12 +1782,13 @@ mod tests {
     ///   are not loaded the read answers `dormant` and loads nothing.
     /// - Both loaded again: the helper mob's member is still seated in its
     ///   own mob, and the mob's own observation is `idle` with nothing
-    ///   unread. The host has nothing to refine: the answer is the mob's
-    ///   own word, byte for byte, WITHOUT a mark. It says that this mob is
-    ///   idle and nothing of the mobs its members own, also while the
-    ///   helper mob is busy.
+    ///   unread. The host still knows whose the helper mob is, from the
+    ///   record of its creation, and reads it with the mob: the answer is
+    ///   `idle` WITH the mark, the mob's own `idle` in it, and `busy` with
+    ///   that mark while the helper mob is busy. It is never the mob's own
+    ///   bare `idle` while a mob its member created is there to be read.
     #[tokio::test(flavor = "multi_thread")]
-    async fn after_an_unload_and_load_the_mob_answers_for_itself_without_a_mark() {
+    async fn after_an_unload_and_load_the_mob_a_member_created_is_still_read() {
         let root = tempfile::tempdir().expect("tempdir");
         let state = on_demand_state(root.path());
         let launch = state
@@ -1490,31 +1877,53 @@ mod tests {
         assert_eq!(own_reading(&after), OwnReading::Idle, "{after:?}");
         assert!(after.unread.is_none(), "{after:?}");
 
-        // The mob's own word after the load, whole: `idle`, its own counts,
-        // no cause and no mark.
-        let own_idle = json!({
-            "mob_id": launch.as_str(),
-            "standing": "idle",
-            "counts": {
-                "foreground_owners": 0,
-                "parked_admission": 0,
-                "roster_transitions": 0,
-                "runs": 0,
-            },
-        });
-        let answered = composed_words(&state, &launch).await;
+        // After the load the host reads the helper mob with the mob, found
+        // by the record of its creation: `idle` with the mark, the mob's
+        // own `idle` and no cause in it, and the mob's own counts.
+        let composed_over_own_idle = |words: &serde_json::Value, standing: &str| {
+            words["standing"] == json!(standing)
+                && words["composed"]["own_standing"] == json!("idle")
+                && words["composed"].get("own_causes").is_none()
+                && words.get("causes").is_none()
+        };
+        let asked_until = |wanted: &'static str| {
+            let (state, launch) = (&state, &launch);
+            async move {
+                let mut last = serde_json::Value::Null;
+                let settled = tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        let words = composed_words(state, launch).await;
+                        assert!(
+                            !(words["standing"] == json!("idle")
+                                && words.get("composed").is_none()),
+                            "a bare idle beside a mob a member created: {words}"
+                        );
+                        if composed_over_own_idle(&words, wanted) {
+                            break words;
+                        }
+                        last = words;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await;
+                let Ok(words) = settled else {
+                    panic!("never composed {wanted} over the helper mob; last answer: {last}");
+                };
+                words
+            }
+        };
+        let answered = asked_until("idle").await;
         println!("ROW after the load, mob/standing: {answered}");
-        assert_eq!(answered, own_idle, "the answer is the mob's own word");
+        assert!(answered["counts"].is_object(), "{answered}");
 
         // The helper mob busy (an owner lease): the answer for the launch
-        // is still the mob's own word, without a mark.
+        // is `busy` with the same mark.
         let lease = helper_handle.acquire_owner().expect("an owner lease");
         let helper_words = composed_words(&state, &helper).await;
-        let beside_busy = composed_words(&state, &launch).await;
+        let beside_busy = asked_until("busy").await;
         println!("ROW after the load, the helper mob leased: helper {helper_words}");
         println!("ROW after the load, the helper mob leased: launch {beside_busy}");
         assert_eq!(helper_words["standing"], json!("busy"), "{helper_words}");
-        assert_eq!(beside_busy, own_idle, "the answer is the mob's own word");
         drop(lease);
         drop(launch_handle);
         drop(helper_handle);
@@ -1569,6 +1978,18 @@ mod tests {
         launch: &MobId,
         helper: &str,
     ) -> MobId {
+        let tools = seat_a_planner(state, launch).await;
+        let helper = a_quiet_mob_created_with(&tools, helper).await;
+        composed_idle(state, launch, "the planner owns a quiet helper mob").await;
+        helper
+    }
+
+    /// Seat the member `planner` in the mob `launch` this state serves:
+    /// its own mob tools.
+    async fn seat_a_planner(
+        state: &Arc<MobMcpState>,
+        launch: &MobId,
+    ) -> Arc<dyn AgentToolDispatcher> {
         let launch = launch.clone();
         state
             .mob_spawn(
@@ -1599,16 +2020,21 @@ mod tests {
             None,
             None,
         ));
-        let tools = tools
+        tools
             .bind_ops_lifecycle(
                 Arc::new(meerkat_runtime::ops_lifecycle::RuntimeOpsLifecycleRegistry::new()),
                 planner,
             )
             .expect("bind ops lifecycle")
-            .into_dispatcher();
+            .into_dispatcher()
+    }
+
+    /// With a member's own mob tools: create the mob `helper` and seat one
+    /// member in it.
+    async fn a_quiet_mob_created_with(tools: &Arc<dyn AgentToolDispatcher>, helper: &str) -> MobId {
         let helper = MobId::from(helper);
         call(
-            &tools,
+            tools,
             "mob_create",
             json!({ "definition": {
                 "id": helper.as_str(),
@@ -1620,7 +2046,7 @@ mod tests {
         )
         .await;
         call(
-            &tools,
+            tools,
             "mob_spawn_member",
             json!({
                 "mob_id": helper.as_str(),
@@ -1630,7 +2056,6 @@ mod tests {
             }),
         )
         .await;
-        composed_idle(state, &launch, "the planner owns a quiet helper mob").await;
         helper
     }
 
@@ -1657,10 +2082,13 @@ mod tests {
     /// tool's composed read is parked between its two rounds, the host's
     /// audience starts to hide the mob's members from the caller, and the
     /// read goes on. Nothing else moved: every mob is as quiet as before.
-    /// The read answers the mob's own `unknown` with exactly
-    /// `owned_mob_members_unread` and no mark, never `idle`: the second
-    /// round's reads are no longer the caller's to have. Once the audience
-    /// hides nothing again, the tool composes `idle` again.
+    /// The read composes nothing: the second round's reads are no longer
+    /// the caller's to have. It answers what a caller that may not view
+    /// the mob it asked about is always given, the mob's own admission
+    /// with the members its members seat left out and no mark, the same
+    /// bytes as an answer asked while the view is withheld throughout.
+    /// Once the audience hides nothing again, the tool composes `idle`
+    /// again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_view_withdrawn_between_the_rounds_composes_nothing_for_the_tool() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -1723,15 +2151,17 @@ mod tests {
         let listed = parked.await.expect("the parked read ends");
         let withdrawn = &listed["standing"];
         println!("ROW the tool, its view withdrawn between the rounds: {withdrawn}");
-        assert_ne!(withdrawn["standing"], json!("idle"), "{withdrawn}");
-        assert_eq!(withdrawn["standing"], json!("unknown"), "{withdrawn}");
-        assert_eq!(
-            withdrawn["causes"],
-            json!(["owned_mob_members_unread"]),
-            "{withdrawn}"
-        );
         assert!(withdrawn.get("composed").is_none(), "{withdrawn}");
+        assert!(withdrawn.get("causes").is_none(), "{withdrawn}");
+        assert_eq!(withdrawn["standing"], json!("idle"), "{withdrawn}");
         assert!(withdrawn["counts"].is_object(), "{withdrawn}");
+        // The answer of a view withheld throughout: the same bytes.
+        let withheld = call_json(&tools, "mob_list_members", asks.clone()).await;
+        println!(
+            "ROW the tool, its view withheld throughout: {}",
+            withheld["standing"]
+        );
+        assert_eq!(withdrawn, &withheld["standing"]);
 
         // The view given back: composed again.
         hides.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2035,6 +2465,7 @@ mod tests {
             standing: standing.iter().map(|child| child.cloned()).collect(),
             second: Some(*observation),
             held_still: true,
+            hidden_below: false,
         }
     }
 
@@ -2114,9 +2545,11 @@ mod tests {
         println!("ROW baseline: {:?}", compose(&tree));
         assert_eq!(compose(&tree), Some(ComposedStanding::Idle));
 
-        // The mob that is asked about answers for itself in every other
-        // case: idle, busy, or unknown by another cause.
-        for own in [*quiet, busy(quiet), unknown_otherwise(quiet)] {
+        // The mob that is asked about answers for itself when it reads
+        // busy, or unknown by another cause. (One that reads idle is
+        // composed over the mobs found below it: the rows of
+        // `created_mob_rows`.)
+        for own in [busy(quiet), unknown_otherwise(quiet)] {
             let mut tree = planner_and_quiet_helper(quiet, &s);
             tree[0].first = Some(own);
             tree[0].second = Some(own);

@@ -484,6 +484,14 @@ pub struct SessionQuiescence {
     /// (a spawn in flight) or `Retiring` (a retirement in flight) counts
     /// here, and every other kind counts in each of the three statuses.
     pub operations_open: usize,
+    /// Of `operations_open`: the operations of kind `MobMemberChild` in
+    /// `Provisioning` or `Retiring`, a member being seated or retired under
+    /// this session, of any mob, taken in the same try of the registry's
+    /// lock. They are counted in `operations_open` and make
+    /// [`Self::is_quiet`] false as before. A reader that must leave every
+    /// member seated under the session out, in each phase, reads
+    /// [`Self::is_quiet_but_for_members_in_transit`].
+    pub member_operations_in_transit: usize,
     /// The members seated under this session, of any mob: every operation of
     /// kind `MobMemberChild` in `Running` in the session's registry, by its
     /// id and the child it names, in operation id order, taken in the same
@@ -517,12 +525,34 @@ impl SessionQuiescence {
     #[doc(hidden)]
     #[must_use]
     pub fn is_quiet(&self) -> bool {
+        self.is_quiet_with_open(self.operations_open)
+    }
+
+    /// [`Self::is_quiet`] with the members that are being seated or retired
+    /// under the session left out, as its seated members already are: no
+    /// operation of kind `MobMemberChild` enters, in any phase. Every other
+    /// fact is the one `is_quiet` reads. For a reader that asks about this
+    /// session's own work and must not learn that it seats a member.
+    ///
+    /// Provisional: an observation-only read for a host's idle observation.
+    /// Not a stable contract; it may change or be removed in any release.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_quiet_but_for_members_in_transit(&self) -> bool {
+        self.is_quiet_with_open(
+            self.operations_open
+                .saturating_sub(self.member_operations_in_transit),
+        )
+    }
+
+    /// The conjunction of [`Self::is_quiet`], over `open` open operations.
+    fn is_quiet_with_open(&self, open: usize) -> bool {
         self.active_inputs == 0
             && !self.run_in_flight
             && !self.live_channel_open
             && !self.live_close_settlement_deferred
             && self.live_close_replay != SessionLiveCloseReplay::Running
-            && self.operations_open == 0
+            && open == 0
             && !self.drain_item_in_hand
             && !self.degraded
     }

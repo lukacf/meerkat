@@ -3610,8 +3610,10 @@ impl AgentMobToolSurface {
         // also gets the mob's standing: the typed observation of the mob
         // the list was read from, in the words every surface renders, and
         // the answer `mob/standing` gives, composed over the mobs the
-        // mob's members own by the same rule through the same path, as far
-        // as the caller may view those mobs itself. That costs one command
+        // mob's members own by the same rule through the same path, over
+        // the mobs below that the caller may view itself; a mob below it
+        // may not view is left out as if it were absent. That costs one
+        // command
         // on the mob's actor loop (and, for a composed answer, on the loop
         // of each mob below), so it is not done on every list. A caller
         // without manage scope sees its own members only and is not told
@@ -3623,6 +3625,10 @@ impl AgentMobToolSurface {
                 .state
                 .mob_standing_for_agent(&mob_id, &handle, self)
                 .await;
+            let standing = ListedMobStanding {
+                standing,
+                covers: MOB_STANDING_COVERS,
+            };
             return Self::encode_result(call, json!({"members": members, "standing": standing}));
         }
         Self::encode_result(call, json!({"members": members}))
@@ -4600,7 +4606,8 @@ fn build_tool_defs_with_profile_support(
         ),
         tool_def(
             TOOL_MOB_LIST_MEMBERS,
-            "List all members of a mob with their status and session info.\n\n\
+            &format!(
+                "List all members of a mob with their status and session info.\n\n\
              Returns each member's id, profile, status (active, retiring, broken, completed \
              or unknown), runtime_mode, \
              and session metadata. More efficient than calling mob_check_member on each member \
@@ -4615,20 +4622,29 @@ fn build_tool_defs_with_profile_support(
              could not read completely reads unknown, which is not idle. Idle is the mob's \
              own work only, at that moment: it may be busy again when you next act. While a \
              member of the mob owns a mob of its own with members, the mob by itself reads \
-             unknown with the cause owned_mob_members_unread. If you manage every one of \
-             those mobs too, the host reads them together and answers for all of them: idle \
-             when they are all quiet and nothing moved while they were read, busy when one \
-             of them is working. Such an answer \
+             unknown with the cause owned_mob_members_unread. The host reads the mob \
+             together with the mobs below it that you manage too, and answers for all of \
+             those: idle when they are all quiet and nothing moved while they were read, \
+             busy when one of them is working. Such an answer \
              carries `composed`, with what the mob said by itself (own_standing, \
-             own_causes), and its counts are still the mob's own. If you do not manage them \
-             all, or one of them could not be read, the answer is the mob's own unknown. \
+             own_causes), and its counts are still the mob's own. A mob below that you do \
+             not manage, that keeps a member from your member tools, or that is not loaded, \
+             is left out as if it were not there: the \
+             answer says nothing of it, not that it exists and not what it is doing. If a \
+             mob below that was read can be called neither idle nor busy, the answer is \
+             unknown with that cause. Every `standing` carries `covers`, always in the same \
+             words, whatever was read: \"{MOB_STANDING_COVERS}\". You may view a mob that \
+             you manage and whose host keeps none of its members from your member tools. \
+             So idle here is never a statement about a mob below that you may not view or \
+             that is not loaded. \
              Asking costs the mob one step of its own work loop, in which it reads its \
              members, so ask when you need the answer, not on every list. Without manage \
              scope the result has no `standing`, asked or not: you are told about your own \
              members, not about the mob as a whole.\n\n\
              Without manage scope over the mob, you see only the members you own: the members \
              you forked and, transitively, the members they forked. A member the mob's host \
-             keeps from your member tools is not listed, with manage scope too.",
+             keeps from your member tools is not listed, with manage scope too."
+            ),
             typed_schema::<ListMembersArgs>(),
         ),
         tool_def(
@@ -5780,6 +5796,24 @@ struct ListMembersArgs {
     /// default: it costs the mob one step of its own work loop.
     #[serde(default)]
     include_standing: bool,
+}
+
+/// What the standing an agent's mob tool carries covers, in the words
+/// every such standing carries as its member `covers`. They are the same
+/// in every answer, whatever the standing and whether or not a mob below
+/// was left out of the read: the statement is the tool's contract, never a
+/// sign of what one read met. The tool's description holds the same words.
+pub(crate) const MOB_STANDING_COVERS: &str = "this mob and the mobs below it that you may view \
+     and that are loaded; it says nothing of any other mob below, not even whether one exists";
+
+/// The standing `mob_list_members` carries when it is asked for: the mob's
+/// standing as the surface composed it under the caller's view, and what
+/// that standing covers ([`MOB_STANDING_COVERS`]).
+#[derive(serde::Serialize)]
+struct ListedMobStanding {
+    #[serde(flatten)]
+    standing: crate::MobStandingView,
+    covers: &'static str,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -11994,6 +12028,23 @@ mod tests {
             "{listed}"
         );
         assert!(listed["standing"]["counts"].is_object(), "{listed}");
+        // The standing says what it covers, in the words the tool's
+        // description holds: the same constant in every answer.
+        assert_eq!(
+            listed["standing"]["covers"],
+            json!(MOB_STANDING_COVERS),
+            "{listed}"
+        );
+        let described = build_tool_defs()
+            .iter()
+            .find(|tool| tool.name == TOOL_MOB_LIST_MEMBERS)
+            .map(|tool| tool.description.clone())
+            .expect("the list tool is defined");
+        assert!(
+            described.contains(MOB_STANDING_COVERS),
+            "the description of mob_list_members does not hold what a standing covers: \
+             {described}"
+        );
     }
 
     #[tokio::test]

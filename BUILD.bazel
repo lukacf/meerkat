@@ -957,6 +957,7 @@ test_suite(
         "//crates/meerkat-runtime:recovery_contract_test",
         "//crates/meerkat-runtime:recovery_replay_test",
         "//crates/meerkat-runtime:regression_comms_runtime_test",
+        "//crates/meerkat-runtime:released_runtime_internal_inputs_test",
         "//crates/meerkat-runtime:runtime_bindings_contract_test",
         "//crates/meerkat-runtime:runtime_ingress_control_test",
         "//crates/meerkat-runtime:runtime_terminal_publication_contract_test",

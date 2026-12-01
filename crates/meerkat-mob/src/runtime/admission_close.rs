@@ -533,6 +533,10 @@ pub struct MobAccountedWork {
     /// Members whose runtime shows unfinished work, or whose inbox is not
     /// empty.
     pub member_work: usize,
+    /// Of `member_work`: the members whose only unfinished work is a member
+    /// their session is seating or retiring (an operation of the member
+    /// kind in flight under the session, and nothing else in either pass).
+    pub member_work_seating_only: usize,
     /// Removed session actors still exiting under a session this actor
     /// bound.
     pub session_exits_pending: usize,
@@ -708,6 +712,42 @@ impl MobIdleObservation {
                 }
             }
         }
+    }
+
+    /// This observation with the members its members seat LEFT OUT, but
+    /// for `kept` of the member operations it did not match: what the mob
+    /// says of itself when a member that a session of this mob seats, is
+    /// seating or is retiring in another mob does not enter the answer. A
+    /// member whose only unfinished work is such a seating or retirement
+    /// is not counted as work, and of the member operations the
+    /// observation did not match (the cause `owned_mob_members_unread`) at
+    /// most `kept` stay. Everything else is as it was read, so for a mob
+    /// none of whose members seats a member the observation is unchanged.
+    ///
+    /// With `kept` zero it is the mob's own admission for a caller that may
+    /// not be told of any mob below this one: it does not move with whether
+    /// such a mob exists, has a member, or is gaining or losing one. A
+    /// surface that reads some of the mobs below passes the number of
+    /// unmatched operations that name a member of a mob it read. One thing
+    /// of the left-out members can still show: `unstable`, which an
+    /// observation answers when what it read moved in every one of its
+    /// attempts; it names nothing, and any member's activity can cause it.
+    #[must_use]
+    pub fn without_seated_members(mut self, kept: usize) -> Self {
+        self.accounted.member_work = self
+            .accounted
+            .member_work
+            .saturating_sub(self.accounted.member_work_seating_only);
+        self.accounted.member_work_seating_only = 0;
+        self.unread.owned_mob_members_unread = self.unread.owned_mob_members_unread.min(kept);
+        self
+    }
+
+    /// [`Self::standing`] of [`Self::without_seated_members`] with nothing
+    /// kept: the second word of the observation, the mob's own admission
+    /// with every member its members seat left out.
+    pub fn standing_without_seated_members(&self) -> MobStanding {
+        self.without_seated_members(0).standing()
     }
 }
 

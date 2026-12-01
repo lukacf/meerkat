@@ -131,11 +131,19 @@ describe("the reasoning effort event in the Console's chat", () => {
       },
     };
   }
-  /** The words of the chat's transcript: the turns and every line in them. */
-  const chatText = async () => {
-    await screen.findByTestId(`chat-turn:${identity}:0`);
+  // The whole Console mounts and reads before a chat draws its first turn.
+  // On a busy host that takes longer than the testing library's default
+  // second, so each wait for a drawing states its bound, and a row its own.
+  const DRAW_WAIT_MS = 5_000;
+  const ROW_BOUND_MS = 30_000;
+  /** The words of the chat's transcript: the turns and every line in them.
+   * A plain read: it throws while the first turn is not drawn. */
+  const chatText = () => {
+    screen.getByTestId(`chat-turn:${identity}:0`);
     return screen.getByLabelText("Conversation transcript").textContent ?? "";
   };
+  /** Waits, in one bounded wait, until the chat's transcript holds the words. */
+  const drawn = (words: string) => waitFor(() => expect(chatText()).toContain(words), { timeout: DRAW_WAIT_MS });
 
   beforeEach(() => {
     vi.stubGlobal("localStorage", window.localStorage);
@@ -149,12 +157,12 @@ describe("the reasoning effort event in the Console's chat", () => {
 
   it("reconstructed: a page that loads draws the turn, the other event and the peer's message, and no line of the event", async () => {
     render(<ConsoleApp baseUrl="" transport={gateway(reloadedFrames()).fake} />);
-    await waitFor(async () => expect(await chatText()).toContain("Looking at it."));
-    await waitFor(async () => expect(await chatText()).toContain("Requested compaction skipped"));
-    const text = await chatText();
+    await drawn("Looking at it.");
+    await drawn("Requested compaction skipped");
+    const text = chatText();
     expect(/reasoning effort/iu.test(text)).toBe(false);
     expect(text.includes(EFFORT_EVENT)).toBe(false);
-  });
+  }, ROW_BOUND_MS);
 
   it("live: the event on the open stream draws no line, and the other event after it draws its own", async () => {
     const t = Date.now() - 600_000;
@@ -163,11 +171,11 @@ describe("the reasoning effort event in the Console's chat", () => {
       frame("done", "interaction_complete", { result: "Looking at it." }, { timestampMs: t + 300, runId: "run-1", interactionId: "turn-1", sourceKind: "console_event" }),
     ]);
     render(<ConsoleApp baseUrl="" transport={gatewayOf.fake} />);
-    await waitFor(async () => expect(await chatText()).toContain("Looking at it."));
+    await drawn("Looking at it.");
     await act(async () => { gatewayOf.stream([effort("effort-stream", t + 350), otherEvent(t + 400)]); });
-    await waitFor(async () => expect(await chatText()).toContain("Requested compaction skipped"));
-    const text = await chatText();
+    await drawn("Requested compaction skipped");
+    const text = chatText();
     expect(/reasoning effort/iu.test(text)).toBe(false);
     expect(text.includes(EFFORT_EVENT)).toBe(false);
-  });
+  }, ROW_BOUND_MS);
 });

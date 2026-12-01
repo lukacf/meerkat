@@ -1290,8 +1290,10 @@ async fn a_host_scoped_request_that_names_a_dormant_mob_loads_nothing() {
             }
             Some(_) => {}
         }
-        if !dormant.is_not_loaded().await {
-            wrong.push(format!("stdio, {method}: the mob was loaded"));
+        if let Some(found) = dormant.found_not_dormant().await {
+            wrong.push(format!(
+                "stdio, {method}: the mob did not stay dormant: {found}"
+            ));
             dormant.unload().await;
         }
     }
@@ -1311,8 +1313,10 @@ async fn a_host_scoped_request_that_names_a_dormant_mob_loads_nothing() {
         if answer.is_none() {
             wrong.push(format!("console RPC, {method}: no answer in time"));
         }
-        if !dormant.is_not_loaded().await {
-            wrong.push(format!("console RPC, {method}: the mob was loaded"));
+        if let Some(found) = dormant.found_not_dormant().await {
+            wrong.push(format!(
+                "console RPC, {method}: the mob did not stay dormant: {found}"
+            ));
             dormant.unload().await;
         }
     }
@@ -1402,6 +1406,58 @@ impl DormantMob {
         known.not_loaded.contains(&self.mob_id) && !known.loaded.contains(&self.mob_id)
     }
 
+    /// `None` while the mob set knows the mob and has not loaded it, as
+    /// [`Self::is_not_loaded`] judges it. Otherwise where the set has the
+    /// mob, from the same one read of its inventory: which of the
+    /// inventory's four sets holds it. A check that fails says so, because
+    /// "loaded" is only one of the ways a mob stops being dormant: a mob the
+    /// set holds before activation, one it quarantined and one it lists
+    /// nowhere fail the same check.
+    async fn found_not_dormant(&self) -> Option<String> {
+        let inventory = self
+            .host
+            .mob_runtime()
+            .agent_mob_mcp_state()
+            .expect("the launch's mob set")
+            .mob_inventory()
+            .await
+            .expect("the mob set's inventory");
+        let managed = inventory
+            .managed
+            .iter()
+            .find(|(mob_id, _)| *mob_id == self.mob_id);
+        let dormant = inventory.dormant.contains(&self.mob_id);
+        if dormant && managed.is_none() {
+            return None;
+        }
+        let mut sets = Vec::new();
+        if let Some((_, lifecycle)) = managed {
+            sets.push(format!("managed, that is loaded ({lifecycle:?})"));
+        }
+        if let Some((_, owner)) = inventory
+            .held
+            .iter()
+            .find(|(mob_id, _)| *mob_id == self.mob_id)
+        {
+            sets.push(format!("held before activation for the session {owner}"));
+        }
+        if let Some(row) = inventory
+            .quarantined
+            .iter()
+            .find(|row| row.mob_id == self.mob_id)
+        {
+            sets.push(format!("quarantined as {}", row.class));
+        }
+        if dormant {
+            sets.push("dormant".to_string());
+        }
+        Some(if sets.is_empty() {
+            "the mob set's inventory lists the mob in none of its four sets".to_string()
+        } else {
+            format!("the mob set's inventory has the mob {}", sets.join(" and "))
+        })
+    }
+
     /// Have the mob set unload the mob, asked until the mob is idle for
     /// it: a mob a request just loaded is busy for a moment.
     async fn unload(&self) {
@@ -1417,7 +1473,11 @@ impl DormantMob {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("the mob set did not unload the idle mob {}", self.mob_id);
+        panic!(
+            "the mob set did not unload the idle mob {}: {:?}",
+            self.mob_id,
+            self.found_not_dormant().await
+        );
     }
 }
 
@@ -3148,8 +3208,8 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
     }) {
         wrong.push(format!("the mob's route as added: {added:?}"));
     }
-    if !dormant.is_not_loaded().await {
-        wrong.push("meta/routing/routes/add loaded the mob".to_string());
+    if let Some(found) = dormant.found_not_dormant().await {
+        wrong.push(format!("meta/routing/routes/add loaded the mob: {found}"));
     }
 
     asked.insert("meta/routing/routes/list");
@@ -3161,8 +3221,8 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
     if sinks_listed(&of_the_launch) != Some(Vec::new()) {
         wrong.push(format!("the launch mob's routes: {of_the_launch:?}"));
     }
-    if !dormant.is_not_loaded().await {
-        wrong.push("meta/routing/routes/list loaded the mob".to_string());
+    if let Some(found) = dormant.found_not_dormant().await {
+        wrong.push(format!("meta/routing/routes/list loaded the mob: {found}"));
     }
 
     // A resolve needs the router and delivery modules, which this fixture
@@ -3190,8 +3250,8 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
             "the mob's resolve is not the routing service's answer: {resolved:?}"
         ));
     }
-    if !dormant.is_not_loaded().await {
-        wrong.push("meta/routing/resolve loaded the mob".to_string());
+    if let Some(found) = dormant.found_not_dormant().await {
+        wrong.push(format!("meta/routing/resolve loaded the mob: {found}"));
     }
 
     asked.insert("meta/routing/routes/delete");
@@ -3207,8 +3267,10 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
     if deleted_sink != Some(&json!("dormant-sink")) {
         wrong.push(format!("the mob's route as deleted: {deleted:?}"));
     }
-    if !dormant.is_not_loaded().await {
-        wrong.push("meta/routing/routes/delete loaded the mob".to_string());
+    if let Some(found) = dormant.found_not_dormant().await {
+        wrong.push(format!(
+            "meta/routing/routes/delete loaded the mob: {found}"
+        ));
     }
 
     // The delivery methods are keyed by the mob too. The mob's history is
@@ -3229,8 +3291,8 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
     if deliveries.is_none_or(|deliveries| !deliveries.is_empty()) {
         wrong.push(format!("the mob's delivery history: {history:?}"));
     }
-    if !dormant.is_not_loaded().await {
-        wrong.push("meta/delivery/history loaded the mob".to_string());
+    if let Some(found) = dormant.found_not_dormant().await {
+        wrong.push(format!("meta/delivery/history loaded the mob: {found}"));
     }
 
     asked.insert("meta/delivery/send");
@@ -3265,8 +3327,8 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
             "the mob's send is not the delivery service's answer: {sent:?}"
         ));
     }
-    if !dormant.is_not_loaded().await {
-        wrong.push("meta/delivery/send loaded the mob".to_string());
+    if let Some(found) = dormant.found_not_dormant().await {
+        wrong.push(format!("meta/delivery/send loaded the mob: {found}"));
     }
 
     // The two methods that select a member's events are keyed by the mob
@@ -3290,8 +3352,8 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
     }) {
         wrong.push(format!("the mob's event subscription: {subscribed:?}"));
     }
-    if !dormant.is_not_loaded().await {
-        wrong.push("meta/events/subscribe loaded the mob".to_string());
+    if let Some(found) = dormant.found_not_dormant().await {
+        wrong.push(format!("meta/events/subscribe loaded the mob: {found}"));
     }
 
     // The gating owner is the host's: an evaluation for the mob names the
@@ -3314,8 +3376,8 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
     {
         wrong.push(format!("the mob's gating evaluation: {evaluated:?}"));
     }
-    if !dormant.is_not_loaded().await {
-        wrong.push("meta/gating/evaluate loaded the mob".to_string());
+    if let Some(found) = dormant.found_not_dormant().await {
+        wrong.push(format!("meta/gating/evaluate loaded the mob: {found}"));
     }
 
     // A host with no event log store answers the query that it has none.
@@ -3330,8 +3392,8 @@ async fn a_request_keyed_by_the_served_mobs_id_leaves_a_dormant_mob_not_loaded()
     }) {
         wrong.push(format!("the mob's event query: {queried:?}"));
     }
-    if !dormant.is_not_loaded().await {
-        wrong.push("meta/query_events loaded the mob".to_string());
+    if let Some(found) = dormant.found_not_dormant().await {
+        wrong.push(format!("meta/query_events loaded the mob: {found}"));
     }
     let managed_after = crate::unified_runtime::known(host).await.loaded;
     if managed_after != managed_before {

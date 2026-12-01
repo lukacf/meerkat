@@ -2166,8 +2166,11 @@ struct MockSessionService {
     member_instruction_reads: std::sync::Mutex<Vec<usize>>,
     /// What this mock answers for the background work of an archived session
     /// that has not ended: the job ids a row set for the session, or the
-    /// refusal it set. A session a row set nothing for answers `None`.
+    /// refusal it set. A session a row set nothing for answers the default
+    /// below, and `None` where a row set no default.
     background_work_not_ended: std::sync::Mutex<HashMap<SessionId, Result<Vec<String>, String>>>,
+    /// The answer for every session a row set nothing for.
+    background_work_not_ended_default: std::sync::Mutex<Option<Vec<String>>>,
     /// The spawner restrictions handed to the build of each session this
     /// mock created, as a session owner records them.
     tool_restrictions: std::sync::Mutex<
@@ -2550,6 +2553,16 @@ impl MockSessionService {
             );
     }
 
+    /// Answer the read of every session a row set nothing for with these job
+    /// ids.
+    fn set_default_background_work_not_ended(&self, jobs: &[&str]) {
+        *self
+            .background_work_not_ended_default
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(jobs.iter().map(ToString::to_string).collect());
+    }
+
     /// Refuse the read of `session_id`'s background work that has not ended.
     fn refuse_background_work_not_ended(&self, session_id: &SessionId, error: &str) {
         self.background_work_not_ended
@@ -2678,6 +2691,7 @@ impl MockSessionService {
             instruction_release_faults: std::sync::Mutex::new(VecDeque::new()),
             member_instruction_reads: std::sync::Mutex::new(Vec::new()),
             background_work_not_ended: std::sync::Mutex::new(HashMap::new()),
+            background_work_not_ended_default: std::sync::Mutex::new(None),
             actor_registry: meerkat_session::LiveSessionActorRegistry::default(),
             live_session_data: RwLock::new(HashMap::new()),
             tool_restrictions: std::sync::Mutex::new(HashMap::new()),
@@ -7682,7 +7696,11 @@ impl MobSessionService for MockSessionService {
             .get(session_id)
             .cloned();
         match answer {
-            None => Ok(None),
+            None => Ok(self
+                .background_work_not_ended_default
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()),
             Some(Ok(jobs)) => Ok(Some(jobs)),
             Some(Err(error)) => Err(SessionError::Unsupported(error)),
         }

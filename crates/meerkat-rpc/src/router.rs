@@ -17196,28 +17196,156 @@ mod tests {
         assert!(status["is_final"].is_boolean());
     }
 
-    /// A member records its background jobs under its mob's realm tag, not
-    /// the host's, so the member status read counts them under that tag: a
-    /// job of the member's session recorded there is counted, and a job of
-    /// the same session under the host's own tag is not the member's.
+    /// A member's jobs sit under two realm tags: its background shell jobs
+    /// under its mob's realm tag, and its detached callback jobs under the
+    /// host's own realm tag where the host has one. The member status read
+    /// counts the jobs of the member's session under both.
     ///
-    /// RED (while the read listed under the host's realm tag): the member's
-    /// job is not counted, `active` reads 0.
+    /// RED (while the read listed under the host's realm tag only): the job
+    /// under the mob's realm tag is not counted, `active` reads 0.
     #[cfg(feature = "mob")]
     #[tokio::test]
     async fn mob_member_status_counts_the_members_jobs_under_its_mobs_realm_tag() {
-        let (router, _notif_rx) = test_router().await;
-        router.runtime.set_realm_context(
-            Some(meerkat_core::connection::RealmId::parse("realm-a").unwrap()),
-            None,
-            None,
+        let (router, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-status-jobs-realm", Some("realm-a"))
+                .await;
+        let service = router.runtime.detached_job_service();
+        service
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &session_id,
+                "member-job",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            member_status_of_worker_1(&router, "mob-member-status-jobs-realm").await["detached_jobs"]
+                ["active"],
+            1,
+            "the job recorded under the mob's realm tag is the member's"
         );
+        service
+            .submit(a_member_status_job(
+                "realm-a",
+                &session_id,
+                "host-realm-job",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            member_status_of_worker_1(&router, "mob-member-status-jobs-realm").await["detached_jobs"]
+                ["active"],
+            2,
+            "a job of the member's session under the host's own realm tag is the member's too"
+        );
+        service
+            .submit(a_member_status_job(
+                "realm-a",
+                &meerkat_core::SessionId::new(),
+                "another-session-job",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            member_status_of_worker_1(&router, "mob-member-status-jobs-realm").await["detached_jobs"]
+                ["active"],
+            2,
+            "a job of another session is not the member's"
+        );
+    }
+
+    /// On a host with no realm of its own the member status read still
+    /// counts the member's jobs under its mob's realm tag. Before, such a
+    /// host's answer left the summary out.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_status_counts_the_members_jobs_on_a_host_without_a_realm() {
+        let (router, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-status-jobs-no-host-realm", None)
+                .await;
+        assert_eq!(
+            member_status_of_worker_1(&router, "mob-member-status-jobs-no-host-realm").await["detached_jobs"]
+                ["active"],
+            0,
+            "the summary is there, and counts nothing yet"
+        );
+        router
+            .runtime
+            .detached_job_service()
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &session_id,
+                "member-job",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            member_status_of_worker_1(&router, "mob-member-status-jobs-no-host-realm").await["detached_jobs"]
+                ["active"],
+            1,
+            "the job recorded under the mob's realm tag is counted"
+        );
+    }
+
+    /// The `mob/member_status` answer for `worker-1` of `mob_id`.
+    #[cfg(feature = "mob")]
+    async fn member_status_of_worker_1(router: &MethodRouter, mob_id: &str) -> serde_json::Value {
+        let response = router
+            .dispatch(make_request(
+                "mob/member_status",
+                serde_json::json!({ "mob_id": mob_id, "agent_identity": "worker-1" }),
+            ))
+            .await
+            .unwrap();
+        result_value(&response)
+    }
+
+    /// A queued job of `origin` under `realm`, with an identity of its own.
+    #[cfg(feature = "mob")]
+    fn a_member_status_job(
+        realm: &str,
+        origin: &meerkat_core::SessionId,
+        key: &str,
+    ) -> meerkat::JobSpec {
+        meerkat::JobSpec::new(
+            realm,
+            origin.clone(),
+            meerkat::ExecutionIntentId::from_string(format!("intent-{key}")).unwrap(),
+            meerkat::InteractionLineageId::from_string(format!("lineage-{key}")).unwrap(),
+            meerkat::ToolIdentity::new("scan", "v1").unwrap(),
+            meerkat::RunnerIdentity::new("meta.callback", "v1").unwrap(),
+            meerkat::RestartClass::NonResumable,
+            meerkat::CanonicalArgumentsHash::new(format!("sha256:{key}")).unwrap(),
+            meerkat::JobSubmissionKey::new(key).unwrap(),
+        )
+    }
+
+    /// A router whose host has the realm `host_realm` (or none), with a mob
+    /// `mob_id` and its member `worker-1`: the router, the member's current
+    /// session and the mob's realm tag.
+    #[cfg(feature = "mob")]
+    async fn a_member_whose_status_counts_its_jobs(
+        mob_id: &str,
+        host_realm: Option<&str>,
+    ) -> (
+        MethodRouter,
+        meerkat_core::SessionId,
+        meerkat_core::connection::RealmId,
+    ) {
+        let (router, _notif_rx) = test_router().await;
+        if let Some(host_realm) = host_realm {
+            router.runtime.set_realm_context(
+                Some(meerkat_core::connection::RealmId::parse(host_realm).unwrap()),
+                None,
+                None,
+            );
+        }
         let create_resp = router
             .dispatch(make_request(
                 "mob/create",
                 serde_json::json!({
                     "definition": {
-                        "id": "mob-member-status-jobs-realm",
+                        "id": mob_id,
                         "profiles": {
                             "worker": {
                                 "model": "claude-sonnet-4-5",
@@ -17230,10 +17358,11 @@ mod tests {
             ))
             .await
             .unwrap();
-        let mob_id = result_value(&create_resp)["mob_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        assert_eq!(
+            result_value(&create_resp)["mob_id"].as_str(),
+            Some(mob_id),
+            "staging: the mob is created under the id the row names"
+        );
         router
             .dispatch(make_request(
                 "mob/spawn",
@@ -17246,55 +17375,14 @@ mod tests {
             ))
             .await
             .unwrap();
-        let member_status = || async {
-            let response = router
-                .dispatch(make_request(
-                    "mob/member_status",
-                    serde_json::json!({ "mob_id": mob_id, "agent_identity": "worker-1" }),
-                ))
-                .await
-                .unwrap();
-            result_value(&response)
-        };
         let session_id = meerkat_core::SessionId::parse(
-            member_status().await["current_session_id"]
+            member_status_of_worker_1(&router, mob_id).await["current_session_id"]
                 .as_str()
                 .expect("the member is bound to a session"),
         )
         .unwrap();
-        let mob_realm = meerkat_core::mob_realm_id(&mob_id).unwrap();
-        let service = router.runtime.detached_job_service();
-        let a_job = |realm: &str, key: &str| {
-            meerkat::JobSpec::new(
-                realm,
-                session_id.clone(),
-                meerkat::ExecutionIntentId::from_string(format!("intent-{key}")).unwrap(),
-                meerkat::InteractionLineageId::from_string(format!("lineage-{key}")).unwrap(),
-                meerkat::ToolIdentity::new("scan", "v1").unwrap(),
-                meerkat::RunnerIdentity::new("meta.callback", "v1").unwrap(),
-                meerkat::RestartClass::NonResumable,
-                meerkat::CanonicalArgumentsHash::new(format!("sha256:{key}")).unwrap(),
-                meerkat::JobSubmissionKey::new(key).unwrap(),
-            )
-        };
-        service
-            .submit(a_job(mob_realm.as_str(), "member-job"))
-            .await
-            .unwrap();
-        assert_eq!(
-            member_status().await["detached_jobs"]["active"],
-            1,
-            "the job recorded under the mob's realm tag is the member's"
-        );
-        service
-            .submit(a_job("realm-a", "host-realm-job"))
-            .await
-            .unwrap();
-        assert_eq!(
-            member_status().await["detached_jobs"]["active"],
-            1,
-            "a job under the host's own realm tag is not counted as the member's"
-        );
+        let mob_realm = meerkat_core::mob_realm_id(mob_id).unwrap();
+        (router, session_id, mob_realm)
     }
 
     #[cfg(feature = "mob")]

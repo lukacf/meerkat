@@ -290,6 +290,35 @@ async fn a_watchers_refused_cleanup_is_attempted_again_until_it_is_done() {
     );
 }
 
+/// A cleanup that is refused at every attempt is attempted at the back-off's
+/// bound, not in a spin: in ten minutes the watcher makes its first attempt,
+/// twelve more after pauses that double from 10 ms, and then one every 30 s.
+#[tokio::test(start_paused = true)]
+async fn a_persistently_refused_cleanup_is_attempted_at_the_back_offs_bound() {
+    let custody = BusyCustody::busy();
+    let fixture = Fixture::with(Terms {
+        custody: Some(custody.clone()),
+        ..Terms::default()
+    });
+    let decision = executed(&fixture).await;
+    let watcher = watching(&fixture, &decision);
+    tokio::time::sleep(std::time::Duration::from_mins(10)).await;
+    assert_eq!(
+        custody.tries(),
+        31,
+        "one attempt at once, twelve after pauses doubling from 10 ms (40.95 s in all), \
+         then one every 30 s"
+    );
+    assert!(
+        !watcher.is_finished(),
+        "the watcher keeps attempting while the runtime lives"
+    );
+    assert!(
+        controller_unrevoked(&fixture.owner, &decision),
+        "the busy custody revoked nothing"
+    );
+}
+
 /// A watcher's attempts end without the cleanup once the runtime's custody
 /// is gone (the runtime the branch ran in has ended): the grant stays
 /// unrevoked and the cleanup owed, for the next runtime's pass.

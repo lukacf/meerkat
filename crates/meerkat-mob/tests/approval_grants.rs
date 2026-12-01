@@ -1643,6 +1643,12 @@ async fn another_console_viewer_and_the_distiller_see_nothing_of_the_approved_wo
     );
 }
 
+/// The branch is retired when the approved work's reply settles, and its
+/// controller grant is revoked with it, with no pass after the retirement.
+/// This row's own reads of the grant owner can hold the owner's state at the
+/// instant the watcher attempts the revocation, which the grant owner then
+/// refuses without waiting: the row passes because the watcher attempts the
+/// cleanup again until it is done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_branch_is_retired_when_the_reply_settles() {
     let Outcome { flow, decision } = run().await;

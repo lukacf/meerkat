@@ -257,6 +257,12 @@ where
 /// A dial that is refused ends the operation at once, having used none of
 /// the budget: whatever a send does after a refusal starts with a whole
 /// wait of its own.
+///
+/// A budget of zero is not a wait of no length. A router configured with
+/// `ack_timeout_secs` 0 waits for no acknowledgement, and its sends are
+/// dialled and written as they were before the budget, with no bound: a
+/// wait of no length would end every such send at its dial, before
+/// anything was sent.
 #[cfg(not(target_arch = "wasm32"))]
 async fn run_socket_route_operation<T, F>(
     address: &str,
@@ -269,6 +275,8 @@ where
 {
     if is_declared_reply {
         run_declared_reply_with_timeout(address, operation).await
+    } else if send_budget.is_zero() {
+        operation.await
     } else {
         match tokio::time::timeout(send_budget, operation).await {
             Ok(result) => result,
@@ -3167,6 +3175,65 @@ mod tests {
             elapsed, send_budget,
             "the send ends at its one budget, not a whole acknowledgement wait \
              after a frame that was taken {frame_taken_after:?} into it"
+        );
+    }
+
+    /// A budget of zero is not a wait of no length: a router configured
+    /// with `ack_timeout_secs` 0 waits for no acknowledgement, and its dial
+    /// and its frame write run with no bound, as they did before the send
+    /// budget. The dial here takes a moment, as a dial on a network does; a
+    /// wait of no length would end the send in that moment as a send
+    /// without an acknowledgement, with nothing written.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_send_budget_of_zero_leaves_the_dial_and_the_frame_write_unbounded() {
+        let router = test_router();
+        let recipient = Keypair::generate().public_key();
+        let (mut sender, receiver) = tokio::io::duplex(1024);
+        let mut envelope = Envelope {
+            id: Uuid::new_v4(),
+            from: router.keypair.public_key(),
+            to: recipient,
+            kind: response_kind("zero budget"),
+            sig: crate::identity::Signature::new([0u8; 64]),
+        };
+        envelope.sign(&router.keypair);
+        let sent_id = envelope.id;
+        let peer_task = tokio::spawn(async move {
+            let mut framed = Framed::new(receiver, TransportCodec::new(DEFAULT_MAX_MESSAGE_BYTES));
+            framed
+                .next()
+                .await
+                .expect("the peer receives a frame")
+                .expect("the frame decodes")
+                .envelope
+                .id
+        });
+
+        let dial_takes = Duration::from_millis(50);
+        let result = tokio::time::timeout(
+            Duration::from_secs(600),
+            run_socket_route_operation("tcp://trusted-peer:4311", false, Duration::ZERO, async {
+                tokio::time::sleep(dial_takes).await;
+                router.send_on_stream(&mut sender, envelope, false).await
+            }),
+        )
+        .await
+        .expect("a send under a budget of zero ends");
+
+        let outcome = result.expect(
+            "under a budget of zero the send is still dialled and its frame \
+             written: zero is no wait for an acknowledgement, not a wait of \
+             no length",
+        );
+        assert_eq!(
+            outcome.delivery,
+            meerkat_core::comms::PeerDeliveryOutcome::Queued
+        );
+        assert_eq!(
+            peer_task.await.expect("the peer's task"),
+            sent_id,
+            "the frame reached the peer"
         );
     }
 }

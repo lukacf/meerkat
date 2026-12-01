@@ -79,6 +79,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A gateway that loads its mobs on demand no longer loads a mob again
+  that was just put to sleep, with no request naming it. Two reads listed
+  the mobs the mob set manages and then asked the set's lookup of one mob
+  for each, and that lookup loads a mob that is stored and not loaded: the
+  background read of who the members of the host's mobs are private to
+  (it starts with the gateway and is tried again until it lands), and the
+  one-time step that sets notes aside at a composition's first start. A
+  mob that went to sleep between the list and the lookup was loaded
+  again. They now take a handle only for a mob the set manages at that
+  moment and load nothing. A mob that is not loaded then is read at the
+  private-member read's next reading of the mobs the set manages, or is
+  named among the mobs the step did not read. The two reads load nothing
+  themselves. Each still rests on the mob set's own start, which the first
+  read of the set takes: a set that loads on demand loads there the mobs
+  whose members hold work, and every stored mob when its start scan cannot
+  tell which those are. The background read starts with the gateway, so
+  that start can run under it.
+
 - A change of an agent that waits for a person's decision answers that
   decision when the same request is sent again under its `request_id`,
   also after the launch's identity policy, the mob's definition or the
@@ -170,6 +188,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   form. The HTTP gateway (`meta_gateway`) uses the wrapped builder directly
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
+- The identity bootstrap status no longer keeps an identity `broken` after
+  its wake has succeeded. A roster pass settles every identity whose wake
+  it met refused as `broken` for that pass, also when the refusal clears on
+  its own (Core left the identity's declaration to its next apply because a
+  wake of the member was still in flight, Core refused the wake retryably,
+  the admission backlog was full). That is unchanged, and the bootstrap is
+  not ready while an identity reads `broken`. Two things followed from it
+  and are fixed.
+
+  With a background warm (`LazyWithBackgroundWarm`), the pass's warm
+  skipped every `broken` identity. An identity refused for a cause that
+  clears on its own so stayed `broken`, and the bootstrap not ready, until
+  the next roster pass or an explicit materialization, although the same
+  request would have succeeded a moment later. Now the pass's warm asks
+  Core once more for such an identity. When Core then makes the member live
+  or answers that it is live, the identity reads `active`. When Core
+  refuses again, the entry stays `broken` with the cause the pass recorded
+  and the warm does not ask a third time. An identity whose refusal does
+  not clear on its own is not asked again.
+
+  A wake that succeeded later raised only a `dormant` entry to `active`. An
+  identity a pass had settled `broken` could keep reading `broken`, with its
+  old cause, while it was a live member: after a declaration bound it,
+  after its host created it for a flow's required membership, or when Core
+  answered it live to a warm or a materialization. Now a successful wake,
+  and Core's answer that the member is already live, set the entry `active`
+  and clear its cause. An entry that reads `warming` belongs to an explicit
+  materialization still running and stays `warming` until that
+  materialization ends.
+
+  What a caller sees: `identity_bootstrap_status` and
+  `meta/wait_identity_bootstrap` can read `ready: true` and
+  `counts.broken: 0` without a further pass where they stayed not ready
+  before. No field, state name or wire shape changes, and the Python and
+  TypeScript SDK types are as they were. Shown by tests of the runtime, one
+  of them over a real Core mob (a pass that declares its identity while the
+  earlier warm's wake is still in flight); no gateway and no SDK was run.
 - Identity calls (`meta/identity/*`, and an agent's identity tools) no
   longer treat the members of a mob the host loaded a moment ago as private
   to a person until the host has read who they are private to. The host
@@ -227,6 +282,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   changelog has the whole of it) and is shown here through a launch over a
   declared store. Which requests of a gateway can arrive in that window
   was not measured.
+
+- Console schedules: a `meta/schedule/update`, or the first write of a
+  `meta/schedule/resume`, that another writer overtakes between the
+  schedule service's read and its commit now answers `-32009`
+  `schedule_revision_conflict` and changes nothing. The store refuses such
+  a write, and the door answered that refusal with its internal error
+  (`-32000`) where a change made from an older read is documented to
+  answer the conflict. The door now reads the schedule again and names the
+  revision it finds as `actual_revision`. When the other writer's change
+  made no new revision (a rename, for one, or the schedule host's own
+  planning, which records its cursor on the schedule and which no caller
+  sees), `actual_revision` equals `expected_revision`: the schedule's record
+  still changed after the call read it, and reading it again is still the
+  remedy. When that second read fails,
+  its error is the answer. Not changed: a `meta/schedule/pause`, a
+  `meta/schedule/delete` and the second write of a resume (the one that
+  resumes the schedule once the sender is recorded) take no revision and
+  still answer the internal error when they lose such a race. Shown
+  through the door on the in-memory store and on the SQLite store, with a
+  second schedule service committing between the door's read and its
+  write; not run with two gateway processes on one store.
 
 ### Security
 

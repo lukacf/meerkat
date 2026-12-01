@@ -18369,6 +18369,15 @@ impl MeerkatMachine {
                                 .transpose()?,
                         };
                     drop(authority);
+                    // The attempt that committed the carrier may have ended
+                    // before it sent the answer its abandonment made owed:
+                    // sent here as there, before the waiter is resolved.
+                    let deadline = deadline
+                        + self
+                            .send_owed_peer_end_answers_before_an_exact_cancel_resolves_its_waiter(
+                                session_id,
+                            )
+                            .await;
                     if let Some((result_rx, start_tx)) = dispatch {
                         if let Some(start_tx) = start_tx {
                             let _ = start_tx.send(());
@@ -18414,6 +18423,17 @@ impl MeerkatMachine {
                     // tell the host before publication, whose failure leaves
                     // it terminal all the same.
                     runless_terminal.release();
+                    // An accepted peer input ended here, and its answer is
+                    // owed from the abandonment. It is sent now, before the
+                    // publication resolves the input's waiter: a caller that
+                    // goes on to take the wire away must not race the
+                    // completion bridge that resolution wakes.
+                    let deadline = deadline
+                        + self
+                            .send_owed_peer_end_answers_before_an_exact_cancel_resolves_its_waiter(
+                                session_id,
+                            )
+                            .await;
                     let publication = if let Some((result_rx, start_tx)) = dispatch {
                         if let Some(start_tx) = start_tx {
                             let _ = start_tx.send(());

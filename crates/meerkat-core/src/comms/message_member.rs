@@ -10,6 +10,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::PeerMessageMarks;
+
 /// One optional member of a peer message, as a receiver's acknowledgement
 /// names it. The vocabulary may grow: a word this build does not know is
 /// kept as it was sent and never read as a member this build knows.
@@ -25,6 +27,7 @@ pub enum PeerMessageMember {
 }
 
 impl PeerMessageMember {
+    /// The word an acknowledgement writes for this member.
     pub fn as_str(&self) -> &str {
         match self {
             Self::Brief => "brief",
@@ -34,18 +37,32 @@ impl PeerMessageMember {
     }
 
     /// What a receiver of this build writes in its acknowledgement of a
-    /// message: the optional members the message carried, each once, in one
-    /// fixed order, or `None` when it carried none, so that every other
+    /// message from which it read `marks`: the marks present, each once, in
+    /// one fixed order, or `None` when it read none, so that every other
     /// acknowledgement keeps the bytes it always signed.
-    pub fn taken(brief: bool, attachments: bool) -> Option<Vec<Self>> {
+    pub fn taken(marks: &PeerMessageMarks) -> Option<Vec<Self>> {
+        // Every mark is named here: a mark added to the marks does not
+        // compile until this says what an acknowledgement calls it.
+        let PeerMessageMarks { brief, attachments } = marks;
         let members: Vec<Self> = [
-            brief.then_some(Self::Brief),
-            attachments.then_some(Self::Attachments),
+            brief.as_ref().map(|_| Self::Brief),
+            attachments.as_ref().map(|_| Self::Attachments),
         ]
         .into_iter()
         .flatten()
         .collect();
         (!members.is_empty()).then_some(members)
+    }
+}
+
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for PeerMessageMember {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "PeerMessageMember".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <String as schemars::JsonSchema>::json_schema(generator)
     }
 }
 
@@ -76,20 +93,29 @@ impl<'de> Deserialize<'de> for PeerMessageMember {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::comms::{PeerAttachment, PeerBrief, PeerBriefTopic};
 
     #[test]
     fn a_receiver_names_what_it_took_in_one_order_or_nothing() {
-        assert_eq!(PeerMessageMember::taken(false, false), None);
+        let brief = PeerBrief::new(PeerBriefTopic::parse("status").unwrap());
+        let attachments = vec![PeerAttachment::too_large(None, "text/plain", 2, 1)];
+        assert_eq!(PeerMessageMember::taken(&PeerMessageMarks::default()), None);
         assert_eq!(
-            PeerMessageMember::taken(true, false),
+            PeerMessageMember::taken(&PeerMessageMarks::default().with_brief(brief.clone())),
             Some(vec![PeerMessageMember::Brief])
         );
         assert_eq!(
-            PeerMessageMember::taken(false, true),
+            PeerMessageMember::taken(
+                &PeerMessageMarks::default().with_attachments(attachments.clone())
+            ),
             Some(vec![PeerMessageMember::Attachments])
         );
         assert_eq!(
-            PeerMessageMember::taken(true, true),
+            PeerMessageMember::taken(
+                &PeerMessageMarks::default()
+                    .with_attachments(attachments)
+                    .with_brief(brief)
+            ),
             Some(vec![
                 PeerMessageMember::Brief,
                 PeerMessageMember::Attachments

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,8 +12,10 @@ use rusqlite::{
 };
 
 use crate::WorkGraphError;
+use crate::feed::WorkGraphEventRecord;
 use crate::machines::work_item_admission::WorkItemAdmissionPhase;
 use crate::machines::workgraph_lifecycle::{WorkAdmissionDigestRef, WorkAdmissionKeyRef};
+use crate::types::WorkOwnerKey;
 use crate::types::{
     AttentionListRequest, AttentionPruneRequest, ClaimWorkItemRequest, ObserveReadinessRequest,
     WorkAttentionBinding, WorkAttentionBindingId, WorkAttentionStatus, WorkEdge,
@@ -278,6 +280,16 @@ pub trait WorkGraphStore: Send + Sync {
         _observed_at: DateTime<Utc>,
     ) -> Result<Option<WorkItem>, WorkGraphError> {
         Err(unsupported(self.kind()))
+    }
+
+    /// The face of this store that records, with each event, who wrote it
+    /// and the labels its item carried before it
+    /// ([`WorkGraphAttributedStore`]). `None`, the provided answer, for a
+    /// store that records neither: its events are nobody's own, and a read
+    /// of the event feed that asks for a label or for the feed without the
+    /// caller's own events is refused on it, never answered in part.
+    fn attributed(&self) -> Option<&dyn WorkGraphAttributedStore> {
+        None
     }
 
     /// Atomically update one item and its attention bindings under one store
@@ -863,6 +875,47 @@ pub trait WorkGraphStore: Send + Sync {
     }
 }
 
+/// The face of a store that records, in the mutation that appends an event,
+/// who wrote the event and the labels its item carried before it. A store
+/// has this face or it does not
+/// ([`WorkGraphStore::attributed`]); nothing else says whether its events
+/// name their writer.
+///
+/// Such a store records the labels before a change by itself: an update
+/// that leaves an item with other labels than the stored item carried
+/// appends its event with those earlier labels beside it.
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait WorkGraphAttributedStore: Send + Sync {
+    /// A view of this same store for the caller `actor`: every event a write
+    /// through the view appends, the ones the store builds itself included,
+    /// is recorded with `actor` as its writer, in that write's own mutation.
+    /// The view reads what the store reads.
+    fn for_actor(&self, actor: WorkOwnerKey) -> Arc<dyn WorkGraphStore>;
+
+    /// The caller this view of the store writes for: the key
+    /// [`Self::for_actor`] was asked with, `None` for the store itself. It
+    /// is the one place that says who a write through this value is
+    /// recorded for.
+    fn actor(&self) -> Option<&WorkOwnerKey>;
+
+    /// The events [`WorkGraphStore::list_public_events`] answers for
+    /// `filter`, each as recorded.
+    async fn list_public_event_records(
+        &self,
+        filter: WorkGraphEventFilter,
+    ) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError>;
+}
+
+/// The labels `previous` carried, when `item` no longer carries exactly
+/// those: what a store records beside the event of an update that changes
+/// an item's labels.
+fn labels_before_change(previous: Option<&WorkItem>, item: &WorkItem) -> Option<BTreeSet<String>> {
+    previous
+        .filter(|previous| previous.labels != item.labels)
+        .map(|previous| previous.labels.clone())
+}
+
 #[derive(Default)]
 pub struct DisabledWorkGraphStore;
 
@@ -1128,6 +1181,10 @@ fn recorded_admission_state(key: String, digest: String) -> WorkItemAdmissionSta
 #[derive(Default)]
 pub struct MemoryWorkGraphStore {
     inner: Arc<RwLock<MemoryWorkGraphState>>,
+    /// The caller this view of the store writes for: the actor recorded
+    /// with every event a write through it appends. `None` on the store
+    /// itself. Set only by [`WorkGraphAttributedStore::for_actor`].
+    actor: Option<WorkOwnerKey>,
 }
 
 #[derive(Default)]
@@ -1174,8 +1231,16 @@ struct MemoryWorkGraphState {
     // created on one of them that has no ledger row begins unresolved.
     attention_older_items: std::collections::BTreeSet<(String, WorkNamespace, WorkItemId)>,
     edges: Vec<WorkEdge>,
-    events: Vec<WorkGraphEvent>,
+    events: Vec<WorkGraphEventRecord>,
     next_event_seq: i64,
+}
+
+impl MemoryWorkGraphStore {
+    /// `event` as a write through this view records it: with the view's
+    /// actor as its writer.
+    fn recorded(&self, event: WorkGraphEvent) -> WorkGraphEventRecord {
+        WorkGraphEventRecord::new(event).written_by(self.actor.as_ref())
+    }
 }
 
 impl MemoryWorkGraphStore {
@@ -1240,7 +1305,7 @@ impl MemoryWorkGraphStore {
                 .item_admissions
                 .insert(admission_index, (item.id.clone(), request_digest));
             guard.items.insert(key, item.clone());
-            guard.append_event(event);
+            guard.append_event(self.recorded(event));
             Ok(WorkItemAdmissionInsert::Inserted(item))
         })
     }
@@ -1305,8 +1370,8 @@ impl MemoryWorkGraphStore {
         if let Some(first_row) = first_row {
             guard.attention_weighing.insert(attention_key, first_row);
         }
-        guard.append_event(item_event);
-        guard.append_event(attention_event);
+        guard.append_event(self.recorded(item_event));
+        guard.append_event(self.recorded(attention_event));
         Ok((item, attention))
     }
 }
@@ -1344,7 +1409,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             &mut event,
         )?;
         guard.items.insert(key, item.clone());
-        guard.append_event(event);
+        guard.append_event(self.recorded(event));
         Ok(item)
     }
 
@@ -1452,8 +1517,9 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         // The marks this write owes, read before anything is changed: a
         // mark that cannot be made leaves the store as it was.
         let marks = guard.item_write_marks(&item, expected_previous_revision, &[], &written_by)?;
+        let previous_labels = labels_before_change(Some(&previous), &item);
         guard.items.insert(key, item.clone());
-        guard.append_event(event);
+        guard.append_event(self.recorded(event).with_previous_labels(previous_labels));
         guard.apply_item_write_marks(marks);
         Ok(item)
     }
@@ -1553,9 +1619,9 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         let marks = guard.item_write_marks(&item, previous.revision, &[], &written_by)?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
-            guard.append_event(refresh_event);
+            guard.append_event(self.recorded(refresh_event));
         }
-        guard.append_event(event);
+        guard.append_event(self.recorded(event));
         guard.apply_item_write_marks(marks);
         Ok(Some(item))
     }
@@ -1652,9 +1718,9 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         let marks = guard.item_write_marks(&item, previous.revision, &[], &written_by)?;
         guard.items.insert(key, item.clone());
         if let Some(refresh_event) = refresh_event {
-            guard.append_event(refresh_event);
+            guard.append_event(self.recorded(refresh_event));
         }
-        guard.append_event(event);
+        guard.append_event(self.recorded(event));
         guard.apply_item_write_marks(marks);
         Ok(Some(item))
     }
@@ -1742,7 +1808,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             stopped_attention.push((stopped, event));
         }
         guard.items.insert(key, terminal.clone());
-        guard.append_event(item_event);
+        guard.append_event(self.recorded(item_event));
         for (binding, event) in stopped_attention {
             let key = attention_key(
                 &binding.work_ref.realm_id,
@@ -1750,7 +1816,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 &binding.binding_id,
             );
             guard.attention.insert(key, binding);
-            guard.append_event(event);
+            guard.append_event(self.recorded(event));
         }
         Ok(Some(terminal))
     }
@@ -1855,6 +1921,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         let event_high_water_mark = guard
             .events
             .iter()
+            .map(|record| &record.event)
             .filter(|event| event.realm_id == realm_id && &event.namespace == namespace)
             .filter_map(|event| event.seq)
             .max();
@@ -1910,7 +1977,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             guard.execution_recovery.insert(key.clone());
         }
         guard.execution_bindings.insert(key, binding.clone());
-        guard.append_event(event);
+        guard.append_event(self.recorded(event));
         Ok(binding)
     }
 
@@ -1997,7 +2064,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             guard.execution_recovery.insert(key.clone());
         }
         guard.execution_bindings.insert(key, binding.clone());
-        guard.append_event(event);
+        guard.append_event(self.recorded(event));
         Ok(binding)
     }
 
@@ -2212,7 +2279,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         if let Some(first_row) = first_row {
             guard.attention_weighing.insert(key, first_row);
         }
-        guard.append_event(event);
+        guard.append_event(self.recorded(event));
         Ok(attention)
     }
 
@@ -2246,7 +2313,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             return Err(active_target_conflict(&attention, &occupant));
         }
         guard.attention.insert(key, attention.clone());
-        guard.append_event(event);
+        guard.append_event(self.recorded(event));
         Ok(attention)
     }
 
@@ -2350,8 +2417,8 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         if let Some(first_row) = first_row {
             guard.attention_weighing.insert(replacement_key, first_row);
         }
-        guard.append_event(previous_event);
-        guard.append_event(replacement_event);
+        guard.append_event(self.recorded(previous_event));
+        guard.append_event(self.recorded(replacement_event));
         Ok((previous, replacement))
     }
 
@@ -2463,8 +2530,12 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .collect();
         let marks =
             guard.item_write_marks(&item, expected_previous_revision, &updated, &written_by)?;
+        let previous_labels = labels_before_change(Some(&previous), &item);
         guard.items.insert(key, item.clone());
-        guard.append_event(item_event);
+        guard.append_event(
+            self.recorded(item_event)
+                .with_previous_labels(previous_labels),
+        );
         for (attention, _, event) in attention_updates {
             let key = attention_key(
                 &attention.work_ref.realm_id,
@@ -2472,7 +2543,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 &attention.binding_id,
             );
             guard.attention.insert(key, attention);
-            guard.append_event(event);
+            guard.append_event(self.recorded(event));
         }
         guard.apply_item_write_marks(marks);
         Ok(item)
@@ -2581,7 +2652,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             return Err(duplicate_edge_error(&edge));
         }
         guard.edges.push(edge.clone());
-        guard.append_event(event);
+        guard.append_event(self.recorded(event));
         Ok(edge)
     }
 
@@ -2610,7 +2681,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .collect::<Vec<_>>();
         WorkGraphMachine::validate_link(&edge, &existing_items, &existing_edges)?;
         guard.edges.push(edge.clone());
-        guard.append_event(event);
+        guard.append_event(self.recorded(event));
         Ok(edge)
     }
 
@@ -2652,6 +2723,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         let events = guard
             .events
             .iter()
+            .map(|record| &record.event)
             .filter(|event| event_matches_filter(event, &filter))
             .take(filter.limit.unwrap_or(usize::MAX))
             .cloned()
@@ -2671,6 +2743,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         Ok(guard
             .events
             .iter()
+            .map(|record| &record.event)
             .filter(|event| event_matches_filter(event, &filter))
             .filter(|event| !is_internal_execution_event(event.kind))
             .take(limit)
@@ -2686,17 +2759,56 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         Ok(guard
             .events
             .iter()
+            .map(|record| &record.event)
             .filter(|event| event_matches_filter(event, &filter))
             .filter_map(|event| event.seq)
             .max())
     }
+
+    fn attributed(&self) -> Option<&dyn WorkGraphAttributedStore> {
+        Some(self)
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl WorkGraphAttributedStore for MemoryWorkGraphStore {
+    fn for_actor(&self, actor: WorkOwnerKey) -> Arc<dyn WorkGraphStore> {
+        Arc::new(Self {
+            inner: Arc::clone(&self.inner),
+            actor: Some(actor),
+        })
+    }
+
+    fn actor(&self) -> Option<&WorkOwnerKey> {
+        self.actor.as_ref()
+    }
+
+    async fn list_public_event_records(
+        &self,
+        filter: WorkGraphEventFilter,
+    ) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError> {
+        let limit = filter.limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let guard = self.inner.read().await;
+        Ok(guard
+            .events
+            .iter()
+            .filter(|record| event_matches_filter(&record.event, &filter))
+            .filter(|record| !is_internal_execution_event(record.event.kind))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
 }
 
 impl MemoryWorkGraphState {
-    fn append_event(&mut self, mut event: WorkGraphEvent) {
+    fn append_event(&mut self, mut record: WorkGraphEventRecord) {
         self.next_event_seq += 1;
-        event.seq = Some(self.next_event_seq);
-        self.events.push(event);
+        record.event.seq = Some(self.next_event_seq);
+        self.events.push(record);
     }
 }
 
@@ -3194,6 +3306,10 @@ pub struct SqliteWorkGraphStore {
     // two unwind auto traits of every implementation.
     attention_continuity_witness:
         std::sync::OnceLock<Arc<dyn attention_weighing::AttentionContinuityWitness>>,
+    /// The caller this view of the store writes for: the actor recorded
+    /// with every event a write through it appends. `None` on the store
+    /// itself. Set only by [`WorkGraphAttributedStore::for_actor`].
+    actor: Option<WorkOwnerKey>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3202,6 +3318,7 @@ impl SqliteWorkGraphStore {
         let store = Self {
             path: path.into(),
             attention_continuity_witness: std::sync::OnceLock::new(),
+            actor: None,
         };
         let legacy_tables = pre_namespace_tables_with_rows(&store.path)?;
         if !legacy_tables.is_empty() {
@@ -3505,7 +3622,7 @@ impl SqliteWorkGraphStore {
                 enrich_item_transition_facts(None, &mut item, items.iter(), edges.iter(), &mut event)?;
                 insert_item_tx(&tx, &item)?;
                 insert_item_admission_tx(&tx, &item, &admission_key, &request_digest)?;
-                insert_event_tx(&tx, &event)?;
+                insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
                 tx.commit()
                     .map_err(|err| WorkGraphError::Store(err.to_string()))?;
                 Ok(WorkItemAdmissionInsert::Inserted(item))
@@ -3565,8 +3682,8 @@ impl SqliteWorkGraphStore {
                 creator,
                 None,
             );
-            insert_event_tx(&tx, &item_event)?;
-            insert_event_tx(&tx, &attention_event)?;
+            insert_event_record_tx(&tx, &item_event, self.actor.as_ref(), None)?;
+            insert_event_record_tx(&tx, &attention_event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok((item, attention))
@@ -3607,7 +3724,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             let edges = list_sqlite_edges(&tx, &item.realm_id, &item.namespace, None)?;
             enrich_item_transition_facts(None, &mut item, items.iter(), edges.iter(), &mut event)?;
             insert_item_tx(&tx, &item)?;
-            insert_event_tx(&tx, &event)?;
+            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(item)
@@ -3721,7 +3838,8 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                     )),
                 };
             }
-            insert_event_tx(&tx, &event)?;
+            let previous_labels = labels_before_change(previous.as_ref(), &item);
+            insert_event_record_tx(&tx, &event, self.actor.as_ref(), previous_labels.as_ref())?;
             // The ledger's mark of this write, in this transaction.
             if let Err(error) = attention_weighing::mark_in_item_write_transaction(
                 &tx,
@@ -3857,9 +3975,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 });
             }
             if let Some(refresh_event) = refresh_event {
-                insert_event_tx(&tx, &refresh_event)?;
+                insert_event_record_tx(&tx, &refresh_event, self.actor.as_ref(), None)?;
             }
-            insert_event_tx(&tx, &event)?;
+            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
             // The ledger's mark of this write, in this transaction.
             if let Err(error) = attention_weighing::mark_in_item_write_transaction(
                 &tx,
@@ -3990,9 +4108,9 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 });
             }
             if let Some(refresh_event) = refresh_event {
-                insert_event_tx(&tx, &refresh_event)?;
+                insert_event_record_tx(&tx, &refresh_event, self.actor.as_ref(), None)?;
             }
-            insert_event_tx(&tx, &event)?;
+            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
             // The ledger's mark of this write, in this transaction.
             if let Err(error) = attention_weighing::mark_in_item_write_transaction(
                 &tx,
@@ -4113,7 +4231,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                         .unwrap_or(previous.revision),
                 });
             }
-            insert_event_tx(&tx, &item_event)?;
+            insert_event_record_tx(&tx, &item_event, self.actor.as_ref(), None)?;
             for (binding, expected_revision, event) in &stopped_attention {
                 let changed = update_attention_tx(&tx, binding, *expected_revision)?;
                 if changed == 0 {
@@ -4122,7 +4240,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                         binding.binding_id
                     )));
                 }
-                insert_event_tx(&tx, event)?;
+                insert_event_record_tx(&tx, event, self.actor.as_ref(), None)?;
             }
             tx.commit()
                 .map_err(|error| WorkGraphError::Store(error.to_string()))?;
@@ -4273,7 +4391,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 bindings.iter(),
             )?;
             insert_execution_binding_tx(&tx, &binding)?;
-            insert_event_tx(&tx, &event)?;
+            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(binding)
@@ -4401,7 +4519,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                     ))),
                 };
             }
-            insert_event_tx(&tx, &event)?;
+            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|error| WorkGraphError::Store(error.to_string()))?;
             Ok(binding)
@@ -4552,7 +4670,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 creator,
                 None,
             );
-            insert_event_tx(&tx, &event)?;
+            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(attention)
@@ -4596,7 +4714,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             if let Some(occupant) = active_target_occupant_tx(&tx, &attention)? {
                 return Err(active_target_conflict(&attention, &occupant));
             }
-            insert_event_tx(&tx, &event)?;
+            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(attention)
@@ -4674,8 +4792,8 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 creator,
                 Some(&previous.binding_id),
             );
-            insert_event_tx(&tx, &previous_event)?;
-            insert_event_tx(&tx, &replacement_event)?;
+            insert_event_record_tx(&tx, &previous_event, self.actor.as_ref(), None)?;
+            insert_event_record_tx(&tx, &replacement_event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok((previous, replacement))
@@ -4748,7 +4866,13 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                     )),
                 };
             }
-            insert_event_tx(&tx, &item_event)?;
+            let previous_labels = labels_before_change(previous.as_ref(), &item);
+            insert_event_record_tx(
+                &tx,
+                &item_event,
+                self.actor.as_ref(),
+                previous_labels.as_ref(),
+            )?;
             for (attention, expected_revision, event) in &attention_updates {
                 let changed = update_attention_tx(&tx, attention, *expected_revision)?;
                 if changed == 0 {
@@ -4776,7 +4900,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 if let Some(occupant) = active_target_occupant_tx(&tx, attention)? {
                     return Err(active_target_conflict(attention, &occupant));
                 }
-                insert_event_tx(&tx, event)?;
+                insert_event_record_tx(&tx, event, self.actor.as_ref(), None)?;
             }
             // The ledger's mark of this write, in this transaction and
             // after its binding updates.
@@ -4928,7 +5052,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             insert_edge_tx(&tx, &edge)?;
-            insert_event_tx(&tx, &event)?;
+            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(edge)
@@ -4956,7 +5080,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             )?;
             WorkGraphMachine::validate_link(&edge, &existing_items, &existing_edges)?;
             insert_edge_tx(&tx, &edge)?;
-            insert_event_tx(&tx, &event)?;
+            insert_event_record_tx(&tx, &event, self.actor.as_ref(), None)?;
             tx.commit()
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(edge)
@@ -4999,6 +5123,33 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         filter: WorkGraphEventFilter,
     ) -> Result<Option<i64>, WorkGraphError> {
         self.with_observation(|conn| latest_sqlite_event_seq(conn, &filter))
+    }
+
+    fn attributed(&self) -> Option<&dyn WorkGraphAttributedStore> {
+        Some(self)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[async_trait]
+impl WorkGraphAttributedStore for SqliteWorkGraphStore {
+    fn for_actor(&self, actor: WorkOwnerKey) -> Arc<dyn WorkGraphStore> {
+        Arc::new(Self {
+            path: self.path.clone(),
+            attention_continuity_witness: std::sync::OnceLock::new(),
+            actor: Some(actor),
+        })
+    }
+
+    fn actor(&self) -> Option<&WorkOwnerKey> {
+        self.actor.as_ref()
+    }
+
+    async fn list_public_event_records(
+        &self,
+        filter: WorkGraphEventFilter,
+    ) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError> {
+        self.with_observation(|conn| list_sqlite_public_event_records(conn, &filter))
     }
 }
 
@@ -5916,10 +6067,46 @@ fn map_sqlite_insert_edge_error(err: rusqlite::Error, edge: &WorkEdge) -> WorkGr
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn insert_event_tx(tx: &Transaction<'_>, event: &WorkGraphEvent) -> Result<(), WorkGraphError> {
-    let json =
-        serde_json::to_string(event).map_err(|err| WorkGraphError::Store(err.to_string()))?;
+    insert_event_record_tx(tx, event, None, None)
+}
+
+/// The stored form of an event with what the store records beside it: the
+/// event's own JSON object with `actor` and `previous_labels` as two more
+/// members, each left out when it is not recorded. A reader of the event
+/// alone ignores both.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(serde::Serialize)]
+struct StoredEventRecord<'a> {
+    #[serde(flatten)]
+    event: &'a WorkGraphEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actor: Option<&'a WorkOwnerKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_labels: Option<&'a BTreeSet<String>>,
+}
+
+/// Append `event` in this transaction, recorded with its writer and the
+/// labels its item carried before it. An event with neither is stored as
+/// the event's own JSON, byte for byte what an earlier release stored.
+#[cfg(not(target_arch = "wasm32"))]
+fn insert_event_record_tx(
+    tx: &Transaction<'_>,
+    event: &WorkGraphEvent,
+    actor: Option<&WorkOwnerKey>,
+    previous_labels: Option<&BTreeSet<String>>,
+) -> Result<(), WorkGraphError> {
+    let json = if actor.is_none() && previous_labels.is_none() {
+        serde_json::to_string(event)
+    } else {
+        serde_json::to_string(&StoredEventRecord {
+            event,
+            actor,
+            previous_labels,
+        })
+    }
+    .map_err(|err| WorkGraphError::Store(err.to_string()))?;
     tx.execute(
         "INSERT INTO workgraph_events
             (realm_id, namespace, item_id, event_kind, at_utc, event_json)
@@ -6380,6 +6567,37 @@ fn list_sqlite_public_events(
     conn: &Connection,
     filter: &WorkGraphEventFilter,
 ) -> Result<Vec<WorkGraphEvent>, WorkGraphError> {
+    list_sqlite_public_event_rows(conn, filter, |row| {
+        let seq = row.get::<_, i64>(0)?;
+        let mut event = row_json::<WorkGraphEvent>(row, 1)?;
+        event.seq = Some(seq);
+        Ok(event)
+    })
+}
+
+/// The public events of `filter`, each with what the store recorded beside
+/// it.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_sqlite_public_event_records(
+    conn: &Connection,
+    filter: &WorkGraphEventFilter,
+) -> Result<Vec<WorkGraphEventRecord>, WorkGraphError> {
+    list_sqlite_public_event_rows(conn, filter, |row| {
+        let seq = row.get::<_, i64>(0)?;
+        let mut record = row_json::<WorkGraphEventRecord>(row, 1)?;
+        record.event.seq = Some(seq);
+        Ok(record)
+    })
+}
+
+/// The rows (`seq`, `event_json`) of the public events of `filter`, in
+/// sequence order, each read by `read_row`.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_sqlite_public_event_rows<T>(
+    conn: &Connection,
+    filter: &WorkGraphEventFilter,
+    read_row: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, WorkGraphError> {
     let limit = filter.limit.unwrap_or(usize::MAX);
     if limit == 0 {
         return Ok(Vec::new());
@@ -6414,12 +6632,7 @@ fn list_sqlite_public_events(
         .prepare(&sql)
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            let seq = row.get::<_, i64>(0)?;
-            let mut event = row_json::<WorkGraphEvent>(row, 1)?;
-            event.seq = Some(seq);
-            Ok(event)
-        })
+        .query_map(rusqlite::params_from_iter(params.iter()), read_row)
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|err| WorkGraphError::Store(err.to_string()))

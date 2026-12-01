@@ -9,7 +9,7 @@ use crate::types::{
     LinkWorkItemsRequest, PolicyEscalateRequest, ReadyWorkFilter, ReleaseWorkItemRequest,
     UpdateWorkItemRequest, WorkGraphSnapshotFilter, WorkItemFilter, WorkItemId, WorkNamespace,
 };
-use crate::{CreateWorkItemRequest, WorkGraphError, WorkGraphService};
+use crate::{CreateWorkItemRequest, WorkGraphError, WorkGraphFeedFilter, WorkGraphService};
 
 mod evidence_page;
 
@@ -143,7 +143,7 @@ impl WorkGraphToolContract {
                 "Read a WorkGraph observability snapshot, most recently updated items first. A snapshot that ends early has `truncated: true` and a `next_cursor` to pass back as `cursor`."
             }
             Self::Events => {
-                "Read WorkGraph event history in sequence order. A result that ends early has `truncated: true` and a `next_after_seq` to pass back as `after_seq`."
+                "Read WorkGraph event history in sequence order. A result that ends early has `truncated: true` and a `next_after_seq` to pass back as `after_seq`. Each event names its `actor`, the caller that wrote it, when the host knew one. `exclude_own: true` leaves out the events you wrote yourself; `labels` keeps only the events of items that carried every named label before the event or after it, so the event that takes a label off an item is still in that label's feed."
             }
             Self::Claim => "Claim a ready WorkGraph item with CAS revision checking.",
             Self::Release => "Release a claimed WorkGraph item.",
@@ -425,8 +425,13 @@ pub(crate) async fn handle_workgraph_tools_call(
         }
         WorkGraphToolContract::Events => {
             let filter: WorkGraphEventFilterParams = parse(arguments)?;
+            // Whose events are the caller's own is the service's fact: the
+            // arguments say only whether to leave them out.
+            let feed = WorkGraphFeedFilter::default()
+                .with_labels(filter.labels.clone())
+                .excluding_own(filter.exclude_own);
             let page = service
-                .events_page(filter.into())
+                .events_page_in_feed(filter.into(), &feed)
                 .await
                 .map_err(map_error)?;
             page_value(&page)
@@ -465,6 +470,10 @@ struct WorkGraphEventFilterParams {
     after_seq: Option<i64>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    labels: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    exclude_own: bool,
 }
 
 impl From<WorkGraphEventFilterParams> for WorkGraphEventFilter {
@@ -795,6 +804,21 @@ fn events_schema() -> Value {
         (
             "limit".to_string(),
             json!({ "type": "integer", "minimum": 1 }),
+        ),
+        (
+            "labels".to_string(),
+            json!({
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Keep only the events of items that carried every one of these labels before the event or after it: the event that takes a label off an item is in that label's feed, the item's later events are not. An event with no item is in no label's feed."
+            }),
+        ),
+        (
+            "exclude_own".to_string(),
+            json!({
+                "type": "boolean",
+                "description": "Leave out the events you wrote yourself. Events with no actor are kept."
+            }),
         ),
     ]);
     object(properties, &[])

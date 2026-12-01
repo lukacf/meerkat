@@ -7,6 +7,9 @@ use meerkat_core::SessionId;
 use meerkat_core::service::WorkGraphNamespaceGrant;
 use serde_json::json;
 
+use crate::feed::{
+    WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage, event_passes_feed,
+};
 use crate::machine::{WorkAttentionMachine, WorkGraphMachine, completion_policy_name};
 use crate::machines::work_item_admission as admission_dsl;
 use crate::machines::workgraph_lifecycle as wg_dsl;
@@ -77,6 +80,9 @@ const fn execution_evidence_provenance_kind(kind: WorkExecutionEvidenceKind) -> 
 const EXECUTION_PROJECTION_CAS_ATTEMPTS: usize = 8;
 const MAX_REVIEWER_QUORUM_THRESHOLD: u16 = 64;
 const DEFAULT_COLLECTION_LIMIT: usize = 100;
+/// How many public events one store read of a filtered feed asks for at
+/// least: a filtered page reads on in batches of this size until it is full.
+const FEED_READ_BATCH: usize = 256;
 const MAX_COLLECTION_LIMIT: usize = 1000;
 
 /// Whether `item` is terminal (`completed`, `cancelled`, `failed`). A terminal
@@ -228,6 +234,73 @@ impl WorkGraphService {
 
     pub fn attention_realm_resolver(&self) -> Option<Arc<dyn AttentionTargetRealmResolver>> {
         self.attention_realm_resolver.clone()
+    }
+
+    /// A copy of this service bound to `caller`, the host's key of the
+    /// session or person a call is made for. The copy writes through the
+    /// store's view for `caller`
+    /// ([`crate::WorkGraphAttributedStore::for_actor`]), so every event its
+    /// writes append, the ones the store builds itself included, is recorded
+    /// with `caller` as its actor in the same mutation.
+    ///
+    /// Who a service value writes for is one fact, held by the store it
+    /// writes through ([`Self::caller`]): a service built on a bound copy's
+    /// [`Self::store`] is bound to the same caller. A store with no
+    /// attributed face ([`WorkGraphStore::attributed`]) has no such view:
+    /// the copy then writes as before, its events are nobody's own, and it
+    /// is bound to nobody.
+    pub async fn for_caller(&self, caller: WorkOwnerKey) -> Result<Self, WorkGraphError> {
+        let mut bound = self.clone();
+        if let Some(attributed) = self.store.attributed() {
+            bound.store = attributed.for_actor(caller);
+        }
+        Ok(bound)
+    }
+
+    /// The caller this service value is bound to, if any: the caller of the
+    /// store view it writes through. Set only by [`Self::for_caller`]; never
+    /// read from a request.
+    pub fn caller(&self) -> Option<&WorkOwnerKey> {
+        self.store
+            .attributed()
+            .and_then(crate::WorkGraphAttributedStore::actor)
+    }
+
+    /// A copy of this service bound to the caller whose session `session_id`
+    /// is, by the host's own facts: the member whose session it is, when the
+    /// installed resolver ([`Self::with_attention_realm_resolver`]) knows
+    /// one, and the session itself otherwise. A resolver that cannot answer
+    /// refuses the call.
+    pub async fn for_session_caller(&self, session_id: &SessionId) -> Result<Self, WorkGraphError> {
+        let member = match self.attention_realm_resolver.as_ref() {
+            Some(resolver) => resolver.member_owner_key_for_session(session_id).await?,
+            None => None,
+        };
+        let caller = match member {
+            Some(member) => member,
+            None => WorkOwnerKey::session(session_id.to_string())?,
+        };
+        self.for_caller(caller).await
+    }
+
+    /// The actor a feed read leaves out: the bound caller when the filter
+    /// asks for the feed without the caller's own events, nobody otherwise.
+    /// A service value with no caller cannot say whose events are its own
+    /// and refuses the request.
+    fn excluded_actor(
+        &self,
+        feed: &WorkGraphFeedFilter,
+    ) -> Result<Option<WorkOwnerKey>, WorkGraphError> {
+        if !feed.exclude_own {
+            return Ok(None);
+        }
+        self.caller().cloned().map(Some).ok_or_else(|| {
+            WorkGraphError::InvalidInput(
+                "exclude_own leaves out the caller's own events, and this WorkGraph surface has \
+                 no caller bound by the host"
+                    .to_string(),
+            )
+        })
     }
 
     pub fn with_namespace_grant(
@@ -2124,6 +2197,108 @@ impl WorkGraphService {
             next_after_seq,
             event_high_water_mark,
         })
+    }
+
+    /// One page of the event feed: the events of [`Self::events_page`],
+    /// each as its store recorded it (with who wrote it and the labels its
+    /// item carried before it), narrowed by the feed filters: the events of
+    /// items under the asked labels, without the caller's own events when
+    /// that is asked.
+    ///
+    /// The service keeps both filters itself: it reads the store's recorded
+    /// public events in sequence order and goes on reading until it holds
+    /// one event past the page or the store has no more. A page that says
+    /// `truncated` is therefore full, its `next_after_seq` is its last
+    /// event, and nothing between two kept events is lost. A feed that asks
+    /// nothing is one store read, as [`Self::events_page`] is.
+    ///
+    /// Both filters read what a store records beside an event. On a store
+    /// with no attributed face ([`WorkGraphStore::attributed`]) a feed that
+    /// asks nothing is answered with the store's events as nobody's own, and
+    /// a feed that asks for a label or for the feed without the caller's own
+    /// events is refused with [`WorkGraphError::UnsupportedBackend`]: it is
+    /// never answered in part. `exclude_own` is also refused by a service
+    /// value with no bound caller.
+    pub async fn events_page_in_feed(
+        &self,
+        filter: WorkGraphEventFilter,
+        feed: &WorkGraphFeedFilter,
+    ) -> Result<WorkGraphFeedPage, WorkGraphError> {
+        let Some(attributed) = self.store.attributed() else {
+            if feed.asks_anything() {
+                return Err(WorkGraphError::UnsupportedBackend(
+                    self.store.kind().to_string(),
+                ));
+            }
+            let page = self.events_page(filter).await?;
+            return Ok(WorkGraphFeedPage::new(
+                page.events
+                    .into_iter()
+                    .map(WorkGraphEventRecord::new)
+                    .collect(),
+                page.truncated,
+                page.next_after_seq,
+                page.event_high_water_mark,
+            ));
+        };
+        let excluded = self.excluded_actor(feed)?;
+        let filter = self.normalize_event_filter(filter)?;
+        let (realm_id, namespace) =
+            self.scope(filter.realm_id.clone(), filter.namespace.clone())?;
+        let limit = filter.limit.unwrap_or(DEFAULT_COLLECTION_LIMIT);
+        let wanted = limit.saturating_add(1);
+        // A feed that asks nothing keeps every event it reads, so one read
+        // of the page and one event past it is the whole page.
+        let batch = if feed.asks_anything() {
+            wanted.max(FEED_READ_BATCH)
+        } else {
+            wanted
+        };
+        let mut kept: Vec<WorkGraphEventRecord> = Vec::new();
+        let mut after_seq = filter.after_seq;
+        loop {
+            let read = attributed
+                .list_public_event_records(WorkGraphEventFilter {
+                    after_seq,
+                    limit: Some(batch),
+                    ..filter.clone()
+                })
+                .await?;
+            let exhausted = read.len() < batch;
+            let last_seq = read.last().and_then(|record| record.event.seq);
+            for record in read {
+                if event_passes_feed(&record, &feed.labels, excluded.as_ref()) {
+                    kept.push(record);
+                    if kept.len() == wanted {
+                        break;
+                    }
+                }
+            }
+            if kept.len() == wanted || exhausted {
+                break;
+            }
+            // Continue after the last event this read examined. A store
+            // whose events carry no sequence, or whose read did not move
+            // forward, cannot be continued.
+            match last_seq {
+                Some(seq) if after_seq.is_none_or(|seen| seq > seen) => after_seq = Some(seq),
+                _ => break,
+            }
+        }
+        let truncated = kept.len() > limit;
+        kept.truncate(limit);
+        let next_after_seq = if truncated {
+            kept.last().and_then(|record| record.event.seq)
+        } else {
+            None
+        };
+        let event_high_water_mark = self.ledger_high_water_mark(&realm_id, &namespace).await?;
+        Ok(WorkGraphFeedPage::new(
+            kept,
+            Some(truncated),
+            next_after_seq,
+            event_high_water_mark,
+        ))
     }
 
     /// The event ledger's highest sequence in one realm and namespace,

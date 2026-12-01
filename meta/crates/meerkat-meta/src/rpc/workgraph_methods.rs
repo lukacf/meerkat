@@ -780,8 +780,10 @@ pub(crate) async fn handle_workgraph_method(
         }
         "meta/workgraph/events" => {
             let filter: WorkGraphEventFilter = parse_request(object)?;
+            // The event page answer with what the store recorded beside each
+            // event (who wrote it, the labels before it); no feed filter.
             let page = service
-                .events_page(filter)
+                .events_page_in_feed(filter, &meerkat::WorkGraphFeedFilter::default())
                 .await
                 .map_err(workgraph_error_to_rpc)?;
             Ok(to_result_value(&page))

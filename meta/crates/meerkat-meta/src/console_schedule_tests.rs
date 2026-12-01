@@ -2999,8 +2999,14 @@ fn memory_store() -> (Arc<dyn ScheduleStore>, Option<tempfile::TempDir>) {
 
 fn sqlite_store() -> (Arc<dyn ScheduleStore>, Option<tempfile::TempDir>) {
     let dir = tempfile::tempdir().expect("a directory for the SQLite schedule store");
-    let store = SqliteScheduleStore::open(dir.path().join("schedule.sqlite3"))
-        .expect("open the SQLite schedule store");
+    let store = SqliteScheduleStore::open(
+        crate::storage_layout::MetaStorageLayout::with_injected_roots(
+            dir.path().to_path_buf(),
+            None,
+        )
+        .schedule_db(),
+    )
+    .expect("open the SQLite schedule store");
     (Arc::new(store), Some(dir))
 }
 

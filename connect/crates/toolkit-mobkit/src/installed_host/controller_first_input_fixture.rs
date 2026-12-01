@@ -35,6 +35,11 @@ tokio::task_local! {
     /// read where the member's initial surface is provisioned, on the task
     /// that opens the host.
     pub(crate) static RECORDED_NATIVE_TOOLS_OF_THIS_HOST: Vec<meerkat_core::ToolIdentity>;
+    /// The record a row writes for the installed member leaves out the
+    /// deferred catalog's two control tools, where the fixture writes them:
+    /// the record of a host whose runtime did not compose them for the
+    /// member. Read where the member's initial surface is provisioned.
+    pub(crate) static RECORD_OMITS_THE_CATALOG_CONTROLS: bool;
 }
 
 pub(crate) struct Host {
@@ -1001,7 +1006,11 @@ fn provision_selected_source_with_workflow_members(
             Arc::new(meerkat_tools::CatalogControlVisibilityProvider::new()),
         );
         surface.extend(catalog.tools().iter().map(|tool| tool.identity()));
-    } else if !probe || human_policy || catalog_probe {
+    } else if (!probe || human_policy || catalog_probe)
+        && !RECORD_OMITS_THE_CATALOG_CONTROLS
+            .try_with(|omits| *omits)
+            .unwrap_or(false)
+    {
         // Plain, configured and exact catalog/human-policy fixtures compose native
         // catalog controls from their initially empty MCP router. Select the native
         // definitions in the artifact without granting operation authority.

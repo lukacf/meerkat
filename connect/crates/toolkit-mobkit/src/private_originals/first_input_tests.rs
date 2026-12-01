@@ -1079,6 +1079,53 @@ async fn a_surface_that_records_a_native_tools_name_for_another_kind_is_still_re
     );
 }
 
+/// The installed member's recorded surface holds the five comms tools and
+/// leaves out the deferred catalog's two control tools, as the record of a
+/// host does whose bundle was completed on a runtime that did not compose
+/// them for this member. The completed bundle starts, the member is built
+/// through the installed registration and is offered the two controls, and
+/// it holds no other tool outside its record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surface_recorded_without_the_catalog_controls_starts_its_member_with_them() {
+    use crate::installed_host::controller_first_input_fixture::{
+        RECORD_OMITS_THE_CATALOG_CONTROLS, recorded_comms_tool,
+    };
+    let recorded: Vec<meerkat_core::ToolIdentity> = [
+        "peers",
+        "reply_to_peer",
+        "send_message",
+        "send_request",
+        "send_response",
+    ]
+    .into_iter()
+    .map(recorded_comms_tool)
+    .collect();
+    let fixture = RECORD_OMITS_THE_CATALOG_CONTROLS
+        .scope(true, FirstFixture::new(true))
+        .await;
+    let visible = fixture
+        .service
+        .live_visible_tool_defs(&fixture.session)
+        .await;
+    let cleanup = fixture.shutdown().await;
+    assert!(cleanup.is_ok(), "{cleanup:?}");
+    let visible = visible.expect("the member's session is live");
+    let mut outside_the_record: Vec<&str> = visible
+        .iter()
+        .filter(|tool| !recorded.contains(&tool.identity()))
+        .map(|tool| tool.name.as_str())
+        .collect();
+    outside_the_record.sort_unstable();
+    assert_eq!(
+        outside_the_record,
+        [
+            meerkat_core::tool_catalog::TOOL_CATALOG_LOAD_NAME,
+            meerkat_core::tool_catalog::TOOL_CATALOG_SEARCH_NAME,
+        ]
+    );
+    assert_eq!(comms_names(&visible).len(), recorded.len());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unbound_first_conversation_uses_only_controller_authority_and_replays_exactly() {
     let fixture = FirstFixture::new(true).await;

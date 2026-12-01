@@ -5248,20 +5248,15 @@ macro_rules! mob_catalog_machine_dsl {
                         ) == false)))
         }
 
+        // One peer id, current or prior, has one owning identity. The native
+        // predicate reads each endpoint once; asking
+        // `mob_machine_member_peer_id_available_for_identity` for every
+        // current and every prior endpoint states the same property and
+        // compares every pair of members.
         invariant member_peer_id_ownership_is_global_across_generations {
-            for_all(id in self.member_peer_endpoints.keys(),
-                mob_machine_member_peer_id_available_for_identity(
-                    self.member_peer_endpoints,
-                    self.member_prior_peer_endpoints,
-                    id,
-                    self.member_peer_endpoints.get_cloned(id).get("value")))
-            && for_all(id in self.member_prior_peer_endpoints.keys(),
-                for_all(prior_endpoint in self.member_prior_peer_endpoints.get_cloned(id).get("value"),
-                    mob_machine_member_peer_id_available_for_identity(
-                        self.member_peer_endpoints,
-                        self.member_prior_peer_endpoints,
-                        id,
-                        prior_endpoint)))
+            mob_machine_member_peer_id_ownership_is_global(
+                self.member_peer_endpoints,
+                self.member_prior_peer_endpoints)
         }
 
         invariant pending_session_ingress_detach_has_session_correlation {
@@ -5460,16 +5455,10 @@ macro_rules! mob_catalog_machine_dsl {
 
         // A peer id is the routing/authentication identity. Addresses may be
         // shared by a multiplexing host, but one live peer id must never route
-        // two distinct mob identities.
+        // two distinct mob identities. The native predicate reads each live
+        // endpoint once.
         invariant live_member_peer_ids_are_unique {
-            for_all(id in self.member_peer_endpoints.keys(),
-                for_all(other in self.member_peer_endpoints.keys(),
-                    id == other
-                    || mob_machine_member_peer_endpoint_peer_id(
-                        self.member_peer_endpoints.get_cloned(id).get("value")
-                    ) != mob_machine_member_peer_endpoint_peer_id(
-                        self.member_peer_endpoints.get_cloned(other).get("value")
-                    )))
+            mob_machine_live_member_peer_ids_are_unique(self.member_peer_endpoints)
         }
 
         invariant live_member_peer_ids_are_disjoint_from_hosts {
@@ -39412,6 +39401,39 @@ macro_rules! mob_catalog_machine_dsl {
                         .iter()
                         .all(|endpoint| endpoint.peer_id != candidate_endpoint.peer_id)
             })
+        }
+
+        // One pass over every endpoint, current and prior: each peer id has
+        // one owning identity. The same property as
+        // `mob_machine_member_peer_id_available_for_identity` asked for every
+        // current and every prior endpoint, which compares every pair.
+        fn mob_machine_member_peer_id_ownership_is_global(
+            current_endpoints: &std::collections::BTreeMap<AgentIdentity, MemberPeerEndpoint>,
+            prior_endpoints: &std::collections::BTreeMap<AgentIdentity, std::collections::BTreeSet<MemberPeerEndpoint>>,
+        ) -> bool {
+            let mut owners: std::collections::BTreeMap<&PeerId, &AgentIdentity> =
+                std::collections::BTreeMap::new();
+            let current = current_endpoints
+                .iter()
+                .map(|(identity, endpoint)| (identity, &endpoint.peer_id));
+            let prior = prior_endpoints.iter().flat_map(|(identity, endpoints)| {
+                endpoints
+                    .iter()
+                    .map(move |endpoint| (identity, &endpoint.peer_id))
+            });
+            current
+                .chain(prior)
+                .all(|(identity, peer_id)| *owners.entry(peer_id).or_insert(identity) == identity)
+        }
+
+        // One pass over the live endpoints: no two members hold one peer id.
+        fn mob_machine_live_member_peer_ids_are_unique(
+            current_endpoints: &std::collections::BTreeMap<AgentIdentity, MemberPeerEndpoint>,
+        ) -> bool {
+            let mut seen: std::collections::BTreeSet<&PeerId> = std::collections::BTreeSet::new();
+            current_endpoints
+                .values()
+                .all(|endpoint| seen.insert(&endpoint.peer_id))
         }
 
         fn mob_machine_member_has_no_external_peer_edges(

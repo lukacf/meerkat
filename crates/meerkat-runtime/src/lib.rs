@@ -1028,6 +1028,8 @@ impl TestPeerIngressRuntimeFinalizer {
             ),
             _ => None,
         };
+        // The delivery marks the claim holds, as the drain takes them.
+        let message_marks = claim.message_marks().clone();
         let finalization = match expected_member.as_ref() {
             Some(expected_member) => {
                 self.machine
@@ -1036,12 +1038,18 @@ impl TestPeerIngressRuntimeFinalizer {
                         &self.session_id,
                         input,
                         Some(expected_member),
+                        message_marks,
                     )
                     .await
             }
             None => {
                 self.machine
-                    .accept_peer_ingress_with_completion(facts, &self.session_id, input)
+                    .accept_peer_ingress_with_completion(
+                        facts,
+                        &self.session_id,
+                        input,
+                        message_marks,
+                    )
                     .await
             }
         };

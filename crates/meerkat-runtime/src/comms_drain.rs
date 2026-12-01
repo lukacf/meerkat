@@ -1035,6 +1035,11 @@ async fn accept_routed_peer_ingress(
                 raw_item_id: claim.raw_item_id(),
                 class: claim.class(),
             };
+            // The delivery marks the claim holds for this item. A claim
+            // keeps them only for a sender whose authentication was
+            // established, so a mark read here is that sender's. They are
+            // kept on the row of the input this accept admits.
+            let message_marks = claim.message_marks().clone();
             let result = match (custody, expected_member) {
                 (Some(custody), _) => {
                     adapter
@@ -1044,6 +1049,7 @@ async fn accept_routed_peer_ingress(
                             input,
                             residency(),
                             Some(custody),
+                            message_marks,
                         )
                         .await
                 }
@@ -1054,12 +1060,18 @@ async fn accept_routed_peer_ingress(
                             session_id,
                             input,
                             Some(expected_member),
+                            message_marks,
                         )
                         .await
                 }
                 (None, None) => {
                     adapter
-                        .accept_peer_ingress_with_completion(facts, session_id, input)
+                        .accept_peer_ingress_with_completion(
+                            facts,
+                            session_id,
+                            input,
+                            message_marks,
+                        )
                         .await
                 }
             };

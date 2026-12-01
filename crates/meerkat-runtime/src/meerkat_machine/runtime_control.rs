@@ -17409,6 +17409,7 @@ impl MeerkatMachine {
                         admission_requirement: crate::accept::AdmissionRequirement::Any,
                         member_residency: MemberResidencyExpectation::Unfenced,
                         expected_attachment: None,
+                        peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
                     },
                     Some(custody),
                 )
@@ -17431,13 +17432,20 @@ impl MeerkatMachine {
         facts: meerkat_core::interaction::PeerIngressClaimCommitFacts,
         session_id: &SessionId,
         input: Input,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> super::PeerIngressAcceptFinalization {
         let submitted_input_id = input.id().clone();
         self.finalize_peer_ingress_accept(
             facts,
             submitted_input_id,
-            self.accept_input_with_completion_boxed(session_id, input)
-                .await,
+            self.accept_marked_peer_input(
+                session_id,
+                input,
+                MemberResidencyExpectation::Unfenced,
+                None,
+                peer_message_marks,
+            )
+            .await,
         )
     }
 
@@ -17449,10 +17457,23 @@ impl MeerkatMachine {
         expected_member: Option<
             &meerkat_contracts::wire::supervisor_bridge::BridgeMemberIncarnation,
         >,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> super::PeerIngressAcceptFinalization {
         let submitted_input_id = input.id().clone();
+        // The fence of `accept_input_with_completion_for_member_residency`:
+        // no expected member means true PeerOnly.
+        let member_residency = expected_member
+            .map_or(MemberResidencyExpectation::PeerOnly, |expected| {
+                MemberResidencyExpectation::Placed(expected.clone())
+            });
         let result = self
-            .accept_input_with_completion_for_member_residency(session_id, input, expected_member)
+            .accept_marked_peer_input(
+                session_id,
+                input,
+                member_residency,
+                None,
+                peer_message_marks,
+            )
             .await;
         // An exact member-residency mismatch is an authoritative rejection of
         // this addressed delivery, not an uncertain transport failure.  The
@@ -17496,30 +17517,59 @@ impl MeerkatMachine {
         custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
     ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
     {
-        match self
-            .execute_meerkat_machine_ingress_command_with_custody(
-                MeerkatMachineCommand::AcceptWithCompletion {
-                    session_id: session_id.clone(),
-                    input,
-                    register_completion: true,
-                    replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
-                    admission_requirement: crate::accept::AdmissionRequirement::Any,
-                    member_residency,
-                    expected_attachment: None,
-                },
-                custody,
-            )
-            .await?
-        {
-            MeerkatMachineCommandResult::AcceptWithCompletion {
-                outcome,
-                handle,
-                admission_signal: _,
-            } => Ok((outcome, handle)),
-            other => Err(RuntimeDriverError::Internal(format!(
-                "unexpected governed peer accept result: {other:?}"
-            ))),
-        }
+        self.accept_marked_peer_input(
+            session_id,
+            input,
+            member_residency,
+            custody,
+            meerkat_core::comms::PeerMessageMarks::default(),
+        )
+        .await
+    }
+
+    /// Admit one peer delivery with the delivery marks its claim held: the
+    /// ordinary ingress command under the key-only replay contract, the
+    /// given member-residency fence and, for a governed delivery, the host's
+    /// custody of the original it enrolled. The accept keeps the marks on
+    /// the input's row; they decide nothing of the admission. The three
+    /// durable peer-ingress entries and the volatile governed one meet here.
+    /// Boxed, as the other accepts a drain awaits are.
+    fn accept_marked_peer_input<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        input: Input,
+        member_residency: MemberResidencyExpectation,
+        custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
+    ) -> AcceptInputWithCompletionFuture<'a> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            match self
+                .execute_meerkat_machine_ingress_command_with_custody(
+                    MeerkatMachineCommand::AcceptWithCompletion {
+                        session_id,
+                        input,
+                        register_completion: true,
+                        replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
+                        admission_requirement: crate::accept::AdmissionRequirement::Any,
+                        member_residency,
+                        expected_attachment: None,
+                        peer_message_marks,
+                    },
+                    custody,
+                )
+                .await?
+            {
+                MeerkatMachineCommandResult::AcceptWithCompletion {
+                    outcome,
+                    handle,
+                    admission_signal: _,
+                } => Ok((outcome, handle)),
+                other => Err(RuntimeDriverError::Internal(format!(
+                    "unexpected peer accept result: {other:?}"
+                ))),
+            }
+        })
     }
 
     /// [`Self::accept_governed_peer_input`] for a durable peer-ingress claim,
@@ -17535,11 +17585,18 @@ impl MeerkatMachine {
         input: Input,
         member_residency: MemberResidencyExpectation,
         custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> super::PeerIngressAcceptFinalization {
         let submitted_input_id = input.id().clone();
         let fenced = matches!(member_residency, MemberResidencyExpectation::Placed(_));
         let result = match self
-            .accept_governed_peer_input(session_id, input, member_residency, custody)
+            .accept_marked_peer_input(
+                session_id,
+                input,
+                member_residency,
+                custody,
+                peer_message_marks,
+            )
             .await
         {
             Err(RuntimeDriverError::InputIdempotencyConflict { existing_id }) => {
@@ -17692,6 +17749,7 @@ impl MeerkatMachine {
                     admission_requirement: crate::accept::AdmissionRequirement::Any,
                     member_residency: MemberResidencyExpectation::Unfenced,
                     expected_attachment: Some(witness.clone()),
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
                 },
                 admission_custody,
             )
@@ -17784,6 +17842,7 @@ impl MeerkatMachine {
                 admission_requirement,
                 member_residency,
                 expected_attachment: Some(witness.clone()),
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             })
             .await?
         {
@@ -17825,6 +17884,7 @@ impl MeerkatMachine {
                 admission_requirement: crate::accept::AdmissionRequirement::Any,
                 member_residency,
                 expected_attachment: None,
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             })
             .await?
         {
@@ -18603,6 +18663,7 @@ impl MeerkatMachine {
                         admission_requirement,
                         member_residency: MemberResidencyExpectation::Unfenced,
                         expected_attachment: None,
+                        peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
                     },
                 )
                 .await?

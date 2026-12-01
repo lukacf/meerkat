@@ -283,6 +283,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   declared store. Which requests of a gateway can arrive in that window
   was not measured.
 
+- Console schedules: a `meta/schedule/update`, or the first write of a
+  `meta/schedule/resume`, that another writer overtakes between the
+  schedule service's read and its commit now answers `-32009`
+  `schedule_revision_conflict` and changes nothing. The store refuses such
+  a write, and the door answered that refusal with its internal error
+  (`-32000`) where a change made from an older read is documented to
+  answer the conflict. The door now reads the schedule again and names the
+  revision it finds as `actual_revision`. When the other writer's change
+  made no new revision (a rename, for one, or the schedule host's own
+  planning, which records its cursor on the schedule and which no caller
+  sees), `actual_revision` equals `expected_revision`: the schedule's record
+  still changed after the call read it, and reading it again is still the
+  remedy. When that second read fails,
+  its error is the answer. Not changed: a `meta/schedule/pause`, a
+  `meta/schedule/delete` and the second write of a resume (the one that
+  resumes the schedule once the sender is recorded) take no revision and
+  still answer the internal error when they lose such a race. Shown
+  through the door on the in-memory store and on the SQLite store, with a
+  second schedule service committing between the door's read and its
+  write; not run with two gateway processes on one store.
+
 ### Security
 
 - The dependency audit of Meta's feature sets passes again. `meta/deny.toml`

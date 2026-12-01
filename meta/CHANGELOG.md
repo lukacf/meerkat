@@ -19,7 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   updates use explicit set/clear operations, with omission or null keeping
   the target. TypeScript's `WorkGraphItem.finishBy` remains optional for
   consumer-created items; decoding supplies a string or null. The Console
-  shows the target's UTC day as "Finish by" and the existing availability date as
+  shows the target's day, in the viewer's own time zone, as "Finish by", with
+  "(passed)" after it on work that is not finished and whose target has
+  passed, and the existing availability date as
   "Available from" / "From". The Ready hover now describes the loaded items
   reported ready by the runtime with no recorded blockers, and says panel
   filters do not change that count. Finish-by changes no readiness, claim, ordering,

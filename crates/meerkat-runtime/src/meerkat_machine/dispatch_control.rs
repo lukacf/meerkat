@@ -1280,7 +1280,7 @@ impl MeerkatMachine {
                         return Err(RuntimeControlPlaneError::Internal(match marked_run {
                             Some(run_id) => format!(
                                 "recycle refused: run {run_id} is marked resumable; resume, \
-                                 release or stop it before a recycle ({refusal})"
+                                 release or settle it before a recycle ({refusal})"
                             ),
                             None => refusal,
                         }));

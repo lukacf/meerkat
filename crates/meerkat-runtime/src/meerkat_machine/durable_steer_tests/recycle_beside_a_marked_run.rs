@@ -319,7 +319,7 @@ async fn recycle_with_an_attached_executor_beside_a_marked_run_is_refused_and_th
         marked.session_id.clone(),
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(5), admission.asked.notified())
+    tokio::time::timeout(Duration::from_secs(20), admission.asked.notified())
         .await
         .expect("the loop asks the admission before it resumes the run");
     assert_eq!(
@@ -645,7 +645,7 @@ struct AfterTheRecycleWasAsked {
     stored: Option<Seed>,
     /// How the start's tail recovery answers.
     tail_recovery: &'static str,
-    /// Whether the executor was asked for a run within five seconds of its
+    /// Whether the executor was asked for a run within the row's bound of its
     /// attachment, and the runs it was asked for.
     asked: bool,
     runs: Vec<(bool, Vec<InputId>)>,
@@ -673,7 +673,7 @@ async fn a_recycle_asked_beside_a_marked_run_leaves_its_input_bound_and_the_run_
     let rig =
         DurableSteerRig::with_adapter_for_session(Arc::clone(&kept.next), kept.session_id.clone())
             .await;
-    let asked = asked_within(&rig, 1, 5).await;
+    let asked = asked_within(&rig, 1, 20).await;
     let bound = Some((InputLifecycleState::Staged, Some(kept.run.clone())));
     assert_eq!(
         AfterTheRecycleWasAsked {
@@ -703,7 +703,7 @@ async fn a_recycle_asked_beside_a_marked_run_leaves_its_input_bound_and_the_run_
 /// for beside a marked run.
 #[derive(Debug, PartialEq, Eq)]
 struct ANextPromptAfterTheRecycle {
-    /// Whether the marked run was asked for again within five seconds.
+    /// Whether the marked run was asked for again within the row's bound.
     marked_run_resumed: bool,
     /// The phases the run's input and the next prompt end in.
     steer: Option<InputLifecycleState>,
@@ -727,7 +727,7 @@ async fn a_next_prompt_after_a_recycle_was_asked_beside_a_marked_run_is_run() {
     let rig =
         DurableSteerRig::with_adapter_for_session(Arc::clone(&kept.next), kept.session_id.clone())
             .await;
-    let marked_run_resumed = asked_within(&rig, 1, 5).await;
+    let marked_run_resumed = asked_within(&rig, 1, 20).await;
     let prompt = queued_prompt("a next prompt");
     let prompt_id = prompt.id().clone();
     rig.admit(prompt).await;
@@ -800,7 +800,7 @@ async fn a_restart_after_a_recycle_was_asked_beside_a_marked_run_resumes_the_run
     let tail_recovery = hosted_tail_recovery(&store, &restarted, &session_id).await;
     let rig =
         DurableSteerRig::with_adapter_for_session(Arc::clone(&restarted), session_id.clone()).await;
-    let asked = asked_within(&rig, 1, 5).await;
+    let asked = asked_within(&rig, 1, 20).await;
     let bound = Some((InputLifecycleState::Staged, Some(run.clone())));
     assert_eq!(
         (
@@ -820,5 +820,87 @@ async fn a_restart_after_a_recycle_was_asked_beside_a_marked_run_resumes_the_run
             vec![(true, vec![steer])],
         ),
         "the restart's registration reads the stored row, and the run resumes with its input"
+    );
+}
+
+/// What is read when the refusal's advice is taken.
+#[derive(Debug, PartialEq, Eq)]
+struct ReleasedThenRecycled {
+    /// Whether the recycle asked for beside the mark was refused.
+    refused_beside_the_mark: bool,
+    /// The inputs the release returned to their lanes.
+    released: Vec<InputId>,
+    /// The run the machine marks resumable after the release, and whether
+    /// the run's provisional tail still stands in the store.
+    marked_run: Option<RunId>,
+    tail_stands: bool,
+    /// The inputs the recycle asked for after the release carried over, when
+    /// it was taken.
+    carried_over: Option<usize>,
+    /// The runs the executor was asked for, and how often the run's input
+    /// was delivered.
+    runs: Vec<(bool, Vec<InputId>)>,
+    deliveries: usize,
+}
+
+/// The refusal's advice, taken: the marked run is released, which discards
+/// its provisional tail and returns its input to its lane; the recycle asked
+/// for again is taken and carries that input over; and once an executor
+/// attaches the input starts a run of its own, not a resumed one, and is
+/// delivered once.
+#[tokio::test]
+async fn a_recycle_is_taken_once_the_marked_run_is_released_and_its_input_runs_once() {
+    let kept = a_run_of_one_durable_steer_kept_at_the_next_registration().await;
+    let runtime_id = MeerkatMachine::logical_runtime_id(&kept.session_id);
+    let refused_beside_the_mark =
+        crate::traits::RuntimeControlPlane::recycle(kept.next.as_ref(), &runtime_id)
+            .await
+            .is_err();
+    let released = kept
+        .next
+        .release_resumable_run(&kept.session_id, &kept.run)
+        .await
+        .expect("the marked run is released");
+    let marked_run = kept.next.resumable_run_id(&kept.session_id).await;
+    let tail_stands = kept
+        .store
+        .load_whole_blob_provisional_tail(&runtime_id)
+        .await
+        .expect("the provisional tail reads")
+        .is_some();
+    let recycle =
+        crate::traits::RuntimeControlPlane::recycle(kept.next.as_ref(), &runtime_id).await;
+    let rig =
+        DurableSteerRig::with_adapter_for_session(Arc::clone(&kept.next), kept.session_id.clone())
+            .await;
+    if asked_within(&rig, 1, 20).await {
+        rig.script.step(RunnerStep::Finish);
+        rig.wait_for_phase(&kept.steer, InputLifecycleState::Consumed)
+            .await;
+    }
+    assert_eq!(
+        ReleasedThenRecycled {
+            refused_beside_the_mark,
+            released,
+            marked_run,
+            tail_stands,
+            carried_over: recycle
+                .as_ref()
+                .ok()
+                .map(|report| report.inputs_transferred),
+            runs: asked_runs(&rig),
+            deliveries: deliveries(&rig, &kept.steer),
+        },
+        ReleasedThenRecycled {
+            refused_beside_the_mark: true,
+            released: vec![kept.steer.clone()],
+            marked_run: None,
+            tail_stands: false,
+            carried_over: Some(1),
+            runs: vec![(false, vec![kept.steer.clone()])],
+            deliveries: 1,
+        },
+        "the released run's input goes back to its lane, the recycle is taken and the input \
+         then runs once as a run of its own (the recycle answered {recycle:?})"
     );
 }

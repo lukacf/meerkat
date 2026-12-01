@@ -90,6 +90,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - A retired member's background shell jobs end with it under a gateway too. Core now ends the shell jobs and monitors of a session when that session is archived (see Core's changelog: a member's retirement, and the old session of a member respawned or reset onto a fresh one). The stdio gateway builds its members through a builder that wraps Core's, and that wrapper forwards the new step; without the forward a gateway's members would have kept their jobs running. A member or a helper that starts a background command and is then retired no longer leaves it running. No Meta method, type or SDK changes.
 
+- Console schedules: a `meta/schedule/resume` that another caller revised
+  under is now refused. When another caller changed what the schedule
+  sends, or when, after the resume had read the schedule, the resume could
+  still go through: where that change fell after the resume had recorded
+  its sender, the schedule was resumed and the answer showed it as the
+  other caller had left it, with that caller's message, a schedule the
+  resume's caller had not seen. A resume now records its sender and resumes
+  the schedule in one write at the revision it read, so it answers such a
+  change as an update does: `-32009` `schedule_revision_conflict`, with
+  `expected_revision` and `actual_revision`, and nothing is written. The
+  schedule stays paused, with the sender, the message and the revision the
+  other caller left. Read the schedule again and resume it from that
+  revision: that resume goes through. A change that made no new revision
+  meanwhile (a rename, for one) does not refuse the resume and shows in its
+  answer, as before. `docs/api/rpc.mdx` no longer says that a change made
+  between the resume's write and the resume shows in the answer.
+
 ### Fixed
 
 - **Console voice: the startup summary reaches a Copilot-backed member, and a failed summary no longer silences delegated answers.** Two defects made a voice call on a standing member whose model runs through a GitHub Copilot account accept delegated work and never speak its result.
@@ -375,8 +392,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   declared store. Which requests of a gateway can arrive in that window
   was not measured.
 
-- Console schedules: a `meta/schedule/update`, or the first write of a
-  `meta/schedule/resume`, that another writer overtakes between the
+- Console schedules: a `meta/schedule/update` or a
+  `meta/schedule/resume` that another writer overtakes between the
   schedule service's read and its commit now answers `-32009`
   `schedule_revision_conflict` and changes nothing. The store refuses such
   a write, and the door answered that refusal with its internal error
@@ -388,18 +405,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sees), `actual_revision` equals `expected_revision`: the schedule's record
   still changed after the call read it, and reading it again is still the
   remedy. When that second read fails,
-  its error is the answer. A `meta/schedule/pause`, a
-  `meta/schedule/delete` and the second write of a resume (the one that
-  resumes the schedule once the sender is recorded) take no revision. The
+  its error is the answer. A `meta/schedule/pause` and a
+  `meta/schedule/delete` take no revision. The
   schedule service now applies each of them again, up to three more times,
   to the schedule the other writer left (the root changelog has that
   change), so one lost race no longer shows at the door: the operation is
   answered, and the other writer's change is kept. When another writer
   overtakes every one of the four attempts, they still answer the internal
-  error (`-32000`), and the overtaken write is not written. A resume that
-  ends so has already made its first write, the one that records its
-  caller as the sender (read from the door; no row shows it): the schedule
-  is still paused. Shown through the door on the in-memory store and on
+  error (`-32000`), and the overtaken write is not written. Shown through the door on the in-memory store and on
   the SQLite store, with a second schedule service committing between the
   door's read and its write; not run with two gateway processes on one
   store.
@@ -426,8 +439,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   answer of the method; and the gateway's request line on stdin, which has
   no size limit. See `docs/api/rpc.mdx`.
 
-- Console schedules: a `meta/schedule/update`, or the first write of a
-  `meta/schedule/resume`, that loses one race to a writer that made no new
+- Console schedules: a `meta/schedule/update` or a
+  `meta/schedule/resume` that loses one race to a writer that made no new
   revision (a rename, for one, or the schedule host's own planning) now
   succeeds, where the entry above on an overtaken `meta/schedule/update`
   answers `-32009` with `actual_revision`
@@ -446,6 +459,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and the door passes that on (`-32000`), since reading the schedule again
   does not cure it. The door's code is not changed, only its comments;
   "Changes made meanwhile" in `docs/api/rpc.mdx` says what it now answers.
+
+- Console schedules: a `meta/schedule/resume` that answers an error has
+  written nothing. A resume made two writes: it recorded its caller as the
+  sender at the revision it read, and then resumed the schedule. When the
+  second write failed the first one stood: a caller who took a paused
+  schedule over (`take_over_sender: true`) and whose resume another writer
+  overtook at every attempt read `-32000`, while the schedule, still
+  paused, already named that caller as its sender. A resume is now one
+  write (Core's new `ScheduleService::update_and_resume`; the root
+  changelog has it): the schedule holds the new sender and is active, or it
+  is as it was. A resume another writer overtakes at every one of the
+  schedule service's four attempts now answers `-32009`
+  `schedule_revision_conflict`, as an update so overtaken does, and no
+  longer the internal error; one that loses a race to a writer that made
+  no new revision is applied again to the schedule that writer left, and
+  answers it. Shown through the door on the in-memory store and on the
+  SQLite store, with a second schedule service committing between the
+  door's read and its write; not run with two gateway processes on one
+  store.
 
 ### Security
 

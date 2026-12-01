@@ -2,7 +2,6 @@
 
 use meerkat_comms::{InprocRegistry, PeerMeta, PubKey};
 use meerkat_core::comms::TrustedPeerDescriptor;
-use meerkat_core::types::HandlingMode;
 use meerkat_mob::ids::AgentIdentity;
 use meerkat_mob::{MobHandle, PeerTarget};
 
@@ -36,6 +35,14 @@ pub(crate) struct PeerMobAuthority {
     /// The peer mob's session service, when registered as a full runtime:
     /// it resolves a peer member's dialable address for a placed target.
     session_service: Option<std::sync::Arc<dyn meerkat_mob::MobSessionService>>,
+    /// The host config the peer mob's members are built with, when
+    /// registered as a full runtime: what a self-hosted model's capabilities
+    /// are judged with before content is sent to a member of the peer.
+    member_model_config: Option<std::sync::Arc<meerkat::Config>>,
+    /// Where the peer's host tells the readers of a member's events that a
+    /// report from another mob reached the member, when registered as a
+    /// full runtime.
+    host_events: Option<super::HostMemberEvents>,
 }
 
 struct MemberPeerInfo {
@@ -541,21 +548,32 @@ fn local_roster_member(member_id: &str) -> AgentIdentity {
     crate::member_comms_id::mob_member_id(&member_id)
 }
 
+/// Deliver `content` to a member of the same-process peer mob `peer`
+/// through the mob's raw member door. The host's own door resolved the send
+/// in a mob of this process, so the member's model reads the host row for a
+/// report from another mob right before the content, and the readers of the
+/// member's events are told of it.
 async fn send_member_unchecked(
-    handle: MobHandle,
+    peer: &PeerMobAuthority,
     member_id: &str,
     mob_id: &str,
     content: meerkat_core::ContentInput,
 ) -> Result<String, CrossMobError> {
+    let handle = &peer.handle;
+    let source = crate::cross_mob_source::CrossMobSource::Mob;
     let member_id = crate::member_comms_id::runtime_alias_str(member_id).into_owned();
     let member = crate::member_comms_id::mob_member_id(&member_id);
-    handle
-        .member(&member)
-        .await
-        .map_err(CrossMobError::Mob)?
-        .send(content, HandlingMode::Queue)
-        .await
-        .map_err(CrossMobError::Mob)?;
+    let _member = handle.member(&member).await.map_err(CrossMobError::Mob)?;
+    crate::mob_handle_runtime::send_with_host_context_on_mob(
+        handle,
+        &member,
+        content,
+        vec![source.context_row()],
+    )
+    .await
+    .map_err(CrossMobError::Mob)?;
+    crate::cross_mob_source::report_received(peer.host_events.as_ref(), handle, &member_id, source)
+        .await;
     handle
         .resolve_bridge_session_id(&member)
         .await
@@ -2031,18 +2049,41 @@ pub(super) async fn send_cross_mob_in(
             || async { Ok(()) },
         )
         .await?;
+        // The host's own door resolved this send in a mob of this process:
+        // that, and nothing the request says, is the delivery's source.
+        let source = crate::cross_mob_source::CrossMobSource::Mob;
         let sent = match sender {
             Some(sender) => {
                 identity_runtime
-                    .send_through_identity_door_as(&identity, &remote_member_id, &content, sender)
+                    .send_through_identity_door_as(
+                        &identity,
+                        &remote_member_id,
+                        &content,
+                        sender,
+                        Some(source),
+                    )
                     .await
             }
             None => {
                 identity_runtime
-                    .send_through_identity_door(&identity, &remote_member_id, &content)
+                    .send_through_identity_door(
+                        &identity,
+                        &remote_member_id,
+                        &content,
+                        Some(source),
+                    )
                     .await
             }
         };
+        if sent.is_ok() {
+            crate::cross_mob_source::report_received(
+                authority.host_events.as_ref(),
+                &authority.handle,
+                &remote_member_id,
+                source,
+            )
+            .await;
+        }
         return sent.map_err(|error| CrossMobError::IdentityAuthority {
             member_id: remote_member_id.clone(),
             mob_id: remote_mob_id.clone(),
@@ -2064,13 +2105,8 @@ pub(super) async fn send_cross_mob_in(
                         &remote_mob_id,
                     )
                     .await?;
-                    send_member_unchecked(
-                        authority.handle,
-                        &remote_member_id,
-                        &remote_mob_id,
-                        content,
-                    )
-                    .await
+                    send_member_unchecked(&authority, &remote_member_id, &remote_mob_id, content)
+                        .await
                 }
                 LocalOrRemote::Remote(proxy) => {
                     let content_json = serde_json::to_value(&content).map_err(|err| {
@@ -2087,6 +2123,99 @@ pub(super) async fn send_cross_mob_in(
         },
     )
     .await
+}
+
+/// What the send refuses `from_local_member` with as its sender, judged as
+/// the send judges it before anything of the remote member is asked: its
+/// alias under its identity runtime, and that it is current under its own
+/// lifecycle lock. `None` for a sender the send takes.
+async fn cross_mob_sender_refusal(
+    mob: &super::MobEntryRef<'_>,
+    from_local_member: &str,
+    local_identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
+) -> Option<CrossMobError> {
+    let from_local_member =
+        crate::member_comms_id::runtime_alias_str(from_local_member).into_owned();
+    let local_mob_id = mob.mob_id().to_string();
+    let sender = match member_lifecycle_target_with_authority(
+        local_identity_runtime,
+        &from_local_member,
+        &local_mob_id,
+    )
+    .await
+    {
+        Ok(sender) => sender,
+        Err(refusal) => return Some(refusal),
+    };
+    let judged: Result<(), CrossMobError> =
+        run_member_authority_transaction([sender], from_local_member, local_mob_id, || async {
+            Ok(())
+        })
+        .await;
+    judged.err()
+}
+
+/// What the raw member door of a same-process peer mob refuses `content`
+/// with, asked before a send: a member that door reaches takes an image
+/// only when its model does, judged as a direct send to the member judges
+/// it ([`crate::mob_handle_runtime::assert_member_accepts_images_with_config`]).
+/// `None` for content the door takes, for a durable identity (its identity
+/// door judges the content itself), for a remote peer (its own listener
+/// judges it), and for a send that ends before the door: the send then says
+/// why.
+///
+/// The sender is judged first, as the send judges it: a request the send
+/// refuses for its sending member is answered that refusal by the send, and
+/// nothing about the remote member, so this answers `None` for it.
+pub(super) async fn raw_door_content_refusal_in(
+    mob: &super::MobEntryRef<'_>,
+    from_local_member: &str,
+    local_identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
+    remote_member_id: &str,
+    remote_mob_id: &str,
+    content: &meerkat_core::ContentInput,
+) -> Option<crate::mob_handle_runtime::MobRuntimeError> {
+    // Only content with an image can be refused here: a send without one
+    // asks nothing, of the sender or of the remote member.
+    if !crate::mob_handle_runtime::content_input_has_images(content) {
+        return None;
+    }
+    if cross_mob_sender_refusal(mob, from_local_member, local_identity_runtime)
+        .await
+        .is_some()
+    {
+        return None;
+    }
+    let host = mob.runtime();
+    let entry = host.resolve_contact(remote_mob_id).ok()?;
+    let LocalOrRemote::Local(authority) = host.dispatch_for(&entry).await.ok()? else {
+        return None;
+    };
+    let remote_member_id = crate::member_comms_id::runtime_alias_str(remote_member_id).into_owned();
+    let through_identity_door = authority.identity_runtime.is_some()
+        && member_lifecycle_target_with_authority(
+            authority.identity_runtime.as_ref(),
+            &remote_member_id,
+            remote_mob_id,
+        )
+        .await
+        .ok()?
+        .is_some();
+    if through_identity_door {
+        return None;
+    }
+    // A name no member holds is the send's to answer.
+    let member = crate::member_comms_id::roster_member_id_for_supplied_id(&remote_member_id);
+    authority.handle.get_member(&member).await.ok()??;
+    crate::mob_handle_runtime::assert_member_accepts_images_with_config(
+        &authority.handle,
+        authority.session_service.as_ref(),
+        authority.member_model_config.as_deref(),
+        &remote_member_id,
+        content,
+    )
+    .await
+    .err()
 }
 
 /// Wire the member `local_member_id` of the resolved mob `mob` to the peer
@@ -2405,6 +2534,8 @@ impl UnifiedRuntime {
                 handle,
                 identity_runtime: None,
                 session_service: None,
+                member_model_config: None,
+                host_events: None,
             },
         );
     }
@@ -2423,6 +2554,8 @@ impl UnifiedRuntime {
                 handle,
                 identity_runtime: Some(identity_runtime),
                 session_service: None,
+                member_model_config: None,
+                host_events: None,
             },
         );
     }
@@ -2446,6 +2579,8 @@ impl UnifiedRuntime {
                 handle: peer.mob_handle(),
                 identity_runtime: peer.identity_runtime_ref().cloned(),
                 session_service: peer.default_mob().mob_runtime.session_service().cloned(),
+                member_model_config: peer.default_mob().mob_runtime.member_model_config(),
+                host_events: Some(peer.host_member_events()),
             },
         );
     }
@@ -2453,6 +2588,18 @@ impl UnifiedRuntime {
     /// Set the contact directory for cross-mob address resolution.
     pub fn set_contact_directory(&mut self, directory: ContactDirectory) {
         self.contact_directory = Some(directory);
+        self.publish_contact_directory_to_the_control_listener();
+    }
+
+    /// Hand the runtime's contact directory to the control listener, which
+    /// reads it from a slot of its own when a delivery arrives. Called
+    /// wherever the directory is set: by [`Self::set_contact_directory`] and
+    /// by the builder, for a directory it was given.
+    pub(super) fn publish_contact_directory_to_the_control_listener(&self) {
+        *self
+            .control_contacts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.contact_directory.clone();
     }
 
     /// Bind the cross-mob control listener and start serving control RPC
@@ -2544,6 +2691,11 @@ impl UnifiedRuntime {
         self.install_remote_host_facts(&advertised);
         handler = handler.with_host_facts_slot(std::sync::Arc::clone(&self.remote_host_facts));
         handler = handler.with_keyed_inject_slot(std::sync::Arc::clone(&self.keyed_inject_slot));
+        handler = handler.with_inject_context(crate::runtime::cross_mob_control::InjectContext {
+            member_model_config: self.default_mob().mob_runtime.member_model_config(),
+            contacts: std::sync::Arc::clone(&self.control_contacts),
+            host_events: Some(self.host_member_events()),
+        });
         // A candidate launch's listener rewires no member and admits no
         // member input: a peer's Wire, Unwire and Inject are refused.
         let candidate_launch = !self.speaks_for_composition();
@@ -2566,6 +2718,8 @@ impl UnifiedRuntime {
             mobs,
             keyed_inject: std::sync::Arc::clone(&self.keyed_inject_slot),
             candidate_launch,
+            contacts: std::sync::Arc::clone(&self.control_contacts),
+            host_events: self.host_member_events(),
         });
         *task_slot = Some(tokio::spawn(bound.serve_on_host(
             handler,
@@ -2879,8 +3033,22 @@ impl UnifiedRuntime {
     /// use `wire_cross_mob` to set up peering, then agents communicate
     /// directly via their comms `send` tool.
     ///
+    /// The receiving host tells the member where the message came from in
+    /// kind only: the member's model reads a host row right before the
+    /// message (a report from another mob, or from an unverified source),
+    /// and the readers of the member's events get
+    /// `cross_mob_report_received` with the source's kind. Neither names
+    /// the sending mob or member.
+    ///
     /// `from_local_member` is recorded for audit/logging but does not
     /// affect delivery — the message is injected via the remote mob handle.
+    ///
+    /// Whether the member's model takes the content (an image, for one) is
+    /// judged by the doors a request comes through, not here, exactly as
+    /// for a direct send to a member: `meta/cross_mob/send`, a peer
+    /// gateway's control listener and a durable identity's own door refuse
+    /// content the member cannot take, and a Rust caller of this function
+    /// that reaches a member which is no durable identity checks it itself.
     ///
     /// The default mob's form: the sender is a member of the mob the launch
     /// names.
@@ -3888,6 +4056,12 @@ struct HostedControlMobs {
     /// Whether the launch is a candidate launch, which rewires no member
     /// and admits no member input in any mob.
     candidate_launch: bool,
+    /// The host's contact directory, as the host holds it when a delivery
+    /// arrives.
+    contacts: crate::runtime::cross_mob_control::ContactDirectorySlot,
+    /// Where the host tells the readers of a member's events of a report
+    /// from another mob.
+    host_events: super::HostMemberEvents,
 }
 
 impl HostedControlMobs {
@@ -3992,6 +4166,12 @@ impl crate::runtime::cross_mob_control::ControlHostedMobRouter for HostedControl
                 ));
             }
             let handler = handler.with_candidate_launch(self.candidate_launch);
+            let handler =
+                handler.with_inject_context(crate::runtime::cross_mob_control::InjectContext {
+                    member_model_config: mob.mob_runtime().member_model_config(),
+                    contacts: std::sync::Arc::clone(&self.contacts),
+                    host_events: Some(self.host_events.clone()),
+                });
             let handler = handler.with_members_apart(
                 crate::runtime::cross_mob_control::MembersApart::of_the_runtime(
                     mob.mob_runtime().private_owners().clone(),

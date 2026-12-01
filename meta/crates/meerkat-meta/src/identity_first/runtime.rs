@@ -408,6 +408,10 @@ struct SendRequest<'a> {
     /// the input's origin: checked current again under this identity's
     /// lifecycle lock, just before delivery.
     sender: Option<&'a MemberAliasLifecycleTarget>,
+    /// Where the host established a delivery from another mob to come from
+    /// (`None` for every other send): the member's model reads the host row
+    /// for it right before the content.
+    source: Option<crate::cross_mob_source::CrossMobSource>,
 }
 
 /// Budget for ONE managed-topology wiring call to the session bridge (a wire,
@@ -5418,6 +5422,10 @@ impl IdentityRuntime {
                 None
             }
         };
+        // The identities whose wake this pass met refused for a cause that
+        // clears on its own: broken in the pass's snapshot, and asked again
+        // by the pass's warm.
+        let mut asked_again_by_warm = BTreeSet::new();
         for spec in roster {
             let refusal = result.outcomes.get(&spec.identity).and_then(|outcome| {
                 if let super::orchestrator::RestoreOutcome::Refused(error) = outcome {
@@ -5437,6 +5445,12 @@ impl IdentityRuntime {
                 continue;
             }
             let broken_outcome = refusal.map(ToString::to_string);
+            // A refused wake settles the identity broken for this pass
+            // (below). When the refusal clears on its own, the same request
+            // made again can succeed, so the pass's warm makes it once more.
+            if refusal.is_some_and(|error| error.clears_on_its_own()) {
+                asked_again_by_warm.insert(spec.identity.clone());
+            }
             let facts = match history.as_ref() {
                 Some(history) => match self.core_view_facts(&spec.identity, history.as_ref()).await
                 {
@@ -5517,11 +5531,18 @@ impl IdentityRuntime {
         // reads active, so the warm leaves its bootstrap entry as it is and
         // the pass is ready without it; an identity the pass left unseated
         // (a placed or externally bound one under a lazy mode) reads active
-        // once the warm makes it a member.
+        // once the warm makes it a member. An identity whose wake the pass
+        // met refused for a cause that clears on its own is asked once more:
+        // it reads active when Core now makes or answers it live, and stays
+        // broken with the pass's cause when Core refuses again. Every other
+        // broken identity is left as the pass settled it.
         let identities = status
             .identities
             .iter()
-            .filter(|(_, entry)| entry.state != IdentityBootstrapState::Broken)
+            .filter(|(identity, entry)| {
+                entry.state != IdentityBootstrapState::Broken
+                    || asked_again_by_warm.contains(*identity)
+            })
             .map(|(identity, _)| identity.clone())
             .collect::<Vec<_>>();
         if identities.is_empty() {
@@ -10190,17 +10211,7 @@ impl IdentityRuntime {
             entry.wake_refusal = None;
         }
         self.entries.notify_binding_changed();
-        // An identity the bootstrap reported dormant (a hosted identity a
-        // lazy pass left for its first use) is a member of Core's mob now.
-        self.modify_bootstrap_status(None, |snapshot| {
-            if let Some(entry) = snapshot.identities.get_mut(identity)
-                && entry.state == IdentityBootstrapState::Dormant
-            {
-                entry.state = IdentityBootstrapState::Active;
-                entry.error = None;
-                snapshot.refresh_aggregates();
-            }
-        });
+        self.raise_bootstrap_entry_of_live_member(identity);
         self.emit_event(
             identity,
             IdentityEvent::StateChanged {
@@ -10209,6 +10220,66 @@ impl IdentityRuntime {
             },
         )
         .await;
+    }
+
+    /// The bootstrap snapshot's entry of an identity whose wake just
+    /// succeeded, or that Core just answered live: it reads Active with no
+    /// cause left, whatever it read. That is an identity the bootstrap
+    /// reported dormant (a hosted identity a lazy pass left for its first
+    /// use), and one it reported broken (a pass settles every refused wake
+    /// broken, also a refusal that clears on its own, and Core may have held
+    /// the member broken): the member is live now, so neither describes it.
+    ///
+    /// An entry that reads Warming belongs to an explicit materialization
+    /// still running, which ends it by its own path
+    /// ([`Self::mark_bootstrap_materialization_finished`]); raising it here
+    /// would let the bootstrap read ready before that materialization's later
+    /// steps. It stays Warming, and what that materialization puts back if it
+    /// then ends refused for a cause that clears on its own is Active, never
+    /// the entry it had replaced.
+    ///
+    /// Nothing is published when the entry already reads Active.
+    fn raise_bootstrap_entry_of_live_member(&self, identity: &AgentIdentity) {
+        let mut warming = false;
+        {
+            // Serialized with pass supersession, as every status mutation.
+            let _generation = self
+                .bootstrap_generation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.bootstrap_status.send_if_modified(|snapshot| {
+                let Some(entry) = snapshot.identities.get_mut(identity) else {
+                    return false;
+                };
+                match entry.state {
+                    IdentityBootstrapState::Active => false,
+                    IdentityBootstrapState::Warming => {
+                        warming = true;
+                        false
+                    }
+                    IdentityBootstrapState::Dormant | IdentityBootstrapState::Broken => {
+                        entry.state = IdentityBootstrapState::Active;
+                        entry.error = None;
+                        // The eager pass's record of the refused restore
+                        // carries the same refusal.
+                        if matches!(entry.restore, Some(IdentityRestoreProgress::Refused { .. })) {
+                            entry.restore = None;
+                        }
+                        snapshot.refresh_aggregates();
+                        true
+                    }
+                }
+            });
+        }
+        if warming
+            && let Some(replaced) = self
+                .bootstrap_warming_replaced
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_mut(identity)
+        {
+            *replaced = (IdentityBootstrapState::Active, None);
+        }
     }
 
     /// The view state of `identity`, which Core held no live member of a
@@ -10291,8 +10362,14 @@ impl IdentityRuntime {
             Ok(outcome) => {
                 if !outcome.already_active || successor_seated {
                     self.settle_successful_wake(identity).await;
-                } else if let Some(entry) = self.entries.write().await.get_mut(identity) {
-                    entry.wake_refusal = None;
+                } else {
+                    if let Some(entry) = self.entries.write().await.get_mut(identity) {
+                        entry.wake_refusal = None;
+                    }
+                    // Core answered the member live: no subscriber is told
+                    // anything new, but a bootstrap entry a pass settled
+                    // broken (or left dormant) no longer describes it.
+                    self.raise_bootstrap_entry_of_live_member(identity);
                 }
             }
             Err(error) => self.record_wake_refusal(identity, error).await,
@@ -11173,6 +11250,7 @@ impl IdentityRuntime {
                 console_human: None,
                 expected_spec_digest: None,
                 sender: None,
+                source: None,
             },
         )
         .await
@@ -11206,6 +11284,7 @@ impl IdentityRuntime {
                 console_human: None,
                 expected_spec_digest: None,
                 sender: None,
+                source: None,
             },
         )
         .await
@@ -11582,6 +11661,7 @@ impl IdentityRuntime {
                         console_human: None,
                         expected_spec_digest: None,
                         sender: None,
+                        source: None,
                     },
                 )
                 .await?;
@@ -11644,6 +11724,7 @@ impl IdentityRuntime {
                         console_human: None,
                         expected_spec_digest: Some(&expected_spec_digest),
                         sender: None,
+                        source: None,
                     },
                 )
                 .await?;
@@ -12398,23 +12479,20 @@ impl IdentityRuntime {
     /// identity's current incarnation under its lifecycle lock. Answers the
     /// session the identity is bound to after the send, empty when none
     /// reads (as `meta/send_message` reports it).
+    ///
+    /// `source` is where the host established the delivery to come from,
+    /// for a delivery from another mob: the member's model reads the host
+    /// row for it right before the content
+    /// ([`crate::cross_mob_source::CrossMobSource::context_row`]).
     pub(crate) async fn send_through_identity_door(
         self: &Arc<Self>,
         identity: &AgentIdentity,
         member_alias: &str,
         content: &meerkat_core::ContentInput,
+        source: Option<crate::cross_mob_source::CrossMobSource>,
     ) -> Result<String, IdentityRuntimeError> {
-        let expected_alias = crate::member_comms_id::is_reserved_generated_alias(member_alias)
-            .then_some(member_alias);
-        self.send_admission_tracked(identity, expected_alias, content, HandlingMode::Queue, None)
-            .await?;
-        Ok(self
-            .status(identity)
+        self.send_through_the_door(identity, member_alias, content, None, source)
             .await
-            .ok()
-            .and_then(|status| status.session_id)
-            .map(|session_id| session_id.to_string())
-            .unwrap_or_default())
     }
 
     /// [`Self::send_through_identity_door`] for a cross-mob send whose
@@ -12427,6 +12505,20 @@ impl IdentityRuntime {
         member_alias: &str,
         content: &meerkat_core::ContentInput,
         sender: MemberAliasLifecycleTarget,
+        source: Option<crate::cross_mob_source::CrossMobSource>,
+    ) -> Result<String, IdentityRuntimeError> {
+        self.send_through_the_door(identity, member_alias, content, Some(sender), source)
+            .await
+    }
+
+    /// The one body of the identity door's two forms.
+    async fn send_through_the_door(
+        self: &Arc<Self>,
+        identity: &AgentIdentity,
+        member_alias: &str,
+        content: &meerkat_core::ContentInput,
+        sender: Option<MemberAliasLifecycleTarget>,
+        source: Option<crate::cross_mob_source::CrossMobSource>,
     ) -> Result<String, IdentityRuntimeError> {
         let expected_alias = crate::member_comms_id::is_reserved_generated_alias(member_alias)
             .then(|| member_alias.to_string());
@@ -12446,7 +12538,8 @@ impl IdentityRuntime {
                         commit_mode: SendCommitMode::Ingress,
                         console_human: None,
                         expected_spec_digest: None,
-                        sender: Some(&sender),
+                        sender: sender.as_ref(),
+                        source,
                     },
                 )
                 .await
@@ -12601,6 +12694,7 @@ impl IdentityRuntime {
                         }),
                         expected_spec_digest: None,
                         sender: None,
+                        source: None,
                     },
                 )
                 .await
@@ -12724,6 +12818,7 @@ impl IdentityRuntime {
                 console_human: None,
                 expected_spec_digest: None,
                 sender: None,
+                source: None,
             },
         )
         .await
@@ -12770,6 +12865,7 @@ impl IdentityRuntime {
             console_human,
             expected_spec_digest,
             sender,
+            source,
         } = request;
         self.refuse_unless_addressable(identity).await?;
         // A delivery is a use of the agent: one this process has not
@@ -12874,7 +12970,7 @@ impl IdentityRuntime {
         // external delivery and gets none.
         let PreparedMemberDelivery {
             content: content_to_deliver,
-            injected_context,
+            mut injected_context,
             request_only_context,
         } = self
             .prepare_member_delivery(
@@ -12892,6 +12988,21 @@ impl IdentityRuntime {
                 },
             )
             .await?;
+        // The host row of a delivery from another mob is the last injected
+        // row, right before the content. Core refuses injected context on
+        // generic autonomous work and on a steer, and that refusal is the
+        // whole turn, so such a delivery carries the content without the
+        // row.
+        if let Some(row) = crate::cross_mob_source::CrossMobSource::host_row(
+            source,
+            handling_mode == HandlingMode::Steer,
+            matches!(
+                memory_runtime_mode,
+                meerkat_mob::MobRuntimeMode::AutonomousHost
+            ),
+        ) {
+            injected_context.push(row);
+        }
 
         // Deliver through the session bridge when available.
         //

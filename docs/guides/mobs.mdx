@@ -1114,7 +1114,13 @@ Since 0.9.4 a hook that refuses a restored member's registration
 (`select_destination`, `select_agent_mandate`, `prepare_member_surface` or
 `verify_member_surface`) gets the same cleanup as a refusal for a new member:
 the restore removes that registration exactly (recorded in the session's
-history; inputs it still held end `Stopped`) and releases its owner context.
+history) and releases its owner context. Since 0.9.5 that removal keeps the
+inputs the registration recovered from the store as the store holds them,
+for the next start: the refusal ends nothing a later start would run.
+What still ends `Stopped`: an input admitted while the registration stood;
+the inputs bound to a run the registration marked resumable whose stop was
+asked; and, once the registration had served live work (an admission, a
+deduplicated resubmission or a recycle), every input it still held.
 The member stays Broken with `MobError::MemberRegistrationRefused`, shown as
 `registration_refusal` in its status, until an explicit repair, and
 `ensure_member_live` returns that refusal without asking the hook again. The
@@ -1832,6 +1838,22 @@ longer counted (read from the 0.9.14 source, not run on that release).
 
 The event log is append-only. For UI and service loops, prefer event cursors or
 SDK subscriptions over repeated full snapshots.
+
+Embedded Rust can read what a member was sent without reading
+its conversation: which items its comms queue holds, which admitted inputs
+wait for a run and which a run has taken, each with its sender and clocks and
+none with content. `MobHandle::member_inbox(caller, member, ended_tail)`
+reads it for a calling member, whose sight is the host's member tool audience
+(`MobBuilder::with_member_tool_audience`). A host that knows who is looking,
+and that the viewer is no member of the mob (a person in a console, for one),
+states that viewer's sight itself: it implements `MemberInboxSight` and calls
+`MobHandle::member_inbox_seen_by(sight, member, ended_tail)`. In both reads a
+member the sight hides is answered exactly as a member the mob does not hold
+(`MobError::MemberNotFound`), and a viewer who is not shown every member reads
+what is queued, waiting and running now of the senders it is shown, with
+`MemberInboxCompleteness::MayBeIncomplete` on every answer: the queue's
+hand-off history and the ended inputs read `Observed::Hidden`, and nothing in
+the answer says whether anything was left out.
 
 Retiring a member also retires every member it spawned with `fork_off`,
 transitively and deepest first: `mob/retire` over JSON-RPC, `meerkat_mob_retire`
@@ -2815,7 +2837,7 @@ owner, or mobs that members created. A peer message is not guaranteed to
 be counted between the actor handing it off and the member accepting it as
 input.
 
-From 0.9.20, `standing()` on the observation says where the mob stands as one
+`standing()` on the observation says where the mob stands as one
 value, so that a finished mob is not read as a quiet one:
 
 | `MobStanding` | Meaning |

@@ -64,6 +64,7 @@ pub(crate) mod console_spawn;
 pub mod console_voice;
 pub mod contact_directory;
 pub mod council_wiring;
+pub(crate) mod cross_mob_source;
 pub mod decisions;
 pub mod detached_completion;
 #[cfg(test)]
@@ -110,6 +111,7 @@ pub mod mob_composition_manifest;
 pub mod mob_handle_runtime;
 pub(crate) mod mob_memory_release;
 pub(crate) mod mob_schedules_release;
+pub(crate) mod mob_status_read;
 pub mod mobpack;
 pub mod mocks;
 pub(crate) mod native_realm;

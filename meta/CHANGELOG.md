@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **A message from another mob arrives with the receiving host's word on its source.** A member that takes a message through `meta/cross_mob/send` or a peer gateway's `inject` request got the content and nothing about where it came from. Now its model reads a host row right before the message, `Report from another mob` or `Report from an unverified source`, in the injected-context transcript role, which no sender's content takes, and every reader of the member's events gets one agent event, `cross_mob_report_received`, with `payload.source`: `{"kind": "mob"}` or `{"kind": "unknown", "cause": ...}`.
+  - The report names its source's kind, not its id. Neither the row nor the event names the sending mob or member, and both are the same bytes whichever mob sent the message.
+  - The line a member's model reads is not proof of the source. A reader of the transcript tells the host's row from a sender's text by its role; to the model the row is text before the content, and a sender's content can begin with the same words. Nothing in the product reads that line, or the content, as the source: the source is the fact the host holds, told in the event.
+  - The host establishes the source from its own facts and reads nothing a request says about it. A send between two mobs of one process is a mob's. A peer gateway's delivery is a mob's when exactly one contact of the receiving host's contact directory pins the key the caller's request verified under; otherwise the source is unknown with its cause (`caller_not_verified`, `key_not_pinned`, `key_pinned_by_many_contacts`, `contact_names_no_mob`), and the message is delivered all the same. The listener reads the directory when the delivery arrives.
+  - The sender's answer is unchanged and does not say which it was. A member that runs autonomously takes no host row: its model reads the message alone, and the event, which its readers still get, is the host's only word on the source. The event is a notice: a host that drains no events can drop it. `event_type` is an open string in both SDKs, so a client that does not know the event passes it on.
+- **The Console reads a mob's load in one request: `meta/mob_status`.** On `POST /console/rpc`, for the members of one mob (the launch mob, or the mob `mob_id` selects where the caller may address it), the answer carries each member's work in flight, the deliveries parked behind its admission and its health class, with `limits.member_admission_lane_capacity`, the bound of the parked deliveries. Until now a caller read these one member at a time (`meta/member_status`), and no read gave the bound.
+  - Without `members` the answer lists the members the caller may view, by the rule of `meta/list_members`. With `members` (at most 256 names) each name is answered once: `facts`, or, for a caller who is not an access administrator, `hidden` for every name it is shown no member under, with the name and nothing else in the row. That row is the same whether the access rules refuse the caller the name, the member is private to another person, or no member holds the name. Only an access administrator, who is shown every member, reads `unknown` for a name no member holds.
+  - Each fact is `{"state": "observed", "value": ...}` or `{"state": "not_observed", "cause": "never_observed"}`, so an observed zero and a fact the read does not hold never read alike. The work in flight and the health class of a running member are what the mob recorded at the member's last status read (`meta/member_status`); a running member whose status was never read has none yet. A member that is seated and not running reads observed, with no work in flight and healthy.
+  - `view` says whether the answer can have left members out: `complete` for an access administrator, `may_be_incomplete` for every other caller, whether or not a member was left out. The operator of a console with no access rules reads `may_be_incomplete` too, since a member private to a person is kept from that operator. An administrator reads `complete` only where it was counted (a row for every roster entry the read found, or for every name the request names), and `may_be_incomplete` when the listing left an entry out: a generated runtime id that is not its identity's current one, or an entry whose binding could not be read. No count of members left out and no total over members is given.
+  - Reading the facts asks no actor, reads no session and wakes no member. The read is served on the Console only: the stdio gateway does not serve it, and the SDKs have no wrapper for it. The RPC reference describes it under `meta/mob_status`.
+
 - `StdioDecisionConnection::notice_openings(owner)` (Rust): the task by which a stdio connection tells its host of open decisions without a list. A stdio gateway runs it in two steps: `DecisionOpeningsAtStart::read(owner)` before it reports that it is ready, and `StdioDecisionConnection::notice_openings_from(start)` once the connection serves. The gateway so lists its decision store before it is ready and not right after: a second process on the state directory that writes its first decision as soon as the gateway is ready meets no list of the gateway's. A connection that serves still reads the store of its own accord: once for each decision right before its notice (a decision that is no longer open by then is not noticed), and a list when its subscription fell behind the runtime's openings. Those reads record nothing, with one exception: a decision the connection is told its own runtime opened is read with the read that records an expiry it observes, as before. A decision it comes to by the list after a lag is read without recording, whoever opened it. An unsolicited notice of a decision another process opens after the gateway's reading is not supported; the list after a lag may happen to notice one.
 - **`meta/agent_memory/*` answer and take `record_id`.** With the bundled SQLite store an update writes a new version of a record, and `memory_id` names one version. The record's id, the id the agent's `memory` tool and its memory index name the record by, is now a member of its own over stdio, the Console and both SDKs. `memory_id` keeps its meaning in every request and answer: a request as it was sent before is answered as before.
   - Answers: `remember`, `recall`, `manifest`, `update` and `forget` carry an optional `record_id` beside the version they name. A provider that keeps no record ids answers none, neither does a `forget` that withdrew nothing, and an answer is given without it when the store cannot name the record at that moment.
@@ -94,6 +105,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A gateway that loads its mobs on demand no longer loads a mob again
+  that was just put to sleep, with no request naming it. Two reads listed
+  the mobs the mob set manages and then asked the set's lookup of one mob
+  for each, and that lookup loads a mob that is stored and not loaded: the
+  background read of who the members of the host's mobs are private to
+  (it starts with the gateway and is tried again until it lands), and the
+  one-time step that sets notes aside at a composition's first start. A
+  mob that went to sleep between the list and the lookup was loaded
+  again. They now take a handle only for a mob the set manages at that
+  moment and load nothing. A mob that is not loaded then is read at the
+  private-member read's next reading of the mobs the set manages, or is
+  named among the mobs the step did not read. The two reads load nothing
+  themselves. Each still rests on the mob set's own start, which the first
+  read of the set takes: a set that loads on demand loads there the mobs
+  whose members hold work, and every stored mob when its start scan cannot
+  tell which those are. The background read starts with the gateway, so
+  that start can run under it.
+
+- **A message from another mob no longer brings an image to a member whose model takes none.** `meta/cross_mob/send` and a peer gateway's `inject` request delivered to a member that is no durable identity without judging the content, so an image reached a model that cannot take one; a direct send to the same member (`meta/send_message`, the Console) refused it. Both doors now make the direct send's check: `meta/cross_mob/send` refuses with `-32602` and the direct send's words, and the control listener answers `inject` with the error code `mob_error` and the same words. `meta/cross_mob/send` judges the sender first: a request it refuses for its sending member is answered that refusal, and nothing about the remote member. A self-hosted model is judged with the host config the member's mob is built with. A text turn is delivered as before, and `CrossMobError` is unchanged: a Rust caller of `UnifiedRuntime::send_cross_mob` that reaches such a member checks the content itself, as for the direct member send.
 - `meta/agent_memory/update` keeps what the request cannot name. With the bundled SQLite store it wrote the kind `fact` and an empty description whatever the record held, dropped the tag that records how an agent learned the fact (`epistemic:...`), and dropped the evidence and the verification claim. It now carries, from the version it replaces: the kind and the description; the `epistemic:` tags, beside the tags the request names; and, while the body is unchanged, the evidence and the verification claim (a request that names another body carries neither). A caller that reads the record back sees the kept tag among its `tags`. The `epistemic:` tags do not count against the limit of 32 tags in any write of a record (`remember` and `update` over RPC, and the agent's `memory` tool), so a request that names 32 tags is taken as before. They have a bound of their own: a record holds at most 64 `epistemic:` tags, and a write that would pass it is refused. An update cannot remove such a tag, so a record that holds 64 of them refuses an update that names a further one.
 - A change of an agent that waits for a person's decision answers that
   decision when the same request is sent again under its `request_id`,
@@ -186,6 +216,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   form. The HTTP gateway (`meta_gateway`) uses the wrapped builder directly
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
+- The identity bootstrap status no longer keeps an identity `broken` after
+  its wake has succeeded. A roster pass settles every identity whose wake
+  it met refused as `broken` for that pass, also when the refusal clears on
+  its own (Core left the identity's declaration to its next apply because a
+  wake of the member was still in flight, Core refused the wake retryably,
+  the admission backlog was full). That is unchanged, and the bootstrap is
+  not ready while an identity reads `broken`. Two things followed from it
+  and are fixed.
+
+  With a background warm (`LazyWithBackgroundWarm`), the pass's warm
+  skipped every `broken` identity. An identity refused for a cause that
+  clears on its own so stayed `broken`, and the bootstrap not ready, until
+  the next roster pass or an explicit materialization, although the same
+  request would have succeeded a moment later. Now the pass's warm asks
+  Core once more for such an identity. When Core then makes the member live
+  or answers that it is live, the identity reads `active`. When Core
+  refuses again, the entry stays `broken` with the cause the pass recorded
+  and the warm does not ask a third time. An identity whose refusal does
+  not clear on its own is not asked again.
+
+  A wake that succeeded later raised only a `dormant` entry to `active`. An
+  identity a pass had settled `broken` could keep reading `broken`, with its
+  old cause, while it was a live member: after a declaration bound it,
+  after its host created it for a flow's required membership, or when Core
+  answered it live to a warm or a materialization. Now a successful wake,
+  and Core's answer that the member is already live, set the entry `active`
+  and clear its cause. An entry that reads `warming` belongs to an explicit
+  materialization still running and stays `warming` until that
+  materialization ends.
+
+  What a caller sees: `identity_bootstrap_status` and
+  `meta/wait_identity_bootstrap` can read `ready: true` and
+  `counts.broken: 0` without a further pass where they stayed not ready
+  before. No field, state name or wire shape changes, and the Python and
+  TypeScript SDK types are as they were. Shown by tests of the runtime, one
+  of them over a real Core mob (a pass that declares its identity while the
+  earlier warm's wake is still in flight); no gateway and no SDK was run.
 - Identity calls (`meta/identity/*`, and an agent's identity tools) no
   longer treat the members of a mob the host loaded a moment ago as private
   to a person until the host has read who they are private to. The host
@@ -243,6 +310,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   changelog has the whole of it) and is shown here through a launch over a
   declared store. Which requests of a gateway can arrive in that window
   was not measured.
+
+- Console schedules: a `meta/schedule/update`, or the first write of a
+  `meta/schedule/resume`, that another writer overtakes between the
+  schedule service's read and its commit now answers `-32009`
+  `schedule_revision_conflict` and changes nothing. The store refuses such
+  a write, and the door answered that refusal with its internal error
+  (`-32000`) where a change made from an older read is documented to
+  answer the conflict. The door now reads the schedule again and names the
+  revision it finds as `actual_revision`. When the other writer's change
+  made no new revision (a rename, for one, or the schedule host's own
+  planning, which records its cursor on the schedule and which no caller
+  sees), `actual_revision` equals `expected_revision`: the schedule's record
+  still changed after the call read it, and reading it again is still the
+  remedy. When that second read fails,
+  its error is the answer. Not changed: a `meta/schedule/pause`, a
+  `meta/schedule/delete` and the second write of a resume (the one that
+  resumes the schedule once the sender is recorded) take no revision and
+  still answer the internal error when they lose such a race. Shown
+  through the door on the in-memory store and on the SQLite store, with a
+  second schedule service committing between the door's read and its
+  write; not run with two gateway processes on one store.
+- `meta/cross_mob/send` to a mob on another gateway refuses a content that
+  does not fit one request of that gateway's control channel, typed and
+  before anything is sent. One such request carries at most 65,536 bytes,
+  the content together with the member and mob ids. Before, the request
+  was written whole, the other gateway's listener refused the frame without
+  an answer, and the caller read `-32000` with no data and a message that
+  the control channel's read had failed, which reads like a peer that is
+  down. Now the size is judged before anything is written, and the method
+  answers `-32602` with
+  `{"kind": "request_too_large", "limit_bytes": 65536, "actual_bytes": N}`.
+  The answer's message names the mob as the caller named it and the two
+  sizes, and not where the other gateway listens; a member the other
+  gateway does not hold is answered as one it holds.
+  Nothing was sent, nothing is cut to fit, and the same content is refused
+  again; a content that fits is carried as before (shown through two
+  gateway processes). In Rust the refusal is the new
+  `RemoteMobError::RequestTooLarge { mob_id, endpoint, bytes, limit_bytes }`
+  (the enum is `#[non_exhaustive]`), which every request of the control
+  channel answers when it does not fit. Not changed: a send to a mob of the
+  same gateway, which has no such frame; the limit itself; every other
+  answer of the method; and the gateway's request line on stdin, which has
+  no size limit. See `docs/api/rpc.mdx`.
 
 ### Security
 

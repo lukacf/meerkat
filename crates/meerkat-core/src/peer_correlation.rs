@@ -299,12 +299,42 @@ pub enum InboundIdClaim {
 /// # What is not promised
 ///
 /// An owed answer is held in memory. It stops being owed when the runtime
-/// claims it to send it, before the transport is tried: when the input's
-/// own end is observed, or in the pass an end of the session runs. Nothing
-/// else sends it: a claimed answer's send is tried once, no timer sends
-/// what stays owed, and no store holds it. Its delivery is not promised.
+/// claims it to send it, before the transport is tried: when the exact
+/// cancel of a queued input has ended it, when the input's own end is
+/// observed, or in the pass an end of the session runs. Nothing else sends
+/// it: a claimed answer's send is tried once, no timer sends what stays
+/// owed, and no store holds it. Its delivery is not promised.
 ///
-/// - The pass is bounded. An answer whose send is in flight when the bound
+/// The exact cancel of a queued input sends what the session owes before it
+/// resolves the input's waiter, and a retire sends what it made owed before
+/// it answers. Both send in work the runtime owns, and their sends are not
+/// cut: a pass waits for its sends for its bound and starts no further send
+/// after that, so an answer it had not claimed stays owed, while a send it
+/// has started stays with its transport until the transport answers: a
+/// send to a peer on a socket ends at the send budget of its route (none
+/// where the acknowledgement timeout is configured as zero), and a
+/// response handed to a peer in the same process waits for room in that
+/// peer's queue without a bound of its own. The exact cancel and the retire
+/// answer their callers at the bound of their pass, and a caller that is
+/// about to take the wire to the session's peers away waits for the
+/// session's sends in flight first, under a bound of its own: a mob's
+/// retirement of a member cancels the member's queued inputs this way,
+/// waits once for a bound of its own (a third of a retire's budget), and
+/// then detaches the member and
+/// removes it from its peers' trust. So an answer is handed to its
+/// transport while its sender still accepts the member's frames, unless its
+/// send outlasts that wait: it may then meet a peer that drops it, and it
+/// is not sent again. The observer of an input's own
+/// end is a task nothing waits for, and it claims before it sends. Where it
+/// is the first to claim and the wire to the sender is taken away before
+/// its send, the claimed answer reaches nobody and is not sent again. Two
+/// ends are still claimed by that observer first: an input that a run had
+/// only staged when a retirement cancelled the run, and an input recalled
+/// just before a retirement.
+///
+/// - The pass of a stop, of an unregister, of a destroy and of the sweep of
+///   a retired runtime is bounded and ends its sends at its bound. An answer
+///   whose send is in flight when that bound
 ///   is reached is already claimed: it is not owed any more and its send is
 ///   not repeated. The send is cut where it stands, and the runtime that
 ///   owed the answer does not learn whether it reached the peer. An answer

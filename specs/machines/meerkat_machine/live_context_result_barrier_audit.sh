@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Bounded TLC audit of the live-context result barrier: a delegation result
-# is released after the bootstrap summary ACK, not after queued replays.
+# is released once the bootstrap summary has settled (its ACK, or a failed
+# preparation after which no summary will come), not after queued replays.
 #
 # usage: live_context_result_barrier_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
@@ -15,16 +16,21 @@
 # expects but cannot find fails the run instead of silently narrowing the
 # check.
 #
-# With --mutants it then seeds two defects into a copy of the generated model,
-# in every AuthorizeLiveDelegationResultDelivery* arm, and requires the
+# With --mutants it then seeds three defects into a copy of the generated
+# model, in every AuthorizeLiveDelegationResultDelivery* arm, and requires the
 # intended outcome from each:
 # - tail_drain_restored re-adds the pre-#1597 tail conjuncts (no queued
-#   append, no pending append for the channel) next to the summary ACK. The
-#   goal must then be unreachable: TLC exhausts the bounded space with no
-#   violation, so the goal run is what detects a readiness/authorization
-#   mismatch.
-# - summary_dropped removes the summary-ACK conjunct. Safety must then fail on
-#   AuditResultFollowsSummary.
+#   append, no pending append for the channel) next to the settled summary.
+#   The queued-replay goal must then be unreachable: TLC exhausts the bounded
+#   space with no violation, so the goal run is what detects a
+#   readiness/authorization mismatch.
+# - acknowledgement_only restores the conjunct as generated before a failed
+#   summary settled the barrier (the summary ACK alone). The failed-summary
+#   goal must then be unreachable: a result behind a failed summary is never
+#   released, which is the defect that left delegated answers unspoken for the
+#   rest of a call.
+# - summary_dropped removes the settled-summary conjunct. Safety must then
+#   fail on AuditResultFollowsSummary.
 set -euo pipefail
 
 usage="usage: live_context_result_barrier_audit.sh <max-steps> [--mutants] [extra tlc args...]"
@@ -36,7 +42,7 @@ if [[ "${1:-}" == "--mutants" ]]; then
   shift
 fi
 if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 21 )); then
-  echo "error: max-steps must be an integer >= 21 (the goal needs 21 steps)" >&2
+  echo "error: max-steps must be an integer >= 21 (the deepest goal needs 21 steps)" >&2
   exit 2
 fi
 
@@ -68,7 +74,8 @@ replace_exact_line "  SessionLlmIdentityValues = {}" '  SessionLlmIdentityValues
 replace_exact_line "  OperationIdValues = {}" '  OperationIdValues = {"operation_1"}' "${audit_cfg}"
 replace_exact_line "  StringValues = {}" '  StringValues = {"", "channel_a", "profile_1", "pending_a", "owner_1", "ready_1", "activation_a", "lease_1", "digest_s", "append_boot", "append_2", "digest_1", "commit_1", "interaction_1", "turn_1", "worker_1", "result_1"}' "${audit_cfg}"
 replace_exact_line "INVARIANTS" "INVARIANTS
-  AuditResultFollowsSummary" "${audit_cfg}"
+  AuditResultFollowsSummary
+  AuditRowFollowsClosedPrefix" "${audit_cfg}"
 replace_exact_line "CONSTANTS" "CONSTANTS
   AuditMaxSteps = ${max_steps}" "${audit_cfg}"
 replace_exact_line "  CiStateConstraint" "  AuditStateConstraint" "${audit_cfg}"
@@ -117,15 +124,18 @@ if [[ "${tlc_status}" != "0" ]] \
 fi
 
 # Each goal must be reachable within the bound: TLC has to report it violated.
-goal_cfgs=()
+goal_count=0
 for goal in \
-  "INVARIANT AuditNeverDeliveredWithQueuedReplay"; do
+  "INVARIANT AuditNeverDeliveredWithQueuedReplay" \
+  "INVARIANT AuditNeverDeliveredAfterFailedSummary" \
+  "INVARIANT AuditNeverForgoesFailedPrefix" \
+  "INVARIANT AuditNeverDeliversRowAfterFailedSummary"; do
   kind="${goal%% *}"
   name="${goal#* }"
   goal_cfg="${work_dir}/${name}.cfg"
   cp "${audit_cfg}" "${goal_cfg}"
   printf '%s\n  %s\n' "${kind}" "${name}" >> "${goal_cfg}"
-  goal_cfgs+=("${goal_cfg}")
+  goal_count=$((goal_count + 1))
   run_tlc "${name}" "${goal_cfg}"
   if ! grep -q "${name} is violated" "${work_dir}/${name}.log"; then
     cat "${work_dir}/${name}.log" >&2
@@ -135,9 +145,9 @@ for goal in \
 done
 
 if [[ "${run_mutants}" == "true" ]]; then
-  # The summary-ACK conjunct exactly as generated in every result-delivery
+  # The settled-summary conjunct exactly as generated in every result-delivery
   # authorization arm; each mutant rewrites it.
-  export SUMMARY_LINE='    /\ (IF ~((channel_id \in DOMAIN live_context_preparation_phase_by_channel)) THEN TRUE ELSE ((IF (channel_id \in DOMAIN live_context_preparation_phase_by_channel) THEN Some((IF channel_id \in DOMAIN live_context_preparation_phase_by_channel THEN live_context_preparation_phase_by_channel[channel_id] ELSE "None")) ELSE None) = Some("ProviderAcknowledged")))'
+  export SUMMARY_LINE='    /\ (IF ~((channel_id \in DOMAIN live_context_preparation_phase_by_channel)) THEN TRUE ELSE (IF ((IF (channel_id \in DOMAIN live_context_preparation_phase_by_channel) THEN Some((IF channel_id \in DOMAIN live_context_preparation_phase_by_channel THEN live_context_preparation_phase_by_channel[channel_id] ELSE "None")) ELSE None) = Some("ProviderAcknowledged")) THEN TRUE ELSE ((IF (channel_id \in DOMAIN live_context_preparation_phase_by_channel) THEN Some((IF channel_id \in DOMAIN live_context_preparation_phase_by_channel THEN live_context_preparation_phase_by_channel[channel_id] ELSE "None")) ELSE None) = Some("Failed"))))'
 
   # usage: mutate <name> <replacement line>; copies the spec directory's
   # modules and replaces the summary line once in each
@@ -153,33 +163,44 @@ import os, re
 path = os.environ["MODEL"]
 summary = os.environ["SUMMARY_LINE"]
 replacement = os.environ["REPLACEMENT"]
-assert replacement != summary, "a mutant must change the summary-ACK conjunct"
+assert replacement != summary, "a mutant must change the settled-summary conjunct"
 text = open(path).read()
 arms = list(re.finditer(r"^AuthorizeLiveDelegationResultDelivery\w*\(.*?\n\n", text, re.S | re.M))
 assert len(arms) == 3, f"expected 3 AuthorizeLiveDelegationResultDelivery arms, found {len(arms)}"
 for arm in reversed(arms):
     lines = arm.group(0).split("\n")
     hits = [i for i, line in enumerate(lines) if line == summary]
-    assert len(hits) == 1, f"expected one summary-ACK conjunct in {lines[0].split('(')[0]}, found {len(hits)}"
+    assert len(hits) == 1, f"expected one settled-summary conjunct in {lines[0].split('(')[0]}, found {len(hits)}"
     lines[hits[0]] = replacement
     text = text[: arm.start()] + "\n".join(lines) + text[arm.end():]
 open(path, "w").write(text)
 PY
   }
 
-  # The conjunct as generated before #1597 (bootstrap_and_causal_tail_are_delivered).
-  mutate tail_drain_restored '    /\ (IF ~((channel_id \in DOMAIN live_context_preparation_phase_by_channel)) THEN TRUE ELSE (((IF (channel_id \in DOMAIN live_context_preparation_phase_by_channel) THEN Some((IF channel_id \in DOMAIN live_context_preparation_phase_by_channel THEN live_context_preparation_phase_by_channel[channel_id] ELSE "None")) ELSE None) = Some("ProviderAcknowledged")) /\ (Cardinality(DOMAIN live_context_queued_append_by_cursor) = 0) /\ ~((channel_id \in DOMAIN live_context_pending_append_by_channel))))'
-  for goal_cfg in "${goal_cfgs[@]}"; do
-    name="mutant-tail_drain_restored-$(basename "${goal_cfg}" .cfg)"
-    run_tlc "${name}" "${goal_cfg}" "${mutant_dir}"
+  # usage: expect_goal_unreachable <mutant> <goal>; runs the goal against the
+  # mutant just built (mutant_dir) and requires TLC to exhaust the bounded
+  # space without reaching it.
+  expect_goal_unreachable() {
+    local mutant="$1" goal="$2"
+    local name="mutant-${mutant}-${goal}"
+    run_tlc "${name}" "${work_dir}/${goal}.cfg" "${mutant_dir}"
     if [[ "${tlc_status}" != "0" ]] \
       || ! grep -q "Model checking completed. No error has been found." "${work_dir}/${name}.log"; then
       cat "${work_dir}/${name}.log" >&2
-      echo "error: mutant tail_drain_restored did not make goal $(basename "${goal_cfg}" .cfg) unreachable within bound ${max_steps} (tlc exit ${tlc_status})" >&2
+      echo "error: mutant ${mutant} did not make goal ${goal} unreachable within bound ${max_steps} (tlc exit ${tlc_status})" >&2
       exit 1
     fi
-  done
-  echo "mutant tail_drain_restored: every goal unreachable within bound ${max_steps}"
+    echo "mutant ${mutant}: goal ${goal} unreachable within bound ${max_steps}"
+  }
+
+  # The pre-#1597 tail conjuncts (bootstrap_and_causal_tail_are_delivered)
+  # beside the settled summary.
+  mutate tail_drain_restored '    /\ (IF ~((channel_id \in DOMAIN live_context_preparation_phase_by_channel)) THEN TRUE ELSE ((((IF (channel_id \in DOMAIN live_context_preparation_phase_by_channel) THEN Some((IF channel_id \in DOMAIN live_context_preparation_phase_by_channel THEN live_context_preparation_phase_by_channel[channel_id] ELSE "None")) ELSE None) = Some("ProviderAcknowledged")) \/ ((IF (channel_id \in DOMAIN live_context_preparation_phase_by_channel) THEN Some((IF channel_id \in DOMAIN live_context_preparation_phase_by_channel THEN live_context_preparation_phase_by_channel[channel_id] ELSE "None")) ELSE None) = Some("Failed"))) /\ (Cardinality(DOMAIN live_context_queued_append_by_cursor) = 0) /\ ~((channel_id \in DOMAIN live_context_pending_append_by_channel))))'
+  expect_goal_unreachable tail_drain_restored AuditNeverDeliveredWithQueuedReplay
+
+  # The conjunct as generated while only the summary ACK settled the barrier.
+  mutate acknowledgement_only '    /\ (IF ~((channel_id \in DOMAIN live_context_preparation_phase_by_channel)) THEN TRUE ELSE ((IF (channel_id \in DOMAIN live_context_preparation_phase_by_channel) THEN Some((IF channel_id \in DOMAIN live_context_preparation_phase_by_channel THEN live_context_preparation_phase_by_channel[channel_id] ELSE "None")) ELSE None) = Some("ProviderAcknowledged")))'
+  expect_goal_unreachable acknowledgement_only AuditNeverDeliveredAfterFailedSummary
 
   mutate summary_dropped "    /\\ TRUE"
   run_tlc mutant-summary_dropped "${audit_cfg}" "${mutant_dir}"
@@ -192,6 +213,6 @@ PY
 fi
 mutants_note=""
 if [[ "${run_mutants}" == "true" ]]; then
-  mutants_note=", 2 mutants refused"
+  mutants_note=", 3 mutants refused"
 fi
-echo "live-context result barrier audit passed at model_step_count <= ${max_steps} (1 goal reached${mutants_note})"
+echo "live-context result barrier audit passed at model_step_count <= ${max_steps} (${goal_count} goals reached${mutants_note})"

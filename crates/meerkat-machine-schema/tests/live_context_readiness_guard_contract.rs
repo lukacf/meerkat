@@ -1,16 +1,19 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
-//! Live-context results follow the bootstrap summary only, and readiness and
-//! authorization must never disagree.
+//! Live-context results follow the bootstrap summary's settlement only, and
+//! readiness and authorization must never disagree.
 //!
 //! `ObserveLiveContextDeliveryReadiness` reports a channel Ready when its
-//! context preparation is absent or provider-acknowledged, and the release
-//! task asks for authorization once a channel is Ready. Every arm of
-//! `AuthorizeLiveDelegationResultDelivery` and `AuthorizeLiveBridgeSubmission`
-//! therefore guards on that same condition, `bootstrap_summary_is_acknowledged`.
-//! When those guards also required the queued context outbox to drain,
-//! readiness and authorization disagreed and the release task spun on refused
-//! authorizations (#1597).
+//! context preparation is absent, provider-acknowledged or failed (a failure
+//! is terminal for the channel, so no summary will arrive for a result to
+//! follow), and the release task asks for authorization once a channel is
+//! Ready. Every arm of `AuthorizeLiveDelegationResultDelivery` and
+//! `AuthorizeLiveBridgeSubmission` therefore guards on that same condition,
+//! `bootstrap_summary_is_settled`. When those guards also required the queued
+//! context outbox to drain, readiness and authorization disagreed and the
+//! release task spun on refused authorizations (#1597). When the rule was the
+//! acknowledgement alone, a result behind a failed summary was refused for
+//! the rest of the call.
 //!
 //! This contract compares, as schema expressions, the guard of every arm
 //! those two inputs trigger with the Ready condition of every readiness arm.
@@ -28,7 +31,7 @@ const AUTHORIZATION_INPUTS: [&str; 2] = [
     "AuthorizeLiveDelegationResultDelivery",
     "AuthorizeLiveBridgeSubmission",
 ];
-const READY_GUARD: &str = "bootstrap_summary_is_acknowledged";
+const READY_GUARD: &str = "bootstrap_summary_is_settled";
 
 fn triggered_by(transition: &TransitionSchema, input: &str) -> bool {
     matches!(&transition.on, TriggerMatch::Input { variant, .. } if variant.as_str() == input)
@@ -201,6 +204,57 @@ fn an_authorization_guard_that_waits_for_queued_context_is_refused() {
     assert_eq!(
         readiness_guard_drift(&machine),
         ["AuthorizeLiveDelegationResultDeliveryRunning"]
+    );
+}
+
+/// The Ready condition names a failed preparation, beside an absent and an
+/// acknowledged one: a result is never held for a summary that will not
+/// come. Positive control for the mutant below.
+fn names_a_failed_preparation(expr: &Expr) -> bool {
+    match expr {
+        Expr::NamedVariant { enum_name, variant } => {
+            enum_name.as_str() == "LiveContextPreparationPhase" && variant.as_str() == "Failed"
+        }
+        Expr::Or(terms) | Expr::And(terms) => terms.iter().any(names_a_failed_preparation),
+        Expr::Eq(left, right) => {
+            names_a_failed_preparation(left) || names_a_failed_preparation(right)
+        }
+        Expr::Some(inner) | Expr::Not(inner) => names_a_failed_preparation(inner),
+        _ => false,
+    }
+}
+
+#[test]
+fn a_failed_preparation_is_ready_for_results() {
+    let machine = dsl_meerkat_machine();
+    assert!(
+        names_a_failed_preparation(&ready_condition(&machine)),
+        "readiness must release results behind a failed summary"
+    );
+}
+
+/// Mutant: an authorization guard that waits for the acknowledgement alone
+/// (the rule before a failed summary settled the barrier) is refused.
+#[test]
+fn an_authorization_guard_that_ignores_a_failed_summary_is_refused() {
+    let mut machine = dsl_meerkat_machine();
+    let guard = ready_guard(arm(
+        &mut machine,
+        "AuthorizeLiveDelegationResultDeliveryIdle",
+    ));
+    let Expr::Or(terms) = &mut guard.expr else {
+        panic!("{READY_GUARD} is a disjunction of the settled states");
+    };
+    let before = terms.len();
+    terms.retain(|term| !names_a_failed_preparation(term));
+    assert_eq!(
+        terms.len(),
+        before - 1,
+        "positive control: exactly one disjunct names the failed preparation"
+    );
+    assert_eq!(
+        readiness_guard_drift(&machine),
+        ["AuthorizeLiveDelegationResultDeliveryIdle"]
     );
 }
 

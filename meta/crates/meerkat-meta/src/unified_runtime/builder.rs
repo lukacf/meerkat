@@ -1118,7 +1118,7 @@ impl UnifiedRuntimeBuilder {
         self
     }
 
-    /// Register console voice (gpt-live-1 through the authenticated console),
+    /// Register console voice (gpt-live-1.1 through the authenticated console),
     /// the builder-path equivalent of the gateway's
     /// `runtime_options.console_voice`.
     ///

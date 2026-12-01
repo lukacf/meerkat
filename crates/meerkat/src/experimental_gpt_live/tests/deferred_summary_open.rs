@@ -1259,6 +1259,89 @@ async fn late_summary_is_released_by_a_queued_typed_turn_without_user_speech() {
         .expect("close active channel");
 }
 
+/// A summary that fails for good degrades the call, it does not close its
+/// context plane: a turn typed during the call still reaches the provider,
+/// behind the forgone history prefix and without any summary, and the
+/// failure stays the reported state. Before, the failed state froze the
+/// channel's context for the rest of the call.
+#[tokio::test]
+async fn a_turn_typed_during_the_call_reaches_the_provider_after_the_summary_failed() {
+    const TYPED_AFTER_FAILURE: &str = "Typed after the summary failed: the code word is heron.";
+    let _reservation = OPEN_RESERVATION.lock().await;
+    let env = build_environment().await;
+    env.store
+        .set_gate(MaterializeGate::HoldExcept(tokio::task::try_id()));
+    let (opened, _, _) = env.open().await;
+    env.store.set_gate(MaterializeGate::Fail);
+    let failed = env
+        .wait_for_preparation(&opened, |status| {
+            matches!(status, LiveContextPreparationStatus::Failed(_))
+        })
+        .await;
+    assert_eq!(
+        failed,
+        LiveContextPreparationStatus::Failed(LiveContextPreparationFailure::SourceRead)
+    );
+    env.store.set_gate(MaterializeGate::Pass);
+    let sideband = tokio::time::timeout(Duration::from_secs(20), env.activate_media(&opened))
+        .await
+        .expect("media activation never waits on the failed summary");
+    env.user_speaks(&sideband, &opened).await;
+    env.commit_typed(TYPED_AFTER_FAILURE).await;
+    let typed_row_delivered =
+        async {
+            loop {
+                env.runtime.notify_committed_live_context(&env.session_id);
+                env.runtime
+                    .drain_live_context_outbox(&env.session_id)
+                    .await
+                    .expect("the outbox drains behind the forgone prefix");
+                let delivered = sideband.context_commands.lock().await.iter().any(|command| {
+                matches!(
+                    command,
+                    LiveSidebandProviderCommand::AppendThinkingContext { text, .. }
+                        | LiveSidebandProviderCommand::AppendInstructionsContext { text, .. }
+                        | LiveSidebandProviderCommand::AppendSessionContext { text, .. }
+                        if text.contains(TYPED_AFTER_FAILURE)
+                )
+            });
+                if delivered {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+    tokio::time::timeout(Duration::from_secs(30), typed_row_delivered)
+        .await
+        .expect("the typed turn reaches the provider although the summary failed");
+    assert!(
+        !sideband
+            .context_commands
+            .lock()
+            .await
+            .iter()
+            .any(|command| matches!(
+                command,
+                LiveSidebandProviderCommand::AppendThinkingContext { text, .. }
+                    if text.starts_with(LIVE_LATE_SUMMARY_PREFIX)
+            )),
+        "no summary and no raw history takes the failed summary's place"
+    );
+    assert_eq!(
+        env.preparation_status(&opened).await,
+        LiveContextPreparationStatus::Failed(LiveContextPreparationFailure::SourceRead),
+        "the call is degraded, and says so for the rest of its life"
+    );
+    env.member_host
+        .close_experimental_live_pending_channel(
+            env.authority.as_ref(),
+            opened.channel_id(),
+            opened.pending_receipt(),
+        )
+        .await
+        .expect("close active channel");
+}
+
 /// A failed committed-body read after the open surfaces as the typed
 /// bootstrap failure on the channel; media still activates and no raw history
 /// is replayed in its place.

@@ -2501,7 +2501,33 @@ pub struct MobHandleControlHandler {
     candidate_launch: bool,
     /// Which members the member verbs answer as a name no member has.
     members_apart: MembersApart,
+    /// What `Inject` reads beside the member's mob.
+    inject: InjectContext,
 }
+
+/// What a handler's `Inject` reads beside the mob it serves. A handler built
+/// without it judges with the static model catalog alone, knows no contact
+/// and tells no reader of a member's events of a delivery.
+#[derive(Clone, Default)]
+pub(crate) struct InjectContext {
+    /// The host config the mob's members are built with: a self-hosted
+    /// model's capabilities are judged with it before content reaches a
+    /// member through the raw member door.
+    pub(crate) member_model_config: Option<std::sync::Arc<meerkat::Config>>,
+    /// The receiving host's own contact directory, as the host holds it
+    /// when a delivery arrives: the source of a delivery is established
+    /// from it and the caller's verified key
+    /// ([`crate::cross_mob_source::CrossMobSource::of_remote_caller`]).
+    pub(crate) contacts: ContactDirectorySlot,
+    /// Where the host tells the readers of a member's events that a report
+    /// from another mob reached the member.
+    pub(crate) host_events: Option<crate::unified_runtime::HostMemberEvents>,
+}
+
+/// A host's contact directory in a slot the host fills after its control
+/// listener exists.
+pub(crate) type ContactDirectorySlot =
+    std::sync::Arc<std::sync::RwLock<Option<crate::contact_directory::ContactDirectory>>>;
 
 /// Which members of a mob a peer gateway's control request does not reach.
 ///
@@ -2611,6 +2637,7 @@ impl MobHandleControlHandler {
             keyed_inject: super::keyed_inject::pending_keyed_inject_slot(),
             candidate_launch: false,
             members_apart: MembersApart::default(),
+            inject: InjectContext::default(),
         }
     }
 
@@ -2628,6 +2655,7 @@ impl MobHandleControlHandler {
             keyed_inject: super::keyed_inject::pending_keyed_inject_slot(),
             candidate_launch: false,
             members_apart: MembersApart::default(),
+            inject: InjectContext::default(),
         }
     }
 
@@ -2648,6 +2676,7 @@ impl MobHandleControlHandler {
             keyed_inject: super::keyed_inject::pending_keyed_inject_slot(),
             candidate_launch: false,
             members_apart: MembersApart::default(),
+            inject: InjectContext::default(),
         }
     }
 
@@ -2715,6 +2744,13 @@ impl MobHandleControlHandler {
     #[must_use]
     pub(crate) fn with_members_apart(mut self, apart: MembersApart) -> Self {
         self.members_apart = apart;
+        self
+    }
+
+    /// Give `Inject` what it reads beside the mob (see [`InjectContext`]).
+    #[must_use]
+    pub(crate) fn with_inject_context(mut self, inject: InjectContext) -> Self {
+        self.inject = inject;
         self
     }
 }
@@ -2795,10 +2831,15 @@ fn current_host_facts(
         .clone()
 }
 
-impl ControlHandler for MobHandleControlHandler {
-    fn handle(
+impl MobHandleControlHandler {
+    /// Answer `request`. `caller_key` is the key the listener verified the
+    /// request under, when it verified one (a listener that enforces no
+    /// grants verifies none): the source of an `Inject` is established from
+    /// it and the host's own contact directory, never from the request.
+    fn dispatch(
         &self,
         request: ControlRequest,
+        caller_key: Option<[u8; 32]>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ControlResponse> + Send + '_>> {
         let handle = self.handle.clone();
         let identity_runtime = self.identity_authority.current();
@@ -2807,6 +2848,7 @@ impl ControlHandler for MobHandleControlHandler {
         let keyed_inject = self.keyed_inject.clone();
         let candidate_launch = self.candidate_launch;
         let members_apart = self.members_apart.clone();
+        let inject = self.inject.clone();
         Box::pin(async move {
             if candidate_launch
                 && let Some(refusal) = candidate_launch_control_refusal(request.verb())
@@ -2872,12 +2914,30 @@ impl ControlHandler for MobHandleControlHandler {
                     nonce: _,
                     caller: _,
                 } => {
+                    // The source is the host's own reading of the caller's
+                    // verified key against its contact directory, as the
+                    // directory stands now.
+                    let source = {
+                        let contacts = inject
+                            .contacts
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        crate::cross_mob_source::CrossMobSource::of_remote_caller(
+                            caller_key.as_ref(),
+                            contacts.as_ref(),
+                        )
+                    };
                     handle_inject(
                         &handle,
                         &remote_member,
                         content,
                         identity_runtime.as_ref(),
                         &members_apart,
+                        InjectDelivery {
+                            session_service: session_service.as_ref(),
+                            context: &inject,
+                            source,
+                        },
                     )
                     .await
                 }
@@ -2926,6 +2986,15 @@ impl ControlHandler for MobHandleControlHandler {
             }
         })
     }
+}
+
+impl ControlHandler for MobHandleControlHandler {
+    fn handle(
+        &self,
+        request: ControlRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ControlResponse> + Send + '_>> {
+        self.dispatch(request, None)
+    }
 
     fn handle_admitted(
         &self,
@@ -2933,7 +3002,7 @@ impl ControlHandler for MobHandleControlHandler {
         caller: Option<AuthorizedCaller>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ControlResponse> + Send + '_>> {
         if !request.verb().is_keyed_inject_plane() {
-            return self.handle(request);
+            return self.dispatch(request, caller.map(|caller| caller.pubkey));
         }
         let keyed_inject = self.keyed_inject.clone();
         Box::pin(async move {
@@ -3197,13 +3266,27 @@ async fn handle_wire(
     }
 }
 
+/// What `Inject` delivers with beside the member and the content.
+struct InjectDelivery<'a> {
+    session_service: Option<&'a std::sync::Arc<dyn meerkat_mob::MobSessionService>>,
+    context: &'a InjectContext,
+    /// Where the host established the delivery to come from.
+    source: crate::cross_mob_source::CrossMobSource,
+}
+
 async fn handle_inject(
     handle: &meerkat_mob::MobHandle,
     remote_member: &str,
     content: serde_json::Value,
     identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
     apart: &MembersApart,
+    delivery: InjectDelivery<'_>,
 ) -> ControlResponse {
+    let InjectDelivery {
+        session_service,
+        context: inject,
+        source,
+    } = delivery;
     let content_input: meerkat_core::ContentInput = match serde_json::from_value(content) {
         Ok(c) => c,
         Err(err) => {
@@ -3255,13 +3338,22 @@ async fn handle_inject(
         && let Some(identity) = identity
     {
         return match runtime
-            .send_through_identity_door(&identity, &member_alias, &content_input)
+            .send_through_identity_door(&identity, &member_alias, &content_input, Some(source))
             .await
         {
-            Ok(session_id) => ControlResponse::Injected {
-                session_id,
-                sig_b64: None,
-            },
+            Ok(session_id) => {
+                crate::cross_mob_source::report_received(
+                    inject.host_events.as_ref(),
+                    handle,
+                    &member_alias,
+                    source,
+                )
+                .await;
+                ControlResponse::Injected {
+                    session_id,
+                    sig_b64: None,
+                }
+            }
             Err(error) => {
                 let (code, message) = control_identity_error(error);
                 ControlResponse::Err { code, message }
@@ -3269,17 +3361,37 @@ async fn handle_inject(
         };
     }
     let operation_handle = handle.clone();
-    let operation_member = member_alias;
+    let operation_member = member_alias.clone();
+    let operation_sessions = session_service.cloned();
+    let operation_model_config = inject.member_model_config.clone();
     match run_control_member_operation(identity_runtime, remote_member, move || async move {
         // Gated by `run_control_member_operation`, as in `handle_wire`.
         let mid = crate::member_comms_id::roster_member_id_for_supplied_id(&operation_member);
-        operation_handle
+        let _member = operation_handle
             .member(&mid)
             .await
-            .map_err(|error| ("unknown_member".to_string(), error.to_string()))?
-            .send(content_input, meerkat_core::types::HandlingMode::Queue)
-            .await
-            .map_err(|error| ("mob_error".to_string(), error.to_string()))?;
+            .map_err(|error| ("unknown_member".to_string(), error.to_string()))?;
+        // The raw member door takes an image only for a member whose model
+        // does, as a direct send to the member is judged, in its words.
+        crate::mob_handle_runtime::assert_member_accepts_images_with_config(
+            &operation_handle,
+            operation_sessions.as_ref(),
+            operation_model_config.as_deref(),
+            &operation_member,
+            &content_input,
+        )
+        .await
+        .map_err(|refusal| ("mob_error".to_string(), refusal.to_string()))?;
+        // The member's model reads the host row for the source right before
+        // the content.
+        crate::mob_handle_runtime::send_with_host_context_on_mob(
+            &operation_handle,
+            &mid,
+            content_input,
+            vec![source.context_row()],
+        )
+        .await
+        .map_err(|error| ("mob_error".to_string(), error.to_string()))?;
         operation_handle
             .resolve_bridge_session_id(&mid)
             .await
@@ -3293,10 +3405,19 @@ async fn handle_inject(
     })
     .await
     {
-        Ok(session_id) => ControlResponse::Injected {
-            session_id,
-            sig_b64: None,
-        },
+        Ok(session_id) => {
+            crate::cross_mob_source::report_received(
+                inject.host_events.as_ref(),
+                handle,
+                &member_alias,
+                source,
+            )
+            .await;
+            ControlResponse::Injected {
+                session_id,
+                sig_b64: None,
+            }
+        }
         Err((code, message)) => ControlResponse::Err { code, message },
     }
 }
@@ -4480,6 +4601,11 @@ mod tests {
             serde_json::json!("hello"),
             Some(&identity_runtime),
             &MembersApart::default(),
+            InjectDelivery {
+                session_service: None,
+                context: &InjectContext::default(),
+                source: crate::cross_mob_source::CrossMobSource::Mob,
+            },
         )
         .await;
         let remote_peer_id =

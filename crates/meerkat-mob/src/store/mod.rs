@@ -41,6 +41,7 @@ pub use sqlite::{
     SqliteMobIdentityStore, SqliteMobObserverDrain, SqliteMobObserverDrainRefused,
     SqliteMobObserverDrainReport, SqliteMobRunStore, SqliteMobRuntimeMetadataStore,
     SqliteMobSpecStore, SqliteMobStores, SqliteRealmProfileStore, SqliteTemporaryCouncilStore,
+    with_busy_wait,
 };
 pub use temporary_council::{
     TemporaryCouncilRecord, TemporaryCouncilRecoveryVerdict, TemporaryCouncilStore,

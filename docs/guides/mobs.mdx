@@ -1839,7 +1839,7 @@ longer counted (read from the 0.9.14 source, not run on that release).
 The event log is append-only. For UI and service loops, prefer event cursors or
 SDK subscriptions over repeated full snapshots.
 
-From 0.9.20 embedded Rust can read what a member was sent without reading
+Embedded Rust can read what a member was sent without reading
 its conversation: which items its comms queue holds, which admitted inputs
 wait for a run and which a run has taken, each with its sender and clocks and
 none with content. `MobHandle::member_inbox(caller, member, ended_tail)`
@@ -2837,7 +2837,7 @@ owner, or mobs that members created. A peer message is not guaranteed to
 be counted between the actor handing it off and the member accepting it as
 input.
 
-From 0.9.20, `standing()` on the observation says where the mob stands as one
+`standing()` on the observation says where the mob stands as one
 value, so that a finished mob is not read as a quiet one:
 
 | `MobStanding` | Meaning |

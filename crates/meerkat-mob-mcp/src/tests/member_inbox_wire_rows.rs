@@ -317,3 +317,57 @@ async fn an_unread_inbox_names_no_senders_and_a_read_one_may_name_none() {
     history_read.ended_tail = meerkat_core::Observed::Observed { value: Vec::new() };
     assert!(wire(&history_read).get("senders").is_none());
 }
+
+/// A sender carried through the door's projection: each of its four counts
+/// reaches the wire member of its own part (`queued` from the read's
+/// arriving count, `waiting` from waiting, `running` from running,
+/// `delivered_kept` from delivered_kept), in the state the read says it in.
+/// The four counts differ from each other, so a count written under another
+/// part's name fails here.
+#[tokio::test]
+async fn a_senders_four_counts_reach_the_wire_members_of_their_own_parts() {
+    use meerkat_core::Observed;
+    use meerkat_mob::{MemberInboxSender, MemberInboxSenderCounts, MemberInboxUnread};
+
+    let (state, mob_id) = hosted_mob("inbox-door-sender", None, &[("desk", None)]).await;
+    let mut read = tokio::time::timeout(
+        STEP,
+        state.mob_member_inbox(&mob_id, &AgentIdentity::from("desk"), ENDED_TAIL),
+    )
+    .await
+    .expect("the read answers")
+    .expect("the member is shown");
+    // The queue and the waiting inputs were read, the running inputs were
+    // not, and the caller is not shown the kept hand-offs.
+    read.arriving = Observed::Observed { value: Vec::new() };
+    read.waiting = Observed::Observed { value: Vec::new() };
+    read.running = Observed::NotObserved {
+        cause: MemberInboxUnread::NoRuntimeAdapter,
+    };
+    read.delivered = Observed::Hidden;
+    read.senders = vec![MemberInboxSenderCounts::for_test(
+        MemberInboxSender::Member(AgentIdentity::from("scout")),
+        Observed::Observed { value: 1 },
+        Observed::Observed { value: 2 },
+        Observed::NotObserved {
+            cause: MemberInboxUnread::NoRuntimeAdapter,
+        },
+        Observed::Hidden,
+    )];
+
+    let answer = serde_json::to_value(
+        member_inbox_result(&mob_id, &read).expect("the read has a wire form"),
+    )
+    .expect("the answer serializes");
+    assert_eq!(
+        answer["senders"],
+        serde_json::json!([{
+            "from": {"kind": "member", "agent_identity": "scout"},
+            "queued": {"state": "observed", "value": 1},
+            "waiting": {"state": "observed", "value": 2},
+            "running": {"state": "not_observed", "cause": "no_runtime_adapter"},
+            "delivered_kept": {"state": "hidden"},
+        }]),
+        "{answer}"
+    );
+}

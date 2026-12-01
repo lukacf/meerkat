@@ -192,6 +192,29 @@ pub struct MemberInboxSenderCounts {
     pub delivered_kept: Observed<usize, MemberInboxUnread>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl MemberInboxSenderCounts {
+    /// One sender's counts, each in the state given, for a row of another
+    /// crate that writes a read out and has to hold a sender: the type is
+    /// non-exhaustive, so such a row cannot build one itself. Test support
+    /// only: a read's own counts come from [`MobHandle::member_inbox`].
+    pub fn for_test(
+        sender: MemberInboxSender,
+        arriving: Observed<usize, MemberInboxUnread>,
+        waiting: Observed<usize, MemberInboxUnread>,
+        running: Observed<usize, MemberInboxUnread>,
+        delivered_kept: Observed<usize, MemberInboxUnread>,
+    ) -> Self {
+        Self {
+            sender,
+            arriving,
+            waiting,
+            running,
+            delivered_kept,
+        }
+    }
+}
+
 /// Whether the answer may leave something out because of who asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

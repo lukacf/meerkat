@@ -43,6 +43,9 @@ use crate::{
     validate_workgraph_attention_projection_current,
 };
 
+// The verbs for a work item's targets, beside the released ones below.
+mod targets;
+
 fn validate_execution_evidence(
     binding: &WorkExecutionBinding,
     kind: WorkExecutionEvidenceKind,

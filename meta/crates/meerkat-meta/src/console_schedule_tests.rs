@@ -2999,8 +2999,14 @@ fn memory_store() -> (Arc<dyn ScheduleStore>, Option<tempfile::TempDir>) {
 
 fn sqlite_store() -> (Arc<dyn ScheduleStore>, Option<tempfile::TempDir>) {
     let dir = tempfile::tempdir().expect("a directory for the SQLite schedule store");
-    let store = SqliteScheduleStore::open(dir.path().join("schedule.sqlite3"))
-        .expect("open the SQLite schedule store");
+    let store = SqliteScheduleStore::open(
+        crate::storage_layout::MetaStorageLayout::with_injected_roots(
+            dir.path().to_path_buf(),
+            None,
+        )
+        .schedule_db(),
+    )
+    .expect("open the SQLite schedule store");
     (Arc::new(store), Some(dir))
 }
 
@@ -3074,15 +3080,32 @@ async fn assert_the_overtaken_write_is_a_conflict(
     overtaken
 }
 
+/// How often the other writer commits before the door answers the conflict
+/// for a write that carries the revision the call read, when that writer
+/// overtakes every commit the write makes of the schedule. The schedule
+/// service applies an overtaken update again from a new read and checks the
+/// revision again each time. A rename is no new revision, so the update
+/// goes on: the service commits it four times (once, and three more), every
+/// one is overtaken, and the store's refusal of the last reaches the door.
+/// Another trigger is a new revision, so the service's second attempt meets
+/// it before any further commit and answers the revision mismatch: one
+/// commit. So an update that loses ONE race to a rename is no conflict any
+/// more; it takes a race lost at every attempt, or a revision that moved.
+fn others_commits_before_the_conflict(meanwhile: Meanwhile) -> usize {
+    match meanwhile {
+        Meanwhile::Renamed => 4,
+        Meanwhile::Retriggered => 1,
+    }
+}
+
 /// An update writes at the revision it read. Here another writer commits a
 /// change of the schedule between the schedule service's read and its
 /// commit, before every commit the update makes of the schedule, so the
 /// store refuses the update's write as made from a schedule that has been
-/// written since. The schedule service applies an update once, so that is
-/// one commit, and the row counts it: an update that loses one race answers
-/// the conflict. The door answers the conflict it answers for a revision
-/// the schedule moved past, also when the other change was no new revision,
-/// and nothing of the update is written.
+/// written since. The row counts the other writer's commits
+/// ([`others_commits_before_the_conflict`]). The door answers the conflict
+/// it answers for a revision the schedule moved past, also when the other
+/// changes were no new revision, and nothing of the update is written.
 async fn an_update_another_writer_overtook_is_a_conflict(
     mob_id: &str,
     inner: Arc<dyn ScheduleStore>,
@@ -3111,9 +3134,9 @@ async fn an_update_another_writer_overtook_is_a_conflict(
         .await;
     assert_eq!(
         overtaking.others_commits(),
-        1,
-        "the update made one commit of the schedule, and that one was overtaken: an update that \
-         loses one race answers the conflict"
+        others_commits_before_the_conflict(meanwhile),
+        "the other writer overtook every commit the update made of the schedule: four for a \
+         rename (the service applies the update again), one for a new revision ({meanwhile:?})"
     );
     fixture.stop().await;
     Ok(())
@@ -3166,9 +3189,10 @@ async fn sqlite_an_update_overtaken_by_a_rename_is_a_conflict() -> TestResult {
 /// A resume records its caller as the sender at the revision it read, and
 /// only then resumes. Here another writer commits a change of the schedule
 /// between the schedule service's read and its commit of that first write,
-/// before every commit that write makes of the schedule (one, counted): the
-/// door answers the conflict, the schedule stays paused and nothing of the
-/// resume is written.
+/// before every commit that write makes of the schedule (counted, as for an
+/// update: [`others_commits_before_the_conflict`]): the door answers the
+/// conflict, the schedule stays paused and nothing of the resume is
+/// written.
 async fn a_resume_another_writer_overtook_is_a_conflict(
     mob_id: &str,
     inner: Arc<dyn ScheduleStore>,
@@ -3215,9 +3239,10 @@ async fn a_resume_another_writer_overtook_is_a_conflict(
     );
     assert_eq!(
         overtaking.others_commits(),
-        1,
-        "the resume's first write made one commit of the schedule, and that one was overtaken: \
-         a first write that loses one race answers the conflict"
+        others_commits_before_the_conflict(meanwhile),
+        "the other writer overtook every commit the resume's first write made of the schedule: \
+         four for a rename (the service applies the write again), one for a new revision \
+         ({meanwhile:?})"
     );
     fixture.stop().await;
     Ok(())
@@ -3267,10 +3292,17 @@ async fn sqlite_a_resume_overtaken_by_a_rename_is_a_conflict() -> TestResult {
     .await
 }
 
-/// The conflict names the revision the schedule is at, which the door reads
-/// after the store's refusal. When that read fails, its error is the
-/// answer (here a store that is unavailable), and nothing of the update is
-/// written.
+/// After the store refuses an overtaken update the schedule is read again:
+/// first by the schedule service, which reads what the update was applied
+/// to before it applies it again, and, once the service answers the
+/// store's refusal of its last attempt, by the door, for the revision its
+/// conflict names. Here the first read after the other writer's commit
+/// fails. That read is the service's: its error is the answer (here a
+/// store that is unavailable), and nothing of the update is written. The
+/// door's own read is not reached by this row. A failure of that read
+/// answers the read's error too, by the door's own arm, and no row runs
+/// it: the two answers are the same, so a row would have to tell the reads
+/// apart by their count.
 #[tokio::test]
 async fn an_overtaken_update_whose_read_again_fails_answers_that_reads_error() -> TestResult {
     let (inner, _dir) = memory_store();

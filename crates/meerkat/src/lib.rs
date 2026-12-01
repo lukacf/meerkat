@@ -414,6 +414,12 @@ pub use meerkat_workgraph::{
     workgraph_platform_capability_manifest, workgraph_rest_path_catalog,
     workgraph_rest_request_response_schema, workgraph_tools_list,
 };
+// A work item's targets, carried beside the released item and request types.
+pub use meerkat_workgraph::{
+    CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
+    UpdateWorkItemWithTargets, WorkFinishByUpdate, WorkGoalView, WorkGraphItemViewsResponse,
+    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
+};
 pub use meerkat_workgraph::{
     WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
 };
@@ -440,6 +446,7 @@ pub mod controller_route;
 mod factory;
 #[cfg(not(target_arch = "wasm32"))]
 mod host_auth;
+mod kept_native_tools;
 #[cfg(not(target_arch = "wasm32"))]
 mod mcp_service_secrets;
 #[cfg(not(target_arch = "wasm32"))]

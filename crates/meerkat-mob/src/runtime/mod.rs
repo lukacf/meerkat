@@ -235,6 +235,7 @@ mod delivery_wait;
 mod disposal;
 #[cfg(feature = "runtime-adapter")]
 mod durable_resume;
+mod member_inbox;
 #[cfg(feature = "runtime-adapter")]
 pub use durable_resume::{DurableResumeGate, DurableResumeRequest, DurableResumeVerdict};
 mod edge_locks;
@@ -603,6 +604,10 @@ pub use member_build_preparer::{
     MemberBuildPreparer, MemberBuildReport,
 };
 pub use member_history_proxy::MemberHistoryPageDomain;
+pub use member_inbox::{
+    MemberInboxArriving, MemberInboxCompleteness, MemberInboxDelivered, MemberInboxInput,
+    MemberInboxRead, MemberInboxSender, MemberInboxSenderCounts, MemberInboxUnread,
+};
 pub use member_live_proxy::MemberLiveStatusDomain;
 pub use member_wake_config::MemberWakeRetryBackoff;
 #[cfg(feature = "runtime-adapter")]

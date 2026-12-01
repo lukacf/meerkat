@@ -182,6 +182,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   form. The HTTP gateway (`meta_gateway`) uses the wrapped builder directly
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
+- The identity bootstrap status no longer keeps an identity `broken` after
+  its wake has succeeded. A roster pass settles every identity whose wake
+  it met refused as `broken` for that pass, also when the refusal clears on
+  its own (Core left the identity's declaration to its next apply because a
+  wake of the member was still in flight, Core refused the wake retryably,
+  the admission backlog was full). That is unchanged, and the bootstrap is
+  not ready while an identity reads `broken`. Two things followed from it
+  and are fixed.
+
+  With a background warm (`LazyWithBackgroundWarm`), the pass's warm
+  skipped every `broken` identity. An identity refused for a cause that
+  clears on its own so stayed `broken`, and the bootstrap not ready, until
+  the next roster pass or an explicit materialization, although the same
+  request would have succeeded a moment later. Now the pass's warm asks
+  Core once more for such an identity. When Core then makes the member live
+  or answers that it is live, the identity reads `active`. When Core
+  refuses again, the entry stays `broken` with the cause the pass recorded
+  and the warm does not ask a third time. An identity whose refusal does
+  not clear on its own is not asked again.
+
+  A wake that succeeded later raised only a `dormant` entry to `active`. An
+  identity a pass had settled `broken` could keep reading `broken`, with its
+  old cause, while it was a live member: after a declaration bound it,
+  after its host created it for a flow's required membership, or when Core
+  answered it live to a warm or a materialization. Now a successful wake,
+  and Core's answer that the member is already live, set the entry `active`
+  and clear its cause. An entry that reads `warming` belongs to an explicit
+  materialization still running and stays `warming` until that
+  materialization ends.
+
+  What a caller sees: `identity_bootstrap_status` and
+  `meta/wait_identity_bootstrap` can read `ready: true` and
+  `counts.broken: 0` without a further pass where they stayed not ready
+  before. No field, state name or wire shape changes, and the Python and
+  TypeScript SDK types are as they were. Shown by tests of the runtime, one
+  of them over a real Core mob (a pass that declares its identity while the
+  earlier warm's wake is still in flight); no gateway and no SDK was run.
 - Identity calls (`meta/identity/*`, and an agent's identity tools) no
   longer treat the members of a mob the host loaded a moment ago as private
   to a person until the host has read who they are private to. The host
@@ -225,6 +262,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   layouts that ran inside script, the tokens streamed and their quotient
   with four decimals, where it printed the quotient with two and said that
   a streamed token read geometry.
+- During a launch that declares its mob to its mob set, between the point
+  where that set begins to answer the wakes of its members' sessions and
+  the launch's serve of its own mob, the wake of a session of a member of
+  that mob, asked by something that holds only the session's id, is refused
+  for now (the retryable busy answer). It was answered as a session no mob
+  holds, and the asker then attached the member's session by itself, past
+  everything the mob's own wake refuses (a broken member, a retiring one, a
+  stopped mob). Once the launch has served its mob, the mob answers for
+  the session, as before; a launch that is refused before its serve stands
+  its set down, and a set that has stood down answers for no session, as
+  before. The change is in the mob set (`meerkat-mob-mcp`; the root
+  changelog has the whole of it) and is shown here through a launch over a
+  declared store. Which requests of a gateway can arrive in that window
+  was not measured.
 
 ### Security
 

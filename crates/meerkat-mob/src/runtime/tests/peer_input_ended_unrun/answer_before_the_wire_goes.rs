@@ -547,3 +547,113 @@ async fn a_retirement_past_its_budget_over_several_queued_messages_loses_no_answ
          three messages the sender was shown, each is the notice)"
     );
 }
+
+/// A MESSAGE THAT ARRIVES WHILE THE RETIREMENT WAITS. A first message is
+/// queued at a peer whose run starts are held; the mob retires the peer, and
+/// the first message's answer is held between its claim and its send, so the
+/// retirement, its cancels done, waits for that send. The member's ingress
+/// is still attached then: the sender sends a second message, the receiver
+/// accepts it and holds it as an input, and only then is the first answer
+/// let go.
+///
+/// - The retirement completes.
+/// - The sender's model is shown one notice for each of the two messages:
+///   the second one's end is answered while its sender still accepts the
+///   member's frames.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_that_arrives_while_the_retirement_waits_is_answered_to_its_sender() {
+    use crate::runtime::actor::retirement_stage_test_hooks as stages;
+
+    let _serial = lock_real_comms_tests();
+    let trio = wired_trio().await;
+    hold_the_receivers_run_starts(&trio).await;
+    let sender_baseline = baseline_of(&trio, &trio.sid_sender).await;
+    let first = sent_id(
+        send_to_the_receiver(&trio, Sent::Message)
+            .await
+            .expect("the receiver accepts the first message"),
+    );
+    let held = meerkat_runtime::handles::end_answer_claim_hold::hold(
+        meerkat_core::PeerCorrelationId::from_uuid(first),
+    );
+    let retiring = tokio::spawn({
+        let handle = trio.handle.clone();
+        async move {
+            handle
+                .retire(AgentIdentity::from(RECEIVER))
+                .await
+                .map_err(|error| error.to_string())
+        }
+    });
+    tokio::time::timeout(STEP, held.reached())
+        .await
+        .expect("the retirement's end of the first message has its answer claimed");
+    // The quiesce's cancels have returned once the wait begins: what arrives
+    // from here on is no longer theirs to end.
+    let waiting = tokio::time::timeout(Duration::from_secs(30), async {
+        while stages::owed_answer_send_waits_begun(&trio.sid_receiver) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+
+    let second = send_to_the_receiver(&trio, Sent::Message)
+        .await
+        .map(sent_id)
+        .map_err(|error| format!("{error:?}"));
+    let sender = trio.sender_comms.public_key().to_peer_id();
+    let held_as_an_input = match &second {
+        Ok(envelope_id) => {
+            let key = format!("peer-ingress:{sender}:{envelope_id}");
+            tokio::time::timeout(STEP, async {
+                loop {
+                    if let Ok(Some(_)) =
+                        <meerkat_runtime::MeerkatMachine as meerkat_runtime::SessionServiceRuntimeExt>::input_state_by_idempotency_key(
+                            &trio.service.runtime_adapter,
+                            &trio.sid_receiver,
+                            &key,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+        Err(_) => false,
+    };
+    held.release();
+    let retired = tokio::time::timeout(Duration::from_mins(1), retiring)
+        .await
+        .expect("the retirement returns once the first answer is sent")
+        .expect("the retirement's task is not dropped");
+
+    let notice = message_notice();
+    let _ = the_sender_is_shown(&trio, sender_baseline, &notice).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let shown: Vec<String> = shown_since(&trio, &trio.sid_sender, sender_baseline)
+        .await
+        .into_iter()
+        .filter(|text| mentions_the_outcome(text))
+        .collect();
+    assert_eq!(
+        (
+            waiting,
+            second.is_ok(),
+            held_as_an_input,
+            retired,
+            shown.len(),
+            shown.iter().all(|text| *text == notice),
+        ),
+        // Each notice is its run's provider-visible prompt and that run's one
+        // runtime-authored append: the same text, twice for each message.
+        (true, true, true, Ok(()), 4, true),
+        "(the retirement began its wait, the receiver accepted the second message: {second:?}, \
+         the receiver held it as an input before the first answer was let go, the retirement's \
+         answer, how many texts about the two messages the sender was shown, each is the notice)"
+    );
+}

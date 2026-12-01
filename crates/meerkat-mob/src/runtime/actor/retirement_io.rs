@@ -482,6 +482,8 @@ async fn wait_for_owed_peer_end_answer_sends_before_detach(
     let Some(adapter) = adapter else {
         return;
     };
+    #[cfg(test)]
+    retirement_stage_test_hooks::record_owed_answer_send_wait_begun(session);
     let bound = super::super::provisioner::MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT
         .min(deadline.saturating_duration_since(Instant::now()));
     if tokio::time::timeout(bound, adapter.wait_owed_peer_end_answer_sends(session))
@@ -7416,6 +7418,26 @@ pub(crate) mod retirement_stage_test_hooks {
 
     static DEGRADE_BEFORE_INGRESS_DETACH: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
     static OWED_ANSWER_SEND_WAITS_AT_THEIR_BOUND: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
+    static OWED_ANSWER_SEND_WAITS_BEGUN: Mutex<Vec<SessionId>> = Mutex::new(Vec::new());
+
+    #[cfg(feature = "runtime-adapter")]
+    pub(super) fn record_owed_answer_send_wait_begun(session: &SessionId) {
+        OWED_ANSWER_SEND_WAITS_BEGUN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(session.clone());
+    }
+
+    /// How many times retirements of `session` began their wait for an owed
+    /// answer's send in flight: the quiesce's cancels have returned by then.
+    pub(crate) fn owed_answer_send_waits_begun(session: &SessionId) -> usize {
+        OWED_ANSWER_SEND_WAITS_BEGUN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|waited| *waited == session)
+            .count()
+    }
 
     #[cfg(feature = "runtime-adapter")]
     pub(super) fn record_owed_answer_send_wait_at_its_bound(session: &SessionId) {

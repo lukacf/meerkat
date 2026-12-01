@@ -633,7 +633,7 @@ impl PersistenceBundle {
     /// a clone of this one owner, never a service of their own. An opened
     /// realm's issuer keeps its durable `approvals.json` under the realm's
     /// store path; a host's prepared composition carries the selection the
-    /// host made ([`crate::governed_realm::stock_host::PreparedStockHost::construct`]);
+    /// host made (`governed_realm::stock_host::PreparedStockHost::construct`);
     /// a bundle composed from stores alone has process-local approvals.
     #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
     pub fn approval_issuer(&self) -> meerkat_core::ApprovalService {

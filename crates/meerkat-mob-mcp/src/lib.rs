@@ -1345,6 +1345,19 @@ struct DormantSweep {
     loaded: Vec<(MobId, DormantSweepLoad)>,
 }
 
+/// Which stores one pass of the sweep over the dormant mobs asks
+/// ([`MobMcpState::sweep_stores`]).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SweepList {
+    /// Every store that is dormant when the pass begins: the pass a
+    /// scavenge runs inline.
+    EveryDormantStoreNow,
+    /// The stores the set knew and had not loaded when it became ready: the
+    /// sweep after a launch.
+    StoresFromBefore,
+}
+
 /// How many times the sweep over the dormant mobs asks one store what a
 /// load owes it before it loads a store whose answer stays not known: the
 /// first ask and four more, after waits of one, two, four and eight units
@@ -3305,6 +3318,14 @@ pub struct MobMcpState {
     /// set was started: the sweep over the dormant mobs and the idle unload.
     #[cfg(not(target_arch = "wasm32"))]
     lazy_upkeep_started: std::sync::atomic::AtomicBool,
+    /// The stores from before of a [`MobRestorePolicy::OnDemand`] set: the
+    /// stores the set knew and had not loaded when it became ready, taken
+    /// once, at the end of the pass over them and after the loads that
+    /// pass owed. They are what the sweep after a launch asks
+    /// ([`Self::sweep_stores_from_before`]): a mob this process creates
+    /// later is no store from before, whenever that sweep first runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    stores_from_before: std::sync::OnceLock<Vec<(MobId, PathBuf)>>,
     /// Shared realm-scoped profile store for cross-mob profile CRUD, together
     /// with its provenance (single source of truth for the persistent-root
     /// auto-upgrade decision).
@@ -3597,6 +3618,8 @@ impl MobMcpState {
             restore_lock: Mutex::new(()),
             #[cfg(not(target_arch = "wasm32"))]
             lazy_upkeep_started: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            stores_from_before: std::sync::OnceLock::new(),
             realm_profile_store_selection: RealmProfileStoreSelection::DefaultInMemory(Arc::new(
                 meerkat_mob::InMemoryRealmProfileStore::new(),
             )),
@@ -6626,9 +6649,35 @@ impl MobMcpState {
     /// empty store and quarantines an unreadable one. Every other mob stays
     /// dormant. The orphaned helper mobs among the loaded ones are then
     /// scavenged, as the eager restore does. The mobs it tore down.
+    ///
+    /// This form asks every store that is dormant when it is called: it is
+    /// the pass a scavenge runs inline
+    /// ([`Self::scavenge_orphaned_bridge_session_scoped_mobs`]), which
+    /// looks for the child mobs whose owner is archived now. The sweep
+    /// after a launch asks the stores from before only
+    /// ([`Self::sweep_mobs_from_before`]).
     #[cfg(not(target_arch = "wasm32"))]
     async fn sweep_dormant_mobs(&self) -> Vec<MobId> {
         let sweep = self.sweep_dormant_stores(DORMANT_STORE_REASK_UNIT).await;
+        Self::log_sweep_loads(&sweep);
+        sweep.torn_down
+    }
+
+    /// The sweep after a launch: [`Self::sweep_dormant_mobs`] over the
+    /// stores from before only ([`Self::sweep_stores_from_before`]). The
+    /// mobs it tore down.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn sweep_mobs_from_before(&self) -> Vec<MobId> {
+        let sweep = self
+            .sweep_stores_from_before(DORMANT_STORE_REASK_UNIT)
+            .await;
+        Self::log_sweep_loads(&sweep);
+        sweep.torn_down
+    }
+
+    /// Log each store a pass of the sweep loaded, with its cause.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn log_sweep_loads(sweep: &DormantSweep) {
         for (mob_id, cause) in &sweep.loaded {
             match cause {
                 DormantSweepLoad::Owes => tracing::debug!(
@@ -6644,7 +6693,6 @@ impl MobMcpState {
                 ),
             }
         }
-        sweep.torn_down
     }
 
     /// [`Self::sweep_dormant_mobs`], with the unit of the waits between two
@@ -6667,12 +6715,52 @@ impl MobMcpState {
     /// store that cannot be read is quarantined at once.
     #[cfg(not(target_arch = "wasm32"))]
     async fn sweep_dormant_stores(&self, reask_unit: Duration) -> DormantSweep {
+        self.sweep_stores(SweepList::EveryDormantStoreNow, reask_unit)
+            .await
+    }
+
+    /// [`Self::sweep_dormant_stores`] over the stores from before only: the
+    /// stores this set knew and had not loaded when it became ready
+    /// (`stores_from_before`, taken once at the end of its pass over them).
+    /// It is the sweep after a launch. The duties it does are owed for what
+    /// happened to a store while no process served it, so a mob this
+    /// process created since is not asked, whatever its store would answer
+    /// and however late the sweep's task first runs: a set that loads its
+    /// mobs on demand does not load one it created a moment ago for it.
+    ///
+    /// A store on the list that is not dormant at its ask is skipped, as in
+    /// every pass. A store from before that this process destroyed and
+    /// created again under the same id lies at the same file: it is asked
+    /// as the store from before would be.
+    ///
+    /// The list can be missing when the sweep runs: the call that ran the
+    /// set's pass was dropped after the pass had finished and before the
+    /// list was taken, while it loaded the mobs whose members hold work.
+    /// The set then reads as finished and no later call takes the list.
+    /// Such a set is swept as before: over every store that is dormant
+    /// when the sweep first runs.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn sweep_stores_from_before(&self, reask_unit: Duration) -> DormantSweep {
+        self.sweep_stores(SweepList::StoresFromBefore, reask_unit)
+            .await
+    }
+
+    /// One pass of the sweep over the stores `list` names, with the unit of
+    /// the waits between two asks of one store
+    /// ([`Self::sweep_dormant_stores`], [`Self::sweep_stores_from_before`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn sweep_stores(&self, list: SweepList, reask_unit: Duration) -> DormantSweep {
         let mut sweep = DormantSweep::default();
         let Ok(admission) = self.admit("dormant mob sweep") else {
             return sweep;
         };
         let mut admission = Some(admission);
-        let dormant = self.hosted.stores_a_pass_may_load().await;
+        let dormant = match (list, self.stores_from_before.get()) {
+            (SweepList::StoresFromBefore, Some(from_before)) => from_before.clone(),
+            (SweepList::StoresFromBefore, None) | (SweepList::EveryDormantStoreNow, _) => {
+                self.hosted.stores_a_pass_may_load().await
+            }
+        };
         #[cfg(test)]
         {
             let hold = self
@@ -6801,10 +6889,11 @@ impl MobMcpState {
     }
 
     /// Start, once, the work that follows a ready on-demand set: the sweep
-    /// over the dormant mobs, then the idle unload, which runs for the life
-    /// of the state every [`IDLE_UNLOAD_QUIET_PERIOD`]. Both are this
-    /// state's own tasks; a state shared without the self-reference that
-    /// owns tasks starts neither.
+    /// over the stores from before ([`Self::sweep_mobs_from_before`]), then
+    /// the idle unload, which runs for the life of the state every
+    /// [`IDLE_UNLOAD_QUIET_PERIOD`]. Both are this state's own tasks; a
+    /// state shared without the self-reference that owns tasks starts
+    /// neither.
     #[cfg(not(target_arch = "wasm32"))]
     fn schedule_lazy_upkeep(&self) {
         use std::sync::atomic::Ordering;
@@ -6826,7 +6915,7 @@ impl MobMcpState {
             "dormant mob sweep",
             meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
                 if let Some(state) = sweep_owner.upgrade() {
-                    let torn_down = state.sweep_dormant_mobs().await;
+                    let torn_down = state.sweep_mobs_from_before().await;
                     if !torn_down.is_empty() {
                         tracing::info!(
                             mobs = torn_down.len(),
@@ -10503,6 +10592,13 @@ impl MobMcpState {
                         self.load_mobs_with_start_obligations()
                     })
                     .await;
+                    // The set is ready. The stores it knows and has not
+                    // loaded now are the stores from before, and only they
+                    // are the launch's sweep's to ask: the list is taken
+                    // here, once, not when that sweep's task first runs.
+                    let _ = self
+                        .stores_from_before
+                        .set(self.hosted.stores_a_pass_may_load().await);
                 }
             }
         }
@@ -47375,6 +47471,243 @@ mod tests {
                 mobs,
                 "a store that can be read after all is served by its load"
             );
+        }
+
+        /// A mob this process created itself, after its on-demand set was
+        /// ready, and then unloaded for idleness is no store from before:
+        /// the duties the sweep after a launch does in the eager restore's
+        /// place are owed to the stores the process found at its start.
+        /// That sweep does not ask such a mob's store, so it does not load
+        /// the mob, whatever its store would answer and however late the
+        /// sweep's task first runs.
+        ///
+        /// The order is seeded: the mob is created and unloaded before the
+        /// launch's sweep runs its pass (the row runs that pass itself, as
+        /// the state's task does), and the store would answer every ask
+        /// with its typed unavailable answer (the test seam), which is what
+        /// makes a pass load a store. The launch's pass takes none of those
+        /// answers and opens no store. The pass a scavenge runs asks every
+        /// store that is dormant at its call: it takes them all and loads
+        /// the mob once, as it did.
+        ///
+        /// The unit of the waits between two asks is one millisecond: the
+        /// row reads what was asked and loaded, never how long it took.
+        #[tokio::test]
+        async fn a_mob_created_and_unloaded_before_the_launch_sweep_runs_is_not_asked_by_it() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let lazy = lazy_state(&svc, root.path());
+            let at_start = inventory(&lazy).await;
+            assert!(
+                at_start.dormant.is_empty() && managed_ids(&at_start).is_empty(),
+                "the process found no store at its start: dormant {:?}, managed {:?}",
+                at_start.dormant,
+                managed_ids(&at_start)
+            );
+
+            let mob_id = lazy
+                .mob_create_definition(explicit_definition("created-after-the-start"))
+                .await
+                .expect("create a mob in the running process");
+            assert_eq!(
+                lazy.unload_idle_mobs_loaded_for(Duration::ZERO).await,
+                vec![mob_id.clone()],
+                "the idle mob is unloaded"
+            );
+            assert_eq!(
+                inventory(&lazy).await.dormant,
+                vec![mob_id.clone()],
+                "and is dormant when the launch's sweep runs its pass"
+            );
+            let opens = lazy.store_opens_for_test();
+
+            lazy.dormant_duty_faults
+                .store(DORMANT_STORE_ASKS, std::sync::atomic::Ordering::SeqCst);
+            let sweep = lazy
+                .sweep_stores_from_before(Duration::from_millis(1))
+                .await;
+
+            let after = inventory(&lazy).await;
+            assert!(
+                sweep.loaded.is_empty(),
+                "the launch's sweep loaded a mob this process created after its start: {:?}; \
+                 the inventory then: managed {:?}, held {:?}, quarantined {:?}, dormant {:?}",
+                sweep.loaded,
+                managed_ids(&after),
+                after.held.len(),
+                after.quarantined.len(),
+                after.dormant
+            );
+            assert_eq!(
+                lazy.dormant_duty_faults
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                DORMANT_STORE_ASKS,
+                "the launch's sweep asked the store nothing: no unavailable answer was taken"
+            );
+            assert_eq!(lazy.store_opens_for_test(), opens, "and it opened no store");
+            assert_eq!(
+                after.dormant,
+                vec![mob_id.clone()],
+                "the mob is still not loaded"
+            );
+            assert!(managed_ids(&after).is_empty(), "{:?}", managed_ids(&after));
+
+            // The pass a scavenge runs asks every store that is dormant at
+            // its call, this one too.
+            let scavenge = lazy.sweep_dormant_stores(Duration::from_millis(1)).await;
+            assert_eq!(
+                scavenge.loaded,
+                vec![(
+                    mob_id.clone(),
+                    DormantSweepLoad::StayedNotKnown {
+                        read: DormantStoreRead::EventLog,
+                        asks: DORMANT_STORE_ASKS,
+                    }
+                )],
+                "the scavenge's pass asks every dormant store at its call and loads the one that \
+                 stays unavailable once"
+            );
+            assert_eq!(managed_ids(&inventory(&lazy).await), vec![mob_id]);
+        }
+
+        /// The sweep after a launch still does its duty by a store from
+        /// before: one whose judgement stays not known for every ask is
+        /// loaded once, after the last ask, with its cause. The list of the
+        /// stores from before is the one the set took when it became ready,
+        /// here at the row's first listing.
+        ///
+        /// The typed answer comes from the test seam, and the unit of the
+        /// waits is one millisecond: the row reads what was loaded, never
+        /// how long it took.
+        #[tokio::test]
+        async fn the_launch_sweep_loads_a_store_from_before_that_stays_unavailable() {
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+            let mobs =
+                mobs_of_an_earlier_process(&svc, root.path(), &["launch-sweep-from-before"]).await;
+            let lazy = lazy_state(&svc, root.path());
+            assert_eq!(inventory(&lazy).await.dormant, mobs);
+
+            lazy.dormant_duty_faults
+                .store(DORMANT_STORE_ASKS, std::sync::atomic::Ordering::SeqCst);
+            let sweep = lazy
+                .sweep_stores_from_before(Duration::from_millis(1))
+                .await;
+
+            assert_eq!(
+                sweep.loaded,
+                vec![(
+                    mobs[0].clone(),
+                    DormantSweepLoad::StayedNotKnown {
+                        read: DormantStoreRead::EventLog,
+                        asks: DORMANT_STORE_ASKS,
+                    }
+                )],
+                "the launch's sweep asks a store from before and loads it once when it stays \
+                 unavailable"
+            );
+            assert_eq!(
+                lazy.dormant_duty_faults
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "every unavailable answer was taken by an ask"
+            );
+            assert_eq!(
+                managed_ids(&inventory(&lazy).await),
+                mobs,
+                "a store that can be read after all is served by its load"
+            );
+        }
+
+        /// The sweep after a launch runs on the state's own task, and that
+        /// task asks the stores from before only, however late it first
+        /// runs. Here the task is spawned at the launch and does not run
+        /// until a mob was created and unloaded: the launch runs on a
+        /// runtime of its own that is then left alone, so its tasks stand
+        /// still, and the mob is created and unloaded on another. When the
+        /// launch's runtime runs again, the sweep's task makes its pass: it
+        /// asks the new mob's store nothing (no unavailable answer of the
+        /// test seam is taken) and the mob stays not loaded.
+        ///
+        /// The row requires its own seed: the task had not made its pass
+        /// when the mob was unloaded. The launch's clock is paused, so a
+        /// wait between two asks of a pass costs no time.
+        #[test]
+        fn the_states_own_sweep_task_asks_only_the_stores_from_before_however_late_it_runs() {
+            use std::sync::atomic::Ordering::SeqCst;
+            let launch = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .expect("the launch's runtime");
+            let later = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a second runtime");
+            let svc = Arc::new(MockSessionSvc::new());
+            let root = tempfile::tempdir().expect("tempdir");
+
+            // The launch: the set becomes ready and the state spawns its
+            // sweep's task, on this runtime.
+            let (lazy, hold) = launch.block_on(async {
+                let lazy = MobMcpState::new(svc.clone(), meerkat_mob::MobControlPrincipal::Owner)
+                    .expect("runtime custody")
+                    .with_persistent_storage_root(Some(root.path().to_path_buf()))
+                    .with_mob_restore_policy(MobRestorePolicy::OnDemand)
+                    .into_shared();
+                let hold = park_next_sweep(&lazy);
+                let at_start = inventory(&lazy).await;
+                assert!(
+                    at_start.dormant.is_empty() && managed_ids(&at_start).is_empty(),
+                    "the process found no store at its start: dormant {:?}, managed {:?}",
+                    at_start.dormant,
+                    managed_ids(&at_start)
+                );
+                (lazy, hold)
+            });
+            assert!(
+                !hold.reached.load(SeqCst),
+                "the seed: the sweep's task has not made its pass at the end of the launch"
+            );
+
+            // The launch's runtime is left alone: its tasks stand still while
+            // the mob is created and unloaded here.
+            let mob_id = later.block_on(async {
+                let mob_id = lazy
+                    .mob_create_definition(explicit_definition("created-after-the-launch"))
+                    .await
+                    .expect("create a mob in the running process");
+                assert_eq!(
+                    lazy.unload_idle_mobs_loaded_for(Duration::ZERO).await,
+                    vec![mob_id.clone()],
+                    "the idle mob is unloaded"
+                );
+                assert_eq!(inventory(&lazy).await.dormant, vec![mob_id.clone()]);
+                mob_id
+            });
+            assert!(
+                !hold.reached.load(SeqCst),
+                "the seed: the sweep's task had not made its pass when the mob was unloaded"
+            );
+            lazy.dormant_duty_faults.store(DORMANT_STORE_ASKS, SeqCst);
+
+            launch.block_on(async {
+                // The sweep's task runs now, for the first time.
+                reached(&hold).await;
+                hold.release.notify_one();
+                // Longer than every wait a pass makes between its asks: the
+                // paused clock passes it once the pass's own waits are over.
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                assert_eq!(
+                    lazy.dormant_duty_faults.load(SeqCst),
+                    DORMANT_STORE_ASKS,
+                    "the state's own sweep task asked the store of a mob this process created \
+                     after its launch"
+                );
+                let after = inventory(&lazy).await;
+                assert_eq!(after.dormant, vec![mob_id], "the mob is still not loaded");
+                assert!(managed_ids(&after).is_empty(), "{:?}", managed_ids(&after));
+            });
         }
 
         /// The same against the bundled SQLite store itself, with no test

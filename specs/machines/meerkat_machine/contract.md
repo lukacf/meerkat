@@ -14393,6 +14393,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -14404,6 +14406,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -14415,6 +14419,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -14426,6 +14432,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -14437,6 +14445,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`

@@ -98,6 +98,8 @@ invalid argument and nothing is sent.
 | Who decides | The receiving session. It keys a brief by the sender its transport established (a verified signature, or a sender in the same process) and the topic. Nothing in a message's content sets a key, and a sender that is not authenticated has no mark, so its messages all arrive |
 | What the sender learns | The answer of a send with `brief` has `marks_delivery` beside `receipt`: `{"taken": ["brief"]}` when the receiver said it took the mark, `{}` when it said nothing (a receiver that does not know delivery marks delivers every brief as an ordinary message and replaces nothing) |
 | What the sender is not told | Nothing is sent to the sender about the replaced brief: it sent the replacement itself. A send without `brief` answers the released shape |
+| A replaced brief is not given back | When the brief that replaced it later ends before a run took it (cancelled, or its session ended), the replaced one stays ended. The later brief's sender is told that end as for any message and can send again |
+| A brief a run holds | Is not replaced by a later one, then or afterwards. If it returns to the queue (its run failed and it is taken again) it is delivered before the later one: old, then new |
 
 A reader of a session's inputs can ask what an input answers and what it
 replaced, by typed ids and without reading content:

@@ -10,16 +10,19 @@
 # regenerates ci.cfg and the audit follows it; an anchor this script expects
 # but cannot find fails the run instead of silently narrowing the check.
 #
-# The safety run admits the late Steer input as a Prompt. That stands for every
-# content input kind: the admission writes the kind only into input_is_prompt,
-# and nothing in the generated model that changes state reads that flag's
-# value, so every kind reaches the Prompt run's states up to the flag. (A
-# generated verdict classifier, an action that changes no state but the step
-# count, may read it: this audit takes none, and the script fails if it names
-# one.) This script checks both premises on the generated model before it
-# runs TLC and fails if either stops holding. DURABLE_STEER_AUDIT_ALL_KINDS=1
-# runs the safety run over every content kind instead (by hand; about twice
-# the cost).
+# The safety run admits the late Steer input as every content input kind, one
+# kind after the other in the one run. The admission writes the kind into
+# more than the prompt flag: a peer message's admission plan reads it (a peer
+# message may be planned to supersede an earlier input under its key), so a
+# Prompt run no longer stands for the other kinds.
+# DURABLE_STEER_AUDIT_ALL_KINDS=0 runs the safety run for a Prompt alone (by
+# hand; about half the cost), and only after it has checked the two premises
+# that would let a Prompt stand for every kind: the admission writes the kind
+# only into input_is_prompt, and nothing in the generated model that changes
+# state reads that flag's value. (A generated verdict classifier, an action
+# that changes no state but the step count, may read it: this audit takes
+# none, and the script fails if it names one.) On today's model the first
+# premise does not hold, so that mode stops before it runs TLC.
 #
 # It then runs TLC once per content kind with the late input narrowed to that
 # kind and AuditLateNeverJoins as an extra invariant, and requires TLC to report
@@ -89,7 +92,7 @@ replace_exact_line "  RunIdValues = {}" '  RunIdValues = {"runid_1"}' "${audit_c
 replace_exact_line "  SessionIdValues = {}" '  SessionIdValues = {"sessionid_1"}' "${audit_cfg}"
 replace_exact_line "  StringValues = {}" '  StringValues = {"input_batch", "input_late", "alpha"}' "${audit_cfg}"
 content_kinds=(Prompt PeerMessage PeerRequest ExternalEvent FlowStep)
-if [[ "${DURABLE_STEER_AUDIT_ALL_KINDS:-0}" == "1" ]]; then
+if [[ "${DURABLE_STEER_AUDIT_ALL_KINDS:-1}" == "1" ]]; then
   safety_kinds="$(printf '"%s", ' "${content_kinds[@]}")"
   safety_kinds="${safety_kinds%, }"
 else
@@ -128,7 +131,7 @@ fi
 #    cannot reach a state the Prompt run misses, and this audit takes none of
 #    them. Their bodies are left out of the scan; naming one fails the run.
 model="${spec_dir}/model.tla"
-if [[ "${recovery_scene}" != "true" && "${DURABLE_STEER_AUDIT_ALL_KINDS:-0}" != "1" ]]; then
+if [[ "${recovery_scene}" != "true" && "${DURABLE_STEER_AUDIT_ALL_KINDS:-1}" != "1" ]]; then
   scan_model="${work_dir}/model-without-verdicts.tla"
   MODEL="${model}" OUT="${scan_model}" AUDIT="${spec_dir}/durable_in_turn_steer_audit.tla" python3 - <<'PY'
 import os, re

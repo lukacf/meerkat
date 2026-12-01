@@ -23,14 +23,15 @@
 \* job) runs it at a lane-sized bound; run a deeper bound by hand with:
 \*   specs/machines/meerkat_machine/durable_in_turn_steer_audit.sh 22
 \*
-\* The safety run admits the late input as a Prompt. That stands for every
-\* content input kind: the admission writes the kind only into
-\* input_is_prompt, whose values nothing in the generated model reads, so each
-\* kind reaches the Prompt run's states up to that flag (at bound 16 a
-\* PeerMessage-only run reaches exactly as many states as the Prompt run).
-\* The runner checks both premises on the generated model and fails if either
-\* stops holding; DURABLE_STEER_AUDIT_ALL_KINDS=1 runs the safety run over
-\* every content kind. The runner then requires, once per content kind, that
+\* The safety run admits the late input as every content input kind. The
+\* admission writes the kind into more than input_is_prompt (a peer
+\* message's admission plan reads it), so a Prompt run no longer stands for
+\* the other kinds. DURABLE_STEER_AUDIT_ALL_KINDS=0 runs the safety run for a
+\* Prompt alone, by hand, and only after the runner has checked on the
+\* generated model the two premises that would let a Prompt stand for every
+\* kind (the kind is written only into input_is_prompt, and nothing that
+\* changes state reads that flag); on today's model the first does not hold
+\* and that mode stops. The runner then requires, once per content kind, that
 \* TLC reaches a durable join of the late input (AuditLateNeverJoins violated
 \* with AuditLateKinds narrowed to that kind), so the admission lets every
 \* kind join and the exactly-once invariants are not vacuous for any of them.

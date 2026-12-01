@@ -27206,6 +27206,37 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.next_admission_seq += 1;
                 self.input_live_boundary_delivery.remove(input_id);
                 self.admission_authorized_live_boundary_delivery.remove(input_id);
+                // A plan to supersede an earlier input is applied here, in the
+                // step that makes its planner tracked and queued, or not at
+                // all: the earlier input must still be tracked, wait in a work
+                // lane, not be joined to a live boundary and be of the same
+                // authority batch. The plan does not outlive this step, so no
+                // later step can end an input a run has taken meanwhile, and
+                // an input that never became live ends nothing.
+                if self.admission_authorized_existing_actions.contains_key(input_id)
+                    && self.admission_authorized_existing_actions.get_cloned(input_id).get("value") == AdmissionExistingQueuedActionKind::Supersede
+                    && self.admission_authorized_existing_targets.contains_key(input_id)
+                {
+                    if self.input_phases.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && self.input_lane.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && !self.input_live_boundary_join_run.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && self.input_authority_batch_keys.get_cloned(self.admission_authorized_existing_targets.get_cloned(input_id).get("value")) == self.input_authority_batch_keys.get_cloned(input_id)
+                    {
+                        self.input_phases.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), InputPhase::Superseded);
+                        self.input_controller_holds.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_recovery_lanes.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_terminal_kind.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), InputTerminalKind::Superseded);
+                        self.input_superseded_by.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), input_id);
+                        self.input_aggregate_id.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandon_reason.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandoned_from_phase.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandon_attempt_count.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_live_boundary_delivery.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_lane.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                    }
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
                 // Live work: the registration keeps nothing at its
                 // unregister (registration_live_input_seen).
                 self.registration_live_input_seen = true;
@@ -27245,6 +27276,37 @@ macro_rules! meerkat_catalog_machine_dsl {
                     self.input_live_boundary_delivery.remove(input_id);
                 }
                 self.admission_authorized_live_boundary_delivery.remove(input_id);
+                // A plan to supersede an earlier input is applied here, in the
+                // step that makes its planner tracked and queued, or not at
+                // all: the earlier input must still be tracked, wait in a work
+                // lane, not be joined to a live boundary and be of the same
+                // authority batch. The plan does not outlive this step, so no
+                // later step can end an input a run has taken meanwhile, and
+                // an input that never became live ends nothing.
+                if self.admission_authorized_existing_actions.contains_key(input_id)
+                    && self.admission_authorized_existing_actions.get_cloned(input_id).get("value") == AdmissionExistingQueuedActionKind::Supersede
+                    && self.admission_authorized_existing_targets.contains_key(input_id)
+                {
+                    if self.input_phases.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && self.input_lane.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && !self.input_live_boundary_join_run.contains_key(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"))
+                        && self.input_authority_batch_keys.get_cloned(self.admission_authorized_existing_targets.get_cloned(input_id).get("value")) == self.input_authority_batch_keys.get_cloned(input_id)
+                    {
+                        self.input_phases.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), InputPhase::Superseded);
+                        self.input_controller_holds.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_recovery_lanes.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_terminal_kind.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), InputTerminalKind::Superseded);
+                        self.input_superseded_by.insert(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"), input_id);
+                        self.input_aggregate_id.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandon_reason.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandoned_from_phase.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_abandon_attempt_count.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_live_boundary_delivery.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                        self.input_lane.remove(self.admission_authorized_existing_targets.get_cloned(input_id).get("value"));
+                    }
+                    self.admission_authorized_existing_actions.remove(input_id);
+                    self.admission_authorized_existing_targets.remove(input_id);
+                }
                 // Live work, as for QueueAccepted.
                 self.registration_live_input_seen = true;
                 if self.unregister_queued_inputs == UnregisterQueuedInputsDisposition::Keep {
@@ -28374,6 +28436,17 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "input_tracked" { self.input_phases.contains_key(input_id) }
             guard "input_not_live_boundary_joined" {
                 !self.input_live_boundary_join_run.contains_key(input_id)
+            }
+            // An input a run has taken has left its lane and is never
+            // superseded, and only a tracked input that itself waits can
+            // supersede. A plan to supersede is applied and removed in its
+            // planner's accept step (QueueAccepted, SteerAccepted), so no
+            // plan stands once its planner is tracked: this transition is
+            // not enabled by any admission of today's machine.
+            guard "input_waits_in_a_lane" { self.input_lane.contains_key(input_id) }
+            guard "superseder_tracked_and_waiting" {
+                self.input_phases.contains_key(superseded_by)
+                && self.input_lane.contains_key(superseded_by)
             }
             guard "live_admission_authorized_supersede_target" {
                 self.admission_authorized_existing_actions.contains_key(superseded_by)

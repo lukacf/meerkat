@@ -200,12 +200,14 @@ async fn a_later_message_under_one_key_does_not_supersede_one_a_run_has_taken() 
     );
 }
 
-/// ANOTHER AUTHORITY BATCH STAYS. Two plain messages of one peer under one
-/// supersession key, admitted for two different requesters: inputs of
-/// different requesters never share a run, and the later one does not end
-/// the earlier one either. Both stay queued, each with its record.
+/// ANOTHER AUTHORITY BATCH STAYS. Three plain messages of one peer under one
+/// supersession key: the first admitted for one requester, the second and
+/// the third for another. Inputs of different requesters never share a run,
+/// and a later message does not end an earlier one of another requester
+/// either. The third ends the second, which is of its own requester, and
+/// leaves the first, which waits ahead of both, in place with its record.
 #[tokio::test]
-async fn a_later_message_under_one_key_leaves_one_of_another_requester_in_place() {
+async fn a_later_message_under_one_key_ends_only_one_of_its_own_requester() {
     let machine = Arc::new(MeerkatMachine::ephemeral());
     let (session_id, handle) = idle_session(&machine).await;
     let sender = PeerId::new();
@@ -221,7 +223,7 @@ async fn a_later_message_under_one_key_leaves_one_of_another_requester_in_place(
 
     let mut inputs = Vec::new();
     let mut interactions = Vec::new();
-    for name in ["one", "other"] {
+    for name in ["other", "one", "one"] {
         let interaction = PeerCorrelationId::new();
         handle
             .message_received(interaction, sender)
@@ -237,10 +239,101 @@ async fn a_later_message_under_one_key_leaves_one_of_another_requester_in_place(
         (
             stored(&machine, &session_id, &inputs[0]).await,
             stored(&machine, &session_id, &inputs[1]).await,
-            [interactions[0], interactions[1]]
+            stored(&machine, &session_id, &inputs[2]).await,
+            [interactions[0], interactions[1], interactions[2]]
                 .map(|interaction| handle.inbound_message_sender(interaction).is_some()),
         ),
-        (queued.to_string(), queued.to_string(), [true, true]),
-        "(the first's stored input, the second's, their records left)"
+        (
+            queued.to_string(),
+            "Superseded, attempts 0, run on record false".to_string(),
+            queued.to_string(),
+            [true, false, true],
+        ),
+        "(the stored input of the other requester's message, of the first and of the second \
+         message of one requester, their records left)"
+    );
+}
+
+/// OLD, THEN NEW. A run holds the earlier message when the later one under
+/// the same supersession key is accepted, so nothing is superseded: no plan
+/// to supersede outlives the later message's accept step. The run then
+/// fails and the earlier message returns to its lane. It is not superseded
+/// then, nor when another input is accepted afterwards: both messages wait,
+/// the earlier one ahead of the later one in the backlog, each with its
+/// record, and nothing is owed or sent.
+#[tokio::test]
+async fn an_earlier_message_a_run_held_returns_ahead_of_the_later_one_and_is_not_superseded() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle) = idle_session(&machine).await;
+    let runtime = RecordingAnswers::installed(&machine, &session_id, &handle).await;
+    let sender = PeerId::new();
+    let first = PeerCorrelationId::new();
+    let second = PeerCorrelationId::new();
+
+    let first_input =
+        admit_with_the_key(&machine, &session_id, &handle, Kind::Message, first, sender).await;
+    let run_id = take_into_a_run(&machine, &session_id).await;
+    let second_input = admit_with_the_key(
+        &machine,
+        &session_id,
+        &handle,
+        Kind::Message,
+        second,
+        sender,
+    )
+    .await;
+    crate::meerkat_machine::fail_runtime_loop_run(
+        &driver_of(&machine, &session_id).await,
+        run_id,
+        meerkat_core::lifecycle::core_executor::CoreApplyFailureCause::executor_internal(
+            "ordinary apply failure",
+        ),
+        crate::meerkat_machine::FailedRunContributorDisposition::Replayed,
+    )
+    .await
+    .expect("the failed run terminalizes");
+
+    // Another input of another peer, with no key: its accept step ends
+    // nothing either.
+    let other = PeerCorrelationId::new();
+    let other_sender = PeerId::new();
+    let (other_input, _waiter) = admit(
+        &machine,
+        &session_id,
+        &handle,
+        Kind::Message,
+        other,
+        other_sender,
+    )
+    .await;
+
+    let waiting: Vec<InputId> =
+        <MeerkatMachine as SessionServiceRuntimeExt>::list_session_inputs(&machine, &session_id, 8)
+            .await
+            .expect("the session's inputs are read")
+            .waiting
+            .into_iter()
+            .map(|row| row.input_id)
+            .collect();
+    assert_eq!(
+        (
+            stored(&machine, &session_id, &first_input).await,
+            stored(&machine, &session_id, &second_input).await,
+            waiting,
+            [first, second].map(|interaction| handle.end_answer_owed(interaction)),
+            [first, second].map(|interaction| handle.inbound_message_sender(interaction).is_some()),
+            runtime.sent(),
+        ),
+        (
+            "Queued, attempts 1, run on record false".to_string(),
+            "Queued, attempts 0, run on record false".to_string(),
+            vec![first_input, second_input, other_input],
+            [None, None],
+            [true, true],
+            Vec::new(),
+        ),
+        "after the run failed and another input was accepted: (the first's stored input, the \
+         second's, the backlog in order, the answers owed for the two, their records left, \
+         answers sent)"
     );
 }

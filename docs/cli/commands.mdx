@@ -203,6 +203,29 @@ Provider-native capabilities and image generation also have separate controls;
 the preset does not globally deny their use.
 </Warning>
 
+### Scheduled deliveries
+
+A realm's schedules are delivered by a schedule host. An `rkat run` whose mob
+tools are on (`--tools full`, or `tools.mob_enabled` in the realm's config)
+starts one for the realm, for as long as the command runs. A run without the
+mob tools and `rkat resume` start none: a schedule that falls due while only
+such a command runs is not delivered by it. The servers (`rkat-rpc`,
+`rkat-rest`, `rkat-mcp`) host schedules for as long as they run.
+
+While such a run's schedule host is up, a fire for a session target
+(`exact_session`, `resumable_session`) is delivered:
+
+- into the run's own session, when that session is the target: the run's live
+  session takes the scheduled input, and no second live copy of it is built;
+- into any other stored session of the realm, by making it live in this
+  process the way `rkat resume` does. Nothing is added to the session but the
+  scheduled input.
+
+A stored session that cannot be made live fails the fire with the occurrence's
+failure class `target_materialization_failed` and the reason in its detail:
+a help session (its tools exist only in the live session that ended), or a
+record that does not load.
+
 ### Provider and structured output controls
 
 Use `--param` for common tuning and `--params-json` as the escape hatch:

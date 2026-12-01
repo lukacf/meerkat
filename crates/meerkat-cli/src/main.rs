@@ -16346,6 +16346,10 @@ async fn run_agent_with_llm_override(
         // reconfigure host can hold the same service the surface shares with
         // the stdin reader task.
 
+        // The live sessions the persistent surface's schedule host knows of
+        // this process's runs, where this run builds that surface.
+        #[cfg(feature = "mob")]
+        let mut surface_run_sessions: Option<Arc<CliRunSessions>> = None;
         #[cfg(feature = "mob")]
         let run_mob_tools = if effective_mob {
             let mob_surface = get_or_create_cli_persistent_surface_from_bundle_with_llm_override(
@@ -16356,6 +16360,7 @@ async fn run_agent_with_llm_override(
                 llm_override.clone(),
             )
             .await?;
+            surface_run_sessions = Some(Arc::clone(&mob_surface.run_sessions));
             let ctx = prepare_run_mob_tools_from_surface(storage_scope, mob_surface).await?;
             // The members of these mobs hold the schedule tools of this
             // run's schedule service: their schedule writes are judged by
@@ -16645,6 +16650,21 @@ async fn run_agent_with_llm_override(
                         format!("runtime executor registration failed: {error}")
                     })
                 })?;
+
+            // Where this run built the persistent surface, that surface's
+            // schedule host delivers into this session through this run's
+            // runtime for as long as the run holds it. The registration ends
+            // when this turn's future does.
+            #[cfg(feature = "mob")]
+            let _surface_run_session = surface_run_sessions.as_ref().map(|sessions| {
+                sessions.register(
+                    session_id.clone(),
+                    CliRunSessionServing {
+                        service: service.clone(),
+                        runtime_adapter: runtime_adapter.clone(),
+                    },
+                )
+            });
 
             #[cfg(feature = "comms")]
             if stdin_events && keep_alive {
@@ -17703,7 +17723,7 @@ async fn get_or_create_cli_persistent_surface_from_bundle_with_llm_override(
     config: Config,
     manifest: meerkat_store::RealmManifest,
     persistence: PersistenceBundle,
-    _resume_llm_override: Option<Arc<dyn meerkat_client::LlmClient>>,
+    resume_llm_override: Option<Arc<dyn meerkat_client::LlmClient>>,
 ) -> anyhow::Result<Arc<CliPersistentSurfaceState>> {
     if let Some(existing) = cached_cli_persistent_surface(scope)? {
         return Ok(existing);
@@ -17790,6 +17810,14 @@ async fn get_or_create_cli_persistent_surface_from_bundle_with_llm_override(
             service: Arc::clone(&service),
             runtime_adapter: Arc::clone(&runtime_adapter),
             workgraph_service,
+            run_sessions: Arc::clone(&run_sessions),
+            resume: CliScheduledResume {
+                realm_id: scope.locator.realm.clone(),
+                instance_id: scope.instance_id.clone(),
+                backend: manifest.backend.as_str().to_string(),
+                llm_override: resume_llm_override,
+            },
+            resume_gate: Arc::new(tokio::sync::Mutex::new(())),
         });
         let shared_adapter = Arc::new(SharedScheduleTargetAdapter::new(
             schedule_service.clone(),
@@ -18176,6 +18204,77 @@ struct CliScheduleSessionHost {
     service: Arc<CliPersistentService>,
     runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
     workgraph_service: meerkat::WorkGraphService,
+    /// The sessions a run of this process holds live.
+    run_sessions: Arc<CliRunSessions>,
+    /// What a stored session is resumed with when a delivery is due for it.
+    resume: CliScheduledResume,
+    /// One resume at a time: two deliveries due for one stored session
+    /// resume it once.
+    resume_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// The facts of this host a stored session is rebuilt under when a delivery
+/// of the schedule host is due for it: the realm, instance and backend an
+/// `rkat resume` gives the recovery.
+#[cfg(feature = "session-store")]
+#[derive(Clone)]
+struct CliScheduledResume {
+    realm_id: meerkat_core::connection::RealmId,
+    instance_id: Option<String>,
+    backend: String,
+    /// The model client of a resumed session where the caller supplies one
+    /// (a test); `None` builds the session's own.
+    llm_override: Option<Arc<dyn meerkat_client::LlmClient>>,
+}
+
+/// Why a session could not be readied for a delivery that is due.
+#[cfg(feature = "session-store")]
+enum CliScheduledSessionUnready {
+    /// The realm's store holds no committed record of the session.
+    NotStored,
+    /// The session is stored and this host cannot make it live.
+    NotResumable { detail: String },
+    /// Readying it failed in another way.
+    Failed(meerkat::ScheduleDomainError),
+}
+
+#[cfg(feature = "session-store")]
+impl From<meerkat::ScheduleDomainError> for CliScheduledSessionUnready {
+    fn from(error: meerkat::ScheduleDomainError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+#[cfg(feature = "session-store")]
+impl CliScheduledSessionUnready {
+    /// What a fired occurrence ends as: a session that is not stored is a
+    /// missing target, a stored session this host cannot make live is a
+    /// target it could not materialize, each with the reason in words.
+    fn into_delivery(
+        self,
+        session_id: &SessionId,
+        occurrence: &meerkat::Occurrence,
+        identity: &meerkat::ScheduleDeliveryIdentity,
+    ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
+        let (detail, reason) = match self {
+            Self::NotStored => (
+                format!("session not found: {session_id}"),
+                meerkat::DeliveryFailureReason::TargetMissing,
+            ),
+            Self::NotResumable { detail } => (
+                detail,
+                meerkat::DeliveryFailureReason::TargetMaterializationFailed,
+            ),
+            Self::Failed(error) => return Err(error),
+        };
+        Ok(meerkat::surface::immediate_delivery_failure(
+            occurrence,
+            detail,
+            reason,
+            Some(identity.correlation_id.clone()),
+            None,
+        ))
+    }
 }
 
 const SCHEDULED_PROMPT_VISIBLE_COMPLETION_INSTRUCTION: &str = "This is a scheduled run. After completing any side effects, produce a concise user-visible status line. Do not intentionally return an empty response.";
@@ -18208,23 +18307,44 @@ impl CliScheduleSessionHost {
         })
     }
 
+    /// The runtime a delivery for `session_id` is admitted into, with the
+    /// session ready there. A session a run of this process holds live is
+    /// served by that run's runtime, where it and its executor already
+    /// are: nothing is built. Any other session is this surface's own: it is
+    /// made live here if it is only stored, and registered with this
+    /// surface's runtime.
+    async fn ready_session_for_delivery(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Arc<meerkat_runtime::MeerkatMachine>, CliScheduledSessionUnready> {
+        if let Some(run) = self.run_sessions.serving(session_id) {
+            return Ok(run.runtime_adapter);
+        }
+        self.ensure_runtime_session_registered(session_id).await?;
+        Ok(Arc::clone(&self.runtime_adapter))
+    }
+
     async fn ensure_runtime_session_registered(
         &self,
         session_id: &SessionId,
-    ) -> Result<(), meerkat::ScheduleDomainError> {
-        // A session another process is running holds a provisional tail
-        // ahead of its committed snapshot; presence reads that snapshot.
-        let session_exists = self.service.read(session_id).await.is_ok()
-            || self
+    ) -> Result<(), CliScheduledSessionUnready> {
+        if self
+            .service
+            .live_session_actor_witness(session_id)
+            .await
+            .is_none()
+        {
+            let _one_resume = self.resume_gate.lock().await;
+            // A delivery that waited here finds the session another one
+            // just resumed.
+            if self
                 .service
-                .load_committed_session_tolerating_tail(session_id)
+                .live_session_actor_witness(session_id)
                 .await
-                .map_err(|error| meerkat::ScheduleDomainError::Internal(error.to_string()))?
-                .is_some();
-        if !session_exists {
-            return Err(meerkat::ScheduleDomainError::InvalidSchedule(format!(
-                "session not found: {session_id}"
-            )));
+                .is_none()
+            {
+                self.resume_stored_session(session_id).await?;
+            }
         }
 
         self.runtime_adapter
@@ -18235,6 +18355,93 @@ impl CliScheduleSessionHost {
             .await
             .map_err(|error| meerkat::ScheduleDomainError::Internal(error.to_string()))?;
         self.update_peer_ingress_context(session_id).await?;
+        Ok(())
+    }
+
+    /// Make a session that is only stored live in this surface's service,
+    /// by the steps `rkat resume` takes, because a delivery is due for it:
+    /// its committed record is loaded, its build is recovered from its own
+    /// stored facts with no override, and it is created again under fresh
+    /// runtime bindings with its first turn deferred. This authors nothing:
+    /// no prompt and no build section. The due delivery's input is admitted
+    /// afterwards by the caller, and is the only thing that is.
+    ///
+    /// A help session, a mob member's session (its mob wakes it) and a
+    /// record that does not rebuild are not resumed.
+    async fn resume_stored_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(), CliScheduledSessionUnready> {
+        let session = self
+            .service
+            .load_committed_session_tolerating_tail(session_id)
+            .await
+            .map_err(|error| CliScheduledSessionUnready::NotResumable {
+                detail: format!("the stored session {session_id} could not be loaded: {error}"),
+            })?
+            .ok_or(CliScheduledSessionUnready::NotStored)?;
+        if let Err(refusal) = meerkat::help::HelpSessionNotResumable::check(&session) {
+            return Err(CliScheduledSessionUnready::NotResumable {
+                detail: format!("the stored session {session_id} is not resumed: {refusal}"),
+            });
+        }
+        let Some(metadata) = session.session_metadata() else {
+            return Err(CliScheduledSessionUnready::NotResumable {
+                detail: format!("the stored session {session_id} holds no session metadata"),
+            });
+        };
+        if let Some(binding) = metadata.mob_member_binding.as_ref() {
+            return Err(CliScheduledSessionUnready::NotResumable {
+                detail: format!(
+                    "session {session_id} belongs to member '{}' of mob '{}': it is delivered to through its mob, which wakes it",
+                    binding.member, binding.mob_id
+                ),
+            });
+        }
+        let config_generation = metadata.config_generation;
+        let recovered = meerkat_core::session_recovery::build_recovered_session(
+            session,
+            &meerkat_core::session_recovery::SurfaceSessionRecoveryOverrides::default(),
+            meerkat_core::session_recovery::SurfaceSessionRecoveryContext {
+                realm_id: Some(self.resume.realm_id.clone()),
+                instance_id: self.resume.instance_id.clone(),
+                backend: Some(self.resume.backend.clone()),
+                config_generation,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| CliScheduledSessionUnready::NotResumable {
+            detail: format!("the stored session {session_id} could not be rebuilt: {error}"),
+        })?;
+        let bindings = self
+            .runtime_adapter
+            .prepare_bindings(session_id.clone())
+            .await
+            .map_err(|error| meerkat::ScheduleDomainError::Internal(error.to_string()))?;
+        let mut build = recovered.build;
+        build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(bindings);
+        build.llm_client_override = self
+            .resume
+            .llm_override
+            .clone()
+            .map(meerkat::encode_llm_client_override_for_service);
+        self.service
+            .create_session(CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: recovered.model,
+                prompt: "".into(),
+                system_prompt: meerkat::SystemPromptOverride::Inherit,
+                max_tokens: recovered.max_tokens,
+                event_tx: None,
+                initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(build),
+                labels: None,
+            })
+            .await
+            .map_err(|error| CliScheduledSessionUnready::NotResumable {
+                detail: format!("the stored session {session_id} could not be resumed: {error}"),
+            })?;
         Ok(())
     }
 
@@ -18342,7 +18549,12 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
             return Ok(meerkat::TargetProbeOutcome::Ready);
         };
 
-        if let Ok(view) = self.service.read(session_id).await {
+        // A session a run of this process holds live is read where it lives.
+        let live_view = match self.run_sessions.serving(session_id) {
+            Some(run) => run.service.read(session_id).await,
+            None => self.service.read(session_id).await,
+        };
+        if let Ok(view) = live_view {
             return Ok(if view.state.is_active {
                 meerkat::TargetProbeOutcome::Busy {
                     detail: Some(format!("session still running: {session_id}")),
@@ -18461,7 +18673,10 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         identity: &meerkat::ScheduleDeliveryIdentity,
         dispatch: ScheduledPromptDispatch,
     ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
-        self.ensure_runtime_session_registered(session_id).await?;
+        let runtime_adapter = match self.ready_session_for_delivery(session_id).await {
+            Ok(runtime_adapter) => runtime_adapter,
+            Err(unready) => return unready.into_delivery(session_id, occurrence, identity),
+        };
 
         let mut scheduled_instructions = dispatch.additional_instructions.clone();
         scheduled_instructions.push(SCHEDULED_PROMPT_VISIBLE_COMPLETION_INSTRUCTION.to_string());
@@ -18517,7 +18732,7 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         prompt_input.header.source = InputOrigin::System;
         prompt_input.header.idempotency_key = Some(IdempotencyKey::new(
             schedule_runtime_delivery_idempotency_key(
-                self.runtime_adapter.as_ref(),
+                runtime_adapter.as_ref(),
                 session_id,
                 occurrence,
                 &identity.idempotency_key,
@@ -18527,16 +18742,13 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         prompt_input.header.correlation_id = Some(schedule_runtime_correlation_id(identity)?);
 
         accept_schedule_runtime_input_with_reconciliation(
-            self.runtime_adapter.as_ref(),
+            runtime_adapter.as_ref(),
             session_id,
             occurrence,
             identity,
             Input::Prompt(prompt_input),
             dispatch.materialized_session_id,
-            |input| {
-                self.runtime_adapter
-                    .accept_input_with_completion(session_id, input)
-            },
+            |input| runtime_adapter.accept_input_with_completion(session_id, input),
         )
         .await
     }
@@ -18548,7 +18760,10 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         identity: &meerkat::ScheduleDeliveryIdentity,
         dispatch: ScheduledEventDispatch,
     ) -> Result<meerkat::DeliveryDispatch, meerkat::ScheduleDomainError> {
-        self.ensure_runtime_session_registered(session_id).await?;
+        let runtime_adapter = match self.ready_session_for_delivery(session_id).await {
+            Ok(runtime_adapter) => runtime_adapter,
+            Err(unready) => return unready.into_delivery(session_id, occurrence, identity),
+        };
 
         let input = Input::ExternalEvent(meerkat_runtime::ExternalEventInput {
             objective_id: None,
@@ -18565,7 +18780,7 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
                 visibility: InputVisibility::default(),
                 idempotency_key: Some(IdempotencyKey::new(
                     schedule_runtime_delivery_idempotency_key(
-                        self.runtime_adapter.as_ref(),
+                        runtime_adapter.as_ref(),
                         session_id,
                         occurrence,
                         &identity.idempotency_key,
@@ -18583,16 +18798,13 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
             render_metadata: dispatch.render_metadata,
         });
         accept_schedule_runtime_input_with_reconciliation(
-            self.runtime_adapter.as_ref(),
+            runtime_adapter.as_ref(),
             session_id,
             occurrence,
             identity,
             input,
             dispatch.materialized_session_id,
-            |input| {
-                self.runtime_adapter
-                    .accept_input_with_completion(session_id, input)
-            },
+            |input| runtime_adapter.accept_input_with_completion(session_id, input),
         )
         .await
     }

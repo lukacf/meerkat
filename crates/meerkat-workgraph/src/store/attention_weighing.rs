@@ -145,7 +145,8 @@ pub(crate) struct AttentionWeighing {
     #[serde(default)]
     pub(crate) incomplete_end_starts: u64,
     /// The item's revision at which a write by a named writer other than
-    /// a pursuer was last marked: while a start was outstanding, after it
+    /// the binding's own target (a pursuing member included) was last
+    /// marked: while a start was outstanding, after it
     /// ended incomplete, or on a record that stands at a revision while an
     /// incomplete end stands unacknowledged; 0 = none. The row's
     /// `marked_by` names the writer. A start made for the mark under the
@@ -9693,7 +9694,8 @@ pub(super) mod tests {
 
     /// A MARK THAT DOES NOT SAY WHO WROTE OWES NOTHING. On a record at
     /// "started" and on a record whose start ended incomplete a mark is
-    /// taken only when it says the write was another's than a pursuer's.
+    /// taken only when it names a writer other than the binding's own
+    /// target, a pursuing member included.
     /// A mark with no attribution is refused there and leaves the record
     /// as it is, so nothing starts after an incomplete end on a caller's
     /// choice of verb. The same mark with the attribution is taken.
@@ -9826,7 +9828,7 @@ pub(super) mod tests {
     }
 
     /// A MARK THAT NAMES THE BINDING'S OWN TARGET OWES NOTHING. The mark
-    /// says "another than a pursuer" and names the member the binding
+    /// names a writer, and the writer it names is the member the binding
     /// pursues for. The ledger holds that key and compares: the machine is
     /// told the writer is the target and takes no mark, while the start is
     /// outstanding and after it ended incomplete. The record stays closed

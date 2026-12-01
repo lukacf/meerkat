@@ -302,13 +302,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sees), `actual_revision` equals `expected_revision`: the schedule's record
   still changed after the call read it, and reading it again is still the
   remedy. When that second read fails,
-  its error is the answer. Not changed: a `meta/schedule/pause`, a
+  its error is the answer. A `meta/schedule/pause`, a
   `meta/schedule/delete` and the second write of a resume (the one that
-  resumes the schedule once the sender is recorded) take no revision and
-  still answer the internal error when they lose such a race. Shown
-  through the door on the in-memory store and on the SQLite store, with a
-  second schedule service committing between the door's read and its
-  write; not run with two gateway processes on one store.
+  resumes the schedule once the sender is recorded) take no revision. The
+  schedule service now applies each of them again, up to three more times,
+  to the schedule the other writer left (the root changelog has that
+  change), so one lost race no longer shows at the door: the operation is
+  answered, and the other writer's change is kept. When another writer
+  overtakes every one of the four attempts, they still answer the internal
+  error (`-32000`). Shown through the door on the in-memory store and on
+  the SQLite store, with a second schedule service committing between the
+  door's read and its write; not run with two gateway processes on one
+  store.
 
 ### Security
 

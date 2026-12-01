@@ -4990,14 +4990,32 @@ macro_rules! meerkat_catalog_machine_dsl {
             staged_rollback_ended_run: Option<RunId>,
             staged_rollback_ended_inputs: Set<String>,
             // The reason the agent declared for taking no action in the
-            // open turn (`DeclareNoAction`). While it is set the turn
-            // cannot continue past its next boundary
-            // (`BoundaryContinueToCalling`, `EnterExtraction`), so the
-            // declaration ends the turn without another model request.
-            // `BoundaryCompleteCompleted` keeps it beside the completed
-            // terminal; every other terminal and every run start clears
-            // it. A fact of the turn in this process: a recovered
-            // completion reads the declaration from its stored result.
+            // open turn (`DeclareNoAction`, or `ResumeDeclaredNoAction` for
+            // a resumed run). While it is set the turn cannot continue
+            // past its next boundary (`BoundaryContinueToCalling`,
+            // `EnterExtraction`), so the declaration ends the turn without
+            // another model request. `BoundaryCompleteCompleted` keeps it
+            // beside the completed terminal. It is a fact of the bound
+            // run, and these end it: the binding of a run (the four
+            // `Prepare*` arms and the two `DrainQueuedRun*` arms that bind
+            // one), a turn start (`StartConversationRun*`,
+            // `StartImmediateAppend*`), every cancel (`CancelNow`,
+            // `CancellationObserved`, `BoundaryContinueToCancelled`,
+            // `BoundaryCompleteCancelled`,
+            // `PrimitiveAppliedImmediateCancelled`, `ForceCancelNoRun`,
+            // `RunCancelled`), every failure (`RecoverableFailure`,
+            // `FatalFailure`, `TurnLimitReached`, `BudgetExhausted`,
+            // `TimeBudgetExceeded`, `RunFailed`), every other end of a
+            // turn (`PrimitiveAppliedImmediateCompleted`,
+            // `CallbackPendingCompleted`, `ExtractionValidationPassed`,
+            // `ExtractionValidationFailedExhausted`,
+            // `ExtractionFailedTerminal`), the terminal's acknowledgement
+            // (`AcknowledgeTerminal`), a run suspended for a stop (the two
+            // `SuspendRunForStopFenceGap*` arms), and a recovered terminal
+            // outcome (`RecoverRuntimeCompletionResultCorrelation`, where
+            // it is given one). A fact of the turn in this process: a
+            // recovered completion reads the declaration from its stored
+            // result.
             turn_no_action_reason: Option<Enum<NoActionReason>>,
         }
 

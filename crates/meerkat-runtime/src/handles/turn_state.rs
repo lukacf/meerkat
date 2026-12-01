@@ -2648,9 +2648,11 @@ mod tests {
         );
     }
 
-    /// Binding a run leaves the turn's facts alone, so a later run that
-    /// fails before its turn starts meets the earlier run's completed
-    /// terminal and its reason. The failure leaves no reason recorded.
+    /// A later run that fails before its turn starts leaves no reason
+    /// recorded. Two clears each see to it: binding the later run drops the
+    /// earlier run's reason, and the run's failure clears whatever stands.
+    /// This row does not tell the two apart; the row above pins the
+    /// failure's clear and the row below the binding's.
     #[test]
     fn the_no_action_reason_does_not_survive_a_later_runs_failure() {
         let (session_id, dsl, handle) = registered_turn_handle(true);

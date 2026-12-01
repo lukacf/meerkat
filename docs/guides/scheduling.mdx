@@ -557,7 +557,9 @@ of its own, and neither another attempt nor a repeat of the call can change
 that. The store's rule of one occurrence for one due time is such a reason,
 for the occurrences a resume or an update plans (it takes a revision that
 already holds an occurrence, no longer pending, for a due time after its
-planning cursor; no writer in this repository leaves one). That refusal is
+planning cursor; the planner of this release writes a new occurrence only
+together with that cursor, so it leaves none, and whether a store written
+by an earlier release can hold one was not established). That refusal is
 answered at once, after the one commit, as the service's internal error
 (`ScheduleDomainError::Internal`) with its own wording and the store's
 reason: REST answers `500` `INTERNAL_ERROR`, JSON-RPC `-32603`, the

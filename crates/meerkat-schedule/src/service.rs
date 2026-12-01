@@ -676,7 +676,13 @@ impl ScheduleService {
     /// pending occurrences. What is left unseen is an occurrence written
     /// and taken out of pending between the read and the commit with the
     /// schedule untouched: the planner cannot see that one on a repeat
-    /// either, so the internal error is the true answer for it too.
+    /// either, so the internal error is the true answer for it too. One
+    /// case is answered wrongly and accepted: when other writers change the
+    /// schedule and change it back so that it reads equal in every field,
+    /// its update time included (a pause and a resume inside one
+    /// millisecond of the store's clock, or a store clock that steps
+    /// back), the caller reads the internal error for a refusal that a
+    /// repeat of the call would cure.
     async fn act_on_the_schedule_as_it_is<T, Attempt, Running>(
         &self,
         schedule_id: &ScheduleId,

@@ -928,6 +928,10 @@ class CiWorkflowTests(unittest.TestCase):
         package = json.loads((ROOT / "console/package.json").read_text())
         self.assertEqual(package["scripts"]["typecheck:vitest"],
                          "node --test typecheck-vitest.test.cjs && node typecheck-vitest.cjs")
+        # Both checks run their own rows first, so a rule of either (a new
+        # error fails, the baseline is exact) cannot change unjudged.
+        self.assertEqual(package["scripts"]["typecheck:contracts"],
+                         "node --test typecheck-contracts.test.cjs && node typecheck-contracts.cjs")
 
     def test_console_backends_are_built_once_from_fresh_bundles(self):
         """console-backends builds the five acceptance backends and the

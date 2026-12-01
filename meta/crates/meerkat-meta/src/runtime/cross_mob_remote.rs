@@ -76,6 +76,18 @@ pub enum RemoteMobError {
         endpoint: String,
         reason: String,
     },
+    /// The request is larger than one control request to the peer gateway
+    /// carries. It is judged before anything is written: nothing was sent,
+    /// and the same request is refused again. A cross-mob send whose content
+    /// is too large for one request answers this.
+    RequestTooLarge {
+        mob_id: String,
+        endpoint: String,
+        /// The request's size as it would have been written.
+        bytes: u64,
+        /// The most bytes one control request carries.
+        limit_bytes: u64,
+    },
 }
 
 impl RemoteMobError {
@@ -153,6 +165,19 @@ impl std::fmt::Display for RemoteMobError {
                      keys installed), fix the pinned pubkey, or set \
                      require_signed_control = false on this contact to accept unsigned \
                      responses"
+                )
+            }
+            Self::RequestTooLarge {
+                mob_id,
+                endpoint,
+                bytes,
+                limit_bytes,
+            } => {
+                write!(
+                    f,
+                    "remote mob '{mob_id}' control channel ({endpoint}): the request is \
+                     {bytes} bytes and one control request carries at most {limit_bytes}; \
+                     nothing was sent"
                 )
             }
         }
@@ -330,6 +355,19 @@ impl RemoteMobProxy {
             endpoint: self.endpoint.comms_address(),
             message: err.to_string(),
         })?;
+        // The peer's listener refuses a request over its frame and closes
+        // the connection without an answer. Judge the size here, before
+        // anything is written, so the caller reads why.
+        let limit_bytes = u64::from(super::cross_mob_control::MAX_CONTROL_PAYLOAD);
+        let bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        if bytes > limit_bytes {
+            return Err(RemoteMobError::RequestTooLarge {
+                mob_id: self.mob_id.clone(),
+                endpoint: self.endpoint.comms_address(),
+                bytes,
+                limit_bytes,
+            });
+        }
         let response = super::cross_mob_control::RemoteControlClient::send_payload(
             &self.endpoint,
             &payload,

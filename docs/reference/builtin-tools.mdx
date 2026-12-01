@@ -996,6 +996,8 @@ Schedule tools are the agent-facing scheduler surface. They are distinct from th
 | `meerkat_schedule_occurrences` | List a schedule's occurrences one page of summaries at a time (50 by default, at most 200: a larger `limit` returns 200; `cursor` from `page.next_cursor`); `view: "full"` for whole occurrences; optionally one occurrence, whole, with its receipts, a due range or a phase |
 
 These tools are provided by `ScheduleToolDispatcher` in `meerkat-schedule` and are gated by the scheduler capability.
+
+An update, a pause, a resume or a delete that another writer of the same store overtakes is applied again by the schedule service, up to four times in all, so one lost race is not an error (an update that names an `expected_revision` the other writer moved answers the revision mismatch instead). A call overtaken at every one of the four attempts answers the tools' internal error (code `-32000`) with the store's text (`concurrency error: ...`): the tools have no conflict code. Nothing was written, and the call can be made again. A write the store refuses although no other writer changed the schedule answers the same code with other words (`internal error: the schedule store refused the write ... although no other writer changed the schedule ...`); a repeat does not cure that one. See "Schedule lifecycle" in the [scheduling guide](/guides/scheduling).
 </Accordion>
 
 ## WorkGraph tools

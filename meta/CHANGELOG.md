@@ -426,6 +426,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   answer of the method; and the gateway's request line on stdin, which has
   no size limit. See `docs/api/rpc.mdx`.
 
+- Console schedules: a `meta/schedule/update`, or the first write of a
+  `meta/schedule/resume`, that loses one race to a writer that made no new
+  revision (a rename, for one, or the schedule host's own planning) now
+  succeeds, where the entry above on an overtaken `meta/schedule/update`
+  answers `-32009` with `actual_revision`
+  equal to `expected_revision`. Core's schedule service now applies an
+  overtaken update again from a new read, with the revision the door read
+  checked again each time (the root changelog has the whole of it), so the
+  write is applied to the schedule as that writer left it and both changes
+  stand. `-32009` `schedule_revision_conflict` is still the answer when the
+  schedule moved to a new revision between the call's read and its write,
+  and when the write is overtaken at every one of the service's four
+  attempts (then with the revision the door reads after the last of them,
+  equal to the expected one unless the last of those writers made a new
+  revision). A write the store refuses although no other writer changed
+  the schedule (its rule of one occurrence for one due time, for one) no
+  longer answers `-32009`: the service answers it as its internal error
+  and the door passes that on (`-32000`), since reading the schedule again
+  does not cure it. The door's code is not changed, only its comments;
+  "Changes made meanwhile" in `docs/api/rpc.mdx` says what it now answers.
+
 ### Security
 
 - The dependency audit of Meta's feature sets passes again. `meta/deny.toml`

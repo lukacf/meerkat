@@ -23,7 +23,9 @@
 //! The answer's send runs in work the runtime owns and is not cut at the
 //! bound of a pass, and the retirement waits for the session's sends in
 //! flight, for a bound of its own (a third of a retire's budget), once, in
-//! the quiesce right before it detaches the member.
+//! the quiesce that follows the detach of the member's ingress: the
+//! retirement quiesces the runtime, detaches the ingress, quiesces again for
+//! what the member accepted in between, and waits there.
 //! Two rows hold the claim for longer than the bound of a pass. At a
 //! retirement the retirement waits and the answer arrives; with that wait
 //! taken out the row fails, the retirement returns with the answer claimed
@@ -37,8 +39,11 @@
 //! in-process peer whose queue is full and never drained holds a response:
 //! the retirement waits its whole bound once and completes inside the same
 //! retire, and the answer, no longer owed, meets a peer that drops it. A
-//! retirement that settled stuck and is taken up again quiesces twice and
-//! waits once, and a source row pins the wait's one call. A last row lets
+//! retirement that settled stuck and is taken up again quiesces three times
+//! and waits once, and a source row pins the wait's one call. A message
+//! the member accepts between the retirement's first cancels and the detach
+//! of its ingress is ended by the quiesce after the detach, and its sender
+//! is told while it still trusts the member. A last row lets
 //! three queued messages outlast a retire's budget: the retire answers that
 //! the retirement is in progress, the retirement runs on to its end without
 //! another retire, and no answer is lost.
@@ -346,16 +351,16 @@ async fn a_retirement_completes_when_a_claimed_answers_send_outlasts_its_budget(
 
 /// A RETIREMENT THAT IS TAKEN UP AGAIN WAITS ITS NAMED BOUND ONCE. A
 /// retirement whose start is durable and that settled stuck is driven again:
-/// it quiesces the member's runtime before its admission and again right
-/// before the detach. The row makes the first retirement stuck at its session
+/// it quiesces the member's runtime before its admission, again before the
+/// detach, and once more after it. The row makes the first retirement stuck at its session
 /// archive, with the answer held between its claim and its send throughout,
 /// and drives it again while the send is still in flight.
 ///
 /// - The first retirement waited its whole named bound once and settled
 ///   stuck.
 /// - The retirement that is taken up again waits its whole named bound once,
-///   in the quiesce right before the detach, and completes. With the wait in
-///   both of its quiesces it waited twice, two thirds of a retire's budget.
+///   in the quiesce after the detach, and completes. With the wait in
+///   more than one of its quiesces it waited more than once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_retirement_taken_up_again_waits_for_a_send_in_flight_once() {
     use crate::runtime::actor::retirement_stage_test_hooks as stages;
@@ -418,17 +423,17 @@ async fn a_retirement_taken_up_again_waits_for_a_send_in_flight_once() {
     );
 }
 
-/// THE WAIT HAS ONE CALL, IN THE QUIESCE RIGHT BEFORE THE DETACH. The row
-/// reads the two source files: the file of the retirement's stages holds the
-/// wait and calls it once, where the quiesce is not the one before admission;
-/// the file of the shared quiesce function, which the path that ends a
-/// session also calls, holds neither the wait nor a call of the runtime's
-/// wait under it.
+/// THE WAIT HAS ONE CALL, IN THE QUIESCE AFTER THE DETACH. The row reads the
+/// two source files: the file of the retirement's stages holds the wait and
+/// calls it once, where the quiesce is the one after the ingress detach; the
+/// file of the shared quiesce function, which the path that ends a session
+/// also calls, holds neither the wait nor a call of the runtime's wait under
+/// it.
 #[test]
-fn the_wait_for_sends_in_flight_has_one_call_in_the_quiesce_before_the_detach() {
-    const WAIT: &str = "wait_for_owed_peer_end_answer_sends_before_detach(";
+fn the_wait_for_sends_in_flight_has_one_call_in_the_quiesce_after_the_detach() {
+    const WAIT: &str = "wait_for_owed_peer_end_answer_sends_before_trust_removal(";
     const RUNTIME_WAIT: &str = ".wait_owed_peer_end_answer_sends(";
-    const NOT_BEFORE_ADMISSION: &str = "if !before_admission {";
+    const AFTER_THE_DETACH: &str = "if quiesce == RetirementQuiesce::AfterDetach {";
     let stages = include_str!("../../actor/retirement_io.rs");
     let shared = include_str!("../../provisioner.rs");
 
@@ -442,7 +447,7 @@ fn the_wait_for_sends_in_flight_has_one_call_in_the_quiesce_before_the_detach() 
     // inside the guard's own block.
     let guarded = called.first().is_some_and(|call| {
         stages[..*call]
-            .rfind(NOT_BEFORE_ADMISSION)
+            .rfind(AFTER_THE_DETACH)
             .is_some_and(|guard| !stages[guard..*call].contains('}'))
     });
     assert_eq!(
@@ -456,7 +461,7 @@ fn the_wait_for_sends_in_flight_has_one_call_in_the_quiesce_before_the_detach() 
         ),
         (true, 1, true, 1, 0, 0),
         "(the stages' file defines the wait, how many calls of it the file holds, the call \
-         stands inside the block of `{NOT_BEFORE_ADMISSION}`, how many calls of the runtime's \
+         stands inside the block of `{AFTER_THE_DETACH}`, how many calls of the runtime's \
          wait the stages' file holds, how often the shared quiesce's file names the wait, how \
          many calls of the runtime's wait that file holds)"
     );
@@ -545,5 +550,105 @@ async fn a_retirement_past_its_budget_over_several_queued_messages_loses_no_answ
         "(the retire answered that the retirement is in progress: {retire:?}, the retirement \
          settled as retired with no other retire made: {settled:?}, how many texts about the \
          three messages the sender was shown, each is the notice)"
+    );
+}
+
+/// A MESSAGE THE MEMBER ACCEPTS BETWEEN THE RETIREMENT'S FIRST CANCELS AND
+/// ITS INGRESS DETACH. A first message is queued at a peer whose run starts
+/// are held; the mob retires the peer, and the retirement is held where it
+/// is about to detach the member's ingress: its first cancels have returned
+/// and the ingress is still attached. The sender sends a second message,
+/// the receiver accepts it and holds it as an input, and the retirement is
+/// let go.
+///
+/// - The retirement completes.
+/// - The sender's model is shown one notice for each of the two messages:
+///   the quiesce after the detach ends the second one, the detach is of the
+///   ingress only, so the member's own send still leaves, and it leaves
+///   while its sender still trusts the member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_accepted_before_the_ingress_detach_is_answered_to_its_sender() {
+    let _serial = lock_real_comms_tests();
+    let trio = wired_trio().await;
+    hold_the_receivers_run_starts(&trio).await;
+    let sender_baseline = baseline_of(&trio, &trio.sid_sender).await;
+    send_to_the_receiver(&trio, Sent::Message)
+        .await
+        .expect("the receiver accepts the first message");
+    let receiver = AgentIdentity::from(RECEIVER);
+    let detach =
+        crate::runtime::actor::retirement_stage_hold::install(&receiver, "retire-ingress-detach");
+    let retiring = tokio::spawn({
+        let handle = trio.handle.clone();
+        async move {
+            handle
+                .retire(receiver)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    });
+    // The retirement's first cancels have returned and it is about to detach
+    // the ingress: what the member accepts from here on is not theirs to end.
+    let at_the_detach = tokio::time::timeout(Duration::from_secs(30), detach.entered())
+        .await
+        .is_ok();
+
+    let second = send_to_the_receiver(&trio, Sent::Message)
+        .await
+        .map(sent_id)
+        .map_err(|error| format!("{error:?}"));
+    let sender = trio.sender_comms.public_key().to_peer_id();
+    let held_as_an_input = match &second {
+        Ok(envelope_id) => {
+            let key = format!("peer-ingress:{sender}:{envelope_id}");
+            tokio::time::timeout(STEP, async {
+                loop {
+                    if let Ok(Some(_)) =
+                        <meerkat_runtime::MeerkatMachine as meerkat_runtime::SessionServiceRuntimeExt>::input_state_by_idempotency_key(
+                            &trio.service.runtime_adapter,
+                            &trio.sid_receiver,
+                            &key,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+        Err(_) => false,
+    };
+    detach.release();
+    let retired = tokio::time::timeout(Duration::from_mins(1), retiring)
+        .await
+        .expect("the retirement returns")
+        .expect("the retirement's task is not dropped");
+
+    let notice = message_notice();
+    let _ = the_sender_is_shown(&trio, sender_baseline, &notice).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let shown: Vec<String> = shown_since(&trio, &trio.sid_sender, sender_baseline)
+        .await
+        .into_iter()
+        .filter(|text| mentions_the_outcome(text))
+        .collect();
+    assert_eq!(
+        (
+            at_the_detach,
+            second.is_ok(),
+            held_as_an_input,
+            retired,
+            shown.len(),
+            shown.iter().all(|text| *text == notice),
+        ),
+        // Each notice is its run's provider-visible prompt and that run's one
+        // runtime-authored append: the same text, twice for each message.
+        (true, true, true, Ok(()), 4, true),
+        "(the retirement reached its ingress detach, the receiver accepted the second message: \
+         {second:?}, the receiver held it as an input before the detach, the retirement's \
+         answer, how many texts about the two messages the sender was shown, each is the notice)"
     );
 }

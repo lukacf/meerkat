@@ -20762,3 +20762,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod peer_id_invariant_rows;

@@ -12017,6 +12017,11 @@ mod tests {
     /// continue's answer and its run at the next start also need the runtime
     /// stop to suspend a run that commits each round, and the start to resume
     /// it.
+    ///
+    /// The shutdown begins here only once the second continue is admitted and
+    /// queued, so this row does not meet a continue that is still on its way
+    /// to admission at the signal:
+    /// `rest_graceful_shutdown_keeps_a_continue_on_its_way_to_admission` does.
     #[tokio::test]
     async fn rest_graceful_shutdown_keeps_a_durable_sessions_turns_for_the_next_start() {
         // Bounds a failure only; the passing path never waits for it.
@@ -12039,18 +12044,21 @@ mod tests {
                 "the running turn",
             );
             wait_for_rest_llm_calls(&calls, 1, "the running turn reaches the LLM").await;
-            let mut queued = spawn_tracked_rest_continue(
+            let ahead = state
+                .runtime_adapter
+                .list_active_inputs(&session_id)
+                .await
+                .expect("the running turn's input is active");
+            assert_eq!(ahead.len(), 1, "only the running turn's input is active");
+            let queued = spawn_tracked_rest_continue(
                 &state,
                 &session_id,
                 "shutdown-queued",
                 "the queued turn",
             );
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(300), &mut queued)
-                    .await
-                    .is_err(),
-                "the second continue waits queued behind the running turn"
-            );
+            // The fact, not a time: the session holds two active inputs and
+            // the second one is queued behind the running turn.
+            wait_for_rest_queued_input(&state, &session_id, &ahead).await;
 
             // The server's shutdown at the signal, before its HTTP drain:
             // schedule delivery stops and the sessions unregister. That alone
@@ -17371,7 +17379,6 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
     /// The input of `session_id` that is admitted and queued, not yet
     /// running, other than the inputs in `ahead`. The bound is only a failure
     /// backstop.
-    #[cfg(feature = "mob")]
     async fn wait_for_rest_queued_input(
         state: &AppState,
         session_id: &SessionId,

@@ -2478,6 +2478,83 @@ mod tests {
         handle.shutdown().await;
     }
 
+    /// The same rule on the kind of runtime a host daemon runs: several
+    /// worker threads, the I/O driver turned by whichever of them is idle.
+    /// The sender's hang up and the landing of its row follow each other
+    /// with nothing in between, for a fixed number of rounds, and in no
+    /// round is the envelope taken. The judge is the count of rounds in
+    /// which the inbox admitted the envelope; no pause decides anything.
+    ///
+    /// How hard this row bites, measured once: on this runtime the close is
+    /// usually reported before the landing wakes the connection, so only a
+    /// few rounds in a thousand reach the look that precedes the second
+    /// admission. With that look removed, 6 of 3,300 rounds took the
+    /// envelope (3 of 11 runs red); with the look kept and the yield before
+    /// it removed, 36 of 6,000 (14 of 20 runs red); as written, none of
+    /// 12,300. The row that is red every time without the look is the
+    /// current-thread one above.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_kept_envelope_whose_sender_hung_up_is_not_taken_on_a_multi_thread_runtime() {
+        const ROUNDS: usize = 300;
+
+        let (registry, owner) = registry_with_owner();
+        let handle =
+            spawn_loopback_acceptor(registry.clone(), None, bounds_with_a_distant_deadline(8))
+                .await;
+        let mut kept = registry.parked_connections();
+        let mut taken_in_rounds = Vec::new();
+
+        for round in 0..ROUNDS {
+            let sender = Keypair::generate();
+            let member = member_trusting_somebody_else();
+            register_member_owing_rows(&registry, &owner, &member);
+            let (_, frame) = signed_message_frame(&sender, member.keypair.public_key());
+            let stream = connect_and_write(handle.local_addr(), &frame).await;
+            wait_for_kept(&mut kept, 1).await;
+
+            // The sender hangs up, and only then its row lands.
+            drop(stream);
+            trust_sender(&member, &sender.public_key());
+            registry.trust_rows_changed();
+
+            // A round ends in one of two facts: the inbox holds the envelope
+            // (taken; the acceptor then waits for a runtime), or the
+            // connection is no longer kept and the inbox is empty (refused).
+            let taken = tokio::time::timeout(Duration::from_mins(1), async {
+                loop {
+                    if !member.inbox.test_classified_entries_snapshot().is_empty() {
+                        break true;
+                    }
+                    if *kept.borrow_and_update() == 0 {
+                        break !member.inbox.test_classified_entries_snapshot().is_empty();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("every round ends taken or refused");
+            if taken {
+                taken_in_rounds.push(round);
+                // Let the acceptor finish the admission it began.
+                if let Some(claimed) = member.inbox.try_claim_one_classified() {
+                    let claim =
+                        crate::runtime::comms_runtime::test_peer_ingress_queue_claim(claimed);
+                    let _ = member.runtime_finalizer.finalize(claim).await;
+                }
+            }
+            wait_for_kept(&mut kept, 0).await;
+        }
+
+        assert!(
+            taken_in_rounds.is_empty(),
+            "the envelope of a sender that had hung up was taken in {} of {ROUNDS} rounds: {taken_in_rounds:?}",
+            taken_in_rounds.len()
+        );
+
+        handle.shutdown().await;
+    }
+
     /// Only a refusal that judged nothing but the address and the sender's
     /// trust row is followed by a second admission. An envelope refused for
     /// another reason (here: the member's inbox was full) is kept like any

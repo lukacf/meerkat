@@ -2903,7 +2903,7 @@ async fn an_internal_only_identity_refuses_a_cross_mob_send_as_an_external_send(
     let content = meerkat_core::ContentInput::Text("hello".to_string());
 
     let cross_mob = runtime
-        .send_through_identity_door(&alice, alice.as_str(), &content)
+        .send_through_identity_door(&alice, alice.as_str(), &content, None)
         .await;
     let external = runtime
         .send_with_mode_and_interaction_tracked(&alice, &content, HandlingMode::Queue, None)

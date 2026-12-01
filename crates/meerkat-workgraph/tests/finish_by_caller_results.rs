@@ -23,14 +23,16 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use meerkat_workgraph::{
     AttentionListRequest, ClaimWorkItemRequest, CreateWorkItemRequest, CreateWorkItemWithTargets,
-    GoalCreateWithTargets, MemoryWorkGraphStore, ReadyWorkFilter, WorkAdmissionKey,
-    WorkAdmissionOutcome, WorkGraphError, WorkGraphEventKind, WorkGraphService, WorkGraphStore,
+    GoalCreateWithTargets, MemoryWorkGraphStore, ReadyWorkFilter, UpdateWorkItemWithTargets,
+    WorkAdmissionKey, WorkAdmissionOutcome, WorkGraphError, WorkGraphEventFilter,
+    WorkGraphEventKind, WorkGraphFeedFilter, WorkGraphService, WorkGraphStore,
     WorkGraphToolErrorCode, WorkItem, WorkItemFilter, WorkItemId, WorkItemView, WorkOwner,
     WorkOwnerKey, WorkStatus, handle_unscoped_workgraph_tools_call,
 };
 use serde_json::{Value, json};
 
 const FINISH: &str = "2030-01-02T03:04:05Z";
+const LATER: &str = "2030-01-03T03:04:05Z";
 
 fn at(text: &str) -> DateTime<Utc> {
     text.parse().expect("time")
@@ -543,6 +545,79 @@ async fn memory_a_future_target_is_claimable_now_and_gating_dates_still_gate() {
 async fn sqlite_a_future_target_is_claimable_now_and_gating_dates_still_gate() {
     let (_directory, store) = sqlite_store();
     a_future_target_is_claimable_now_and_gating_dates_still_gate(store).await;
+}
+
+// ---- the event of a write: who wrote it, and the item with its target
+
+/// A write through a service bound to a caller records, in the one event of
+/// that write, the caller beside the event and the item as its row holds
+/// it, the target among its members. An update that sets a target and
+/// changes the labels records the labels from before as well.
+async fn an_event_records_its_writer_and_the_item_with_its_target(store: Arc<dyn WorkGraphStore>) {
+    let caller = WorkOwnerKey::agent("writer").expect("key");
+    let service = WorkGraphService::new(store.clone())
+        .for_caller(caller.clone())
+        .await
+        .expect("a service bound to the caller");
+    assert_eq!(service.caller(), Some(&caller));
+
+    let create: CreateWorkItemWithTargets = serde_json::from_value(
+        json!({"title": "Written by a caller", "labels": ["before"], "finish_by": FINISH}),
+    )
+    .expect("create arguments");
+    let created = service
+        .create_with_targets(create.request, create.targets)
+        .await
+        .expect("create");
+    let update: UpdateWorkItemWithTargets = serde_json::from_value(json!({
+        "id": created.item.id, "expected_revision": created.item.revision,
+        "labels": ["after"], "finish_by": {"op": "set", "value": LATER}
+    }))
+    .expect("update arguments");
+    let updated = service
+        .update_with_targets(update.request, update.targets)
+        .await
+        .expect("update");
+    assert_eq!(updated.targets.finish_by, Some(at(LATER)));
+
+    let page = service
+        .events_page_in_feed(
+            WorkGraphEventFilter::default(),
+            &WorkGraphFeedFilter::default(),
+        )
+        .await
+        .expect("the event feed");
+    let records: Vec<_> = page
+        .events
+        .iter()
+        .filter(|record| record.event.item_id.as_ref() == Some(&created.item.id))
+        .collect();
+    assert_eq!(records.len(), 2, "one event for each write");
+
+    assert_eq!(records[0].event.kind, WorkGraphEventKind::Created);
+    assert_eq!(records[0].actor.as_ref(), Some(&caller));
+    assert_eq!(records[0].event.payload["item"]["finish_by"], FINISH);
+    assert_eq!(records[0].previous_labels, None);
+
+    assert_eq!(records[1].actor.as_ref(), Some(&caller));
+    assert_eq!(records[1].event.payload["item"]["finish_by"], LATER);
+    assert_eq!(records[1].event.payload["item"]["labels"], json!(["after"]));
+    assert_eq!(
+        records[1].previous_labels,
+        Some(std::collections::BTreeSet::from(["before".to_string()]))
+    );
+}
+
+#[tokio::test]
+async fn memory_an_event_records_its_writer_and_the_item_with_its_target() {
+    an_event_records_its_writer_and_the_item_with_its_target(Arc::new(MemoryWorkGraphStore::new()))
+        .await;
+}
+
+#[tokio::test]
+async fn sqlite_an_event_records_its_writer_and_the_item_with_its_target() {
+    let (_directory, store) = sqlite_store();
+    an_event_records_its_writer_and_the_item_with_its_target(store).await;
 }
 
 // ---- a client of the last release against this release

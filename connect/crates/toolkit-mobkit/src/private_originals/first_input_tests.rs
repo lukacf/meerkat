@@ -3,6 +3,13 @@
 use super::*;
 use meerkat_toolkit::host_lifetime::NativeHostLifetime;
 
+tokio::task_local! {
+    /// A row hands the runtime the installed registration inside the relay
+    /// the gateway's ordinary startup wraps it in, in place of the installed
+    /// registration itself. Read where the fixture hands the hook over.
+    static MEMBER_HOOK_THROUGH_THE_RELAY: bool;
+}
+
 pub(crate) struct FirstFixture<S = EphemeralSessionService<FactoryAgentBuilder>> {
     pub(crate) store: Arc<toolkit_store::SqliteStore>,
     pub(crate) source_path: std::path::PathBuf,
@@ -475,10 +482,27 @@ impl FirstFixture {
                 .push(crate::FIND_AND_INSTALL_BUNDLE.into());
         }
         let namespace = definition.id.to_string();
+        let member_hook: Arc<dyn meerkat_mob::MemberRuntimeRegistrationHook> =
+            if MEMBER_HOOK_THROUGH_THE_RELAY
+                .try_with(|relay| *relay)
+                .unwrap_or(false)
+            {
+                // As the gateway's ordinary startup hands the installed
+                // registration to native construction.
+                Arc::new(
+                    crate::installed_host::prepared_registration::PreparedMemberRegistration::from_installed(
+                        host.registration,
+                        host.tool_policy_registry.clone(),
+                        Arc::new(|_, _| Ok(())),
+                    ),
+                )
+            } else {
+                host.registration
+            };
         let mut spec = MobBootstrapSpec::new(definition, MobStorage::in_memory(), service.clone())
             .with_session_runtime_adapter(machine.clone())
             .unwrap()
-            .with_member_runtime_registration_hook(host.registration)
+            .with_member_runtime_registration_hook(member_hook)
             .with_tool_consequence_policy_registry(host.tool_policy_registry)
             .with_declared_ephemeral_mob_storage();
         if let Some(script) = &acquisition {
@@ -1124,6 +1148,40 @@ async fn a_surface_recorded_without_the_catalog_controls_starts_its_member_with_
         ]
     );
     assert_eq!(comms_names(&visible).len(), recorded.len());
+}
+
+/// The gateway's ordinary startup hands native construction the installed
+/// registration inside its relay, not the registration itself. The relay
+/// passes the host's answer on: a record of four of the five comms tools
+/// starts its member with those four through the relay too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surface_recorded_without_one_native_tool_starts_its_member_through_the_relay() {
+    use crate::installed_host::controller_first_input_fixture::{
+        RECORDED_NATIVE_TOOLS_OF_THIS_HOST, recorded_comms_tool,
+    };
+    const RECORDED: [&str; 4] = [
+        "reply_to_peer",
+        "send_message",
+        "send_request",
+        "send_response",
+    ];
+    let fixture = MEMBER_HOOK_THROUGH_THE_RELAY
+        .scope(
+            true,
+            RECORDED_NATIVE_TOOLS_OF_THIS_HOST.scope(
+                RECORDED.into_iter().map(recorded_comms_tool).collect(),
+                FirstFixture::new(true),
+            ),
+        )
+        .await;
+    let visible = fixture
+        .service
+        .live_visible_tool_defs(&fixture.session)
+        .await;
+    let cleanup = fixture.shutdown().await;
+    assert!(cleanup.is_ok(), "{cleanup:?}");
+    let visible = visible.expect("the member's session is live");
+    assert_eq!(comms_names(&visible), RECORDED);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

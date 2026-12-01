@@ -5,7 +5,7 @@ const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { chromium } = require("playwright");
 const { startFixture, eventually, rpc } = require("../acceptance-runtime.cjs");
-const { untilLastInitializingStart } = require("./browser-failure-monitor.cjs");
+const { replacedDocumentRequests, untilLastInitializingStart } = require("./browser-failure-monitor.cjs");
 
 const evidence = process.env.META_BROWSER_EVIDENCE || path.join(__dirname, "../../output/playwright/console-acceptance");
 const source = "Check again again and check again.";
@@ -94,18 +94,27 @@ async function repeatedReasoning(host) {
   const result = { host, source, answer, chunkChars, errors: [], expectedCancellations: [] };
   const captures = [];
   let allowance = "initialization";
+  // The scenario's own reload cancels the requests of the document it
+  // replaces: whatever that document had in flight, such as the experience
+  // read the console makes again after the deliberate disconnect. Those are
+  // the reload's own by request, not by URL; a request of the new document
+  // is judged by the matcher as before.
+  const documents = replacedDocumentRequests(page);
   page.on("pageerror", error => result.errors.push(error.message));
   page.on("requestfailed", request => {
     const detail = { url: request.url(), error: request.failure()?.errorText };
     if ((allowance === "initialization" && initializationCancellation(request))
       || (allowance === "disconnect" && new URL(request.url()).pathname.endsWith("/timeline/stream"))) {
       result.expectedCancellations.push({ ...detail, reason: allowance });
+    } else if (allowance === "initialization" && documents.ofReplacedDocument(request) && detail.error?.includes("ERR_ABORTED")) {
+      result.expectedCancellations.push({ ...detail, reason: "reload: request of the replaced document" });
     } else result.errors.push(detail);
   });
   const viewport = () => page.locator(host === "stock" ? ".conv__body" : '[data-testid="shared-pane-0"] .cc-conversation-pane__scroll').first();
   const status = () => page.locator('[data-testid="console-transport-status"][data-phase="live"]');
   async function open(reload = false) {
     allowance = "initialization";
+    if (reload) documents.reloading();
     // The allowance ends on the console's last initializing start, not on
     // the first "live": the console still replaces the start the page reads
     // "live" on, and cancels its stream.
@@ -126,11 +135,12 @@ async function repeatedReasoning(host) {
     // the interaction end. Wait until the page holds the whole reply (both
     // thinking blocks complete and the final answer once), then judge
     // exactly that, as before. A reply rendered twice never gets there and
-    // fails at the bound.
+    // fails at the bound, and the failure says what the page held last.
     await eventually(async () => {
       const bodies = await viewport().locator(".cc-rich-thinking__body").allTextContents();
-      return bodies.length === 2 && bodies.every(text => text === source)
-        && await viewport().getByText(answer, { exact: true }).count() === 1;
+      const answers = await viewport().getByText(answer, { exact: true }).count();
+      if (bodies.length === 2 && bodies.every(text => text === source) && answers === 1) return true;
+      throw new Error(`the page holds ${bodies.length} thinking blocks ${JSON.stringify(bodies)} and ${answers} final answers`);
     }, `${host} ${label}: two complete rendered thinking blocks and one final answer`);
     const actual = await viewport().locator(".cc-rich-thinking__body").allTextContents();
     assert.deepEqual(actual, [source, source], `${host} ${label}: exact raw reasoning source in both distinct blocks`);

@@ -980,6 +980,37 @@ mod tests {
     /// nothing admits a turn for it, and the chain is left as it was.
     #[test]
     fn a_retired_runtime_has_no_arm_for_a_job_end_turn() {
+        // Eight governed job-end turns in a row, each reserved and settled
+        // as committed: the chain is at its bound.
+        fn eight_turns(authority: &mut mm_dsl::MeerkatMachineAuthority) {
+            for turn in 1..=8 {
+                let reservation = mm_dsl::MeerkatMachineMutator::apply(
+                    authority,
+                    mm_dsl::MeerkatMachineInput::ReserveStarterJobEndedTurn {
+                        runtime_running: false,
+                    },
+                )
+                .unwrap_or_else(|error| panic!("turn {turn} was not reserved: {error:?}"))
+                .into_effects()
+                .into_iter()
+                .find_map(|effect| match effect {
+                    mm_dsl::MeerkatMachineEffect::StarterJobEndedTurnReservation {
+                        reserved: true,
+                        reservation,
+                    } => Some(reservation),
+                    _ => None,
+                })
+                .expect("a reservation below the bound");
+                mm_dsl::MeerkatMachineMutator::apply(
+                    authority,
+                    mm_dsl::MeerkatMachineInput::SettleStarterJobEndedTurnReservation {
+                        reservation,
+                        committed: true,
+                    },
+                )
+                .unwrap_or_else(|error| panic!("turn {turn} was not settled: {error:?}"));
+            }
+        }
         for at_the_bound in [false, true] {
             let session_id = SessionId::new();
             let mut authority =
@@ -988,35 +1019,7 @@ mod tests {
             )
             .expect("authority");
             if at_the_bound {
-                // Eight governed job-end turns in a row, each reserved and
-                // settled as committed.
-                for turn in 1..=8 {
-                    let reservation = mm_dsl::MeerkatMachineMutator::apply(
-                        &mut authority,
-                        mm_dsl::MeerkatMachineInput::ReserveStarterJobEndedTurn {
-                            runtime_running: false,
-                        },
-                    )
-                    .unwrap_or_else(|error| panic!("turn {turn} was not reserved: {error:?}"))
-                    .into_effects()
-                    .into_iter()
-                    .find_map(|effect| match effect {
-                        mm_dsl::MeerkatMachineEffect::StarterJobEndedTurnReservation {
-                            reserved: true,
-                            reservation,
-                        } => Some(reservation),
-                        _ => None,
-                    })
-                    .expect("a reservation below the bound");
-                    mm_dsl::MeerkatMachineMutator::apply(
-                        &mut authority,
-                        mm_dsl::MeerkatMachineInput::SettleStarterJobEndedTurnReservation {
-                            reservation,
-                            committed: true,
-                        },
-                    )
-                    .unwrap_or_else(|error| panic!("turn {turn} was not settled: {error:?}"));
-                }
+                eight_turns(&mut authority);
             }
             mm_dsl::MeerkatMachineMutator::apply(
                 &mut authority,
@@ -1031,14 +1034,19 @@ mod tests {
             );
             let chain = authority.state().starter_continuation_chain;
             assert_eq!(chain, if at_the_bound { 8 } else { 0 });
-            // The contrast: the same two requests on a fresh runtime that
-            // was not retired are answered (a turn is admitted, a place is
-            // reserved).
+            // The contrast: the same two requests on a runtime with the same
+            // chain that was not retired are answered (below the bound a
+            // turn is admitted and a place reserved; at the bound each is
+            // answered by its withheld arm).
             let mut live =
             crate::meerkat_machine::dsl_authority::new_registered_authority_without_runtime_entry(
                 &SessionId::new(),
             )
             .expect("authority");
+            if at_the_bound {
+                eight_turns(&mut live);
+            }
+            assert_eq!(live.state().starter_continuation_chain, chain);
             assert!(
                 mm_dsl::MeerkatMachineMutator::apply(
                     &mut live,

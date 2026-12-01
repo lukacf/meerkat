@@ -1056,6 +1056,245 @@ pub struct PeerIngressEntrySnapshot {
     pub response_terminality: Option<TerminalityClass>,
 }
 
+/// How a peer-ingress item left the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PeerIngressDeliveredOutcome {
+    /// The runtime's durable admission answered the exact queue claim with
+    /// this typed outcome.
+    Runtime(PeerIngressTerminalOutcomeKind),
+    /// The item was handed to the volatile control consumer. No runtime
+    /// admission stands behind it.
+    VolatileHandedOff,
+}
+
+/// One item the queue handed off, as the queue's owner recorded it at the
+/// exact hand-off: who sent it, what it was, when it entered and left the
+/// queue, and how it left. It holds no content.
+///
+/// These rows are typed state of the queue, written at claim commit. They are
+/// diagnostics: the sender labels are the ones fixed at ingress, and nothing
+/// here is route, trust or dequeue authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PeerIngressDeliveredSnapshot {
+    /// Stable typed ingress-time identity of the raw item.
+    pub raw_item_id: InteractionId,
+    /// Interaction/correlation identifier when one exists.
+    pub interaction_id: Option<InteractionId>,
+    /// Ingress classification fixed when the item was queued.
+    pub class: PeerInputClass,
+    /// Coarse admitted kind.
+    pub kind: PeerIngressKind,
+    /// Canonical sender peer id fixed at ingress time, if applicable.
+    pub canonical_peer_id: Option<PeerId>,
+    /// Display peer name fixed at ingress time, if applicable.
+    pub display_name: Option<PeerName>,
+    /// The runtime input the item became, where the runtime named one.
+    pub runtime_input_id: Option<crate::lifecycle::InputId>,
+    /// Wall-clock time at which the item entered the queue.
+    pub enqueued_at: crate::time_compat::SystemTime,
+    /// Wall-clock time at which the queue handed the item off.
+    pub delivered_at: crate::time_compat::SystemTime,
+    /// How the item left the queue.
+    pub outcome: PeerIngressDeliveredOutcome,
+}
+
+impl PeerIngressDeliveredSnapshot {
+    /// The row of one hand-off that names no sender, no interaction and no
+    /// runtime input; the caller sets the ones the hand-off has.
+    pub const fn new(
+        raw_item_id: InteractionId,
+        class: PeerInputClass,
+        kind: PeerIngressKind,
+        enqueued_at: crate::time_compat::SystemTime,
+        delivered_at: crate::time_compat::SystemTime,
+        outcome: PeerIngressDeliveredOutcome,
+    ) -> Self {
+        Self {
+            raw_item_id,
+            interaction_id: None,
+            class,
+            kind,
+            canonical_peer_id: None,
+            display_name: None,
+            runtime_input_id: None,
+            enqueued_at,
+            delivered_at,
+            outcome,
+        }
+    }
+}
+
+/// What a queue keeps of one sender's hand-offs: that sender's own most
+/// recent ones, recorded by the queue's owner at the exact hand-off.
+///
+/// Each sender has its own entry and its own bound on its rows: however much
+/// one sender sends, only its own oldest rows leave. An entry exists only
+/// while it holds a row, and a queue keeps entries for at most
+/// [`PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED`] senders, so whether a
+/// sender has an entry can depend on how many other senders handed off
+/// since. There is no count over a sender's whole life. A peer lifecycle
+/// notice is no sender's item here: it has no row in an entry (see
+/// [`PeerIngressInboxSnapshot::recent_delivered_lifecycle`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PeerIngressSenderDelivered {
+    /// Canonical sender peer id fixed at ingress time.
+    pub canonical_peer_id: PeerId,
+    /// The display name the sender's most recent item carried, if any.
+    pub display_name: Option<PeerName>,
+    /// This sender's most recent hand-offs, oldest first: at least one and
+    /// at most [`PEER_INGRESS_RECENT_DELIVERED_PER_SENDER`] of them.
+    pub recent: Vec<PeerIngressDeliveredSnapshot>,
+}
+
+impl PeerIngressSenderDelivered {
+    /// The entry of `canonical_peer_id` with no row yet.
+    pub const fn new(canonical_peer_id: PeerId) -> Self {
+        Self {
+            canonical_peer_id,
+            display_name: None,
+            recent: Vec::new(),
+        }
+    }
+}
+
+/// How many handed-off items that name no sender peer a queue keeps in
+/// [`PeerIngressInboxSnapshot::recent_delivered_without_sender`], and how
+/// many peer lifecycle notices in
+/// [`PeerIngressInboxSnapshot::recent_delivered_lifecycle`].
+pub const PEER_INGRESS_RECENT_DELIVERED_CAPACITY: usize = 64;
+
+/// How many of one sender's handed-off items a queue keeps in that sender's
+/// [`PeerIngressSenderDelivered::recent`].
+pub const PEER_INGRESS_RECENT_DELIVERED_PER_SENDER: usize = 16;
+
+/// How many senders a queue keeps handed-off rows of at once. When one more
+/// sender hands off, the queue drops everything it keeps of the sender whose
+/// own last hand-off is the oldest: that sender has no entry any more. How
+/// much one sender sends never decides that: only how many different senders
+/// hand off.
+pub const PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED: usize = 256;
+
+/// When one queued item entered the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PeerIngressQueuedAt {
+    /// The queued item: [`PeerIngressEntrySnapshot::raw_item_id`].
+    pub raw_item_id: InteractionId,
+    /// Wall-clock time of the receiving process at which the item entered
+    /// the queue. A reader derives the item's queue age from it. It is a
+    /// diagnostic clock, not an ordering authority: the FIFO order is.
+    pub enqueued_at: crate::time_compat::SystemTime,
+}
+
+impl PeerIngressQueuedAt {
+    pub const fn new(
+        raw_item_id: InteractionId,
+        enqueued_at: crate::time_compat::SystemTime,
+    ) -> Self {
+        Self {
+            raw_item_id,
+            enqueued_at,
+        }
+    }
+}
+
+/// The peer-ingress queue as a reader of a member's inbox needs it, taken in
+/// one reading: the queued surface, when each queued item entered the queue,
+/// the queue's bound, and what the queue handed off.
+///
+/// This is the type to use for a read of the queue.
+/// [`PeerIngressQueueSnapshot`] keeps answering what it answered and is the
+/// `queue` member here, unchanged; the facts beside it are new and live in
+/// this type, so that the released type did not have to grow.
+///
+/// Everything here is a read-only projection of typed state the queue's owner
+/// writes: it holds no content of any message, and nothing in it is route,
+/// trust or dequeue authority. It lives in the process: a restart starts the
+/// delivered record empty.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct PeerIngressInboxSnapshot {
+    /// The queued surface, exactly as
+    /// `CommsRuntime::peer_ingress_queue_snapshot` answers it.
+    pub queue: PeerIngressQueueSnapshot,
+    /// When each item of `queue.queued_entries` entered the queue, in the
+    /// queue's order: one per queued item.
+    pub queued_at: Vec<PeerIngressQueuedAt>,
+    /// How many items the queue holds at most: the bound `queue.total_count`
+    /// is read against. Zero only in a snapshot no queue produced.
+    pub capacity: usize,
+    /// The most recently handed-off items that name NO sender peer (a plain
+    /// external event), oldest first: at most
+    /// [`PEER_INGRESS_RECENT_DELIVERED_CAPACITY`] of them. An item with a
+    /// sender is kept in that sender's own entry of `delivered_by_sender`,
+    /// never here, so no sender's traffic moves a row of this list.
+    pub recent_delivered_without_sender: Vec<PeerIngressDeliveredSnapshot>,
+    /// The most recently handed-off peer lifecycle notices (a peer was added,
+    /// retired or unwired), oldest first: at most
+    /// [`PEER_INGRESS_RECENT_DELIVERED_CAPACITY`] of them. A notice is about
+    /// another peer than the one that carried it, so it is kept here and in
+    /// no sender's entry of `delivered_by_sender`.
+    pub recent_delivered_lifecycle: Vec<PeerIngressDeliveredSnapshot>,
+    /// What the queue keeps of each sender's hand-offs: that sender's own
+    /// bounded recent rows, the sender whose last hand-off is the oldest
+    /// first. An entry is made only for a sender the queue's trust held when
+    /// the item was admitted, and exists only while it holds a row: at most
+    /// [`PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED`] entries. Nothing is
+    /// kept of a sender beyond that bound, and nothing here counts a
+    /// sender's hand-offs over the queue's life.
+    pub delivered_by_sender: Vec<PeerIngressSenderDelivered>,
+    /// Hand-offs of items whose sender peer the queue's trust did not hold at
+    /// admission: counted together, with no row and no name.
+    pub delivered_from_uncounted_senders: u64,
+}
+
+impl PeerIngressInboxSnapshot {
+    /// The snapshot of a queue: its queued surface, when each queued item
+    /// entered it and its bound, with an empty delivered record.
+    pub fn new(
+        queue: PeerIngressQueueSnapshot,
+        queued_at: Vec<PeerIngressQueuedAt>,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            queue,
+            queued_at,
+            capacity,
+            ..Self::default()
+        }
+    }
+
+    /// The same snapshot with what the queue handed off.
+    #[must_use]
+    pub fn with_delivered(
+        mut self,
+        without_sender: Vec<PeerIngressDeliveredSnapshot>,
+        lifecycle: Vec<PeerIngressDeliveredSnapshot>,
+        by_sender: Vec<PeerIngressSenderDelivered>,
+        from_uncounted_senders: u64,
+    ) -> Self {
+        self.recent_delivered_without_sender = without_sender;
+        self.recent_delivered_lifecycle = lifecycle;
+        self.delivered_by_sender = by_sender;
+        self.delivered_from_uncounted_senders = from_uncounted_senders;
+        self
+    }
+
+    /// When the queued item `raw_item_id` entered the queue.
+    pub fn enqueued_at(
+        &self,
+        raw_item_id: InteractionId,
+    ) -> Option<crate::time_compat::SystemTime> {
+        self.queued_at
+            .iter()
+            .find(|queued| queued.raw_item_id == raw_item_id)
+            .map(|queued| queued.enqueued_at)
+    }
+}
+
 /// Immutable sender-visible contract for one classified ingress item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerIngressDeliveryContract {

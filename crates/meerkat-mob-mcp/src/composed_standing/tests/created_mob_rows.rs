@@ -626,19 +626,22 @@ async fn one_standing_read_keeps_the_creation_of_every_store_that_is_not_loaded(
     destroy_all(&state).await;
 }
 
-/// A NAMED MEMBER READS THE SAME BEFORE ITS MOB IS UNLOADED AND AFTER IT IS
-/// LOADED AGAIN (`MobMcpState::members_standing`). The planner is quiet and
-/// read: `idle`, one member read. While its mob is not loaded the answer is
-/// the word the host holds for the mob, with no member read, and the read
-/// loads nothing. Loaded again, the planner has not run and nothing woke
-/// it: the runtime holds no registration of its session. The mob's own
-/// observation counts such a member quiet on what the store holds for its
-/// session, and so does this read, from the same fact: the answer is the
-/// first one again, byte for byte. An answer that told the two apart would
-/// tell a caller that its member's mob was unloaded since the member last
-/// ran. Nothing is woken to answer: the mob below stays not loaded.
+/// A NAMED MEMBER READS THE SAME WHETHER ITS MOB IS LOADED OR NOT
+/// (`MobMcpState::members_standing`). The planner is quiet and read:
+/// `idle`, one member read. While its mob is NOT LOADED the answer is the
+/// same bytes: the planner is found in the stored roster and read as a
+/// member that was not woken, from what the store holds for its session,
+/// and the read loads nothing. Loaded again, the planner has not run and
+/// nothing woke it: the runtime holds no registration of its session, and
+/// the answer is the first one again, byte for byte. An answer that told
+/// the three apart would tell a caller that its member's mob was unloaded
+/// since the member last ran. Nothing is woken to answer: the mob below
+/// stays not loaded.
+///
+/// A member the stored roster does not hold is no member read: `unknown`
+/// with no cause, as for a loaded mob.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_named_member_reads_the_same_after_its_mob_was_unloaded_and_loaded_again() {
+async fn a_named_member_reads_the_same_whether_its_mob_is_loaded_or_not() {
     let root = tempfile::tempdir().expect("tempdir");
     let state = on_demand_state(root.path());
     let (launch, helper) =
@@ -658,17 +661,37 @@ async fn a_named_member_reads_the_same_after_its_mob_was_unloaded_and_loaded_aga
         *words == read_quiet
     })
     .await;
+    let nobody = [AgentIdentity::from("nobody-of-this-mob")];
+    let nobody_loaded = json!(
+        state
+            .members_standing(&launch, &nobody)
+            .await
+            .expect("the named members' standing")
+    );
 
     unload(&state, &[&launch, &helper]).await;
-    let unloaded = asked().await;
-    println!("ROW the planner, its mob not loaded: {unloaded}");
-    assert_eq!(
-        unloaded,
-        json!({ "standing": "dormant", "members_read": 0 })
-    );
+    let unloaded = asked_until("the planner, its mob not loaded", asked, |words| {
+        *words == read_quiet
+    })
+    .await;
+    assert_eq!(unloaded.to_string(), before.to_string());
     assert!(
         not_loaded(&state, &launch).await,
         "reading the named member loaded its mob"
+    );
+    let nobody_unloaded = json!(
+        state
+            .members_standing(&launch, &nobody)
+            .await
+            .expect("the named members' standing")
+    );
+    println!(
+        "ROW a name the roster does not hold, loaded and not: {nobody_loaded} {nobody_unloaded}"
+    );
+    assert_eq!(nobody_unloaded.to_string(), nobody_loaded.to_string());
+    assert_eq!(
+        nobody_unloaded,
+        json!({ "standing": "unknown", "members_read": 0 })
     );
 
     load(&state, &launch).await;
@@ -683,6 +706,54 @@ async fn a_named_member_reads_the_same_after_its_mob_was_unloaded_and_loaded_aga
         not_loaded(&state, &helper).await,
         "reading the named member loaded the mob below"
     );
+    destroy_all(&state).await;
+}
+
+/// WHAT THE NAMED MEMBERS' WORD IS FOR A MOB THAT IS NOT SERVED AND NOT
+/// SIMPLY NOT LOADED. A mob of the id exists and its store may not be read
+/// now (its unload or its load is in flight, it is held, quarantined or
+/// was replaced, or the set is not complete): `unknown` with
+/// `sessions_not_readable` and no member read, never idle and never the
+/// set's own word, which would tell the caller the mob's load state. An id
+/// the set holds no mob of keeps the set's word.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_named_members_of_a_mob_whose_store_may_not_be_read_are_unknown() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = on_demand_state(root.path());
+    let (launch, _helper) =
+        planner_owning_a_quiet_helper(&state, "named-states", "named-states-helper").await;
+    let named = [AgentIdentity::from("planner")];
+    for unserved in [
+        crate::HostedMobIdle::Unloading,
+        crate::HostedMobIdle::Held,
+        crate::HostedMobIdle::Quarantined,
+        crate::HostedMobIdle::Loading,
+        crate::HostedMobIdle::Changed,
+        crate::HostedMobIdle::SetIncomplete,
+    ] {
+        let answered = json!(
+            state
+                .unserved_members_standing(&launch, &named, &unserved)
+                .await
+        );
+        println!("ROW the named members, the mob {unserved:?}: {answered}");
+        assert_eq!(
+            answered,
+            json!({
+                "standing": "unknown",
+                "causes": ["sessions_not_readable"],
+                "members_read": 0
+            }),
+            "{unserved:?}"
+        );
+    }
+    let absent = json!(
+        state
+            .unserved_members_standing(&launch, &named, &crate::HostedMobIdle::Absent)
+            .await
+    );
+    println!("ROW the named members, no mob of the id: {absent}");
+    assert_eq!(absent, json!({ "standing": "absent", "members_read": 0 }));
     destroy_all(&state).await;
 }
 

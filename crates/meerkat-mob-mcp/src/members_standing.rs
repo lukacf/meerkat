@@ -71,8 +71,30 @@
 //! and without waiting in between; a session that answered so every time
 //! is one that could not be read.
 //!
-//! A mob that is not served answers the word the set holds for it
-//! (`dormant`, `unloading`, `held`, ...), with no member read.
+//! A MOB THAT IS NOT LOADED answers the same word, from what its store
+//! holds: the stored roster's rows of the named members
+//! ([`MobMcpState::stored_members`], which loads nothing) and, for each,
+//! the read of a member that was not woken since its mob was loaded: a
+//! session this process holds is read live, any other from what the store
+//! holds for it. So a named member reads the same whether its mob is
+//! loaded or not, with these differences, each on the side of `unknown`:
+//!
+//! - a row whose retirement started and has not ended, and a row with no
+//!   session (a placed member, for one), are members nothing here speaks
+//!   for: `sessions_not_readable`, as a loaded mob answers for a member
+//!   whose session no process here holds;
+//! - a member whose restore would fail is known only by loading its mob.
+//!   The stored read counts what its session holds (idle or busy); the
+//!   loaded mob answers `sessions_not_readable` for it. Neither reads
+//!   stored work as idle;
+//! - a mob of the id that exists and whose store may not be read now (its
+//!   unload or load is in flight, it is held or quarantined, the set is
+//!   not complete, the stored roster cannot be read) answers `unknown`
+//!   with `sessions_not_readable` and no member read.
+//!
+//! An id the set holds no mob of, and a mob this state destroyed, answer
+//! the set's word for them, as before. Nothing is loaded and no session is
+//! woken.
 
 use std::collections::BTreeSet;
 
@@ -103,8 +125,9 @@ pub(crate) const MEMBER_STORE_READ_BOUND: std::time::Duration = std::time::Durat
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
 pub struct MembersStandingView {
-    /// `busy`, `idle` or `unknown` for the named members of a served mob;
-    /// for a mob that is not served, the word the set holds for the mob.
+    /// `busy`, `idle` or `unknown` for the named members of a mob, loaded
+    /// or not; for an id the set holds no mob of, or a mob this state
+    /// destroyed, the word the set holds for it.
     pub standing: WireMobStanding,
     /// For `unknown`: why a named member could not be read.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -308,28 +331,32 @@ impl MobMcpState {
         mob_id: &MobId,
         members: &[AgentIdentity],
     ) -> MembersStandingView {
-        // One read of the set: the word of a mob that is not served, or a
-        // clone of the served mob's handle for its roster. It is no lease
-        // and no foreground owner, and is dropped once the roster is read.
-        let handle = {
-            let hosted = self.hosted.read().await;
-            if let Some(unserved) =
-                Self::unserved_mob_idle(&hosted, mob_id, self.hosted.all_mobs_known())
+        // One read of the set: what it holds of a mob that is not served,
+        // or a clone of the served mob's handle for its roster. It is no
+        // lease and no foreground owner, and is dropped once the roster is
+        // read.
+        let served =
             {
-                return MembersStandingView::of_unserved(&unserved);
-            }
-            match hosted.hosted(mob_id) {
-                hosted_set::Hosted::Managed(store) => match store.handle() {
-                    Some(handle) => {
-                        handle
-                            .clone()
-                            .with_command_authority(CommandAuthority::principal(
-                                self.console_principal.clone(),
-                            ))
-                    }
-                    None => return MembersStandingView::of_unserved(&HostedMobIdle::Unloading),
-                },
-                _ => return MembersStandingView::of_unserved(&HostedMobIdle::Changed),
+                let hosted = self.hosted.read().await;
+                match Self::unserved_mob_idle(&hosted, mob_id, self.hosted.all_mobs_known()) {
+                    Some(unserved) => Err(unserved),
+                    None => match hosted.hosted(mob_id) {
+                        hosted_set::Hosted::Managed(store) => match store.handle() {
+                            Some(handle) => Ok(handle.clone().with_command_authority(
+                                CommandAuthority::principal(self.console_principal.clone()),
+                            )),
+                            None => Err(HostedMobIdle::Unloading),
+                        },
+                        _ => Err(HostedMobIdle::Changed),
+                    },
+                }
+            };
+        let handle = match served {
+            Ok(handle) => handle,
+            Err(unserved) => {
+                return self
+                    .unserved_members_standing(mob_id, members, &unserved)
+                    .await;
             }
         };
         let roster = handle.list_all_members().await;
@@ -361,6 +388,64 @@ impl MobMcpState {
                         .await
                 }
                 None => MemberReading::NoSessionHere,
+            });
+        }
+        MembersStandingView::of_readings(&readings)
+    }
+
+    /// The named members' word for a mob that is not served (the module's
+    /// rule for a mob that is not loaded). `unserved` is what the set holds
+    /// of the id.
+    ///
+    /// Only a mob the set holds NOT LOADED is read: its stored roster, and
+    /// for each named row the read of a member that was not woken. Every
+    /// other state in which a mob of the id exists is one whose store may
+    /// not be read now, and answers that no named member could be read. An
+    /// id the set holds no mob of, and a mob this state destroyed, keep the
+    /// set's word.
+    pub(crate) async fn unserved_members_standing(
+        &self,
+        mob_id: &MobId,
+        members: &[AgentIdentity],
+        unserved: &HostedMobIdle,
+    ) -> MembersStandingView {
+        let not_readable =
+            || MembersStandingView::unknown(vec![WireMobUnknownCause::SessionsNotReadable]);
+        match unserved {
+            HostedMobIdle::Absent | HostedMobIdle::Destroyed => {
+                return MembersStandingView::of_unserved(unserved);
+            }
+            HostedMobIdle::Dormant | HostedMobIdle::DormantStopped => {}
+            _ => return not_readable(),
+        }
+        // The stored roster, read without loading the mob. `None` (the
+        // mob's record changed since the set was read) and an error (the
+        // store could not be read, or its journal owes a seat row a start
+        // writes) are both a roster nothing here may speak for.
+        let Ok(Some(rows)) = self.stored_members(mob_id).await else {
+            return not_readable();
+        };
+        let Some(runtime) = self.runtime_adapter.as_ref() else {
+            return MembersStandingView::unknown(vec![WireMobUnknownCause::NoRuntimeAdapter]);
+        };
+        let named: BTreeSet<&AgentIdentity> = members.iter().collect();
+        let store_reads_until = Instant::now() + MEMBER_STORE_READ_BOUND;
+        let mut readings = Vec::new();
+        for row in rows
+            .iter()
+            .filter(|row| named.contains(&row.agent_identity))
+        {
+            readings.push(match (&row.bridge_session_id, row.retirement_started) {
+                // A member of a mob that is not loaded was not woken since
+                // its mob was loaded: read as one, live where this process
+                // still holds its session.
+                (Some(session_id), false) => {
+                    self.member_reading(runtime, session_id, true, store_reads_until)
+                        .await
+                }
+                // A retirement that started and has not ended, or a row
+                // with no session: nothing here says what the member holds.
+                _ => MemberReading::NoSessionHere,
             });
         }
         MembersStandingView::of_readings(&readings)

@@ -15834,6 +15834,79 @@ impl MobMcpState {
         })
     }
 
+    /// Ask this mob's gate whether the caller may read a member's history:
+    /// `ReadHistory`, asked in the actor's own step, as the member's
+    /// transcript page asks it. A mob this state does not hold answers as
+    /// any call on it does. Nothing is read and no member is woken: a
+    /// surface asks this before it looks up anything that belongs to a
+    /// member.
+    pub async fn mob_admit_member_history_read(&self, mob_id: &MobId) -> Result<(), MobError> {
+        self.handle_for(mob_id)
+            .await?
+            .admit_control_scope(ControlScope::ReadHistory)
+            .await
+    }
+
+    /// The sessions this mob's own records hold for `identity`: every
+    /// session a seat or a retirement of that identity names in the mob's
+    /// member lifecycle journal, in journal order, each once. The session a
+    /// member is seated on now is one of them (its seat's row names it), and
+    /// so is the session of an incarnation that was retired since. A member
+    /// bound to no session of its own names none. A mob reset ends the
+    /// list: no member before it is a member after it, so the sessions of
+    /// the members before it are not answered.
+    ///
+    /// The list is the mob's record, never a name a caller supplies: a host
+    /// reads a member's durable job by member only when the job's origin
+    /// session is in it.
+    ///
+    /// `ReadHistory`-gated in the actor's own step, before the journal is
+    /// read, as the member's transcript page is; the journal read then asks
+    /// its own scope (`SubscribeEvents`). A store read after that: no
+    /// member is woken.
+    pub async fn mob_member_recorded_sessions(
+        &self,
+        mob_id: &MobId,
+        identity: &AgentIdentity,
+    ) -> Result<Vec<SessionId>, MobError> {
+        let handle = self.handle_for(mob_id).await?;
+        handle
+            .admit_control_scope(ControlScope::ReadHistory)
+            .await?;
+        let mut sessions: Vec<SessionId> = Vec::new();
+        let mut after = meerkat_mob::MobJournalCursor::START;
+        loop {
+            let page = handle
+                .member_lifecycle_events(after, meerkat_mob::IDENTITY_ENTRY_PAGE_MAX)
+                .await?;
+            for record in &page.records {
+                match &record.event {
+                    meerkat_mob::MemberLifecycleEvent::Spawned {
+                        agent_identity,
+                        session_id: Some(session_id),
+                        ..
+                    }
+                    | meerkat_mob::MemberLifecycleEvent::Retired {
+                        agent_identity,
+                        session_id: Some(session_id),
+                        ..
+                    } if agent_identity == identity => {
+                        if !sessions.contains(session_id) {
+                            sessions.push(session_id.clone());
+                        }
+                    }
+                    meerkat_mob::MemberLifecycleEvent::MobReset { .. } => sessions.clear(),
+                    _ => {}
+                }
+            }
+            if page.next == after {
+                break;
+            }
+            after = page.next;
+        }
+        Ok(sessions)
+    }
+
     /// Force-cancel's HARD sibling (DEC-P6E-8). `Cancel`-gated at
     /// chokepoint (a).
     pub async fn mob_hard_cancel_member(
@@ -38160,6 +38233,138 @@ mod tests {
             }
             other => panic!("expected typed ReadHistory denial, got {other:?}"),
         }
+    }
+
+    /// The sessions a mob's records hold for an identity are its own: the
+    /// session its member is seated on, the same session once (not twice)
+    /// after the member is retired, never another identity's, and none for
+    /// an identity nobody held. The read is gated as the member's
+    /// transcript is: a principal without `ReadHistory` is refused in the
+    /// actor's gate, and one that holds it is still asked the journal's own
+    /// scope.
+    #[tokio::test]
+    async fn the_recorded_sessions_of_a_member_are_its_own_and_gated_as_its_history() {
+        let owner = MobMcpState::new_in_memory();
+        let mob_id = owner
+            .mob_create_definition(explicit_definition("recorded-sessions"))
+            .await
+            .expect("create mob");
+        let mut seated = Vec::new();
+        for name in ["worker-1", "worker-2"] {
+            owner
+                .mob_spawn(
+                    &mob_id,
+                    ProfileName::from("worker"),
+                    AgentIdentity::from(name),
+                    Some(MobRuntimeMode::TurnDriven),
+                    None,
+                    None,
+                )
+                .await
+                .expect("spawn member");
+            let session = owner
+                .mob_member_status(&mob_id, &AgentIdentity::from(name))
+                .await
+                .expect("member status")
+                .to_member_status_result(meerkat_contracts::WireMemberRef::encode(
+                    mob_id.as_str(),
+                    name,
+                ))
+                .expect("member status result")
+                .current_session_id
+                .expect("the member is seated on a session");
+            seated.push(SessionId::parse(&session).expect("session id"));
+        }
+        let recorded = |name: &'static str| {
+            let owner = &owner;
+            let mob_id = &mob_id;
+            async move {
+                owner
+                    .mob_member_recorded_sessions(mob_id, &AgentIdentity::from(name))
+                    .await
+                    .expect("the owner reads the recorded sessions")
+            }
+        };
+        assert_eq!(recorded("worker-1").await, vec![seated[0].clone()]);
+        assert_eq!(recorded("worker-2").await, vec![seated[1].clone()]);
+        assert_eq!(recorded("ghost").await, Vec::<SessionId>::new());
+
+        owner
+            .mob_retire(&mob_id, AgentIdentity::from("worker-1"))
+            .await
+            .expect("retire worker-1");
+        assert_eq!(
+            recorded("worker-1").await,
+            vec![seated[0].clone()],
+            "the retirement's row names the same session: it is held once"
+        );
+        assert_eq!(recorded("worker-2").await, vec![seated[1].clone()]);
+
+        let viewer_id = meerkat_core::auth::PrincipalId::new("viewer").expect("principal id");
+        owner
+            .mob_grant_scopes(
+                &mob_id,
+                viewer_id.clone(),
+                std::collections::BTreeSet::from([ControlScope::List]),
+                None,
+            )
+            .await
+            .expect("owner grants List");
+        let viewer =
+            MobMcpState::new_in_memory_as(MobControlPrincipal::External(viewer_id.clone()));
+        viewer
+            .mob_insert_handle(
+                mob_id.clone(),
+                owner.handle_for(&mob_id).await.expect("owner handle"),
+            )
+            .await;
+        let denied = viewer
+            .mob_member_recorded_sessions(&mob_id, &AgentIdentity::from("worker-2"))
+            .await
+            .expect_err("a principal without ReadHistory does not read the sessions");
+        assert!(
+            matches!(&denied, MobError::ScopeDenied(denial) if denial.required == ControlScope::ReadHistory),
+            "refused for ReadHistory, got {denied:?}"
+        );
+
+        owner
+            .mob_grant_scopes(
+                &mob_id,
+                viewer_id.clone(),
+                std::collections::BTreeSet::from([ControlScope::List, ControlScope::ReadHistory]),
+                None,
+            )
+            .await
+            .expect("owner grants ReadHistory");
+        let denied = viewer
+            .mob_member_recorded_sessions(&mob_id, &AgentIdentity::from("worker-2"))
+            .await
+            .expect_err("the journal read asks its own scope too");
+        assert!(
+            matches!(&denied, MobError::ScopeDenied(denial) if denial.required == ControlScope::SubscribeEvents),
+            "refused for SubscribeEvents, got {denied:?}"
+        );
+
+        owner
+            .mob_grant_scopes(
+                &mob_id,
+                viewer_id,
+                std::collections::BTreeSet::from([
+                    ControlScope::List,
+                    ControlScope::ReadHistory,
+                    ControlScope::SubscribeEvents,
+                ]),
+                None,
+            )
+            .await
+            .expect("owner grants SubscribeEvents");
+        assert_eq!(
+            viewer
+                .mob_member_recorded_sessions(&mob_id, &AgentIdentity::from("worker-2"))
+                .await
+                .expect("a principal that holds both scopes reads the sessions"),
+            vec![seated[1].clone()]
+        );
     }
 
     fn assert_required_scope(error: &MobError, required: ControlScope) {

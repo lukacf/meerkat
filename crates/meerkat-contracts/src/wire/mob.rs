@@ -4499,6 +4499,36 @@ impl WireMemberHistoryPageBody {
     }
 }
 
+/// Request payload for `mob/member_job`: one durable job of one mob member,
+/// read by member.
+///
+/// `member_ref` is the opaque [`WireMemberRef`] of the member (its mob and
+/// its identity) and `job_id` the job's id, as a retirement names it or a
+/// job read returned it. The answer is the result of `jobs/get`. A job is
+/// answered only when the mob's own records hold its origin session as a
+/// session of that member; every other case (an unknown job, a job of
+/// another member or another mob, a member or a mob that does not exist, a
+/// caller the mob does not let read the member's history) is answered
+/// exactly as `jobs/get` answers an unknown job id.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct MobMemberJobParams {
+    pub member_ref: WireMemberRef,
+    pub job_id: String,
+}
+
+impl MobMemberJobParams {
+    /// The request for `job_id` of the member `member_ref` names.
+    pub fn new(member_ref: WireMemberRef, job_id: impl Into<String>) -> Self {
+        Self {
+            member_ref,
+            job_id: job_id.into(),
+        }
+    }
+}
+
 /// Request payload for `mob/member_history`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

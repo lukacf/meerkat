@@ -190,6 +190,7 @@ from .types import (
     MobListResult,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
+    MobMemberJobParams,
     MobMemberLiveChannelParams,
     MobMemberLiveControlParams,
     MobMemberLiveOpenParams,
@@ -1793,6 +1794,14 @@ class RpcRequest(Protocol):
         params: MobMemberHistoryParams,
         /,
     ) -> Awaitable[MobMemberHistoryResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["mob/member_job"],
+        params: MobMemberJobParams,
+        /,
+    ) -> Awaitable[JobsGetResult]: ...
 
     @overload
     def __call__(

@@ -105,6 +105,119 @@ pub async fn handle_get(
     }
 }
 
+/// `mob/member_job`: one durable job of one mob member, read by member.
+///
+/// A member's background shell jobs are recorded under its mob's realm tag,
+/// which `jobs/get` (the host's own realm tag) does not read. This read
+/// takes the realm tag from the mob id, as the host derives it, never from
+/// the caller, and answers a job only when its origin session is one the
+/// mob's own records hold for that member.
+///
+/// Every miss is one answer, the answer `jobs/get` gives an unknown job id:
+/// a job that does not exist, a job of another member or of another mob, a
+/// member or a mob that does not exist, a caller the mob does not let read
+/// the member's history, and a fact that could not be read. None of them
+/// can be told from another by the answer.
+///
+/// The gate is the mob's own, as `mob/member_history` has it: the caller's
+/// `ReadHistory` scope (and the journal read's `SubscribeEvents`). This
+/// read knows no audience that hides a member from some of a host's people.
+/// A host that has one and gives this read a door of its own owes that
+/// check at its door, with the same single miss for a hidden member, and a
+/// row that compares a hidden member with an unknown one value for value.
+#[cfg(feature = "mob")]
+pub async fn handle_member_job(
+    id: Option<RpcId>,
+    params: Option<&RawValue>,
+    state: &Arc<meerkat_mob_mcp::MobMcpState>,
+    runtime: &Arc<SessionRuntime>,
+) -> RpcResponse {
+    let params: meerkat_contracts::MobMemberJobParams = match parse(id.clone(), params) {
+        Ok(params) => params,
+        Err(response) => return response,
+    };
+    let job_id = match job_id(&params.job_id) {
+        Ok(job_id) => job_id,
+        Err(error) => return response_error(id, error),
+    };
+    match member_job(&params.member_ref, &job_id, state, runtime).await {
+        Some(job) => RpcResponse::success(id, JobsGetResult { job }),
+        None => response_error(id, DetachedJobError::NotFound(job_id)),
+    }
+}
+
+/// The job `job_id` when it is a job of the member `member_ref` names, and
+/// nothing in every other case (see [`handle_member_job`]).
+#[cfg(feature = "mob")]
+async fn member_job(
+    member_ref: &meerkat_contracts::WireMemberRef,
+    job_id: &JobId,
+    state: &Arc<meerkat_mob_mcp::MobMcpState>,
+    runtime: &SessionRuntime,
+) -> Option<meerkat_contracts::JobSummary> {
+    let (mob_id, identity) = member_ref.decode().ok()?;
+    let realm_tag = meerkat_core::mob_realm_id(&mob_id).ok()?;
+    let mob_id = meerkat_mob::MobId::from(mob_id);
+    let identity = meerkat_mob::AgentIdentity::from(identity);
+    // The mob's gate first, before any job is looked up: a mob that does
+    // not exist and a caller the mob does not let read a member's history
+    // end here. A refusal is the miss, not a fault, and is not logged as
+    // one.
+    if let Err(error) = state.mob_admit_member_history_read(&mob_id).await {
+        tracing::debug!(
+            job_id = %job_id,
+            error = %error,
+            "a member's job was not answered: the mob's gate refused the read"
+        );
+        return None;
+    }
+    let jobs = runtime.detached_job_service();
+    // Then the job: an id no job of this mob's realm tag holds costs no read
+    // of the mob's journal.
+    let description = match jobs.describe_for_realm(realm_tag.as_str(), job_id).await {
+        Ok(description) => description?,
+        Err(error) => {
+            tracing::warn!(
+                job_id = %job_id,
+                error = %error,
+                "a member's job could not be read; answered as not found"
+            );
+            return None;
+        }
+    };
+    // Then the mob's word on whose session started it.
+    let sessions = match state.mob_member_recorded_sessions(&mob_id, &identity).await {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            tracing::debug!(
+                job_id = %job_id,
+                error = %error,
+                "a member's job was not answered: the mob did not give the member's sessions"
+            );
+            return None;
+        }
+    };
+    let reference = meerkat::JobReference::new(realm_tag.as_str(), job_id.clone()).ok()?;
+    for session_id in &sessions {
+        match jobs
+            .get_authorized_for_session(&reference, session_id)
+            .await
+        {
+            Ok(_) => return Some(meerkat::project_job_description(description)),
+            Err(DetachedJobError::NotFound(_)) => {}
+            Err(error) => {
+                tracing::warn!(
+                    job_id = %job_id,
+                    error = %error,
+                    "a member's job could not be read; answered as not found"
+                );
+                return None;
+            }
+        }
+    }
+    None
+}
+
 pub async fn handle_list(
     id: Option<RpcId>,
     params: Option<&RawValue>,

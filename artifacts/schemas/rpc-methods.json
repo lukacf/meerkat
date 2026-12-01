@@ -1080,6 +1080,12 @@
       "result_type": "MobMemberHistoryResult"
     },
     {
+      "description": "Read one durable job of a mob member by member (the result of jobs/get)",
+      "name": "mob/member_job",
+      "params_type": "MobMemberJobParams",
+      "result_type": "JobsGetResult"
+    },
+    {
       "description": "List tracked member hosts with bind phase and declared capabilities",
       "name": "mob/hosts",
       "params_type": "MobIdParams",

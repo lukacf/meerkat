@@ -1248,6 +1248,12 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
                 "MobMemberHistoryResult",
             ),
             RpcMethodDescriptor::typed(
+                "mob/member_job",
+                "Read one durable job of a mob member by member (the result of jobs/get)",
+                "MobMemberJobParams",
+                "JobsGetResult",
+            ),
+            RpcMethodDescriptor::typed(
                 "mob/hosts",
                 "List tracked member hosts with bind phase and declared capabilities",
                 "MobIdParams",
@@ -2338,6 +2344,11 @@ mod tests {
                 "mob/member_history",
                 Some("MobMemberHistoryParams"),
                 Some("MobMemberHistoryResult"),
+            ),
+            (
+                "mob/member_job",
+                Some("MobMemberJobParams"),
+                Some("JobsGetResult"),
             ),
             ("mob/hosts", Some("MobIdParams"), Some("MobHostsResult")),
             (

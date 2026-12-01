@@ -182,6 +182,7 @@ import type {
   MobListResult,
   MobMemberHistoryParams,
   MobMemberHistoryResult,
+  MobMemberJobParams,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenParams,
@@ -1056,6 +1057,10 @@ export interface RpcMethodContracts {
   "mob/member_history": {
     params: MobMemberHistoryParams;
     result: (MobMemberHistoryResult) & Record<string, unknown>;
+  };
+  "mob/member_job": {
+    params: MobMemberJobParams;
+    result: (JobsGetResult) & Record<string, unknown>;
   };
   "mob/hosts": {
     params: MobIdParams;

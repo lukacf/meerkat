@@ -54,7 +54,7 @@ Key invariants:
 `ModelCapabilities.realtime: bool` is set per model in the curated catalog (`meerkat-models`; the `ModelCapabilities` type lives in `meerkat_core::model_profile`). Capability is catalog data, not prefix inference:
 
 - **OpenAI Realtime**: `gpt-realtime-2` — the model for the ordinary shipped Realtime adapter, with still-image input advertised as `capabilities.image_in == true`.
-- **Public GPT Live**: `gpt-live-1.1` (the default) and `gpt-live-1` also advertise `realtime == true`, but require the host-composed `openai-live` / execution-identity / WebRTC path described in [GPT Live](#gpt-live-public-openai-live-api), not the Realtime WebSocket factory.
+- **Public GPT Live**: `gpt-live-1.1` (the default on main) and `gpt-live-1` (the default in Meerkat 0.9.19) also advertise `realtime == true`, but require the host-composed `openai-live` / execution-identity / WebRTC path described in [GPT Live](#gpt-live-public-openai-live-api), not the Realtime WebSocket factory.
 - **Private experimental GPT Live**: `gpt-live-1-codex` is a separate experimental catalog row on the deprecated `experimental-gpt-live` path, not an ordinary Realtime model.
 - **Gemini**: reserved for future `*-live*` endpoints — no production models today.
 - **Anthropic**: no realtime-capable models today.

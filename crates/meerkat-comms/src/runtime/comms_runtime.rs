@@ -2585,7 +2585,13 @@ impl CommsRuntime {
     /// Set the blob store used to resolve blob-backed image blocks before
     /// transport send. Comms stays byte-oriented; refs never cross the peer
     /// boundary.
+    ///
+    /// It is also the store the agent's send tools read what a message
+    /// attaches from: the media type and the size of an attachment are this
+    /// store's, never the call's.
     pub fn set_blob_store(&mut self, blob_store: Arc<dyn BlobStore>) {
+        self.router
+            .set_attachment_blob_store(Arc::clone(&blob_store));
         self.blob_store = Some(blob_store);
     }
 

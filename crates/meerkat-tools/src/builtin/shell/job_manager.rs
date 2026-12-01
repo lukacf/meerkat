@@ -5801,6 +5801,105 @@ mod durable_tests {
         assert_eq!(told(&registry), 1, "and told once");
     }
 
+    /// Where the job-end wake meets the model call's recovery. A job the
+    /// session's own tool call started holds the starter fact: an end that
+    /// its own attempt observes gives the idle agent a turn of its own. Here
+    /// the job's worker is lost while the process lives, and the first model
+    /// call after the lease end finds it. The recovery states the end as one
+    /// the attempt did not observe, which withdraws the fact before the end
+    /// is applied: the end is told once on the completion feed, for the
+    /// notice of that model call, and it is owed no turn of its own.
+    ///
+    /// The row takes a minute, for the reason of the row above.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lost_job_the_agent_started_is_told_by_the_model_call_and_owes_no_turn_of_its_own() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store.clone());
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+        dispatcher.poll_external_updates().await;
+
+        let manager = dispatcher
+            .shell_job_manager()
+            .expect("the dispatcher's job manager");
+        let started = manager
+            .spawn_job_for_call_in_run_entering(
+                "sleep 90",
+                None,
+                1,
+                "the-agents-own-call",
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("the session tool's own start");
+        let job_id = meerkat_jobs::JobId::new(started.to_string()).expect("domain job id");
+        let operation_id = operation_id_for_job(&started);
+        assert!(
+            registry
+                .starter_job_outstanding()
+                .expect("the registry answers"),
+            "staging: the agent's own start holds the starter fact, and its end is owed a turn"
+        );
+
+        // The worker is lost while the process lives.
+        let attempt = manager
+            .active_attempts
+            .lock()
+            .await
+            .remove(&started)
+            .expect("the manager runs the attempt");
+        attempt._task.abort();
+        let _ = attempt._task.await;
+        let lease_expires_at_ms = job_store
+            .get(&job_id)
+            .await
+            .expect("read")
+            .expect("job")
+            .machine_state
+            .lease_expires_at_ms
+            .expect("the started job holds a lease");
+        tokio::time::sleep(Duration::from_millis(
+            lease_expires_at_ms
+                .saturating_sub(unix_time_ms())
+                .saturating_add(50),
+        ))
+        .await;
+
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            phase_of(&service, &job_id).await,
+            JobPhase::WorkerLost,
+            "the first model call after the lease end finds the job the agent started"
+        );
+        let told = registry
+            .completion_feed_handle()
+            .list_since(0)
+            .entries
+            .iter()
+            .filter(|entry| entry.operation_id == operation_id)
+            .count();
+        assert_eq!(told, 1, "the lost job is told once on the completion feed");
+        assert_eq!(
+            registry
+                .classify_operation_starter_continuation(&operation_id)
+                .expect("classify"),
+            None,
+            "an end the attempt did not observe continues no starter"
+        );
+        assert!(
+            !registry
+                .starter_job_outstanding()
+                .expect("the registry answers"),
+            "the lost job is owed no turn of its own: its fact was withdrawn before the end"
+        );
+    }
+
     #[tokio::test]
     async fn recovery_terminalizes_persisted_cancel_before_checkpoint_resume() {
         let temp = TempDir::new().expect("tempdir");

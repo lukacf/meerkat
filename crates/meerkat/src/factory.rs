@@ -17334,10 +17334,7 @@ mod tests {
             .await;
             assert_eq!(
                 without.tools,
-                vec![
-                    "tool_catalog_load".to_string(),
-                    "tool_catalog_search".to_string()
-                ]
+                with_the_handover_tool(&["tool_catalog_load", "tool_catalog_search"])
             );
             assert_eq!(with.tools, with_host_tool(&without.tools));
             assert_eq!(

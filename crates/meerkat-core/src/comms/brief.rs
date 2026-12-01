@@ -88,11 +88,20 @@ impl<'de> Deserialize<'de> for PeerBriefTopic {
     }
 }
 
-/// The mark that makes a peer message a brief.
+/// The mark that makes a peer message a brief. Build one with
+/// [`PeerBrief::new`]; the type is open so a later release can add a member.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct PeerBrief {
     pub topic: PeerBriefTopic,
+}
+
+impl PeerBrief {
+    /// A brief on `topic`.
+    pub fn new(topic: PeerBriefTopic) -> Self {
+        Self { topic }
+    }
 }
 
 /// What a brief did to the same sender's earlier brief on its topic, as the

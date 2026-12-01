@@ -18,6 +18,13 @@ use std::sync::{
 };
 use uuid::Uuid;
 
+// The attachment types are exported one by one with their first use from
+// another crate: the two the delivery marks name are exported here, the
+// checks and limits stay private until a tool uses them.
+#[allow(dead_code)]
+mod attachment;
+pub use attachment::{PeerAttachment, PeerAttachmentContent};
+
 /// Comms request intent used for all supervisor bridge commands.
 ///
 /// This is auth-exempt at peer ingress so a supervisor can complete the
@@ -2646,11 +2653,16 @@ pub enum SessionCommsIdentityRoot {
     Unresolved(String),
 }
 
+// The brief types are exported with their first use from another crate: the
+// mark and its topic are part of the delivery marks; the cause and the
+// delivery fact stay private until the feature that writes them.
+#[allow(dead_code)]
 mod brief;
-pub use brief::{
-    PEER_BRIEF_TOPIC_MAX_BYTES, PeerBrief, PeerBriefCause, PeerBriefDelivery, PeerBriefTopic,
-    PeerBriefTopicError,
-};
+pub use brief::{PeerBrief, PeerBriefTopic, PeerBriefTopicError};
+mod marks;
+pub use marks::PeerMessageMarks;
+mod marks_delivery;
+pub use marks_delivery::{MarkedSendReceipt, PeerMessageMarksDelivery};
 mod message_member;
 pub use message_member::PeerMessageMember;
 

@@ -1261,6 +1261,7 @@ pub struct PeerIngressQueueClaim {
     candidate: Option<PeerInputCandidate>,
     sender_authentication: PeerIngressSenderAuthentication,
     governed_send_origin: Option<GovernedSendOrigin>,
+    message_marks: crate::comms::PeerMessageMarks,
     lease: Option<Arc<dyn PeerIngressClaimLease>>,
 }
 
@@ -1294,6 +1295,7 @@ impl PeerIngressQueueClaim {
             candidate,
             sender_authentication: PeerIngressSenderAuthentication::Unverified,
             governed_send_origin: None,
+            message_marks: crate::comms::PeerMessageMarks::default(),
             lease: Some(lease),
         }
     }
@@ -1329,6 +1331,21 @@ impl PeerIngressQueueClaim {
     /// without it has none.
     pub fn governed_send_origin(&self) -> Option<&GovernedSendOrigin> {
         self.governed_send_origin.as_ref()
+    }
+
+    /// The same claim with the delivery marks the comms queue took from its
+    /// item's verified envelope.
+    #[doc(hidden)]
+    pub fn with_message_marks(mut self, marks: crate::comms::PeerMessageMarks) -> Self {
+        self.message_marks = marks;
+        self
+    }
+
+    /// The optional delivery marks the item's sender signed with its message
+    /// (see [`crate::comms::PeerMessageMarks`]). A claim built without them,
+    /// and every item that is not a peer message, has none.
+    pub fn message_marks(&self) -> &crate::comms::PeerMessageMarks {
+        &self.message_marks
     }
 
     pub fn claim_id(&self) -> PeerIngressClaimId {

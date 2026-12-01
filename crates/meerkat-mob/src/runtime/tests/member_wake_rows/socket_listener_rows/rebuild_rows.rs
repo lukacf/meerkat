@@ -465,52 +465,58 @@ async fn a_wired_outside_peers_message_to_a_socket_member_a_respawn_rebuilds_is_
     fixture.finish().await;
 }
 
+/// A comms runtime with one bound listener whose accept is held, as a
+/// rebuild builds a socket member's session, and a connection that waits on
+/// that listener with one frame written.
+async fn held_listener() -> (Arc<meerkat_comms::CommsRuntime>, tokio::net::TcpStream) {
+    let mut runtime = meerkat_comms::CommsRuntime::inproc_only(&format!(
+        "rebuilt-listener-{}",
+        Uuid::new_v4().simple()
+    ))
+    .expect("a comms runtime");
+    runtime
+        .set_listen_tcp_for_unstarted_runtime(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("configure the listener");
+    runtime
+        .hold_listener_accept_for_unstarted_runtime()
+        .expect("hold the listener's accept");
+    runtime
+        .start_listeners()
+        .await
+        .expect("the held listener is bound");
+    let address = runtime
+        .bound_tcp_listener_address()
+        .expect("the bound listener's address");
+    let mut waiting = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("a connection to the bound listener waits");
+    // One frame that is no envelope: a listener that serves it closes.
+    waiting
+        .write_all(&[0, 0, 0, 1, 0xff])
+        .await
+        .expect("write to the waiting connection");
+    (Arc::new(runtime), waiting)
+}
+
+/// Wait until the listener closed the connection that waited on it: it
+/// served the one frame (no envelope) or it ended. Nothing was written back.
+async fn served(mut waiting: tokio::net::TcpStream) {
+    let mut written = Vec::new();
+    let _ = tokio::time::timeout(WAIT, waiting.read_to_end(&mut written))
+        .await
+        .expect("the listener closes the connection that waited");
+    assert!(written.is_empty(), "nothing was written back: {written:?}");
+}
+
 /// The guard a rebuild holds over the listeners it took releases them by
 /// name: the held listener serves the connection that waited, the guard
-/// holds nothing afterwards, and it can take another runtime, which its end
-/// then releases.
+/// remembers nothing afterwards, and it can take another runtime, which its
+/// end then releases.
 ///
 /// RED: let the release by name leave the listeners held. The connection
 /// that waited is never served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rebuilds_guard_releases_the_listeners_it_took_by_name() {
-    async fn held_listener() -> (Arc<meerkat_comms::CommsRuntime>, tokio::net::TcpStream) {
-        let mut runtime = meerkat_comms::CommsRuntime::inproc_only(&format!(
-            "rebuilt-listener-{}",
-            Uuid::new_v4().simple()
-        ))
-        .expect("a comms runtime");
-        runtime
-            .set_listen_tcp_for_unstarted_runtime(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
-            .expect("configure the listener");
-        runtime
-            .hold_listener_accept_for_unstarted_runtime()
-            .expect("hold the listener's accept");
-        runtime
-            .start_listeners()
-            .await
-            .expect("the held listener is bound");
-        let address = runtime
-            .bound_tcp_listener_address()
-            .expect("the bound listener's address");
-        let mut waiting = tokio::net::TcpStream::connect(address)
-            .await
-            .expect("a connection to the bound listener waits");
-        // One frame that is no envelope: a listener that serves it closes.
-        waiting
-            .write_all(&[0, 0, 0, 1, 0xff])
-            .await
-            .expect("write to the waiting connection");
-        (Arc::new(runtime), waiting)
-    }
-    async fn served(mut waiting: tokio::net::TcpStream) {
-        let mut written = Vec::new();
-        let _ = tokio::time::timeout(WAIT, waiting.read_to_end(&mut written))
-            .await
-            .expect("the released listener serves the connection that waited");
-        assert!(written.is_empty(), "nothing was written back: {written:?}");
-    }
-
     // The session holds its comms runtime for as long as it lives: only a
     // release, never the end of the runtime, serves the connections below.
     let guard = crate::runtime::builder::RestoredMemberListeners::default();
@@ -524,4 +530,26 @@ async fn a_rebuilds_guard_releases_the_listeners_it_took_by_name() {
     drop(guard);
     served(second_waiting).await;
     drop((first, second));
+}
+
+/// The guard does not keep a session's comms runtime alive. A session that
+/// ends while a rebuild still holds its guard (a spawn's activation that is
+/// parked before its wiring step, a Resume attempt that is still open) drops
+/// its runtime, and the runtime ends its listener: the connection that
+/// waited is closed, and the member's address is free for the session that
+/// is built next. The guard is still there and is released afterwards, to
+/// no effect.
+///
+/// RED: let the guard hold the runtime itself. The ended session's listener
+/// stays bound with its accept held until the guard goes, and the connection
+/// that waited is not closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuilds_guard_does_not_keep_an_ended_sessions_listener_bound() {
+    let guard = crate::runtime::builder::RestoredMemberListeners::default();
+    let (runtime, waiting) = held_listener().await;
+    guard.hold(runtime.clone());
+    // The session ends: it held the only other reference to its runtime.
+    drop(runtime);
+    served(waiting).await;
+    guard.release();
 }

@@ -13477,13 +13477,21 @@ fn member_restore_reapplied<T>(
 ///
 /// The actor's rebuilds use the same guard where the step that restores a
 /// rebuilt member's trust rows is not the one that built its session: an
-/// explicit Resume holds one for its attempt and a registration reload one
-/// for its revival. Each releases it by name ([`Self::release`]) once the
-/// rows are in, and drops it on every other way out.
+/// explicit Resume holds one for its attempt, a registration reload one for
+/// its revival, and a spawn's activation one for the session its spawn
+/// built. Each releases it by name ([`Self::release`]) once the rows are in,
+/// and drops it on every other way out.
+///
+/// The guard does not keep a runtime alive. A session's comms runtime ends
+/// its listeners when the session drops it, and a later session of the same
+/// member binds the same address: a guard that held the runtime itself
+/// would keep a dead session's listener bound until the guard went. It holds
+/// a weak reference, and a runtime that is gone by the release has nothing
+/// left to release.
 #[cfg(feature = "runtime-adapter")]
 #[derive(Default)]
 pub(super) struct RestoredMemberListeners(
-    std::sync::Mutex<Vec<Arc<dyn meerkat_core::agent::CommsRuntime>>>,
+    std::sync::Mutex<Vec<std::sync::Weak<dyn meerkat_core::agent::CommsRuntime>>>,
 );
 
 #[cfg(feature = "runtime-adapter")]
@@ -13495,16 +13503,17 @@ impl RestoredMemberListeners {
         }
     }
 
-    /// Hold `comms` until this guard is released or dropped.
+    /// Remember `comms` until this guard is released or dropped.
     pub(super) fn hold(&self, comms: Arc<dyn meerkat_core::agent::CommsRuntime>) {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(comms);
+            .push(Arc::downgrade(&comms));
     }
 
-    /// Release the listeners of every runtime taken so far. The guard holds
-    /// none of them afterwards and can take others.
+    /// Release the listeners of every runtime taken so far that still
+    /// lives. The guard remembers none of them afterwards and can take
+    /// others.
     pub(super) fn release(&self) {
         let runtimes = std::mem::take(
             &mut *self
@@ -13512,7 +13521,7 @@ impl RestoredMemberListeners {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for comms in runtimes {
+        for comms in runtimes.iter().filter_map(std::sync::Weak::upgrade) {
             comms.release_held_listeners();
         }
     }

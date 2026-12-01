@@ -981,7 +981,7 @@ mod tests {
             None,
             RollbackOrigin::SpawnRollback,
         );
-        let custody = guard
+        let retained = guard
             .rollback_retaining_custody()
             .await
             .expect_err("the rollback does not settle");
@@ -995,10 +995,10 @@ mod tests {
         .expect("the listener of the session the rollback left serves the connection that waited");
         assert!(written.is_empty(), "nothing was written back: {written:?}");
 
-        custody
+        retained
             .retry()
             .await
-            .map_err(|custody| custody.abandon("test retry must settle"))
+            .map_err(|retained| retained.abandon("test retry must settle"))
             .expect("the retry settles the cleanup");
         drop(runtime);
     }

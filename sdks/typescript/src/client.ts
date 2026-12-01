@@ -1960,9 +1960,9 @@ export class MeerkatClient {
    * only if it is that run's; another run's record is never answered in its
    * place. Without it, the answer is the one record the session's stored
    * document holds, and its `run_id` says which run that is: compare it
-   * with the run you mean. A later run that stored nothing is not in that
-   * document, so the record can name an earlier run than the session's
-   * newest.
+   * with the run you mean. A later run that has stored nothing and that
+   * the answering server does not host is not known to the read, so the
+   * record can name an earlier run than the session's newest.
    *
    * `null` means that nothing is on record for the question asked: the run
    * did not declare, or the session holds no record for that run. The

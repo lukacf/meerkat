@@ -249,10 +249,12 @@ whose first turn has not run answers `null`.
   nothing.
 
 The record is the record of one run and is answered while that run is the
-last thing the session's stored transcript holds; anything stored after it
-ends the answer. Two limits: a later run that stored nothing is not in the
-stored document, so the read still answers the earlier run's record, under
-the earlier run's id (and `null` when asked with the later run's id); and
+last thing the session holds: anything stored after it ends the answer, and
+so does a later run that the answering server itself hosts. Two limits: a
+later run that has stored nothing and that the answering server does not
+host (its process ended, or another process hosts it) is not known to the
+read, which then still answers the earlier run's record, under the earlier
+run's id (and `null` when asked with the later run's id); and
 the record shows the session's stored document, not who wrote it. A `record`
 the SDK cannot read (no `run_id`, or a `reason` that is not a string)
 rejects with `MeerkatError` code `INVALID_RESPONSE` and is never returned as

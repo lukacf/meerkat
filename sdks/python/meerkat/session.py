@@ -305,8 +305,9 @@ class Session:
         record the session's stored document holds, and its ``run_id`` says
         which run that is: compare it with the run you mean (a run's id is
         on its ``run_started`` event, ``identity.run_id``). A later run that
-        stored nothing is not in that document, so the record can name an
-        earlier run than the session's newest.
+        has stored nothing and that the answering server does not host is
+        not known to the read, so the record can name an earlier run than
+        the session's newest.
 
         ``None`` means that nothing is on record for the question asked: the
         run did not declare, or the session holds no record for that run.

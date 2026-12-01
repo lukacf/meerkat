@@ -1671,6 +1671,20 @@ meerkat_machine_later_runtime_internal_inputs!(
         PeerMessageInputSettled,
         PeerMarkedInputSessionEnded,
     ],
+    // A failed live-context bootstrap forgoes its reserved history prefix:
+    // the channel's context drain applies it before the rows queued during
+    // the call.
+    LiveExecutionLifecycle => [
+        ForgoLiveContextBootstrap,
+    ],
+    // An agent's declaration that it takes no action: the session's
+    // turn-state handle records it for the running turn, and takes a
+    // resumed run that had declared to its boundary without a model
+    // request.
+    RunExecutionLifecycle => [
+        DeclareNoAction,
+        ResumeDeclaredNoAction,
+    ],
     // The replay a live channel's close started: begun by the close's own
     // task before its first await (`MeerkatMachine::begin_live_close_replay`)
     // and ended by that replay's custody, on every way out.

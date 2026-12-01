@@ -71,6 +71,7 @@ pub mod mcp;
 pub(crate) mod peer_types;
 pub mod router;
 pub mod runtime;
+pub(crate) mod signed_extras;
 
 pub use event_injector::CommsEventInjector;
 #[cfg(not(target_arch = "wasm32"))]

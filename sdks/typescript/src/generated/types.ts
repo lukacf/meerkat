@@ -2192,6 +2192,20 @@ export interface MobInstructionStatusResult {
   next_offset?: number | null;
 }
 
+export interface WireNoActionRecord {
+  reason: string;
+  run_id: string;
+}
+
+export interface SessionNoActionRecordParams {
+  run_id?: string | null;
+  session_id: string;
+}
+
+export interface SessionNoActionRecordResult {
+  record?: WireNoActionRecord | null;
+}
+
 export interface WireCanonicalPart {
   count: number;
   index: number;

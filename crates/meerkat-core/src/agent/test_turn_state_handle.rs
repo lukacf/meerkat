@@ -612,6 +612,10 @@ pub(crate) struct TestTurnStateHandle {
     state: Mutex<KernelState>,
     run_completed_effects: AtomicUsize,
     run_failed_effects: AtomicUsize,
+    /// Whether the handle answers that it records a declaration of no
+    /// action. `false` stands for a host's own authority that has no machine
+    /// field for one.
+    records_no_action: bool,
 }
 
 impl TestTurnStateHandle {
@@ -628,6 +632,16 @@ impl TestTurnStateHandle {
             state: Mutex::new(initial_state),
             run_completed_effects: AtomicUsize::new(0),
             run_failed_effects: AtomicUsize::new(0),
+            records_no_action: true,
+        }
+    }
+
+    /// The handle as an authority that records no declaration of no action:
+    /// it answers the three declaration methods as the trait's defaults do.
+    pub(crate) fn recording_no_declaration() -> Self {
+        Self {
+            records_no_action: false,
+            ..Self::new()
         }
     }
 
@@ -1383,6 +1397,102 @@ impl TurnStateHandle for TestTurnStateHandle {
         })()
         .expect("generated MeerkatMachine turn authority projection should be well formed")
     }
+
+    fn records_no_action(&self) -> bool {
+        self.records_no_action
+    }
+
+    fn declare_no_action(
+        &self,
+        run_id: RunId,
+        reason: crate::no_action::KnownNoActionReason,
+    ) -> Result<(), DslTransitionError> {
+        if !self.records_no_action {
+            return Err(DslTransitionError::guard_rejected(
+                "TestTurnStateHandle::declare_no_action",
+                "this turn-state authority does not record a declaration of no action",
+            ));
+        }
+        self.apply(
+            input(
+                "DeclareNoAction",
+                [
+                    ("run_id", run_id_value(&run_id)),
+                    (
+                        "reason",
+                        enum_value("NoActionReason", no_action_reason_variant(reason)),
+                    ),
+                ],
+            ),
+            "TestTurnStateHandle::declare_no_action",
+        )
+    }
+
+    fn resume_declared_no_action(
+        &self,
+        run_id: RunId,
+        reason: crate::no_action::KnownNoActionReason,
+    ) -> Result<(), DslTransitionError> {
+        if !self.records_no_action {
+            return Err(DslTransitionError::guard_rejected(
+                "TestTurnStateHandle::resume_declared_no_action",
+                "this turn-state authority does not record a declaration of no action",
+            ));
+        }
+        self.apply(
+            input(
+                "ResumeDeclaredNoAction",
+                [
+                    ("run_id", run_id_value(&run_id)),
+                    (
+                        "reason",
+                        enum_value("NoActionReason", no_action_reason_variant(reason)),
+                    ),
+                ],
+            ),
+            "TestTurnStateHandle::resume_declared_no_action",
+        )
+    }
+
+    fn no_action_reason(&self) -> Option<crate::no_action::KnownNoActionReason> {
+        const CONTEXT: &str = "TestTurnStateHandle::no_action_reason";
+        let state = self
+            .state
+            .lock()
+            .expect("generated MeerkatMachine test state mutex poisoned");
+        option_enum_variant(&state, "turn_no_action_reason", "NoActionReason", CONTEXT)
+            .and_then(|name| {
+                name.map(|name| map_no_action_reason_name(&name, CONTEXT))
+                    .transpose()
+            })
+            .expect("generated MeerkatMachine turn authority projection should be well formed")
+    }
+}
+
+/// The generated variant name of a declared no-action reason.
+const fn no_action_reason_variant(reason: crate::no_action::KnownNoActionReason) -> &'static str {
+    match reason {
+        crate::no_action::KnownNoActionReason::NothingToDo => "NothingToDo",
+        crate::no_action::KnownNoActionReason::AlreadyDone => "AlreadyDone",
+        crate::no_action::KnownNoActionReason::NotAddressedToMe => "NotAddressedToMe",
+        crate::no_action::KnownNoActionReason::WaitingOnAnother => "WaitingOnAnother",
+        crate::no_action::KnownNoActionReason::Superseded => "Superseded",
+    }
+}
+
+fn map_no_action_reason_name(
+    name: &str,
+    context: &'static str,
+) -> Result<crate::no_action::KnownNoActionReason, DslTransitionError> {
+    crate::no_action::KnownNoActionReason::ALL
+        .into_iter()
+        .find(|reason| no_action_reason_variant(*reason) == name)
+        .ok_or_else(|| {
+            DslTransitionError::guard_rejected(
+                context,
+                "generated MeerkatMachine turn_no_action_reason is not a known reason",
+            )
+        })
 }
 
 fn map_turn_phase_name(name: &str, context: &'static str) -> Result<TurnPhase, DslTransitionError> {

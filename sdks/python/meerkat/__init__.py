@@ -165,6 +165,7 @@ from .types import (
     WireCompactionRequestOutcome,
     RecallInputResult,
     WireQueuedInputRecall,
+    WireNoActionRecord,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
     MobMemberLiveChannelParams,
@@ -459,6 +460,7 @@ from .reasoning_effort import (
     parse_reasoning_effort_resolution,
     reasoning_effort_refusal,
 )
+from .no_action import NO_ACTION_REASONS, is_known_no_action_reason
 from .errors import (
     WIRE_AUTH_ERROR_DETAILS,
     WIRE_AUTH_ERROR_REASONS,
@@ -707,6 +709,7 @@ __all__ = [
     "WireCompactionRequestOutcome",
     "RecallInputResult",
     "WireQueuedInputRecall",
+    "WireNoActionRecord",
     "MobMemberHistoryParams",
     "MobMemberHistoryResult",
     "MobMemberLiveChannelParams",
@@ -1001,6 +1004,8 @@ __all__ = [
     "parse_reasoning_effort_report",
     "parse_reasoning_effort_resolution",
     "reasoning_effort_refusal",
+    "NO_ACTION_REASONS",
+    "is_known_no_action_reason",
     "BinaryIntegrityError",
     "CapabilityUnavailableError",
     "HostUnavailableError",

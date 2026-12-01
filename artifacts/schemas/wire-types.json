@@ -168056,6 +168056,45 @@
     "title": "SessionInstructionWriteResult",
     "type": "object"
   },
+  "SessionNoActionRecordResult": {
+    "$defs": {
+      "WireNoActionRecord": {
+        "description": "The record a session keeps of a run that ended by declaring no action:\nwhich run, and the reason its agent declared. It is answered while that\nrun is the last thing the session holds.\n\nA later server may add members; a reader ignores a member it does not\nknow.",
+        "properties": {
+          "reason": {
+            "description": "The reason the agent declared. One of `nothing_to_do`,\n`already_done`, `not_addressed_to_me`, `waiting_on_another`,\n`superseded` today. The vocabulary may grow: a reader keeps a word\nit does not know.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run that ended by declaring no action. A record names one run:\ncompare it with the run you ask about, or give that run in the\nrequest.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "reason"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Response payload for `session/no_action_record`.",
+    "properties": {
+      "record": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WireNoActionRecord"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The record, with the run it is about. Always present; `null` when\nnothing is on record: no run declared, something was stored after\nthe declared run (a later run's first committed round included), a\nlater run is running on the server that answers, the stored record\nis not consistent with the session, or the request named another\nrun.\n\nA later run that has stored nothing and that the answering server\ndoes not host (its process ended, or another process hosts it) is\nnot known to the read: the record of the earlier run is then still\nanswered, under the earlier run's id."
+      }
+    },
+    "title": "SessionNoActionRecordResult",
+    "type": "object"
+  },
   "SessionStreamCloseResult": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "Response payload for `session/stream_close`.",
@@ -209152,6 +209191,26 @@
       }
     ],
     "title": "ModelRoutingApprovalPhase"
+  },
+  "WireNoActionRecord": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "The record a session keeps of a run that ended by declaring no action:\nwhich run, and the reason its agent declared. It is answered while that\nrun is the last thing the session holds.\n\nA later server may add members; a reader ignores a member it does not\nknow.",
+    "properties": {
+      "reason": {
+        "description": "The reason the agent declared. One of `nothing_to_do`,\n`already_done`, `not_addressed_to_me`, `waiting_on_another`,\n`superseded` today. The vocabulary may grow: a reader keeps a word\nit does not know.",
+        "type": "string"
+      },
+      "run_id": {
+        "description": "The run that ended by declaring no action. A record names one run:\ncompare it with the run you ask about, or give that run in the\nrequest.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "run_id",
+      "reason"
+    ],
+    "title": "WireNoActionRecord",
+    "type": "object"
   },
   "WireNonPortableResourceKind": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

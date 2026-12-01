@@ -4579,7 +4579,8 @@ fn build_tool_defs_with_profile_support(
             TOOL_MOB_CHECK_MEMBER,
             "Check a member's execution status, output preview, and token usage.\n\n\
              Returns the member's status (active, retiring, broken, completed or unknown), \
-             a preview of its latest output and cumulative token usage, and `standing`: one \
+             `output_preview`, the most recent assistant text in its session, and cumulative \
+             token usage, and `standing`: one \
              word that says where the member stands (finished, running, retiring, broken, \
              no_run_open, run_state_unread or unknown). `note` opens with that word's \
              sentence. finished means its retirement is recorded and it takes no more work; \
@@ -4601,7 +4602,13 @@ fn build_tool_defs_with_profile_support(
              This call is lightweight (reads from local state, no LLM calls). Safe to call \
              frequently, but unnecessary polling wastes your own turns. It never waits for \
              the member's running turn: while the member is mid-turn, progress.run_state is \
-             \"run_open\" and output_preview and tokens_used are from its last completed turn.",
+             \"run_open\" and output_preview and tokens_used are as of its last completed turn.\n\n\
+             WHAT THE PREVIEW IS:\n\
+             output_preview is the most recent assistant text in the member's session, not a \
+             report of how its last turn ended. A turn that declared no action without text \
+             writes none, so an earlier answer stays there. How a run ended is not part of \
+             this status: the session's read (session/no_action_record) answers the record \
+             of a run that ended by declaring no action, with that run's id and its reason.",
             typed_schema::<MemberArgs>(),
         ),
         tool_def(
@@ -5327,7 +5334,7 @@ impl SpawnParentWiring {
 }
 
 const MEMBER_TURN_RUNNING_NOTE: &str = "The member's turn is still running. output_preview \
-     and tokens_used are from its last completed turn.";
+     and tokens_used are as of its last completed turn.";
 
 /// Leads the preview note while the member's turn is open: the running note's
 /// second sentence would contradict a preview that was not observed.

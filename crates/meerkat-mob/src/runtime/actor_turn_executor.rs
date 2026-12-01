@@ -236,13 +236,26 @@ impl FlowTurnExecutor for ActorFlowTurnExecutor {
         // mailbox command round-trip that COMPLETES before any bridge send
         // begins; `dispatch` itself runs on the flow-run task (spawned by
         // `FlowEngine`), never on the actor loop (ADJ-P4-12).
+        // What the machine classifies is an overlay that changes the turn's
+        // tools. The engine's word that the step owes an answer in a form
+        // rides in the same overlay and restricts nothing: it does not make
+        // a step with an autonomous member an overlay step.
+        let overlay_present = turn_tool_overlay.as_ref().is_some_and(|overlay| {
+            overlay.allowed_tools.is_some()
+                || overlay.blocked_tools.is_some()
+                || !overlay.tool_choice_plan.is_empty()
+                || overlay
+                    .dispatch_context
+                    .keys()
+                    .any(|key| key != meerkat_core::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY)
+        });
         let effects = self
             .handle
             .apply_machine_input_effects(mob_dsl::MobMachineInput::ClassifyFlowStepDispatch {
                 run_id: mob_dsl::RunId::from(run_id.to_string()),
                 step_id: mob_dsl::StepId::from(step_id.to_string()),
                 target: mob_dsl::AgentIdentity(target.to_string()),
-                overlay_present: turn_tool_overlay.is_some(),
+                overlay_present,
             })
             .await?;
         let dispatch = effects
@@ -472,15 +485,28 @@ impl ActorFlowTurnExecutor {
             )
         })?;
 
-        // Fail-closed overlay projection (FLAG-P6F-8 / ADJ-P6-12):
-        // flow-lowered overlays always carry an empty dispatch_context, so
-        // this is lossless for flow steps; anything else is a typed error.
+        // Fail-closed overlay projection (FLAG-P6F-8 / ADJ-P6-12): anything
+        // of the dispatch context that would be lost on the wire is a typed
+        // error. One entry is left behind on purpose: the engine's word that
+        // the step owes an answer in a form
+        // (`TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY`). The directive has no
+        // member for it, so the member's host does not get that fact; the
+        // step's output is judged on this side, as it always was.
         let tool_overlay = match turn_tool_overlay {
-            Some(overlay) => Some(overlay.into_public().map_err(|error| {
-                MobError::Internal(format!(
-                    "flow-lowered turn tool overlay failed public projection for '{target}': {error}"
-                ))
-            })?),
+            Some(mut overlay) => {
+                overlay
+                    .dispatch_context
+                    .remove(meerkat_core::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY);
+                if overlay == TurnToolOverlay::default() {
+                    None
+                } else {
+                    Some(overlay.into_public().map_err(|error| {
+                        MobError::Internal(format!(
+                            "flow-lowered turn tool overlay failed public projection for '{target}': {error}"
+                        ))
+                    })?)
+                }
+            }
             None => None,
         };
         let directive = super::bridge_protocol::BridgeTurnDirective {

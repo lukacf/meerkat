@@ -338,8 +338,9 @@ impl CompositeDispatcher {
         )));
 
         // Add utility tools
-        use crate::builtin::utility::{ApplyPatchTool, DateTimeTool, ViewImageTool};
+        use crate::builtin::utility::{ApplyPatchTool, DateTimeTool, NoActionTool, ViewImageTool};
         builtin_tools.push(Arc::new(DateTimeTool::new()));
+        builtin_tools.push(Arc::new(NoActionTool::new()));
         builtin_tools.push(Arc::new(ApplyPatchTool::new(project_root.clone())));
         builtin_tools.push(Arc::new(ViewImageTool::new(project_root.clone())));
 
@@ -448,8 +449,9 @@ impl CompositeDispatcher {
         )));
 
         // Add utility tools
-        use crate::builtin::utility::DateTimeTool;
+        use crate::builtin::utility::{DateTimeTool, NoActionTool};
         builtin_tools.push(Arc::new(DateTimeTool::new()));
+        builtin_tools.push(Arc::new(NoActionTool::new()));
 
         let mut allowed_tools = HashSet::new();
         let resolved_policy = config.resolve();
@@ -860,37 +862,44 @@ impl CompositeDispatcher {
                 BuiltinToolError::EntryRefused(error) => *error,
             })?;
         let async_ops = tool.async_ops_for_output(&output);
-        match output {
+        let no_action = tool.no_action_declaration_for_output(&output);
+        let outcome = match output {
             ToolOutput::Json(value) => {
                 let content = json_output_blocks(call.name, &value)?;
-                Ok(ToolDispatchOutcome::new(
+                ToolDispatchOutcome::new(
                     ToolResult::with_blocks(call.id.to_string(), content, false),
                     async_ops,
                     vec![],
-                ))
+                )
             }
             ToolOutput::JsonWithEffects {
                 value,
                 session_effects,
             } => {
                 let content = json_output_blocks(call.name, &value)?;
-                Ok(ToolDispatchOutcome::new(
+                ToolDispatchOutcome::new(
                     ToolResult::with_blocks(call.id.to_string(), content, false),
                     async_ops,
                     session_effects,
-                ))
+                )
             }
-            ToolOutput::Blocks(blocks) => Ok(ToolDispatchOutcome::new(
+            ToolOutput::Blocks(blocks) => ToolDispatchOutcome::new(
                 ToolResult::with_blocks(call.id.to_string(), blocks, false),
                 async_ops,
                 vec![],
-            )),
-            ToolOutput::JsonRenderedAsText { text, .. } => Ok(ToolDispatchOutcome::new(
+            ),
+            ToolOutput::JsonRenderedAsText { text, .. } => ToolDispatchOutcome::new(
                 ToolResult::with_blocks(call.id.to_string(), ContentBlock::text_vec(text), false),
                 async_ops,
                 vec![],
-            )),
-        }
+            ),
+        };
+        // A declaration of no action rides typed on the outcome, beside the
+        // tool's answer: the turn's owner records it or refuses it.
+        Ok(match no_action {
+            Some(reason) => outcome.with_no_action_declaration(reason),
+            None => outcome,
+        })
     }
 
     /// Return the shared shell job manager when shell tools are enabled.

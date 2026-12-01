@@ -5084,6 +5084,21 @@ pub trait CommsRuntime: Send + Sync {
         None
     }
 
+    /// Let listeners that were bound with their accept held begin to accept.
+    ///
+    /// A host that restores a session's trust rows after the session is built
+    /// asks the build to hold the accept of the session's comms listeners
+    /// ([`crate::SessionRuntimeBindings::request_peer_listener_hold`]): the
+    /// listeners are bound, so the address is the session's, and a connection
+    /// made meanwhile waits in the listener's queue. The host calls this once
+    /// the rows are in, and the waiting connections are served. An envelope
+    /// served before that would be judged against an empty trust store and
+    /// dropped, though its sender is trusted a moment later.
+    ///
+    /// Calling it again does nothing, and so does calling it on a runtime
+    /// whose listeners were never held or that has none: the default.
+    fn release_held_listeners(&self) {}
+
     /// Register a peer for admission-only trust without listing it in the
     /// directory.
     ///
@@ -5873,6 +5888,11 @@ where
     /// The staged round a resumed run takes over at its first model
     /// boundary, set by [`Agent::resume_run`] and consumed there.
     pub(crate) pending_resumed_round: Option<state::ResumedToolRound>,
+    /// The declaration of no action a resumed run's cursor carried from the
+    /// commit after its last round's tools, set when the run's cursor is
+    /// restored and consumed before the run's first model boundary: the run
+    /// ends as declared there. Run-local.
+    pub(crate) pending_resumed_no_action: Option<crate::no_action::KnownNoActionReason>,
     pub(crate) tool_application_observations:
         crate::tool_application::ToolApplicationInvocationOwner,
     /// Rows `[0, floor)` are committed in the durable store exactly as they
@@ -6087,6 +6107,11 @@ where
     /// the choice for the run's `k`-th provider call, `Auto` once exhausted.
     /// Set and cleared with the overlay, so it is run-local by construction.
     pub(crate) turn_tool_choice_plan: Vec<crate::lifecycle::run_primitive::ToolChoice>,
+    /// Whether the host that started the current turn said it owes an
+    /// answer in a required form
+    /// ([`crate::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY`]). Lives
+    /// with the turn's overlay: set with it, cleared with it.
+    pub(crate) turn_output_form_required: bool,
     /// Typed tool-execution policy (per-call timeouts + concurrency bound)
     /// applied to the normal LLM-driven tool dispatch loop. Populated by the
     /// composition seam via `AgentBuilder::with_tools_config`; defaults to

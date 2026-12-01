@@ -750,17 +750,17 @@ AuditStart ==
                                   ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
                                   audit_enabled, AuditCarried(continuity),
                                   audit_row_epoch, audit_ledger_epoch,
-                                  audit_row_names_binding, 0, FALSE)
+                                  audit_row_names_binding, 0)
                 \/ TurnStartAfterIncompleteEnd(revision, projected, audit_item_revision, offered,
                                                ObsClaimedAt, ObsLease, audit_clock,
                                                ObsHeldElsewhere, audit_enabled,
                                                AuditCarried(continuity), audit_row_epoch,
-                                               audit_ledger_epoch, audit_row_names_binding, 0, FALSE)
+                                               audit_ledger_epoch, audit_row_names_binding, 0)
                 \/ TurnStartWhileTheMarkerStands(revision, projected, audit_item_revision, offered,
                                                  ObsClaimedAt, ObsLease, audit_clock,
                                                  ObsHeldElsewhere, audit_enabled,
                                                  AuditCarried(continuity), audit_row_epoch,
-                                                 audit_ledger_epoch, audit_row_names_binding, 0, FALSE)
+                                                 audit_ledger_epoch, audit_row_names_binding, 0)
              /\ audit_offered' = offered
              /\ audit_projected' = projected
              /\ audit_start_continuity' = continuity
@@ -1383,17 +1383,17 @@ AuditSomeStartEnabledWith(continuity) ==
       \/ ENABLED TurnStartFirst(revision, audit_item_revision, audit_item_revision, offered,
                                 ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
                                 audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch,
-                                audit_row_names_binding, 0, FALSE)
+                                audit_row_names_binding, 0)
       \/ ENABLED TurnStartAfterIncompleteEnd(revision, audit_item_revision, audit_item_revision,
                                              offered, ObsClaimedAt, ObsLease, audit_clock,
                                              ObsHeldElsewhere, audit_enabled,
                                              AuditCarried(continuity), audit_row_epoch,
-                                             audit_ledger_epoch, audit_row_names_binding, 0, FALSE)
+                                             audit_ledger_epoch, audit_row_names_binding, 0)
       \/ ENABLED TurnStartWhileTheMarkerStands(revision, audit_item_revision, audit_item_revision,
                                                offered, ObsClaimedAt, ObsLease, audit_clock,
                                                ObsHeldElsewhere, audit_enabled,
                                                AuditCarried(continuity), audit_row_epoch,
-                                               audit_ledger_epoch, audit_row_names_binding, 0, FALSE)
+                                               audit_ledger_epoch, audit_row_names_binding, 0)
 
 \* The attempt classification. The audit hands its arms an attempt count, the
 \* store's observation whether the target offered is the recorded one, the
@@ -1469,67 +1469,61 @@ AuditStartEnabledUnder(offered) ==
     \/ ENABLED TurnStartFirst(revision, audit_item_revision, audit_item_revision, offered,
                               ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
                               audit_enabled, TRUE, audit_row_epoch, audit_ledger_epoch,
-                              audit_row_names_binding, 0, FALSE)
+                              audit_row_names_binding, 0)
     \/ ENABLED TurnStartAfterIncompleteEnd(revision, audit_item_revision, audit_item_revision,
                                            offered, ObsClaimedAt, ObsLease, audit_clock,
                                            ObsHeldElsewhere, audit_enabled, TRUE,
                                            audit_row_epoch, audit_ledger_epoch,
-                                           audit_row_names_binding, 0, FALSE)
+                                           audit_row_names_binding, 0)
     \/ ENABLED TurnStartWhileTheMarkerStands(revision, audit_item_revision, audit_item_revision,
                                              offered, ObsClaimedAt, ObsLease, audit_clock,
                                              ObsHeldElsewhere, audit_enabled, TRUE,
                                              audit_row_epoch, audit_ledger_epoch,
-                                             audit_row_names_binding, 0, FALSE)
+                                             audit_row_names_binding, 0)
 AuditNoStartEnabled == \A offered \in AuditOfferedCounts : ~AuditStartEnabledUnder(offered)
 
 \* THE EXCHANGE LIMIT. Members that pursue one item answer each other's
-\* named writes: each write of one owes the other a turn. The store keeps
-\* two observations beside the record and hands them to a start, raw: how
-\* many turns were started for the binding, one after the other, that were
-\* each owed by a write naming another pursuer of the item, and whether the
-\* turn owed now is owed by such a write. Neither is state of the machine,
-\* which only refuses the start at the limit. The audit holds no variable
-\* for them. Every start it makes (AuditStart) and every start it reads
-\* elsewhere is one outside an exchange (count 0, not owed by a pursuer),
-\* which the guard never refuses: the space is the one it was. What the
-\* guard does is read here, in every state, with ENABLED over the three
-\* start arms at the item's revision under the carried reading.
+\* named writes, and a turn started for a write that was itself made inside
+\* a turn is one link further down a chain. The store keeps the depth
+\* beside the record and hands a start the depth it would have, raw: 1 for
+\* a turn owed by a pursuer's write made outside any turn, one more than
+\* the writing turn's own depth for a turn owed by a pursuer's write made
+\* inside its turn, 0 for a turn no pursuer's write owes. It is no state of
+\* the machine, which only refuses the start past the limit. The audit
+\* holds no variable for it. Every start it makes (AuditStart) and every
+\* start it reads elsewhere is one that stands in no chain (depth 0), which
+\* the guard never refuses: the space is the one it was. What the guard
+\* does is read here, in every state, with ENABLED over the three start
+\* arms at the item's revision under the carried reading.
 AuditExchangeLimit == 4
 
-\* A start under `offered` is enabled now for a record whose exchange
-\* count is `exchange` and whose owed turn is, or is not, owed by a named
-\* co-pursuer's write.
-AuditStartEnabledInExchange(offered, exchange, by_a_pursuer) ==
+\* A start under `offered` is enabled now at the depth `depth` of a chain.
+AuditStartEnabledAtDepth(offered, depth) ==
     \/ ENABLED TurnStartFirst(revision, audit_item_revision, audit_item_revision, offered,
                               ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
                               audit_enabled, TRUE, audit_row_epoch, audit_ledger_epoch,
-                              audit_row_names_binding, exchange, by_a_pursuer)
+                              audit_row_names_binding, depth)
     \/ ENABLED TurnStartAfterIncompleteEnd(revision, audit_item_revision, audit_item_revision, offered,
                                            ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
                                            audit_enabled, TRUE, audit_row_epoch, audit_ledger_epoch,
-                                           audit_row_names_binding, exchange, by_a_pursuer)
+                                           audit_row_names_binding, depth)
     \/ ENABLED TurnStartWhileTheMarkerStands(revision, audit_item_revision, audit_item_revision, offered,
                                              ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
                                              audit_enabled, TRUE, audit_row_epoch, audit_ledger_epoch,
-                                             audit_row_names_binding, exchange, by_a_pursuer)
+                                             audit_row_names_binding, depth)
 
-\* At the limit and past it, no arm takes the start of a turn that a named
-\* co-pursuer's write owes, whatever else holds.
-AuditNoStartAtTheExchangeLimit ==
+\* Past the limit no arm takes the start, whatever else holds.
+AuditNoStartPastTheExchangeLimit ==
     \A offered \in AuditOfferedCounts :
-      \A exchange \in {AuditExchangeLimit, AuditExchangeLimit + 1} :
-        ~AuditStartEnabledInExchange(offered, exchange, TRUE)
+      \A depth \in {AuditExchangeLimit + 1, AuditExchangeLimit + 2} :
+        ~AuditStartEnabledAtDepth(offered, depth)
 
-\* The guard refuses nothing else: wherever a start outside an exchange is
-\* enabled, the same start is enabled for the last count below the limit
-\* in an exchange, and at the limit and past it for a turn that no
-\* co-pursuer's write owes.
+\* The guard refuses nothing else: wherever a start that stands in no chain
+\* is enabled, the same start is enabled at every depth up to the limit.
 AuditTheExchangeGuardRefusesNothingElse ==
     \A offered \in AuditOfferedCounts :
-      AuditStartEnabledInExchange(offered, 0, FALSE) =>
-        /\ AuditStartEnabledInExchange(offered, AuditExchangeLimit - 1, TRUE)
-        /\ AuditStartEnabledInExchange(offered, AuditExchangeLimit, FALSE)
-        /\ AuditStartEnabledInExchange(offered, AuditExchangeLimit + 1, FALSE)
+      AuditStartEnabledAtDepth(offered, 0) =>
+        \A depth \in 1..AuditExchangeLimit : AuditStartEnabledAtDepth(offered, depth)
 
 \* A completion of the started revision offered under `offered` is enabled
 \* now, by whichever of the four completion arms of an Active binding
@@ -2712,27 +2706,14 @@ NotAuditWitnessAcknowledgmentOfAnEndTheRecordMovedOnFrom ==
 NotAuditWitnessEndedStartIsNeverHandedOverAgain ==
     ~AuditWitnessEndedStartIsNeverHandedOverAgain
 NotAuditWitnessMarkWhileStartedKeepsTheStart == ~AuditWitnessMarkWhileStartedKeepsTheStart
-\* The last start of an exchange below the limit is made: an owed turn of
-\* an Active binding, owed by a named co-pursuer's write, with one start
-\* fewer than the limit counted, is enabled, and the next is not.
-AuditWitnessLastExchangeStartBelowTheLimit ==
+\* The last link of a chain starts: an owed turn of an Active binding is
+\* enabled at the limit's depth, and not one link further.
+AuditWitnessLastLinkOfAChainStarts ==
     /\ phase = "Active"
     /\ AuditOwed
     /\ \E offered \in AuditOfferedCounts :
-         /\ AuditStartEnabledInExchange(offered, AuditExchangeLimit - 1, TRUE)
-         /\ ~AuditStartEnabledInExchange(offered, AuditExchangeLimit, TRUE)
+         /\ AuditStartEnabledAtDepth(offered, AuditExchangeLimit)
+         /\ ~AuditStartEnabledAtDepth(offered, AuditExchangeLimit + 1)
 
-\* At the limit a turn that no co-pursuer's write owes starts all the same,
-\* where the turn of an exchange does not.
-AuditWitnessStartAtTheLimitOutsideAnExchange ==
-    /\ phase = "Active"
-    /\ AuditOwed
-    /\ \E offered \in AuditOfferedCounts :
-         /\ AuditStartEnabledInExchange(offered, AuditExchangeLimit, FALSE)
-         /\ ~AuditStartEnabledInExchange(offered, AuditExchangeLimit, TRUE)
-
-NotAuditWitnessLastExchangeStartBelowTheLimit ==
-    ~AuditWitnessLastExchangeStartBelowTheLimit
-NotAuditWitnessStartAtTheLimitOutsideAnExchange ==
-    ~AuditWitnessStartAtTheLimitOutsideAnExchange
+NotAuditWitnessLastLinkOfAChainStarts == ~AuditWitnessLastLinkOfAChainStarts
 ====

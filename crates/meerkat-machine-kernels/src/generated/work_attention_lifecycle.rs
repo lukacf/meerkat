@@ -888,8 +888,7 @@ pub mod inputs {
         pub record_epoch: u64,
         pub ledger_epoch: u64,
         pub record_names_binding: bool,
-        pub exchange_starts: u64,
-        pub exchange_owed_by_a_pursuer: bool,
+        pub exchange_depth: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecordAttentionTurnCompleted {

@@ -289,19 +289,21 @@ that binds a member by a session the host cannot tie to that member gets one
 attention turn for each of that member's own writes: bind the member by its
 key, or install the resolver (`WorkGraphService::with_attention_realm_resolver`).
 
-Holders of live (active or paused) bindings of one item each owe the other
-a turn for every named write. The store counts, for each binding, the turn
-starts made one after the other that were each owed by a write naming
-another such holder. Once that count is at the limit the next start is not
-made: the turn stays owed and the caller is told the count and the limit.
-The count is set back by an ordinary write of the item by a named writer
-that holds no live binding of it (another member, or the host's operator)
-and by a turn of the binding during which nobody wrote the item. A start
-that is withdrawn keeps what it added. Writes that name nobody are never
-counted. The limit is four turns in this version; it is a limit of the
-implementation and may change. A member bound by a session the host cannot
-tie to it writes as a named writer that holds no binding: its writes set
-the count back, so an exchange it takes part in is not held.
+Holders of live (active or paused) bindings of one item that have a ledger
+record owe each other a turn for every named write. The store keeps, for
+each record, the depth of its standing start in a chain of such turns and
+the depth its owed turn would start at. The latest marked write of the
+item decides the second: one more than the writing turn's depth for a
+holder's write made while its own start stands, 1 for a holder's write
+made outside any turn, 0 for a write by a named writer that holds no live
+binding of the item and for a write that names nobody. A start past the
+limit is not made: the turn stays owed and the caller is told the depth
+and the limit. The limit is four links in this version; it is a limit of
+the implementation and may change. A start that is withdrawn, or whose run
+staged nothing, gives its depth back to the turn that is owed again; a
+reconciliation leaves nothing owed by a chain. A member bound by a session
+the host cannot tie to it writes as a named writer that holds no binding,
+so no chain is counted through it.
 
 ## Flow Execution Bindings
 

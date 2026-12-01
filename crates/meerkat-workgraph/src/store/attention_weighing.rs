@@ -120,9 +120,9 @@ type WeighingRefusal = attention_dsl::WorkAttentionLifecycleMachineTransitionErr
 /// A row written before a later member existed reads it as zero; a build
 /// that does not know a member reads a row that carries it as unreadable,
 /// which is closed for that binding and never "no record". The last three
-/// members are each written only when not at rest (zero, or false), so a
-/// record that holds none of a turn's own writes and no exchange is stored
-/// in the form a build without those members reads.
+/// members are each written only when not zero, so a record that holds
+/// none of a turn's own writes and stands in no exchange is stored in the
+/// form a build without those members reads.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AttentionWeighing {
@@ -180,32 +180,35 @@ pub(crate) struct AttentionWeighing {
     pub(crate) own_writes_through_item_revision: u64,
     /// THE EXCHANGE, two members the store keeps beside the machine's ten.
     /// They are no state of the machine: the store observes them inside the
-    /// transactions it already makes and hands them to the machine with a
-    /// start, raw, and the machine refuses the start at the limit.
+    /// transactions it already makes and hands the machine, with a start,
+    /// the depth that start would have, raw; the machine refuses the start
+    /// past the limit.
     ///
-    /// How many turns were started for this binding, one after the other,
-    /// that were each owed by a write whose mark names another member that
-    /// pursues the same item. A named writer that does not pursue the item
-    /// sets it back to 0 with its ordinary write, and so does a turn of
-    /// the binding that leaves the item as it found it. A start that is
-    /// withdrawn keeps what it added. Written only when it is not 0.
+    /// Members that pursue one item answer each other's named writes, and
+    /// a turn started for a write that was itself made inside a turn is
+    /// one link further down a chain. The depth of a start is its place in
+    /// such a chain: 1 for a turn owed by a pursuer's write made outside
+    /// any turn, one more than the writing turn's own depth for a turn
+    /// owed by a pursuer's write made inside its turn, and 0 for a turn no
+    /// pursuer's write owes.
+    ///
+    /// The depth of the start that stands for this record; 0 while no
+    /// start stands (every end of a start sets it back). A write of the
+    /// binding's own target while it is not 0, or while a start of depth 0
+    /// stands, is a write made inside that turn. Written only when not 0.
     #[serde(default, skip_serializing_if = "is_zero")]
-    pub(crate) exchange_starts: u64,
-    /// The turn the record owes now is owed by a write whose mark names
-    /// another member that pursues the same item. Raised by such a write,
-    /// lowered by the start made for it and by the write of a named writer
-    /// that does not pursue the item. A write that names nobody raises and
-    /// lowers nothing. Written only when it stands.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub(crate) exchange_owed_by_a_pursuer: bool,
+    pub(crate) exchange_depth: u64,
+    /// The depth the turn owed now would start at: what the latest marked
+    /// write of the item said of it. A pursuer's write says one more than
+    /// the depth of its own standing start (so 1 outside any turn); every
+    /// other marked write, named or not, says 0. A start takes it and
+    /// leaves 0. Written only when not 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) exchange_owed_depth: u64,
 }
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 /// Who made a write, by name: a member's owner key, or the host operator's
@@ -764,9 +767,10 @@ pub(crate) enum AttentionTurnStartDecision {
     /// passed.
     Refused { refusal: WeighingRefusal },
     /// A turn is owed and it is not started now, for a cause the record
-    /// itself carries: the record stays owed as it is, nothing was written,
-    /// and the cause says what ends the wait. It is not `UpToDate`: there
-    /// a turn is not owed.
+    /// itself carries: the record stays owed as it is, no start is
+    /// written (a claim the same decision bound the record to stays
+    /// bound), and the cause says what ends the wait. It is not
+    /// `UpToDate`: there a turn is not owed.
     NotStarted { cause: AttentionTurnNotStartedCause },
 }
 
@@ -774,19 +778,22 @@ pub(crate) enum AttentionTurnStartDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub(crate) enum AttentionTurnNotStartedCause {
-    /// Members that pursue one item answered each other's named writes:
-    /// `starts` turns, each owed by such a write, were started for this
-    /// binding one after the other, which is the `limit`. The next is not
-    /// started. An ordinary write of the item by a named writer that does
-    /// not pursue it (a member with no live binding of the item, or the
-    /// host's operator) sets the count back, and the owed turn then starts.
+    /// Members that pursue one item answered each other's named writes,
+    /// each inside the turn the write before it had owed: the turn owed
+    /// now would be link `starts` of that chain, past the `limit`. It is
+    /// not started. The next marked write of the item that is not a
+    /// pursuer's write made inside its own turn (a pursuer writing outside
+    /// any turn, a named writer that does not pursue the item, a write
+    /// that names nobody) owes a turn that starts.
     ExchangeLimit { starts: u64, limit: u64 },
 }
 
 /// The limit of an exchange, as the cause of a start that was not made
-/// states it. The machine's start arms hold the limit and refuse at it;
-/// this value decides nothing and is pinned to theirs by a row. It is a
-/// limit of this implementation and no part of a contract.
+/// states it: the longest chain of turns, each started for a pursuer's
+/// write made inside the turn before it. The machine's start arms hold
+/// the limit and refuse past it; this value decides nothing and is pinned
+/// to theirs by a row. It is a limit of this implementation and no part
+/// of a contract.
 pub(crate) const ATTENTION_EXCHANGE_START_LIMIT: u64 = 4;
 
 /// What a start is offered under: the binding revision and the item revision
@@ -1351,10 +1358,20 @@ fn apply_weighing(
             started_over_item_revision: next.started_over_item_revision,
             own_writes_through_item_revision: next.own_writes_through_item_revision,
             // The two members of the exchange are no state of the machine:
-            // every input leaves them as the store handed them in, and the
-            // store alone moves them, where it says so.
-            exchange_starts: weighing.exchange_starts,
-            exchange_owed_by_a_pursuer: weighing.exchange_owed_by_a_pursuer,
+            // the store alone moves them, where it says so. One rule is
+            // kept here for every act: the depth of a start is kept only
+            // while that start stands, on the machine's own word of the
+            // record's next value. A record that is anything but
+            // "started" after an act has no standing start, and a write
+            // of its member is then a write made outside any turn.
+            exchange_depth: if next.weighing_record
+                == attention_dsl::AttentionWeighingRecord::Started
+            {
+                weighing.exchange_depth
+            } else {
+                0
+            },
+            exchange_owed_depth: weighing.exchange_owed_depth,
         },
         transition,
     ))
@@ -1399,9 +1416,11 @@ fn classify_input(
 /// ledger can make, since it reads the binding with the mark. A target
 /// whose key cannot be read is taken as the writer, which leaves the
 /// record closed. Every named writer that is not the binding's target is
-/// another for its record, whatever else it holds of the item: nothing
-/// asks who pursues, for a mark sent by its own call and for the mark of
-/// an item write alike (`mark_in_item_write_transaction`).
+/// another for its record, whatever else it holds of the item: whether a
+/// mark is taken never depends on who pursues, for a mark sent by its own
+/// call and for the mark of an item write alike
+/// (`mark_in_item_write_transaction`; who pursues decides only the depth
+/// of the exchange an item write observes, `ExchangeWrite`).
 fn writer_is_the_bindings_target(binding: &WorkAttentionBinding, writer: &AttentionWriter) -> bool {
     target_is_the_writer(binding.target.owner_key(), writer).unwrap_or(true)
 }
@@ -1478,13 +1497,13 @@ fn bind_input(scene: &WeighingScene) -> attention_dsl::WorkAttentionLifecycleInp
     }
 }
 
-/// The start, as the machine is asked for it. `weighing` is the record the
-/// start is made over: its two members of the exchange are handed to the
-/// machine as the store keeps them, raw, and the machine alone compares
-/// the count with its limit.
+/// The start, as the machine is asked for it. `exchange_depth` is the
+/// depth this start would have in a chain of turns that answer each
+/// other's writes: the store's observation, handed to the machine raw.
+/// The machine alone compares it with its limit.
 fn start_input(
     scene: &WeighingScene,
-    weighing: AttentionWeighing,
+    exchange_depth: u64,
     offer: &AttentionTurnStartOffer,
 ) -> attention_dsl::WorkAttentionLifecycleInput {
     attention_dsl::WorkAttentionLifecycleInput::RecordAttentionTurnStart {
@@ -1501,8 +1520,7 @@ fn start_input(
         record_epoch: scene.evidence.record_epoch,
         ledger_epoch: scene.evidence.ledger_epoch,
         record_names_binding: scene.evidence.record_names_binding,
-        exchange_starts: weighing.exchange_starts,
-        exchange_owed_by_a_pursuer: weighing.exchange_owed_by_a_pursuer,
+        exchange_depth,
     }
 }
 
@@ -1667,14 +1685,17 @@ fn mark_in(
 /// not recover into the machine. Whether a mark is owed is then not known,
 /// and the write is not made.
 ///
-/// The exchange: where the machine took the mark, the record's two
-/// members of the exchange follow `write.exchange`, what the write is to
-/// the item's pursuers (`ExchangeWrite`), also where the arm left the
-/// record itself as it was. Where the machine has no arm for the mark,
-/// nothing is raised: no turn is owed for this write by a mark. A named
-/// other's write still sets the count back there, unless the binding
-/// ended, so that a hold is lifted for a paused binding too; the row is
-/// then written with nothing else of it changed, its epoch included.
+/// The exchange: the record's two members of the exchange follow
+/// `write.exchange`, the store's observation of what the write is to the
+/// item's pursuers (`ExchangeWrite`). Where the machine took the mark,
+/// also where the arm left the record itself as it was, the turn the
+/// record owes is owed by the latest marked write, and that write says
+/// at what depth. Where the machine has no arm for the mark (a paused
+/// binding's record that stands at a revision, say) the write never
+/// deepens what the record owes and can only release it, unless the
+/// binding ended: the row is then written with nothing else of it
+/// changed, its epoch included. The observation is no mark and gives
+/// nobody a turn.
 fn mark_row_for_item_write(
     binding: &WorkAttentionBinding,
     item: &WorkItem,
@@ -1705,12 +1726,12 @@ fn mark_row_for_item_write(
                 ?refusal,
                 "the machine has no arm for the mark of an item write; the write stands and the record is left"
             );
-            let set_back = exchange.on_a_record_that_takes_no_mark(row.weighing);
-            if binding.status.is_terminal() || set_back == row.weighing {
+            let observed = exchange.on_a_record_that_takes_no_mark(row.weighing);
+            if binding.status.is_terminal() || observed == row.weighing {
                 return Ok(None);
             }
             return Ok(Some(AttentionLedgerRow {
-                weighing: set_back,
+                weighing: observed,
                 row_revision: row.row_revision + 1,
                 ..row.clone()
             }));
@@ -1826,12 +1847,12 @@ fn moved_row_for_own_write(
 /// ledger. The second value is the record to write, when the decision
 /// changed it.
 ///
-/// The exchange: a start made for a turn that a named co-pursuer's write
-/// owes adds one to the record's count of such starts and answers that
-/// write; every other start counts nothing. At the limit the machine
-/// refuses the start of such a turn, and the answer is `NotStarted` with
-/// the count and the limit: nothing is written and the record stays owed
-/// as it is. A turn that no co-pursuer's write owes starts at any count.
+/// The exchange: the start is asked at the depth the owed turn has in a
+/// chain of turns that answer each other's writes (`exchange_owed_depth`,
+/// 0 when no pursuer's write owes it). A committed start stands at that
+/// depth and leaves nothing owed by a chain. Past the limit the machine
+/// refuses the start, and the answer is `NotStarted` with the depth and
+/// the limit: no start is written and the record stays owed as it is.
 fn decide_in(
     scene: &WeighingScene,
     offer: &AttentionTurnStartOffer,
@@ -1852,15 +1873,14 @@ fn decide_in(
     }
     let decision = match verdict {
         attention_dsl::AttentionWeighingVerdict::Owed => {
-            match apply_weighing(binding, weighing, start_input(scene, weighing, offer)) {
+            let owed_depth = weighing.exchange_owed_depth;
+            match apply_weighing(binding, weighing, start_input(scene, owed_depth, offer)) {
                 Ok((started, _)) => {
-                    // The exchange: a start made for a turn that a named
-                    // co-pursuer's write owes is counted, and the start
-                    // answers that write. Any other start counts nothing.
+                    // The exchange: the start stands at the depth the owed
+                    // turn had, and nothing is owed by a chain any more.
                     let started = AttentionWeighing {
-                        exchange_starts: weighing.exchange_starts
-                            + u64::from(weighing.exchange_owed_by_a_pursuer),
-                        exchange_owed_by_a_pursuer: false,
+                        exchange_depth: owed_depth,
+                        exchange_owed_depth: 0,
                         ..started
                     };
                     written = Some(started);
@@ -1868,31 +1888,30 @@ fn decide_in(
                         starts: started.starts,
                     }
                 }
-                Err(refusal) => {
+                Err(refusal) if owed_depth == 0 => AttentionTurnStartDecision::Refused { refusal },
+                Err(_) => {
                     // Was it the exchange limit, and nothing else, that
                     // refused? The machine says: the same start, over the
-                    // same record, asked as a turn no co-pursuer's write
-                    // owes. The count is compared nowhere but in its arms.
-                    let outside_an_exchange = AttentionWeighing {
-                        exchange_owed_by_a_pursuer: false,
-                        ..weighing
-                    };
-                    let held_by_the_limit_alone = weighing.exchange_owed_by_a_pursuer
-                        && apply_weighing(
-                            binding,
-                            outside_an_exchange,
-                            start_input(scene, outside_an_exchange, offer),
-                        )
-                        .is_ok();
-                    if held_by_the_limit_alone {
-                        AttentionTurnStartDecision::NotStarted {
-                            cause: AttentionTurnNotStartedCause::ExchangeLimit {
-                                starts: weighing.exchange_starts,
-                                limit: ATTENTION_EXCHANGE_START_LIMIT,
-                            },
+                    // same record, asked as a turn that stands in no
+                    // chain. The depth is compared nowhere but in its
+                    // arms. Where that start is refused as well, its
+                    // refusal is the one that says why no turn starts.
+                    match apply_weighing(binding, weighing, start_input(scene, 0, offer)) {
+                        Ok(_) => {
+                            tracing::warn!(
+                                binding_id = %binding.binding_id,
+                                item_id = %binding.work_ref.item_id,
+                                depth = owed_depth,
+                                "an exchange of pursuers of the item reached its limit; the owed turn is not started"
+                            );
+                            AttentionTurnStartDecision::NotStarted {
+                                cause: AttentionTurnNotStartedCause::ExchangeLimit {
+                                    starts: owed_depth,
+                                    limit: ATTENTION_EXCHANGE_START_LIMIT,
+                                },
+                            }
                         }
-                    } else {
-                        AttentionTurnStartDecision::Refused { refusal }
+                        Err(refusal) => AttentionTurnStartDecision::Refused { refusal },
                     }
                 }
             }
@@ -1965,11 +1984,9 @@ fn decide_in(
 /// the machine does not read it, so no caller moves the record past what
 /// the store recorded and no caller clears a mark.
 ///
-/// The exchange: a completion that finds the item at the revision its
-/// turn was started at ends one. Nobody wrote the item during the turn,
-/// the turn's own member included, so the count of the binding's turns
-/// owed by a co-pursuer's write is set back to 0. A turn during which the
-/// item was written keeps its count.
+/// The exchange asks nothing of a completion: a turn that wrote nothing
+/// added no link to a chain, and the depth of the ended start is set back
+/// with every end of a start (`apply_weighing`).
 fn complete_in(
     scene: &WeighingScene,
     item_revision: u64,
@@ -1986,16 +2003,7 @@ fn complete_in(
             weighed_through_item_revision,
         ),
     )
-    .map(|(weighed, _)| {
-        if scene.item_revision == item_revision {
-            AttentionWeighing {
-                exchange_starts: 0,
-                ..weighed
-            }
-        } else {
-            weighed
-        }
-    })
+    .map(|(weighed, _)| weighed)
     .map_err(|refusal| machine_refused("the turn completion", refusal))
 }
 
@@ -2038,6 +2046,9 @@ fn withdrawal_input(
 /// the named write owes its one turn again, under the next count.
 /// Otherwise the record is put back without the mark: closed until a new
 /// named write or the acknowledgment. The withdrawn count stays spent.
+///
+/// The exchange: the withdrawn start gives its depth back to the turn
+/// that is owed again (`depth_given_back`).
 fn withdraw_in(
     scene: &WeighingScene,
     item_revision: u64,
@@ -2048,8 +2059,21 @@ fn withdraw_in(
         scene.weighing,
         withdrawal_input(scene, item_revision, offered_starts),
     )
-    .map(|(withdrawn, _)| withdrawn)
+    .map(|(withdrawn, _)| depth_given_back(scene.weighing, withdrawn))
     .map_err(|refusal| machine_refused("the withdrawal of a start", refusal))
+}
+
+/// The exchange members after a start ended without its turn having
+/// completed: the turn is owed again, or stays closed, and what it is
+/// owed for is what the ended start was owed for. Its depth goes back to
+/// the owed turn, unless a later write already said a deeper one. The
+/// start itself stands no longer, so its own depth is gone
+/// (`apply_weighing`).
+fn depth_given_back(before: AttentionWeighing, after: AttentionWeighing) -> AttentionWeighing {
+    AttentionWeighing {
+        exchange_owed_depth: after.exchange_owed_depth.max(before.exchange_depth),
+        ..after
+    }
 }
 
 /// The end of a started turn's run that did not complete, as its caller read
@@ -2115,12 +2139,23 @@ fn turn_end_input(
 /// receipt, a receipt of another input, a completed run (its completion
 /// settles it), another count or revision, an untrusted row, a ledger that
 /// is not carried, a binding that is not Active.
+///
+/// The exchange: an end that leaves the record as a withdrawal leaves it
+/// gives the start's depth back to the turn that is owed again
+/// (`depth_given_back`). An end with effects unknown leaves no turn owed:
+/// the next named write says the depth of the turn it owes.
 fn end_turn_in(
     scene: &WeighingScene,
     end: &AttentionTurnEnd,
 ) -> Result<AttentionWeighing, AttentionLedgerError> {
     apply_weighing(&scene.binding, scene.weighing, turn_end_input(scene, end))
-        .map(|(ended, _)| ended)
+        .map(|(ended, _)| {
+            if ended.record == attention_dsl::AttentionWeighingRecord::EndedIncomplete {
+                ended
+            } else {
+                depth_given_back(scene.weighing, ended)
+            }
+        })
         .map_err(|refusal| machine_refused("the incomplete end of a turn", refusal))
 }
 
@@ -2398,6 +2433,18 @@ fn reconcile_in(
             });
         }
     }
+    // The exchange: a reconciliation leaves nothing owed by a chain. The
+    // one turn it can leave owed is the turn of a named write whose mark
+    // an acknowledgment kept, by the machine's word above: that turn
+    // keeps the depth its write said.
+    let reconciled = if kept_marked_item_revision == 0 {
+        AttentionWeighing {
+            exchange_owed_depth: 0,
+            ..reconciled
+        }
+    } else {
+        reconciled
+    };
     Ok((
         reconciled,
         AttentionReconciliationReceipt {
@@ -3100,7 +3147,7 @@ impl MemoryWorkGraphState {
             self.attention_weighing
                 .iter()
                 .filter(|(key, row)| of_the_item(key, row))
-                .filter_map(|(key, _)| as_written(key)),
+                .filter_map(|(key, row)| as_written(key).map(|binding| (binding, Some(row)))),
         )?;
         let write = AnothersWrite {
             written_by,
@@ -4394,8 +4441,10 @@ pub(super) fn initialize_in_creating_transaction(
 /// binding, with the same compare-and-set, and a turn is owed for it. That
 /// holds whoever the writer is: a member that pursues the item, a holder
 /// of a binding of another mode, a member with no binding of the item, or
-/// the host's operator. Nothing here asks who pursues the item, and no
-/// stored binding is read but those the item's own records name. What the
+/// the host's operator. Whether a record takes the mark never depends on
+/// who pursues the item (that decides only the depth of the exchange the
+/// write is observed at, `ExchangeWrite`), and no stored binding is read
+/// but those the item's own records name. What the
 /// store cannot prove stays owed. A mark records that another wrote: it
 /// gives no binding a right to act and proves nothing about who is
 /// entitled when a turn is later asked for. A binding with no row gets
@@ -4469,7 +4518,7 @@ pub(super) fn mark_in_item_write_transaction(
     let exchange = ExchangeWrite::of(
         written_by,
         writers_sessions,
-        records.iter().map(|(_, binding)| binding),
+        records.iter().map(|(row, binding)| (binding, row.as_ref())),
     )?;
     let write = AnothersWrite {
         written_by,
@@ -4553,38 +4602,51 @@ fn record_is_the_writers_own(
 }
 
 /// What a marked item write is to the exchange of the item's pursuers: the
-/// store's observation of who wrote, made once per write from the same
+/// store's observation of the write, made once per write from the same
 /// facts that decide whose each record is (`record_is_the_writers_own`,
-/// with the sessions the host tied to the writer).
+/// with the sessions the host tied to the writer) and from the writer's
+/// own records as the write's transaction reads them.
 ///
 /// A pursuer of the item is the holder of a binding of the item that has
-/// a record and has not ended (stopped or superseded), whatever its mode:
-/// those are the bindings a turn can be started for. A member whose
-/// binding ended is woken by nobody's write, so its own writes are a
-/// named other's.
+/// a record and has not ended (stopped or superseded), whatever its mode
+/// and whether or not it is paused: those are the bindings a turn can be
+/// started for. A member whose binding ended is woken by nobody's write,
+/// so its own writes are a named other's.
+///
+/// WHETHER A WRITE IS MADE INSIDE ITS WRITER'S OWN TURN is read from the
+/// writer's own record, which the host's fact of the writer's sessions
+/// finds: the depth of the start that stands for it. That depth is kept
+/// beside the record only while the start stands: every act that leaves
+/// the record anything but "started" sets it back to 0, on the machine's
+/// own word of the record's next value (`apply_weighing`). The store has
+/// no other fact of it. A write a pursuer makes for any other reason
+/// while its own turn is outstanding (prompted by a person, say) is read
+/// as made inside that turn: a chain may so be counted one link longer
+/// than it was, never shorter.
 ///
 /// A writer the host cannot classify is named and pursues nothing as far
 /// as the store can tell: a member bound by a session the host does not
-/// tie to it writes as a named other. Its write sets the count back on
-/// every record of the item, so an exchange such members take part in is
-/// never held; it is the same host that owes such a member one turn for
-/// each write of its own.
+/// tie to it writes as a named other, so no chain is counted through it;
+/// it is the same host that owes such a member one turn for each write
+/// of its own.
 ///
 /// Only the mark of an item write, made inside that write's transaction,
 /// is such an observation. A mark sent by its own call for one binding
-/// moves neither member of the exchange: it raises nothing, so nothing is
-/// counted for it, and it sets nothing back.
+/// moves neither member of the exchange.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExchangeWrite {
-    /// The write's mark names nobody: no exchange can be told from it. It
-    /// raises nothing and sets nothing back.
+    /// The write's mark names nobody: no chain can be told through it.
+    /// The turn it owes stands in none.
     NamesNobody,
-    /// The mark names a member that pursues the item: the turn each other
-    /// record owes for this write is owed by a co-pursuer.
-    ByAPursuer,
+    /// The mark names a member that pursues the item. The turn each other
+    /// record owes for this write is one link past the writer's own
+    /// standing start: `owed_depth` is that start's depth plus one, and 1
+    /// for a write made outside any turn.
+    ByAPursuer { owed_depth: u64 },
     /// The mark names a writer that does not pursue the item: a member
     /// with no live binding of it, or the host's operator. Its ordinary
-    /// write ends the exchange for every record of the item.
+    /// write ends every chain of the item: the turn it owes stands in
+    /// none, and a turn that is outstanding stands in none from then on.
     ByANamedOther,
 }
 
@@ -4598,50 +4660,74 @@ struct AnothersWrite<'a> {
 }
 
 impl ExchangeWrite {
-    /// The observation for one write. `bindings_with_a_record` are the
-    /// item's bindings that have a ledger row, as the write leaves them.
+    /// The observation for one write. `records` are the item's bindings
+    /// that have a ledger row, as the write leaves them, each with its
+    /// record where that reads.
     fn of<'a>(
         written_by: &AttentionWriteAttribution,
         writers_sessions: &[WorkOwnerKey],
-        bindings_with_a_record: impl Iterator<Item = &'a WorkAttentionBinding>,
+        records: impl Iterator<Item = (&'a WorkAttentionBinding, Option<&'a AttentionLedgerRow>)>,
     ) -> Result<Self, AttentionMarkedWriteError> {
         if written_by.writer().is_none() {
             return Ok(Self::NamesNobody);
         }
-        for binding in bindings_with_a_record {
-            if !binding.status.is_terminal()
-                && record_is_the_writers_own(binding, written_by, writers_sessions)?
+        let mut standing_depth = None;
+        for (binding, row) in records {
+            if binding.status.is_terminal()
+                || !record_is_the_writers_own(binding, written_by, writers_sessions)?
             {
-                return Ok(Self::ByAPursuer);
+                continue;
             }
+            // The writer pursues the item. Its write is made inside its
+            // own turn when a start stands for one of its records: the
+            // depth is kept only then.
+            let depth = row.map_or(0, |row| row.weighing.exchange_depth);
+            standing_depth = Some(standing_depth.map_or(depth, |deepest: u64| deepest.max(depth)));
         }
-        Ok(Self::ByANamedOther)
+        Ok(match standing_depth {
+            Some(depth) => Self::ByAPursuer {
+                owed_depth: depth + 1,
+            },
+            None => Self::ByANamedOther,
+        })
     }
 
-    /// The exchange members of another's record after the machine took
-    /// this write's mark on it. Nothing else of the record is touched.
-    fn on_anothers_record(self, marked: AttentionWeighing) -> AttentionWeighing {
+    /// The exchange members of another's record that took this write's
+    /// mark: the turn the record owes is owed by the latest marked write,
+    /// and that write says at what depth. It is the store's observation
+    /// of the write, not a mark, and nothing else of the record is
+    /// touched by it.
+    fn on_anothers_record(self, record: AttentionWeighing) -> AttentionWeighing {
         match self {
-            Self::NamesNobody => marked,
-            Self::ByAPursuer => AttentionWeighing {
-                exchange_owed_by_a_pursuer: true,
-                ..marked
+            Self::NamesNobody => AttentionWeighing {
+                exchange_owed_depth: 0,
+                ..record
+            },
+            Self::ByAPursuer { owed_depth } => AttentionWeighing {
+                exchange_owed_depth: owed_depth,
+                ..record
             },
             Self::ByANamedOther => AttentionWeighing {
-                exchange_starts: 0,
-                exchange_owed_by_a_pursuer: false,
-                ..marked
+                exchange_depth: 0,
+                exchange_owed_depth: 0,
+                ..record
             },
         }
     }
 
     /// The exchange members of another's record on which the machine has
-    /// no arm for this write's mark: only a named other's write moves
-    /// them, and sets them back. Nothing is raised without a mark.
-    fn on_a_record_that_takes_no_mark(self, stored: AttentionWeighing) -> AttentionWeighing {
-        match self {
-            Self::NamesNobody | Self::ByAPursuer => stored,
-            Self::ByANamedOther => self.on_anothers_record(stored),
+    /// no arm for this write's mark (a paused binding's record that
+    /// stands at a revision, say). No turn is owed by this write's mark
+    /// there, so the write never deepens what the record owes: a binding
+    /// that takes no mark takes part in no chain. It can only release
+    /// it: the owed depth goes down to what the write says when that is
+    /// less, and a named other's write ends the chain of a standing
+    /// start as everywhere.
+    fn on_a_record_that_takes_no_mark(self, record: AttentionWeighing) -> AttentionWeighing {
+        let observed = self.on_anothers_record(record);
+        AttentionWeighing {
+            exchange_owed_depth: observed.exchange_owed_depth.min(record.exchange_owed_depth),
+            ..observed
         }
     }
 }
@@ -6962,7 +7048,7 @@ pub(super) mod tests {
                 scene.weighing,
                 super::start_input(
                     scene,
-                    scene.weighing,
+                    scene.weighing.exchange_owed_depth,
                     &AttentionTurnStartOffer {
                         expected_binding_revision: scene.binding.machine_state.revision,
                         projected_item_revision,
@@ -14107,7 +14193,7 @@ pub(super) mod tests {
             super::apply_weighing(
                 &scene.binding,
                 carried.weighing,
-                super::start_input(&carried, carried.weighing, &offer)
+                super::start_input(&carried, 0, &offer)
             )
             .is_ok()
         );
@@ -14133,7 +14219,7 @@ pub(super) mod tests {
                 super::apply_weighing(
                     &scene.binding,
                     not_carried.weighing,
-                    super::start_input(&not_carried, not_carried.weighing, &offer)
+                    super::start_input(&not_carried, 0, &offer)
                 )
                 .is_err(),
                 "{case}: the start has no arm"
@@ -23942,13 +24028,14 @@ pub(super) mod tests {
     }
 
     // THE EXCHANGE BOUND. Members that pursue one item answer each other's
-    // named writes: each write of one owes the other a turn. The store
-    // counts, beside the record, the turns started for a binding one after
-    // the other that were owed by a named co-pursuer's write, and the
-    // machine refuses the start at the limit. The record stays owed.
+    // named writes. A turn started for a write that was itself made inside
+    // a turn is one link further down a chain. The store keeps, beside
+    // each record, the depth of the start that stands for it and the depth
+    // the turn it owes would start at, and the machine refuses the start
+    // past the limit. The record stays owed.
 
-    /// A second member that pursues `item`.
-    async fn second_pursuer(kept: &Kept, item: &WorkItem) -> WorkAttentionBinding {
+    /// One more member that pursues `item`.
+    async fn another_pursuer(kept: &Kept, item: &WorkItem) -> WorkAttentionBinding {
         let current = kept.item(item).await;
         kept.service()
             .bind_goal_attention(GoalBindExistingRequest {
@@ -23962,288 +24049,103 @@ pub(super) mod tests {
                 projection_policy: AttentionProjectionPolicy::default(),
             })
             .await
-            .expect("the second pursuer")
+            .expect("another pursuer")
             .attention
     }
 
-    /// One turn of `binding`, started for `item` under the count `offered`,
-    /// that writes the item once under the binding's own name and
-    /// completes: the item as the turn left it.
-    async fn turn_that_writes(
+    /// What the rows read of the exchange: the depth of the start that
+    /// stands for the record, and the depth its owed turn would start at.
+    async fn depths(kept: &Kept, binding: &WorkAttentionBinding) -> (u64, u64) {
+        let weighing = kept.row(binding).await.weighing;
+        (weighing.exchange_depth, weighing.exchange_owed_depth)
+    }
+
+    /// The decision of the binding's next start, offered under the count
+    /// its record stands at.
+    async fn decided(
         kept: &Kept,
         binding: &WorkAttentionBinding,
         item: &WorkItem,
-        offered: u64,
-    ) -> WorkItem {
+    ) -> AttentionTurnStartDecision {
+        let offered = kept.row(binding).await.weighing.starts;
+        kept.decide(binding, item, offered).await
+    }
+
+    /// The turn the binding owes starts: the revision it is started at.
+    async fn started(kept: &Kept, binding: &WorkAttentionBinding, item: &WorkItem) -> u64 {
+        let offered = kept.row(binding).await.weighing.starts;
         assert_eq!(
             kept.decide(binding, item, offered).await,
             AttentionTurnStartDecision::Started {
                 starts: offered + 1
             },
-            "{}: the turn under count {offered} starts",
+            "{}: the owed turn starts",
             kept.name()
         );
+        item.revision
+    }
+
+    /// The binding's standing start, made at `started_revision`,
+    /// completes.
+    async fn completed(kept: &Kept, binding: &WorkAttentionBinding, started_revision: u64) {
+        let starts = kept.row(binding).await.weighing.starts;
+        kept.complete(binding, started_revision, starts - 1, 0)
+            .await;
+    }
+
+    /// One whole turn of `binding` that writes the item once under the
+    /// binding's own name: the item as the turn left it.
+    async fn turn_that_writes(
+        kept: &Kept,
+        binding: &WorkAttentionBinding,
+        item: &WorkItem,
+    ) -> WorkItem {
+        let at = started(kept, binding, item).await;
         let written = kept.written(item, written_by(member_of(binding))).await;
-        kept.complete(binding, item.revision, offered, 0).await;
+        completed(kept, binding, at).await;
         written
     }
 
-    /// What the rows read of the exchange: the count and whether the owed
-    /// turn is owed by a named co-pursuer's write.
-    async fn exchange(kept: &Kept, binding: &WorkAttentionBinding) -> (u64, bool) {
-        let weighing = kept.row(binding).await.weighing;
-        (
-            weighing.exchange_starts,
-            weighing.exchange_owed_by_a_pursuer,
-        )
+    /// One whole turn of `binding` that writes nothing.
+    async fn quiet_turn(kept: &Kept, binding: &WorkAttentionBinding, item: &WorkItem) {
+        let at = started(kept, binding, item).await;
+        completed(kept, binding, at).await;
     }
 
-    /// What a start at the limit answers.
-    fn held_at_the_exchange_limit() -> AttentionTurnStartDecision {
+    /// What a start past the limit answers.
+    fn held_past_the_limit() -> AttentionTurnStartDecision {
         AttentionTurnStartDecision::NotStarted {
             cause: AttentionTurnNotStartedCause::ExchangeLimit {
-                starts: ATTENTION_EXCHANGE_START_LIMIT,
+                starts: ATTENTION_EXCHANGE_START_LIMIT + 1,
                 limit: ATTENTION_EXCHANGE_START_LIMIT,
             },
         }
     }
 
-    /// Two members pursue one item and each turn of each writes it under
-    /// its own name, up to the limit: the goal's item as the last turn left
-    /// it, the first pursuer and the second, whose next start is held.
-    async fn exchange_run_to_the_limit(
+    /// Two members pursue one item. The first writes it outside any turn,
+    /// and from then on each turn answers the write of the turn before it
+    /// with a write of its own, link after link up to the limit: the
+    /// goal's item as the last turn left it, the first pursuer and the
+    /// second, whose owed turn would be the link past the limit.
+    async fn chain_to_the_limit(
         kept: &Kept,
         title: &str,
     ) -> (WorkItem, WorkAttentionBinding, WorkAttentionBinding) {
         let (item, first) = kept.goal(title, None).await;
-        let second = second_pursuer(kept, &item).await;
+        let second = another_pursuer(kept, &item).await;
         let item = kept.item(&item).await;
-        // The first writes outside any turn: the second is owed a turn.
         let mut item = kept.written(&item, written_by(member_of(&first))).await;
-        for turn in 0..ATTENTION_EXCHANGE_START_LIMIT {
-            item = turn_that_writes(kept, &second, &item, turn).await;
-            item = turn_that_writes(kept, &first, &item, turn).await;
+        for link in 1..=ATTENTION_EXCHANGE_START_LIMIT {
+            let turn_of = if link % 2 == 1 { &second } else { &first };
+            assert_eq!(
+                depths(kept, turn_of).await,
+                (0, link),
+                "{}: the turn owed now is link {link} of the chain",
+                kept.name()
+            );
+            item = turn_that_writes(kept, turn_of, &item).await;
         }
         (item, first, second)
-    }
-
-    /// WHERE A LEGITIMATE SEQUENCE STOPS, WHAT ITS CALLER SEES, HOW AN
-    /// EXISTING WRITER RESUMES IT, AND WHAT A RESTART KEEPS. Four turns of
-    /// each of two pursuers are started one after the other, each owed by
-    /// the other's named write. The next start is not made: the answer is
-    /// the typed cause with the count and the limit, which is not the
-    /// answer of a record that owes nothing; the record still owes its
-    /// turn and nothing was written. A store value opened again reads the
-    /// same count and the same owed record, starts nothing by itself and
-    /// gives the same answer. A write that names nobody lifts nothing. An
-    /// ordinary write by a named writer that does not pursue the item
-    /// lifts the hold: the held turn is then started, exactly once.
-    #[tokio::test]
-    async fn attention_exchange_of_two_pursuers_is_held_at_the_limit_and_lifted_by_a_named_write() {
-        use attention_dsl::AttentionWeighingRecord as Record;
-        let limit = ATTENTION_EXCHANGE_START_LIMIT;
-        for kept in Kept::both().await {
-            let (item, first, second) =
-                exchange_run_to_the_limit(&kept, "an exchange of two pursuers").await;
-            let held = kept.row(&second).await;
-            assert_eq!(
-                (
-                    held.weighing.record,
-                    held.weighing.exchange_starts,
-                    held.weighing.exchange_owed_by_a_pursuer
-                ),
-                (Record::NeverWeighed, limit, true),
-                "{}: the second owes a turn to the first's named write, after {limit} such turns",
-                kept.name()
-            );
-            assert_eq!(
-                kept.decide(&second, &item, limit).await,
-                held_at_the_exchange_limit(),
-                "{}: the next start is not made",
-                kept.name()
-            );
-            assert_ne!(
-                held_at_the_exchange_limit(),
-                AttentionTurnStartDecision::UpToDate
-            );
-            assert_eq!(
-                kept.row(&second).await,
-                held,
-                "{}: the refused start writes nothing and the turn stays owed",
-                kept.name()
-            );
-            assert_eq!(
-                kept.decide(&first, &item, limit).await,
-                AttentionTurnStartDecision::UpToDate,
-                "{}: the first, whose own write was the last, owes nothing",
-                kept.name()
-            );
-
-            // A restart.
-            let kept = kept.reopened();
-            assert_eq!(
-                kept.row(&second).await,
-                held,
-                "{}: opened again, the same count and the same owed record",
-                kept.name()
-            );
-            assert_eq!(
-                kept.decide(&second, &item, limit).await,
-                held_at_the_exchange_limit(),
-                "{}: opened again, still held",
-                kept.name()
-            );
-
-            // A write that names nobody is no lift.
-            let item = kept.written(&item, written_by_nobody_named()).await;
-            assert_eq!(
-                kept.decide(&second, &item, limit).await,
-                held_at_the_exchange_limit(),
-                "{}: an unnamed write lifts nothing",
-                kept.name()
-            );
-
-            // A named writer that does not pursue the item writes it.
-            let item = kept.written(&item, written_by(another_member())).await;
-            assert_eq!(
-                exchange(&kept, &second).await,
-                (0, false),
-                "{}: the named non-pursuer's write lifts the hold",
-                kept.name()
-            );
-            assert_eq!(
-                kept.decide(&second, &item, limit).await,
-                AttentionTurnStartDecision::Started { starts: limit + 1 },
-                "{}: the held turn is started",
-                kept.name()
-            );
-            kept.complete(&second, item.revision, limit, 0).await;
-            assert_eq!(
-                kept.decide(&second, &item, limit + 1).await,
-                AttentionTurnStartDecision::UpToDate,
-                "{}: and exactly once",
-                kept.name()
-            );
-        }
-    }
-
-    /// A sequence with a named non-pursuer's write between the turns never
-    /// stops: an operator's write and a non-pursuing member's write each
-    /// set the count back, so twice the limit of turns are all started.
-    #[tokio::test]
-    async fn attention_exchange_with_a_named_non_pursuers_write_between_never_stops() {
-        let limit = ATTENTION_EXCHANGE_START_LIMIT;
-        for kept in Kept::both().await {
-            let (item, first) = kept.goal("an exchange others take part in", None).await;
-            let second = second_pursuer(&kept, &item).await;
-            let item = kept.item(&item).await;
-            let mut item = kept.written(&item, written_by(member_of(&first))).await;
-            for turn in 0..(2 * limit) {
-                if turn % 3 == 2 {
-                    let writer = if turn % 2 == 0 {
-                        another_member()
-                    } else {
-                        AttentionWriter::HostOperator {
-                            principal: "the-host-operator".to_string(),
-                        }
-                    };
-                    item = kept.written(&item, written_by(writer)).await;
-                    assert_eq!(
-                        exchange(&kept, &second).await,
-                        (0, false),
-                        "{}: turn {turn}: a named non-pursuer's write sets the count back",
-                        kept.name()
-                    );
-                }
-                item = turn_that_writes(&kept, &second, &item, turn).await;
-                // The first answers under its own name.
-                item = kept.written(&item, written_by(member_of(&first))).await;
-                assert!(
-                    exchange(&kept, &second).await.0 < limit,
-                    "{}: turn {turn}: the count stays under the limit",
-                    kept.name()
-                );
-            }
-        }
-    }
-
-    /// Writes that name nobody are no provable exchange: a turn owed by one
-    /// is started at any count, adds nothing to the count and sets nothing
-    /// back. A host that names no writer is never held.
-    #[tokio::test]
-    async fn attention_exchange_by_unnamed_writes_is_never_held() {
-        let limit = ATTENTION_EXCHANGE_START_LIMIT;
-        for kept in Kept::both().await {
-            let (item, first) = kept.goal("writes that name nobody", None).await;
-            let second = second_pursuer(&kept, &item).await;
-            let item = kept.item(&item).await;
-            let mut item = kept.written(&item, written_by_nobody_named()).await;
-            for turn in 0..(2 * limit) {
-                for binding in [&first, &second] {
-                    assert_eq!(
-                        kept.decide(binding, &item, turn).await,
-                        AttentionTurnStartDecision::Started { starts: turn + 1 },
-                        "{}: turn {turn}: a turn owed by an unnamed write starts",
-                        kept.name()
-                    );
-                }
-                let started_at = item.revision;
-                item = kept.written(&item, written_by_nobody_named()).await;
-                for binding in [&first, &second] {
-                    kept.complete(binding, started_at, turn, 0).await;
-                    assert_eq!(
-                        exchange(&kept, binding).await,
-                        (0, false),
-                        "{}: turn {turn}: nothing is counted",
-                        kept.name()
-                    );
-                }
-            }
-        }
-    }
-
-    /// A turn that leaves the item as it found it ends the exchange: its
-    /// completion sets the count back, and the limit of turns can be
-    /// started again after it.
-    #[tokio::test]
-    async fn attention_exchange_count_is_set_back_by_a_turn_that_writes_nothing() {
-        let limit = ATTENTION_EXCHANGE_START_LIMIT;
-        for kept in Kept::both().await {
-            let (item, first) = kept.goal("an exchange with a quiet turn", None).await;
-            let second = second_pursuer(&kept, &item).await;
-            let item = kept.item(&item).await;
-            let mut item = kept.written(&item, written_by(member_of(&first))).await;
-            for turn in 0..(limit - 1) {
-                item = turn_that_writes(&kept, &second, &item, turn).await;
-                item = kept.written(&item, written_by(member_of(&first))).await;
-            }
-            assert_eq!(exchange(&kept, &second).await, (limit - 1, true));
-            // The last turn under the limit writes nothing.
-            assert_eq!(
-                kept.decide(&second, &item, limit - 1).await,
-                AttentionTurnStartDecision::Started { starts: limit }
-            );
-            assert_eq!(exchange(&kept, &second).await, (limit, false));
-            kept.complete(&second, item.revision, limit - 1, 0).await;
-            assert_eq!(
-                exchange(&kept, &second).await,
-                (0, false),
-                "{}: the quiet turn sets the count back",
-                kept.name()
-            );
-            // The limit of turns is started again.
-            item = kept.written(&item, written_by(member_of(&first))).await;
-            for turn in limit..(2 * limit) {
-                item = turn_that_writes(&kept, &second, &item, turn).await;
-                item = kept.written(&item, written_by(member_of(&first))).await;
-            }
-            assert_eq!(
-                kept.decide(&second, &item, 2 * limit).await,
-                held_at_the_exchange_limit(),
-                "{}: and held again after {limit} more",
-                kept.name()
-            );
-        }
     }
 
     /// The binding, paused.
@@ -24277,119 +24179,641 @@ pub(super) mod tests {
         kept.binding_now(binding).await
     }
 
-    /// A paused binding starts nothing and so counts nothing, and a held
-    /// record is held after the pause as before it. A named writer that
-    /// does not pursue the item lifts the hold of a paused binding too:
-    /// its record takes no mark while paused, the count is set back all
-    /// the same, and the turn starts after the resume.
+    /// The binding, stopped: it has ended.
+    async fn ended(kept: &Kept, binding: &WorkAttentionBinding) -> WorkAttentionBinding {
+        let current = kept.binding_now(binding).await;
+        let now = Utc::now();
+        let stopped =
+            WorkAttentionMachine::stop(current.clone(), current.machine_state.revision, now)
+                .expect("the stop");
+        let event = crate::store::attention_transition_event(&stopped, now);
+        let stopped = kept
+            .store()
+            .update_attention_cas(stopped, current.machine_state.revision, event)
+            .await
+            .expect("the stopped binding");
+        assert!(stopped.status.is_terminal());
+        stopped
+    }
+
+    /// The granted, attributed reconciliation of the attempt of `binding`
+    /// that its record's count names, fenced by `item`'s revision, on
+    /// either store: the record it leaves.
+    async fn reconciled(
+        kept: &Kept,
+        binding: &WorkAttentionBinding,
+        item: &WorkItem,
+    ) -> AttentionWeighing {
+        let binding = kept.binding_now(binding).await;
+        let starts = kept.row(&binding).await.weighing.starts;
+        let act = reconciliation(&binding, item, starts);
+        let done = match kept {
+            Kept::Durable(scene) => reconcile(scene, &binding, &act),
+            Kept::Memory { store, .. } => {
+                store
+                    .reconcile_attention_weighing(
+                        &binding.work_ref.realm_id,
+                        &binding.work_ref.namespace,
+                        &binding.binding_id,
+                        &act,
+                    )
+                    .await
+            }
+        };
+        assert!(
+            done.is_ok(),
+            "{}: the reconciliation: {done:?}",
+            kept.name()
+        );
+        done.expect("the reconciliation")
+    }
+
+    /// WHERE A CHAIN STOPS, WHAT ITS CALLER SEES, WHAT A RESTART KEEPS AND
+    /// HOW A NAMED WRITER THAT DOES NOT PURSUE THE ITEM ENDS IT. Two
+    /// members pursue one item; each turn answers the write of the turn
+    /// before it. The links up to the limit are started; the next is not:
+    /// the answer is the typed cause with the depth that was refused and
+    /// the limit, the record still owes its turn and nothing was written,
+    /// asked once or twice. A store value opened again reads the same
+    /// record, starts nothing by itself and gives the same answer. An
+    /// ordinary write by a named writer that does not pursue the item
+    /// ends the chain: the turn it owes stands in none and starts, exactly
+    /// once.
     #[tokio::test]
-    async fn attention_exchange_count_is_kept_through_a_pause() {
+    async fn attention_exchange_chain_of_two_pursuers_is_refused_past_the_limit() {
+        use attention_dsl::AttentionWeighingRecord as Record;
         let limit = ATTENTION_EXCHANGE_START_LIMIT;
         for kept in Kept::both().await {
-            let (item, first, second) =
-                exchange_run_to_the_limit(&kept, "a held exchange and a pause").await;
-            let held = exchange(&kept, &second).await;
-            assert_eq!(held, (limit, true));
-            let binding = paused(&kept, &second).await;
+            let (item, first, second) = chain_to_the_limit(&kept, "a chain of two pursuers").await;
+            let held = kept.row(&second).await;
             assert_eq!(
-                kept.decide(&binding, &item, limit).await,
-                AttentionTurnStartDecision::NotActive,
-                "{}: nothing starts while paused",
+                (
+                    held.weighing.record,
+                    held.weighing.exchange_depth,
+                    held.weighing.exchange_owed_depth
+                ),
+                (Record::NeverWeighed, 0, limit + 1),
+                "{}: the second owes the link past the limit",
                 kept.name()
             );
-            // The first writes on, under its own name.
-            let item = kept.written(&item, written_by(member_of(&first))).await;
+            for asked in ["once", "again"] {
+                assert_eq!(
+                    decided(&kept, &second, &item).await,
+                    held_past_the_limit(),
+                    "{}: asked {asked}, the start is not made",
+                    kept.name()
+                );
+                assert_eq!(
+                    kept.row(&second).await,
+                    held,
+                    "{}: asked {asked}, nothing is written and the turn stays owed",
+                    kept.name()
+                );
+            }
             assert_eq!(
-                exchange(&kept, &second).await,
-                held,
-                "{}: a paused binding counts nothing",
-                kept.name()
-            );
-            let binding = resumed(&kept, &second).await;
-            assert_eq!(
-                kept.decide(&binding, &item, limit).await,
-                held_at_the_exchange_limit(),
-                "{}: held after the pause as before it",
+                decided(&kept, &first, &item).await,
+                AttentionTurnStartDecision::UpToDate,
+                "{}: the first, whose own write was the last, owes nothing: a different answer",
                 kept.name()
             );
 
-            // Paused again, and a named writer that does not pursue the
-            // item writes it.
-            let binding = paused(&kept, &second).await;
-            let before = kept.row(&second).await;
+            // A restart.
+            let kept = kept.reopened();
+            assert_eq!(
+                kept.row(&second).await,
+                held,
+                "{}: opened again, the same record",
+                kept.name()
+            );
+            assert_eq!(
+                decided(&kept, &second, &item).await,
+                held_past_the_limit(),
+                "{}: opened again, still not started",
+                kept.name()
+            );
+            assert_eq!(
+                kept.row(&second).await,
+                held,
+                "{}: and nothing was started by opening it",
+                kept.name()
+            );
+
+            // A named writer that does not pursue the item writes it.
             let item = kept.written(&item, written_by(another_member())).await;
-            let lifted = kept.row(&second).await;
             assert_eq!(
-                (
-                    lifted.weighing.exchange_starts,
-                    lifted.weighing.exchange_owed_by_a_pursuer
-                ),
-                (0, false),
-                "{}: the hold of a paused binding is lifted",
+                depths(&kept, &second).await,
+                (0, 0),
+                "{}: the turn that write owes stands in no chain",
                 kept.name()
             );
+            let at = started(&kept, &second, &item).await;
+            assert_eq!(depths(&kept, &second).await, (0, 0));
+            completed(&kept, &second, at).await;
             assert_eq!(
-                (standing(&lifted.weighing), lifted.epoch, &lifted.marked_by),
-                (standing(&before.weighing), before.epoch, &before.marked_by),
-                "{}: and nothing else of its record moved",
-                kept.name()
-            );
-            assert_eq!(
-                kept.decide(&binding, &item, limit).await,
-                AttentionTurnStartDecision::NotActive
-            );
-            let binding = resumed(&kept, &second).await;
-            assert_eq!(
-                kept.decide(&binding, &item, limit).await,
-                AttentionTurnStartDecision::Started { starts: limit + 1 },
-                "{}: the held turn starts after the resume",
+                decided(&kept, &second, &item).await,
+                AttentionTurnStartDecision::UpToDate,
+                "{}: and it started exactly once",
                 kept.name()
             );
         }
     }
 
-    /// A start that is withdrawn keeps the count it added: the hold may
-    /// come one turn early for it, never late, and the lift is the same.
-    /// The turn it owes again is started without being counted once more.
+    /// A HELD TURN STARTS AFTER THE NEXT WRITE THAT IS NO LINK OF THE
+    /// CHAIN. A pursuer that writes outside any turn brings a fresh
+    /// impulse: the turn it owes is link 1 again. A write that names
+    /// nobody owes a turn that stands in no chain. Either way the record
+    /// that was refused past the limit starts.
     #[tokio::test]
-    async fn attention_exchange_count_is_kept_by_a_withdrawn_start() {
+    async fn attention_exchange_held_turn_starts_after_a_write_that_is_no_link_of_the_chain() {
         for kept in Kept::both().await {
-            let (item, first) = kept.goal("a withdrawn start in an exchange", None).await;
-            let second = second_pursuer(&kept, &item).await;
+            // The first's last turn is over: its next write is made
+            // outside any turn.
+            let (item, first, second) =
+                chain_to_the_limit(&kept, "released by a fresh impulse").await;
+            assert_eq!(decided(&kept, &second, &item).await, held_past_the_limit());
+            let item = kept.written(&item, written_by(member_of(&first))).await;
+            assert_eq!(
+                depths(&kept, &second).await,
+                (0, 1),
+                "{}: a pursuer's write outside any turn owes link 1",
+                kept.name()
+            );
+            let at = started(&kept, &second, &item).await;
+            assert_eq!(depths(&kept, &second).await, (1, 0));
+            completed(&kept, &second, at).await;
+
+            // A write that names nobody.
+            let (item, _first, second) =
+                chain_to_the_limit(&kept, "released by a write that names nobody").await;
+            assert_eq!(decided(&kept, &second, &item).await, held_past_the_limit());
+            let item = kept.written(&item, written_by_nobody_named()).await;
+            assert_eq!(
+                depths(&kept, &second).await,
+                (0, 0),
+                "{}: a write that names nobody owes a turn that stands in no chain",
+                kept.name()
+            );
+            let at = started(&kept, &second, &item).await;
+            assert_eq!(depths(&kept, &second).await, (0, 0));
+            completed(&kept, &second, at).await;
+        }
+    }
+
+    /// THREE PURSUERS IN A RING ARE BOUNDED. Each write of one owes every
+    /// other record the same link. One of the two others answers with a
+    /// quiet turn, the other with a write, and so around the ring: the
+    /// depth grows with every write, whichever member makes it and
+    /// however many quiet turns lie between, and past the limit nobody
+    /// starts.
+    #[tokio::test]
+    async fn attention_exchange_ring_of_three_pursuers_is_bounded() {
+        let limit = ATTENTION_EXCHANGE_START_LIMIT;
+        for kept in Kept::both().await {
+            let (item, a) = kept.goal("a ring of three pursuers", None).await;
+            let b = another_pursuer(&kept, &item).await;
+            let c = another_pursuer(&kept, &item).await;
+            let ring = [a, b, c];
+            let item = kept.item(&item).await;
+            let mut item = kept.written(&item, written_by(member_of(&ring[0]))).await;
+            let mut step = 0_usize;
+            for link in 1..=limit {
+                let quiet = &ring[(step + 2) % 3];
+                let writer = &ring[(step + 1) % 3];
+                for owing in [quiet, writer] {
+                    assert_eq!(
+                        depths(&kept, owing).await,
+                        (0, link),
+                        "{}: link {link}: every other record owes the same link",
+                        kept.name()
+                    );
+                }
+                quiet_turn(&kept, quiet, &item).await;
+                item = turn_that_writes(&kept, writer, &item).await;
+                step += 1;
+            }
+            for held in [&ring[(step + 2) % 3], &ring[(step + 1) % 3]] {
+                assert_eq!(
+                    decided(&kept, held, &item).await,
+                    held_past_the_limit(),
+                    "{}: past the limit nobody starts",
+                    kept.name()
+                );
+            }
+            assert_eq!(
+                decided(&kept, &ring[step % 3], &item).await,
+                AttentionTurnStartDecision::UpToDate,
+                "{}: the last writer owes nothing",
+                kept.name()
+            );
+        }
+    }
+
+    /// A WRITER PROMPTED FROM OUTSIDE MAKES NO CHAIN. One pursuer writes
+    /// the item outside any turn, again and again; the other answers each
+    /// write with a turn that writes, and the first answers that with a
+    /// quiet turn. However often it happens, the turn owed for the write
+    /// made outside a turn is link 1 and starts.
+    #[tokio::test]
+    async fn attention_exchange_writes_made_outside_any_turn_are_never_held() {
+        let limit = ATTENTION_EXCHANGE_START_LIMIT;
+        for kept in Kept::both().await {
+            let (item, first) = kept.goal("a writer prompted from outside", None).await;
+            let second = another_pursuer(&kept, &item).await;
+            let mut item = kept.item(&item).await;
+            for time in 0..(3 * limit) {
+                item = kept.written(&item, written_by(member_of(&first))).await;
+                assert_eq!(
+                    depths(&kept, &second).await,
+                    (0, 1),
+                    "{}: time {time}: the write made outside any turn owes link 1",
+                    kept.name()
+                );
+                item = turn_that_writes(&kept, &second, &item).await;
+                assert_eq!(depths(&kept, &first).await, (0, 2));
+                quiet_turn(&kept, &first, &item).await;
+                assert_eq!(depths(&kept, &first).await, (0, 0));
+                assert_eq!(depths(&kept, &second).await, (0, 0));
+            }
+        }
+    }
+
+    /// WHAT THE STORE READS AS "INSIDE ITS OWN TURN": a write of a member
+    /// while a start stands for its own record, whatever prompted the
+    /// write. Such a write owes the link after that start's. Once the
+    /// start has ended its depth is set back, and the same member's next
+    /// write is made outside any turn: link 1.
+    #[tokio::test]
+    async fn attention_exchange_write_while_the_writers_own_start_stands_is_a_link_of_the_chain() {
+        for kept in Kept::both().await {
+            let (item, first) = kept.goal("inside a turn and outside one", None).await;
+            let second = another_pursuer(&kept, &item).await;
             let item = kept.item(&item).await;
             let item = kept.written(&item, written_by(member_of(&first))).await;
-            assert_eq!(exchange(&kept, &second).await, (0, true));
+            let at = started(&kept, &second, &item).await;
+            assert_eq!(depths(&kept, &second).await, (1, 0));
+            let item = kept.written(&item, written_by(member_of(&second))).await;
             assert_eq!(
-                kept.decide(&second, &item, 0).await,
-                AttentionTurnStartDecision::Started { starts: 1 }
+                depths(&kept, &first).await,
+                (0, 2),
+                "{}: written while the writer's start of depth 1 stands: link 2",
+                kept.name()
             );
-            assert_eq!(exchange(&kept, &second).await, (1, false));
-            kept.withdraw(&second, item.revision, 0).await;
+            completed(&kept, &second, at).await;
             assert_eq!(
-                exchange(&kept, &second).await,
-                (1, false),
-                "{}: the withdrawn start keeps the count it added",
+                depths(&kept, &second).await,
+                (0, 0),
+                "{}: the end of the start sets its depth back",
+                kept.name()
+            );
+            kept.written(&item, written_by(member_of(&second))).await;
+            assert_eq!(
+                depths(&kept, &first).await,
+                (0, 1),
+                "{}: written after the turn ended: outside any turn, link 1",
+                kept.name()
+            );
+        }
+    }
+
+    /// A named writer that does not pursue the item ends the chain for a
+    /// turn that is outstanding too: a write made inside that turn
+    /// afterwards owes link 1, not the link after the start's old depth.
+    #[tokio::test]
+    async fn attention_exchange_named_others_write_ends_the_chain_of_a_standing_start() {
+        for kept in Kept::both().await {
+            let (item, first) = kept.goal("a chain ended inside a turn", None).await;
+            let second = another_pursuer(&kept, &item).await;
+            let item = kept.item(&item).await;
+            let item = kept.written(&item, written_by(member_of(&first))).await;
+            let item = turn_that_writes(&kept, &second, &item).await;
+            let at = started(&kept, &first, &item).await;
+            assert_eq!(depths(&kept, &first).await, (2, 0));
+            let item = kept.written(&item, written_by(another_member())).await;
+            assert_eq!(
+                depths(&kept, &first).await,
+                (0, 0),
+                "{}: the outstanding turn stands in no chain from then on",
+                kept.name()
+            );
+            kept.written(&item, written_by(member_of(&first))).await;
+            assert_eq!(
+                depths(&kept, &second).await,
+                (0, 1),
+                "{}: its write owes link 1",
+                kept.name()
+            );
+            completed(&kept, &first, at).await;
+        }
+    }
+
+    /// A RECONCILIATION LEAVES NOTHING OWED BY A CHAIN. A start of the
+    /// second pursuer stands at link 3 and the first writes during it
+    /// inside its own turn of link 4, so the second's started record
+    /// carries the mark of a write that owes the link past the limit.
+    /// The second's run died: the operator reconciles the record, which
+    /// leaves it baselined at the item's revision with no mark. Nothing
+    /// is owed then. A write that carries nothing for the ledger moves the
+    /// item afterwards: the turn it owes stands in no chain and starts.
+    #[tokio::test]
+    async fn attention_exchange_reconciled_record_owes_no_turn_of_a_chain() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        let limit = ATTENTION_EXCHANGE_START_LIMIT;
+        for kept in Kept::both().await {
+            let (item, first) = kept.goal("a reconciled record in a chain", None).await;
+            let second = another_pursuer(&kept, &item).await;
+            let item = kept.item(&item).await;
+            let item = kept.written(&item, written_by(member_of(&first))).await;
+            let item = turn_that_writes(&kept, &second, &item).await;
+            let item = turn_that_writes(&kept, &first, &item).await;
+            // Link 3: the second's turn starts and writes, and stays
+            // outstanding.
+            started(&kept, &second, &item).await;
+            let item = kept.written(&item, written_by(member_of(&second))).await;
+            // Link 4: the first's turn starts and writes beside it.
+            let first_at = started(&kept, &first, &item).await;
+            let item = kept.written(&item, written_by(member_of(&first))).await;
+            assert_eq!(
+                depths(&kept, &second).await,
+                (limit - 1, limit + 1),
+                "{}: the second's standing start is link 3 and it owes the link past the limit",
+                kept.name()
+            );
+            completed(&kept, &first, first_at).await;
+
+            let reconciled = reconciled(&kept, &second, &item).await;
+            assert_eq!(
+                (
+                    reconciled.record,
+                    reconciled.weighed_item_revision,
+                    reconciled.marked_item_revision
+                ),
+                (Record::Baselined, item.revision, 0),
+                "{}: the reconciliation leaves the record at the item, with no mark",
                 kept.name()
             );
             assert_eq!(
-                kept.decide(&second, &item, 1).await,
-                AttentionTurnStartDecision::Started { starts: 2 },
-                "{}: the turn is owed again and starts",
+                depths(&kept, &second).await,
+                (0, 0),
+                "{}: and nothing owed by a chain",
                 kept.name()
             );
             assert_eq!(
-                exchange(&kept, &second).await,
-                (1, false),
-                "{}: and is not counted a second time",
+                decided(&kept, &second, &item).await,
+                AttentionTurnStartDecision::UpToDate
+            );
+
+            let item = kept.plain_write(&item).await;
+            let at = started(&kept, &second, &item).await;
+            assert_eq!(depths(&kept, &second).await, (0, 0));
+            completed(&kept, &second, at).await;
+        }
+    }
+
+    /// WHO PURSUES. The holder of a paused binding pursues the item: its
+    /// write owes the other record a link. The holder of a binding that
+    /// has ended does not: its write is a named other's, which owes a
+    /// turn that stands in no chain, a held record's included.
+    #[tokio::test]
+    async fn attention_exchange_holder_of_a_paused_binding_pursues_and_of_an_ended_one_does_not() {
+        for kept in Kept::both().await {
+            let (item, first) = kept.goal("a paused holder writes", None).await;
+            let second = another_pursuer(&kept, &item).await;
+            paused(&kept, &first).await;
+            let item = kept.item(&item).await;
+            kept.written(&item, written_by(member_of(&first))).await;
+            assert_eq!(
+                depths(&kept, &second).await,
+                (0, 1),
+                "{}: the holder of a paused binding pursues the item: its write owes link 1",
+                kept.name()
+            );
+
+            let (item, first, second) = chain_to_the_limit(&kept, "an ended holder writes").await;
+            ended(&kept, &first).await;
+            let item = kept.item(&item).await;
+            let item = kept.written(&item, written_by(member_of(&first))).await;
+            assert_eq!(
+                depths(&kept, &second).await,
+                (0, 0),
+                "{}: the holder of an ended binding writes as a named other: no link",
+                kept.name()
+            );
+            started(&kept, &second, &item).await;
+        }
+    }
+
+    /// A PAUSE. A held record is held after a pause as before it. While
+    /// its binding is paused the record takes no mark, and the store's
+    /// observation of a write is kept on it all the same: after a named
+    /// other's write the turn it will owe stands in no chain, nothing
+    /// else of its row has moved, and the turn starts after the resume.
+    #[tokio::test]
+    async fn attention_exchange_owed_depth_is_kept_through_a_pause_and_follows_a_write_made_in_it()
+    {
+        let limit = ATTENTION_EXCHANGE_START_LIMIT;
+        for kept in Kept::both().await {
+            let (item, _first, second) =
+                chain_to_the_limit(&kept, "a held chain and a pause").await;
+            assert_eq!(depths(&kept, &second).await, (0, limit + 1));
+            let binding = paused(&kept, &second).await;
+            assert_eq!(
+                decided(&kept, &binding, &item).await,
+                AttentionTurnStartDecision::NotActive,
+                "{}: nothing starts while paused",
+                kept.name()
+            );
+            let binding = resumed(&kept, &second).await;
+            assert_eq!(
+                decided(&kept, &binding, &item).await,
+                held_past_the_limit(),
+                "{}: held after the pause as before it",
+                kept.name()
+            );
+
+            paused(&kept, &second).await;
+            let before = kept.row(&second).await;
+            let item = kept.written(&item, written_by(another_member())).await;
+            assert_eq!(
+                kept.row(&second).await,
+                AttentionLedgerRow {
+                    weighing: AttentionWeighing {
+                        exchange_owed_depth: 0,
+                        ..before.weighing
+                    },
+                    row_revision: before.row_revision + 1,
+                    ..before.clone()
+                },
+                "{}: the paused record took no mark; only the depth of its owed turn moved",
+                kept.name()
+            );
+            let binding = resumed(&kept, &second).await;
+            started(&kept, &binding, &item).await;
+        }
+    }
+
+    /// A WRITE MADE WHILE A BINDING IS PAUSED NEVER DEEPENS WHAT IT OWES.
+    /// The paused binding's record stands at a revision and takes no
+    /// mark: a pursuer's write made inside its turn leaves the row as it
+    /// is stored, and the turn the record owes by its place after the
+    /// resume stands in no chain.
+    #[tokio::test]
+    async fn attention_exchange_write_made_while_a_binding_is_paused_never_deepens_what_it_owes() {
+        for kept in Kept::both().await {
+            let (item, first) = kept.goal("a chain beside a paused binding", None).await;
+            let second = another_pursuer(&kept, &item).await;
+            let item = kept.item(&item).await;
+            let item = kept.written(&item, written_by(member_of(&first))).await;
+            let item = turn_that_writes(&kept, &second, &item).await;
+            paused(&kept, &second).await;
+            let before = kept.row(&second).await;
+            // Link 2: the first's turn writes while the second is paused.
+            let at = started(&kept, &first, &item).await;
+            assert_eq!(depths(&kept, &first).await, (2, 0));
+            let item = kept.written(&item, written_by(member_of(&first))).await;
+            completed(&kept, &first, at).await;
+            assert_eq!(
+                kept.row(&second).await,
+                before,
+                "{}: the paused record takes no mark and is told of no deeper chain",
+                kept.name()
+            );
+            let binding = resumed(&kept, &second).await;
+            started(&kept, &binding, &item).await;
+            assert_eq!(
+                depths(&kept, &second).await,
+                (0, 0),
+                "{}: the turn it owes by its place stands in no chain",
+                kept.name()
+            );
+        }
+    }
+
+    /// A start that started nothing gives its depth back to the turn that
+    /// is owed again: after a withdrawal, and after an end of a run that
+    /// staged nothing, the turn starts at the same link, not at a later
+    /// one and not outside the chain.
+    #[tokio::test]
+    async fn attention_exchange_start_that_started_nothing_gives_its_depth_back() {
+        for kept in Kept::both().await {
+            let (item, first) = kept.goal("a withdrawn start in a chain", None).await;
+            let second = another_pursuer(&kept, &item).await;
+            let item = kept.item(&item).await;
+            let item = kept.written(&item, written_by(member_of(&first))).await;
+            let item = turn_that_writes(&kept, &second, &item).await;
+            let at = started(&kept, &first, &item).await;
+            assert_eq!(depths(&kept, &first).await, (2, 0));
+            let starts = kept.row(&first).await.weighing.starts;
+            kept.withdraw(&first, at, starts - 1).await;
+            assert_eq!(
+                depths(&kept, &first).await,
+                (0, 2),
+                "{}: the withdrawn start gives its depth back",
+                kept.name()
+            );
+            let at = started(&kept, &first, &item).await;
+            assert_eq!(
+                depths(&kept, &first).await,
+                (2, 0),
+                "{}: the turn starts at the same link",
+                kept.name()
+            );
+            let starts = kept.row(&first).await.weighing.starts;
+            kept.end(&first, &never_staged_end(at, starts - 1)).await;
+            assert_eq!(
+                depths(&kept, &first).await,
+                (0, 2),
+                "{}: an end that staged nothing gives the depth back as well",
+                kept.name()
+            );
+            let at = started(&kept, &first, &item).await;
+            assert_eq!(depths(&kept, &first).await, (2, 0));
+            completed(&kept, &first, at).await;
+        }
+    }
+
+    /// Writes that name nobody make no chain the store can tell: every
+    /// turn they owe starts, however many, and no depth is kept. A host
+    /// that names no writer is never held.
+    #[tokio::test]
+    async fn attention_exchange_by_unnamed_writes_is_never_held() {
+        let limit = ATTENTION_EXCHANGE_START_LIMIT;
+        for kept in Kept::both().await {
+            let (item, first) = kept.goal("writes that name nobody", None).await;
+            let second = another_pursuer(&kept, &item).await;
+            let item = kept.item(&item).await;
+            let mut item = kept.written(&item, written_by_nobody_named()).await;
+            for _ in 0..(2 * limit + 2) {
+                let first_at = started(&kept, &first, &item).await;
+                let second_at = started(&kept, &second, &item).await;
+                item = kept.written(&item, written_by_nobody_named()).await;
+                completed(&kept, &first, first_at).await;
+                completed(&kept, &second, second_at).await;
+                for binding in [&first, &second] {
+                    assert_eq!(depths(&kept, binding).await, (0, 0));
+                }
+            }
+        }
+    }
+
+    /// THE SAME HOST FACT. Whether a named writer pursues the item, and
+    /// which start is its own, is read from what decides whose a record
+    /// is. A member that writes under its own key while its binding names
+    /// its session pursues the item only where the host says that session
+    /// is the member's: there its write owes the other pursuer a link,
+    /// and a write made while its own start stands owes the link after
+    /// that start's. Where the host says it of no session, the member is
+    /// a named writer that pursues nothing as far as the store can tell:
+    /// the turn its write owes stands in no chain.
+    #[tokio::test]
+    async fn attention_exchange_reads_who_pursues_from_the_hosts_fact_of_the_writers_sessions() {
+        for kept in Kept::both().await {
+            let (item, first) = kept.goal("who pursues, by the host's fact", None).await;
+            let second = another_pursuer(&kept, &item).await;
+            let item = kept.item(&item).await;
+
+            let item = kept
+                .written(&item, written_by_the_member_of_the_session(&first))
+                .await;
+            assert_eq!(
+                depths(&kept, &second).await,
+                (0, 1),
+                "{}: a pursuer by the host's fact: its write owes link 1",
+                kept.name()
+            );
+            let item = turn_that_writes(&kept, &second, &item).await;
+            let at = started(&kept, &first, &item).await;
+            assert_eq!(depths(&kept, &first).await, (2, 0));
+            let item = kept
+                .written(&item, written_by_the_member_of_the_session(&first))
+                .await;
+            assert_eq!(
+                depths(&kept, &second).await,
+                (0, 3),
+                "{}: the host's fact finds the writer's own standing start: link 3",
+                kept.name()
+            );
+            completed(&kept, &first, at).await;
+
+            // The same member writes again, and the host says of no
+            // session that it is the member's.
+            kept.written(
+                &item,
+                written_by(AttentionWriter::Member(member_bound_by_its_session())),
+            )
+            .await;
+            assert_eq!(
+                depths(&kept, &second).await,
+                (0, 0),
+                "{}: a named writer the host cannot tie to a binding pursues nothing: no link",
                 kept.name()
             );
         }
     }
 
     /// The two members of the exchange are left out of the stored record
-    /// while they are at rest, so such a record is stored in the form it
-    /// had before them; a build that does not know them refuses a record
-    /// that carries one, and never reads it as a record without.
+    /// while they are 0, so such a record is stored in the form it had
+    /// before them; a build that does not know them refuses a record that
+    /// carries one, and never reads it as a record without.
     #[test]
     fn attention_exchange_members_are_left_out_at_rest_and_refused_by_a_build_without_them() {
         #[derive(Debug, serde::Deserialize)]
@@ -24432,11 +24856,11 @@ pub(super) mod tests {
 
         for carrying in [
             AttentionWeighing {
-                exchange_starts: 1,
+                exchange_depth: 1,
                 ..at_rest
             },
             AttentionWeighing {
-                exchange_owed_by_a_pursuer: true,
+                exchange_owed_depth: 1,
                 ..at_rest
             },
         ] {
@@ -24452,53 +24876,138 @@ pub(super) mod tests {
         }
     }
 
-    /// THE SAME HOST FACT. Whether a named writer pursues the item is read
-    /// from what decides whose a record is. A member that writes under its
-    /// own key while its binding names its session pursues the item only
-    /// where the host says that session is the member's: there its write
-    /// owes the other pursuer a turn of the exchange. Where the host says
-    /// it of no session, the member is a named writer that pursues nothing
-    /// as far as the store can tell: its write sets the other's count
-    /// back, so an exchange such a member takes part in is never held.
+    // THE TWO ROWS THAT TELL THE CHAIN RULE FROM A COUNT OF A BINDING'S OWN
+    // STARTS. They read decisions only, and no member of a record, so the
+    // same text runs against either rule.
+
+    /// One more member that pursues `item`, for the two rows below.
+    async fn pursuer_beside(kept: &Kept, item: &WorkItem) -> WorkAttentionBinding {
+        let current = kept.item(item).await;
+        kept.service()
+            .bind_goal_attention(GoalBindExistingRequest {
+                item_id: current.id.clone(),
+                expected_item_revision: current.revision,
+                realm_id: None,
+                namespace: None,
+                target: session_target(),
+                mode: WorkAttentionMode::Pursue,
+                delegated_authority: AttentionDelegatedAuthority::CloseIfPolicyAllows,
+                projection_policy: AttentionProjectionPolicy::default(),
+            })
+            .await
+            .expect("a pursuer beside the first")
+            .attention
+    }
+
+    /// The turn the binding owes, by decisions alone: it starts, writes
+    /// the item once under the binding's own name when `writes`, and
+    /// completes; the item as the turn left it. `None` when the start was
+    /// not made for a cause the record carries.
+    async fn turn_by_decisions(
+        kept: &Kept,
+        binding: &WorkAttentionBinding,
+        item: &WorkItem,
+        writes: bool,
+    ) -> Option<WorkItem> {
+        let offered = kept.row(binding).await.weighing.starts;
+        let decision = kept.decide(binding, item, offered).await;
+        if matches!(decision, AttentionTurnStartDecision::NotStarted { .. }) {
+            return None;
+        }
+        assert_eq!(
+            decision,
+            AttentionTurnStartDecision::Started {
+                starts: offered + 1
+            },
+            "{}: an owed turn starts, or is not started for the exchange limit",
+            kept.name()
+        );
+        let after = if writes {
+            kept.written(item, written_by(member_of(binding))).await
+        } else {
+            item.clone()
+        };
+        kept.complete(binding, item.revision, offered, 0).await;
+        Some(after)
+    }
+
+    /// THREE PURSUERS THAT ANSWER EACH OTHER IN A RING ARE STOPPED. One
+    /// writes the item outside any turn. Of the two others one answers
+    /// with a turn that writes nothing and the next with a turn that
+    /// writes, and so on around the ring, each turn started for the write
+    /// of the turn before it. After as many links as the limit nobody's
+    /// turn starts.
     #[tokio::test]
-    async fn attention_exchange_reads_who_pursues_from_the_hosts_fact_of_the_writers_sessions() {
+    async fn attention_exchange_three_pursuers_answering_in_a_ring_are_stopped() {
+        let limit = usize::try_from(ATTENTION_EXCHANGE_START_LIMIT).expect("a small limit");
         for kept in Kept::both().await {
-            let (item, first) = kept.goal("who pursues, by the host's fact", None).await;
-            let second = second_pursuer(&kept, &item).await;
+            let (item, a) = kept.goal("three in a ring, by decisions", None).await;
+            let b = pursuer_beside(&kept, &item).await;
+            let c = pursuer_beside(&kept, &item).await;
+            let ring = [a, b, c];
             let item = kept.item(&item).await;
+            let mut item = kept.written(&item, written_by(member_of(&ring[0]))).await;
+            let mut stopped_after = None;
+            for link in 0..(6 * limit) {
+                let quiet = &ring[(link + 2) % 3];
+                let writer = &ring[(link + 1) % 3];
+                let quiet_started = turn_by_decisions(&kept, quiet, &item, false)
+                    .await
+                    .is_some();
+                let Some(written) = turn_by_decisions(&kept, writer, &item, true).await else {
+                    assert!(
+                        !quiet_started,
+                        "{}: where the writing turn is not started, the quiet one is not either",
+                        kept.name()
+                    );
+                    stopped_after = Some(link);
+                    break;
+                };
+                assert!(
+                    quiet_started,
+                    "{}: link {link}: both turns start",
+                    kept.name()
+                );
+                item = written;
+            }
+            assert_eq!(
+                stopped_after,
+                Some(limit),
+                "{}: the ring is stopped after as many links as the limit",
+                kept.name()
+            );
+        }
+    }
 
-            // The first binding's member writes under its own key, and the
-            // host says the binding's session is that member's.
-            let item = kept
-                .written(&item, written_by_the_member_of_the_session(&first))
-                .await;
-            assert_eq!(
-                exchange(&kept, &second).await,
-                (0, true),
-                "{}: a pursuer by the host's fact: its write owes the second a turn of the exchange",
-                kept.name()
-            );
-            let item = turn_that_writes(&kept, &second, &item, 0).await;
-            assert_eq!(
-                exchange(&kept, &second).await,
-                (1, false),
-                "{}: and that turn is counted",
-                kept.name()
-            );
-
-            // The same member writes again, and the host says of no
-            // session that it is the member's.
-            kept.written(
-                &item,
-                written_by(AttentionWriter::Member(member_bound_by_its_session())),
-            )
-            .await;
-            assert_eq!(
-                exchange(&kept, &second).await,
-                (0, false),
-                "{}: a named writer the host cannot tie to a binding pursues nothing: the count is set back",
-                kept.name()
-            );
+    /// A TURN OWED BY A WRITE MADE OUTSIDE ANY TURN ALWAYS STARTS. One
+    /// pursuer writes the item outside any turn, time after time; the
+    /// other answers each write with a turn that writes, and the first
+    /// answers that with a turn that writes nothing. No chain grows out of
+    /// it, however often it happens: every one of those turns starts.
+    #[tokio::test]
+    async fn attention_exchange_turn_owed_by_a_write_made_outside_any_turn_always_starts() {
+        let times = 3 * ATTENTION_EXCHANGE_START_LIMIT;
+        for kept in Kept::both().await {
+            let (item, first) = kept.goal("a fresh write, by decisions", None).await;
+            let second = pursuer_beside(&kept, &item).await;
+            let mut item = kept.item(&item).await;
+            for time in 0..times {
+                item = kept.written(&item, written_by(member_of(&first))).await;
+                let answered = turn_by_decisions(&kept, &second, &item, true).await;
+                assert!(
+                    answered.is_some(),
+                    "{}: time {time}: the turn owed by the write made outside any turn starts",
+                    kept.name()
+                );
+                item = answered.expect("the answering turn");
+                assert!(
+                    turn_by_decisions(&kept, &first, &item, false)
+                        .await
+                        .is_some(),
+                    "{}: time {time}: the first's quiet turn starts",
+                    kept.name()
+                );
+            }
         }
     }
 }

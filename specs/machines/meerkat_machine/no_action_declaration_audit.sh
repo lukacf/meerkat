@@ -18,15 +18,15 @@
 # reruns the same space once per reachability witness, with that witness's
 # negation as an extra action property, and requires TLC to report exactly
 # that violation, so the properties are not vacuous. With --mutants it then
-# seeds sixteen defects into a copy of the generated model (the boundary, the
+# seeds eighteen defects into a copy of the generated model (the boundary, the
 # resolved tool calls and the extraction each asking the model again after a
 # declaration, a run start and a cancelled boundary that keep the reason, a
 # resume that stays at the model request, a declaration and a resume for a
 # run that is not current, a declaration at the model request, a resume that
 # records another reason than its own, a round registration and a satisfied
 # barrier that each drop the reason, a completion that records no run, a
-# failed run that keeps the reason, a binding that keeps the reason, a drain
-# that keeps the reason) and
+# failed run that keeps the reason, a binding and a drain that keep the
+# reason, each in one of its two forms at a time) and
 # requires TLC to refuse each
 # with the property or invariant it breaks. An anchor this script expects but cannot
 # find fails the run. Each TLC run is held to the canonical lane's per-run
@@ -135,7 +135,8 @@ fi
 for witness in Declared Resumed DeclaredCompleted DeclaredCommitted CancelWins Replaced NextRunStarted \
   DeclaredBehindBarrier BarrierDeclaredCompleted LoopOrderCompleted LoopOrderBarrierCompleted \
   FailedInTheDeclaringRound FailedAfterCompleted RunCompletedKeeps BindingClears \
-  LaterRunCompleted LaterRunFailed DrainClears DrainedRunCompleted; do
+  LaterRunCompleted LaterRunFailed DrainClears DrainedRunCompleted \
+  RetainingBindingClears RetainingDrainClears; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "
   NotAuditWitness${witness}"
@@ -320,14 +321,21 @@ PY
     'set_var("turn_no_action_reason", "IF (IF (terminal_outcome = None) THEN TRUE ELSE (terminal_outcome = Some(\"None\"))) THEN None ELSE turn_no_action_reason", ["RunFailed"])' "$@"
   # A binding that keeps the reason: the next run would be bound beside the
   # committed turn's declaration, and its own end would read as that
-  # declaration's.
+  # declaration's. Each of the binding's two forms is seeded alone, so each
+  # form's clear is refused for itself.
   mutate binding_keeps_the_reason \
     "Error: Invariant AuditCompletedReasonNamesItsRun is violated" \
-    'keep_var("turn_no_action_reason", ["PrepareAttached", "PrepareAttachedRetainingUnsettledCompletion"])' "$@"
+    'keep_var("turn_no_action_reason", ["PrepareAttached"])' "$@"
+  mutate retaining_binding_keeps_the_reason \
+    "Error: Invariant AuditCompletedReasonNamesItsRun is violated" \
+    'keep_var("turn_no_action_reason", ["PrepareAttachedRetainingUnsettledCompletion"])' "$@"
   # A drain that keeps the reason: the same defect at the binding of a queued
-  # run by a retired session's drain.
+  # run by a retired session's drain, in each of its two forms.
   mutate drain_keeps_the_reason \
     "Error: Invariant AuditCompletedReasonNamesItsRun is violated" \
-    'keep_var("turn_no_action_reason", ["DrainQueuedRunRetired", "DrainQueuedRunRetiredRetainingUnsettledCompletion"])' "$@"
+    'keep_var("turn_no_action_reason", ["DrainQueuedRunRetired"])' "$@"
+  mutate retaining_drain_keeps_the_reason \
+    "Error: Invariant AuditCompletedReasonNamesItsRun is violated" \
+    'keep_var("turn_no_action_reason", ["DrainQueuedRunRetiredRetainingUnsettledCompletion"])' "$@"
 fi
 echo "no-action declaration audit passed at model_step_count <= ${max_steps}"

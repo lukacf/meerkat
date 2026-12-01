@@ -337,8 +337,8 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # tool_grant_gate_audit.sh requires each of its ten reachability witnesses
 # violated, and with --mutants each of its nine seeded defects' property or
 # invariant.
-# no_action_declaration_audit.sh requires each of its nineteen reachability
-# witnesses violated, and with --mutants each of its sixteen seeded defects'
+# no_action_declaration_audit.sh requires each of its twenty-one reachability
+# witnesses violated, and with --mutants each of its eighteen seeded defects'
 # property or invariant.
 # generation_highwater_audit.sh requires each of its six reachability
 # witnesses violated, the success line for its reset run and its reset
@@ -1426,6 +1426,8 @@ printf '%s\n' \
   'echo "Error: Action property NotAuditWitnessLaterRunFailed is violated."' \
   'echo "Error: Action property NotAuditWitnessDrainClears is violated."' \
   'echo "Error: Action property NotAuditWitnessDrainedRunCompleted is violated."' \
+  'echo "Error: Action property NotAuditWitnessRetainingBindingClears is violated."' \
+  'echo "Error: Action property NotAuditWitnessRetainingDrainClears is violated."' \
   'echo "Error: Invariant no_action_reason_stands_only_at_a_round_end is violated."' \
   'echo "Error: Invariant AuditReasonNamesItsDeclaringRun is violated."' \
   'echo "Error: Action property AuditResumeGoesToTheBoundary is violated."' \

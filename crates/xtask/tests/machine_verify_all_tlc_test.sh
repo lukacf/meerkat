@@ -673,7 +673,7 @@ fi
 # driven too, and the agent loop's own order (the declaration before the
 # round's registration) is witnessed to its completion. The audit's header
 # names the arms that write the reason and are not driven. It requires
-# nineteen witnesses reached and refuses sixteen seeded defects (--mutants).
+# twenty-one witnesses reached and refuses eighteen seeded defects (--mutants).
 # 8 steps reach every witness. It runs in shard audits-av.
 no_action_declaration_audit="${workspace_root}/specs/machines/meerkat_machine/no_action_declaration_audit.sh"
 if [[ ! -x "${no_action_declaration_audit}" ]]; then
@@ -1850,9 +1850,9 @@ run_machine_verify() {
 # stays one, and if its first hosted run passes 720 s the seeded defects are
 # cut over two shards; that run replaces the estimate;
 # audits-av = the no-action declaration audit with --mutants, alone:
-# twenty-five TLC runs, 182 s locally with 8 TLC workers on a loaded host.
+# forty TLC runs, 315 s locally with 8 TLC workers on a loaded host.
 # It has not run on a hosted runner. An estimate, not a measurement: about
-# 200-340 s at 1.1-1.85x; the shard's first hosted run replaces the estimate;
+# 350-580 s at 1.1-1.85x; the shard's first hosted run replaces the estimate;
 # audits-k, audits-m, audits-n and audits-o = the identity entry audit's
 # declared apply parts with --mutants, each alone: apply 384-460 (the shard
 # 396-484 s), legacy 596-726 (605-751 s), roles 563-740 (604-745 s, and

@@ -100,12 +100,13 @@
 \* declaring round and a run that fails after its declared turn completed
 \* each end Failed with no reason; a RunCompleted after the declared turn
 \* completed leaves the turn completed with its reason; the binding of a
-\* run after the commit clears the reason; a run bound after such a
-\* commit that completes, or fails, finds no earlier reason; and the drain
-\* of a retired session clears the reason as it binds a queued run, which
-\* then completes with no earlier reason.
+\* run after the commit clears the reason, in each of its two forms; a run
+\* bound after such a commit that completes, or fails, finds no earlier
+\* reason; and the drain of a retired session clears the reason as it binds
+\* a queued run, in each of its two forms, and that run then completes
+\* with no earlier reason.
 \* With
-\* --mutants the runner also checks that sixteen
+\* --mutants the runner also checks that eighteen
 \* seeded defects are refused: the boundary, the resolved tool calls and
 \* the extraction each asking the model again after a declaration, a run
 \* start and a cancelled boundary that keep the reason, a resume that stays
@@ -114,8 +115,9 @@
 \* properties left out of that run), a declaration at the model request, a
 \* resume that records another reason than its own, a round registration
 \* and a satisfied barrier that each drop the reason, a completion that
-\* records no run, a failed run that keeps the reason, a binding that
-\* keeps the reason, and a drain that keeps the reason.
+\* records no run, a failed run that keeps the reason, and a binding and a
+\* drain that keep the reason, each seeded in one of its two forms at a
+\* time.
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* no_action_declaration_audit.sh.
@@ -167,16 +169,16 @@ AuditResume(r, reason) == ResumeDeclaredNoActionToBoundary(r, reason)
 \* A run's failure as the runtime reports it: no apply failure cause, no
 \* message, not a machine terminal failure, no source.
 AuditRunFailed(r) == RunFailed(r, None, None, FALSE, None, "alpha")
-\* The binding of a run after a commit, with and without a completion
+\* The binding of a run after a commit, without and with a completion
 \* result still unsettled.
-AuditBind(r) ==
-    \/ PrepareAttached(AuditSession, r)
-    \/ PrepareAttachedRetainingUnsettledCompletion(AuditSession, r)
-\* The binding of a queued run by the drain of a retired session, with and
-\* without a completion result still unsettled.
-AuditDrain(r) ==
-    \/ DrainQueuedRunRetired(r)
-    \/ DrainQueuedRunRetiredRetainingUnsettledCompletion(r)
+AuditBindPlain(r) == PrepareAttached(AuditSession, r)
+AuditBindRetaining(r) == PrepareAttachedRetainingUnsettledCompletion(AuditSession, r)
+AuditBind(r) == AuditBindPlain(r) \/ AuditBindRetaining(r)
+\* The binding of a queued run by the drain of a retired session, without
+\* and with a completion result still unsettled.
+AuditDrainPlain(r) == DrainQueuedRunRetired(r)
+AuditDrainRetaining(r) == DrainQueuedRunRetiredRetainingUnsettledCompletion(r)
+AuditDrain(r) == AuditDrainPlain(r) \/ AuditDrainRetaining(r)
 
 AuditPrefix ==
     \/ model_step_count = 0 /\ AuditStartFirst(AuditFirstRun)
@@ -425,10 +427,16 @@ AuditWitnessRunCompletedKeepsStep ==
     /\ turn_phase' = "Completed"
     /\ turn_no_action_reason' = turn_no_action_reason
 \* The binding of a run after the commit of a declared completed turn
-\* clears the reason.
+\* clears the reason: the form with no completion result unsettled.
 AuditWitnessBindingClearsStep ==
     /\ turn_no_action_reason # None
-    /\ \E r \in AuditRuns : AuditBind(r)
+    /\ \E r \in AuditRuns : AuditBindPlain(r)
+    /\ turn_no_action_reason' = None
+\* The same for the form that retains an unsettled completion result (the
+\* run's own RunCompleted came before the commit).
+AuditWitnessRetainingBindingClearsStep ==
+    /\ turn_no_action_reason # None
+    /\ \E r \in AuditRuns : AuditBindRetaining(r)
     /\ turn_no_action_reason' = None
 \* A run bound after such a commit completes with no turn of its own
 \* started: it finds no earlier reason and leaves none.
@@ -445,10 +453,17 @@ AuditWitnessLaterRunFailedStep ==
     /\ turn_phase' = "Failed"
     /\ turn_no_action_reason' = None
 \* The drain of a retired session binds a queued run after the commit of a
-\* declared completed turn, and clears the reason.
+\* declared completed turn, and clears the reason: the form with no
+\* completion result unsettled.
 AuditWitnessDrainClearsStep ==
     /\ turn_no_action_reason # None
-    /\ \E r \in AuditRuns : AuditDrain(r)
+    /\ \E r \in AuditRuns : AuditDrainPlain(r)
+    /\ turn_no_action_reason' = None
+\* The same for the drain's form that retains an unsettled completion
+\* result.
+AuditWitnessRetainingDrainClearsStep ==
+    /\ turn_no_action_reason # None
+    /\ \E r \in AuditRuns : AuditDrainRetaining(r)
     /\ turn_no_action_reason' = None
 \* A run so drained completes with no turn of its own started: it finds no
 \* earlier reason and leaves none.
@@ -477,5 +492,7 @@ NotAuditWitnessBindingClears == [][~AuditWitnessBindingClearsStep]_vars
 NotAuditWitnessLaterRunCompleted == [][~AuditWitnessLaterRunCompletedStep]_vars
 NotAuditWitnessLaterRunFailed == [][~AuditWitnessLaterRunFailedStep]_vars
 NotAuditWitnessDrainClears == [][~AuditWitnessDrainClearsStep]_vars
+NotAuditWitnessRetainingBindingClears == [][~AuditWitnessRetainingBindingClearsStep]_vars
+NotAuditWitnessRetainingDrainClears == [][~AuditWitnessRetainingDrainClearsStep]_vars
 NotAuditWitnessDrainedRunCompleted == [][~AuditWitnessDrainedRunCompletedStep]_vars
 ====

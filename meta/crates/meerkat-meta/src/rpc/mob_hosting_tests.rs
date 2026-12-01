@@ -3015,7 +3015,7 @@ fn composed(mob_id: &str, word: &str) -> Value {
 /// loops.
 async fn stands(host: &UnifiedRuntime, mob_id: &str, expected: &Value, when: &str) -> Value {
     let mut last = Value::Null;
-    let waited = tokio::time::timeout(Duration::from_secs(60), async {
+    let waited = tokio::time::timeout(Duration::from_mins(1), async {
         loop {
             let answered = result(host, "meta/mobs/standing", json!({"mob_id": mob_id})).await;
             if answered == *expected {

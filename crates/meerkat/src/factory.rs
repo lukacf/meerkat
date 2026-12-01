@@ -30910,6 +30910,51 @@ mod prepared_agent_tests {
         );
     }
 
+    /// A member whose host names the native tools it keeps, and does not
+    /// name the handover tool (a record made on a runtime that had none),
+    /// is built without it and shows the list it showed before: the surface
+    /// its gate decides and the finished agent's tools are those of the same
+    /// build under a gate that names no set, less that one name. The build
+    /// whose gate names no set has the tool.
+    #[cfg(feature = "session-compaction")]
+    #[tokio::test]
+    async fn a_gated_build_whose_gate_does_not_name_the_handover_tool_shows_its_old_list() {
+        let handover = meerkat_core::COMPACTION_HANDOVER_TOOL_NAME;
+        let (unnamed, visible_unnamed) = gated_surface(None).await;
+        let every = names_in(&unnamed);
+        assert!(
+            every.contains(handover) && visible_unnamed.iter().any(|name| name == handover),
+            "a build whose gate names no set has the handover tool: {visible_unnamed:?}"
+        );
+
+        let keeps: meerkat_core::ToolNameSet = every
+            .iter()
+            .filter(|name| name.as_str() != handover)
+            .map(String::as_str)
+            .collect();
+        let (narrowed, visible) = gated_surface(Some(keeps)).await;
+
+        let old_names: std::collections::BTreeSet<String> = every
+            .iter()
+            .filter(|name| name.as_str() != handover)
+            .cloned()
+            .collect();
+        assert_eq!(
+            names_in(&narrowed),
+            old_names,
+            "the surface the gate decides is the one without the handover tool"
+        );
+        let old_visible: Vec<String> = visible_unnamed
+            .iter()
+            .filter(|name| name.as_str() != handover)
+            .cloned()
+            .collect();
+        assert_eq!(
+            visible, old_visible,
+            "the agent shows the list it showed before the tool existed"
+        );
+    }
+
     #[tokio::test]
     async fn an_aborted_preparation_builds_nothing() {
         let factory = AgentFactory::minimal().builtins(true);

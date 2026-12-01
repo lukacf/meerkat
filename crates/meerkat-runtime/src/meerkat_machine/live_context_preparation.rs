@@ -181,6 +181,15 @@ impl MeerkatMachine {
                 })?;
             match readiness {
                 dsl::LiveContextDeliveryReadiness::Ready => return Ok(()),
+                // A released value this machine no longer answers: a failed
+                // bootstrap observes as `Ready`. The arm keeps the answer
+                // the released reader gave, for a machine that does answer
+                // it.
+                dsl::LiveContextDeliveryReadiness::Failed => {
+                    return Err(RuntimeDriverError::ValidationFailed {
+                        reason: "bootstrap delivery barrier failed".into(),
+                    });
+                }
                 dsl::LiveContextDeliveryReadiness::Revoked => {
                     return Err(RuntimeDriverError::LiveContextBarrierRevoked {
                         session_id: session_id.to_string(),

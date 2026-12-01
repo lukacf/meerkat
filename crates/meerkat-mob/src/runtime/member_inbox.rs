@@ -4,9 +4,9 @@
 //! member without recording or deciding anything:
 //!
 //! - the member's comms queue holds an item from its arrival until the
-//!   runtime takes it (`arriving`), and keeps the items it handed off, each
-//!   sender's most recent ones in that sender's own bounded list, with the
-//!   sender, both clocks and the outcome (`delivered`);
+//!   runtime takes it (`arriving`), and keeps the most recent items it handed
+//!   off, each sender's in that sender's own bounded list, with the sender,
+//!   both clocks and the outcome (`delivered`);
 //! - the member's runtime input ledger holds every admitted input with its
 //!   lifecycle phase, its clocks and how it ended (`inputs`).
 //!
@@ -22,17 +22,27 @@
 //! - a row whose sender the audience hides from the caller is left out, and
 //!   so is its count; no total counts it;
 //! - a caller who is not entitled to every member
-//!   ([`MemberToolAudience::shows_every_member_to`]) is shown nothing whose
-//!   bound is shared between senders. The queue's delivered rows are kept
-//!   under a bound on how many senders keep rows, and the ledger's ended
-//!   tail is one tail over all senders: what a sender the caller is not
-//!   shown does can move a shown sender's row in both. So for such a caller
-//!   the delivered rows and the ended inputs read hidden, on every answer
-//!   and whatever the member was sent. It is shown what is queued and
-//!   running now, row by row for the senders it is shown, and each shown
-//!   sender's own counts, which no other sender's traffic moves. However
-//!   much, and however many, senders the caller is not shown send, the
-//!   caller's answer is the same;
+//!   ([`MemberToolAudience::shows_every_member_to`]) is shown what is queued,
+//!   waiting and running now of the senders it is shown, row by row in the
+//!   order of the backlog, with those counts, and nothing else. In
+//!   particular it is told nothing that can move with a sender, or a person,
+//!   it is not shown:
+//!   - nothing of what the queue keeps of its hand-offs: the queue keeps
+//!     rows for a bounded number of senders, so whether it keeps anything of
+//!     a shown sender depends on how many other senders handed off since;
+//!   - no ended input: the ledger's ended tail is one tail over all senders;
+//!   - no admission sequence: the session numbers its admitted inputs with
+//!     one counter over every sender, so the number of a shown row counts
+//!     the inputs of senders the caller is not shown. A shown row's place in
+//!     the answer's list is its order among the rows the caller is shown;
+//!   - no input that no peer sent (an operator's, a flow step, an external
+//!     event, the system's own), no peer that is no member, and no peer
+//!     lifecycle notice: the audience answers for members, and was not
+//!     asked about who or what those come from.
+//!
+//!   However much, and however many, senders the caller is not shown send,
+//!   and whatever anybody who is no member sends, the caller's answer is the
+//!   same;
 //! - whether the answer may be incomplete is said from the caller's
 //!   entitlement alone, never from whether something was left out: a caller
 //!   who is not entitled to every member is told so on every read, with no
@@ -63,23 +73,27 @@ use crate::ids::AgentIdentity;
 
 /// Who sent a row of a member's inbox.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum MemberInboxSender {
     /// A member of the same mob: the roster holds it with the sender's comms
     /// peer id.
     Member(AgentIdentity),
-    /// A comms peer that is no member of this mob.
+    /// A comms peer that is no member of this mob. Named only to a caller
+    /// entitled to every member.
     Peer {
         peer_id: PeerId,
         /// The display name fixed at ingress. Not an identity.
         display_name: Option<String>,
     },
     /// The row names no sending peer: a plain external event, an operator's
-    /// input, a flow step or the system's own.
+    /// input, a flow step or the system's own. Shown only to a caller
+    /// entitled to every member.
     NoPeer,
 }
 
 /// Why a part of a member's inbox was not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MemberInboxUnread {
     /// The member has no session: it is not built.
     MemberNotBuilt,
@@ -96,6 +110,7 @@ pub enum MemberInboxUnread {
 /// An item the member's comms queue holds: arrived, not yet taken by the
 /// runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MemberInboxArriving {
     /// The id the arrival is known by on every side: the envelope's id for
     /// an item from a peer.
@@ -111,6 +126,7 @@ pub struct MemberInboxArriving {
 /// An item the member's comms queue handed off, among the most recent ones
 /// of its sender.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MemberInboxDelivered {
     pub interaction_id: Option<InteractionId>,
     pub sender: MemberInboxSender,
@@ -127,6 +143,7 @@ pub struct MemberInboxDelivered {
 
 /// One admitted input of the member, as its runtime's ledger holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MemberInboxInput {
     pub input_id: InputId,
     /// Who sent it. For an input whose origin the ledger no longer holds,
@@ -135,30 +152,41 @@ pub struct MemberInboxInput {
     /// shown without one only to a caller entitled to every member.
     pub sender: Option<MemberInboxSender>,
     pub phase: InputLifecycleState,
+    /// The input's number in the session's admission order, where the
+    /// machine gave it one. The session numbers every admitted input with
+    /// one counter, whoever sent it, so the number is said only to a caller
+    /// entitled to every member: `None` for any other caller, whose rows
+    /// stand in the answer's list in their order among the rows it is shown.
     pub admission_sequence: Option<u64>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub terminal_outcome: Option<InputTerminalOutcome>,
 }
 
-/// What one sender sent the member, counted over the rows this answer shows
-/// and the queue's hand-off counts for that sender.
+/// What one sender has with the member now, counted over the rows this
+/// answer shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MemberInboxSenderCounts {
     pub sender: MemberInboxSender,
     /// Items of this sender the comms queue holds now.
     pub arriving: usize,
-    /// Items of this sender the queue handed off over its life, where the
-    /// queue was read and counts the sender.
-    pub delivered: Option<u64>,
     /// Admitted inputs of this sender that wait for a run.
     pub waiting: usize,
     /// Admitted inputs of this sender a run has taken.
     pub running: usize,
+    /// How many of this sender's hand-offs the queue keeps a row of now: the
+    /// sender's rows in [`MemberInboxRead::delivered`], at most the queue's
+    /// bound for one sender and none once the queue keeps nothing of the
+    /// sender. It is no count of what the sender ever sent. Hidden from a
+    /// caller who is not entitled to every member, on every answer: whether
+    /// the queue keeps anything of a sender can move with other senders.
+    pub delivered_kept: Observed<usize, MemberInboxUnread>,
 }
 
 /// Whether the answer may leave something out because of who asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MemberInboxCompleteness {
     /// The caller is entitled to every member: nothing is left out for who
     /// asked.
@@ -170,16 +198,18 @@ pub enum MemberInboxCompleteness {
 
 /// One member's inbox, as one caller is shown it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MemberInboxRead {
     pub member: AgentIdentity,
     /// Said from the caller's entitlement alone.
     pub completeness: MemberInboxCompleteness,
     /// The comms queue's items that the runtime has not taken yet.
     pub arriving: Observed<Vec<MemberInboxArriving>, MemberInboxUnread>,
-    /// The comms queue's hand-offs, oldest first: each sender's most recent
-    /// ones. Hidden from a caller who is not entitled to every member, on
-    /// every answer: the queue bounds how many senders keep rows, so a row
-    /// here can move with what another sender does.
+    /// The hand-offs the comms queue keeps, oldest first: each sender's most
+    /// recent ones, for the senders the queue keeps rows of. Hidden from a
+    /// caller who is not entitled to every member, on every answer: the
+    /// queue keeps rows for a bounded number of senders, so a row here can
+    /// move with what another sender does.
     pub delivered: Observed<Vec<MemberInboxDelivered>, MemberInboxUnread>,
     /// The admitted inputs that wait for a run, in the machine's backlog
     /// order.
@@ -191,7 +221,9 @@ pub struct MemberInboxRead {
     /// tail is one tail over all senders.
     pub ended_tail: Observed<Vec<MemberInboxInput>, MemberInboxUnread>,
     /// Counts per sender the caller is shown, ordered by sender. A sender the
-    /// caller is not shown has no entry, and no entry counts its items.
+    /// caller is not shown has no entry, and no entry counts its items. For
+    /// a caller who is not entitled to every member only a sender with an
+    /// item queued, waiting or running has an entry.
     pub senders: Vec<MemberInboxSenderCounts>,
 }
 
@@ -241,7 +273,10 @@ impl SenderSight {
         }
         match peer_id {
             Some(peer_id) => self.peer(peer_id, display_name.map(|name| name.as_str().to_string())),
-            None => Some(MemberInboxSender::NoPeer),
+            // An item no peer sent (a plain external event) comes from
+            // somebody the audience was not asked about: shown only to a
+            // caller entitled to every member.
+            None => self.entitled_to_all.then_some(MemberInboxSender::NoPeer),
         }
     }
 
@@ -265,12 +300,11 @@ impl SenderSight {
                 Err(_) if self.entitled_to_all => Some(None),
                 Err(_) => None,
             },
-            Some(
-                InputOrigin::Operator | InputOrigin::Flow { .. } | InputOrigin::External { .. },
-            ) => Some(Some(MemberInboxSender::NoPeer)),
-            // The system's own input, and an origin this read does not know:
-            // what caused it is not read here, so it is shown only to a
-            // caller entitled to every member.
+            // An input no peer sent: an operator's, a flow step, an external
+            // event, the system's own, and an origin this read does not
+            // know. Who or what it comes from is nobody the audience was
+            // asked about, so it is shown only to a caller entitled to every
+            // member.
             Some(_) if self.entitled_to_all => Some(Some(MemberInboxSender::NoPeer)),
             Some(_) => None,
             // The ledger no longer holds the origin: the queue's delivered
@@ -285,22 +319,22 @@ impl SenderSight {
     }
 }
 
-type SenderCounts = BTreeMap<MemberInboxSender, MemberInboxSenderCounts>;
+/// One sender's counts while an answer is put together.
+#[derive(Default)]
+struct SenderTally {
+    arriving: usize,
+    waiting: usize,
+    running: usize,
+    /// The rows the queue keeps of the sender. Counted only for a caller
+    /// entitled to every member.
+    delivered_kept: usize,
+}
+
+type SenderCounts = BTreeMap<MemberInboxSender, SenderTally>;
 
 /// The counts of `sender`, created at zero on first use.
-fn count_for<'a>(
-    counts: &'a mut SenderCounts,
-    sender: &MemberInboxSender,
-) -> &'a mut MemberInboxSenderCounts {
-    counts
-        .entry(sender.clone())
-        .or_insert_with(|| MemberInboxSenderCounts {
-            sender: sender.clone(),
-            arriving: 0,
-            delivered: None,
-            waiting: 0,
-            running: 0,
-        })
+fn count_for<'a>(counts: &'a mut SenderCounts, sender: &MemberInboxSender) -> &'a mut SenderTally {
+    counts.entry(sender.clone()).or_default()
 }
 
 /// What the caller is shown of the member's queue.
@@ -313,10 +347,11 @@ struct ShownQueue {
 
 /// The rows of `queue` the caller is shown, and their counts.
 ///
-/// Every caller is shown the queued items of the senders it sees and those
-/// senders' own counts. The delivered rows are read only for a caller
-/// entitled to every member: the queue bounds how many senders keep rows,
-/// so whether a sender still has its rows can depend on other senders.
+/// Every caller is shown the queued items of the senders it sees. What the
+/// queue keeps of its hand-offs is read only for a caller entitled to every
+/// member: the queue keeps rows for a bounded number of senders, so whether
+/// it keeps anything of a sender can depend on other senders, and nothing of
+/// it, no row and no number, is taken for any other caller.
 fn shown_queue(
     sight: &SenderSight,
     queue: &PeerIngressInboxSnapshot,
@@ -344,46 +379,39 @@ fn shown_queue(
 
     let mut delivered = Vec::new();
     let mut sender_by_input = BTreeMap::new();
-    let mut show = |row: &PeerIngressDeliveredSnapshot| {
-        let Some(sender) =
-            sight.queue_sender(row.class, row.canonical_peer_id, row.display_name.as_ref())
-        else {
-            return;
-        };
-        if let Some(input_id) = row.runtime_input_id.as_ref() {
-            sender_by_input.insert(input_id.0, sender.clone());
-        }
-        delivered.push(MemberInboxDelivered {
-            interaction_id: row.interaction_id,
-            sender,
-            kind: row.kind,
-            class: row.class,
-            enqueued_at: row.enqueued_at,
-            delivered_at: row.delivered_at,
-            outcome: row.outcome,
-            runtime_input_id: row.runtime_input_id.clone(),
-        });
-    };
-    for sender_counts in &queue.delivered_by_sender {
-        let Some(sender) = sight.peer(
-            sender_counts.canonical_peer_id,
-            sender_counts
-                .display_name
-                .as_ref()
-                .map(|name| name.as_str().to_string()),
-        ) else {
-            continue;
-        };
-        // A sender's counts are its own: no other sender's traffic moves
-        // them, so every caller is shown the counts of the senders it sees.
-        count_for(counts, &sender).delivered = Some(sender_counts.total());
-        // The rows are kept under a bound on how many senders keep rows:
-        // only a caller entitled to every member reads them.
-        if sight.entitled_to_all {
-            sender_counts.recent.iter().for_each(&mut show);
-        }
-    }
     if sight.entitled_to_all {
+        let mut show = |row: &PeerIngressDeliveredSnapshot| {
+            let Some(sender) =
+                sight.queue_sender(row.class, row.canonical_peer_id, row.display_name.as_ref())
+            else {
+                return;
+            };
+            if let Some(input_id) = row.runtime_input_id.as_ref() {
+                sender_by_input.insert(input_id.0, sender.clone());
+            }
+            delivered.push(MemberInboxDelivered {
+                interaction_id: row.interaction_id,
+                sender,
+                kind: row.kind,
+                class: row.class,
+                enqueued_at: row.enqueued_at,
+                delivered_at: row.delivered_at,
+                outcome: row.outcome,
+                runtime_input_id: row.runtime_input_id.clone(),
+            });
+        };
+        for kept in &queue.delivered_by_sender {
+            let Some(sender) = sight.peer(
+                kept.canonical_peer_id,
+                kept.display_name
+                    .as_ref()
+                    .map(|name| name.as_str().to_string()),
+            ) else {
+                continue;
+            };
+            count_for(counts, &sender).delivered_kept = kept.recent.len();
+            kept.recent.iter().for_each(&mut show);
+        }
         queue
             .recent_delivered_without_sender
             .iter()
@@ -435,7 +463,11 @@ fn shown_inputs(
                     input_id: row.input_id,
                     sender,
                     phase: row.phase,
-                    admission_sequence: row.admission_sequence,
+                    // The session's one counter over every sender's inputs:
+                    // said only to a caller entitled to every member. The
+                    // rows keep the ledger's order, which is their order
+                    // among the rows the caller is shown.
+                    admission_sequence: row.admission_sequence.filter(|_| sight.entitled_to_all),
                     created_at: row.created_at,
                     updated_at: row.updated_at,
                     terminal_outcome: row.terminal_outcome,
@@ -501,6 +533,19 @@ fn join_inbox(
     ended_tail: usize,
     mut counts: SenderCounts,
 ) -> MemberInboxRead {
+    // How many rows the queue keeps of a sender is said as the delivered
+    // rows are: hidden from a caller not entitled to every member, and with
+    // the cause where the queue could not be read.
+    let queue_unread = queue.as_ref().err().copied();
+    let delivered_kept = |kept: usize| {
+        if !sight.entitled_to_all {
+            Observed::Hidden
+        } else if let Some(cause) = queue_unread {
+            Observed::NotObserved { cause }
+        } else {
+            Observed::Observed { value: kept }
+        }
+    };
     let (arriving, delivered, sender_by_input) = match queue {
         Err(cause) => (
             Observed::NotObserved { cause },
@@ -549,7 +594,16 @@ fn join_inbox(
         waiting,
         running,
         ended_tail,
-        senders: counts.into_values().collect(),
+        senders: counts
+            .into_iter()
+            .map(|(sender, tally)| MemberInboxSenderCounts {
+                sender,
+                arriving: tally.arriving,
+                waiting: tally.waiting,
+                running: tally.running,
+                delivered_kept: delivered_kept(tally.delivered_kept),
+            })
+            .collect(),
     }
 }
 
@@ -662,62 +716,66 @@ impl MobHandle {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use meerkat_core::PeerIngressSenderDeliveryCounts;
+    use meerkat_core::PeerIngressSenderDelivered;
     use meerkat_core::interaction::PeerIngressTerminalOutcomeKind;
     use std::time::Duration;
 
     fn delivered_row(sender: PeerId, at_secs: u64) -> PeerIngressDeliveredSnapshot {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + at_secs);
-        PeerIngressDeliveredSnapshot {
-            raw_item_id: InteractionId(uuid::Uuid::new_v4()),
-            interaction_id: Some(InteractionId(uuid::Uuid::new_v4())),
-            class: PeerInputClass::ActionableMessage,
-            kind: PeerIngressKind::Message,
-            canonical_peer_id: Some(sender),
-            display_name: None,
-            runtime_input_id: Some(InputId(uuid::Uuid::new_v4())),
-            enqueued_at: at,
-            delivered_at: at,
-            outcome: PeerIngressDeliveredOutcome::Runtime(PeerIngressTerminalOutcomeKind::Accepted),
-        }
+        let mut row = PeerIngressDeliveredSnapshot::new(
+            InteractionId(uuid::Uuid::new_v4()),
+            PeerInputClass::ActionableMessage,
+            PeerIngressKind::Message,
+            at,
+            at,
+            PeerIngressDeliveredOutcome::Runtime(PeerIngressTerminalOutcomeKind::Accepted),
+        );
+        row.interaction_id = Some(InteractionId(uuid::Uuid::new_v4()));
+        row.canonical_peer_id = Some(sender);
+        row.runtime_input_id = Some(InputId(uuid::Uuid::new_v4()));
+        row
     }
 
+    /// What the queue keeps of `sender`: its rows `recent`.
     fn sender_entry(
         sender: PeerId,
         recent: Vec<PeerIngressDeliveredSnapshot>,
-        accepted: u64,
-    ) -> PeerIngressSenderDeliveryCounts {
-        PeerIngressSenderDeliveryCounts {
-            canonical_peer_id: sender,
-            display_name: None,
-            accepted,
-            deduplicated: 0,
-            rejected: 0,
-            volatile_handed_off: 0,
-            recent,
-        }
+    ) -> PeerIngressSenderDelivered {
+        let mut entry = PeerIngressSenderDelivered::new(sender);
+        entry.recent = recent;
+        entry
     }
 
+    /// A ledger row with the next admission sequence: every row a ledger
+    /// holds has one, and the counter runs over every sender's inputs.
     fn input_row(
         input_id: InputId,
         phase: InputLifecycleState,
         origin: Option<InputOrigin>,
         updated_secs: i64,
     ) -> SessionInputRow {
+        static NEXT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let sequence = NEXT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        input_row_admitted(input_id, phase, origin, updated_secs, sequence)
+    }
+
+    /// A ledger row admitted as the session's `sequence`-th input.
+    fn input_row_admitted(
+        input_id: InputId,
+        phase: InputLifecycleState,
+        origin: Option<InputOrigin>,
+        updated_secs: i64,
+        sequence: u64,
+    ) -> SessionInputRow {
         let base = chrono::DateTime::<chrono::Utc>::from_timestamp(1_800_000_000, 0)
             .expect("a fixed instant");
-        SessionInputRow {
-            input_id,
-            phase,
-            admission_sequence: None,
-            origin,
-            created_at: base,
-            updated_at: base + chrono::Duration::seconds(updated_secs),
-            terminal_outcome: (phase == InputLifecycleState::Consumed)
-                .then_some(InputTerminalOutcome::Consumed),
-            last_run_id: None,
-            attempt_count: 0,
-        }
+        let mut row = SessionInputRow::new(input_id, phase, base);
+        row.admission_sequence = Some(sequence);
+        row.origin = origin;
+        row.updated_at = base + chrono::Duration::seconds(updated_secs);
+        row.terminal_outcome =
+            (phase == InputLifecycleState::Consumed).then_some(InputTerminalOutcome::Consumed);
+        row
     }
 
     fn peer_origin(peer: PeerId) -> Option<InputOrigin> {
@@ -731,7 +789,7 @@ mod tests {
     /// The queue's reading with `by_sender` and `notices` as its delivered
     /// record.
     fn queue_with(
-        by_sender: Vec<PeerIngressSenderDeliveryCounts>,
+        by_sender: Vec<PeerIngressSenderDelivered>,
         notices: Vec<PeerIngressDeliveredSnapshot>,
     ) -> PeerIngressInboxSnapshot {
         PeerIngressInboxSnapshot::default().with_delivered(Vec::new(), notices, by_sender, 0)
@@ -760,11 +818,12 @@ mod tests {
     /// byte for byte, whatever the senders it is not shown did: one of them
     /// sending more than every bound, three hundred of them handing off
     /// before and after the sender it is shown (which costs that sender its
-    /// rows in the queue, whose bound is on how many senders keep rows), and
+    /// entry in the queue, whose bound is on how many senders have one), and
     /// more waiting, running and ended inputs of theirs than any tail. Its
-    /// delivered rows and ended inputs read hidden in both scenes; what is
-    /// queued and running of the shown sender, and that sender's own counts,
-    /// are whole in both.
+    /// delivered rows and ended inputs read hidden in both scenes, and it is
+    /// told nothing of what the queue keeps of a sender; what is queued,
+    /// waiting and running of the shown sender, and those counts, are whole
+    /// in both.
     #[test]
     fn a_hidden_senders_rows_beyond_every_bound_change_nothing_a_caller_is_shown() {
         let seen_peer = PeerId(uuid::Uuid::new_v4());
@@ -812,18 +871,15 @@ mod tests {
                 input_row(seen_input(1), InputLifecycleState::Consumed, None, 11),
             ],
         };
-        let quiet_queue = queue_with(
-            vec![sender_entry(seen_peer, seen_rows.clone(), 3)],
-            Vec::new(),
-        );
+        let quiet_queue = queue_with(vec![sender_entry(seen_peer, seen_rows.clone())], Vec::new());
 
         // The heavy scene. The kept sender has a full list of its own and
         // there is a lifecycle notice about it. The three hundred others
         // handed off around the seen sender, and the queue's bound on the
-        // senders that keep rows took the seen sender's rows: its entry keeps
-        // its counts and reads no row. In the ledger the kept sender has more
-        // waiting, running and ended rows than any tail, every ended one newer
-        // than the seen sender's.
+        // senders that have an entry took the seen sender's: the queue keeps
+        // nothing of it. In the ledger the kept sender has more waiting,
+        // running and ended rows than any tail, every ended one newer than
+        // the seen sender's.
         let more = SESSION_INPUTS_ENDED_TAIL_MAX + 8;
         let kept_rows: Vec<_> = (0..meerkat_core::PEER_INGRESS_RECENT_DELIVERED_PER_SENDER)
             .map(|at| delivered_row(kept_peer, 100 + at as u64))
@@ -834,12 +890,10 @@ mod tests {
             sender_entry(
                 other_peers[index],
                 vec![delivered_row(other_peers[index], 200 + index as u64)],
-                1,
             )
         };
         let mut heavy_senders: Vec<_> = (0..others / 2).map(other_entry).collect();
-        heavy_senders.push(sender_entry(seen_peer, Vec::new(), 3));
-        heavy_senders.push(sender_entry(kept_peer, kept_rows.clone(), more as u64));
+        heavy_senders.push(sender_entry(kept_peer, kept_rows.clone()));
         heavy_senders.extend((others / 2..others).map(other_entry));
         let heavy_queue = queue_with(heavy_senders, vec![notice]);
         let heavy_ledger = || {
@@ -907,14 +961,24 @@ mod tests {
         );
         assert_eq!(quiet.running, Observed::Observed { value: Vec::new() });
         assert_eq!(
-            quiet.senders,
-            vec![MemberInboxSenderCounts {
-                sender: MemberInboxSender::Member(seen.clone()),
-                arriving: 0,
-                delivered: Some(3),
-                waiting: 1,
-                running: 0,
-            }]
+            quiet
+                .senders
+                .iter()
+                .map(|counts| (
+                    counts.sender.clone(),
+                    counts.arriving,
+                    counts.waiting,
+                    counts.running
+                ))
+                .collect::<Vec<_>>(),
+            vec![(MemberInboxSender::Member(seen.clone()), 0, 1, 0)]
+        );
+        assert!(
+            quiet
+                .senders
+                .iter()
+                .all(|counts| counts.delivered_kept == Observed::Hidden),
+            "nothing of what the queue keeps of a sender is said"
         );
         // Hidden is said of who asked, also where nothing could be read.
         let unread = join_inbox(
@@ -942,8 +1006,8 @@ mod tests {
 
         // A caller entitled to every member reads the history as the queue
         // and the ledger hold it: the kept sender's rows, the others' and the
-        // notice, none of the seen sender (the queue's bound took them) but
-        // its count, and the tail is the newest of all ended rows.
+        // notice, none of the seen sender (the queue's bound took its
+        // entry), and the tail is the newest of all ended rows.
         let all = answer(&sight(false, true), &heavy_queue, heavy_ledger(), 2);
         assert_eq!(all.completeness, MemberInboxCompleteness::Complete);
         let delivered = all.delivered.value().expect("the queue was read");
@@ -956,16 +1020,42 @@ mod tests {
             "the seen sender has no delivered row left"
         );
         assert_eq!(all.senders.len(), 2 + others);
-        let count_of = |sender: &MemberInboxSender| {
+        let kept_of = |sender: &MemberInboxSender| {
             all.senders
                 .iter()
                 .find(|counts| counts.sender == *sender)
-                .and_then(|counts| counts.delivered)
+                .map(|counts| counts.delivered_kept.clone())
         };
-        assert_eq!(count_of(&MemberInboxSender::Member(seen)), Some(3));
         assert_eq!(
-            count_of(&MemberInboxSender::Member(kept.clone())),
-            Some(more as u64)
+            kept_of(&MemberInboxSender::Member(seen)),
+            Some(Observed::Observed { value: 0 }),
+            "the queue keeps nothing of the seen sender"
+        );
+        assert_eq!(
+            kept_of(&MemberInboxSender::Member(kept.clone())),
+            Some(Observed::Observed {
+                value: kept_rows.len()
+            })
+        );
+
+        // And it is told why a part was not read.
+        let unread_all = join_inbox(
+            &AgentIdentity::from("receiver"),
+            &sight(false, true),
+            Err(MemberInboxUnread::NoCommsRuntime),
+            Ok(seen_ledger()),
+            2,
+            SenderCounts::new(),
+        );
+        assert_eq!(
+            unread_all
+                .senders
+                .iter()
+                .map(|counts| counts.delivered_kept.clone())
+                .collect::<Vec<_>>(),
+            vec![Observed::NotObserved {
+                cause: MemberInboxUnread::NoCommsRuntime
+            }]
         );
         let ended = all.ended_tail.value().expect("the ledger was read");
         assert_eq!(ended.len(), 2);
@@ -978,6 +1068,269 @@ mod tests {
         assert_eq!(
             all.waiting.value().expect("the ledger was read").len(),
             1 + more + others
+        );
+    }
+
+    /// The sight of a caller on a receiver with two senders: `seen`, and
+    /// `kept`, which only a caller entitled to every member is shown.
+    fn two_sender_sight(seen: PeerId, kept: PeerId, entitled_to_all: bool) -> SenderSight {
+        let kept_member = AgentIdentity::from("kept");
+        SenderSight {
+            by_peer: BTreeMap::from([
+                (seen, AgentIdentity::from("seen")),
+                (kept, kept_member.clone()),
+            ]),
+            hidden: if entitled_to_all {
+                BTreeSet::new()
+            } else {
+                BTreeSet::from([kept_member])
+            },
+            entitled_to_all,
+        }
+    }
+
+    /// A caller who is not entitled to every member gets the same answer,
+    /// byte for byte, however many inputs of senders it is not shown the
+    /// member admitted before, between and after the inputs of a sender it
+    /// is shown, while those inputs wait and run in both scenes. The session
+    /// numbers its admitted inputs with one counter over every sender, so
+    /// that number is said only to a caller entitled to every member.
+    #[test]
+    fn what_a_member_admitted_from_hidden_senders_changes_nothing_a_caller_is_shown() {
+        let seen_peer = PeerId(uuid::Uuid::new_v4());
+        let kept_peer = PeerId(uuid::Uuid::new_v4());
+        let ran = InputId(uuid::Uuid::new_v4());
+        let first = InputId(uuid::Uuid::new_v4());
+        let second = InputId(uuid::Uuid::new_v4());
+        // The seen sender in both scenes: one input a run has taken, two
+        // that wait, admitted as the session's `sequences`.
+        let seen_rows = |sequences: [u64; 3]| LedgerRows {
+            running: vec![input_row_admitted(
+                ran.clone(),
+                InputLifecycleState::Applied,
+                peer_origin(seen_peer),
+                0,
+                sequences[0],
+            )],
+            waiting: vec![
+                input_row_admitted(
+                    first.clone(),
+                    InputLifecycleState::Queued,
+                    peer_origin(seen_peer),
+                    1,
+                    sequences[1],
+                ),
+                input_row_admitted(
+                    second.clone(),
+                    InputLifecycleState::Queued,
+                    peer_origin(seen_peer),
+                    2,
+                    sequences[2],
+                ),
+            ],
+            ended: Vec::new(),
+        };
+        // Nobody else sent: the seen sender's inputs are the session's first
+        // three.
+        let quiet = || seen_rows([1, 2, 3]);
+        // The kept sender's inputs were admitted before, between and after
+        // them, and wait and run beside them in the backlog's order.
+        let busy = || {
+            let mut ledger = seen_rows([5, 9, 14]);
+            let kept_row = |phase, sequence| {
+                input_row_admitted(
+                    InputId(uuid::Uuid::new_v4()),
+                    phase,
+                    peer_origin(kept_peer),
+                    0,
+                    sequence,
+                )
+            };
+            for sequence in 1..=4 {
+                ledger
+                    .running
+                    .push(kept_row(InputLifecycleState::Applied, sequence));
+            }
+            for sequence in [6, 7, 8, 10, 11, 12, 13, 15] {
+                ledger
+                    .waiting
+                    .push(kept_row(InputLifecycleState::Queued, sequence));
+            }
+            ledger.running.sort_by_key(|row| row.admission_sequence);
+            ledger.waiting.sort_by_key(|row| row.admission_sequence);
+            ledger
+        };
+        let queue = queue_with(Vec::new(), Vec::new());
+
+        let caller = two_sender_sight(seen_peer, kept_peer, false);
+        let quiet_answer = answer(&caller, &queue, quiet(), 2);
+        let busy_answer = answer(&caller, &queue, busy(), 2);
+        assert_eq!(busy_answer, quiet_answer);
+        assert_eq!(format!("{busy_answer:?}"), format!("{quiet_answer:?}"));
+
+        // What that answer holds of the seen sender's inputs: each row, in
+        // the backlog's order, and no number that counts other senders'.
+        let ids = |rows: &Observed<Vec<MemberInboxInput>, MemberInboxUnread>| {
+            rows.value()
+                .expect("the ledger was read")
+                .iter()
+                .map(|row| (row.input_id.clone(), row.admission_sequence))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&busy_answer.waiting),
+            vec![(first.clone(), None), (second.clone(), None)]
+        );
+        assert_eq!(ids(&busy_answer.running), vec![(ran.clone(), None)]);
+
+        // A caller entitled to every member reads the session's own numbers.
+        let all = answer(
+            &two_sender_sight(seen_peer, kept_peer, true),
+            &queue,
+            busy(),
+            2,
+        );
+        let waiting = ids(&all.waiting);
+        assert_eq!(waiting.len(), 10);
+        assert!(waiting.contains(&(first, Some(9))));
+        assert!(waiting.contains(&(second, Some(14))));
+        assert!(ids(&all.running).contains(&(ran, Some(5))));
+    }
+
+    /// What the queue keeps of a sender's hand-offs is kept under a bound on
+    /// how many senders have an entry, so whether a sender has one can move
+    /// with other senders. A caller who is not entitled to every member is
+    /// told nothing of it: its answer is the same, byte for byte, whether
+    /// the queue keeps rows of the sender it is shown or keeps nothing of
+    /// that sender, and names no sender that has nothing queued, waiting or
+    /// running.
+    #[test]
+    fn what_the_queue_keeps_of_a_shown_sender_changes_nothing_a_caller_is_shown() {
+        let seen_peer = PeerId(uuid::Uuid::new_v4());
+        let kept_peer = PeerId(uuid::Uuid::new_v4());
+        let seen_rows: Vec<_> = (0..3).map(|at| delivered_row(seen_peer, at)).collect();
+        let with_entry = queue_with(vec![sender_entry(seen_peer, seen_rows)], Vec::new());
+        let without_entry = queue_with(Vec::new(), Vec::new());
+
+        let caller = two_sender_sight(seen_peer, kept_peer, false);
+        let kept = answer(&caller, &with_entry, LedgerRows::default(), 2);
+        let gone = answer(&caller, &without_entry, LedgerRows::default(), 2);
+        assert_eq!(kept, gone);
+        assert_eq!(format!("{kept:?}"), format!("{gone:?}"));
+        assert!(
+            kept.senders.is_empty(),
+            "no sender has anything queued, waiting or running: {:?}",
+            kept.senders
+        );
+        assert_eq!(kept.delivered, Observed::Hidden);
+
+        // A caller entitled to every member reads the rows the queue keeps.
+        let all = answer(
+            &two_sender_sight(seen_peer, kept_peer, true),
+            &with_entry,
+            LedgerRows::default(),
+            2,
+        );
+        assert_eq!(all.delivered.value().expect("the queue was read").len(), 3);
+        assert_eq!(
+            all.senders
+                .iter()
+                .map(|counts| counts.delivered_kept.clone())
+                .collect::<Vec<_>>(),
+            vec![Observed::Observed { value: 3 }],
+            "and how many it keeps of the sender"
+        );
+    }
+
+    /// An input no peer sent (an operator's, a flow step, an external event)
+    /// comes from somebody the audience was not asked about. A caller who is
+    /// not entitled to every member is not shown it, queued, waiting or
+    /// running, and gets the same answer, byte for byte, with and without
+    /// such inputs. A caller entitled to every member reads them as rows
+    /// without a sending peer.
+    #[test]
+    fn an_input_no_peer_sent_is_shown_only_to_a_caller_entitled_to_every_member() {
+        let seen_peer = PeerId(uuid::Uuid::new_v4());
+        let kept_peer = PeerId(uuid::Uuid::new_v4());
+        let seen_input = InputId(uuid::Uuid::new_v4());
+        let quiet = || LedgerRows {
+            waiting: vec![input_row_admitted(
+                seen_input.clone(),
+                InputLifecycleState::Queued,
+                peer_origin(seen_peer),
+                1,
+                1,
+            )],
+            running: Vec::new(),
+            ended: Vec::new(),
+        };
+        let with_no_peer_inputs = || {
+            let mut ledger = quiet();
+            let row = |phase, origin, sequence| {
+                input_row_admitted(
+                    InputId(uuid::Uuid::new_v4()),
+                    phase,
+                    Some(origin),
+                    3,
+                    sequence,
+                )
+            };
+            ledger
+                .waiting
+                .push(row(InputLifecycleState::Queued, InputOrigin::Operator, 2));
+            ledger.waiting.push(row(
+                InputLifecycleState::Queued,
+                InputOrigin::External {
+                    source_name: "webhook".to_string(),
+                },
+                3,
+            ));
+            ledger.running.push(row(
+                InputLifecycleState::Applied,
+                InputOrigin::Flow {
+                    flow_id: "review".to_string(),
+                    step_index: 0,
+                },
+                4,
+            ));
+            ledger
+        };
+        let queue = queue_with(Vec::new(), Vec::new());
+
+        let caller = two_sender_sight(seen_peer, kept_peer, false);
+        let quiet_answer = answer(&caller, &queue, quiet(), 2);
+        let other_answer = answer(&caller, &queue, with_no_peer_inputs(), 2);
+        assert_eq!(other_answer, quiet_answer);
+        assert_eq!(format!("{other_answer:?}"), format!("{quiet_answer:?}"));
+        assert_eq!(
+            other_answer
+                .waiting
+                .value()
+                .expect("the ledger was read")
+                .len(),
+            1,
+            "the seen sender's input, and no other"
+        );
+        // The same holds for an item the queue holds from no peer.
+        assert_eq!(
+            caller.queue_sender(PeerInputClass::PlainEvent, None, None),
+            None
+        );
+
+        let all_caller = two_sender_sight(seen_peer, kept_peer, true);
+        let all = answer(&all_caller, &queue, with_no_peer_inputs(), 2);
+        let no_peer = |rows: &Observed<Vec<MemberInboxInput>, MemberInboxUnread>| {
+            rows.value()
+                .expect("the ledger was read")
+                .iter()
+                .filter(|row| row.sender == Some(MemberInboxSender::NoPeer))
+                .count()
+        };
+        assert_eq!(no_peer(&all.waiting), 2);
+        assert_eq!(no_peer(&all.running), 1);
+        assert_eq!(
+            all_caller.queue_sender(PeerInputClass::PlainEvent, None, None),
+            Some(MemberInboxSender::NoPeer)
         );
     }
 }

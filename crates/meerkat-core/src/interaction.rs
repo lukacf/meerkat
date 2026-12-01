@@ -1058,6 +1058,7 @@ pub struct PeerIngressEntrySnapshot {
 
 /// How a peer-ingress item left the queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PeerIngressDeliveredOutcome {
     /// The runtime's durable admission answered the exact queue claim with
     /// this typed outcome.
@@ -1075,6 +1076,7 @@ pub enum PeerIngressDeliveredOutcome {
 /// diagnostics: the sender labels are the ones fixed at ingress, and nothing
 /// here is route, trust or dequeue authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PeerIngressDeliveredSnapshot {
     /// Stable typed ingress-time identity of the raw item.
     pub raw_item_id: InteractionId,
@@ -1098,40 +1100,63 @@ pub struct PeerIngressDeliveredSnapshot {
     pub outcome: PeerIngressDeliveredOutcome,
 }
 
-/// Hand-offs of one sender's items, counted and kept by the queue's owner at
-/// the exact hand-off. The counts cover the queue's whole life; `recent`
-/// holds this sender's own most recent hand-offs.
+impl PeerIngressDeliveredSnapshot {
+    /// The row of one hand-off that names no sender, no interaction and no
+    /// runtime input; the caller sets the ones the hand-off has.
+    pub const fn new(
+        raw_item_id: InteractionId,
+        class: PeerInputClass,
+        kind: PeerIngressKind,
+        enqueued_at: crate::time_compat::SystemTime,
+        delivered_at: crate::time_compat::SystemTime,
+        outcome: PeerIngressDeliveredOutcome,
+    ) -> Self {
+        Self {
+            raw_item_id,
+            interaction_id: None,
+            class,
+            kind,
+            canonical_peer_id: None,
+            display_name: None,
+            runtime_input_id: None,
+            enqueued_at,
+            delivered_at,
+            outcome,
+        }
+    }
+}
+
+/// What a queue keeps of one sender's hand-offs: that sender's own most
+/// recent ones, recorded by the queue's owner at the exact hand-off.
 ///
-/// Each sender has its own entry and its own bound: what one sender sends
-/// never takes a row or a count from another sender's entry. A peer lifecycle
-/// notice is no sender's item here: it has no row and no count in an entry
-/// (see [`PeerIngressInboxSnapshot::recent_delivered_lifecycle`]).
+/// Each sender has its own entry and its own bound on its rows: however much
+/// one sender sends, only its own oldest rows leave. An entry exists only
+/// while it holds a row, and a queue keeps entries for at most
+/// [`PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED`] senders, so whether a
+/// sender has an entry can depend on how many other senders handed off
+/// since. There is no count over a sender's whole life. A peer lifecycle
+/// notice is no sender's item here: it has no row in an entry (see
+/// [`PeerIngressInboxSnapshot::recent_delivered_lifecycle`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeerIngressSenderDeliveryCounts {
+#[non_exhaustive]
+pub struct PeerIngressSenderDelivered {
     /// Canonical sender peer id fixed at ingress time.
     pub canonical_peer_id: PeerId,
     /// The display name the sender's most recent item carried, if any.
     pub display_name: Option<PeerName>,
-    /// Items the runtime accepted.
-    pub accepted: u64,
-    /// Items the runtime answered as duplicates of an admitted input.
-    pub deduplicated: u64,
-    /// Items the runtime rejected.
-    pub rejected: u64,
-    /// Items handed to the volatile control consumer.
-    pub volatile_handed_off: u64,
-    /// This sender's most recent hand-offs, oldest first: at most
-    /// [`PEER_INGRESS_RECENT_DELIVERED_PER_SENDER`] of them.
+    /// This sender's most recent hand-offs, oldest first: at least one and
+    /// at most [`PEER_INGRESS_RECENT_DELIVERED_PER_SENDER`] of them.
     pub recent: Vec<PeerIngressDeliveredSnapshot>,
 }
 
-impl PeerIngressSenderDeliveryCounts {
-    /// Every hand-off of this sender's items, whatever its outcome.
-    pub const fn total(&self) -> u64 {
-        self.accepted
-            .saturating_add(self.deduplicated)
-            .saturating_add(self.rejected)
-            .saturating_add(self.volatile_handed_off)
+impl PeerIngressSenderDelivered {
+    /// The entry of `canonical_peer_id` with no row yet.
+    pub const fn new(canonical_peer_id: PeerId) -> Self {
+        Self {
+            canonical_peer_id,
+            display_name: None,
+            recent: Vec::new(),
+        }
     }
 }
 
@@ -1142,14 +1167,14 @@ impl PeerIngressSenderDeliveryCounts {
 pub const PEER_INGRESS_RECENT_DELIVERED_CAPACITY: usize = 64;
 
 /// How many of one sender's handed-off items a queue keeps in that sender's
-/// [`PeerIngressSenderDeliveryCounts::recent`].
+/// [`PeerIngressSenderDelivered::recent`].
 pub const PEER_INGRESS_RECENT_DELIVERED_PER_SENDER: usize = 16;
 
-/// How many senders keep handed-off rows in a queue at once. When one more
-/// sender hands off its first item, the sender whose own last hand-off is the
-/// oldest gives up its rows ([`PeerIngressSenderDeliveryCounts::recent`]
-/// reads empty) and keeps its counts. How much one sender sends never
-/// decides that: only how many different senders hand off.
+/// How many senders a queue keeps handed-off rows of at once. When one more
+/// sender hands off, the queue drops everything it keeps of the sender whose
+/// own last hand-off is the oldest: that sender has no entry any more. How
+/// much one sender sends never decides that: only how many different senders
+/// hand off.
 pub const PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED: usize = 256;
 
 /// When one queued item entered the queue.
@@ -1211,16 +1236,16 @@ pub struct PeerIngressInboxSnapshot {
     /// retired or unwired), oldest first: at most
     /// [`PEER_INGRESS_RECENT_DELIVERED_CAPACITY`] of them. A notice is about
     /// another peer than the one that carried it, so it is kept here and in
-    /// no sender's entry of `delivered_by_sender`, and no sender's count
-    /// covers it.
+    /// no sender's entry of `delivered_by_sender`.
     pub recent_delivered_lifecycle: Vec<PeerIngressDeliveredSnapshot>,
-    /// Hand-offs per sender over the queue's whole life, each with the
-    /// sender's own bounded recent rows, in the order the senders were first
-    /// seen. An entry is made only for a sender the queue's trust held when
-    /// the item was admitted. At most
-    /// [`PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED`] entries hold rows; an
-    /// entry beyond that keeps its counts and reads an empty `recent`.
-    pub delivered_by_sender: Vec<PeerIngressSenderDeliveryCounts>,
+    /// What the queue keeps of each sender's hand-offs: that sender's own
+    /// bounded recent rows, the sender whose last hand-off is the oldest
+    /// first. An entry is made only for a sender the queue's trust held when
+    /// the item was admitted, and exists only while it holds a row: at most
+    /// [`PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED`] entries. Nothing is
+    /// kept of a sender beyond that bound, and nothing here counts a
+    /// sender's hand-offs over the queue's life.
+    pub delivered_by_sender: Vec<PeerIngressSenderDelivered>,
     /// Hand-offs of items whose sender peer the queue's trust did not hold at
     /// admission: counted together, with no row and no name.
     pub delivered_from_uncounted_senders: u64,
@@ -1248,7 +1273,7 @@ impl PeerIngressInboxSnapshot {
         mut self,
         without_sender: Vec<PeerIngressDeliveredSnapshot>,
         lifecycle: Vec<PeerIngressDeliveredSnapshot>,
-        by_sender: Vec<PeerIngressSenderDeliveryCounts>,
+        by_sender: Vec<PeerIngressSenderDelivered>,
         from_uncounted_senders: u64,
     ) -> Self {
         self.recent_delivered_without_sender = without_sender;

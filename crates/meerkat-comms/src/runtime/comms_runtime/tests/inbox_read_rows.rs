@@ -130,7 +130,8 @@ async fn deliver_head(
 
 /// The queue's owner says when each queued item entered the queue, and keeps
 /// what it handed off as typed rows: the sender, the two clocks and the
-/// outcome, with a count per sender, and none of the content. It says so
+/// outcome, each sender's most recent ones in that sender's own entry, and
+/// none of the content. It says so
 /// through the inbox snapshot; the released queue snapshot answers what it
 /// answered.
 #[tokio::test]
@@ -208,8 +209,8 @@ async fn the_queue_says_when_an_item_was_queued_and_keeps_what_it_delivered_by_s
     );
     assert!(delivered.runtime_input_id.is_some());
 
-    // Two more, one from each sender: each sender's rows and counts are its
-    // own, and the senders stand in the order they were first seen.
+    // Two more, one from each sender: each sender's rows are its own, and
+    // the senders stand by their last hand-off, the oldest first.
     let send = send_message(&second, &receiver, &receiver_name, "private text two");
     snapshot_with_queued(&receiver, 1).await;
     deliver_head(&receiver, &finalizer, send).await;
@@ -222,29 +223,32 @@ async fn the_queue_says_when_an_item_was_queued_and_keeps_what_it_delivered_by_s
         after_three
             .delivered_by_sender
             .iter()
-            .map(|counts| (
-                counts.canonical_peer_id,
-                counts.accepted,
-                counts.total(),
-                counts.recent.len()
-            ))
+            .map(|entry| (entry.canonical_peer_id, entry.recent.len()))
             .collect::<Vec<_>>(),
-        vec![(first_id, 2, 2, 2), (second_id, 1, 1, 1)]
+        vec![(second_id, 1), (first_id, 2)]
     );
     assert!(
-        after_three.delivered_by_sender.iter().all(|counts| counts
+        after_three.delivered_by_sender.iter().all(|entry| entry
             .recent
             .iter()
-            .all(|row| row.canonical_peer_id == Some(counts.canonical_peer_id))),
+            .all(|row| row.canonical_peer_id == Some(entry.canonical_peer_id))),
         "a sender's entry holds that sender's rows only"
     );
     assert_eq!(after_three.delivered_from_uncounted_senders, 0);
     assert_eq!(after_three.queue.terminal_outcomes.accepted, 3);
 
     // One sender sends more than a sender's bound: its own rows are the most
-    // recent ones up to the bound and its count is whole, and the other
-    // sender's rows and count are exactly what they were.
-    let first_before = after_three.delivered_by_sender[0].clone();
+    // recent ones up to the bound, and the other sender's rows are exactly
+    // what they were.
+    let entry_of = |snapshot: &meerkat_core::PeerIngressInboxSnapshot,
+                    sender: meerkat_core::comms::PeerId| {
+        snapshot
+            .delivered_by_sender
+            .iter()
+            .find(|entry| entry.canonical_peer_id == sender)
+            .cloned()
+    };
+    let first_before = entry_of(&after_three, first_id).expect("the first sender has an entry");
     let more = meerkat_core::PEER_INGRESS_RECENT_DELIVERED_PER_SENDER + 3;
     for _ in 0..more {
         let send = send_message(&second, &receiver, &receiver_name, "private text more");
@@ -253,14 +257,14 @@ async fn the_queue_says_when_an_item_was_queued_and_keeps_what_it_delivered_by_s
     }
     let after_many = snapshot_with_queued(&receiver, 0).await;
     assert_eq!(
-        after_many.delivered_by_sender[0], first_before,
-        "one sender's traffic takes no row and no count from another sender"
+        entry_of(&after_many, first_id),
+        Some(first_before),
+        "one sender's traffic takes no row from another sender"
     );
-    let second_counts = &after_many.delivered_by_sender[1];
-    assert_eq!(second_counts.canonical_peer_id, second_id);
-    assert_eq!(second_counts.total(), 1 + more as u64);
+    assert_eq!(after_many.delivered_by_sender.len(), 2);
+    let second_entry = entry_of(&after_many, second_id).expect("the second sender has an entry");
     assert_eq!(
-        second_counts.recent.len(),
+        second_entry.recent.len(),
         meerkat_core::PEER_INGRESS_RECENT_DELIVERED_PER_SENDER
     );
 

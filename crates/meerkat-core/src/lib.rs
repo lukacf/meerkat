@@ -419,7 +419,7 @@ pub use interaction::{
     PEER_INGRESS_RECENT_DELIVERED_CAPACITY, PEER_INGRESS_RECENT_DELIVERED_PER_SENDER,
     PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED, PeerIngressDeliveredOutcome,
     PeerIngressDeliveredSnapshot, PeerIngressInboxSnapshot, PeerIngressQueuedAt,
-    PeerIngressSenderDeliveryCounts,
+    PeerIngressSenderDelivered,
 };
 pub use lifecycle::run_primitive::{
     ProviderParamsCarrier, ProviderParamsMergeError, ProviderParamsOverride, ProviderTag,

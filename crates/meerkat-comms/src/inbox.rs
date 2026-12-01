@@ -303,8 +303,8 @@ impl ClassifiedInboxQueue {
     }
 
     /// Record one exact hand-off as typed state of the queue: the delivered
-    /// row, and the sender's count. Called where an item leaves the queue for
-    /// its consumer, with the item that left; it holds none of the content.
+    /// row. Called where an item leaves the queue for its consumer, with the
+    /// item that left; it holds none of the content.
     fn record_delivered(
         &mut self,
         entry: &ClassifiedInboxEntry,
@@ -312,18 +312,18 @@ impl ClassifiedInboxQueue {
         runtime_input_id: Option<meerkat_core::lifecycle::InputId>,
         outcome: meerkat_core::PeerIngressDeliveredOutcome,
     ) {
-        let row = meerkat_core::PeerIngressDeliveredSnapshot {
-            raw_item_id: entry.raw_item_id,
-            interaction_id,
-            class: entry.class,
-            kind: entry.kind,
-            canonical_peer_id: entry.ingress_fact.canonical_peer_id,
-            display_name: entry.ingress_fact.display_name.clone(),
-            runtime_input_id,
-            enqueued_at: entry.enqueued_at,
-            delivered_at: meerkat_core::time_compat::SystemTime::now(),
+        let mut row = meerkat_core::PeerIngressDeliveredSnapshot::new(
+            entry.raw_item_id,
+            entry.class,
+            entry.kind,
+            entry.enqueued_at,
+            meerkat_core::time_compat::SystemTime::now(),
             outcome,
-        };
+        );
+        row.interaction_id = interaction_id;
+        row.canonical_peer_id = entry.ingress_fact.canonical_peer_id;
+        row.display_name = entry.ingress_fact.display_name.clone();
+        row.runtime_input_id = runtime_input_id;
 
         self.delivered.record(
             row,

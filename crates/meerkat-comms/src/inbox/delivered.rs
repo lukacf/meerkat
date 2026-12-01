@@ -2,42 +2,49 @@
 //!
 //! Typed state of the queue, written at the exact hand-off and nowhere else:
 //! a row per hand-off (who sent it, what it was, both clocks, how it left,
-//! none of the content) and a count per sender.
+//! none of the content).
 //!
-//! The rows are kept so that what one sender sends takes nothing from what
-//! is kept of another:
+//! The rows are kept so that how much one sender sends takes nothing from
+//! what is kept of another:
 //!
-//! - each sender has its own entry, with its own counts and its own bounded
-//!   list of its most recent rows; however much one sender sends, only its
-//!   own oldest rows leave;
+//! - each sender has its own entry, with its own bounded list of its most
+//!   recent rows; however much one sender sends, only its own oldest rows
+//!   leave;
 //! - an item that names no sender peer has a bounded list of its own;
 //! - a peer lifecycle notice is about another peer than the one that carried
-//!   it, so it has a bounded list of its own and is no sender's row or count;
+//!   it, so it has a bounded list of its own and is no sender's row;
 //! - an entry is made only for a sender the queue's trust held when the item
-//!   was admitted; any other sender's hand-off is counted, without a row and
-//!   without a name.
+//!   was admitted; any other sender's hand-off is counted in one counter,
+//!   without a row and without a name.
 //!
-//! Memory is bounded all the same: at most
-//! [`PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED`] senders keep rows. When one
-//! more sender hands off its first item, the sender whose own last hand-off
-//! is the oldest gives up its rows and keeps its counts. How much a sender
-//! sends never decides that: only how many different senders hand off.
+//! Everything here is bounded. An entry exists only while it holds a row,
+//! and at most [`PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED`] senders have
+//! one: when one more sender hands off, the entry of the sender whose own
+//! last hand-off is the oldest goes whole. How much a sender sends never
+//! decides that: only how many different senders hand off. So whether a
+//! sender has an entry can depend on other senders, and nothing is counted
+//! over a sender's whole life: a reader that must not learn of other
+//! senders is told nothing of an entry.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use meerkat_core::interaction::{PeerIngressTerminalOutcomeKind, PeerInputClass};
+use meerkat_core::comms::{PeerId, PeerName};
+use meerkat_core::interaction::PeerInputClass;
 use meerkat_core::{
     PEER_INGRESS_RECENT_DELIVERED_CAPACITY, PEER_INGRESS_RECENT_DELIVERED_PER_SENDER,
-    PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED, PeerIngressDeliveredOutcome,
-    PeerIngressDeliveredSnapshot, PeerIngressSenderDeliveryCounts,
+    PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED, PeerIngressDeliveredSnapshot,
+    PeerIngressSenderDelivered,
 };
 
-/// One sender's entry.
+/// One sender's entry. It holds at least one row.
 #[derive(Debug)]
 struct SenderDelivered {
-    counts: PeerIngressSenderDeliveryCounts,
+    /// The display name the sender's most recent item carried, if any.
+    display_name: Option<PeerName>,
+    /// The sender's most recent hand-offs, oldest first.
+    recent: VecDeque<PeerIngressDeliveredSnapshot>,
     /// The place of this sender's most recent hand-off among all the
-    /// hand-offs recorded for senders: which sender's is the oldest.
+    /// hand-offs recorded for senders: its key in `by_last_handoff`.
     last_handoff: u64,
 }
 
@@ -46,8 +53,11 @@ struct SenderDelivered {
 pub(super) struct DeliveredRecord {
     without_sender: VecDeque<PeerIngressDeliveredSnapshot>,
     lifecycle: VecDeque<PeerIngressDeliveredSnapshot>,
-    /// In the order the senders were first seen.
-    by_sender: Vec<SenderDelivered>,
+    /// Each sender's entry, by its peer id.
+    by_sender: HashMap<PeerId, SenderDelivered>,
+    /// The senders that have an entry, by the place of their last hand-off:
+    /// the first is the sender whose last hand-off is the oldest.
+    by_last_handoff: BTreeMap<u64, PeerId>,
     from_uncounted_senders: u64,
     /// How many hand-offs were recorded for senders so far.
     sender_handoffs: u64,
@@ -83,86 +93,43 @@ impl DeliveredRecord {
             keep_bounded(&mut self.without_sender, row);
             return;
         };
-        let known = self
-            .by_sender
-            .iter()
-            .position(|entry| entry.counts.canonical_peer_id == sender);
-        let position = match known {
-            Some(position) => position,
-            None if trusted_at_admission => {
-                self.by_sender.push(SenderDelivered {
-                    counts: PeerIngressSenderDeliveryCounts {
-                        canonical_peer_id: sender,
-                        display_name: None,
-                        accepted: 0,
-                        deduplicated: 0,
-                        rejected: 0,
-                        volatile_handed_off: 0,
-                        recent: Vec::new(),
-                    },
-                    last_handoff: 0,
-                });
-                self.by_sender.len().saturating_sub(1)
-            }
-            None => {
-                self.from_uncounted_senders = self.from_uncounted_senders.saturating_add(1);
-                return;
-            }
-        };
+        if !trusted_at_admission && !self.by_sender.contains_key(&sender) {
+            self.from_uncounted_senders = self.from_uncounted_senders.saturating_add(1);
+            return;
+        }
         self.sender_handoffs = self.sender_handoffs.saturating_add(1);
         let handoff = self.sender_handoffs;
-        let Some(entry) = self.by_sender.get_mut(position) else {
-            return;
-        };
+        let entry = self
+            .by_sender
+            .entry(sender)
+            .or_insert_with(|| SenderDelivered {
+                display_name: None,
+                recent: VecDeque::new(),
+                last_handoff: handoff,
+            });
+        // This hand-off is now the sender's most recent one.
+        self.by_last_handoff.remove(&entry.last_handoff);
         entry.last_handoff = handoff;
+        self.by_last_handoff.insert(handoff, sender);
         if let Some(name) = row.display_name.clone() {
-            entry.counts.display_name = Some(name);
+            entry.display_name = Some(name);
         }
-        let count = match row.outcome {
-            PeerIngressDeliveredOutcome::Runtime(PeerIngressTerminalOutcomeKind::Accepted) => {
-                &mut entry.counts.accepted
-            }
-            PeerIngressDeliveredOutcome::Runtime(PeerIngressTerminalOutcomeKind::Deduplicated) => {
-                &mut entry.counts.deduplicated
-            }
-            PeerIngressDeliveredOutcome::Runtime(PeerIngressTerminalOutcomeKind::Rejected) => {
-                &mut entry.counts.rejected
-            }
-            PeerIngressDeliveredOutcome::VolatileHandedOff => &mut entry.counts.volatile_handed_off,
-        };
-        *count = count.saturating_add(1);
-        let keeps_rows = !entry.counts.recent.is_empty();
-        if entry.counts.recent.len() >= PEER_INGRESS_RECENT_DELIVERED_PER_SENDER {
-            entry.counts.recent.remove(0);
+        if entry.recent.len() >= PEER_INGRESS_RECENT_DELIVERED_PER_SENDER {
+            entry.recent.pop_front();
         }
-        entry.counts.recent.push(row);
-        if !keeps_rows {
-            self.bound_senders_with_rows(position);
-        }
+        entry.recent.push_back(row);
+        self.bound_senders();
     }
 
-    /// Keep the senders that hold rows within their bound. Called when the
-    /// sender at `newest` handed off an item while it held no row: if more
-    /// senders hold rows now than the bound allows, the sender whose own last
-    /// hand-off is the oldest gives up its rows and keeps its counts.
-    fn bound_senders_with_rows(&mut self, newest: usize) {
-        let with_rows = self
-            .by_sender
-            .iter()
-            .filter(|entry| !entry.counts.recent.is_empty())
-            .count();
-        if with_rows <= PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED {
-            return;
-        }
-        let oldest = self
-            .by_sender
-            .iter_mut()
-            .enumerate()
-            .filter(|(position, entry)| *position != newest && !entry.counts.recent.is_empty())
-            .min_by_key(|(_, entry)| entry.last_handoff)
-            .map(|(_, entry)| entry);
-        if let Some(entry) = oldest {
-            entry.counts.recent = Vec::new();
+    /// Keep the senders that have an entry within their bound: while there
+    /// are more, the entry of the sender whose own last hand-off is the
+    /// oldest goes whole. The sender that handed off last is never that one.
+    fn bound_senders(&mut self) {
+        while self.by_sender.len() > PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED {
+            let Some((_, oldest)) = self.by_last_handoff.pop_first() else {
+                return;
+            };
+            self.by_sender.remove(&oldest);
         }
     }
 
@@ -174,10 +141,18 @@ impl DeliveredRecord {
         self.lifecycle.iter().cloned().collect()
     }
 
-    pub(super) fn by_sender(&self) -> Vec<PeerIngressSenderDeliveryCounts> {
-        self.by_sender
-            .iter()
-            .map(|entry| entry.counts.clone())
+    /// Every sender's entry, the sender whose last hand-off is the oldest
+    /// first.
+    pub(super) fn by_sender(&self) -> Vec<PeerIngressSenderDelivered> {
+        self.by_last_handoff
+            .values()
+            .filter_map(|sender| {
+                let entry = self.by_sender.get(sender)?;
+                let mut said = PeerIngressSenderDelivered::new(*sender);
+                said.display_name = entry.display_name.clone();
+                said.recent = entry.recent.iter().cloned().collect();
+                Some(said)
+            })
             .collect()
     }
 
@@ -190,25 +165,22 @@ impl DeliveredRecord {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use meerkat_core::PeerIngressKind;
-    use meerkat_core::comms::PeerId;
-    use meerkat_core::interaction::InteractionId;
+    use meerkat_core::interaction::{InteractionId, PeerIngressTerminalOutcomeKind};
     use meerkat_core::time_compat::SystemTime;
+    use meerkat_core::{PeerIngressDeliveredOutcome, PeerIngressKind};
 
     fn row(sender: Option<PeerId>, class: PeerInputClass) -> PeerIngressDeliveredSnapshot {
         let now = SystemTime::now();
-        PeerIngressDeliveredSnapshot {
-            raw_item_id: InteractionId(uuid::Uuid::new_v4()),
-            interaction_id: None,
+        let mut row = PeerIngressDeliveredSnapshot::new(
+            InteractionId(uuid::Uuid::new_v4()),
             class,
-            kind: PeerIngressKind::Message,
-            canonical_peer_id: sender,
-            display_name: None,
-            runtime_input_id: None,
-            enqueued_at: now,
-            delivered_at: now,
-            outcome: PeerIngressDeliveredOutcome::Runtime(PeerIngressTerminalOutcomeKind::Accepted),
-        }
+            PeerIngressKind::Message,
+            now,
+            now,
+            PeerIngressDeliveredOutcome::Runtime(PeerIngressTerminalOutcomeKind::Accepted),
+        );
+        row.canonical_peer_id = sender;
+        row
     }
 
     fn message(sender: PeerId) -> PeerIngressDeliveredSnapshot {
@@ -219,81 +191,106 @@ mod tests {
         (0..count).map(|_| PeerId(uuid::Uuid::new_v4())).collect()
     }
 
-    /// However much one sender sends, another sender's rows and counts are
-    /// exactly what they were: a sender's bound is its own.
+    /// The rows the record keeps of `sender`: `None` when it has no entry.
+    fn kept_of(record: &DeliveredRecord, sender: PeerId) -> Option<usize> {
+        record
+            .by_sender()
+            .iter()
+            .find(|entry| entry.canonical_peer_id == sender)
+            .map(|entry| entry.recent.len())
+    }
+
+    /// However much one sender sends, another sender's rows are exactly what
+    /// they were: a sender's bound on its rows is its own.
     #[test]
-    fn one_senders_traffic_takes_no_row_and_no_count_from_another_sender() {
+    fn one_senders_traffic_takes_no_row_from_another_sender() {
         let quiet = PeerId(uuid::Uuid::new_v4());
         let heavy = PeerId(uuid::Uuid::new_v4());
         let mut record = DeliveredRecord::default();
         for _ in 0..3 {
             record.record(message(quiet), true);
         }
-        let before = record.by_sender()[0].clone();
+        let entry_of = |record: &DeliveredRecord, sender: PeerId| {
+            record
+                .by_sender()
+                .into_iter()
+                .find(|entry| entry.canonical_peer_id == sender)
+        };
+        let before = entry_of(&record, quiet).expect("the quiet sender has an entry");
         let many = PEER_INGRESS_RECENT_DELIVERED_PER_SENDER * 10
             + PEER_INGRESS_RECENT_DELIVERED_CAPACITY
             + PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED;
         for _ in 0..many {
             record.record(message(heavy), true);
         }
-        let after = record.by_sender();
-        assert_eq!(after[0], before);
-        assert_eq!(after[1].canonical_peer_id, heavy);
-        assert_eq!(after[1].total(), many as u64);
+        assert_eq!(entry_of(&record, quiet), Some(before));
         assert_eq!(
-            after[1].recent.len(),
-            PEER_INGRESS_RECENT_DELIVERED_PER_SENDER
+            kept_of(&record, heavy),
+            Some(PEER_INGRESS_RECENT_DELIVERED_PER_SENDER)
         );
+        assert_eq!(record.by_sender().len(), 2);
     }
 
-    /// At most a fixed number of senders keep rows. One more sender's first
-    /// hand-off takes the rows of the sender whose own last hand-off is the
-    /// oldest, and that sender keeps its counts. A sender that keeps rows
-    /// takes nobody's, however much it sends.
+    /// At most a fixed number of senders have an entry. One more sender's
+    /// first hand-off takes the whole entry of the sender whose own last
+    /// hand-off is the oldest: nothing is kept of that sender, no row and no
+    /// count, so the record never holds more entries than the bound however
+    /// many different senders hand off. A sender that has an entry takes
+    /// nobody's, however much it sends.
     #[test]
-    fn at_the_bound_of_senders_with_rows_the_oldest_senders_rows_go_and_its_counts_stay() {
+    fn at_the_bound_of_senders_the_oldest_senders_entry_goes_whole() {
         let bound = PEER_INGRESS_SENDERS_WITH_RECENT_DELIVERED;
         let senders = peers(bound + 1);
         let mut record = DeliveredRecord::default();
-        let with_rows = |record: &DeliveredRecord| {
-            record
-                .by_sender()
-                .iter()
-                .filter(|entry| !entry.recent.is_empty())
-                .count()
-        };
         for sender in &senders[..bound] {
             record.record(message(*sender), true);
         }
-        // The second sender sends much more: it keeps rows, and takes nobody's.
+        // The second sender sends much more: it keeps its entry, and takes
+        // nobody's.
         for _ in 0..bound * 2 {
             record.record(message(senders[1]), true);
         }
-        assert_eq!(with_rows(&record), bound);
+        assert_eq!(record.by_sender().len(), bound);
 
         // One more sender: the first sender's hand-off is the oldest.
         record.record(message(senders[bound]), true);
-        let entries = record.by_sender();
-        assert_eq!(entries.len(), bound + 1, "every sender keeps its entry");
-        assert_eq!(with_rows(&record), bound);
-        assert!(
-            entries[0].recent.is_empty(),
-            "the oldest sender's rows went"
+        assert_eq!(
+            record.by_sender().len(),
+            bound,
+            "no more entries than the bound"
         );
-        assert_eq!(entries[0].total(), 1, "and its counts stayed");
-        assert_eq!(entries[bound].recent.len(), 1);
+        assert_eq!(
+            kept_of(&record, senders[0]),
+            None,
+            "nothing is kept of the oldest sender"
+        );
+        assert_eq!(kept_of(&record, senders[bound]), Some(1));
 
-        // The first sender hands off again: it keeps rows again, and the
-        // sender whose last hand-off is now the oldest is the third (the
-        // second sent later).
+        // The first sender hands off again: it has an entry again, with that
+        // one row, and the sender whose last hand-off is now the oldest is
+        // the third (the second sent later).
         record.record(message(senders[0]), true);
-        let entries = record.by_sender();
-        assert_eq!(with_rows(&record), bound);
-        assert_eq!(entries[0].recent.len(), 1);
-        assert_eq!(entries[0].total(), 2);
-        assert!(!entries[1].recent.is_empty());
-        assert!(entries[2].recent.is_empty());
-        assert_eq!(entries[2].total(), 1);
+        assert_eq!(record.by_sender().len(), bound);
+        assert_eq!(kept_of(&record, senders[0]), Some(1));
+        assert_eq!(
+            kept_of(&record, senders[1]),
+            Some(PEER_INGRESS_RECENT_DELIVERED_PER_SENDER)
+        );
+        assert_eq!(kept_of(&record, senders[2]), None);
+
+        // Many times the bound of different senders, each handing off once:
+        // the record holds the bound's number of entries and no more.
+        for sender in peers(bound * 10) {
+            record.record(message(sender), true);
+        }
+        assert_eq!(record.by_sender().len(), bound);
+        assert!(
+            record
+                .by_sender()
+                .iter()
+                .all(|entry| !entry.recent.is_empty()),
+            "every entry holds a row"
+        );
     }
 
     /// A lifecycle notice, an item without a sender and an item of a sender

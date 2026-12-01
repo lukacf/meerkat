@@ -30,6 +30,7 @@ pub const SESSION_INPUTS_ENDED_TAIL_MAX: usize = 512;
 
 /// Where an input stands, for a reader of a session's inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum SessionInputStanding {
     /// Admitted and not yet taken by a run.
     Waiting,
@@ -57,12 +58,15 @@ impl SessionInputStanding {
 
 /// One input of a session, as the ledger holds it. No content.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SessionInputRow {
     pub input_id: InputId,
     /// The machine's lifecycle phase of the input.
     pub phase: InputLifecycleState,
     /// The input's place in the machine's backlog order, where the machine
-    /// gave it one.
+    /// gave it one. The session numbers its admitted inputs with one counter,
+    /// whoever sent them: the difference between two rows' numbers counts
+    /// every input admitted between them.
     pub admission_sequence: Option<u64>,
     /// Where the input came from. `None` once the ledger no longer holds the
     /// input itself (a terminal commit retires it): the row then cannot say.
@@ -80,6 +84,27 @@ pub struct SessionInputRow {
 }
 
 impl SessionInputRow {
+    /// A row in `phase`, admitted and last changed at `admitted_at`, that no
+    /// run took: without a place in the backlog, an origin or an end. The
+    /// caller sets the ones the input has.
+    pub const fn new(
+        input_id: InputId,
+        phase: InputLifecycleState,
+        admitted_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            input_id,
+            phase,
+            admission_sequence: None,
+            origin: None,
+            created_at: admitted_at,
+            updated_at: admitted_at,
+            terminal_outcome: None,
+            last_run_id: None,
+            attempt_count: 0,
+        }
+    }
+
     /// The row of one stored input. Takes the facts and none of the content.
     pub fn from_stored(stored: &StoredInputState) -> Self {
         Self {
@@ -116,6 +141,7 @@ impl SessionInputRow {
 
 /// The inputs one origin peer sent, counted over the rows of one read.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SessionInputPeerCounts {
     /// Canonical comms peer id of the origin.
     pub peer_id: String,
@@ -132,6 +158,7 @@ pub struct SessionInputPeerCounts {
 /// One session's inputs: every one that has not ended, and a bounded tail of
 /// the ended ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SessionInputsRead {
     /// Where the rows were read from: the live runtime, or the durable store
     /// of a session that is not registered.

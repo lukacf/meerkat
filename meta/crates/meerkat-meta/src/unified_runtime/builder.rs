@@ -2716,6 +2716,9 @@ impl UnifiedRuntimeBuilder {
             },
             public_owner,
         );
+        // A directory the builder was given is the one the control listener
+        // judges a delivery by, as one set after the build is.
+        runtime.publish_contact_directory_to_the_control_listener();
         runtime.set_live_plan(live_plan);
         // The durable decisions live in the persistent state directory; a
         // runtime without one, or on a host store realm, keeps none.

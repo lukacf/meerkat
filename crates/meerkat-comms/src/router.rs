@@ -23,13 +23,15 @@ use uuid::Uuid;
 use crate::identity::Keypair;
 use crate::inbox::InboxSender;
 use crate::inproc::{InprocRegistry, InprocSendError};
+use crate::signed_extras::{BesideEnvelope, SignedKindExtras};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::transport::codec::{EnvelopeFrame, TransportCodec};
 use crate::transport::{PeerAddr, TransportError};
 use crate::trust::{TrustEntry, TrustError, TrustStore, TrustedPeersView};
 use crate::types::{Envelope, MessageKind};
 use meerkat_core::comms::{
-    GeneratedCommsTrustAuthoritySourceKind, PeerId, SendTaintOverride, SenderContentTaint,
+    GeneratedCommsTrustAuthoritySourceKind, PeerId, PeerMessageMember, SendTaintOverride,
+    SenderContentTaint,
 };
 
 type TrustSourceSet = std::collections::BTreeSet<GeneratedCommsTrustAuthoritySourceKind>;
@@ -148,6 +150,87 @@ pub enum SendError {
         envelope_id: Uuid,
         refusal: meerkat_core::comms::PeerWakeRefusal,
     },
+    /// The envelope is larger than one frame of the stream transport to the
+    /// peer. It is judged before any connection: nothing was sent, and the
+    /// same envelope is refused again. Not [`Self::Io`] or
+    /// [`Self::Transport`], which a caller reads as a delivery that may have
+    /// happened or as a peer that cannot be reached.
+    #[error("Message too large: {actual_bytes} bytes (max {limit_bytes})")]
+    MessageTooLarge {
+        limit_bytes: u64,
+        actual_bytes: u64,
+        largest_attachment: Option<meerkat_core::comms::InlineAttachmentSize>,
+    },
+}
+
+/// The bytes `envelope` takes as one frame of the stream transport: its CBOR
+/// encoding, which the codec writes whole behind its length prefix. `None`
+/// when the envelope does not encode; the codec then reports that.
+#[cfg(not(target_arch = "wasm32"))]
+fn stream_frame_bytes(envelope: &Envelope) -> Option<u64> {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    ciborium::into_writer(envelope, &mut count).ok()?;
+    Some(count.0)
+}
+
+/// The bytes the frame of a send takes as it is written behind its length
+/// prefix: the marked frame's own bytes when there is one (the codec writes
+/// them as they are), else the envelope's encoding.
+#[cfg(not(target_arch = "wasm32"))]
+fn written_frame_bytes(envelope: &Envelope, marked_frame: Option<&EnvelopeFrame>) -> Option<u64> {
+    match marked_frame {
+        Some(frame) => Some(u64::try_from(frame.raw.len()).unwrap_or(u64::MAX)),
+        None => stream_frame_bytes(envelope),
+    }
+}
+
+/// The largest attachment `kind` carries inline: the media type its sender
+/// named and the bytes of its encoded form.
+#[cfg(not(target_arch = "wasm32"))]
+fn largest_inline_attachment(
+    kind: &MessageKind,
+) -> Option<meerkat_core::comms::InlineAttachmentSize> {
+    use meerkat_core::types::{ContentBlock, ImageData, VideoData};
+    let blocks = match kind {
+        MessageKind::Message { blocks, .. }
+        | MessageKind::IncarnationFencedMessage { blocks, .. }
+        | MessageKind::Request { blocks, .. }
+        | MessageKind::Response { blocks, .. } => blocks.as_deref()?,
+        MessageKind::Lifecycle { .. } | MessageKind::Ack { .. } => return None,
+    };
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Image {
+                media_type,
+                data: ImageData::Inline { data },
+            }
+            | ContentBlock::Video {
+                media_type,
+                data: VideoData::Inline { data },
+                ..
+            } => Some((media_type, data.len())),
+            _ => None,
+        })
+        .max_by_key(|(_, bytes)| *bytes)
+        .map(|(media_type, bytes)| {
+            meerkat_core::comms::InlineAttachmentSize::new(
+                media_type.clone(),
+                u64::try_from(bytes).unwrap_or(u64::MAX),
+            )
+        })
 }
 
 /// Outcome of a successful router send.
@@ -714,21 +797,60 @@ impl Router {
         before - endpoints.len()
     }
 
+    /// Refuses a send whose frame is larger than one frame of the stream
+    /// transport, by the limit the codec applies to this router's sends. A
+    /// socket send asks this before it connects, so the refusal is the
+    /// send's own answer and nothing was sent; the in-process lane has no
+    /// frame and does not ask.
+    ///
+    /// The frame is judged as it is written: `marked_frame`, when the
+    /// envelope carries signed entries beside its typed kind (the delivery
+    /// marks of a peer message), else the envelope's own encoding. A marked
+    /// message is judged with its marks. The refusal's `largest_attachment`
+    /// is the largest inline image or video of the kind; the attachments a
+    /// mark names are descriptions and are never reported there.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fits_one_frame(
+        &self,
+        envelope: &Envelope,
+        marked_frame: Option<&EnvelopeFrame>,
+    ) -> Result<(), SendError> {
+        let limit_bytes = u64::from(
+            self.config
+                .max_message_bytes
+                .min(crate::transport::MAX_PAYLOAD_SIZE),
+        );
+        match written_frame_bytes(envelope, marked_frame) {
+            Some(actual_bytes) if actual_bytes > limit_bytes => Err(SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment: largest_inline_attachment(&envelope.kind),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Send one frame and, for a kind that is acknowledged, wait for its
+    /// acknowledgement. `took` receives the marks a verified
+    /// acknowledgement says its sender took; an acknowledgement that names
+    /// none, or one of a peer whose signature is not checked, leaves it
+    /// empty.
     #[cfg(not(target_arch = "wasm32"))]
     async fn send_on_stream<S>(
         &self,
         stream: &mut S,
-        envelope: Envelope,
+        frame: EnvelopeFrame,
         wait_for_ack: bool,
+        took: &mut Option<Vec<PeerMessageMember>>,
     ) -> Result<SendOutcome, SendError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let sent_id = envelope.id;
-        let sent_to = envelope.to;
+        let sent_id = frame.envelope.id;
+        let sent_to = frame.envelope.to;
 
         let mut framed = Framed::new(stream, TransportCodec::new(self.config.max_message_bytes));
-        framed.send(EnvelopeFrame::from_envelope(envelope)).await?;
+        framed.send(frame).await?;
         if wait_for_ack {
             match tokio::time::timeout(
                 Duration::from_secs(self.config.ack_timeout_secs),
@@ -755,6 +877,11 @@ impl Router {
                         }
                         if in_reply_to != sent_id {
                             return Err(SendError::PeerOffline);
+                        }
+                        // Read after the checks above: only a verified
+                        // acknowledgement of this send names what was taken.
+                        if self.require_peer_auth {
+                            *took = SignedKindExtras::of_received(&frame).took;
                         }
                         Ok(SendOutcome {
                             envelope_id: sent_id,
@@ -800,6 +927,7 @@ impl Router {
         envelope: Envelope,
         dest: PeerId,
         governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        marks: meerkat_core::comms::PeerMessageMarks,
     ) -> Result<SendOutcome, SendError> {
         let registry = InprocRegistry::global();
         let envelope_id = envelope.id;
@@ -823,7 +951,10 @@ impl Router {
                     envelope.kind,
                     self.require_peer_auth,
                     park_bound,
-                    governed_origin,
+                    BesideEnvelope {
+                        governed_origin,
+                        marks: marks.clone(),
+                    },
                 )
                 .await
                 .map_err(|err| map_inproc_send_error(err, dest, envelope_id))?,
@@ -835,7 +966,10 @@ impl Router {
                     envelope.kind,
                     self.require_peer_auth,
                     park_bound,
-                    governed_origin,
+                    BesideEnvelope {
+                        governed_origin,
+                        marks: marks.clone(),
+                    },
                 )
                 .await
                 .map_err(|err| map_inproc_send_error(err, dest, envelope_id))?,
@@ -938,6 +1072,41 @@ impl Router {
         content_taint: Option<SendTaintOverride>,
         governed_origin: Option<meerkat_core::GovernedSendOrigin>,
     ) -> Result<SendOutcome, SendError> {
+        self.send_with_extras(
+            dest,
+            envelope_id,
+            kind,
+            content_taint,
+            governed_origin,
+            SignedKindExtras::default(),
+        )
+        .await
+        .map(|(outcome, _took)| outcome)
+    }
+
+    /// [`Self::send_with_id_and_origin`] for an envelope whose kind carries
+    /// signed entries beside its typed members: the delivery marks of a peer
+    /// message ([`SignedKindExtras`]). Over a socket they are signed and
+    /// written with the kind; in process they ride beside the envelope to
+    /// the receiver's queue. With the outcome it returns the marks the
+    /// receiver took: named by its verified acknowledgement over a socket,
+    /// and the marks sent for a delivery made in process. Extras that do not
+    /// ride `kind` refuse the send; it is never made without them.
+    pub(crate) async fn send_with_extras(
+        &self,
+        dest: PeerId,
+        envelope_id: Uuid,
+        kind: MessageKind,
+        content_taint: Option<SendTaintOverride>,
+        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        extras: SignedKindExtras,
+    ) -> Result<(SendOutcome, Option<Vec<PeerMessageMember>>), SendError> {
+        if !extras.fits(&kind) {
+            return Err(SendError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "delivery marks are carried by a peer message only",
+            )));
+        }
         // An exact correlated endpoint is the authority for precisely one
         // Response and therefore takes precedence over a potentially stale
         // durable route. For every other send, durable trust remains the
@@ -1009,6 +1178,30 @@ impl Router {
         if self.require_peer_auth {
             envelope.sign(&self.keypair);
         }
+        // An envelope with signed entries beside its typed kind is signed
+        // and written with them. One without is the released envelope, sent
+        // by the released path.
+        #[cfg(not(target_arch = "wasm32"))]
+        let marked_frame = if extras.is_empty() {
+            None
+        } else {
+            Some(
+                extras
+                    .frame(
+                        envelope.clone(),
+                        self.require_peer_auth.then_some(&self.keypair),
+                    )
+                    .ok_or_else(|| {
+                        SendError::Transport(TransportError::Cbor(
+                            "the delivery marks of this message could not be written".to_string(),
+                        ))
+                    })?,
+            )
+        };
+        let sent_in_process = matches!(addr, PeerAddr::Inproc(_));
+        // Only a socket send hears an acknowledgement that can name marks.
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut took = None;
 
         #[cfg(not(target_arch = "wasm32"))]
         let result = {
@@ -1022,8 +1215,13 @@ impl Router {
                 PeerAddr::Uds(path) => {
                     let display = path.display().to_string();
                     run_socket_route_operation(&display, is_declared_reply, send_budget, async {
+                        self.fits_one_frame(&envelope, marked_frame.as_ref())?;
                         let mut stream = UnixStream::connect(&path).await?;
-                        self.send_on_stream(&mut stream, envelope, wait_for_ack)
+                        let frame = match marked_frame {
+                            Some(frame) => frame,
+                            None => EnvelopeFrame::from_envelope(envelope),
+                        };
+                        self.send_on_stream(&mut stream, frame, wait_for_ack, &mut took)
                             .await
                     })
                     .await
@@ -1036,16 +1234,27 @@ impl Router {
                 .into()),
                 PeerAddr::Tcp(addr_str) => {
                     run_socket_route_operation(&addr_str, is_declared_reply, send_budget, async {
+                        self.fits_one_frame(&envelope, marked_frame.as_ref())?;
                         let mut stream = TcpStream::connect(&addr_str).await?;
-                        self.send_on_stream(&mut stream, envelope, wait_for_ack)
+                        let frame = match marked_frame {
+                            Some(frame) => frame,
+                            None => EnvelopeFrame::from_envelope(envelope),
+                        };
+                        self.send_on_stream(&mut stream, frame, wait_for_ack, &mut took)
                             .await
                     })
                     .await
                 }
                 PeerAddr::Inproc(_) => match &dest_entry {
                     ResolvedDest::Trusted(peer) => {
-                        self.send_inproc_in_namespace(peer, envelope, dest, governed_origin)
-                            .await
+                        self.send_inproc_in_namespace(
+                            peer,
+                            envelope,
+                            dest,
+                            governed_origin,
+                            extras.marks.clone(),
+                        )
+                        .await
                     }
                     ResolvedDest::Declared(_) => {
                         Err(SendError::Transport(TransportError::InvalidAddress(
@@ -1065,8 +1274,14 @@ impl Router {
                 ))),
                 PeerAddr::Inproc(_) => match &dest_entry {
                     ResolvedDest::Trusted(peer) => {
-                        self.send_inproc_in_namespace(peer, envelope, dest, governed_origin)
-                            .await
+                        self.send_inproc_in_namespace(
+                            peer,
+                            envelope,
+                            dest,
+                            governed_origin,
+                            extras.marks.clone(),
+                        )
+                        .await
                     }
                     ResolvedDest::Declared(_) => {
                         Err(SendError::Transport(TransportError::InvalidAddress(
@@ -1078,9 +1293,15 @@ impl Router {
             }
         };
 
+        // A response that was too large was not sent: its one-shot reply
+        // endpoint stays staged, as after a transport failure, so a smaller
+        // response can still go out.
         if matches!(
             &result,
-            Err(SendError::PeerOffline | SendError::Transport(_) | SendError::Io(_))
+            Err(SendError::PeerOffline
+                | SendError::Transport(_)
+                | SendError::Io(_)
+                | SendError::MessageTooLarge { .. })
         ) && let Some(endpoint) = used_declared_endpoint
         {
             if used_correlated_endpoint {
@@ -1092,7 +1313,14 @@ impl Router {
             }
         }
 
-        result
+        // A delivery made in process hears no acknowledgement frame: the
+        // receiver's queue took the marks with the envelope, so the marks
+        // sent are the marks taken.
+        let took = match &result {
+            Ok(_) if sent_in_process => PeerMessageMember::taken(&extras.marks),
+            _ => took,
+        };
+        result.map(|outcome| (outcome, took))
     }
 }
 
@@ -1117,6 +1345,90 @@ mod tests {
             inbox_sender,
             true,
         )
+    }
+
+    /// An acknowledgement that names the marks its sender took is read only
+    /// by a router that authenticates its peers: one that does not has an
+    /// acknowledged send and no named mark.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn an_acknowledgement_naming_marks_is_read_only_by_a_sender_that_authenticates() {
+        for require_peer_auth in [true, false] {
+            let router_kp = Keypair::generate();
+            let router_pubkey = router_kp.public_key();
+            let (_inbox, inbox_sender) = Inbox::new_transport_only();
+            let router = Router::new(
+                router_kp,
+                CommsConfig::default(),
+                inbox_sender,
+                require_peer_auth,
+            );
+            let peer_kp = Keypair::generate();
+            let peer_pubkey = peer_kp.public_key();
+            let mut envelope = Envelope {
+                id: Uuid::new_v4(),
+                from: router_pubkey,
+                to: peer_pubkey,
+                kind: MessageKind::Message {
+                    objective_id: None,
+                    body: "status: all done".to_string(),
+                    blocks: None,
+                    content_taint: None,
+                    handling_mode: None,
+                    in_reply_to: None,
+                },
+                sig: crate::identity::Signature::new([0u8; 64]),
+            };
+            envelope.sign(&router.keypair);
+            let named = Some(vec![PeerMessageMember::Brief]);
+            let naming = named.clone();
+
+            let (mut client, server) = tokio::io::duplex(4096);
+            let peer_task = tokio::spawn(async move {
+                let mut framed =
+                    Framed::new(server, TransportCodec::new(DEFAULT_MAX_MESSAGE_BYTES));
+                let incoming = framed
+                    .next()
+                    .await
+                    .expect("peer receives a frame")
+                    .expect("frame decodes");
+                let ack = Envelope {
+                    id: Uuid::new_v4(),
+                    from: peer_pubkey,
+                    to: router_pubkey,
+                    kind: MessageKind::Ack {
+                        in_reply_to: incoming.envelope.id,
+                    },
+                    sig: crate::identity::Signature::new([0u8; 64]),
+                };
+                let frame = SignedKindExtras::took(naming)
+                    .frame(ack, Some(&peer_kp))
+                    .expect("the taken marks ride an acknowledgement");
+                framed.send(frame).await.expect("peer sends ack");
+            });
+
+            let mut took = None;
+            let outcome = router
+                .send_on_stream(
+                    &mut client,
+                    EnvelopeFrame::from_envelope(envelope),
+                    true,
+                    &mut took,
+                )
+                .await
+                .expect("the send is acknowledged");
+            peer_task.await.expect("peer task completes");
+
+            assert_eq!(
+                outcome.delivery,
+                meerkat_core::comms::PeerDeliveryOutcome::Acked
+            );
+            assert_eq!(
+                took,
+                if require_peer_auth { named } else { None },
+                "authenticating: {require_peer_auth}"
+            );
+        }
     }
 
     #[cfg(feature = "workspace-tests")]
@@ -1235,7 +1547,12 @@ mod tests {
         });
 
         let outcome = router
-            .send_on_stream(&mut client, envelope, true)
+            .send_on_stream(
+                &mut client,
+                EnvelopeFrame::from_envelope(envelope),
+                true,
+                &mut None,
+            )
             .await
             .expect("send_on_stream succeeds with a verified ack");
         peer_task.await.expect("peer task completes");
@@ -1274,7 +1591,12 @@ mod tests {
                 .expect("Response frame decodes");
         });
         let weak_outcome = router
-            .send_on_stream(&mut weak_client, response, false)
+            .send_on_stream(
+                &mut weak_client,
+                EnvelopeFrame::from_envelope(response),
+                false,
+                &mut None,
+            )
             .await
             .expect("Response preserves queued/no-ack semantics");
         weak_peer_task.await.expect("weak peer task completes");
@@ -1295,7 +1617,12 @@ mod tests {
         };
         ack_env.sign(&router.keypair);
         let no_ack = router
-            .send_on_stream(&mut client2, ack_env, false)
+            .send_on_stream(
+                &mut client2,
+                EnvelopeFrame::from_envelope(ack_env),
+                false,
+                &mut None,
+            )
             .await
             .expect("Ack send succeeds without an acknowledgement loop");
         assert_eq!(
@@ -2323,7 +2650,16 @@ mod tests {
             "tcp://declared-callback",
             true,
             Duration::from_secs(1),
-            async { router.send_on_stream(&mut sender, envelope, false).await },
+            async {
+                router
+                    .send_on_stream(
+                        &mut sender,
+                        EnvelopeFrame::from_envelope(envelope),
+                        false,
+                        &mut None,
+                    )
+                    .await
+            },
         )
         .await
         .expect_err("non-reading declared callback must time out");
@@ -2554,6 +2890,63 @@ mod tests {
                 "the {attempt} send must dial the staged endpoint and fail to connect, got {failed:?}"
             );
         }
+    }
+
+    /// A response larger than one frame is refused as too large before any
+    /// connection, with the limit and its own size, and leaves its staged
+    /// endpoint in place: a smaller response still reaches the peer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_response_over_one_frame_is_refused_as_too_large_and_keeps_its_staged_endpoint() {
+        let router = test_router();
+        let sender_kp = Keypair::generate();
+        let sender_pubkey = sender_kp.public_key();
+        let dest = sender_pubkey.to_peer_id();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind reply listener");
+        let address = format!("tcp://{}", listener.local_addr().expect("listener addr"));
+        let received = accept_one_envelope(listener, sender_kp.clone()).await;
+        router
+            .stage_reply_endpoint(
+                dest,
+                DeclaredReplyEndpoint {
+                    pubkey: sender_pubkey,
+                    address,
+                },
+            )
+            .expect("the sender's own key stages a reply endpoint");
+        let limit = u64::from(crate::transport::MAX_PAYLOAD_SIZE);
+        let over = "a".repeat(crate::transport::MAX_PAYLOAD_SIZE as usize + 1024);
+
+        let refused = router
+            .send_with_id(dest, Uuid::new_v4(), response_kind(&over), None)
+            .await;
+
+        match refused {
+            Err(SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
+            }) => {
+                assert_eq!(limit_bytes, limit);
+                assert!(actual_bytes > limit, "{actual_bytes}");
+                assert_eq!(largest_attachment, None, "the response has no attachment");
+            }
+            other => panic!(
+                "a response over one frame is refused as too large: {:?}",
+                other.map(|outcome| outcome.delivery)
+            ),
+        }
+        router
+            .send_with_id(dest, Uuid::new_v4(), response_kind("smaller"), None)
+            .await
+            .expect("the staged endpoint still serves a smaller response");
+        let envelope = received.await.expect("receiver task");
+        assert!(matches!(
+            envelope.kind,
+            MessageKind::Response { result, .. } if result["marker"] == "smaller"
+        ));
     }
 
     /// Trust-store entries are the send authority: when the destination is
@@ -3102,7 +3495,14 @@ mod tests {
         let result = tokio::time::timeout(
             send_budget * 20,
             run_socket_route_operation("tcp://trusted-peer:4311", false, send_budget, async {
-                router.send_on_stream(&mut sender, envelope, false).await
+                router
+                    .send_on_stream(
+                        &mut sender,
+                        EnvelopeFrame::from_envelope(envelope),
+                        false,
+                        &mut None,
+                    )
+                    .await
             }),
         )
         .await
@@ -3158,7 +3558,14 @@ mod tests {
         let result = tokio::time::timeout(
             send_budget * 20,
             run_socket_route_operation("tcp://trusted-peer:4311", false, send_budget, async {
-                router.send_on_stream(&mut sender, envelope, true).await
+                router
+                    .send_on_stream(
+                        &mut sender,
+                        EnvelopeFrame::from_envelope(envelope),
+                        true,
+                        &mut None,
+                    )
+                    .await
             }),
         )
         .await
@@ -3215,7 +3622,14 @@ mod tests {
             Duration::from_mins(10),
             run_socket_route_operation("tcp://trusted-peer:4311", false, Duration::ZERO, async {
                 tokio::time::sleep(dial_takes).await;
-                router.send_on_stream(&mut sender, envelope, false).await
+                router
+                    .send_on_stream(
+                        &mut sender,
+                        EnvelopeFrame::from_envelope(envelope),
+                        false,
+                        &mut None,
+                    )
+                    .await
             }),
         )
         .await

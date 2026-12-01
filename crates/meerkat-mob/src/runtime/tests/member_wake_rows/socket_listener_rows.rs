@@ -29,6 +29,15 @@ fn member_socket(sockets: &Path) -> PathBuf {
 
 /// A wake fixture whose member sessions listen on a socket of their own.
 async fn socket_member_fixture(label: &str) -> (WakeFixture, tempfile::TempDir) {
+    socket_member_fixture_over(label, MobStorage::in_memory()).await
+}
+
+/// [`socket_member_fixture`], over `storage` (a row that resumes the mob
+/// from its journal keeps the journal's stores).
+async fn socket_member_fixture_over(
+    label: &str,
+    storage: MobStorage,
+) -> (WakeFixture, tempfile::TempDir) {
     let sockets = tempfile::Builder::new()
         .prefix("mk-sock-")
         .tempdir()
@@ -37,10 +46,17 @@ async fn socket_member_fixture(label: &str) -> (WakeFixture, tempfile::TempDir) 
         .to_str()
         .expect("a UTF-8 socket path")
         .to_string();
-    let fixture = WakeFixture::new_with_config(label, move |config| {
-        config.comms.mode = meerkat_core::CommsRuntimeMode::Uds;
-        config.comms.address = Some(address);
-    })
+    let fixture = WakeFixture::build_with_storage(
+        label,
+        move |config| {
+            config.comms.mode = meerkat_core::CommsRuntimeMode::Uds;
+            config.comms.address = Some(address);
+        },
+        |_| {},
+        false,
+        None,
+        storage,
+    )
     .await;
     (fixture, sockets)
 }
@@ -592,6 +608,74 @@ async fn a_not_linked_peer_reads_one_answer_before_and_after_a_waking_members_li
         !trusts(&fixture, &member, &stranger.name).await,
         "the member holds no trust row for the peer it is not wired to"
     );
+    fixture.finish().await;
+}
+
+/// A wired outside peer's message dialed from before a cold resume restores
+/// the member is taken. The host dies (the mob's tasks stop and the member's
+/// session actor is gone, so nothing listens on its socket); the peer sends,
+/// and the relay hands the envelope over as soon as the resume's build binds
+/// the socket. The resume restores the member's trust rows in its trust
+/// batch, after every member's build, and releases the listeners then.
+///
+/// RED: let the member's listeners serve from the session build. The
+/// envelope is judged during the resume's restore, with no trust row, and
+/// dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_dialed_before_a_cold_resume_restores_a_socket_member_is_taken() {
+    let storage = MobStorage::in_memory();
+    let events = storage.events.clone();
+    let runtime_metadata = storage.runtime_metadata.clone();
+    let (fixture, sockets) = socket_member_fixture_over("boot-socket-listener", storage).await;
+    let member = fixture.spawn("socket-boot-member").await;
+    let session = fixture.session(&member).await;
+    let mut peer = OutsidePeer::wired_with(&fixture, &member, sockets.path()).await;
+
+    crash_stop_and_release_routes(fixture.handle.clone()).await;
+    MobSessionService::discard_live_session(&*fixture.service, &session)
+        .await
+        .expect("the dead host's session actor is gone");
+    refusal(&member_socket(sockets.path())).await;
+
+    let body = token("socket-boot");
+    let sent = peer.send(&body);
+
+    let resume = MobBuilder::for_resume(MobStorage::with_events_and_runtime_metadata(
+        events,
+        runtime_metadata,
+    ))
+    .with_session_service(fixture.service.clone())
+    .with_default_llm_client(Arc::new(fixture.client.clone()))
+    .with_member_restore_policy(MemberRestorePolicy::Eager)
+    .notify_orchestrator_on_resume(false);
+    let resumed = tokio::time::timeout(WAIT, Box::pin(resume.resume()))
+        .await
+        .expect("the resume answers")
+        .expect("the mob resumes from its journal");
+
+    peer.envelope_handed().await;
+    let taken = answer(sent).await;
+    assert!(
+        taken.is_ok(),
+        "a wired outside peer's message that was in the member's socket from the resume's build \
+         on was not taken: {taken:?}"
+    );
+    let restored = resumed
+        .resolve_bridge_session_id(&member)
+        .await
+        .expect("the restored member's session");
+    tokio::time::timeout(WAIT, async {
+        while !fixture.transcript(&restored).await.contains(&body) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the message reaches the restored member's transcript");
+    assert_eq!(
+        fixture.transcript(&restored).await.matches(&body).count(),
+        1
+    );
+    let _ = tokio::time::timeout(WAIT, resumed.shutdown()).await;
     fixture.finish().await;
 }
 

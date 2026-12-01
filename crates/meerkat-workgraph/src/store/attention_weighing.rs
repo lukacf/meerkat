@@ -1898,11 +1898,17 @@ fn decide_in(
                     // refusal is the one that says why no turn starts.
                     match apply_weighing(binding, weighing, start_input(scene, 0, offer)) {
                         Ok(_) => {
+                            // The line names the binding the decision was
+                            // asked for and the depth, and nothing of
+                            // another member, a session or the item. It is
+                            // written at every decision so answered: the
+                            // decision writes nothing and cannot know a
+                            // first time, so a caller that asks again
+                            // before the item is written gets it again.
                             tracing::warn!(
                                 binding_id = %binding.binding_id,
-                                item_id = %binding.work_ref.item_id,
                                 depth = owed_depth,
-                                "an exchange of pursuers of the item reached its limit; the owed turn is not started"
+                                "an exchange of pursuers reached its limit; the owed turn is not started"
                             );
                             AttentionTurnStartDecision::NotStarted {
                                 cause: AttentionTurnNotStartedCause::ExchangeLimit {
@@ -25005,6 +25011,178 @@ pub(super) mod tests {
                         .await
                         .is_some(),
                     "{}: time {time}: the first's quiet turn starts",
+                    kept.name()
+                );
+            }
+        }
+    }
+
+    /// A CHAIN THAT PASSES A PAUSED RECORD STILL ENDS. A binding is paused
+    /// while it owes link 2 of a chain. The two others write on, link
+    /// after link, up to the limit; the paused record takes no mark and
+    /// keeps the depth it owed. Resumed, its turn starts at that stored
+    /// depth, and the chain that goes on from its write ends at the limit
+    /// again: three starts from the resume to the refusal, links 2, 3 and
+    /// 4. Every pass of a chain through a paused record needs a resume, an
+    /// act from outside the chain.
+    #[tokio::test]
+    async fn attention_exchange_chain_through_a_resumed_binding_starts_at_its_stored_depth_and_ends()
+     {
+        for kept in Kept::both().await {
+            let (item, a) = kept.goal("a chain past a paused binding", None).await;
+            let b = another_pursuer(&kept, &item).await;
+            let c = another_pursuer(&kept, &item).await;
+            let item = kept.item(&item).await;
+            let item = kept.written(&item, written_by(member_of(&a))).await;
+            let item = turn_that_writes(&kept, &b, &item).await;
+            assert_eq!(
+                depths(&kept, &c).await,
+                (0, 2),
+                "{}: the third owes link 2",
+                kept.name()
+            );
+            paused(&kept, &c).await;
+
+            // The chain writes on beside the paused binding: links 2, 3, 4.
+            let item = turn_that_writes(&kept, &a, &item).await;
+            let item = turn_that_writes(&kept, &b, &item).await;
+            let item = turn_that_writes(&kept, &a, &item).await;
+            assert_eq!(decided(&kept, &b, &item).await, held_past_the_limit());
+            assert_eq!(
+                depths(&kept, &c).await,
+                (0, 2),
+                "{}: the paused record keeps the depth it owed, however deep the chain wrote on",
+                kept.name()
+            );
+
+            // Resumed: its turn starts at the stored depth.
+            let c = resumed(&kept, &c).await;
+            let at = started(&kept, &c, &item).await;
+            assert_eq!(
+                depths(&kept, &c).await,
+                (2, 0),
+                "{}: the resumed binding's turn is link 2",
+                kept.name()
+            );
+            let mut item = kept.written(&item, written_by(member_of(&c))).await;
+            completed(&kept, &c, at).await;
+            let mut started_after_the_resume = 1;
+            for binding in [&a, &b, &a, &c, &b] {
+                let Some(written) = turn_by_decisions(&kept, binding, &item, true).await else {
+                    break;
+                };
+                item = written;
+                started_after_the_resume += 1;
+            }
+            assert_eq!(
+                started_after_the_resume,
+                3,
+                "{}: links 2, 3 and 4 start after the resume, and the chain ends there",
+                kept.name()
+            );
+            for held in [&a, &c] {
+                assert_eq!(
+                    decided(&kept, held, &item).await,
+                    held_past_the_limit(),
+                    "{}: past the limit nobody starts",
+                    kept.name()
+                );
+            }
+        }
+    }
+
+    /// Keeps each event of the thread it is set for as one line: the
+    /// level and the fields in their order, for a row that reads a log
+    /// line.
+    #[derive(Clone, Default)]
+    struct CapturedLines(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl CapturedLines {
+        fn with(&self, needle: &str) -> Vec<String> {
+            self.0
+                .lock()
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .filter(|line| line.contains(needle))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    impl tracing::Subscriber for CapturedLines {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write as _;
+                    let _ = write!(self.0, " {}={value:?}", field.name());
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            if let Ok(mut lines) = self.0.lock() {
+                lines.push(format!("{}{}", event.metadata().level(), fields.0));
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// THE LINE A START PAST THE LIMIT LEAVES IN THE LOG names the binding
+    /// the decision was asked for and the depth, and nothing of another
+    /// member, of a session or of the item. It is written once for each
+    /// decision so answered.
+    #[tokio::test]
+    async fn attention_exchange_start_past_the_limit_logs_its_own_binding_and_the_depth_only() {
+        let limit = ATTENTION_EXCHANGE_START_LIMIT;
+        for kept in Kept::both().await {
+            let (item, first, second) = chain_to_the_limit(&kept, "the line of a held start").await;
+            let lines = CapturedLines::default();
+            let capturing = tracing::subscriber::set_default(lines.clone());
+            let answer = decided(&kept, &second, &item).await;
+            drop(capturing);
+            assert_eq!(answer, held_past_the_limit());
+            assert_eq!(
+                lines.with("reached its limit"),
+                vec![format!(
+                    "WARN message=an exchange of pursuers reached its limit; the owed turn is not started binding_id={} depth={}",
+                    second.binding_id,
+                    limit + 1
+                )],
+                "{}: one line, of the asked binding and the depth",
+                kept.name()
+            );
+            let line = lines.with("reached its limit").join(" ");
+            for foreign in [
+                item.id.as_str().to_string(),
+                first.binding_id.as_str().to_string(),
+                first.target.target_key(),
+                second.target.target_key(),
+            ] {
+                assert!(
+                    !line.contains(&foreign),
+                    "{}: the line names nothing of another member, a session or the item: {line}",
                     kept.name()
                 );
             }

@@ -879,7 +879,7 @@ let runtime = meerkat_meta::UnifiedRuntime::builder()
     .definition(definition)
     .session_store(session_store)                 // persistent sessions are required
     .meerkat_config(host_config)                  // carries the realm's openai binding
-    .console_voice(registration)                  // gpt-live-1 through the console
+    .console_voice(registration)                  // gpt-live-1.1 through the console
     // external meta/live/* over /live/ws; the public origin is required
     // because only the embedder knows where it serves the router
     .live(LiveOptions::new("wss://meta.example.com"))

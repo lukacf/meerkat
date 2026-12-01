@@ -266,7 +266,7 @@ Turbo S scenario 98 remains the existing
   -E 'test(e2e_smoke_s98_gpt_live_public_playback_settlement_and_reopen)'
 ```
 
-This is a paid public `gpt-live-1`/OpenAI test, not a mock or a readiness
+This is a paid public `gpt-live-1.1`/OpenAI test, not a mock or a readiness
 probe. It requires `OPENAI_API_KEY` (or `RKAT_OPENAI_API_KEY`) with Live
 voice-session access, Node/npm, Chromium, and working provider WebRTC.
 Missing credentials, refused transport, and absent speech fail the selected
@@ -298,7 +298,7 @@ channel to speak that new word using fresh measured audio. This is separate
 from delivery of the initial delegation's result.
 The existing executor model defaults to `gpt-5.6-sol`; an operator
 may select another available ordinary text model with
-`GPT_LIVE_E2E_EXECUTOR_MODEL` without changing the Live channel's `gpt-live-1`.
+`GPT_LIVE_E2E_EXECUTOR_MODEL` without changing the Live channel's `gpt-live-1.1`.
 S98's Bazel shard remains
 `//:e2e_smoke_turbo_s_s98`; both backends use the same Rust catalog and test.
 

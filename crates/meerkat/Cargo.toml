@@ -160,7 +160,7 @@ openai = [
     "meerkat-providers/openai",
 ]
 openai-realtime = ["openai", "meerkat-client/openai-realtime", "meerkat-openai/realtime"]
-# Public OpenAI Live (gpt-live-1) execution path: WebRTC channel with a
+# Public OpenAI Live (gpt-live-1.1) execution path: WebRTC channel with a
 # server-side sideband, client delegation to the channel-bound Meerkat
 # executor, and the GPT Live runtime machinery. Off by default.
 openai-live = ["openai", "live-webrtc", "session-store", "meerkat-openai/live"]

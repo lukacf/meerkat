@@ -17223,21 +17223,31 @@ mod tests {
             tools
         }
 
+        /// `tools` and the handover tool, sorted: a build that can be
+        /// compacted offers `memory_handover` beside whatever else it
+        /// offers, so the lists below hold it where the facade is built
+        /// with compaction.
+        fn with_the_handover_tool(tools: &[&str]) -> Vec<String> {
+            let mut tools: Vec<String> = tools.iter().map(|tool| (*tool).to_string()).collect();
+            if cfg!(feature = "session-compaction") {
+                tools.push(meerkat_core::COMPACTION_HANDOVER_TOOL_NAME.to_string());
+            }
+            tools.sort();
+            tools
+        }
+
         /// A build whose base is its own MCP adapter keeps its first-turn
         /// tool list with a host tool in the slot, the catalog's two control
         /// tools included, and gains the one tool. Without the slot the
         /// build is the build it was before the slot existed: the control
-        /// tools and nothing of the server inline (its tools are deferred
-        /// catalog entries).
+        /// tools, the handover tool and nothing of the server inline (its
+        /// tools are deferred catalog entries).
         #[tokio::test]
         async fn a_host_tool_joins_a_build_whose_base_is_its_mcp_adapter() {
             let without = first_turn(vec![fixture_server()], None, None).await;
             assert_eq!(
                 without.tools,
-                vec![
-                    "tool_catalog_load".to_string(),
-                    "tool_catalog_search".to_string()
-                ],
+                with_the_handover_tool(&["tool_catalog_load", "tool_catalog_search"]),
                 "a build without the slot lists what it listed before the slot existed"
             );
             assert!(without.catalog_guidance);
@@ -17257,20 +17267,21 @@ mod tests {
         }
 
         /// A build whose base is the empty dispatcher is not exact with or
-        /// without a host tool: it offers the host's tool alone, and the
-        /// catalog's control tools are not composed for it.
+        /// without a host tool: beside the handover tool it offers the
+        /// host's tool alone, and the catalog's control tools are not
+        /// composed for it.
         #[tokio::test]
         async fn a_host_tool_joins_a_build_whose_base_is_empty() {
             let without = first_turn(Vec::new(), None, None).await;
             assert_eq!(
                 without.tools,
-                Vec::<String>::new(),
+                with_the_handover_tool(&[]),
                 "a build without the slot lists what it listed before the slot existed"
             );
             assert!(!without.catalog_guidance);
 
             let with = first_turn(Vec::new(), None, Some(HostTool::dispatcher(true))).await;
-            assert_eq!(with.tools, vec![HOST_TOOL.to_string()]);
+            assert_eq!(with.tools, with_the_handover_tool(&[HOST_TOOL]));
             assert!(!with.catalog_guidance);
         }
 

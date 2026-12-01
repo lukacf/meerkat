@@ -7,7 +7,7 @@ const { randomUUID } = require("node:crypto");
 const { chromium } = require("playwright");
 const { startFixture, eventually, rpc } = require("../acceptance-runtime.cjs");
 const { startScopeProxy } = require("../recovery-scope-proxy.cjs");
-const { assertScopeCancellation, heldReadsBeforeSwitch, heldReadsOfLastStart } = require("../recovery-scope-oracle.cjs");
+const { assertScopeCancellation, heldReadsBeforeSwitch, heldReadsOfLastStart, liveHeldReads } = require("../recovery-scope-oracle.cjs");
 const { browserFailureMonitor } = require("./browser-failure-monitor.cjs");
 
 const evidence = process.env.META_BROWSER_EVIDENCE || path.join(__dirname, "../../output/playwright/console-acceptance");
@@ -143,6 +143,10 @@ async function scopeCancellation(host, phase) {
     await monitor.during(page, "explicit host authority switch", async () => {
       await page.getByRole("button", { name: "Change host scope", exact: true }).click();
       await eventually(() => held.every(item => item.observation.abortedAt >= switchedAt), "scope switch aborts every held old history socket");
+      // The list above was taken before the switch. A read that came to be
+      // held after that is in the proxy's own list only; the switch cancels
+      // it as well.
+      await eventually(() => liveHeldReads({ held: proxy.held, scope: "scope-a" }).length === 0, "scope switch leaves no held old history socket live");
       await page.locator('[data-testid="console-transport-status"][data-phase="live"]').waitFor();
       await openConversation(page, host);
       await transcript(page, host).getByText(`${replacementMarker} 3.`, { exact: true }).waitFor();
@@ -152,7 +156,7 @@ async function scopeCancellation(host, phase) {
     result = {
       phase, host, authorityEvidence: "two isolated real runtime owners; no server-authenticated principal-change claim",
       oldScope: "scope-a", replacementScope: "scope-b", switchedAt, oldMarker, replacementMarker,
-      held: held.map(item => item.observation), observations: proxy.observations,
+      held: held.map(item => item.observation), everyHeld: proxy.held.map(item => item.observation), observations: proxy.observations,
       replacementFrames: (await timeline(owners["scope-b"])).frames,
       prebrowserReplacementCursor: replacementHistory.latest_cursor,
       transcript: await transcript(page, host).innerText(),

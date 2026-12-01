@@ -14968,19 +14968,19 @@ impl MobActor {
         self.unwire_members_authority_from_transition(&transition, edge, context)
     }
 
+    /// A read-only peek: what the live machine would answer to `input`,
+    /// decided on a copy of the live authority. The copy is taken with
+    /// `fork`, as the prepared seam's is, and not recovered from the state:
+    /// recovery re-validates every generated invariant of a state the live
+    /// authority already holds, which is a pass over the whole mob for each
+    /// preview (two of the invariants compare every pair of members).
     fn preview_dsl_input(
         &self,
         input: mob_dsl::MobMachineInput,
         context: &str,
     ) -> Result<mob_dsl::MobMachineState, MobError> {
         let input_debug = format!("{input:?}");
-        let mut authority =
-            mob_dsl::MobMachineAuthority::recover_from_state(self.dsl_authority.state().clone())
-                .map_err(|error| {
-                    MobError::Internal(format!(
-                        "DSL authority preview ({context}) could not recover state: {error}"
-                    ))
-                })?;
+        let mut authority = self.dsl_authority.fork();
         let transition = mob_dsl::MobMachineMutator::apply(&mut authority, input).map_err(|e| {
             MobError::Internal(format!(
                 "DSL authority preview ({context}) rejected {input_debug}: {e}"
@@ -19353,16 +19353,12 @@ impl MobActor {
             .member_session_bindings
             .get(&dsl_identity)
             .cloned();
-        let mut authority =
-            mob_dsl::MobMachineAuthority::recover_from_state(self.dsl_authority.state().clone())
-                .map_err(|error| {
-                    MobError::Internal(format!(
-                        "spawn preview could not recover DSL authority state: {error}"
-                    ))
-                })?;
+        // A copy of the live authority, not a recovery of its state: see
+        // `preview_dsl_input`.
+        let mut authority = self.dsl_authority.fork();
         // Spawn-ladder preview: drive the member through `BeginSpawnExec` →
         // `CommitSpawnMembership` so it is committed into membership before the
-        // `SubmitWork` admission guard is evaluated against the recovered
+        // `SubmitWork` admission guard is evaluated against the copied
         // authority.
         let preview_bridge_session_id = mob_dsl::SessionId::from_domain(&SessionId::new());
         let begin_spawn = mob_dsl::MobMachineInput::BeginSpawnExec {

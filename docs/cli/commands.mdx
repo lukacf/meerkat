@@ -220,7 +220,9 @@ While such a run's schedule host is up, a fire for a session target
 - into any other stored session of the realm, by making it live in this
   process. The session is composed as `rkat resume <id>` composes it with no
   flag: its stored tool flags, the realm's MCP servers and mob tools, its
-  bindings. Nothing is added to the session but the scheduled input. It stays
+  bindings. Nothing is added to the session but the scheduled input. As with
+  `rkat resume` without `--wait-for-mcp`, the scheduled turn can start before
+  the realm's MCP servers have connected. The session stays
   live until the process ends, and a later fire for it is delivered into it.
 
 Before the host loads or builds anything for a stored session, it takes the

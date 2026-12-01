@@ -27,10 +27,13 @@ impl EnvelopeFrame {
     /// Verify the envelope's signature over the frame as received.
     ///
     /// The signed tuple `[id, from, to, kind]` is rebuilt from the received
-    /// CBOR map, so every entry of `kind` is covered, including fields this
-    /// build does not know: a newer sender may add an optional field to a
-    /// signed kind. The typed `envelope` comes from the same bytes and drops
-    /// such a field after this check, so it never reaches behaviour. A map
+    /// CBOR map, so every entry of `kind` is covered, including entries the
+    /// typed kind does not name: a sender may add an optional entry to a
+    /// signed kind. The typed `envelope` comes from the same bytes and holds
+    /// no such entry. The entries this build knows beside the typed members
+    /// (the delivery marks of a peer message, and on an acknowledgement the
+    /// marks its sender took) are read from these bytes after this check, by
+    /// `crate::signed_extras` alone; any other entry reaches no behaviour. A map
     /// keyed by anything but a text string, or holding the same key twice, at
     /// any depth, is refused before canonicalization; otherwise a frame could
     /// verify one entry while the typed decode acts on the other. The bytes

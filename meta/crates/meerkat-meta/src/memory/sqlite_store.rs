@@ -2165,11 +2165,14 @@ impl SqliteAgentMemoryStore {
     /// is the supersede's (tier ceiling, taint quarantine); the receipt
     /// names the record's id, which the edit leaves as it was.
     ///
-    /// Trust: an edit that keeps the body never raises the record's trust.
-    /// The new revision holds the lower of the edited revision's trust and
-    /// the tier this store gives a recorder's write (`agent_observed`); an
-    /// edit that writes a new body is the editor's own statement and holds
-    /// that tier.
+    /// Trust: an edit that keeps the body
+    /// ([`MemoryRecordEdit::keeps_body_of`]) never raises the record's
+    /// trust. The new revision holds the lower of the edited revision's
+    /// trust and the tier this store gives a recorder's write
+    /// (`agent_observed`); an edit that writes a new body is the editor's
+    /// own statement and holds that tier. An edit that is held for review
+    /// is held at the trust it would have been written with, and its
+    /// release keeps it (`quarantine_release_ops`).
     fn edit_with_author_blocking(
         &self,
         scope: &MemoryScope,
@@ -2203,6 +2206,7 @@ impl SqliteAgentMemoryStore {
                 }));
             };
             let record_id = first_revision_id(&tx, &active.id)?;
+            let keeps_body = edit.keeps_body_of(&active);
             let record = edit.applied_to(&active);
             let title = compact_whitespace(&record.title);
             let body = record.body.trim().to_string();
@@ -2223,7 +2227,7 @@ impl SqliteAgentMemoryStore {
                 });
             }
             let recorder_tier = TrustTier::AgentObserved;
-            let trust = if body == active.body {
+            let trust = if keeps_body {
                 active.trust.min(recorder_tier)
             } else {
                 recorder_tier
@@ -5663,6 +5667,10 @@ fn released_origin_of(
 /// revision that was superseded and then withdrawn (a forget by that
 /// revision's own id) still leads to the record's active revision, and a
 /// record a listing shows under an id is the record that id resolves to.
+/// Every stored revision of the record's lineage names it, also one a
+/// review discarded or released: such an id is given to no agent (a held
+/// edit's receipt names the record), and it names the record it was an
+/// edit of.
 ///
 /// `None` when `memory_id` names no revision of `scope`, when it names a
 /// revision that is held for review ([`held_revision_of`] reads that one),

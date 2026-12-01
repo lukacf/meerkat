@@ -613,16 +613,24 @@ impl MemoryRecordEdit {
             && self.verification.is_none()
     }
 
+    /// Whether the edit keeps the body of `active`: it names no body, or
+    /// the body it names is the stored one but for the white space around
+    /// it. The one test of a kept body: the evidence and the verification
+    /// claim stay with a kept body ([`Self::applied_to`]), and so does its
+    /// trust (the store's field edit).
+    pub fn keeps_body_of(&self, active: &MemoryRecord) -> bool {
+        self.body
+            .as_ref()
+            .is_none_or(|body| body.trim() == active.body.trim())
+    }
+
     /// The record `active` becomes under this edit: every named field from
     /// the edit, every other field from `active`. The evidence and the
     /// verification claim back the body: an edit that keeps the body keeps
     /// them, one that names a new body carries no evidence and only the
     /// claim it names itself.
     pub fn applied_to(self, active: &MemoryRecord) -> NewMemoryRecord {
-        let keeps_body = self
-            .body
-            .as_ref()
-            .is_none_or(|body| body.trim() == active.body.trim());
+        let keeps_body = self.keeps_body_of(active);
         let (evidence, kept_verification) = if keeps_body {
             (
                 active.provenance.evidence.clone(),

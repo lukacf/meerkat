@@ -162,6 +162,16 @@ impl AgentToolDispatcher for CompactionHandoverDispatcher {
         Arc::clone(&self.tool_defs)
     }
 
+    /// Its catalog is exactly its one tool, so a gateway that holds it stays
+    /// exact and a session that can be compacted keeps its deferred tool
+    /// catalog.
+    fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
+        meerkat_core::ToolCatalogCapabilities {
+            exact_catalog: true,
+            may_require_catalog_control_plane: false,
+        }
+    }
+
     fn live_bridge_effect_kind(&self, tool_name: &str) -> meerkat_core::LiveBridgeEffectKind {
         if tool_name == TOOL_NAME {
             meerkat_core::LiveBridgeEffectKind::DurableMemoryMutation

@@ -2540,12 +2540,19 @@ impl UnifiedRuntime {
 
     /// Set the contact directory for cross-mob address resolution.
     pub fn set_contact_directory(&mut self, directory: ContactDirectory) {
-        // The control listener reads the directory when a delivery arrives.
+        self.contact_directory = Some(directory);
+        self.publish_contact_directory_to_the_control_listener();
+    }
+
+    /// Hand the runtime's contact directory to the control listener, which
+    /// reads it from a slot of its own when a delivery arrives. Called
+    /// wherever the directory is set: by [`Self::set_contact_directory`] and
+    /// by the builder, for a directory it was given.
+    pub(super) fn publish_contact_directory_to_the_control_listener(&self) {
         *self
             .control_contacts
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(directory.clone());
-        self.contact_directory = Some(directory);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.contact_directory.clone();
     }
 
     /// Bind the cross-mob control listener and start serving control RPC

@@ -400,11 +400,13 @@ unwire and send across mobs (`meta/cross_mob/wire`, `meta/cross_mob/unwire`,
 names.
 
 **A report from another mob.** A message `meta/cross_mob/send` (or a peer
-gateway's control listener) delivers to a member arrives with the receiving
+gateway's `inject` request) delivers to a member arrives with the receiving
 host's own word on where it came from. The member's model reads a host row
 right before the message, `Report from another mob` or `Report from an
 unverified source`, in the injected-context transcript role, which no
-sender's content takes. Every reader of the member's events gets one agent
+sender's content takes: a reader of the transcript tells the host's row from
+a sender's text by that role, and the model reads the row as a message of
+its own before the content. Every reader of the member's events gets one agent
 event, `cross_mob_report_received`, with `payload.source`: `{"kind": "mob"}`
 or `{"kind": "unknown", "cause": ...}`. The report names its source's kind,
 not its id: neither the row nor the event names the sending mob or member,
@@ -418,8 +420,9 @@ listener verified no caller key), `key_not_pinned`,
 `key_pinned_by_many_contacts` or `contact_names_no_mob`, and the message is
 delivered all the same. The sender's answer does not change and does not say
 which it was. A member that runs autonomously takes no host row (its
-delivery has no place for one); its readers still get the event. The event
-is a notice: a host that drains no events can drop it.
+delivery has no place for one): its model reads the message alone, and the
+event, which its readers still get, is the host's only word on the source.
+The event is a notice: a host that drains no events can drop it.
 
 A member that is no durable identity takes an image through these two doors
 only when its model does, as for `meta/send_message`: `meta/cross_mob/send`

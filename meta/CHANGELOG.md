@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - Meta Python SDK: `DispatchInput.connector` accepts `idempotency_key` beside `correlation_id`, so a keyed connector input can be built with the helper. The helper builds what it is given; a dispatch that carries one of the two keys without the other is refused by the gateway, as before.
+- A retired member's journal row names its unended background jobs under a gateway too. Core's member lifecycle read now names, on a retirement, the background shell jobs of the retired session that had not ended when the retirement recorded its row (see Core's changelog). The stdio gateway's wrapping builder forwards the read Core added for that; without the forward the retirements of a gateway's members would name no job. What does not end a session's jobs is unchanged, and it is five kinds: a successor seated on the kept session, a placed member released by its member host (that host's own archive ends them), a peer-only member, a session service that is not the persistent one, and the release of a long-term agent (`meta/retire` with an identity): a release is no retirement, nothing is archived, the identity keeps its session and its background jobs keep running. No Meta method, type or SDK changes.
 - Mob announcements, delivery handling: an item whose input was abandoned with the reason `resumed_run_failed` is held under `redeliver` and under `hold`, also when the run's failure receipt is present. The runtime stores that reason for an input bound by a run that resumed from its committed rounds after a restart, when the resumed run then fails in one of these ways (its dispatch refused before the session's turn started, an ordinary apply failure the executor answered, a request refused with nothing applied, or a turn the runtime could not prepare); the input's receipt is the failed run's own (`abandoned_with_error`, with the run's failure), and the public status of the input reads `abandoned` and carries neither the reason nor the failure. `handling.cause` is the receipt's completion type and does not name the reason; should the input have no receipt, it is `resumed_run_failed`. The reason does not say that the turn did not run: the run had committed at least one round with the input before it failed. Under `report` the item is recorded and counted only. A cancelled resumed run does not get this reason, nor does one whose failure the session service answers with a stop or whose failure requires the runtime's teardown (the last two read from the source, not run); what the runtime does here is stated from its own tests and source and has not been run end to end through a gateway. An input abandoned for a reason this Meta does not know, or ended with an outcome type it does not know, reads `unknown` whatever its receipt says of how the turn ended (completed or failed), and without a receipt: nothing of it is redelivered or held, and it never counts as handled. While its receipt waits on a callback, it reads `pending`. A receipt that says the outcome is unknown holds the item, whatever reason or outcome type stands beside it.
 - The decision verbs (`meta/decisions/list`, `get`, `rendering`, `present`,
   `decide` and `withdraw` on the stdio gateway, and the Console's
@@ -77,9 +78,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - A retired member's background shell jobs end with it under a gateway too. Core now ends the shell jobs and monitors of a session when that session is archived (see Core's changelog: a member's retirement, and the old session of a member respawned or reset onto a fresh one). The stdio gateway builds its members through a builder that wraps Core's, and that wrapper forwards the new step; without the forward a gateway's members would have kept their jobs running. A member or a helper that starts a background command and is then retired no longer leaves it running. No Meta method, type or SDK changes.
 
-- A retired member's journal row names its unended background jobs under a gateway too. Core's member lifecycle read now names, on a retirement, the background shell jobs of the retired session that had not ended when the retirement recorded its row (see Core's changelog). The stdio gateway's wrapping builder forwards the read Core added for that; without the forward the retirements of a gateway's members would name no job. What does not end a session's jobs is unchanged, and it is five kinds: a successor seated on the kept session, a placed member released by its member host (that host's own archive ends them), a peer-only member, a session service that is not the persistent one, and the release of a long-term agent (`meta/retire` with an identity): a release is no retirement, nothing is archived, the identity keeps its session and its background jobs keep running. No Meta method, type or SDK changes.
-
 ### Fixed
+
+- A gateway that loads its mobs on demand no longer loads a mob again
+  that was just put to sleep, with no request naming it. Two reads listed
+  the mobs the mob set manages and then asked the set's lookup of one mob
+  for each, and that lookup loads a mob that is stored and not loaded: the
+  background read of who the members of the host's mobs are private to
+  (it starts with the gateway and is tried again until it lands), and the
+  one-time step that sets notes aside at a composition's first start. A
+  mob that went to sleep between the list and the lookup was loaded
+  again. They now take a handle only for a mob the set manages at that
+  moment and load nothing. A mob that is not loaded then is read at the
+  private-member read's next reading of the mobs the set manages, or is
+  named among the mobs the step did not read. The two reads load nothing
+  themselves. Each still rests on the mob set's own start, which the first
+  read of the set takes: a set that loads on demand loads there the mobs
+  whose members hold work, and every stored mob when its start scan cannot
+  tell which those are. The background read starts with the gateway, so
+  that start can run under it.
 
 - A change of an agent that waits for a person's decision answers that
   decision when the same request is sent again under its `request_id`,
@@ -172,6 +189,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   form. The HTTP gateway (`meta_gateway`) uses the wrapped builder directly
   and already answered. This was found by reading the source; no gateway
   was run to reproduce it.
+- The identity bootstrap status no longer keeps an identity `broken` after
+  its wake has succeeded. A roster pass settles every identity whose wake
+  it met refused as `broken` for that pass, also when the refusal clears on
+  its own (Core left the identity's declaration to its next apply because a
+  wake of the member was still in flight, Core refused the wake retryably,
+  the admission backlog was full). That is unchanged, and the bootstrap is
+  not ready while an identity reads `broken`. Two things followed from it
+  and are fixed.
+
+  With a background warm (`LazyWithBackgroundWarm`), the pass's warm
+  skipped every `broken` identity. An identity refused for a cause that
+  clears on its own so stayed `broken`, and the bootstrap not ready, until
+  the next roster pass or an explicit materialization, although the same
+  request would have succeeded a moment later. Now the pass's warm asks
+  Core once more for such an identity. When Core then makes the member live
+  or answers that it is live, the identity reads `active`. When Core
+  refuses again, the entry stays `broken` with the cause the pass recorded
+  and the warm does not ask a third time. An identity whose refusal does
+  not clear on its own is not asked again.
+
+  A wake that succeeded later raised only a `dormant` entry to `active`. An
+  identity a pass had settled `broken` could keep reading `broken`, with its
+  old cause, while it was a live member: after a declaration bound it,
+  after its host created it for a flow's required membership, or when Core
+  answered it live to a warm or a materialization. Now a successful wake,
+  and Core's answer that the member is already live, set the entry `active`
+  and clear its cause. An entry that reads `warming` belongs to an explicit
+  materialization still running and stays `warming` until that
+  materialization ends.
+
+  What a caller sees: `identity_bootstrap_status` and
+  `meta/wait_identity_bootstrap` can read `ready: true` and
+  `counts.broken: 0` without a further pass where they stayed not ready
+  before. No field, state name or wire shape changes, and the Python and
+  TypeScript SDK types are as they were. Shown by tests of the runtime, one
+  of them over a real Core mob (a pass that declares its identity while the
+  earlier warm's wake is still in flight); no gateway and no SDK was run.
 - Identity calls (`meta/identity/*`, and an agent's identity tools) no
   longer treat the members of a mob the host loaded a moment ago as private
   to a person until the host has read who they are private to. The host

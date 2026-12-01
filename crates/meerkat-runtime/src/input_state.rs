@@ -2717,6 +2717,14 @@ struct InputStateSerde {
     /// it, which leaves the row without one: no requester grants nothing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requester: Option<meerkat_core::PrincipalRef>,
+    /// The delivery marks of the peer message this input is, omitted when
+    /// it has none (an older reader drops them, which leaves the row without
+    /// marks: it shows no attachment and grants nothing).
+    #[serde(
+        default,
+        skip_serializing_if = "meerkat_core::comms::PeerMessageMarks::is_empty"
+    )]
+    message_marks: meerkat_core::comms::PeerMessageMarks,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt_replay_identity: Option<PromptReplayIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2785,6 +2793,7 @@ impl Serialize for StoredInputState {
             durability: self.state.durability,
             idempotency_key: self.state.idempotency_key.clone(),
             requester: self.state.requester.clone(),
+            message_marks: self.state.message_marks.clone(),
             prompt_replay_identity: self.state.prompt_replay_identity.clone(),
             external_event_replay_identity: self.state.external_event_replay_identity.clone(),
             attempt_count: self.seed.attempt_count,
@@ -3037,7 +3046,7 @@ impl<'de> Deserialize<'de> for StoredInputState {
             durability: helper.durability,
             idempotency_key: helper.idempotency_key,
             requester: helper.requester,
-            message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+            message_marks: helper.message_marks,
             prompt_replay_identity: helper.prompt_replay_identity,
             external_event_replay_identity: helper.external_event_replay_identity,
             recovery_count: helper.recovery_count,

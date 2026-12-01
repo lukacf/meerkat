@@ -722,8 +722,12 @@ fn classified_entry_to_interaction(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_peer_ingress_queue_claim(
+/// The claim core is handed for one claimed queue entry.
+///
+/// This is the one place a queue entry's delivery marks are read. The entry
+/// holds them only for an authenticated sender, and the claim keeps them only
+/// under an established sender authentication, which is set first.
+fn peer_ingress_queue_claim(
     claim: crate::inbox::ClassifiedInboxClaim,
 ) -> meerkat_core::PeerIngressQueueClaim {
     let raw_item_id = claim.entry.raw_item_id;
@@ -731,6 +735,7 @@ pub(crate) fn test_peer_ingress_queue_claim(
     let delivery_contract = claim.entry.delivery_contract;
     let sender_authentication = claim.entry.sender_authentication;
     let governed_send_origin = claim.entry.governed_send_origin.clone();
+    let message_marks = claim.entry.message_marks.clone();
     let candidate = classified_entry_to_interaction(claim.entry);
     meerkat_core::PeerIngressQueueClaim::from_comms_queue(
         claim.claim_id,
@@ -742,6 +747,14 @@ pub(crate) fn test_peer_ingress_queue_claim(
     )
     .with_sender_authentication(sender_authentication)
     .with_governed_send_origin(governed_send_origin)
+    .with_message_marks(message_marks)
+}
+
+#[cfg(test)]
+pub(crate) fn test_peer_ingress_queue_claim(
+    claim: crate::inbox::ClassifiedInboxClaim,
+) -> meerkat_core::PeerIngressQueueClaim {
+    peer_ingress_queue_claim(claim)
 }
 
 #[cfg(test)]
@@ -1230,7 +1243,42 @@ impl CoreCommsRuntime for CommsRuntime {
         cmd: CommsCommand,
         governed_origin: Option<meerkat_core::GovernedSendOrigin>,
     ) -> Result<SendReceipt, SendError> {
-        match cmd {
+        self.send_marked(
+            cmd,
+            meerkat_core::comms::PeerMessageMarks::default(),
+            governed_origin,
+        )
+        .await
+        .map(|marked| marked.receipt)
+    }
+
+    /// The one send path of this runtime. `marks` ride a peer message, plain
+    /// or fenced, to its receiver: as signed entries of the envelope's kind
+    /// over a socket, beside the envelope in process. A command of another
+    /// kind given marks is refused; it is never sent without them. The
+    /// receipt's marks delivery holds the marks the receiver named as taken.
+    async fn send_marked(
+        &self,
+        cmd: CommsCommand,
+        marks: meerkat_core::comms::PeerMessageMarks,
+        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+    ) -> Result<meerkat_core::comms::MarkedSendReceipt, SendError> {
+        if !marks.is_empty()
+            && !matches!(
+                cmd,
+                CommsCommand::PeerMessage { .. }
+                    | CommsCommand::IncarnationFencedPeerMessage { .. }
+            )
+        {
+            return Err(SendError::Validation(
+                "delivery marks are carried by a peer message only".into(),
+            ));
+        }
+        // What the receiver of a peer message named as taken of its marks,
+        // and the marks it was sent: the receipt holds only marks sent.
+        let sent_marks = marks.clone();
+        let mut taken = None;
+        let receipt: Result<SendReceipt, SendError> = match cmd {
             CommsCommand::Input {
                 body,
                 source,
@@ -1301,7 +1349,7 @@ impl CoreCommsRuntime for CommsRuntime {
             } => {
                 let envelope_id = Uuid::new_v4();
                 self.record_peer_message_sent(envelope_id, &to);
-                self.send_peer_command_with_id(
+                self.send_peer_command_with_extras(
                     &to,
                     envelope_id,
                     crate::types::MessageKind::Message {
@@ -1314,11 +1362,15 @@ impl CoreCommsRuntime for CommsRuntime {
                     },
                     content_taint,
                     governed_origin,
+                    crate::signed_extras::SignedKindExtras::marks(marks),
                 )
                 .await
-                .map(|outcome| SendReceipt::PeerMessageSent {
-                    envelope_id: outcome.envelope_id,
-                    delivery: outcome.delivery,
+                .map(|(outcome, took)| {
+                    taken = took;
+                    SendReceipt::PeerMessageSent {
+                        envelope_id: outcome.envelope_id,
+                        delivery: outcome.delivery,
+                    }
                 })
             }
             CommsCommand::IncarnationFencedPeerMessage {
@@ -1332,7 +1384,7 @@ impl CoreCommsRuntime for CommsRuntime {
             } => {
                 let envelope_id = Uuid::new_v4();
                 self.record_peer_message_sent(envelope_id, &to);
-                self.send_peer_command_with_id(
+                self.send_peer_command_with_extras(
                     &to,
                     envelope_id,
                     crate::types::MessageKind::IncarnationFencedMessage {
@@ -1345,11 +1397,15 @@ impl CoreCommsRuntime for CommsRuntime {
                     },
                     content_taint,
                     governed_origin,
+                    crate::signed_extras::SignedKindExtras::marks(marks),
                 )
                 .await
-                .map(|outcome| SendReceipt::PeerMessageSent {
-                    envelope_id: outcome.envelope_id,
-                    delivery: outcome.delivery,
+                .map(|(outcome, took)| {
+                    taken = took;
+                    SendReceipt::PeerMessageSent {
+                        envelope_id: outcome.envelope_id,
+                        delivery: outcome.delivery,
+                    }
                 })
             }
             CommsCommand::PeerLifecycle { to, kind, params } => self
@@ -1527,7 +1583,13 @@ impl CoreCommsRuntime for CommsRuntime {
                     delivery: meerkat_core::comms::PeerDeliveryOutcome::Queued,
                 })
             }
-        }
+        };
+        receipt.map(|receipt| {
+            meerkat_core::comms::MarkedSendReceipt::new(
+                receipt,
+                meerkat_core::comms::PeerMessageMarksDelivery::of_sent(&sent_marks, taken),
+            )
+        })
     }
 
     async fn send_and_stream(
@@ -1674,24 +1736,7 @@ impl CoreCommsRuntime for CommsRuntime {
         let Some(claim) = inbox.try_claim_one_classified() else {
             return Ok(None);
         };
-        let class = claim.entry.class;
-        let delivery_contract = claim.entry.delivery_contract;
-        let raw_item_id = claim.entry.raw_item_id;
-        let sender_authentication = claim.entry.sender_authentication;
-        let governed_send_origin = claim.entry.governed_send_origin.clone();
-        let candidate = classified_entry_to_interaction(claim.entry);
-        Ok(Some(
-            meerkat_core::PeerIngressQueueClaim::from_comms_queue(
-                claim.claim_id,
-                raw_item_id,
-                class,
-                delivery_contract,
-                candidate,
-                claim.lease,
-            )
-            .with_sender_authentication(sender_authentication)
-            .with_governed_send_origin(governed_send_origin),
-        ))
+        Ok(Some(peer_ingress_queue_claim(claim)))
     }
 
     async fn peer_ingress_queue_snapshot(
@@ -3283,15 +3328,47 @@ impl CommsRuntime {
         content_taint: Option<meerkat_core::comms::SendTaintOverride>,
         governed_origin: Option<meerkat_core::GovernedSendOrigin>,
     ) -> Result<crate::router::SendOutcome, SendError> {
+        self.send_peer_command_with_extras(
+            route,
+            envelope_id,
+            kind,
+            content_taint,
+            governed_origin,
+            crate::signed_extras::SignedKindExtras::default(),
+        )
+        .await
+        .map(|(outcome, _took)| outcome)
+    }
+
+    /// [`Self::send_peer_command_with_id`] with the signed entries the
+    /// envelope's kind carries beside its typed members: the delivery marks
+    /// of a peer message. Beside the outcome it returns the marks the
+    /// receiver named as taken, when it named any.
+    async fn send_peer_command_with_extras(
+        &self,
+        route: &PeerRoute,
+        envelope_id: Uuid,
+        kind: crate::types::MessageKind,
+        content_taint: Option<meerkat_core::comms::SendTaintOverride>,
+        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
+        extras: crate::signed_extras::SignedKindExtras,
+    ) -> Result<
+        (
+            crate::router::SendOutcome,
+            Option<Vec<meerkat_core::comms::PeerMessageMember>>,
+        ),
+        SendError,
+    > {
         let kind = self.hydrate_message_kind_for_transport(kind).await?;
         let result = self
             .router
-            .send_with_id_and_origin(
+            .send_with_extras(
                 route.peer_id,
                 envelope_id,
                 kind,
                 content_taint,
                 governed_origin,
+                extras,
             )
             .await;
         match result {
@@ -3338,6 +3415,18 @@ impl CommsRuntime {
                     "in-process receiver admitted the envelope but no drain committed it within {}s",
                     park_bound.as_secs_f64()
                 ),
+            }),
+            // Larger than one frame of the stream transport, judged before
+            // any connection: nothing was sent, so this is not an ambiguous
+            // delivery.
+            Err(crate::router::SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
+            }) => Err(SendError::MessageTooLarge {
+                limit_bytes,
+                actual_bytes,
+                largest_attachment,
             }),
             Err(
                 error @ (crate::router::SendError::Transport(_) | crate::router::SendError::Io(_)),
@@ -4849,6 +4938,15 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[path = "inbox_read_rows.rs"]
     mod inbox_read_rows;
+    // What a send answers when the message is larger than the stream
+    // transport carries.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "send_size_tests.rs"]
+    mod send_size_tests;
+
+    #[cfg(feature = "workspace-tests")]
+    #[path = "marks_receipt_rows.rs"]
+    mod marks_receipt_rows;
 
     async fn snapshot_runtime_candidates(
         runtime: &CommsRuntime,

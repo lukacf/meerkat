@@ -858,6 +858,19 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
         1,
         "a detached wake rollback that does not settle releases the listeners it leaves"
     );
+    assert_eq!(
+        body_of("async fn plan_member_wake(")
+            .matches(RELEASE_OF)
+            .count(),
+        1,
+        "the restore step's own rollback of a refused endpoint releases the listeners it leaves"
+    );
+    // Every rollback of a wake's provision is one of the sites above.
+    assert_eq!(
+        wake.matches(".rollback_retaining_custody()").count(),
+        3,
+        "a wake rolls its provision back in three places"
+    );
 
     let builder = shipped("builder.rs");
     assert!(

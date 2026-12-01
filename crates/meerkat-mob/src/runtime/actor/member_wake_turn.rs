@@ -722,9 +722,11 @@ impl MobActor {
             // explicitly so no caller waits on it.
             self.abandon_member_wake(&run, mob_dsl::MemberWakeAbandonKind::Unsettled, None)
                 .await;
-            // A session the provision may have built stays with the
-            // fail-stopped mob: its listeners are not left bound with their
-            // accept held.
+            // A session the provision built stays with the fail-stopped
+            // mob: its listeners are not left bound with their accept held.
+            // The session is found by the roster's member ref, or by the
+            // step's own rollback when it carried one; a session the restore
+            // step was still building when it ended is not found here.
             self.release_restored_member_listeners(&run.identity).await;
             if let Some(rollback) = &rollback {
                 release_listeners_of(self.provisioner.as_ref(), &rollback.member_ref).await;
@@ -2080,8 +2082,10 @@ impl MobActor {
 /// its topology step has restored the member's trust rows. A wake that ends
 /// otherwise ends the session it built, and the listeners with it; where it
 /// cannot (a rollback that does not settle, a step that ended without its
-/// own result), it releases them here, so they accept as a session built
-/// without the hold does and are never left bound and not accepting.
+/// own result), it releases them here for the session it can name, so they
+/// accept as a session built without the hold does. A session a restore
+/// step was still building when the step ended without its result has no
+/// name here and keeps its listeners held until it ends.
 async fn release_listeners_of(provisioner: &dyn MobProvisioner, member_ref: &MemberRef) {
     if let Some(comms) = provisioner.comms_runtime(member_ref).await {
         comms.release_held_listeners();
@@ -2271,9 +2275,14 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
                 Ok(endpoint) => Ok(WakePlan::Restore { plan, endpoint }),
                 Err(reason) => {
                     if let Some(rollback) = WakeRollback::from_plan(&plan) {
-                        let provision = rollback.pending(&entry.agent_identity, provisioner_dyn);
+                        let member_ref = rollback.member_ref.clone();
+                        let provision =
+                            rollback.pending(&entry.agent_identity, Arc::clone(&provisioner_dyn));
                         if let Err(retained) = provision.rollback_retaining_custody().await {
                             let _ = retained.abandon("member wake endpoint mismatch rollback");
+                            // The provision stays: its listeners are not
+                            // left bound with their accept held.
+                            release_listeners_of(provisioner_dyn.as_ref(), &member_ref).await;
                         }
                     }
                     Ok(WakePlan::EndpointMismatch {

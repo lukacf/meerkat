@@ -13468,8 +13468,10 @@ fn member_restore_reapplied<T>(
 /// first restore and each restore hands it the member's comms runtime as
 /// soon as its provision returns; the resume drops it once the trust batch
 /// has run, and a resume that fails or is dropped before that drops it on
-/// its way out, so no restored member is left with listeners that are bound
-/// and never accept. A runtime with no held listener is left as it is.
+/// its way out, so a member whose restore handed its runtime over is not
+/// left with listeners that are bound and never accept. (A member whose
+/// provision is still in flight when the resume is dropped has not been
+/// handed over.) A runtime with no held listener is left as it is.
 #[cfg(feature = "runtime-adapter")]
 #[derive(Default)]
 pub(super) struct RestoredMemberListeners(

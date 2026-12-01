@@ -837,8 +837,11 @@ impl MobStorage {
     /// committed placed member whose seat row a crash lost gets its row at
     /// the mob's next start. This read asks the start's own classification
     /// of the carriers and writes nothing: where a seat row is still owed,
-    /// or the classification is one a start would stop on, it answers an
-    /// error, never the journal's shorter roster.
+    /// or the classification is one a start would stop on (that error is
+    /// the start's own, in the start's words), it answers an error, never
+    /// the journal's shorter roster. Only the journal's rows of this mob
+    /// are read, for the roster and for that classification, as a start
+    /// reads them.
     ///
     /// LIMIT: the read projects the journal and pairs its retirement rows
     /// as a start does; it does not replay the journal through the mob's
@@ -849,7 +852,15 @@ impl MobStorage {
         &self,
         mob_id: &crate::MobId,
     ) -> Result<Vec<StoredRosterMember>, MobError> {
-        let events = self.events.replay_all().await?;
+        // A start reads its own mob's rows of the journal, and so does this
+        // read: another mob's rows in the same journal take no part.
+        let events: Vec<_> = self
+            .events
+            .replay_all()
+            .await?
+            .into_iter()
+            .filter(|event| event.mob_id == *mob_id)
+            .collect();
         // A start first repairs the journal from the placed-spawn carriers.
         // A journal that still owes such a seat row holds a shorter roster
         // than the mob's: an error here, never an answer.

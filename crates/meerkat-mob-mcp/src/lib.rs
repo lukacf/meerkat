@@ -10099,7 +10099,11 @@ impl MobMcpState {
     /// are not read; an id this state has no mob of), or the store's file
     /// holds another mob than the one it is filed under. `Err` when the
     /// store COULD not be read: it cannot be opened, or its journal or its
-    /// identity rows cannot be read. A store that could not be read never
+    /// identity rows cannot be read; and when the journal still owes the
+    /// seat row of a placed member, which the mob's next start writes (or
+    /// the start's own check of the placed carriers fails, in the start's
+    /// words). All of these are the same internal error and differ only in
+    /// their text. A store that could not be read never
     /// answers `None`, and never an empty or a shorter roster.
     ///
     /// Needs the console owner (`List`), as [`Self::unloaded_mob_member`]

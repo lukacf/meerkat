@@ -19408,7 +19408,7 @@ mod tests {
             .append(seat_row)
             .await
             .expect("the seat row is appended");
-        let repaired = storage(vec![record])
+        let repaired = storage(vec![record.clone()])
             .stored_roster(&definition.id)
             .await
             .expect("the repaired journal is read");
@@ -19418,8 +19418,52 @@ mod tests {
                 .iter()
                 .map(|member| member.agent_identity.clone())
                 .collect::<Vec<_>>(),
-            vec![identity]
+            vec![identity.clone()]
         );
+
+        // ANOTHER MOB'S ROWS IN THE SAME JOURNAL take no part, as in a
+        // start: its seat row is no member of this mob, and this mob's
+        // rows are no members of it.
+        let other_mob = MobDefinition::explicit("stored-roster-other-mob").id;
+        let stranger = AgentIdentity::from("stranger");
+        events
+            .append(NewMobEvent {
+                mob_id: other_mob.clone(),
+                timestamp: None,
+                kind: MobEventKind::MemberSpawned(
+                    crate::event::MemberSpawnedEvent::new(
+                        stranger.clone(),
+                        Generation::INITIAL,
+                        FenceToken::new(1),
+                        AgentRuntimeId::initial(stranger.clone()),
+                        ProfileName::from("worker"),
+                    )
+                    .with_bridge_member_ref(Some(
+                        crate::event::MemberRef::from_bridge_session_id(
+                            meerkat_core::SessionId::new(),
+                        ),
+                    )),
+                ),
+            })
+            .await
+            .expect("another mob's seat row is appended");
+        let identities = |members: Vec<crate::StoredRosterMember>| {
+            members
+                .into_iter()
+                .map(|member| member.agent_identity)
+                .collect::<Vec<_>>()
+        };
+        let own = storage(vec![record.clone()])
+            .stored_roster(&definition.id)
+            .await
+            .expect("the mob's own rows are read");
+        let others = storage(Vec::new())
+            .stored_roster(&other_mob)
+            .await
+            .expect("the other mob's rows are read");
+        println!("ROW two mobs in one journal: {own:?} and {others:?}");
+        assert_eq!(identities(own), vec![identity]);
+        assert_eq!(identities(others), vec![stranger]);
     }
 
     #[test]

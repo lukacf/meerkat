@@ -458,7 +458,7 @@ async fn a_start_over_a_seat_row_after_a_started_retirement_with_no_retired_row(
     assert_eq!(cold, vec![(later, false)]);
     let refusal = start.expect_err("the start refuses a successor seated before the retired row");
     assert!(
-        refusal.contains("RecoverRosterMember"),
+        refusal.contains("recover_member_spawned"),
         "the mob's machine refuses the successor's seat row: {refusal}"
     );
     assert_eq!(cold_same, vec![(first, true)]);

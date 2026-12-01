@@ -489,6 +489,10 @@ pub use runtime::{
 pub use runtime::{
     MemberDestinationSelection, MemberRuntimeBuildIdentity, MemberRuntimeRegistrationHook,
 };
+pub use runtime::{
+    MemberInboxArriving, MemberInboxCompleteness, MemberInboxDelivered, MemberInboxInput,
+    MemberInboxRead, MemberInboxSender, MemberInboxSenderCounts, MemberInboxUnread,
+};
 pub use runtime::{MemberRespawn, MemberRotationRecord, ReleaseOutcome, RotationTarget};
 #[cfg(feature = "runtime-adapter")]
 pub use runtime::{MemberToolGrant, MemberToolGrantError};

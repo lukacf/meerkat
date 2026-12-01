@@ -2691,12 +2691,28 @@ jobs:
   # The flow editor's rendered browser checks against the meta_flow_editor
   # host (flow-editor/test/flow-editor-binary.cjs finds it under
   # CARGO_TARGET_DIR).
+  #
+  # Its limit is 90 minutes, as Meta's other compile lanes have, from this
+  # job's 41 runs on 100 consecutive pushes to main. The build step took
+  # 1 min 42 s to 2 min 36 s in 23 of them, 25 min 9 s to 40 min 56 s in 16,
+  # and 52 min 58 s and 58 min 33 s in two. The last was a push that moved
+  # Core crates under Meta's, with the registry cache restored: the build
+  # compiled them, then meerkat-meta alone for 35 min 40 s, and the job was
+  # cut at the 60 minute limit it had, in its last browser check. The steps
+  # before the build take about 1 min 15 s and the two browser checks about
+  # 15 s together. How much of those builds the compiler cache served is
+  # not known: the job printed the cache's counters only before the build.
+  # The build step's own limit sits under the job's, because a
+  # step cut at the job's limit ends the job with no later step run, and the
+  # counters after the build would not print. A build cut at its own limit
+  # ends the job as failed, where a cut at the job's limit ended it as
+  # cancelled; the gate fails on either.
   flow-editor:
     name: flow-editor
     needs: changes
     if: needs.changes.outputs.flow_editor == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
       id-token: write
@@ -2733,7 +2749,63 @@ jobs:
       - run: npm --prefix flow-editor exec -- playwright install --with-deps chromium
       - name: Build the flow editor host
         working-directory: .
+        timeout-minutes: 85
         run: ./scripts/repo-cargo build -p meerkat-meta --bin meta_flow_editor
+      # The compiler cache's counters after the build, as in the warm-cache
+      # job and with its text: whether the cache served a slow or cut build.
+      # It runs after a failed or cut build too and cannot fail the job; the
+      # browser checks after it still wait on the build's success.
+      - name: Compiler cache counters, after the compile
+        if: ${{ always() }}
+        continue-on-error: true
+        shell: bash
+        working-directory: .
+        run: |
+          sccache --show-stats --stats-format json > "${RUNNER_TEMP}/flow-editor-sccache-after.json" 2>/dev/null || true
+          python3 - <<'PY' || echo "flow-editor: compiler cache counters: unknown (the report script did not run)"
+          import json
+          import os
+          from pathlib import Path
+
+          try:
+              text = (Path(os.environ["RUNNER_TEMP"]) / "flow-editor-sccache-after.json").read_text(encoding="utf-8")
+              stats = json.loads(text)["stats"]
+              if not isinstance(stats, dict):
+                  raise ValueError("no statistics object")
+          except Exception:
+              print("flow-editor: compiler cache counters: unknown (the reading after the compile is missing or unreadable)")
+              raise SystemExit(0)
+
+
+          def count(key):
+              value = stats.get(key)
+              if isinstance(value, dict):
+                  value = value.get("counts")
+                  if not isinstance(value, dict) or not all(type(item) is int for item in value.values()):
+                      return "unknown"
+                  return str(sum(value.values()))
+              return str(value) if type(value) is int else "unknown"
+
+
+          def seconds(key):
+              value = stats.get(key)
+              if isinstance(value, dict) and type(value.get("secs")) is int and type(value.get("nanos")) is int:
+                  return f"{value['secs'] + value['nanos'] / 1e9:.1f}"
+              return "unknown"
+
+
+          counters = (
+              "compile_requests", "requests_executed", "cache_hits", "cache_misses", "cache_errors",
+              "cache_timeouts", "cache_read_errors", "forced_recaches", "cache_writes", "cache_write_errors",
+              "compilations", "compile_fails", "non_cacheable_compilations", "requests_not_cacheable",
+          )
+          print("flow-editor: compiler cache counters since its server started in this job: "
+                + " ".join(f"{key}={count(key)}" for key in counters))
+          print("flow-editor: compiler cache seconds:"
+                f" compiling={seconds('compiler_write_duration')} ({count('compilations')} compilations sccache ran)"
+                f" cache_read_hits={seconds('cache_read_hit_duration')} ({count('cache_hits')} hits)"
+                f" cache_writes={seconds('cache_write_duration')} ({count('cache_writes')} writes)")
+          PY
       - run: npm --prefix flow-editor run test:browser-source --silent
       - run: npm --prefix flow-editor run test:browser-interactions --silent
 

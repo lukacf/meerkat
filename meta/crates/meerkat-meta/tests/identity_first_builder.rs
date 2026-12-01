@@ -2926,8 +2926,22 @@ async fn identity_first_reconcile_publishes_nonterminal_status_before_provider_w
 /// reaches roster discovery while the old warm's build is still blocked in
 /// the host, and nothing the old warm does once that build ends completes
 /// the new pass's barrier.
+///
+/// The row shows first that Core holds the member's wake in flight while the
+/// old build is blocked, then lets the old build end and waits until Core
+/// has finished that wake (the member's lifecycle has settled) before roster
+/// discovery resumes. So the new pass declares the identity with no wake in
+/// flight, on a fast host and on a loaded one. What the abandoned warm does
+/// after its wake is watched for a window after that end, and the status is
+/// read after the window. The row's bounds only catch a hang.
 #[tokio::test]
 async fn identity_first_superseded_warm_task_cannot_complete_new_reconcile_barrier() {
+    /// Long enough for a loaded host; a step that takes this long hangs.
+    const BOUND: Duration = Duration::from_mins(1);
+    /// How long the row watches for what the abandoned warm does once its
+    /// wake has ended. Nothing else can end the barrier inside it, so a
+    /// slow host cannot fail the row here.
+    const AFTER_THE_WAKE: Duration = Duration::from_millis(250);
     let tmp = tempfile::tempdir().unwrap();
     let roster_permits = Arc::new(tokio::sync::Semaphore::new(1));
     let roster = Arc::new(GatedRosterProvider {
@@ -2963,7 +2977,7 @@ async fn identity_first_superseded_warm_task_cannot_complete_new_reconcile_barri
         .expect("initial lazy bootstrap should start background warming"),
     );
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(BOUND, async {
         while customizer.entered.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
@@ -2978,7 +2992,7 @@ async fn identity_first_superseded_warm_task_cannot_complete_new_reconcile_barri
     // The new pass abandons the warm: it reaches roster discovery while the
     // old warm's build, inside Core's wake, is still blocked in the host.
     let identity_runtime = runtime.identity_runtime().unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(BOUND, async {
         while roster.entered.load(Ordering::SeqCst) < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2995,18 +3009,49 @@ async fn identity_first_superseded_warm_task_cannot_complete_new_reconcile_barri
 
     // The old warm's build ends while the new pass is still in flight; the
     // wake it belonged to is Core's to finish, and nothing of the abandoned
-    // warm writes the new pass's status.
+    // warm writes the new pass's status. The row waits for that wake's end
+    // itself, the member's settled lifecycle, not for a length of time.
+    //
+    // The premise first: Core holds a lifecycle operation of this member in
+    // flight while its build is blocked, so the wait below waits for that
+    // wake. A name that is no member's is answered "nothing in flight" at
+    // once, and the row would go on without having waited.
+    let member = meerkat_meta::member_comms_id::mob_member_id("agent:alpha");
+    let blocked = runtime
+        .mob_handle()
+        .wait_member_lifecycle_settled(&member, Duration::ZERO)
+        .await
+        .expect("Core answers for the member's lifecycle while its wake is blocked");
+    assert_eq!(
+        blocked,
+        meerkat_mob::MemberLifecycleSettlement::StillInFlight,
+        "the abandoned warm's wake of the member is in flight while its build is blocked"
+    );
     build_permits.add_permits(1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settlement = runtime
+        .mob_handle()
+        .wait_member_lifecycle_settled(&member, BOUND)
+        .await
+        .expect("Core answers for the abandoned wake's lifecycle");
+    assert_eq!(
+        settlement,
+        meerkat_mob::MemberLifecycleSettlement::Settled,
+        "the wait saw the abandoned warm's wake end, within {BOUND:?} of its build's end"
+    );
+    // What the abandoned warm does once its wake has ended comes after this
+    // point, and a negative needs a window to show in. The barrier wait is
+    // that window: the new pass is held at roster discovery, so inside it
+    // only a superseded warm could end the wait or write the status. The
+    // status is read after the window, where the fault would stand.
+    let (_, timed_out) = identity_runtime
+        .wait_identity_bootstrap_terminal(AFTER_THE_WAKE)
+        .await;
     let still = identity_runtime.identity_bootstrap_status();
     assert!(!still.complete, "{still:?}");
     assert!(
         !still.ready,
         "a superseded warm task must not complete the newer pass: {still:?}"
     );
-    let (_, timed_out) = identity_runtime
-        .wait_identity_bootstrap_terminal(Duration::from_millis(50))
-        .await;
     assert!(
         timed_out,
         "the new pass must retain ownership of its barrier"

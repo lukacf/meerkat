@@ -12,7 +12,7 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const test = require("node:test");
 
-const { includePatterns, judge } = require("./typecheck-vitest.cjs");
+const { includePatterns, judge, programFiles } = require("./typecheck-vitest.cjs");
 
 const SCRIPT = path.join(__dirname, "typecheck-vitest.cjs");
 const UNSOUND = { file: "tests/unsound.vitest.test.ts", code: 2322, message: "Type 'string' is not assignable to type 'number'." };
@@ -127,4 +127,21 @@ test("every pattern of the Console's own vitest include list is one the check re
   const patterns = vitest.test.include.flatMap(includePatterns);
   assert.ok(patterns.length > vitest.test.include.length, "the suffix globs are written out");
   assert.ok(patterns.every((pattern) => /\.tsx?$/.test(pattern)), "every pattern names TypeScript files");
+});
+
+// The check hands vitest's include list to TypeScript, whose matching is not
+// vitest's (dot directories, default excludes, a workspace file beside the
+// configuration). So the files are compared outright: vitest is asked which
+// files its pass would run, and the program must hold exactly those.
+test("the program's files are exactly the files vitest itself lists for the pass", async () => {
+  const { createVitest } = await import("vitest/node");
+  const vitest = await createVitest("test", { config: path.join(__dirname, "vitest.config.mjs"), watch: false });
+  try {
+    const listed = (await vitest.globTestSpecifications()).map((specification) => specification.moduleId).sort();
+    const { files } = await programFiles(__dirname);
+    assert.ok(listed.length > 0, "vitest lists files");
+    assert.deepEqual([...files].sort(), listed);
+  } finally {
+    await vitest.close();
+  }
 });

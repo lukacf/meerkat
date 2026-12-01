@@ -43,7 +43,10 @@ const unscopedStreamQueries = ["", "?mobs=*"];
 
 // Observe the context so popup requests are included from their first request.
 // Expected failures name exact Playwright Request objects, never URL wildcards.
-function browserFailureMonitor(context, { origin, initializationPrefixes = [""], initializationTimeoutMs = 20_000 }) {
+// A page has one registered monitor (`navigation(page, ...)` finds it): a
+// monitor borrowed for its wait alone (`registersPages: false`) registers
+// itself for no page and so takes no registration when it stops.
+function browserFailureMonitor(context, { origin, initializationPrefixes = [""], initializationTimeoutMs = 20_000, registersPages = true }) {
   const authority = new URL(origin).origin;
   assert(initializationPrefixes.length && initializationPrefixes.every(prefix => prefix === "" || /^\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(prefix)), "initialization prefixes must be explicit paths");
   const configuredPrefixes = new Set(initializationPrefixes);
@@ -264,7 +267,7 @@ function browserFailureMonitor(context, { origin, initializationPrefixes = [""],
   }
   function attachPage(page) {
     if (pages.has(page)) return;
-    pages.add(page); pageMonitors.set(page, monitor);
+    pages.add(page); if (registersPages) pageMonitors.set(page, monitor);
     if (popupAction && !popupAction.page) {
       popupAction.page = page; actions.set(page, popupAction);
     }
@@ -368,7 +371,7 @@ function browserFailureMonitor(context, { origin, initializationPrefixes = [""],
       context.off("requestfailed", observeFailure); context.off("page", attachPage);
       context.off("response", observeResponse);
       context.off("weberror", observeWebError);
-      for (const page of pages) pageMonitors.delete(page);
+      if (registersPages) for (const page of pages) pageMonitors.delete(page);
       pages.clear();
     },
   };
@@ -386,4 +389,24 @@ function navigation(page, reason, action) {
   return monitor.navigation(page, reason, action);
 }
 
-module.exports = { browserFailureMonitor, navigation };
+// A scenario that judges its failed requests with a monitor of its own
+// borrows only the wait: `action` initializes a console document on `page`
+// and ends on the console's last initializing start (the rule at the top of
+// this file), not on what the action itself awaited. The page reads "live"
+// on a start the console still replaces, so an allowance that ends on that
+// reading closes before the replaced start's stream is cancelled. The
+// borrowed monitor reads the browser's requests for the length of the action
+// and judges nothing for the scenario: its lists are not handed out, and it
+// registers itself for no page, so a page's own monitor keeps its
+// navigations. An action whose last start does not come fails by name at
+// the bound.
+async function untilLastInitializingStart(page, { origin, reason, initializationTimeoutMs }, action) {
+  const lifecycle = browserFailureMonitor(page.context(), {
+    origin, registersPages: false, ...(initializationTimeoutMs === undefined ? {} : { initializationTimeoutMs }),
+  });
+  try {
+    return await lifecycle.during(page, reason, action, { priorRequests: () => false, initialize: true });
+  } finally { lifecycle.stop(); }
+}
+
+module.exports = { browserFailureMonitor, navigation, untilLastInitializingStart };

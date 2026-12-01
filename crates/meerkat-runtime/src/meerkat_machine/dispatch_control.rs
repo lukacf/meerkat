@@ -341,12 +341,15 @@ impl MeerkatMachine {
     /// The rest of a Destroy once its caller holds M: realize and commit it
     /// under M, then publish its terminal batches once M and the live
     /// lifecycle lease are released. Runs in the task the Destroy command
-    /// spawns, which owns them and the announcement, so a caller dropped
-    /// mid-await cannot interrupt it.
+    /// spawns, which owns them and the announcements, so a caller dropped
+    /// mid-await cannot interrupt it. `peer_end_answers` is owed at the
+    /// destroy's commit; the task runs its pass once this returns, whatever
+    /// it returns.
     async fn realize_and_publish_destroy(
         &self,
         destroy: MutationGuardedDestroy,
         runless_terminal: &mut super::RunlessTerminalAnnouncement,
+        peer_end_answers: &mut super::OwedPeerEndAnswerPass,
     ) -> Result<DestroyReport, RuntimeControlPlaneError> {
         let MutationGuardedDestroy {
             runtime_id,
@@ -470,6 +473,7 @@ impl MeerkatMachine {
             &mut drv,
             prepared_destroy.lifecycle,
             runless_terminal,
+            peer_end_answers,
         ))
         .await
         {
@@ -1525,7 +1529,7 @@ impl MeerkatMachine {
                         .await?;
                     // From here the destroy changes the session: it runs in
                     // one task that owns M, the live lifecycle lease, the
-                    // announcement and the handles it needs, spawned with no
+                    // announcements and the handles it needs, spawned with no
                     // await since M was taken, so a caller dropped mid-await
                     // only detaches it, and the destroy commits and
                     // publishes, or fails typed, as a whole.
@@ -1540,19 +1544,33 @@ impl MeerkatMachine {
                     let machine = self.clone();
                     let destroy = crate::tokio::spawn(async move {
                         let mut runless_terminal = runless_terminal;
-                        machine
-                            .realize_and_publish_destroy(destroy, &mut runless_terminal)
-                            .await
+                        // Bound while the destroy holds M: the pass acts on
+                        // the registration this destroy ends.
+                        let mut peer_end_answers = machine
+                            .owed_peer_end_answer_pass(&destroyed_session_id)
+                            .await;
+                        let outcome = machine
+                            .realize_and_publish_destroy(
+                                destroy,
+                                &mut runless_terminal,
+                                &mut peer_end_answers,
+                            )
+                            .await;
+                        // M and the lease are released. The destroy ended
+                        // the session for the peer records the machine held
+                        // marked: what it made owed is sent now, by this
+                        // task and not by the destroy's caller, also when a
+                        // step after the destroy's commit failed. A destroy
+                        // whose commit did not land owes no pass.
+                        runless_terminal.release();
+                        peer_end_answers.release().await;
+                        outcome
                     });
                     let report = destroy.await.map_err(|error| {
                         RuntimeControlPlaneError::Internal(format!(
                             "the runtime destroy task ended before it answered: {error}"
                         ))
                     })??;
-                    // The destroy ended the session for the peer records the
-                    // machine held marked: what it made owed is sent now.
-                    self.send_owed_peer_end_answers_through_drain_runtime(&destroyed_session_id)
-                        .await;
                     Ok(MeerkatMachineCommandResult::DestroyReport(report))
                 })
             }

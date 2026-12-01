@@ -6,6 +6,7 @@ const { randomUUID } = require("node:crypto");
 const { chromium } = require("playwright");
 const { startFixture, eventually } = require("../acceptance-runtime.cjs");
 const { assertActivityRecorded, assertSidebarCompletion, expectedActivityOrder, waitForExplicitIdleRoster, waitForSidebarCompletion } = require("../sidebar-activity-oracle.cjs");
+const { untilLastInitializingStart } = require("./browser-failure-monitor.cjs");
 
 const evidence = process.env.META_BROWSER_EVIDENCE || path.join(__dirname, "../../output/playwright/console-acceptance");
 const router = "router:main";
@@ -128,11 +129,16 @@ async function sidebarActivity() {
       readRoster: () => ownerRoster(fixture),
       onObservation: agents => result.initialOwnerSamples.push({ at: Date.now(), agents }),
     });
-    await page.goto(`${fixture.baseUrl}/console`);
-    await page.locator('[data-testid="console-transport-status"][data-phase="live"]').waitFor();
-    await openView();
-    await activity().waitFor();
-    await assertRows([delivery, router], "initial owner order");
+    // The allowance ends on the console's last initializing start, not on
+    // what these steps await: the console still replaces the start the page
+    // reads "live" on, and cancels its stream.
+    await untilLastInitializingStart(page, { origin: fixture.baseUrl, reason: "initial host authority initialization" }, async () => {
+      await page.goto(`${fixture.baseUrl}/console`);
+      await page.locator('[data-testid="console-transport-status"][data-phase="live"]').waitFor();
+      await openView();
+      await activity().waitFor();
+      await assertRows([delivery, router], "initial owner order");
+    });
     initializing = false;
     const baselineOrder = await visibleIds();
     await choose("Quiet", baselineOrder, "known idle members are Quiet");

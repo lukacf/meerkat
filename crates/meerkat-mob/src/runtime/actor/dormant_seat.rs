@@ -2243,6 +2243,16 @@ impl MobActor {
                     identity,
                 ),
             );
+        // The retirement's row also names the background shell jobs of the
+        // old session that had not ended, when this rotation archived it (a
+        // successor on the kept session keeps the session and its jobs).
+        let jobs_not_ended = self
+            .archived_session_jobs_not_ended(
+                identity,
+                retired_session.as_ref(),
+                disposal == mob_dsl::MemberSessionDisposal::Archived,
+            )
+            .await;
         let mut batch = vec![
             NewMobEvent {
                 mob_id: self.definition.id.clone(),
@@ -2257,7 +2267,8 @@ impl MobActor {
                         None,
                         retired_entry,
                         Some(link),
-                    ),
+                    )
+                    .with_jobs_not_ended(jobs_not_ended),
                 },
             },
             NewMobEvent {

@@ -1395,22 +1395,31 @@ impl OpenAiCompatibleClient {
                                 }
 
                                 if let Some(finish_reason) = choice.finish_reason {
-                                    let (stop_reason, stop_detail) = chat_finish_stop(
+                                    let (mut stop_reason, stop_detail) = chat_finish_stop(
                                         finish_reason.as_str(),
                                         std::mem::take(&mut refusal_text),
                                     )?;
-                                    if matches!(stop_reason, StopReason::ToolUse) {
-                                        for buffer in tool_buffers.values() {
-                                            if let Some(tool_call) = buffer.try_complete()? {
-                                                chunk_yielded.set(true);
-                                                yield LlmEvent::ToolCallComplete {
-                                                    id: tool_call.id,
-                                                    name: tool_call.name,
-                                                    args: tool_call.args,
-                                                    meta: None,
-                                                };
-                                            }
+                                    let mut completed_a_call = false;
+                                    for buffer in tool_buffers.values() {
+                                        if let Some(tool_call) =
+                                            chat_finish_completed_call(stop_reason, buffer)?
+                                        {
+                                            completed_a_call = true;
+                                            chunk_yielded.set(true);
+                                            yield LlmEvent::ToolCallComplete {
+                                                id: tool_call.id,
+                                                name: tool_call.name,
+                                                args: tool_call.args,
+                                                meta: None,
+                                            };
                                         }
+                                    }
+                                    // A natural stop beside a call it
+                                    // completed is a tool round, as the same
+                                    // response is under `tool_calls`.
+                                    if completed_a_call && matches!(stop_reason, StopReason::EndTurn)
+                                    {
+                                        stop_reason = StopReason::ToolUse;
                                     }
                                     if !reasoning_text.is_empty() {
                                         chunk_yielded.set(true);
@@ -1936,6 +1945,34 @@ fn chat_finish_reason_stop(finish_reason: &str) -> Result<StopReason, LlmError> 
         other => Err(LlmError::IncompleteResponse {
             message: format!("chat completions response finished for unsupported reason '{other}'"),
         }),
+    }
+}
+
+/// The tool call one buffer holds once the response has finished with
+/// `stop_reason`, if that finish completes it.
+///
+/// `tool_calls` completes every buffered call, as it always did: arguments
+/// that do not parse are a typed fault there.
+///
+/// A natural stop completes exactly the calls `tool_calls` would complete: a
+/// call with a name whose arguments parse, and a call with a name and no
+/// argument byte, whose arguments are the empty object as there (the
+/// response is whole, so that is a call of a tool without parameters). A
+/// call `tool_calls` would fail, one whose arguments do not parse, is left
+/// out of the response and fails nothing, as every buffered call was under a
+/// natural stop before.
+///
+/// Every other finish completes nothing, as before. A response cut by
+/// `length` or a stop sequence hands on no call, whole or not, and a
+/// refusing stop commits nothing of the response at all.
+fn chat_finish_completed_call(
+    stop_reason: StopReason,
+    buffer: &ToolCallBuffer,
+) -> Result<Option<meerkat_core::ToolCall>, LlmError> {
+    match stop_reason {
+        StopReason::ToolUse => buffer.try_complete(),
+        StopReason::EndTurn => Ok(buffer.try_complete().ok().flatten()),
+        _ => Ok(None),
     }
 }
 
@@ -5144,6 +5181,124 @@ mod tests {
             "the text is the whole response"
         );
         assert_eq!(result.stop_reason(), StopReason::EndTurn);
+    }
+
+    /// A second call, `write_file`, whose arguments stop in the middle.
+    const CUT_WRITE_FILE_CALL_DELTA: &str = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n";
+
+    #[tokio::test]
+    async fn chat_cut_finish_beside_a_whole_tool_call_hands_the_loop_no_call() {
+        // A response cut by `length` or a stop sequence completes no call,
+        // neither the one that arrived whole nor the one cut in its
+        // arguments: the loop is handed the text alone and the response ends
+        // at its own stop, as before.
+        for (finish_reason, stop_reason) in [
+            ("length", StopReason::MaxTokens),
+            ("stop_sequence", StopReason::StopSequence),
+        ] {
+            let payload = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}}}}]}}\n\n{READ_FILE_CALL_DELTAS}{CUT_WRITE_FILE_CALL_DELTA}{}",
+                chat_finish_chunk(finish_reason)
+            );
+            let result = chat_stream_adapter_result(&payload).await;
+            assert!(
+                handed_tool_calls(&result).is_empty(),
+                "finish_reason {finish_reason}: no call is handed on"
+            );
+            assert!(
+                matches!(result.blocks(), [AssistantBlock::Text { text, .. }] if text == "partial"),
+                "finish_reason {finish_reason}: the text is kept"
+            );
+            assert_eq!(
+                result.stop_reason(),
+                stop_reason,
+                "finish_reason {finish_reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_stop_finish_hands_the_loop_a_call_without_arguments_as_tool_calls_does() {
+        // A named call with no argument byte in a whole response is a call of
+        // a tool without parameters: under a natural stop it is handed on
+        // with the empty object, exactly as under `tool_calls`.
+        for finish_reason in ["tool_calls", "stop"] {
+            let payload = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_1\",\"function\":{{\"name\":\"list_files\",\"arguments\":\"\"}}}}]}}}}]}}\n\n{}",
+                chat_finish_chunk(finish_reason)
+            );
+            let result = chat_stream_adapter_result(&payload).await;
+            assert_eq!(
+                handed_tool_calls(&result),
+                vec![(
+                    "call_1".to_string(),
+                    "list_files".to_string(),
+                    serde_json::json!({})
+                )],
+                "finish_reason {finish_reason}: the call is handed on with an empty object"
+            );
+            assert_eq!(
+                result.stop_reason(),
+                StopReason::ToolUse,
+                "finish_reason {finish_reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_content_filter_finish_beside_a_whole_tool_call_completes_nothing() {
+        // A refusing stop completes no call and stays the refusing stop.
+        let payload = format!(
+            "{READ_FILE_CALL_DELTAS}{}",
+            chat_finish_chunk("content_filter")
+        );
+        let events = collect_chat_stream_events(&payload).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LlmEvent::ToolCallComplete { .. })),
+            "got {events:?}"
+        );
+        assert!(matches!(
+            observed_done_outcome(&events),
+            Some(LlmDoneOutcome::Success {
+                stop_reason: StopReason::ContentFilter,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn chat_stop_finish_leaves_out_a_malformed_tool_call_and_ends_the_turn() {
+        // Arguments that do not parse beside a natural stop are malformed
+        // stream data, not a whole call: the call is left out and the
+        // response ends as it did before, a successful end of turn with its
+        // text.
+        let payload = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}}}}]}}\n\n{CUT_WRITE_FILE_CALL_DELTA}{}",
+            chat_finish_chunk("stop")
+        );
+        let result = chat_stream_adapter_result(&payload).await;
+        assert!(handed_tool_calls(&result).is_empty());
+        assert!(
+            matches!(result.blocks(), [AssistantBlock::Text { text, .. }] if text == "ok"),
+            "the text is kept"
+        );
+        assert_eq!(result.stop_reason(), StopReason::EndTurn);
+    }
+
+    #[tokio::test]
+    async fn chat_stop_finish_hands_the_loop_the_whole_call_and_leaves_out_the_malformed_one() {
+        // A whole call beside a malformed one under a natural stop: the whole
+        // call is handed on and makes the response a tool round; the
+        // malformed one is left out and fails nothing.
+        let payload = format!(
+            "{READ_FILE_CALL_DELTAS}{CUT_WRITE_FILE_CALL_DELTA}{}",
+            chat_finish_chunk("stop")
+        );
+        let result = chat_stream_adapter_result(&payload).await;
+        assert_eq!(handed_tool_calls(&result), vec![read_file_call()]);
+        assert_eq!(result.stop_reason(), StopReason::ToolUse);
     }
 
     #[tokio::test]

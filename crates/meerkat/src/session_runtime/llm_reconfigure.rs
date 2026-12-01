@@ -839,24 +839,39 @@ impl SessionRuntimeLlmReconfigureHostBlueprint {
         ))
     }
 
+    /// Install the canonical reconfigure host of `service` on
+    /// `runtime_adapter`.
+    ///
+    /// The machine holds one host. When one already stands there (a host
+    /// process that composes a second service over the bundle of its first),
+    /// the new host keeps it: each service holds its own live session
+    /// actors, and a session's reconfiguration is carried out by the host
+    /// whose service holds the session. A host set on the machine directly
+    /// (`MeerkatMachine::set_session_llm_reconfigure_host`) replaces
+    /// whatever stands. Installs on one machine are made one after another,
+    /// as compositions are.
     pub fn install(
         self,
         runtime_adapter: &Arc<meerkat_runtime::MeerkatMachine>,
         service: Arc<dyn SessionRuntimeLlmReconfigureService>,
     ) {
         let config_runtime = self.config_runtime();
-        runtime_adapter.set_session_llm_reconfigure_host(Arc::new(
-            SessionRuntimeLlmReconfigureHost {
-                service: Arc::downgrade(&service),
-                staged_sessions: Arc::new(StagedSessionRegistry::new()),
-                factory: self.factory,
-                auth_lease: runtime_adapter.generated_auth_lease_handle(),
-                default_llm_client: self.default_llm_client,
-                agent_llm_client_decorator: self.agent_llm_client_decorator,
-                config_runtime: Arc::new(std::sync::RwLock::new(Some(config_runtime))),
-                realm_inheritance: self.realm_inheritance,
-            },
-        ));
+        let own = SessionRuntimeLlmReconfigureHost {
+            service: Arc::downgrade(&service),
+            staged_sessions: Arc::new(StagedSessionRegistry::new()),
+            factory: self.factory,
+            auth_lease: runtime_adapter.generated_auth_lease_handle(),
+            default_llm_client: self.default_llm_client,
+            agent_llm_client_decorator: self.agent_llm_client_decorator,
+            config_runtime: Arc::new(std::sync::RwLock::new(Some(config_runtime))),
+            realm_inheritance: self.realm_inheritance,
+        };
+        let host: Arc<dyn SessionLlmReconfigureHost> =
+            match runtime_adapter.session_llm_reconfigure_host() {
+                Some(earlier) => Arc::new(SessionRoutedLlmReconfigureHost { own, earlier }),
+                None => Arc::new(own),
+            };
+        runtime_adapter.set_session_llm_reconfigure_host(host);
     }
 }
 
@@ -1697,6 +1712,236 @@ impl SessionLlmReconfigureHost for SessionRuntimeLlmReconfigureHost {
             .live_model_routing_control_history(session_id)
             .await
             .map_err(session_error_to_runtime_driver)
+    }
+}
+
+/// The host a later [`SessionRuntimeLlmReconfigureHostBlueprint::install`]
+/// puts in a machine's one host slot when a host already stands there: its
+/// own host and the earlier one.
+///
+/// Each service holds its own live session actors, so a session's
+/// reconfiguration is carried out by the host whose service holds it:
+///
+/// - `own`, when its service holds a live actor for the session or stages
+///   it;
+/// - else `earlier`, which may itself be one of these;
+/// - `own` again when `earlier` answers the typed
+///   [`RuntimeDriverError::Destroyed`]: no service is left behind it, and
+///   this host answers as it would have without an earlier one.
+///
+/// A host whose own service is gone holds nothing. A session that no live
+/// service holds is therefore answered by the oldest host whose service is
+/// alive. The one call that names no session,
+/// [`SessionLlmReconfigureHost::resolve_target_session_llm_identity`], stays
+/// with `own`.
+///
+/// Every method of the trait is forwarded, the provided ones too: a provided
+/// method left to its default here would pass by what the host it is handed
+/// to implements for it.
+struct SessionRoutedLlmReconfigureHost {
+    own: SessionRuntimeLlmReconfigureHost,
+    earlier: Arc<dyn SessionLlmReconfigureHost>,
+}
+
+impl SessionRoutedLlmReconfigureHost {
+    /// Whether `own`'s service holds `session_id`: a live actor, or a
+    /// session this host stages. A service that is gone holds nothing. A
+    /// read that fails with anything but the typed not-found is `own`'s to
+    /// answer, as it was before this host kept an earlier one.
+    async fn own_holds(&self, session_id: &SessionId) -> bool {
+        let Ok(service) = self.own.service() else {
+            return false;
+        };
+        if !matches!(
+            service.live_llm_identity(session_id).await,
+            Err(SessionError::NotFound { .. })
+        ) {
+            return true;
+        }
+        self.own.staged_sessions.contains(session_id).await
+    }
+}
+
+/// Make `$call` on the host that holds `$session_id`
+/// ([`SessionRoutedLlmReconfigureHost`]); `$host` names that host in `$call`.
+macro_rules! ask_holder {
+    ($routed:expr, $session_id:expr, |$host:ident| $call:expr) => {
+        if $routed.own_holds($session_id).await {
+            let $host = &$routed.own;
+            $call.await
+        } else {
+            let earlier = {
+                let $host = $routed.earlier.as_ref();
+                $call.await
+            };
+            match earlier {
+                Err(RuntimeDriverError::Destroyed) => {
+                    let $host = &$routed.own;
+                    $call.await
+                }
+                answer => answer,
+            }
+        }
+    };
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+impl SessionLlmReconfigureHost for SessionRoutedLlmReconfigureHost {
+    async fn acquire_turn_finalization_boundary(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        Box<dyn meerkat_core::lifecycle::CoreExecutorTurnFinalizationGuard>,
+        RuntimeDriverError,
+    > {
+        ask_holder!(self, session_id, |host| host
+            .acquire_turn_finalization_boundary(session_id))
+    }
+
+    async fn hydrate_session_llm_state(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<HydratedSessionLlmState, RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .hydrate_session_llm_state(session_id))
+    }
+
+    /// Names no session, so it cannot be handed on: `own` resolves it.
+    async fn resolve_target_session_llm_identity(
+        &self,
+        request: &SessionLlmReconfigureRequest,
+        current_identity: &SessionLlmIdentity,
+    ) -> Result<ResolvedSessionLlmReconfigure, RuntimeDriverError> {
+        self.own
+            .resolve_target_session_llm_identity(request, current_identity)
+            .await
+    }
+
+    async fn resolve_target_session_llm_identity_for_session(
+        &self,
+        session_id: &SessionId,
+        request: &SessionLlmReconfigureRequest,
+        current_identity: &SessionLlmIdentity,
+    ) -> Result<ResolvedSessionLlmReconfigure, RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .resolve_target_session_llm_identity_for_session(
+                session_id,
+                request,
+                current_identity
+            ))
+    }
+
+    async fn preflight_target_session_llm_identity(
+        &self,
+        session_id: &SessionId,
+        target_identity: &SessionLlmIdentity,
+    ) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .preflight_target_session_llm_identity(session_id, target_identity))
+    }
+
+    async fn judge_requested_target_session_llm_identity(
+        &self,
+        session_id: &SessionId,
+        target_identity: &SessionLlmIdentity,
+    ) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .judge_requested_target_session_llm_identity(
+                session_id,
+                target_identity
+            ))
+    }
+
+    async fn inspect_target_session_llm_identity(
+        &self,
+        session_id: &SessionId,
+        target_identity: &SessionLlmIdentity,
+    ) -> Result<TargetSessionLlmInspection, RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .inspect_target_session_llm_identity(session_id, target_identity))
+    }
+
+    async fn switch_target_carries_session_transcript(
+        &self,
+        session_id: &SessionId,
+        target_model: &str,
+    ) -> Result<bool, RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .switch_target_carries_session_transcript(session_id, target_model))
+    }
+
+    async fn apply_live_session_llm_identity(
+        &self,
+        session_id: &SessionId,
+        identity: &SessionLlmIdentity,
+        capability_surface: Option<&SessionLlmCapabilitySurface>,
+    ) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .apply_live_session_llm_identity(
+                session_id,
+                identity,
+                capability_surface
+            ))
+    }
+
+    async fn apply_live_session_llm_identity_effective(
+        &self,
+        session_id: &SessionId,
+        identity: &SessionLlmIdentity,
+        capability_surface: Option<&SessionLlmCapabilitySurface>,
+    ) -> Result<SessionLlmIdentity, RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .apply_live_session_llm_identity_effective(
+                session_id,
+                identity,
+                capability_surface
+            ))
+    }
+
+    async fn apply_live_session_tool_visibility_state(
+        &self,
+        session_id: &SessionId,
+        visibility_state: Option<SessionToolVisibilityState>,
+    ) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .apply_live_session_tool_visibility_state(
+                session_id,
+                visibility_state.clone()
+            ))
+    }
+
+    async fn persist_live_session(&self, session_id: &SessionId) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .persist_live_session(session_id))
+    }
+
+    async fn load_live_session_model_routing_control_history(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        meerkat_core::session::model_routing_control::SessionModelRoutingControlHistory,
+        RuntimeDriverError,
+    > {
+        ask_holder!(self, session_id, |host| host
+            .load_live_session_model_routing_control_history(session_id))
+    }
+
+    async fn commit_session_model_routing_control_record_durable_first(
+        &self,
+        session_id: &SessionId,
+        record: meerkat_core::session::model_routing_control::SessionModelRoutingControlRecord,
+    ) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .commit_session_model_routing_control_record_durable_first(
+                session_id,
+                record.clone()
+            ))
+    }
+
+    async fn discard_live_session(&self, session_id: &SessionId) -> Result<(), RuntimeDriverError> {
+        ask_holder!(self, session_id, |host| host
+            .discard_live_session(session_id))
     }
 }
 

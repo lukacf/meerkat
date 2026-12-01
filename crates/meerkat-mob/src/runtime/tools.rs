@@ -1224,6 +1224,25 @@ pub trait MemberToolAudience: Send + Sync {
         target: &AgentIdentity,
         target_labels: Option<&BTreeMap<String, String>>,
     ) -> bool;
+
+    /// Whether `caller` is entitled to see every member of mob `mob_id`,
+    /// whoever they are or will be: the rule hides nobody from this caller.
+    ///
+    /// A read that leaves out what the audience hides asks this to say
+    /// whether its answer may be incomplete. The answer depends on the
+    /// caller alone, never on which members the mob holds: a rule that would
+    /// answer from the members there are would tell a caller that a hidden
+    /// one exists. The default says no: a host that installs an audience and
+    /// does not answer this is taken to hide someone from everyone, so every
+    /// such read says that it may be incomplete.
+    fn shows_every_member_to(
+        &self,
+        _mob_id: &MobId,
+        _caller: Option<&AgentIdentity>,
+        _caller_labels: Option<&BTreeMap<String, String>>,
+    ) -> bool {
+        false
+    }
 }
 
 pub(crate) struct MobOperatorToolDispatcher {

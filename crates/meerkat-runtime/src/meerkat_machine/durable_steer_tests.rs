@@ -28,6 +28,7 @@ mod ephemeral_input_row_never_bound;
 mod next_request;
 mod next_request_recovery;
 mod recall;
+mod recycle_beside_a_marked_run;
 mod recycle_beside_a_steer;
 mod request_only_context;
 mod requester;

@@ -2957,7 +2957,7 @@ fn control_channel_to(
         .control_listener_advertised_address()
         .expect("listener bound");
     let entry = crate::contact_directory::ContactEntry {
-        mob_id: receiver.mob_id().to_string(),
+        mob_id: receiver.mob_id(),
         transport: crate::contact_directory::MobTransport::Tcp(
             address
                 .strip_prefix("tcp://")

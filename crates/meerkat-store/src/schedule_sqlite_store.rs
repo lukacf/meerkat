@@ -3838,3 +3838,371 @@ mod tests {
         );
     }
 }
+
+/// The store's own rule on new occurrences: one schedule revision holds one
+/// occurrence for one due time. The in-memory store has the same two first
+/// rows in its own crate; the third is this store's: a file written before
+/// the rule.
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod one_occurrence_per_due_time_tests {
+    use super::*;
+    use meerkat_schedule::{
+        CreateScheduleRequest, IntervalTriggerSpec, MisfirePolicy, MissingTargetPolicy,
+        OccurrenceOrdinal, OccurrencePhase, OverlapPolicy, ScheduleId, ScheduleLifecycleInput,
+        ScheduleService, ScheduledSessionAction, SessionTargetBinding, TargetBinding, TriggerSpec,
+        UpdateScheduleRequest,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    fn prompt_target(prompt: &str) -> TargetBinding {
+        TargetBinding::session(SessionTargetBinding::ExactSession {
+            session_id: meerkat_core::SessionId::new(),
+            action: ScheduledSessionAction::Prompt {
+                prompt: meerkat_core::ContentInput::from(prompt),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        })
+    }
+
+    /// Every hour from `start_at_utc`, with a horizon of one occurrence.
+    fn hourly(start_at_utc: DateTime<Utc>) -> CreateScheduleRequest {
+        CreateScheduleRequest {
+            name: Some("hourly".to_string()),
+            description: None,
+            trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                start_at_utc,
+                every_seconds: 3600,
+                end_at_utc: None,
+            }),
+            target: prompt_target("scheduled prompt"),
+            misfire_policy: MisfirePolicy::CatchUpWithin { window_seconds: 60 },
+            overlap_policy: OverlapPolicy::AllowConcurrent,
+            missing_target_policy: MissingTargetPolicy::MarkMisfired,
+            labels: BTreeMap::new(),
+            planning_horizon_days: Some(1),
+            planning_horizon_occurrences: Some(1),
+        }
+    }
+
+    fn whole_milliseconds(value: DateTime<Utc>) -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp_millis(value.timestamp_millis()).expect("a timestamp")
+    }
+
+    fn open(path: &Path) -> Arc<dyn ScheduleStore> {
+        Arc::new(SqliteScheduleStore::open(path).expect("open store"))
+    }
+
+    /// Everything the store holds of the schedule: the schedule and all its
+    /// occurrences, ended ones included.
+    async fn held(
+        store: &Arc<dyn ScheduleStore>,
+        schedule_id: &ScheduleId,
+    ) -> (Schedule, Vec<Occurrence>) {
+        let schedule = store
+            .get_schedule(schedule_id)
+            .await
+            .expect("read schedule")
+            .expect("the schedule");
+        let occurrences = store
+            .list_occurrences(OccurrenceFilter {
+                schedule_id: Some(schedule_id.clone()),
+                include_terminal: true,
+                ..OccurrenceFilter::default()
+            })
+            .await
+            .expect("list occurrences");
+        (schedule, occurrences)
+    }
+
+    fn assert_refused<T: std::fmt::Debug>(call: &str, result: Result<T, ScheduleStoreError>) {
+        assert!(
+            matches!(
+                &result,
+                Err(ScheduleStoreError::Concurrency(detail))
+                    if detail.contains("already has an occurrence due at")
+            ),
+            "{call}: a second occurrence for one due time is refused as a failed write \
+             precondition: {result:?}"
+        );
+    }
+
+    /// A schedule revision already holds an occurrence for a due time. Each
+    /// of the four calls that write occurrences refuses a second new one for
+    /// that revision and due time, and writes nothing of its batch: not the
+    /// other occurrence beside it, and not the schedule write it came with.
+    /// Two new occurrences of one due time in one batch are refused the same.
+    #[tokio::test]
+    async fn a_second_occurrence_for_one_due_time_is_refused_and_nothing_of_its_batch_is_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open(&dir.path().join("schedule.sqlite3"));
+        let service = ScheduleService::new(Arc::clone(&store));
+        let start_at_utc = whole_milliseconds(Utc::now() + chrono::Duration::hours(1));
+        let created = service
+            .create(hourly(start_at_utc))
+            .await
+            .expect("create the schedule");
+        let schedule_id = created.schedule_id.clone();
+        let (schedule, occurrences) = held(&store, &schedule_id).await;
+        assert_eq!(
+            occurrences
+                .iter()
+                .map(|occurrence| occurrence.due_at_utc)
+                .collect::<Vec<_>>(),
+            [start_at_utc],
+            "the create planned the first due time"
+        );
+        let before = (schedule.clone(), occurrences);
+        let later_due_utc = start_at_utc + chrono::Duration::hours(1);
+        let ordinal = schedule.next_occurrence_ordinal;
+        let planned = |ordinal: OccurrenceOrdinal, due_at_utc: DateTime<Utc>| {
+            Occurrence::planned_write_from_schedule(&schedule, ordinal, due_at_utc)
+                .expect("a planned occurrence")
+        };
+
+        assert_refused(
+            "commit_occurrence_write",
+            store
+                .commit_occurrence_write(planned(ordinal, start_at_utc))
+                .await,
+        );
+        assert_eq!(held(&store, &schedule_id).await, before);
+
+        assert_refused(
+            "commit_occurrence_writes",
+            store
+                .commit_occurrence_writes(vec![
+                    planned(ordinal, later_due_utc),
+                    planned(ordinal.next(), start_at_utc),
+                ])
+                .await,
+        );
+        assert_eq!(
+            held(&store, &schedule_id).await,
+            before,
+            "commit_occurrence_writes wrote nothing of the refused batch"
+        );
+
+        let pause = Schedule::apply(
+            Some(schedule.clone()),
+            ScheduleLifecycleInput::Pause { at_utc: Utc::now() },
+        )
+        .expect("a pause");
+        assert_refused(
+            "commit_schedule_mutation",
+            store
+                .commit_schedule_mutation(
+                    pause.into_authorized_write(),
+                    vec![planned(ordinal, start_at_utc)],
+                )
+                .await,
+        );
+        assert_eq!(
+            held(&store, &schedule_id).await,
+            before,
+            "commit_schedule_mutation wrote neither the schedule nor the occurrence"
+        );
+
+        let window = Schedule::apply(
+            Some(schedule.clone()),
+            ScheduleLifecycleInput::RecordPlanningWindow {
+                planning_cursor_utc: later_due_utc,
+                next_occurrence_ordinal: ordinal.next().next(),
+            },
+        )
+        .expect("a planning window");
+        assert_refused(
+            "commit_schedule_refill",
+            store
+                .commit_schedule_refill(
+                    window.into_authorized_write(),
+                    vec![
+                        planned(ordinal, later_due_utc),
+                        planned(ordinal.next(), start_at_utc),
+                    ],
+                    None,
+                )
+                .await,
+        );
+        assert_eq!(
+            held(&store, &schedule_id).await,
+            before,
+            "commit_schedule_refill wrote nothing of the refused batch"
+        );
+
+        // Two new occurrences of one due time that the store does not hold
+        // yet, in one batch.
+        assert_refused(
+            "commit_occurrence_writes, both new",
+            store
+                .commit_occurrence_writes(vec![
+                    planned(ordinal, later_due_utc),
+                    planned(ordinal.next(), later_due_utc),
+                ])
+                .await,
+        );
+        assert_eq!(held(&store, &schedule_id).await, before);
+
+        // One new occurrence for a due time the revision does not hold is
+        // written as before.
+        store
+            .commit_occurrence_write(planned(ordinal, later_due_utc))
+            .await
+            .expect("a first occurrence for a due time is written");
+        assert_eq!(held(&store, &schedule_id).await.1.len(), 2);
+    }
+
+    /// The rule is the revision's own. A revise plans the new revision's
+    /// occurrences while the old revision's still stand, so a due time has an
+    /// occurrence of each revision: the new one is written, and the old one is
+    /// superseded in the same commit.
+    #[tokio::test]
+    async fn a_new_revisions_occurrence_for_one_due_time_is_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open(&dir.path().join("schedule.sqlite3"));
+        let service = ScheduleService::new(Arc::clone(&store));
+        let start_at_utc = whole_milliseconds(Utc::now() + chrono::Duration::hours(1));
+        let created = service
+            .create(hourly(start_at_utc))
+            .await
+            .expect("create the schedule");
+
+        let revised = service
+            .update(
+                &created.schedule_id,
+                UpdateScheduleRequest {
+                    target: Some(prompt_target("another prompt")),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("a revise plans the same due time under its new revision");
+        assert!(revised.revision > created.revision);
+
+        let (_, occurrences) = held(&store, &created.schedule_id).await;
+        let of_the_due_time: Vec<_> = occurrences
+            .iter()
+            .filter(|occurrence| occurrence.due_at_utc == start_at_utc)
+            .map(|occurrence| (occurrence.schedule_revision, occurrence.phase))
+            .collect();
+        assert_eq!(
+            of_the_due_time,
+            [
+                (created.revision, OccurrencePhase::Superseded),
+                (revised.revision, OccurrencePhase::Pending),
+            ],
+            "one occurrence of each revision for the due time"
+        );
+    }
+
+    /// A store file written before the rule can hold two occurrences of one
+    /// revision and one due time. Nothing changes for it: it opens, lists
+    /// both and claims both, as before. Only a further one is refused.
+    #[tokio::test]
+    async fn a_file_that_already_holds_a_pair_of_one_due_time_opens_serves_and_claims_as_before() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("schedule.sqlite3");
+        // Due five seconds ago, inside the catch-up window: claimable.
+        let start_at_utc = whole_milliseconds(Utc::now() - chrono::Duration::seconds(5));
+        let (schedule, first_id, second_id) = {
+            let store = open(&path);
+            let service = ScheduleService::new(Arc::clone(&store));
+            let created = service
+                .create(hourly(start_at_utc))
+                .await
+                .expect("create the schedule");
+            let (schedule, occurrences) = held(&store, &created.schedule_id).await;
+            assert_eq!(occurrences.len(), 1);
+            assert_eq!(occurrences[0].due_at_utc, start_at_utc);
+            // The second row, written as a release without the rule wrote
+            // it: by the store's own row writer, with no check before it.
+            let second = Occurrence::planned_write_from_schedule(
+                &schedule,
+                schedule.next_occurrence_ordinal,
+                start_at_utc,
+            )
+            .expect("a planned occurrence");
+            let mut conn = open_schedule_operation_connection(&path).expect("open connection");
+            let tx = begin_immediate_transaction(&mut conn).expect("begin");
+            write_occurrence_in_txn(&tx, second.occurrence()).expect("write the second row");
+            tx.commit().expect("commit");
+            (
+                schedule,
+                occurrences[0].occurrence_id.clone(),
+                second.occurrence().occurrence_id.clone(),
+            )
+        };
+
+        // The file opens and serves.
+        let store = open(&path);
+        let (_, occurrences) = held(&store, &schedule.schedule_id).await;
+        assert_eq!(
+            occurrences
+                .iter()
+                .map(|occurrence| (occurrence.due_at_utc, occurrence.phase))
+                .collect::<Vec<_>>(),
+            [
+                (start_at_utc, OccurrencePhase::Pending),
+                (start_at_utc, OccurrencePhase::Pending),
+            ],
+            "both occurrences of the due time are listed"
+        );
+
+        // Both are claimed, as before.
+        let executor_lease = match store
+            .acquire_executor_lease(AcquireScheduleExecutorLeaseRequest {
+                owner_id: "pair-row-executor".into(),
+                lease_duration: chrono::Duration::minutes(5),
+            })
+            .await
+            .expect("acquire executor lease")
+        {
+            AcquireScheduleExecutorLeaseOutcome::Acquired(lease) => lease,
+            AcquireScheduleExecutorLeaseOutcome::Busy { .. } => unreachable!(),
+        };
+        let claimed = store
+            .claim_due_occurrences(
+                &executor_lease,
+                ClaimDueRequest {
+                    owner_id: "pair-row".to_string(),
+                    limit: 16,
+                    lease_duration: chrono::Duration::seconds(30),
+                },
+            )
+            .await
+            .expect("claim due occurrences");
+        assert!(claimed.row_faults.is_empty(), "{:?}", claimed.row_faults);
+        let mut claimed_ids: Vec<_> = claimed
+            .transitions
+            .iter()
+            .map(|commit| {
+                let successor = commit.successor();
+                assert_eq!(successor.phase, OccurrencePhase::Claimed);
+                successor.occurrence_id.clone()
+            })
+            .collect();
+        claimed_ids.sort();
+        let mut expected = vec![first_id, second_id];
+        expected.sort();
+        assert_eq!(
+            claimed_ids, expected,
+            "both occurrences of the pair are claimed"
+        );
+
+        // A further one is refused.
+        let third = Occurrence::planned_write_from_schedule(
+            &schedule,
+            schedule.next_occurrence_ordinal.next(),
+            start_at_utc,
+        )
+        .expect("a planned occurrence");
+        assert_refused(
+            "commit_occurrence_write",
+            store.commit_occurrence_write(third).await,
+        );
+    }
+}

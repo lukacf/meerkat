@@ -3742,6 +3742,147 @@ mod tests {
         assert!(!report.fault_fingerprint().is_empty());
     }
 
+    /// The planner's side of the store's rule. The planner reads a
+    /// schedule's pending occurrences and its planning cursor; an occurrence
+    /// of the revision that is beyond the cursor and no longer pending is
+    /// outside what it reads (another writer planned and claimed it). The
+    /// refill then plans that due time again and the store refuses the
+    /// batch: the due time fires once, the refusal is that schedule's refill
+    /// fault in the tick's report, and the tick still serves its claims.
+    #[tokio::test]
+    async fn a_refused_refill_is_a_refill_fault_and_the_due_time_fires_once() {
+        let memory = Arc::new(MemoryScheduleStore::default());
+        let store: Arc<dyn ScheduleStore> = memory;
+        let service = ScheduleService::new(store.clone());
+        // Every ten seconds, started a hundred seconds ago, a horizon of
+        // one: the create plans the first due time after its start cursor,
+        // already passed and inside the catch-up window.
+        let start_at_utc = DateTime::<Utc>::from_timestamp_millis(
+            (Utc::now() - Duration::seconds(100)).timestamp_millis(),
+        )
+        .expect("a timestamp");
+        let created = service
+            .create(CreateScheduleRequest {
+                name: Some("every-ten-seconds".into()),
+                description: None,
+                trigger: TriggerSpec::Interval(IntervalTriggerSpec {
+                    start_at_utc,
+                    every_seconds: 10,
+                    end_at_utc: None,
+                }),
+                target: materialize_on_demand_target("scheduled prompt"),
+                misfire_policy: MisfirePolicy::CatchUpWithin { window_seconds: 60 },
+                overlap_policy: OverlapPolicy::AllowConcurrent,
+                missing_target_policy: MissingTargetPolicy::MarkMisfired,
+                labels: BTreeMap::new(),
+                planning_horizon_days: Some(1),
+                planning_horizon_occurrences: Some(1),
+            })
+            .await
+            .expect("create schedule");
+        let schedule = service.get(&created.schedule_id).await.expect("schedule");
+        let planned = service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("occurrences");
+        assert_eq!(planned.len(), 1);
+        let first_due_utc = planned[0].due_at_utc;
+        assert_eq!(schedule.planning_cursor_utc, Some(first_due_utc));
+
+        // Another writer planned the next due time and claimed it: the
+        // revision holds an occurrence beyond the planning cursor that is
+        // not pending.
+        let next_due_utc = first_due_utc + Duration::seconds(10);
+        let foreign = Occurrence::planned_write_from_schedule(
+            &schedule,
+            schedule.next_occurrence_ordinal,
+            next_due_utc,
+        )
+        .expect("a planned occurrence");
+        let foreign_occurrence = foreign.occurrence().clone();
+        store
+            .commit_occurrence_write(foreign)
+            .await
+            .expect("the next due time's first occurrence is written");
+        let now_utc = Utc::now();
+        let claim = foreign_occurrence
+            .clone()
+            .apply(OccurrenceLifecycleInput::Claim {
+                owner_id: "another-writer".into(),
+                at_utc: now_utc,
+                lease_expires_at_utc: now_utc + Duration::minutes(10),
+                claim_token: Uuid::now_v7(),
+                admission_evidence: crate::AdmissionEvidence::None,
+            })
+            .expect("claim");
+        store
+            .commit_occurrence_write(claim.into_authorized_write())
+            .await
+            .expect("the claim is written");
+
+        let delivery = Arc::new(CompletingDelivery::default());
+        let dispatched = Arc::clone(&delivery.dispatched_occurrences);
+        let driver = ScheduleDriver::new(
+            ScheduleService::new(store.clone()),
+            store.clone(),
+            Arc::new(ReadyProbe),
+            delivery,
+            "driver-owner",
+            ScheduleDriverConfig {
+                claim_limit: 8,
+                lease_duration: Duration::seconds(30),
+            },
+        );
+
+        // First tick: the first due time fires and leaves pending, so the
+        // schedule is due for a refill.
+        let first = driver.tick_once().await.expect("first tick");
+        assert_eq!(first.claimed_occurrences, 1, "{first:?}");
+        assert!(first.refill_faults.is_empty(), "{first:?}");
+
+        // Second tick: the refill plans the next due time, which the
+        // revision already holds; the store refuses the batch.
+        let second = driver.tick_once().await.expect("second tick");
+        assert_eq!(second.planned_occurrences, 0, "{second:?}");
+        assert_eq!(second.refill_faults.len(), 1, "{second:?}");
+        assert_eq!(second.refill_faults[0].schedule_id, schedule.schedule_id);
+        assert!(
+            second.refill_faults[0]
+                .detail
+                .contains("already has an occurrence due at"),
+            "{second:?}"
+        );
+
+        let of_the_next_due_time: Vec<_> = service
+            .list_occurrences(&schedule.schedule_id)
+            .await
+            .expect("occurrences")
+            .into_iter()
+            .filter(|occurrence| occurrence.due_at_utc == next_due_utc)
+            .map(|occurrence| occurrence.occurrence_id)
+            .collect();
+        assert_eq!(
+            of_the_next_due_time,
+            [foreign_occurrence.occurrence_id.clone()],
+            "the due time has its one occurrence"
+        );
+        assert_eq!(
+            dispatched.lock().await.as_slice(),
+            [planned[0].occurrence_id.clone()],
+            "only the first due time was delivered: no second run for the next one"
+        );
+
+        // The next tick reads the schedule and its pending occurrences from
+        // the store again and plans from them; it does not replay the
+        // refused batch from memory.
+        let third = driver.tick_once().await.expect("third tick");
+        assert_eq!(
+            (third.planned_occurrences, third.refill_faults.len()),
+            (0, 1),
+            "the same due time is planned and refused again: {third:?}"
+        );
+    }
+
     /// A delivery adapter fault on one claimed occurrence fails the tick only
     /// after the rest of the claimed batch is delivered: the other due
     /// occurrence still fires, and the tick returns the fault.

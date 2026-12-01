@@ -2423,6 +2423,13 @@ impl GeminiClient {
                                                 ),
                                             )
                                         }
+                                        // Gemini finishes a candidate that calls a
+                                        // function with `STOP`, as it does a final
+                                        // answer. A response that yielded a function
+                                        // call is a tool round, and its stop says so.
+                                        Ok(StopReason::EndTurn) if tool_call_index > 0 => {
+                                            LlmDoneOutcome::success(StopReason::ToolUse)
+                                        }
                                         Ok(stop_reason) => LlmDoneOutcome::success(stop_reason),
                                         Err(error) => LlmDoneOutcome::Error { error },
                                     };
@@ -2504,6 +2511,11 @@ fn gemini_blocked_categories(ratings: Option<&Value>) -> Vec<String> {
 }
 
 /// Map one Gemini `finishReason`.
+///
+/// `STOP` says only that the candidate ended: Gemini sends it for a final
+/// answer and for a candidate that calls a function alike. This maps the
+/// reason alone, to an end of turn; the stream turns that into a tool-use
+/// stop when the response yielded a function call.
 ///
 /// The safety family (the candidate was blocked or flagged for safety,
 /// recitation, a blocklisted term or sensitive data) is a content filter.

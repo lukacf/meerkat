@@ -4904,18 +4904,20 @@ where
     }
 
     /// Tell the model that a compaction is near, once per compaction cycle
-    /// and only when it has the handover tool: one `Generic` notice whose
-    /// runtime-notice block (category
+    /// and only when the handover tool is in the session's surface: one
+    /// `Generic` notice whose runtime-notice block (category
     /// [`crate::compact::COMPACTION_NEAR_NOTICE_CATEGORY`]) records the tool
-    /// and the boundary it was given at. A notice counts for the current
-    /// cycle when its boundary is past the session's last compaction, so the
-    /// cycle is read from the transcript and the cadence and nothing else is
-    /// stored.
+    /// and the boundary it was given at. The surface is what the model is
+    /// offered: a tool the session's filters hide, or one no dispatcher of
+    /// the session holds, is not in it, and a notice would name a tool the
+    /// model cannot call. A notice counts for the current cycle when its
+    /// boundary is past the session's last compaction, so the cycle is read
+    /// from the transcript and the cadence and nothing else is stored.
     fn tell_compaction_is_near(&mut self, session_boundary_index: u64) {
         let handover_tool = crate::compact::COMPACTION_HANDOVER_TOOL_NAME;
         if !self
-            .tools
-            .tools()
+            .tool_scope
+            .visible_tools()
             .iter()
             .any(|tool| tool.name.as_str() == handover_tool)
         {

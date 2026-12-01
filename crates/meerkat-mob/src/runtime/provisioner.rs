@@ -453,11 +453,27 @@ pub(crate) enum RuntimeRevivalIntent {
     ColdRestore,
 }
 
+impl RuntimeRevivalIntent {
+    /// Whether the caller of this provision restores the member's trust
+    /// rows in a later step of its own (see
+    /// [`hold_restored_member_listeners`]). A provision with no revival
+    /// intent (a spawn) does not.
+    #[cfg(feature = "runtime-adapter")]
+    fn restores_trust_rows_after_the_build(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::MissingLiveMaterialization | Self::ColdRestore => true,
+        }
+    }
+}
+
 /// Whether the member's session is built with the accept of its comms
-/// listeners held: a cold restore (a boot resume or a wake) builds the
-/// session first and restores the trust rows of the edges MobMachine holds
-/// afterwards, at its topology step, which releases the listeners
-/// (`CommsRuntime::release_held_listeners`). An envelope a wired peer in
+/// listeners held. Every restore of a member builds the session first and
+/// restores the trust rows of the edges MobMachine holds afterwards, in a
+/// step that releases the listeners (`CommsRuntime::release_held_listeners`):
+/// a cold restore (a boot resume or a wake) at its topology step, an explicit
+/// Resume's rebuild at the Resume's topology step, a registration reload's
+/// revival once its topology has drained. An envelope a wired peer in
 /// another process sends in between then waits in the listener's queue
 /// instead of being judged against an empty trust store.
 ///
@@ -468,7 +484,7 @@ fn hold_restored_member_listeners(
     bindings: &meerkat_core::SessionRuntimeBindings,
     intent: RuntimeRevivalIntent,
 ) {
-    if intent == RuntimeRevivalIntent::ColdRestore {
+    if intent.restores_trust_rows_after_the_build() {
         bindings.request_peer_listener_hold();
     } else {
         let _ = bindings.take_peer_listener_hold_request();

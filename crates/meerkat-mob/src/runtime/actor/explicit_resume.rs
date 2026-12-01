@@ -681,6 +681,14 @@ impl MobActor {
             .write()
             .await
             .remove(&entry.agent_identity);
+        // The rebuilt session was built with the accept of its comms
+        // listeners held. The Resume restores the member's trust rows in its
+        // topology step, whose completion releases them; so does every end
+        // of the attempt.
+        #[cfg(feature = "runtime-adapter")]
+        self.explicit_resume_held_listeners
+            .take(self.provisioner.as_ref(), &work.rebuild.member_ref)
+            .await;
         Ok(())
     }
 
@@ -990,6 +998,14 @@ impl MobActor {
             attempts,
             "explicit resume retains exact member cleanup custody"
         );
+        // The rollback of the rebuild did not settle, so the session it
+        // built may stand: its listeners are not left bound with their
+        // accept held.
+        super::member_wake_turn::release_listeners_of(
+            self.provisioner.as_ref(),
+            &work.rebuild.member_ref,
+        )
+        .await;
         if attempts == 1 && automatic_retry {
             if retry_tx.send(()).is_err() {
                 Box::pin(self.explicit_resume_member_unproven(
@@ -1052,6 +1068,13 @@ impl MobActor {
             .await;
             return;
         }
+        // The rebuild's own cleanup is not proven, so a session it built may
+        // stand: its listeners are not left bound with their accept held.
+        super::member_wake_turn::release_listeners_of(
+            self.provisioner.as_ref(),
+            &work.rebuild.member_ref,
+        )
+        .await;
         let reason = format!(
             "explicit resume of bridge session '{}' could not certify cleanup of its own attempt: {failure}; {UNCERTIFIED_RESUME_REPAIR_ADVICE}; the parked cleanup obligation is reported separately on each lifecycle control",
             work.rebuild.bridge_session_id

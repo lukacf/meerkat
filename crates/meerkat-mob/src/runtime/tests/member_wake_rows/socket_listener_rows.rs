@@ -754,8 +754,10 @@ async fn a_dropped_cold_resume_guard_releases_the_listeners_it_took() {
 /// leave the session standing release its listeners too (a wake step that
 /// ended without its own result, a wake rollback that did not settle, a cold
 /// resume that fails or is dropped after its first restore, through its
-/// guard). The request to hold them is made in one place, for a cold restore
-/// only.
+/// guard). The request to hold them is made in one place, for the provisions
+/// whose caller restores the member's trust rows afterwards: a cold restore,
+/// and the rebuild of an explicit Resume or a registration reload, whose
+/// release sites the row's second half holds.
 #[test]
 fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_rows() {
     use super::super::fail_stop_cause::{function_body, shipped_code};
@@ -921,5 +923,131 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
             .count(),
         2,
         "both restore provisions hand the guard the member's comms runtime"
+    );
+
+    // The actor's rebuilds whose trust rows return in a later step of their
+    // own: an explicit Resume's rebuild and a registration reload's revival.
+    // The hold is asked for both, and for nothing with no revival intent.
+    let provisioner = shipped("provisioner.rs");
+    let asked = function_body(&provisioner, "fn restores_trust_rows_after_the_build(")
+        .expect("provisioner.rs says which provisions hold their listeners");
+    assert!(
+        provisioner[asked.clone()].contains("Self::None => false")
+            && provisioner[asked]
+                .contains("Self::MissingLiveMaterialization | Self::ColdRestore => true"),
+        "the hold is asked for a cold restore and for a missing-live rebuild, and for no spawn"
+    );
+    let body_in = |source: &str, file: &str, signature: &str| {
+        let body = function_body(source, signature)
+            .unwrap_or_else(|| panic!("{file} has no shipped `{signature}`"));
+        source[body].to_string()
+    };
+    const RESUME_GUARD: &str = "explicit_resume_held_listeners";
+    const RESUME_RELEASE: &str = "self.explicit_resume_held_listeners.release()";
+    let resume = shipped("actor/explicit_resume.rs");
+    assert!(
+        body_in(
+            &resume,
+            "explicit_resume.rs",
+            "async fn accept_explicit_resume_member("
+        )
+        .contains(RESUME_GUARD),
+        "an accepted rebuild hands the Resume's guard its member's comms runtime"
+    );
+    assert_eq!(
+        resume.matches(RESUME_GUARD).count(),
+        1,
+        "the Resume's guard takes a member at its acceptance only"
+    );
+    for signature in [
+        "async fn explicit_resume_member_unproven(",
+        "async fn explicit_resume_member_cleanup_held(",
+    ] {
+        assert_eq!(
+            body_in(&resume, "explicit_resume.rs", signature)
+                .matches(RELEASE_OF)
+                .count(),
+            1,
+            "`{signature}`: a rebuild whose cleanup did not settle releases the listeners it leaves"
+        );
+    }
+    // The Resume releases when its topology step ended, before it reads the
+    // outcome, at every end of its attempt, and when the next one begins.
+    let control = shipped("actor/resume_topology_control.rs");
+    let completed = body_in(
+        &control,
+        "resume_topology_control.rs",
+        "async fn resume_topology_completed(",
+    );
+    let released = completed
+        .find(RESUME_RELEASE)
+        .expect("the Resume's topology completion releases the rebuilt members' listeners");
+    let read = completed
+        .find("match outcome")
+        .expect("the Resume's topology completion reads its outcome");
+    assert!(
+        released < read,
+        "the listeners are released whatever the topology step's outcome"
+    );
+    let actor = shipped("actor.rs");
+    for signature in [
+        "fn finish_explicit_resume_attempt(",
+        "async fn begin_resume_lifecycle(",
+    ] {
+        assert_eq!(
+            body_in(&actor, "actor.rs", signature)
+                .matches(RESUME_RELEASE)
+                .count(),
+            1,
+            "`{signature}` releases the listeners the Resume's guard holds"
+        );
+    }
+
+    // A reload's revival takes the rebuilt session's listeners when its
+    // build returns, releases them once its topology step has drained,
+    // before the Ready step, and releases by the member's ref where a step
+    // ended without its own result.
+    let reload = shipped("actor/reload_revival.rs");
+    let committed = body_in(
+        &reload,
+        "reload_revival.rs",
+        "async fn commit_warm_revival(",
+    );
+    let taken = committed
+        .find("work.held_listeners")
+        .expect("the revival takes the listeners of the session it built");
+    let built = committed
+        .find("RevivalStep::Built(Ok(built)) =>")
+        .expect("the revival has a Built step");
+    let judged = committed
+        .find("let matches_session")
+        .expect("the Built step judges its build");
+    assert!(
+        built < taken && taken < judged,
+        "the Built step takes the listeners before it judges the build"
+    );
+    assert_eq!(
+        committed.matches(RELEASE_OF).count(),
+        1,
+        "a revival step that ended without its own result releases the member's listeners"
+    );
+    let topology = body_in(
+        &reload,
+        "reload_revival.rs",
+        "async fn advance_warm_topology(",
+    );
+    let released = topology
+        .find("work.held_listeners.release()")
+        .expect("the revival releases the listeners once its topology has drained");
+    let ready = topology
+        .find("ResolveMemberRevivalSucceeded")
+        .expect("the revival has a Ready step");
+    assert!(
+        released < ready,
+        "the listeners are released before the member is resolved Live"
+    );
+    assert!(
+        reload.contains("held_listeners: super::super::builder::RestoredMemberListeners,"),
+        "the revival's work owns the guard, so its end releases what it took"
     );
 }

@@ -82,9 +82,6 @@ async fn a_wired_outside_peers_message_to_a_socket_member_an_explicit_resume_reb
     let body = token("socket-resumed");
     let sent = peer.send(&body);
     peer.envelope_handed().await;
-    // RED FORM: the sender's answer is awaited inside the hold. (The standing
-    // form awaits it after the Resume.)
-    let taken = answer(sent).await;
 
     hold.release.send_replace(true);
     lifted(&fixture, lift).await;
@@ -92,6 +89,9 @@ async fn a_wired_outside_peers_message_to_a_socket_member_an_explicit_resume_reb
         trusts(&fixture, &member, &peer.name).await,
         "the Resume restored the member's trust row for the outside peer"
     );
+    // STANDING FORM: the sender's answer is awaited after the Resume. (The
+    // red form awaits it before the hold is released.)
+    let taken = answer(sent).await;
     assert!(
         taken.is_ok(),
         "a wired outside peer's message that reached a socket member's socket while an explicit \
@@ -181,9 +181,6 @@ async fn a_wired_outside_peers_message_to_a_socket_member_a_registration_reload_
     let body = token("socket-reloaded");
     let sent = peer.send(&body);
     peer.envelope_handed().await;
-    // RED FORM: the sender's answer is awaited inside the pause. (The
-    // standing form awaits it after the reload.)
-    let taken = answer(sent).await;
 
     release
         .send(())
@@ -197,6 +194,9 @@ async fn a_wired_outside_peers_message_to_a_socket_member_a_registration_reload_
         trusts(&fixture, &member, &peer.name).await,
         "the reload restored the member's trust row for the outside peer"
     );
+    // STANDING FORM: the sender's answer is awaited after the reload. (The
+    // red form awaits it before the pause is released.)
+    let taken = answer(sent).await;
     assert!(
         taken.is_ok(),
         "a wired outside peer's message that reached a socket member's socket while a \
@@ -204,4 +204,260 @@ async fn a_wired_outside_peers_message_to_a_socket_member_a_registration_reload_
     );
     assert_eq!(fixture.delivered_count(&member, &body).await, 1);
     fixture.finish().await;
+}
+
+/// An explicit Resume that a Stop supersedes while a member's rebuild is
+/// held rolls that rebuild back: the session it built ends, and its
+/// listeners with it. The connection that waited is closed with nothing
+/// written and the message was not taken; nothing listens on the member's
+/// socket afterwards.
+///
+/// RED: let the rebuild's listeners outlive its rollback, bound and with
+/// their accept held (the Resume's guard, or anything else, keeping the
+/// comms runtime). The waiting connection is never closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_explicit_resume_stopped_inside_the_hold_ends_the_rebuilt_members_listeners_with_its_session()
+ {
+    let (fixture, sockets) = socket_member_fixture("resume-socket-stopped").await;
+    let member = fixture.spawn("socket-unresumed-member").await;
+    let session = fixture.session(&member).await;
+    let mut peer = OutsidePeer::wired_with(&fixture, &member, sockets.path()).await;
+
+    tokio::time::timeout(WAIT, fixture.handle.stop())
+        .await
+        .expect("the stop answers")
+        .expect("the mob stops");
+    MobSessionService::discard_live_session(&*fixture.service, &session)
+        .await
+        .expect("the stopped member's session actor is discarded");
+    refusal(&member_socket(sockets.path())).await;
+
+    let mut hold = provision_finish_test_hooks::hold_before_bind(&session);
+    let lift = {
+        let handle = fixture.handle.clone();
+        tokio::spawn(async move { handle.resume().await })
+    };
+    tokio::time::timeout(WAIT, hold.entered.wait_for(|entered| *entered))
+        .await
+        .expect("the Resume's rebuild reaches its bind")
+        .expect("the bind hold stays armed");
+
+    let body = token("socket-unresumed");
+    let sent = peer.send(&body);
+    peer.envelope_handed().await;
+
+    // The Stop cancels the Resume in flight and waits behind it.
+    let stop = {
+        let handle = fixture.handle.clone();
+        tokio::spawn(async move { handle.stop().await })
+    };
+    let mut state = fixture.handle.machine_state_watch_rx.clone();
+    tokio::time::timeout(
+        WAIT,
+        state.wait_for(|state| state.explicit_resume_cancel_requested),
+    )
+    .await
+    .expect("the Stop cancels the Resume in flight")
+    .expect("the machine state is published");
+
+    hold.release.send_replace(true);
+    let lifted = tokio::time::timeout(WAIT, lift)
+        .await
+        .expect("the superseded Resume answers")
+        .expect("the Resume task joins");
+    assert!(
+        lifted.is_err(),
+        "a Resume a Stop superseded does not answer Ok"
+    );
+    tokio::time::timeout(WAIT, stop)
+        .await
+        .expect("the Stop answers")
+        .expect("the Stop task joins")
+        .expect("the mob stops");
+
+    let written = peer.member_answer().await;
+    assert!(
+        written.is_empty(),
+        "the member wrote nothing back on the connection that waited: {written:?}"
+    );
+    let refused = answer(sent).await;
+    assert!(
+        refused.is_err(),
+        "a message to a rebuild that was rolled back is not acknowledged: {refused:?}"
+    );
+    refusal(&member_socket(sockets.path())).await;
+    assert!(
+        !fixture.transcript(&session).await.contains(&body),
+        "the message is in no transcript"
+    );
+    fixture.finish().await;
+}
+
+/// A registration reload whose attempt a Stop closes while its rebuilt
+/// member's readiness is paused rolls the rebuild back: the session it
+/// built ends, and its listeners with it. The connection that waited is
+/// closed with nothing written and the message was not taken; nothing
+/// listens on the member's socket afterwards.
+///
+/// RED: let the revival's work keep the listeners it took past the rollback
+/// (forget to release what it holds when it goes). The waiting connection
+/// is never closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_stopped_inside_the_pause_ends_the_rebuilt_members_listeners_with_its_session() {
+    let mut faults = None;
+    let (fixture, sockets) =
+        socket_member_fixture_wrapping("reload-socket-stopped", MobStorage::in_memory(), |store| {
+            let wrapper = FaultInjectingRuntimeStore::wrapping(store);
+            faults = Some(Arc::clone(&wrapper));
+            wrapper
+        })
+        .await;
+    let faults = faults.expect("the fixture wraps its runtime store");
+    let member = fixture.spawn("socket-unreloaded-member").await;
+    let session = fixture.session(&member).await;
+    let mut peer = OutsidePeer::wired_with(&fixture, &member, sockets.path()).await;
+
+    faults.fail_commit(&session, true);
+    let entry = fixture.entry(&member).await;
+    let degrading = token("socket-degrade");
+    let _turn = tokio::time::timeout(
+        WAIT,
+        fixture.handle.start_work_with_mode(
+            entry.agent_runtime_id,
+            entry.fence_token,
+            WorkRef::new(),
+            WorkSpec::new(degrading.as_str(), WorkOrigin::Internal),
+            HandlingMode::Queue,
+        ),
+    )
+    .await
+    .expect("the delivery before the degradation is admitted in time")
+    .expect("the delivery before the degradation is admitted");
+    let machine = MobSessionService::acquire_runtime_adapter(&*fixture.service, None)
+        .expect("the service's runtime")
+        .expect("a runtime-backed service");
+    tokio::time::timeout(WAIT, async {
+        while machine.durability_reload_required(&session).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the member's registration is degraded");
+    faults.fail_commit(&session, false);
+
+    let (entered, release) =
+        crate::runtime::actor::reload_revival::pause_before_readiness_for_test(session.clone());
+    let reload = {
+        let handle = fixture.handle.clone();
+        let reloaded = member.clone();
+        tokio::spawn(async move { handle.reload_member_registration(&reloaded).await })
+    };
+    tokio::time::timeout(WAIT, entered)
+        .await
+        .expect("the reload's rebuild reaches its readiness")
+        .expect("the readiness pause stays armed");
+
+    let body = token("socket-unreloaded");
+    let sent = peer.send(&body);
+    peer.envelope_handed().await;
+
+    // The Stop closes the reload's open attempt while its readiness is
+    // paused.
+    let stop = {
+        let handle = fixture.handle.clone();
+        tokio::spawn(async move { handle.stop().await })
+    };
+    fixture
+        .wait_residency(&member, Some(mob_dsl::MemberMaterializationPhase::Dormant))
+        .await;
+    release
+        .send(())
+        .expect("the paused reload waits for its readiness");
+    let _ = tokio::time::timeout(WAIT, reload)
+        .await
+        .expect("the reload answers")
+        .expect("the reload task joins");
+    tokio::time::timeout(WAIT, stop)
+        .await
+        .expect("the Stop answers")
+        .expect("the Stop task joins")
+        .expect("the mob stops");
+
+    let written = peer.member_answer().await;
+    assert!(
+        written.is_empty(),
+        "the member wrote nothing back on the connection that waited: {written:?}"
+    );
+    let refused = answer(sent).await;
+    assert!(
+        refused.is_err(),
+        "a message to a rebuild that was rolled back is not acknowledged: {refused:?}"
+    );
+    refusal(&member_socket(sockets.path())).await;
+    assert!(
+        !fixture.transcript(&session).await.contains(&body),
+        "the message is in no transcript"
+    );
+    fixture.finish().await;
+}
+
+/// The guard a rebuild holds over the listeners it took releases them by
+/// name: the held listener serves the connection that waited, the guard
+/// holds nothing afterwards, and it can take another runtime, which its end
+/// then releases.
+///
+/// RED: let the release by name leave the listeners held. The connection
+/// that waited is never served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuilds_guard_releases_the_listeners_it_took_by_name() {
+    async fn held_listener() -> (Arc<meerkat_comms::CommsRuntime>, tokio::net::TcpStream) {
+        let mut runtime = meerkat_comms::CommsRuntime::inproc_only(&format!(
+            "rebuilt-listener-{}",
+            Uuid::new_v4().simple()
+        ))
+        .expect("a comms runtime");
+        runtime
+            .set_listen_tcp_for_unstarted_runtime(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("configure the listener");
+        runtime
+            .hold_listener_accept_for_unstarted_runtime()
+            .expect("hold the listener's accept");
+        runtime
+            .start_listeners()
+            .await
+            .expect("the held listener is bound");
+        let address = runtime
+            .bound_tcp_listener_address()
+            .expect("the bound listener's address");
+        let mut waiting = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("a connection to the bound listener waits");
+        // One frame that is no envelope: a listener that serves it closes.
+        waiting
+            .write_all(&[0, 0, 0, 1, 0xff])
+            .await
+            .expect("write to the waiting connection");
+        (Arc::new(runtime), waiting)
+    }
+    async fn served(mut waiting: tokio::net::TcpStream) {
+        let mut written = Vec::new();
+        let _ = tokio::time::timeout(WAIT, waiting.read_to_end(&mut written))
+            .await
+            .expect("the released listener serves the connection that waited");
+        assert!(written.is_empty(), "nothing was written back: {written:?}");
+    }
+
+    // The session holds its comms runtime for as long as it lives: only a
+    // release, never the end of the runtime, serves the connections below.
+    let guard = crate::runtime::builder::RestoredMemberListeners::default();
+    let (first, first_waiting) = held_listener().await;
+    guard.hold(first.clone());
+    guard.release();
+    served(first_waiting).await;
+
+    let (second, second_waiting) = held_listener().await;
+    guard.hold(second.clone());
+    drop(guard);
+    served(second_waiting).await;
+    drop((first, second));
 }

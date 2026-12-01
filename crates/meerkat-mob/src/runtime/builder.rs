@@ -12452,6 +12452,8 @@ impl MobBuilder {
                 inline_step_watchdog: super::actor::ActorInlineStepWatchdog::new(),
                 pending_resume_lifecycle: None,
                 explicit_resume_boot_dispatch: None,
+                #[cfg(feature = "runtime-adapter")]
+                explicit_resume_held_listeners: RestoredMemberListeners::default(),
                 pending_resume_controls: std::collections::VecDeque::new(),
                 retained_resume_cleanup: Vec::new(),
                 unproven_resume_cleanup: Vec::new(),

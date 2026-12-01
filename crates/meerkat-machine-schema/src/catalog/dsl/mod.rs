@@ -3656,6 +3656,12 @@ runtime_internal_inputs!(
         PeerEndAnswerClaimed,
         PeerMessageInputSettled,
         PeerMarkedInputSessionEnded,
+        // An agent's declaration that it takes no action, applied by the
+        // session's turn-state handle: the record for the running turn, and
+        // a resumed run that had declared going to its boundary without a
+        // model request. No caller can ask for either.
+        DeclareNoAction,
+        ResumeDeclaredNoAction,
     ]
 );
 

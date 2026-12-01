@@ -548,8 +548,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AcceptWithoutWake`(input_id: InputId)
 - `Recycle`
 - `RequestDeferredTools`(authorities: Map<ToolName, ToolVisibilityWitness>)
-- `DeclareNoAction`(run_id: RunId, reason: NoActionReason)
-- `ResumeDeclaredNoAction`(run_id: RunId, reason: NoActionReason)
 
 ## Surface-only Inputs
 - `ContainsSession`
@@ -954,6 +952,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `PeerEndAnswerClaimed`(corr_id: PeerCorrelationId, addressee: PeerId)
 - `PeerMessageInputSettled`(corr_id: PeerCorrelationId, sender: PeerId)
 - `PeerMarkedInputSessionEnded`(corr_id: PeerCorrelationId, reason: InputAbandonReason)
+- `DeclareNoAction`(run_id: RunId, reason: NoActionReason)
+- `ResumeDeclaredNoAction`(run_id: RunId, reason: NoActionReason)
 
 ## Signals
 - `Initialize`

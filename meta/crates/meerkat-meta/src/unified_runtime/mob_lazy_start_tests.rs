@@ -628,6 +628,164 @@ async fn a_host_scoped_call_that_names_a_not_loaded_mob_loads_nothing() {
     shut_down(&host, &[]).await;
 }
 
+/// The seed of a private-owner record reads the mobs the set manages and
+/// loads none. The row holds a seed right after the set answered which mobs
+/// it manages, puts a mob the set managed at that moment to sleep, and lets
+/// the seed go on: the mob is then still known and not loaded. A seed that
+/// asked the set's lookup of one mob for each mob it was told of would load
+/// the mob again, with no request naming it.
+#[tokio::test]
+async fn the_seed_of_a_private_owner_record_loads_no_mob_put_to_sleep_while_it_reads() {
+    let stored = StoredHost::new();
+    let host = stored.launch().await;
+    let default_id = host.mob_handle().mob_id().clone();
+    let second = second_mob(&host, definition("asleep-under-the-seed")).await;
+    assert!(
+        known(&host).await.loaded.contains(&second),
+        "the set manages the second mob when the seed starts"
+    );
+
+    // A record of its own over the launch's mob set: what a process that
+    // built none of the mobs' members holds.
+    let record = crate::private_owners::PrivateOwners::default();
+    record.bind_child_mobs(&set_of(&host));
+    record.stand_the_next_seed_still_in_tests();
+    let seed = tokio::spawn({
+        let record = record.clone();
+        let log = host.mob_handle();
+        async move {
+            record.seeded(&log).await;
+        }
+    });
+    tokio::time::timeout(SETTLES_WITHIN, record.a_seed_stands_still_in_tests())
+        .await
+        .expect("the seed was told which mobs the set manages");
+    asleep(&host, &[&second]).await;
+    record.end_the_seeds_standstill_in_tests();
+    tokio::time::timeout(SETTLES_WITHIN, seed)
+        .await
+        .expect("the seed ended")
+        .expect("the seed's task");
+    // The attempt that stood still holds the handle of a mob that was put
+    // to sleep under it: whether that attempt lands is not what the row
+    // reads. The seed is tried again until it lands, as the launch tries
+    // it, and it lands without loading the mob.
+    let log = host.mob_handle();
+    for _ in 0..200 {
+        if record.seeded(&log).await.landed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(record.landed(), "the seed lands");
+
+    let after = known(&host).await;
+    assert_eq!(
+        after.loaded,
+        BTreeSet::from([default_id]),
+        "the seed loaded no mob"
+    );
+    assert!(
+        after.not_loaded.contains(&second),
+        "the mob put to sleep is still known and not loaded: {:?}",
+        after.not_loaded
+    );
+    shut_down(&host, &[]).await;
+}
+
+/// The first-start step's read of the mobs a composition hosts loads none.
+/// The row takes the set's inventory while a second mob runs, puts that mob
+/// to sleep, and hands the step's read the inventory it took: the mob is
+/// named among the mobs that do not run, no log of it is taken, and it is
+/// still known and not loaded. A read that asked the set's lookup of one
+/// mob for each listed mob would load it again.
+#[tokio::test]
+async fn the_first_start_steps_read_of_the_hosted_mobs_loads_no_mob_put_to_sleep_since_the_list() {
+    let stored = StoredHost::new();
+    let host = stored.launch().await;
+    let default_id = host.mob_handle().mob_id().clone();
+    let second = second_mob(&host, definition("asleep-under-the-step")).await;
+    let set = set_of(&host);
+    let listed = set.mob_inventory().await.expect("the mob set's inventory");
+    assert!(
+        listed.managed.iter().any(|(mob_id, _)| mob_id == &second),
+        "the inventory lists the second mob as running"
+    );
+    asleep(&host, &[&second]).await;
+
+    let logs =
+        crate::memory::set_aside::HostedMobLogs::of_listed(&set, default_id.as_str(), listed)
+            .await
+            .expect("the step's read of the hosted mobs");
+    let mobs = logs.mobs();
+    assert!(
+        mobs.journals.is_empty(),
+        "no log is taken of a mob that does not run"
+    );
+    assert_eq!(
+        mobs.not_restored,
+        vec![second.to_string()],
+        "the mob put to sleep is named among the mobs that do not run"
+    );
+    let after = known(&host).await;
+    assert_eq!(
+        after.loaded,
+        BTreeSet::from([default_id]),
+        "the step's read loaded no mob"
+    );
+    assert!(after.not_loaded.contains(&second));
+    shut_down(&host, &[]).await;
+}
+
+/// The first-start step's read names a mob the inventory listed as running
+/// that the set no longer hands out, in whichever of its sets the mob is by
+/// then. The row takes the set's inventory while a second mob runs, puts
+/// that mob to sleep, damages its store and has a request load it, so the
+/// set quarantines it. The step's read, handed the inventory it took, names
+/// the mob among the mobs that do not run. A read that kept only the mobs
+/// the set then lists as running or as not loaded would leave it out, as a
+/// mob that is gone.
+#[tokio::test]
+async fn the_first_start_steps_read_names_a_mob_quarantined_since_the_list() {
+    let stored = StoredHost::new();
+    let host = stored.launch().await;
+    let default_id = host.mob_handle().mob_id().clone();
+    let second = second_mob(&host, definition("quarantined-under-the-step")).await;
+    let set = set_of(&host);
+    let listed = set.mob_inventory().await.expect("the mob set's inventory");
+    assert!(
+        listed.managed.iter().any(|(mob_id, _)| mob_id == &second),
+        "the inventory lists the second mob as running"
+    );
+    asleep(&host, &[&second]).await;
+    damage_the_store_of(&stored, &second);
+    assert!(
+        host.resolve_mob(Some(&second)).await.is_err(),
+        "a request's load of the damaged store fails"
+    );
+    let now = set.mob_inventory().await.expect("the mob set's inventory");
+    assert!(
+        now.quarantined.iter().any(|mob| mob.mob_id == second),
+        "the set quarantined the mob: {now:?}"
+    );
+
+    let logs =
+        crate::memory::set_aside::HostedMobLogs::of_listed(&set, default_id.as_str(), listed)
+            .await
+            .expect("the step's read of the hosted mobs");
+    let mobs = logs.mobs();
+    assert!(
+        mobs.journals.is_empty(),
+        "no log is taken of a mob that does not run"
+    );
+    assert_eq!(
+        mobs.not_restored,
+        vec![second.to_string()],
+        "the mob quarantined since the list is named among the mobs that do not run"
+    );
+    shut_down(&host, &[]).await;
+}
+
 /// The question that loads nothing answers what a request is answered,
 /// also for a mob the set put to sleep before the table made its entry.
 /// The row holds the table's follower, so no pass runs between the create

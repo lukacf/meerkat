@@ -8659,6 +8659,7 @@ mod tests {
 
     mod governed_peer_ingress;
     mod peer_input_ended_unrun;
+    mod peer_message_marks;
 
     fn durable_direct_member_test_machine() -> Arc<MeerkatMachine> {
         Arc::new(
@@ -8714,6 +8715,10 @@ mod tests {
         sender_authentication: std::sync::Mutex<meerkat_core::PeerIngressSenderAuthentication>,
         /// The governed origin each claimed item carries, if any.
         governed_send_origin: std::sync::Mutex<Option<meerkat_core::GovernedSendOrigin>>,
+        /// The delivery marks the envelope of an item carried, by the item's
+        /// id.
+        message_marks:
+            std::sync::Mutex<HashMap<InteractionId, meerkat_core::comms::PeerMessageMarks>>,
     }
 
     impl TestPeerIngressQueue {
@@ -8726,7 +8731,18 @@ mod tests {
                     meerkat_core::PeerIngressSenderAuthentication::Unverified,
                 ),
                 governed_send_origin: std::sync::Mutex::new(None),
+                message_marks: std::sync::Mutex::new(HashMap::new()),
             })
+        }
+
+        /// Claim the item `id` as one whose envelope carried `marks`, as the
+        /// comms queue does for a peer message. The claim keeps them only
+        /// for a sender whose authentication was established.
+        fn carry_marks(&self, id: InteractionId, marks: meerkat_core::comms::PeerMessageMarks) {
+            self.message_marks
+                .lock()
+                .expect("message marks mutex")
+                .insert(id, marks);
         }
 
         /// Claim every later item as carrying `origin`, as an in-process
@@ -8814,6 +8830,13 @@ mod tests {
                 .lock()
                 .expect("governed origin mutex")
                 .clone();
+            let message_marks = self
+                .message_marks
+                .lock()
+                .expect("message marks mutex")
+                .get(&raw_item_id)
+                .cloned()
+                .unwrap_or_default();
             Some(
                 PeerIngressQueueClaim::from_comms_queue(
                     claim_id,
@@ -8824,7 +8847,8 @@ mod tests {
                     Arc::clone(self) as Arc<dyn PeerIngressClaimLease>,
                 )
                 .with_sender_authentication(sender_authentication)
-                .with_governed_send_origin(governed_send_origin),
+                .with_governed_send_origin(governed_send_origin)
+                .with_message_marks(message_marks),
             )
         }
     }

@@ -2549,6 +2549,15 @@ pub struct InputState {
     /// requester is its retained association's. Read it through
     /// [`InputState::requester()`].
     pub(crate) requester: Option<meerkat_core::PrincipalRef>,
+    /// The delivery marks an authenticated peer put on the message this
+    /// input is ([`meerkat_core::comms::PeerMessageMarks`]): what it
+    /// attaches, with the size the sender's host measured, and its brief.
+    /// The drain takes them from the claim it accepted the message under.
+    /// Every other input has none, and so has a message whose sender's
+    /// authentication was not established. Kept on the row so that the
+    /// typed facts outlive the retired payload and a restart. Read them
+    /// through [`InputState::message_marks()`].
+    pub(crate) message_marks: meerkat_core::comms::PeerMessageMarks,
     /// Runtime-issued exact prompt witness; absent for non-prompt and older
     /// admissions. Absence never authorizes a new prompt's replay claim.
     pub prompt_replay_identity: Option<PromptReplayIdentity>,
@@ -2609,6 +2618,7 @@ impl InputState {
             durability: None,
             idempotency_key: None,
             requester: None,
+            message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             prompt_replay_identity: None,
             external_event_replay_identity: None,
             recovery_count: 0,
@@ -2622,6 +2632,15 @@ impl InputState {
             created_at: now,
             result_payload_withheld: false,
         }
+    }
+
+    /// The delivery marks of the peer message this input is, as the drain
+    /// took them from the claim it accepted the message under: its
+    /// attachments and its brief. Empty for every other input. They are the
+    /// sender's labels on its own message, never routing or authority, and
+    /// they outlive the input's retired payload and a restart.
+    pub fn message_marks(&self) -> &meerkat_core::comms::PeerMessageMarks {
+        &self.message_marks
     }
 
     /// The original requester of this input, read from the row: a governed
@@ -3018,6 +3037,7 @@ impl<'de> Deserialize<'de> for StoredInputState {
             durability: helper.durability,
             idempotency_key: helper.idempotency_key,
             requester: helper.requester,
+            message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             prompt_replay_identity: helper.prompt_replay_identity,
             external_event_replay_identity: helper.external_event_replay_identity,
             recovery_count: helper.recovery_count,

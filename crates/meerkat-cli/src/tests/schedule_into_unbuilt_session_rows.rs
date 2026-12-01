@@ -223,14 +223,32 @@ async fn the_persistent_surface_over(
     manifest: meerkat_store::RealmManifest,
     persistence: PersistenceBundle,
 ) -> Surface {
+    the_persistent_surface_with(
+        scope,
+        manifest,
+        persistence,
+        CliScheduledResumeSeams {
+            llm_override: Some(a_scripted_model()),
+            load: None,
+        },
+    )
+    .await
+}
+
+async fn the_persistent_surface_with(
+    scope: &RuntimeScope,
+    manifest: meerkat_store::RealmManifest,
+    persistence: PersistenceBundle,
+    seams: CliScheduledResumeSeams,
+) -> Surface {
     let schedules = meerkat::ScheduleService::new(persistence.schedule_store());
     let sessions = persistence.session_store();
-    let state = get_or_create_cli_persistent_surface_from_bundle_with_llm_override(
+    let state = get_or_create_cli_persistent_surface_from_bundle_with_resume_seams(
         scope,
         Config::default(),
         manifest,
         persistence,
-        Some(a_scripted_model()),
+        seams,
     )
     .await
     .expect("the persistent surface starts its schedule host");
@@ -260,6 +278,24 @@ impl Surface {
     /// surface's schedule host, and answer its occurrence once it is
     /// terminal.
     async fn fire(&self, name: &str, target: meerkat::SessionTargetBinding) -> meerkat::Occurrence {
+        self.fire_with(
+            name,
+            target,
+            meerkat::MisfirePolicy::Skip,
+            std::time::Duration::from_mins(1),
+        )
+        .await
+    }
+
+    /// [`Self::fire`] with the schedule's misfire policy and its own bound
+    /// on the wait for a terminal occurrence.
+    async fn fire_with(
+        &self,
+        name: &str,
+        target: meerkat::SessionTargetBinding,
+        misfire_policy: meerkat::MisfirePolicy,
+        within: std::time::Duration,
+    ) -> meerkat::Occurrence {
         let schedule = self
             .schedules
             .create(meerkat::CreateScheduleRequest {
@@ -269,7 +305,7 @@ impl Surface {
                     due_at_utc: chrono::Utc::now() - chrono::Duration::seconds(1),
                 },
                 target: meerkat::TargetBinding::session(target),
-                misfire_policy: meerkat::MisfirePolicy::Skip,
+                misfire_policy,
                 overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
                 missing_target_policy: meerkat::MissingTargetPolicy::MarkMisfired,
                 labels: std::collections::BTreeMap::new(),
@@ -279,7 +315,7 @@ impl Surface {
             .await
             .expect("the schedule is created");
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+        let deadline = tokio::time::Instant::now() + within;
         loop {
             let occurrence = self
                 .schedules
@@ -321,13 +357,29 @@ impl Surface {
             .collect()
     }
 
-    /// Whether this surface's own service holds a live copy of a session.
+    /// Whether this host holds a live copy of a session: in a stack it made
+    /// a stored session live in, or in the surface's own service.
     async fn holds_live(&self, session_id: &SessionId) -> bool {
+        self.state.resumed_sessions.serving(session_id).is_some()
+            || self
+                .state
+                .service
+                .live_session_actor_witness(session_id)
+                .await
+                .is_some()
+    }
+
+    /// The live actor of a stored session this host made live.
+    async fn resumed_actor(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<meerkat::LiveSessionActorWitness> {
         self.state
+            .resumed_sessions
+            .serving(session_id)?
             .service
             .live_session_actor_witness(session_id)
             .await
-            .is_some()
     }
 }
 
@@ -526,11 +578,9 @@ async fn two_fires_into_one_stored_session_resume_it_once() {
         first.failure_detail
     );
     let live_after_first = surface
-        .state
-        .service
-        .live_session_actor_witness(&session_id)
+        .resumed_actor(&session_id)
         .await
-        .expect("the first fire made the session live in the surface");
+        .expect("the first fire made the session live in this host");
 
     let second = surface
         .fire("second", exact(&session_id, a_prompt("second check")))
@@ -541,11 +591,9 @@ async fn two_fires_into_one_stored_session_resume_it_once() {
         second.failure_detail
     );
     let live_after_second = surface
-        .state
-        .service
-        .live_session_actor_witness(&session_id)
+        .resumed_actor(&session_id)
         .await
-        .expect("the session is still live in the surface");
+        .expect("the session is still live in this host");
     assert!(
         live_after_first == live_after_second,
         "the second fire is delivered into the live session the first one made"
@@ -738,12 +786,12 @@ async fn a_fire_into_a_stored_help_session_fails_with_its_reason() {
     assert_eq!(times(&texts, "scheduled check"), 0, "{texts:?}");
 }
 
-/// A stored session whose record does not load fails the fire the same
-/// typed way, with the store's own words as the reason. The record here was
-/// rewritten in the session store behind the runtime that owns it, which
-/// the store refuses to read as the session's committed state.
+/// A stored session whose record the session service refuses when the
+/// session is made live fails the fire the same typed way, with the
+/// service's own words as the reason. The record here was rewritten in the
+/// session store behind the runtime that owns it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_fire_into_a_stored_session_whose_record_does_not_load_fails_with_its_reason() {
+async fn a_fire_into_a_stored_session_whose_record_is_refused_fails_with_its_reason() {
     let state_root = tempfile::tempdir().expect("tempdir");
     let scope = test_scope(state_root.path().to_path_buf(), "stored-session-unreadable");
     let (_, persistence) = create_persistence_bundle(&scope)
@@ -766,10 +814,10 @@ async fn a_fire_into_a_stored_session_whose_record_does_not_load_fails_with_its_
         .fire("unreadable", exact(&session_id, check_in()))
         .await;
     a_typed_materialization_failure(
-        "a stored record that does not load",
+        "a stored record that is refused",
         &occurrence,
         &session_id,
-        "could not be loaded",
+        "could not be resumed",
     );
     assert!(
         !surface.holds_live(&session_id).await,
@@ -778,10 +826,11 @@ async fn a_fire_into_a_stored_session_whose_record_does_not_load_fails_with_its_
 }
 
 /// A scripted model whose call says that it was entered and then waits until
-/// the row lets it go on.
+/// the row lets it go on. It records the tools each call was offered.
 struct HeldModel {
     entered: tokio::sync::watch::Sender<bool>,
     release: tokio::sync::watch::Receiver<bool>,
+    tools: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 #[async_trait]
@@ -798,6 +847,13 @@ impl LlmClient for HeldModel {
         request: &'a LlmRequest,
     ) -> Pin<Box<dyn futures::Stream<Item = Result<LlmEvent, LlmError>> + Send + 'a>> {
         use futures::StreamExt as _;
+        self.tools.lock().expect("tool record").push(
+            request
+                .tools
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect(),
+        );
         let mut release = self.release.clone();
         Box::pin(
             stream::once(async move {
@@ -855,9 +911,11 @@ async fn the_run_command_registers_its_session_with_the_surface_it_builds() {
     let stores = persistence.clone();
     let (entered_tx, mut entered) = tokio::sync::watch::channel(false);
     let (release, release_rx) = tokio::sync::watch::channel(false);
+    let tools = Arc::new(Mutex::new(Vec::new()));
     let model: Arc<dyn LlmClient> = Arc::new(HeldModel {
         entered: entered_tx,
         release: release_rx,
+        tools: Arc::clone(&tools),
     });
 
     let limits = config.budget_limits();
@@ -914,7 +972,7 @@ async fn the_run_command_registers_its_session_with_the_surface_it_builds() {
         &storage_scope,
         None,
         &scope,
-        Some(model),
+        Some(Arc::clone(&model)),
     ));
 
     // The run reaches its first model call; it must not end before that.
@@ -965,10 +1023,59 @@ async fn the_run_command_registers_its_session_with_the_surface_it_builds() {
         "the registration ended with the run: {after:?}"
     );
 
-    // The command has returned and its registration is gone: a fire for its
-    // session now makes the stored session live in the surface the command
-    // built and is delivered there.
     let session_id = registered[0].clone();
+
+    // The same session resumed by hand, with no flag: what `rkat resume <id>`
+    // composes. Its model call records the tools it is offered.
+    Box::pin(resume_session_with_llm_override(
+        &session_id.to_string(),
+        "by hand",
+        None,
+        None,
+        None,
+        None,
+        None,
+        HookRunOverrides::default(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+        None,
+        None,
+        CliOutputSelection {
+            format: CliOutputFormat::Text,
+            open_in_browser: false,
+            html_template: None,
+            html_template_file: None,
+        },
+        Vec::new(),
+        None,
+        false,
+        false,
+        false,
+        true,
+        StdinMode::Off,
+        LineFormat::Text,
+        None,
+        &scope,
+        Some(Arc::clone(&model)),
+        false,
+        false,
+        CliMcpAuthMode::Stored,
+        None,
+        false,
+        false,
+        CommsOverrides::default(),
+        None,
+    ))
+    .await
+    .expect("the session resumes by hand");
+
+    // The command has returned and its registration is gone: a fire for its
+    // session now makes the stored session live in a stack of this host,
+    // composed as the resume by hand composed it, and is delivered there.
     let surface = Surface {
         state: surface,
         schedules: meerkat::ScheduleService::new(stores.schedule_store()),
@@ -987,11 +1094,26 @@ async fn the_run_command_registers_its_session_with_the_surface_it_builds() {
     );
     assert!(
         surface.holds_live(&session_id).await,
-        "the surface made the stored session live"
+        "this host made the stored session live"
     );
     let texts = surface.stored_user_texts(&session_id).await;
     eprintln!("stored user messages after the command returned: {texts:?}");
+    assert_eq!(times(&texts, "by hand"), 1, "{texts:?}");
     assert_eq!(times(&texts, "check after the command"), 1, "{texts:?}");
+
+    // One model call each: the run, the resume by hand, the fire.
+    let offered = tools.lock().expect("tool record").clone();
+    eprintln!("tools offered by hand: {:?}", offered.get(1));
+    eprintln!("tools offered to the fire: {:?}", offered.get(2));
+    assert_eq!(offered.len(), 3, "three model calls: {offered:?}");
+    assert!(
+        !offered[1].is_empty(),
+        "the resume by hand is offered tools"
+    );
+    assert_eq!(
+        offered[2], offered[1],
+        "the fire-resumed session is offered the tools of the same session resumed by hand"
+    );
 }
 
 /// A session that another host of the realm holds live is not made live a
@@ -1044,4 +1166,113 @@ async fn a_fire_for_a_session_another_host_holds_live_builds_nothing_and_says_wh
         "the transcript is as it was"
     );
     run.end().await;
+}
+
+/// A read of the stored record that answers once as a store that is busy,
+/// and reads the store from then on.
+fn busy_once_then_the_store(loads: Arc<std::sync::atomic::AtomicUsize>) -> CliResumeLoad {
+    Arc::new(move |store, session_id| {
+        let attempt = loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if attempt == 0 {
+                Err(CliResumeLoadRefusal::Load(meerkat::SessionStoreError::Io(
+                    std::io::Error::new(std::io::ErrorKind::WouldBlock, "database is locked"),
+                )))
+            } else {
+                load_cli_resumable_session(store, session_id).await
+            }
+        })
+    })
+}
+
+/// A store that does not answer the load of the stored record once is "not
+/// now", not a final failure: the fire stays owed, the driver drives it
+/// again once its claim has lapsed, and what happens then is the schedule's
+/// own misfire policy. With a catch-up window that covers the wait the
+/// fire is delivered: the store is asked twice and the scheduled prompt
+/// stands once. (Under `skip`, whose grace is shorter than a claim, the
+/// later drive ends the occurrence as a misfire: late work the schedule
+/// asked to skip, not a session that could not be made live.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_is_busy_once_leaves_the_fire_owed_until_it_is_delivered() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "stored-session-busy");
+    let session_id = a_session_an_earlier_process_stored(&scope).await;
+    let (manifest, persistence) = create_persistence_bundle(&scope)
+        .await
+        .expect("the realm's persistence opens");
+    let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let surface = the_persistent_surface_with(
+        &scope,
+        manifest,
+        persistence,
+        CliScheduledResumeSeams {
+            llm_override: Some(a_scripted_model()),
+            load: Some(busy_once_then_the_store(Arc::clone(&loads))),
+        },
+    )
+    .await;
+
+    let started = std::time::Instant::now();
+    let occurrence = surface
+        .fire_with(
+            "busy",
+            exact(&session_id, check_in()),
+            meerkat::MisfirePolicy::CatchUpWithin {
+                window_seconds: 600,
+            },
+            std::time::Duration::from_mins(4),
+        )
+        .await;
+    eprintln!(
+        "a store busy once: terminal after {:?}, loads={}, attempts={}",
+        started.elapsed(),
+        loads.load(std::sync::atomic::Ordering::SeqCst),
+        occurrence.attempt_count
+    );
+    assert!(
+        the_fire_was_delivered("a store that was busy once", &occurrence),
+        "the fire is delivered once the store answers: phase {:?}, detail {:?}",
+        occurrence.phase,
+        occurrence.failure_detail
+    );
+    assert_eq!(
+        loads.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the store was asked twice"
+    );
+    let texts = surface.stored_user_texts(&session_id).await;
+    assert_eq!(times(&texts, "scheduled check"), 1, "{texts:?}");
+}
+
+/// A fire for a stored session of a governed realm. The realm's runtime
+/// admits only work bound to an authenticated original, which a fire does
+/// not carry: the schedule host refuses it typed before anything of the
+/// session is made live, so a scheduled turn never runs there with less
+/// governance than the session resumed by hand has.
+#[cfg(feature = "local-authorization")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fire_into_a_stored_session_of_a_governed_realm_is_refused_before_it_is_made_live() {
+    let state_root = tempfile::tempdir().expect("tempdir");
+    let scope = test_scope(state_root.path().to_path_buf(), "governed-stored");
+    let session_id = a_session_an_earlier_process_stored(&scope).await;
+    govern_realm(&scope, "governed-stored")
+        .await
+        .expect("the operator governs the realm");
+    let surface = the_persistent_surface(&scope).await;
+
+    let occurrence = surface
+        .fire("governed", exact(&session_id, check_in()))
+        .await;
+    let delivered = the_fire_was_delivered("a stored session of a governed realm", &occurrence);
+    let holds_live = surface.holds_live(&session_id).await;
+    let texts = surface.stored_user_texts(&session_id).await;
+    eprintln!("governed: delivered={delivered} this_host_holds_live={holds_live} texts={texts:?}");
+    assert!(!delivered, "the fire is not delivered");
+    assert_eq!(
+        serde_json::to_value(occurrence.failure_class).expect("failure class"),
+        serde_json::json!("schedule_mandate_unavailable"),
+    );
+    assert!(!holds_live, "nothing of the session was made live");
+    assert_eq!(times(&texts, "scheduled check"), 0, "{texts:?}");
 }

@@ -497,7 +497,7 @@ async fn a_member_inbox_read_shows_a_caller_its_visible_senders_and_nothing_of_a
         masked(&nobody, absent_for_viewer)
     );
 
-    // A hidden sender's request, held unrun while the viewer reads, read
+    // A hidden sender's request that waits or runs while the viewer reads, read
     // through the entry itself. The kept sender keeps sending to the
     // receiver while the viewer reads again and again, and the runtime's
     // own ledger says, before and after each of the viewer's reads, which
@@ -537,8 +537,11 @@ async fn a_member_inbox_read_shows_a_caller_its_visible_senders_and_nothing_of_a
         }
     };
     let reading = async {
+        let started = std::time::Instant::now();
+        let mut reads = 0_u32;
         let mut held = None;
         for _ in 0..10_000 {
+            reads += 1;
             let before_the_read = kept_backlog().await;
             let answer = handle
                 .member_inbox_seen_by(&HostSight::KeptHidden, &receiver, 16)
@@ -556,6 +559,11 @@ async fn a_member_inbox_read_shows_a_caller_its_visible_senders_and_nothing_of_a
             tokio::task::yield_now().await;
         }
         enough.set(true);
+        // How far the scene was from its bounds, for whoever reads a slow run.
+        eprintln!(
+            "the held read was read {reads} of at most 10000, {:?} into the scene",
+            started.elapsed()
+        );
         held
     };
     let ((), held) = tokio::time::timeout(std::time::Duration::from_mins(2), async {
@@ -567,7 +575,7 @@ async fn a_member_inbox_read_shows_a_caller_its_visible_senders_and_nothing_of_a
         held.expect("an input of the kept sender waited or ran through one of the viewer's reads");
     assert_eq!(
         held, before,
-        "a hidden sender's request held unrun changes nothing the viewer is shown"
+        "a hidden sender's input that waits or runs changes nothing the viewer is shown"
     );
     assert_eq!(format!("{held:?}"), format!("{before:?}"));
 }

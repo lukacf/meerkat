@@ -1007,13 +1007,25 @@ impl ScheduleService {
         }
 
         let remaining = desired_count.saturating_sub(future_pending_count);
-        let cursor = existing
+        // The walk starts after the newest due time that was planned: the
+        // later of the newest pending occurrence and the schedule's recorded
+        // planning cursor. The occurrences read here are the pending ones,
+        // so when every pending one is older than the cursor (an occurrence
+        // was claimed and went back to pending while later ones fired), a
+        // walk from the older one would plan due times that already have an
+        // occurrence. The cursor is the schedule revision's own: a revise
+        // clears it.
+        let newest_pending_utc = existing
             .iter()
             .filter(|occurrence| occurrence.schedule_revision == schedule.revision)
             .map(|occurrence| occurrence.due_at_utc)
-            .max()
-            .or(schedule.planning_cursor_utc)
-            .unwrap_or_else(|| store_now_utc - Duration::minutes(1));
+            .max();
+        let cursor = match (newest_pending_utc, schedule.planning_cursor_utc) {
+            (Some(pending), Some(recorded)) => pending.max(recorded),
+            (pending, recorded) => pending
+                .or(recorded)
+                .unwrap_or_else(|| store_now_utc - Duration::minutes(1)),
+        };
 
         let due_times = occurrences_for_horizon(
             &schedule.trigger,

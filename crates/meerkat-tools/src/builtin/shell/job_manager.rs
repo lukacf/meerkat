@@ -293,7 +293,8 @@ enum BoundaryRecovery {
     /// The first boundary after this time (Unix milliseconds) reads: the
     /// earliest lease end among the jobs that were running at the last read.
     AfterLeaseEnd(u64),
-    /// No job was running at the last read: no boundary reads again.
+    /// No job was running at the last read: no boundary reads again until
+    /// this manager starts a job, which owes the read again.
     Nothing,
 }
 
@@ -544,7 +545,8 @@ impl JobManager {
     /// except that it asks no monitor admission, so it runs no recorded
     /// monitor again and ends none. After that the next read is owed only at
     /// the first poll after the earliest lease end among the jobs still
-    /// running, and with none running no poll reads again.
+    /// running, and with none running no poll reads again until this manager
+    /// starts a job.
     ///
     /// The poll does not wait for a pass another caller is running and does
     /// not fail by a store error: either leaves the read owed at the next
@@ -583,6 +585,16 @@ impl JobManager {
                  the next boundary tries again"
             ),
         }
+    }
+
+    /// Starting a job through this manager leaves whatever the last boundary
+    /// read remembered: the next poll reads again, so a job started after a
+    /// read that found none running is looked at like any other.
+    fn owe_boundary_recovery(&self) {
+        *self
+            .boundary_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = BoundaryRecovery::Owed;
     }
 
     /// One boundary's read, the pass where a job owes it, and when the next
@@ -1430,6 +1442,7 @@ impl JobManager {
                 _task: task,
             },
         );
+        self.owe_boundary_recovery();
         info!(job_id = %public_job_id, runner = runner_label, "durable attempt started");
         Ok(public_job_id)
     }
@@ -1578,6 +1591,7 @@ impl JobManager {
                 _task: task,
             },
         );
+        self.owe_boundary_recovery();
         Ok(())
     }
 
@@ -5482,6 +5496,90 @@ mod durable_tests {
                 .is_empty(),
             "a job that ended before is not told by the boundary"
         );
+    }
+
+    /// A read that found no job running does not stand for a job the same
+    /// manager starts afterwards. Here the session's first model call finds
+    /// none; then its manager starts a background job, and that job's worker
+    /// is lost while the process lives: its runner's task ends without
+    /// settling the job, so its lease is renewed no more and runs out. The
+    /// first model call after the lease end finds the job and tells it,
+    /// once; one before it leaves the job running.
+    ///
+    /// The row takes a minute: the shortest lease a started job holds is its
+    /// one-second timeout plus the minute's margin, the store refuses to
+    /// move a lease back, and the recovery reads the real clock.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_job_started_after_a_boundary_found_none_running_is_told_when_its_worker_is_lost() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store.clone());
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let dispatcher = session_dispatcher(&temp, &session_id, registry.clone(), runtime, config);
+
+        // The first model call: the session has no job.
+        dispatcher.poll_external_updates().await;
+
+        let manager = dispatcher
+            .shell_job_manager()
+            .expect("the dispatcher's job manager");
+        let started = manager
+            .spawn_job_for_call("sleep 90", None, 1, "call-after-the-first-boundary")
+            .await
+            .expect("start a background job");
+        let job_id = meerkat_jobs::JobId::new(started.to_string()).expect("domain job id");
+
+        // The worker is lost while the process lives: its task ends, and
+        // with it the renewals of the job's lease.
+        let attempt = manager
+            .active_attempts
+            .lock()
+            .await
+            .remove(&started)
+            .expect("the manager runs the attempt");
+        attempt._task.abort();
+        let _ = attempt._task.await;
+        let lease_expires_at_ms = job_store
+            .get(&job_id)
+            .await
+            .expect("read")
+            .expect("job")
+            .machine_state
+            .lease_expires_at_ms
+            .expect("the started job holds a lease");
+
+        // A model call while the lease stands leaves the job running.
+        dispatcher.poll_external_updates().await;
+        assert_eq!(phase_of(&service, &job_id).await, JobPhase::Running);
+
+        tokio::time::sleep(Duration::from_millis(
+            lease_expires_at_ms
+                .saturating_sub(unix_time_ms())
+                .saturating_add(50),
+        ))
+        .await;
+        dispatcher.poll_external_updates().await;
+        assert_eq!(
+            phase_of(&service, &job_id).await,
+            JobPhase::WorkerLost,
+            "the first model call after the lease end finds the job this manager started"
+        );
+        let operation_id = operation_id_for_job(&started);
+        let told = |registry: &RuntimeOpsLifecycleRegistry| {
+            registry
+                .completion_feed_handle()
+                .list_since(0)
+                .entries
+                .iter()
+                .filter(|entry| entry.operation_id == operation_id)
+                .count()
+        };
+        assert_eq!(told(&registry), 1, "the lost job is told");
+        dispatcher.poll_external_updates().await;
+        dispatcher.poll_external_updates().await;
+        assert_eq!(told(&registry), 1, "and told once");
     }
 
     #[tokio::test]

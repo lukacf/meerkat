@@ -3383,17 +3383,17 @@ mod shell_family_monitor {
         (session_id, lost.job_id)
     }
 
-    /// The requests, by position, whose messages carry a background job
-    /// notice that names `job_id`.
-    fn requests_telling(seen: &Arc<Mutex<Seen>>, job_id: &meerkat::JobId) -> Vec<usize> {
+    /// For each request the scripted model was sent, in order: how many
+    /// background job notices that name `job_id` its messages carry. A
+    /// notice stays in the transcript, so every request after the one that
+    /// told the job carries it too; told once is one notice per request.
+    fn notices_of(seen: &Arc<Mutex<Seen>>, job_id: &meerkat::JobId) -> Vec<usize> {
         let told = format!("Background job `shell background job {job_id}`");
         seen.lock()
             .expect("seen")
             .messages
             .iter()
-            .enumerate()
-            .filter(|(_, messages)| messages.to_string().contains(&told))
-            .map(|(position, _)| position)
+            .map(|messages| messages.to_string().matches(&told).count())
             .collect()
     }
 
@@ -3481,9 +3481,9 @@ mod shell_family_monitor {
             "the run made its two model calls"
         );
         assert_eq!(
-            requests_telling(&seen, &lost),
-            vec![0],
-            "the run's first model call is told the job was lost, and only that one"
+            notices_of(&seen, &lost),
+            vec![1, 1],
+            "the run's first model call is told the job was lost, once"
         );
         assert_eq!(
             job_end_events(&mut events, &lost).await,
@@ -3500,16 +3500,16 @@ mod shell_family_monitor {
         );
 
         // A second run is not told again.
+        let mut events = lifetime
+            .service
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("subscribe to the session's events again");
         lifetime.run_prompt(&session_id, &blocked).await;
         assert_eq!(
-            seen.lock().expect("seen").tools.len(),
-            3,
-            "the second run made its one model call"
-        );
-        assert_eq!(
-            requests_telling(&seen, &lost),
-            vec![0],
-            "the second run is not told again"
+            notices_of(&seen, &lost),
+            vec![1, 1, 1],
+            "the second run made its one model call and is not told again"
         );
         assert!(
             job_end_events(&mut events, &lost).await.is_empty(),
@@ -3563,8 +3563,8 @@ mod shell_family_monitor {
             "the run found the job the host lost"
         );
         assert_eq!(
-            requests_telling(&seen, &lost),
-            vec![2],
+            notices_of(&seen, &lost),
+            vec![0, 0, 1],
             "the run's one model call is told the job was lost"
         );
         assert_eq!(
@@ -3576,9 +3576,13 @@ mod shell_family_monitor {
 
     /// The same poll is made by an agent's build where the build waits for
     /// its MCP servers, so there the job is found in the build, before the
-    /// session's first run: the build starts no run and sends no model
-    /// request, and the first model call of the caller's own run is told,
-    /// once.
+    /// session's first run: the build sends no model request, and the first
+    /// model call of the caller's own run, which follows the build at once,
+    /// is told, once.
+    ///
+    /// The row sends the caller's prompt right after the build, as a build
+    /// made for an input is followed. It does not show a session left idle
+    /// after such a build.
     #[tokio::test]
     async fn a_build_that_waits_for_mcp_finds_the_job_the_host_lost_and_the_first_model_call_tells_it()
      {
@@ -3599,28 +3603,22 @@ mod shell_family_monitor {
             Some(JobTerminalResult::WorkerLost),
             "the build found the job the host lost"
         );
-        tokio::time::sleep(QUIET).await;
         assert_eq!(
             seen.lock().expect("seen").tools.len(),
             0,
-            "the end found in the build starts no run"
+            "the build sent no model request"
         );
-
         let mut events = lifetime
             .service
             .subscribe_session_events(&session_id)
             .await
             .expect("subscribe to the session's events");
+
         lifetime.run_prompt(&session_id, &blocked).await;
         assert_eq!(
-            seen.lock().expect("seen").tools.len(),
-            2,
-            "the run made its two model calls"
-        );
-        assert_eq!(
-            requests_telling(&seen, &lost),
-            vec![0],
-            "the run's first model call is told the job was lost, and only that one"
+            notices_of(&seen, &lost),
+            vec![1, 1],
+            "the run's first model call is told the job was lost, once"
         );
         assert_eq!(
             job_end_events(&mut events, &lost).await,

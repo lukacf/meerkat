@@ -2858,6 +2858,69 @@ async fn a_cross_mob_send_checks_images_as_a_direct_send_to_the_member_does() {
     }
 }
 
+/// A `meta/cross_mob/send` the send refuses for its sending member answers
+/// that refusal and nothing about the remote member: the sender is judged
+/// first, so the answer is the same bytes whether the request holds an
+/// image the remote member's model cannot take, or text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cross_mob_send_refused_for_its_sender_says_nothing_of_the_remote_member() {
+    let sender_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let receiver_state = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let mut sender = self_hosted_vision_workers(sender_state.path()).await;
+    let mut receiver = self_hosted_vision_workers(receiver_state.path()).await;
+    let (sender_mob, receiver_mob) = (sender.mob_id(), receiver.mob_id());
+    let directory = crate::contact_directory::ContactDirectory::from_toml(&format!(
+        "[mobs]\n\"{sender_mob}\" = \"inproc\"\n\"{receiver_mob}\" = \"inproc\""
+    ))
+    .unwrap();
+    sender.set_contact_directory(directory.clone());
+    receiver.set_contact_directory(directory);
+    sender.register_peer_runtime(&receiver).await;
+    // A generated alias names a durable identity's incarnation; this mob
+    // has no identity runtime to judge one, so the send refuses the sender.
+    let send = |content: ContentInput| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "meta/cross_mob/send",
+            "params": {
+                "from_member_id": "rt:ghost:1",
+                "remote_member_id": "blind-worker",
+                "remote_mob_id": receiver_mob,
+                "content": serde_json::to_value(content).unwrap(),
+            },
+        })
+        .to_string()
+    };
+
+    let with_text = crate::rpc::handle_unified_rpc_json(
+        &sender,
+        &send(ContentInput::Text("status: green".to_string())),
+        WAIT,
+        None,
+        None,
+    )
+    .await;
+    let with_image =
+        crate::rpc::handle_unified_rpc_json(&sender, &send(image_turn()), WAIT, None, None).await;
+    let refusal: serde_json::Value = serde_json::from_str(&with_text).unwrap();
+    assert!(
+        refusal["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("rt:ghost:1")),
+        "the send refuses a sender it cannot judge: {refusal:#}"
+    );
+    assert_eq!(
+        with_image, with_text,
+        "a refused sender reads the same bytes with and without an image"
+    );
+    for unified in [sender, receiver] {
+        let stopped = unified.mob_handle().stop().await;
+        unified.mob_runtime().stop_runtime_delivery();
+        stopped.unwrap();
+    }
+}
+
 /// A caller a control listener admits for `members`, and the grants that
 /// admit it.
 fn granted_caller(

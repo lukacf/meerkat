@@ -5061,7 +5061,7 @@ mod tests {
     /// have arrived.
     const READ_FILE_CALL_DELTAS: &str = concat!(
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"/tmp/a\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"notes/a.txt\\\"}\"}}]}}]}\n\n",
     );
 
     fn chat_finish_chunk(finish_reason: &str) -> String {
@@ -5130,7 +5130,7 @@ mod tests {
         (
             "call_1".to_string(),
             "read_file".to_string(),
-            serde_json::json!({"path": "/tmp/a"}),
+            serde_json::json!({"path": "notes/a.txt"}),
         )
     }
 

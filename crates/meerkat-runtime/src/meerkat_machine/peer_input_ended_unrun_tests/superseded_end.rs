@@ -337,3 +337,68 @@ async fn an_earlier_message_a_run_held_returns_ahead_of_the_later_one_and_is_not
          answers sent)"
     );
 }
+
+/// A WAITER FOR THE SUPERSEDED INPUT'S NEXT STEP IS TOLD. The earlier
+/// message ends inside the later message's accept step, which emits no
+/// lifecycle effect for it, so the driver publishes that end itself. The row
+/// counts the committed input steps the driver publishes: an accept that
+/// ends nothing, and then the accept that supersedes the earlier message,
+/// which publishes exactly one step more.
+#[tokio::test]
+async fn a_supersede_tells_the_waiters_of_an_inputs_next_step() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle) = idle_session(&machine).await;
+    let sender = PeerId::new();
+    let steps = driver_of(&machine, &session_id)
+        .await
+        .lock()
+        .await
+        .subscribe_input_transitions();
+    let published = || *steps.borrow();
+
+    let first_input = admit_with_the_key(
+        &machine,
+        &session_id,
+        &handle,
+        Kind::Message,
+        PeerCorrelationId::new(),
+        sender,
+    )
+    .await;
+    let before_plain = published();
+    let (_other_input, _waiter) = admit(
+        &machine,
+        &session_id,
+        &handle,
+        Kind::Message,
+        PeerCorrelationId::new(),
+        PeerId::new(),
+    )
+    .await;
+    let plain_accept = published() - before_plain;
+
+    let before_supersede = published();
+    admit_with_the_key(
+        &machine,
+        &session_id,
+        &handle,
+        Kind::Message,
+        PeerCorrelationId::new(),
+        sender,
+    )
+    .await;
+    let superseding_accept = published() - before_supersede;
+
+    assert_eq!(
+        (
+            stored(&machine, &session_id, &first_input).await,
+            superseding_accept,
+        ),
+        (
+            "Superseded, attempts 0, run on record false".to_string(),
+            plain_accept + 1,
+        ),
+        "(the earlier message's stored input, the input steps published by the accept that \
+         superseded it: one more than an accept that ends nothing publishes)"
+    );
+}

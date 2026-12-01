@@ -22,7 +22,10 @@ use std::time::Duration;
 use meerkat_client::{LlmClient, LlmError, LlmEvent, LlmRequest};
 use meerkat_core::Message;
 use meerkat_core::types::StopReason;
-use meerkat_meta::{UnifiedRuntime, handle_unified_rpc_json};
+use meerkat_meta::native_startup::refuse_unready_state_dir;
+use meerkat_meta::{
+    MobTerminalShutdownOutcome, StorageLayoutError, UnifiedRuntime, handle_unified_rpc_json,
+};
 use meerkat_mob::{MobDefinition, SpawnMemberSpec};
 use serde_json::{Value, json};
 
@@ -737,6 +740,68 @@ async fn teardown(runtime: UnifiedRuntime) {
     assert!(
         teardown.teardown_may_proceed(),
         "teardown must not be blocked by a member's runtime readiness: {teardown:?}"
+    );
+}
+
+/// How long a row that starts its runtime twice waits for its state
+/// directory to admit the second start. Generous: on a loaded host the row
+/// only takes longer; it does not read a slow host as a refusal.
+const RESTART_WAIT: Duration = Duration::from_secs(30);
+
+/// End the first launch of a row that starts a second runtime on the same
+/// state directory: shut it down, require that the shutdown settled its
+/// mob, drop the runtime, and wait until the probe every start runs
+/// (`refuse_unready_state_dir`) admits a second start on the directory.
+///
+/// A start refuses a directory whose `runtime.sqlite` is still under Core's
+/// execution custody once the runtime store of the launch that held it has
+/// dropped (`RuntimeInUse`). What the helper waits for is the probe's
+/// admission, once, not the release of that custody: the probe also admits
+/// while the custody is still held and a runtime store this process
+/// recorded is alive. So the second build can in principle still be
+/// refused, and the row then fails at its own build. It waits on what the
+/// probe answers, never on the time that passed.
+///
+/// A refusal of any other kind, or one that outlasts the wait, fails the
+/// row with the refusal and the first launch's shutdown report. When the
+/// probe admits, the helper prints how many times it refused first, with
+/// the last refusal, beside that report: a settled first launch whose
+/// successor was still refused is a fact about the shutdown, and a count of
+/// zero says the wait was not needed on that run.
+async fn end_launch_for_a_restart(runtime: UnifiedRuntime, state_dir: &Path) {
+    let report = runtime.shutdown().await;
+    assert!(
+        report.mob_stop.is_ok()
+            && matches!(
+                &report.mob_terminal_shutdown,
+                MobTerminalShutdownOutcome::Completed(members) if members.is_clean()
+            ),
+        "the first launch's shutdown settled its mob: {report:#?}"
+    );
+    drop(runtime);
+    let deadline = std::time::Instant::now() + RESTART_WAIT;
+    let mut refused = 0_u32;
+    let mut last_refusal = None;
+    loop {
+        match refuse_unready_state_dir(state_dir, None).await {
+            Ok(()) => break,
+            Err(refusal @ StorageLayoutError::RuntimeInUse { .. })
+                if std::time::Instant::now() < deadline =>
+            {
+                refused += 1;
+                last_refusal = Some(refusal.to_string());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(refusal) => panic!(
+                "the state directory does not admit a second launch (after {refused} refusals \
+                 that were waited on): {refusal}; the first launch's shutdown report: {report:#?}"
+            ),
+        }
+    }
+    eprintln!(
+        "end_launch_for_a_restart: the start probe refused the state directory {refused} times \
+         before it admitted a second start; last refusal: {last_refusal:?}; the first launch's \
+         shutdown report: {report:?}"
     );
 }
 
@@ -1625,7 +1690,7 @@ async fn a_start_pauses_a_stored_binding_onto_a_member_private_to_a_person() {
             json!("active"),
             "the stored binding is active before the restart: {listed:#?}"
         );
-        runtime.shutdown().await;
+        end_launch_for_a_restart(runtime, state_dir.path()).await;
         stored_binding
     };
 
@@ -1715,7 +1780,7 @@ async fn a_start_clears_the_deadline_of_a_paused_binding_onto_a_member_private_t
             before["status"]["until"].is_string(),
             "the binding is paused with a deadline before the restart: {before:#?}"
         );
-        runtime.shutdown().await;
+        end_launch_for_a_restart(runtime, state_dir.path()).await;
         stored_binding
     };
 

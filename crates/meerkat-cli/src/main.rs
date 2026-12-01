@@ -17403,8 +17403,8 @@ async fn load_cli_resumable_session(
     // wakes it.
     if let Some(binding) = stored_metadata.mob_member_binding.as_ref() {
         return Err(CliResumeLoadRefusal::MobMember {
-            member: binding.member.to_string(),
-            mob_id: binding.mob_id.to_string(),
+            member: binding.member.clone(),
+            mob_id: binding.mob_id.clone(),
         });
     }
     Ok(session)
@@ -17563,7 +17563,7 @@ async fn compose_cli_resumed_session(
     let store_path = persistence
         .store_path()
         .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| realm_store_path(&manifest, scope));
+        .unwrap_or_else(|| realm_store_path(manifest, scope));
 
     let mut factory = AgentFactory::new(store_path)
         .session_store(store.clone())
@@ -17583,7 +17583,7 @@ async fn compose_cli_resumed_session(
     if let Some(user_root) = scope.user_config_root.clone() {
         factory = factory.user_config_root(user_root);
     }
-    let factory = with_cli_confinement(factory, &config, scope, &project_root)?;
+    let factory = with_cli_confinement(factory, config, scope, &project_root)?;
     let host_launch_guard = cli_host_launch_guard(&factory);
 
     #[cfg(feature = "comms")]
@@ -17594,7 +17594,7 @@ async fn compose_cli_resumed_session(
                 || comms_overrides.requires_runtime()),
     );
     let (governed_mcp, governed_refused_mcp) = match governed_configured_mcp_servers(
-        &persistence,
+        persistence,
         scope,
         &config.tools.mcp_servers,
         factory.host_confinement(),
@@ -17628,7 +17628,7 @@ async fn compose_cli_resumed_session(
         Arc::new(ScheduleToolDispatcher::new(schedule_service)) as Arc<dyn AgentToolDispatcher>
     );
     let default_workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
-        scoped_workgraph_service(scope, &persistence),
+        scoped_workgraph_service(scope, persistence),
     )) as Arc<dyn AgentToolDispatcher>);
     let (service, resume_adapter) = build_cli_runtime_backed_service_waiting_for_mcp(
         factory,
@@ -17681,9 +17681,9 @@ async fn compose_cli_resumed_session(
         .map_err(|e| anyhow::anyhow!("runtime bindings: {e}"))?;
     #[cfg(feature = "local-authorization")]
     bind_stock_session_agent(
-        &persistence,
+        persistence,
         &resume_adapter,
-        &session_id,
+        session_id,
         governed_mcp.as_deref().unwrap_or_default(),
     )
     .await?;
@@ -17700,7 +17700,7 @@ async fn compose_cli_resumed_session(
             mcp_auth,
             Some(Arc::clone(resume_bindings.external_tool_surface())),
             mcp_stdio_profile,
-            Some(&CliMcpRouterOwner::resumed(&session_id, &stored_metadata)),
+            Some(&CliMcpRouterOwner::resumed(session_id, &stored_metadata)),
         )
         .await?
     };
@@ -17898,7 +17898,7 @@ async fn start_cli_resumed_session(
         publication_actor_witness: Some(publication_actor_witness),
         session_id: session_id.clone(),
         runtime_adapter: resume_adapter.clone(),
-        workgraph_service: Some(scoped_workgraph_service(scope, &persistence)),
+        workgraph_service: Some(scoped_workgraph_service(scope, persistence)),
         event_tx,
     });
     resume_adapter
@@ -18086,6 +18086,7 @@ async fn get_or_create_cli_persistent_surface_from_bundle_with_resume_seams(
             #[cfg(all(feature = "mob", feature = "session-store"))]
             mob_state_cache,
             run_sessions,
+            #[cfg(test)]
             resumed_sessions,
             _schedule_host: schedule_host,
         }),
@@ -18134,7 +18135,9 @@ struct CliPersistentSurfaceState {
     /// The sessions a run of this process holds live in its own
     /// composition; the schedule host delivers into those through the run.
     run_sessions: Arc<CliRunSessions>,
-    /// The stored sessions the schedule host made live for a delivery.
+    /// The stored sessions the schedule host made live for a delivery. The
+    /// schedule host holds them; this handle is the tests' read of them.
+    #[cfg(test)]
     resumed_sessions: Arc<CliHostResumedSessions>,
     _schedule_host: Option<meerkat::surface::ScheduleHostHandle>,
 }

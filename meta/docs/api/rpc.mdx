@@ -407,8 +407,9 @@ unverified source`, in the injected-context transcript role, which no
 sender's content takes: a reader of the transcript tells the host's row from
 a sender's text by that role. To the member's model the row is text before
 the content, and a sender's content can begin with the same words: the line
-a model reads is not proof of the source. The host reads neither the row's
-text nor the content as the source; the source is the event's. Every reader of the member's events gets one agent
+a model reads is not proof of the source. Nothing in the product reads that
+line, or the content, as the source: the source is the fact the host holds,
+told in the event. Every reader of the member's events gets one agent
 event, `cross_mob_report_received`, with `payload.source`: `{"kind": "mob"}`
 or `{"kind": "unknown", "cause": ...}`. The report names its source's kind,
 not its id: neither the row nor the event names the sending mob or member,
@@ -430,6 +431,9 @@ A member that is no durable identity takes an image through these two doors
 only when its model does, as for `meta/send_message`: `meta/cross_mob/send`
 refuses with `-32602` and the direct send's words, and a peer gateway's
 listener with the control error code `mob_error` and the same words.
+`meta/cross_mob/send` judges the sender first: a request it refuses for its
+sending member is answered that refusal, and nothing about the remote
+member.
 
 What six of these methods record for the Console is kept per mob too:
 `meta/interact` and `meta/send_message` reserve an interaction and record

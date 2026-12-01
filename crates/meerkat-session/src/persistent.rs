@@ -55695,7 +55695,8 @@ mod tests {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
         let runtime_store = Arc::new(InMemoryRuntimeStore::new());
-        let event_store: Arc<dyn EventStore> = Arc::new(RecordingEventStore::default());
+        let recording_event_store = Arc::new(RecordingEventStore::default());
+        let event_store: Arc<dyn EventStore> = recording_event_store.clone();
         let projection_dir = tempfile::tempdir().expect("projection tempdir");
         let service = PersistentSessionService::new(
             BackgroundWorkProbeBuilder {
@@ -55778,6 +55779,23 @@ mod tests {
             memory_blob_store(),
         )
         .expect("construct runtime authority");
+        // The first attempt cannot publish the pending terminal and fails
+        // with its retirement in progress: nothing is archived by it, and
+        // nothing is asked.
+        recording_event_store.fail_appends();
+        service
+            .archive_with_machine_protocol(
+                &id,
+                MachineSessionArchiveProtocol::from_machine(&after_restart),
+            )
+            .await
+            .expect_err("staging: the first attempt fails at the terminal's publication");
+        assert!(
+            asked_sessions(&asked).is_empty(),
+            "an attempt that archived nothing asks for no background work"
+        );
+
+        recording_event_store.allow_appends();
         let converged = service
             .archive_with_machine_protocol(
                 &id,

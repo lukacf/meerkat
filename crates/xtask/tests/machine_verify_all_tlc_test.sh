@@ -1979,7 +1979,12 @@ run_machine_verify() {
 # joins the lightest shard, or a new shard when it would take that shard
 # past about 720 s hosted. Shards of the two audits the
 # `all` lane runs concurrently with machine-verify below (the durable
-# in-turn steer audit runs as its two parts, a shard each):
+# in-turn steer audit runs as its two parts, a shard each). The readers of
+# this file take a `<name>_shard` assignment as the shard of the runner
+# `<name>_audit`, so the steer runner stands here under the name of each of
+# its two parts:
+durable_steer_safety_audit="${workspace_root}/specs/machines/meerkat_machine/durable_in_turn_steer_audit.sh"
+durable_steer_capacity_audit="${workspace_root}/specs/machines/meerkat_machine/durable_in_turn_steer_audit.sh"
 durable_steer_safety_shard="audits-ba"
 durable_steer_capacity_shard="audits-bb"
 live_context_outbox_shard="audits-d"
@@ -1987,7 +1992,18 @@ live_context_outbox_shard="audits-d"
 # steer audit (safety: the safety run and the join run of each content kind;
 # capacity: the three contributor bound runs).
 durable_steer_part() {
-  TLC_WORKERS="$2" "${durable_steer_audit}" "${DURABLE_STEER_AUDIT_MAX_STEPS:-16}" --part "$1"
+  case "$1" in
+    safety)
+      TLC_WORKERS="$2" "${durable_steer_safety_audit}" "${DURABLE_STEER_AUDIT_MAX_STEPS:-16}" --part safety
+      ;;
+    capacity)
+      TLC_WORKERS="$2" "${durable_steer_capacity_audit}" "${DURABLE_STEER_AUDIT_MAX_STEPS:-16}" --part capacity
+      ;;
+    *)
+      echo "error: unknown durable in-turn steer part '$1'" >&2
+      return 2
+      ;;
+  esac
 }
 
 # A single part runs on its own (Bazel gives each part its own executor):

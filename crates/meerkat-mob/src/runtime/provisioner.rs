@@ -89,6 +89,17 @@ pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30)
 #[cfg(test)]
 pub(super) const MEMBER_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a retirement waits for the sends of the answers the member's
+/// session owes for ended peer inputs, in the one stage that quiesces the
+/// member's runtime right before its detach, before it detaches the member
+/// and removes it from its peers' trust. A third of a retire's budget
+/// ([`MEMBER_RETIRE_TOTAL_TIMEOUT`]): 10 of 30 seconds (3 of 10 in a test
+/// build). A retirement that is taken up again waits it once, and what
+/// follows the wait keeps the rest.
+#[cfg(feature = "runtime-adapter")]
+pub(super) const MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT: Duration =
+    Duration::from_secs(MEMBER_RETIRE_TOTAL_TIMEOUT.as_secs() / 3);
+
 #[cfg(not(test))]
 pub(super) const EXPLICIT_RESUME_RETIRE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 

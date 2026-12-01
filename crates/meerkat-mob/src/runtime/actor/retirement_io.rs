@@ -324,6 +324,7 @@ enum RetirementObservation {
     LiveClosed(Result<(), MobError>),
     BeforeAdmissionQuiesced(Result<Option<Arc<dyn CoreCommsRuntime>>, MobError>),
     RuntimeQuiesced(Result<Option<Arc<dyn CoreCommsRuntime>>, MobError>),
+    RuntimeQuiescedAfterDetach(Result<Option<Arc<dyn CoreCommsRuntime>>, MobError>),
     IngressDetached(Result<(), MobError>),
     RouteObserved(Result<RetirementRouteObservation, MobError>),
     Routed {
@@ -455,8 +456,23 @@ async fn refused_member_runtime_released(
             .map_err(|error| MobError::Internal(error.to_string()))?)
 }
 
-/// Wait, in the stage that quiesces a retiring member's runtime right before
-/// its detach, until no answer the session owes for an ended peer input has
+/// Which of a retirement's quiesces of the member's runtime a stage is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetirementQuiesce {
+    /// Before the admission of a retirement that is taken up again.
+    BeforeAdmission,
+    /// Before the ingress detach: the detach and the stages before it rest
+    /// on a cancelled turn.
+    BeforeDetach,
+    /// Right after the ingress detach, when nothing more is admitted: it
+    /// ends what the member accepted between the quiesce before the detach
+    /// and the detach, and it holds the retirement's one wait for the sends
+    /// of owed answers.
+    AfterDetach,
+}
+
+/// Wait, in the quiesce that follows a retiring member's ingress detach,
+/// until no answer the session owes for an ended peer input has
 /// its send in flight, for at most the retirement's named bound for it
 /// (`MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT`, a third of a retire's budget) and
 /// never past `deadline`. Then the retirement goes on.
@@ -469,12 +485,12 @@ async fn refused_member_runtime_released(
 /// its own, so the wait has one: when it passes, the retirement goes on, and
 /// a send still in flight then may meet a peer that drops it.
 ///
-/// It is private to the retirement's stages and has one call: the quiesce
-/// before admission of a retirement that is taken up again does not wait
-/// (nothing between the two quiesces takes the wire away), and the path that
-/// ends a session, which shares the quiesce's cancels, never does.
+/// It is private to the retirement's stages and has one call, in the quiesce
+/// after the detach: the earlier quiesces do not wait (nothing between them
+/// and that one takes the wire away), and the path that ends a session,
+/// which shares the quiesce's cancels, never does.
 #[cfg(feature = "runtime-adapter")]
-async fn wait_for_owed_peer_end_answer_sends_before_detach(
+async fn wait_for_owed_peer_end_answer_sends_before_trust_removal(
     adapter: Option<&Arc<meerkat_runtime::MeerkatMachine>>,
     session: &SessionId,
     deadline: Instant,
@@ -4165,7 +4181,7 @@ impl MobActor {
                     self.finish_retirement(continuation, Err(error)).await;
                     return;
                 }
-                self.retirement_runtime_quiesce(continuation, false);
+                self.retirement_runtime_quiesce(continuation, RetirementQuiesce::BeforeDetach);
             }
             Err(error) => self.finish_retirement(continuation, Err(error)).await,
         }
@@ -4335,7 +4351,17 @@ impl MobActor {
         continuation
             .routes
             .extend(self.take_retirement_routes(&continuation.entry));
-        self.retirement_observe_route(continuation);
+        // The ingress is detached: quiesce the runtime once more, for what
+        // the member accepted between the first quiesce and the detach, and
+        // wait there for the sends of owed answers before the wire goes.
+        // A spawn that is being undone enters the stages at the detach, with
+        // no quiesce before it: its fresh disposal goes on to the route
+        // observation as it always did, with no cancel and no wait.
+        if continuation.rollback.is_some() {
+            self.retirement_observe_route(continuation);
+            return;
+        }
+        self.retirement_runtime_quiesce(continuation, RetirementQuiesce::AfterDetach);
     }
 
     /// One step of `MobHandle::retire_at_scope`. MobMachine classifies the
@@ -5056,7 +5082,7 @@ impl MobActor {
             if let Some(admission) = continuation.admission.take() {
                 admission.send_replace(true);
             }
-            self.retirement_runtime_quiesce(continuation, true);
+            self.retirement_runtime_quiesce(continuation, RetirementQuiesce::BeforeAdmission);
         } else {
             if let Err(error) = self.schedule_retained_member_live_open_cleanups() {
                 self.finish_retirement(continuation, Err(error)).await;
@@ -5086,7 +5112,7 @@ impl MobActor {
     fn retirement_runtime_quiesce(
         &mut self,
         continuation: RetirementContinuation,
-        before_admission: bool,
+        quiesce: RetirementQuiesce,
     ) {
         let session = continuation.entry.bridge_session_id().cloned();
         let member_ref = continuation.entry.member_ref.clone();
@@ -5106,12 +5132,22 @@ impl MobActor {
         let adapter = self.runtime_adapter.clone();
         #[cfg(feature = "runtime-adapter")]
         let ops = self.session_ops_adapter.clone();
+        let stage = match quiesce {
+            RetirementQuiesce::BeforeAdmission | RetirementQuiesce::BeforeDetach => {
+                "retire-runtime-quiesce"
+            }
+            RetirementQuiesce::AfterDetach => "retire-runtime-quiesce-after-detach",
+        };
         // Fence scope: self-only; quiesces the retiring member's own session turn and member
         // comms.
-        self.dispatch_retirement(continuation, "retire-runtime-quiesce", RetirementFenceScope::SelfOnly, async move {
+        self.dispatch_retirement(continuation, stage, RetirementFenceScope::SelfOnly, async move {
             let result = async {
                 if keeps_session {
-                    provisioner.stop_member_runtime_now(&member_ref, None).await?;
+                    // The kept session's runtime was stopped by the quiesce
+                    // before the detach; nothing of it is ended again.
+                    if quiesce != RetirementQuiesce::AfterDetach {
+                        provisioner.stop_member_runtime_now(&member_ref, None).await?;
+                    }
                     return Ok(None);
                 }
                 #[cfg(feature = "runtime-adapter")]
@@ -5121,22 +5157,25 @@ impl MobActor {
                     ).await.map_err(|error| {
                         super::super::provisioner::MemberSessionDisposalArc::map_runtime_retirement_error(session, error)
                     })?;
-                    // The quiesce's cancels sent what they made owed in work
-                    // the runtime owns. The stages after this quiesce detach
-                    // the member and remove it from its peers' trust: wait,
-                    // for the retirement's named bound, until none of those
-                    // sends is in flight. The quiesce before admission of a
-                    // retirement that is taken up again does not wait: the
-                    // one that follows its admission does, once.
-                    if !before_admission {
-                        wait_for_owed_peer_end_answer_sends_before_detach(
+                    // The member's ingress is detached: nothing more is
+                    // admitted, and the cancels above ended what the member
+                    // accepted between the earlier quiesce and the detach.
+                    // Every cancel of this retirement sent what it made owed
+                    // in work the runtime owns, and the detach is of the
+                    // ingress only: the member's own sends still leave. The
+                    // stages after this one remove the member from its
+                    // peers' trust: wait, for the retirement's named bound,
+                    // until none of those sends is in flight. This is the
+                    // one wait of a drive of a retirement.
+                    if quiesce == RetirementQuiesce::AfterDetach {
+                        wait_for_owed_peer_end_answer_sends_before_trust_removal(
                             adapter.as_ref(), session, deadline,
                         ).await;
                     }
                 }
                 #[cfg(not(feature = "runtime-adapter"))]
                 let _ = (session, deadline);
-                if placed {
+                if placed || quiesce == RetirementQuiesce::AfterDetach {
                     return Ok(None);
                 }
                 if let Some(comms) = provisioner.comms_runtime(&member_ref).await {
@@ -5147,10 +5186,14 @@ impl MobActor {
                 }
                 Ok(None)
             }.await;
-            if before_admission {
-                RetirementObservation::BeforeAdmissionQuiesced(result)
-            } else {
-                RetirementObservation::RuntimeQuiesced(result)
+            match quiesce {
+                RetirementQuiesce::BeforeAdmission => {
+                    RetirementObservation::BeforeAdmissionQuiesced(result)
+                }
+                RetirementQuiesce::BeforeDetach => RetirementObservation::RuntimeQuiesced(result),
+                RetirementQuiesce::AfterDetach => {
+                    RetirementObservation::RuntimeQuiescedAfterDetach(result)
+                }
             }
         });
     }
@@ -5266,6 +5309,16 @@ impl MobActor {
                             continuation.retired_comms = comms;
                             self.retirement_detach(continuation).await;
                         }
+                        Err(error) => self.finish_retirement(continuation, Err(error)).await,
+                    }
+                })
+            }
+            RetirementObservation::RuntimeQuiescedAfterDetach(result) => {
+                boxed_arm_future(move || async move {
+                    match result {
+                        // The comms the first quiesce handed on stand: this
+                        // one hands on none.
+                        Ok(_) => self.retirement_observe_route(continuation),
                         Err(error) => self.finish_retirement(continuation, Err(error)).await,
                     }
                 })

@@ -9,9 +9,9 @@
 //! (`DurableDecisionService::settle_cleanup`). Every path that ends the
 //! approved work (its watcher, a refused admission, an ended decision's
 //! notice) cleans up the same way; the watcher attempts its cleanup again
-//! until it is done, and Core's pass sweeps whatever a path left: it reads
-//! the unrevoked branch controller grants from the grant owner and the open
-//! branches from the host, and reads each one's decision.
+//! while a step cannot be taken now, and Core's pass sweeps whatever a path
+//! left: it reads the unrevoked branch controller grants from the grant
+//! owner and the open branches from the host, and reads each one's decision.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
@@ -151,6 +151,91 @@ pub(crate) enum Cleanup {
     Pending,
 }
 
+/// What one attempt at a cleanup answered, for the watcher that attempts
+/// again: whether a step that was not taken may be taken later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    /// Done: nothing is left to undo, or the fact is settled.
+    Done,
+    /// A step could not be taken now and may be taken later.
+    NotNow,
+    /// A step was refused with an answer that waiting does not change.
+    Refused,
+}
+
+impl From<Attempt> for Cleanup {
+    fn from(attempt: Attempt) -> Self {
+        match attempt {
+            Attempt::Done => Self::Done,
+            Attempt::NotNow | Attempt::Refused => Self::Pending,
+        }
+    }
+}
+
+/// Whether a grant owner's refusal of a cleanup step may clear by itself:
+/// the owner or the runtime's custody is in use for a moment, the grant
+/// log's fence is held, or work still runs under the grant. Any other
+/// refusal stands until something else changes it.
+pub(super) fn may_clear(refusal: GrantRefusal) -> bool {
+    match refusal {
+        GrantRefusal::Unavailable
+        | GrantRefusal::AdmissionFence
+        | GrantRefusal::ControllerInUse => true,
+        GrantRefusal::Denied | GrantRefusal::Duplicate => false,
+    }
+}
+
+/// Who attempts a cleanup: it decides what the line about a step left
+/// undone says, and at which level it is logged.
+#[derive(Debug, Clone, Copy)]
+enum Attempter {
+    /// A pass, a refused admission or an ended decision's notice: a step
+    /// left now is the next pass's.
+    Pass,
+    /// The approved work's watcher, which attempts again; `repeat` after
+    /// its first attempt.
+    Watcher { repeat: bool },
+}
+
+impl Attempter {
+    /// One line about the cleanup of `decision`: at warn, and at debug for
+    /// a watcher's repeats, so a cleanup its watcher keeps attempting is
+    /// reported at warn once per decision.
+    fn note(self, decision: &DecisionId, cause: &dyn std::fmt::Display, message: &str) {
+        if matches!(self, Self::Watcher { repeat: true }) {
+            tracing::debug!(decision = %decision, cause = %cause, "{message}");
+        } else {
+            tracing::warn!(decision = %decision, cause = %cause, "{message}");
+        }
+    }
+
+    /// A step that was not taken (`now`), and who takes it next: the next
+    /// pass (`by_pass`), or the watcher's next attempt when the answer may
+    /// clear (`again`).
+    fn left(
+        self,
+        decision: &DecisionId,
+        cause: &dyn std::fmt::Display,
+        now: &str,
+        by_pass: &str,
+        again: bool,
+    ) -> Attempt {
+        let next = match self {
+            Self::Pass => by_pass,
+            Self::Watcher { .. } if again => {
+                "attempted again by the watcher; the host's pass is the backstop"
+            }
+            Self::Watcher { .. } => "not attempted again by the watcher; left to the host's pass",
+        };
+        self.note(decision, cause, &format!("{now}; {next}"));
+        if again {
+            Attempt::NotNow
+        } else {
+            Attempt::Refused
+        }
+    }
+}
+
 /// The pause before a watcher makes its second attempt at a cleanup.
 const CLEANUP_RETRY_FIRST: Duration = Duration::from_millis(10);
 /// The longest pause between two attempts of a watcher at a cleanup.
@@ -162,9 +247,13 @@ const CLEANUP_RETRY_MAX: Duration = Duration::from_secs(30);
 pub(crate) enum WatchedCleanup {
     /// The cleanup is done.
     Done,
-    /// The runtime's custody or the composition is gone: the runtime the
-    /// branch ran in has ended, with the cleanup left to the next runtime's
-    /// pass.
+    /// A step was refused with an answer that waiting does not change: the
+    /// cleanup is left to the host's pass, as every cleanup a watcher's one
+    /// attempt left was before the watcher attempted again.
+    LeftToThePass,
+    /// The runtime's custody object or the composition is dropped: the
+    /// runtime the branch ran in is gone, with the cleanup left to the next
+    /// runtime's pass.
     RuntimeEnded,
 }
 
@@ -199,22 +288,29 @@ impl ApprovalGrants {
     /// step that cannot be taken now is logged and left to the next pass,
     /// which finds the unrevoked controller grant or the open branch again.
     pub(crate) async fn undo(&self, decision: &DecisionId) -> Cleanup {
+        self.undo_as(decision, Attempter::Pass).await.into()
+    }
+
+    /// [`Self::undo`], made by `by`, answering whether a step that was not
+    /// taken may be taken later.
+    async fn undo_as(&self, decision: &DecisionId, by: Attempter) -> Attempt {
         let inner = &self.0;
         match inner.branches.retire(decision).await {
             Ok(()) => {}
-            Err(ApprovalBranchError::Refused(reason)) => tracing::warn!(
-                decision = %decision,
-                %reason,
+            Err(ApprovalBranchError::Refused(reason)) => by.note(
+                decision,
+                &reason,
                 "the host refused to retire the approval branch; its controller grant is \
-                 revoked all the same"
+                 revoked all the same",
             ),
             Err(error) => {
-                tracing::warn!(
-                    decision = %decision,
-                    %error,
-                    "the approval branch cannot be retired now; the next pass retires it"
+                return by.left(
+                    decision,
+                    &error,
+                    "the approval branch cannot be retired now",
+                    "the next pass retires it",
+                    true,
                 );
-                return Cleanup::Pending;
             }
         }
         let Some(id) = branch_controller_grant_id(decision) else {
@@ -222,33 +318,35 @@ impl ApprovalGrants {
                 decision = %decision,
                 "the decision derives no branch controller grant id"
             );
-            return Cleanup::Pending;
+            return Attempt::NotNow;
         };
         let reference = match inner.grants.unrevoked_grants(|candidate| *candidate == id) {
             Ok(mut unrevoked) => match unrevoked.pop() {
                 Some(reference) => reference,
                 // Never issued, or revoked already.
-                None => return Cleanup::Done,
+                None => return Attempt::Done,
             },
             Err(refusal) => {
-                tracing::warn!(
-                    decision = %decision,
-                    %refusal,
+                return by.left(
+                    decision,
+                    &refusal,
                     "the grant owner cannot say now whether the branch controller grant is \
-                     revoked; the next pass revokes it"
+                     revoked",
+                    "the next pass revokes it",
+                    may_clear(refusal),
                 );
-                return Cleanup::Pending;
             }
         };
         let issuer = match inner.grants.retained_grant(&reference) {
             Ok(retained) => retained.issuer,
             Err(refusal) => {
-                tracing::warn!(
-                    decision = %decision,
-                    %refusal,
-                    "the branch controller grant cannot be read now; the next pass revokes it"
+                return by.left(
+                    decision,
+                    &refusal,
+                    "the branch controller grant cannot be read now",
+                    "the next pass revokes it",
+                    may_clear(refusal),
                 );
-                return Cleanup::Pending;
             }
         };
         let Some(custody) = inner.controller_custody.upgrade() else {
@@ -256,18 +354,17 @@ impl ApprovalGrants {
                 decision = %decision,
                 "the runtime's custody is gone; the next pass revokes the branch controller grant"
             );
-            return Cleanup::Pending;
+            return Attempt::NotNow;
         };
         match custody.revoke_controller(&inner.grants, &issuer, &reference) {
-            Ok(()) => Cleanup::Done,
-            Err(refusal) => {
-                tracing::warn!(
-                    decision = %decision,
-                    %refusal,
-                    "the branch controller grant cannot be revoked now; the next pass revokes it"
-                );
-                Cleanup::Pending
-            }
+            Ok(()) => Attempt::Done,
+            Err(refusal) => by.left(
+                decision,
+                &refusal,
+                "the branch controller grant cannot be revoked now",
+                "the next pass revokes it",
+                may_clear(refusal),
+            ),
         }
     }
 
@@ -275,23 +372,36 @@ impl ApprovalGrants {
     /// settle the decision's cleanup fact. A decision that owes none (its
     /// execution never opened one) is done once both steps are.
     pub(crate) async fn clean_up(&self, decision: &DecisionId) -> Cleanup {
-        if self.undo(decision).await == Cleanup::Pending {
-            return Cleanup::Pending;
+        self.clean_up_as(decision, Attempter::Pass).await.into()
+    }
+
+    /// [`Self::clean_up`], made by `by`, answering whether a step that was
+    /// not taken may be taken later. A decision that cannot be read, or is
+    /// not found, when its cleanup fact is settled stays so however often
+    /// it is asked.
+    async fn clean_up_as(&self, decision: &DecisionId, by: Attempter) -> Attempt {
+        match self.undo_as(decision, by).await {
+            Attempt::Done => {}
+            left => return left,
         }
         match self.0.decisions.settle_cleanup(decision) {
             Ok(_)
             | Err(DecisionError::Refused {
                 refusal: DecisionRefusal::NotOwed,
                 ..
-            }) => Cleanup::Done,
+            }) => Attempt::Done,
             Err(error) => {
-                tracing::warn!(
-                    decision = %decision,
-                    %error,
-                    "the cleanup fact cannot be settled now; it settles when the decision \
-                     is next cleaned up"
+                let again = !matches!(
+                    error,
+                    DecisionError::Unreadable { .. } | DecisionError::NotFound(_)
                 );
-                Cleanup::Pending
+                by.left(
+                    decision,
+                    &error,
+                    "the cleanup fact cannot be settled now",
+                    "it settles when the decision is next cleaned up",
+                    again,
+                )
             }
         }
     }
@@ -489,34 +599,52 @@ impl ApprovalGrants {
     }
 
     /// The watcher's cleanup of `decision`, attempted until it is done: one
-    /// attempt does not discharge it. While an attempt answers
-    /// [`Cleanup::Pending`] (a step could not be taken now: the grant
-    /// owner's state or the runtime's custody was held for a moment, or work
-    /// still runs under the branch's controller grant), it is made again
-    /// after a pause, which doubles from [`CLEANUP_RETRY_FIRST`] up to
-    /// [`CLEANUP_RETRY_MAX`]. Nothing is held across a pause, the
-    /// composition included. Every step of the cleanup is idempotent, so a
-    /// pass that cleans the decision up first makes the next attempt answer
-    /// done; the pass stays the backstop for a process that stopped. The
-    /// attempts end without the cleanup only when the runtime's custody or
-    /// this composition is gone: the runtime the branch ran in has ended,
-    /// and the next runtime's pass sweeps what is left.
+    /// attempt does not discharge it. While an attempt answers that a step
+    /// could not be taken now (the grant owner's state or the runtime's
+    /// custody was held for a moment, the grant log's fence is held, work
+    /// still runs under the branch's controller grant, the host cannot
+    /// retire the branch now, the cleanup fact cannot be written now), it
+    /// is made again after a pause, which doubles from
+    /// [`CLEANUP_RETRY_FIRST`] up to [`CLEANUP_RETRY_MAX`]: one attempt at
+    /// most every 30 s for as long as the runtime's custody lives. Nothing
+    /// is held across a pause, the composition included. Every step of the
+    /// cleanup is idempotent, so a pass that cleans the decision up first
+    /// makes the next attempt answer done; the pass stays the backstop.
+    ///
+    /// The attempts end without the cleanup in two cases, and the cleanup
+    /// is then the host's pass's, as before the watcher attempted again.
+    /// A step was refused with an answer that waiting does not change (the
+    /// grant owner refuses the revocation, or the read of the grant, for
+    /// another reason than the ones above, [`may_clear`]; the decision
+    /// cannot be read, or is not found, when its cleanup fact is settled).
+    /// Or the runtime's custody object, or this composition, is dropped:
+    /// that is how the end of the runtime the branch ran in is read, so a
+    /// runtime that is shut down while its custody object is still held is
+    /// attempted until that object goes.
+    ///
+    /// A step left undone is logged at warn by the first attempt and at
+    /// debug by the later ones.
     pub(super) async fn clean_up_until_done(
         composition: Weak<super::Inner>,
         decision: &DecisionId,
     ) -> WatchedCleanup {
         let mut pause = CLEANUP_RETRY_FIRST;
+        let mut repeat = false;
         loop {
             let Some(inner) = composition.upgrade() else {
                 return WatchedCleanup::RuntimeEnded;
             };
             let watcher = Self(inner);
-            let end = if watcher.clean_up(decision).await == Cleanup::Done {
-                Some(WatchedCleanup::Done)
-            } else if watcher.0.controller_custody.upgrade().is_none() {
-                Some(WatchedCleanup::RuntimeEnded)
-            } else {
-                None
+            let attempt = watcher
+                .clean_up_as(decision, Attempter::Watcher { repeat })
+                .await;
+            let end = match attempt {
+                Attempt::Done => Some(WatchedCleanup::Done),
+                Attempt::Refused => Some(WatchedCleanup::LeftToThePass),
+                Attempt::NotNow if watcher.0.controller_custody.upgrade().is_none() => {
+                    Some(WatchedCleanup::RuntimeEnded)
+                }
+                Attempt::NotNow => None,
             };
             if let Some(end) = end {
                 if let Ok(mut watched) = watcher.0.watched.lock() {
@@ -527,6 +655,7 @@ impl ApprovalGrants {
             drop(watcher);
             crate::tokio::time::sleep(pause).await;
             pause = pause.saturating_mul(2).min(CLEANUP_RETRY_MAX);
+            repeat = true;
         }
     }
 

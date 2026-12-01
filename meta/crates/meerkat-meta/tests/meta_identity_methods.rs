@@ -10393,9 +10393,13 @@ async fn a_refused_archive_leaves_the_agent_managing_its_mob_after_a_turn_and_a_
 ///   answer adds what the list does not cover and that an operator must
 ///   resolve it.
 ///
-/// The host is given the names. An agent that asks is given how many mobs
-/// there are of each cause, and no mob's id anywhere in its answer. Nothing
-/// is written.
+/// The host is given the names, each with its cause. An agent that asks is
+/// told nothing of the mob that could not be read: not that there is one,
+/// not how many, not why, and no mob's id anywhere in its answer. The agent
+/// that owns nothing reads that the request did not pass and that an
+/// operator must act; the agent that owns a mob reads the answer it reads
+/// when every mob was read, which always says that its count may be
+/// incomplete. Nothing is written.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_archive_while_a_mobs_store_cannot_be_read_is_refused_and_says_what_was_not_read() {
     const BYSTANDER: &str = "bystander-a";
@@ -10451,18 +10455,14 @@ async fn an_archive_while_a_mobs_store_cannot_be_read_is_refused_and_says_what_w
     let host = ChangeRequester::host("ops");
     let agent = ChangeRequester::agent_recorded(MAKER);
     let named = format!("the mob `{child}` (its store is quarantined: store_unreadable)");
-    let counted = "1 mob whose store is quarantined (store_unreadable)";
-    let not_known = |unread: &str| {
+    let not_known = |next: &str| {
         json!({
             "kind": "admission_unsettled",
             "correlation": "owned_mobs",
             "retryable": false,
             "detail": format!(
                 "The mobs the agent owns could not all be read or reached, so the agent was \
-                 not archived or removed: nothing was changed. In the way: {unread}. An \
-                 operator must resolve the stores whose quarantine is other than \
-                 store_unavailable and the stores this build does not read before the \
-                 request can pass: asking it again does not help until then."
+                 not archived or removed: nothing was changed. {next}"
             ),
         })
     };
@@ -10478,14 +10478,34 @@ async fn an_archive_while_a_mobs_store_cannot_be_read_is_refused_and_says_what_w
                  Nothing was changed. {incomplete}"
             ),
         });
-        if let Some(mob) = mobs {
-            data["mobs"] = json!([mob]);
+        match mobs {
+            Some(mob) => data["mobs"] = json!([mob]),
+            // A caller that is not given the list is told, every time, that
+            // the count may be incomplete.
+            None => data["may_be_incomplete"] = json!(true),
         }
         data
     };
     let asks = [
-        (BYSTANDER, &host, "host", not_known(&named)),
-        (BYSTANDER, &agent, "agent", not_known(counted)),
+        (
+            BYSTANDER,
+            &host,
+            "host",
+            not_known(&format!(
+                "In the way: {named}. An operator must resolve the stores whose quarantine \
+                 is other than store_unavailable and the stores this build does not read \
+                 before the request can pass: asking it again does not help until then."
+            )),
+        ),
+        (
+            BYSTANDER,
+            &agent,
+            "agent",
+            not_known(
+                "An operator must act before the request can pass: asking it again does not \
+                 help until then.",
+            ),
+        ),
         (
             OWNER,
             &host,
@@ -10506,12 +10526,8 @@ async fn an_archive_while_a_mobs_store_cannot_be_read_is_refused_and_says_what_w
             "agent",
             owns(
                 None,
-                &format!(
-                    "The count does not cover 1 other mob that could not be read or \
-                     reached: {counted}. An operator must resolve the stores whose quarantine \
-                     is other than store_unavailable and the stores this build does not read \
-                     before the request can pass."
-                ),
+                "The count may be incomplete: this answer does not say whether other mobs \
+                 could not be read or reached.",
             ),
         ),
     ];
@@ -10540,6 +10556,10 @@ async fn an_archive_while_a_mobs_store_cannot_be_read_is_refused_and_says_what_w
             assert!(
                 !written.contains(&child) && !written.contains(&kept),
                 "an agent's answer names no mob: {written}"
+            );
+            assert!(
+                !written.contains("quarantine") && !written.contains("store_unreadable"),
+                "an agent's answer holds no cause of a mob that could not be read: {written}"
             );
         }
         assert_eq!(
@@ -10633,7 +10653,8 @@ actions = ["agent.identity.create", "agent.view", "agent.identity.manage", "agen
         "the sentence names no mob: {detail}"
     );
 
-    // A person who may change the agent: how many, and no list.
+    // A person who may change the agent: how many, no list, and the word
+    // that goes with every count given without its list.
     let answer = archive(ANN, "ann-1").await;
     let mut data = answer["error"]["data"].clone();
     if let Some(data) = data.as_object_mut() {
@@ -10642,7 +10663,8 @@ actions = ["agent.identity.create", "agent.view", "agent.identity.manage", "agen
     assert_eq!(answer["error"]["code"], json!(REFUSED), "{answer:#}");
     assert_eq!(
         data,
-        json!({"kind": "owns_mobs", "count": 1, "field": "name", "retryable": false}),
+        json!({"kind": "owns_mobs", "count": 1, "may_be_incomplete": true, "field": "name",
+               "retryable": false}),
         "{answer:#}"
     );
 
@@ -11113,7 +11135,8 @@ actions = ["agent.identity.create", "agent.view", "agent.identity.manage", "agen
     };
     let listed = json!({"kind": "owns_mobs", "count": 1, "mobs": [child], "field": "name",
                         "retryable": false});
-    let counted = json!({"kind": "owns_mobs", "count": 1, "field": "name", "retryable": false});
+    let counted = json!({"kind": "owns_mobs", "count": 1, "may_be_incomplete": true,
+                         "field": "name", "retryable": false});
     assert_eq!(
         ask(ROOT, "meta/identity/remove", "root-2").await,
         listed,

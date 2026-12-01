@@ -4171,7 +4171,7 @@ mod one_occurrence_per_due_time_tests {
 
         // One new occurrence for a due time the revision does not hold is
         // written as before.
-        store
+        let _written = store
             .commit_occurrence_write(planned(ordinal, later_due_utc))
             .await
             .expect("a first occurrence for a due time is written");

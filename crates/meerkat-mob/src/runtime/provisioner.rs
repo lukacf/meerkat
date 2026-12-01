@@ -464,6 +464,28 @@ pub(crate) enum RuntimeRevivalIntent {
     ColdRestore,
 }
 
+/// Whether the member's session is built with the accept of its comms
+/// listeners held: a cold restore (a boot resume or a wake) builds the
+/// session first and restores the trust rows of the edges MobMachine holds
+/// afterwards, at its topology step, which releases the listeners
+/// (`CommsRuntime::release_held_listeners`). An envelope a wired peer in
+/// another process sends in between then waits in the listener's queue
+/// instead of being judged against an empty trust store.
+///
+/// Every provision states it on the bindings it builds from, so a request a
+/// failed build left behind is never taken by a build that does not ask.
+#[cfg(feature = "runtime-adapter")]
+fn hold_restored_member_listeners(
+    bindings: &meerkat_core::SessionRuntimeBindings,
+    intent: RuntimeRevivalIntent,
+) {
+    if intent == RuntimeRevivalIntent::ColdRestore {
+        bindings.request_peer_listener_hold();
+    } else {
+        let _ = bindings.take_peer_listener_hold_request();
+    }
+}
+
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProvisionSessionOrigin {
@@ -14649,6 +14671,7 @@ impl SessionBackend {
                 let bindings = prepared.bindings_clone();
                 let ops_registry = Arc::clone(bindings.ops_lifecycle());
                 if let Some(ref mut build) = req.create_session.build {
+                    hold_restored_member_listeners(&bindings, req.runtime_revival_intent);
                     build.runtime_build_mode =
                         meerkat_core::runtime_epoch::RuntimeBuildMode::SessionOwned(bindings);
                 }
@@ -14734,6 +14757,7 @@ impl SessionBackend {
                         requested_materialization.authorize_revival(resume_route, authorization)?;
                 }
                 if let Some(ref mut build) = req.create_session.build {
+                    hold_restored_member_listeners(&bindings, req.runtime_revival_intent);
                     build.runtime_build_mode =
                         meerkat_core::runtime_epoch::RuntimeBuildMode::SessionOwned(bindings);
                 }

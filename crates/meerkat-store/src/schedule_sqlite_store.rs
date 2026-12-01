@@ -3965,7 +3965,8 @@ mod tests {
 /// occurrence for one due time. The in-memory store has the same two first
 /// rows in its own crate; the third is this store's: a file written before
 /// the rule. The fourth is the planner's side on this store: a refill the
-/// rule refused plans again from what the store holds.
+/// rule refused plans again from what the store holds. The fifth is what
+/// this store answers a refill that another writer overtook.
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod one_occurrence_per_due_time_tests {
@@ -4440,6 +4441,84 @@ mod one_occurrence_per_due_time_tests {
         assert_eq!(
             occurrences[1].occurrence_id, held_id,
             "the held due time keeps the occurrence it had"
+        );
+    }
+
+    /// What a refill that another writer overtook gets from this store.
+    /// Another writer's commit moved the schedule's planning cursor; a
+    /// refill planned from the schedule as it was before carries a schedule
+    /// write whose precondition no longer holds, and an occurrence for a
+    /// due time the other writer planned. This store answers the failed
+    /// precondition as `ScheduleStoreError::Internal`, where the in-memory
+    /// store answers `Concurrency`. A refill reads only `Concurrency` as a
+    /// refusal to plan again from the store, so on this store an overtaken
+    /// refill is not planned again: its caller gets this error, nothing of
+    /// it is written, and the next refill starts from a fresh read. Of the
+    /// refusals, only the rule of one occurrence per due time reaches a
+    /// refill's second plan here.
+    #[tokio::test]
+    async fn a_refill_planned_from_an_overtaken_schedule_gets_this_stores_answer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = open(&dir.path().join("schedule.sqlite3"));
+        let service = ScheduleService::new(Arc::clone(&store));
+        let start_at_utc = whole_milliseconds(Utc::now() + chrono::Duration::hours(1));
+        let created = service
+            .create(CreateScheduleRequest {
+                planning_horizon_occurrences: Some(2),
+                ..hourly(start_at_utc)
+            })
+            .await
+            .expect("create the schedule");
+        let (overtaken, _) = held(&store, &created.schedule_id).await;
+
+        // The other writer's commit of the schedule: a wider horizon, planned.
+        let winner = service
+            .update(
+                &created.schedule_id,
+                UpdateScheduleRequest {
+                    planning_horizon_occurrences: Some(3),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("the winner's write");
+        assert_eq!(
+            winner.revision, overtaken.revision,
+            "a planning change is no revision"
+        );
+        assert_ne!(winner.planning_cursor_utc, overtaken.planning_cursor_utc);
+        let before = held(&store, &created.schedule_id).await;
+
+        let stale_due_utc = start_at_utc + chrono::Duration::hours(2);
+        let window = Schedule::apply(
+            Some(overtaken.clone()),
+            ScheduleLifecycleInput::RecordPlanningWindow {
+                planning_cursor_utc: stale_due_utc,
+                next_occurrence_ordinal: overtaken.next_occurrence_ordinal.next(),
+            },
+        )
+        .expect("a planning window on the overtaken schedule");
+        let occurrence = Occurrence::planned_write_from_schedule(
+            &overtaken,
+            overtaken.next_occurrence_ordinal,
+            stale_due_utc,
+        )
+        .expect("a planned occurrence");
+        let answer = store
+            .commit_schedule_refill(window.into_authorized_write(), vec![occurrence], None)
+            .await;
+        assert!(
+            matches!(
+                &answer,
+                Err(ScheduleStoreError::Internal(detail))
+                    if detail.contains("schedule write precondition")
+            ),
+            "this store answers an overtaken schedule write as an internal error: {answer:?}"
+        );
+        assert_eq!(
+            held(&store, &created.schedule_id).await,
+            before,
+            "nothing of the overtaken refill is written"
         );
     }
 }

@@ -775,11 +775,18 @@ impl ScheduleService {
     }
 
     /// Plan and write the schedule's next occurrences. A first batch the
-    /// store refuses as a failed precondition
-    /// ([`ScheduleStoreError::Concurrency`]) is planned once more from what
-    /// the store holds: the schedule, its pending occurrences, and the
-    /// revision's occurrences of every phase that are due from the walk's
-    /// start on. A refusal of that second batch is the call's error.
+    /// store refuses with [`ScheduleStoreError::Concurrency`] is planned
+    /// once more from what the store holds: the schedule, its pending
+    /// occurrences, and the revision's occurrences of every phase that are
+    /// due from the walk's start on. A refusal of that second batch is the
+    /// call's error.
+    ///
+    /// Which refusals arrive as `Concurrency` is the store's. Both stores of
+    /// this repository answer their rule of one occurrence per due time
+    /// that way. A write precondition that no longer holds (another writer
+    /// changed the schedule first) is `Concurrency` from the in-memory
+    /// store and an internal error from the SQLite store, which is this
+    /// call's error with no second plan.
     pub async fn refill_horizon(
         &self,
         schedule_id: &ScheduleId,
@@ -805,14 +812,16 @@ impl ScheduleService {
     /// Refill one store-selected durable candidate without re-reading its
     /// schedule, store clock, or Pending set through separate connections.
     ///
-    /// That holds for the first plan. When the store refuses its batch as a
-    /// failed precondition, the candidate no longer describes the store
-    /// (another writer changed the schedule, or the revision holds a due
-    /// time the candidate's pending occurrences do not show), and the
-    /// refill reads the store once and plans once more
+    /// That holds for the first plan. When the store refuses its batch with
+    /// [`ScheduleStoreError::Concurrency`], the candidate no longer
+    /// describes the store (the revision holds a due time the candidate's
+    /// pending occurrences do not show, or, on a store that answers a
+    /// failed write precondition that way, another writer changed the
+    /// schedule), and the refill reads the store once and plans once more
     /// ([`Self::plan_refill_from_store`]). A refusal of that second batch is
     /// the call's error: the driver reports it as the schedule's refill
-    /// fault and the next tick starts from a fresh candidate.
+    /// fault and the next tick starts from a fresh candidate. See
+    /// [`Self::refill_horizon`] for which refusals each store answers so.
     pub(crate) async fn refill_candidate(
         &self,
         candidate: ScheduleRefillCandidate,
@@ -848,9 +857,10 @@ impl ScheduleService {
             .await?;
         // With nothing to plan, the refill deadline is recorded against the
         // candidate's own deadline only where nobody wrote the schedule
-        // since the candidate was read. A writer of the schedule set the
-        // deadline in its own commit, and the candidate's is no longer the
-        // store's.
+        // since the candidate was read. Where another writer did, nothing
+        // is recorded here: a deadline that writer's commit set stands, and
+        // if it set none the candidate's due deadline stands, the next tick
+        // offers the schedule again and records it then, one tick later.
         if planned.schedule_mutator.is_none() && schedule == candidate.schedule {
             self.store
                 .record_refill_deadline_if_current(
@@ -891,10 +901,12 @@ impl ScheduleService {
         Ok(occurrences)
     }
 
-    /// Whether the store refused a refill's commit as a failed precondition
-    /// ([`ScheduleStoreError::Concurrency`]): the schedule write's own
-    /// precondition, an occurrence write's, or the store's rule of one
-    /// occurrence per due time. Any other error is not a refusal.
+    /// Whether the store answered a refill's commit with
+    /// [`ScheduleStoreError::Concurrency`]: the store's rule of one
+    /// occurrence per due time on both stores of this repository, and on the
+    /// in-memory store also a write precondition that no longer holds. Any
+    /// other error is not a refusal to plan again from: the SQLite store's
+    /// answer to a failed write precondition, an internal error, among them.
     fn refused_by_the_store(refill: &Result<Vec<Occurrence>, ScheduleDomainError>) -> bool {
         matches!(
             refill,

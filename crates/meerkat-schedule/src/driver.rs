@@ -3998,15 +3998,20 @@ mod tests {
         );
     }
 
-    /// Two hosts on one store, and one loses a refill race. A tick reads its
-    /// refill candidates first and plans from that read. Here another host
-    /// refills the schedule and delivers the new due time between this
-    /// host's read and its refill. This host's plan is then the due time the
-    /// other host already planned: the store refuses it, and the refill
-    /// plans from the store, after the other host's planning cursor, in the
-    /// same call. It is no refill fault.
+    /// A refill that another writer overtook, on the in-memory store. A
+    /// tick reads its refill candidates first and plans from that read.
+    /// Here another service on the same store refills the schedule and its
+    /// new due time is delivered between this one's read and its refill.
+    /// This one's plan is then the due time the other already planned, with
+    /// a schedule write whose precondition no longer holds. The in-memory
+    /// store answers that as `Concurrency`, and the refill plans from the
+    /// store, after the other's planning cursor, in the same call: no
+    /// refill fault. This is the in-memory store's answer only: the SQLite
+    /// store answers a failed write precondition as an internal error (its
+    /// own row in `meerkat-store`), and there an overtaken refill is not
+    /// planned again.
     #[tokio::test]
-    async fn a_refused_refill_after_a_lost_race_plans_from_the_winners_cursor() {
+    async fn a_refused_refill_overtaken_on_the_memory_store_plans_from_the_winners_cursor() {
         let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::default());
         let winner = ScheduleService::new(store.clone());
         let loser = ScheduleService::new(store.clone());
@@ -4020,7 +4025,7 @@ mod tests {
         let tick = winners_driver.tick_once().await.expect("first tick");
         assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
 
-        // This host's tick reads its candidates: the schedule owes a refill.
+        // The overtaken side reads its candidates: the schedule owes a refill.
         let read = store
             .read_due_refill_candidates(8)
             .await
@@ -4032,7 +4037,7 @@ mod tests {
             .expect("the schedule owes a refill");
         assert!(candidate.pending_occurrences.is_empty());
 
-        // The other host refills first, and its due time fires.
+        // The other service refills first, and its due time fires.
         let won = winner
             .refill_horizon(&schedule_id)
             .await
@@ -4048,11 +4053,11 @@ mod tests {
             .planning_cursor_utc;
         assert_eq!(winners_cursor, Some(won[0].due_at_utc));
 
-        // This host refills from what it read before.
+        // The overtaken side refills from what it read before.
         let planned = loser
             .refill_candidate(candidate, read.store_now_utc)
             .await
-            .expect("losing the race is no refill fault");
+            .expect("an overtaken refill is no refill fault on this store");
         let planned_due_times: Vec<_> = planned
             .iter()
             .map(|occurrence| occurrence.due_at_utc)

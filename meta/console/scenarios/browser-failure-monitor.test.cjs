@@ -2,7 +2,7 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { EventEmitter } = require("node:events");
-const { browserFailureMonitor, navigation, untilLastInitializingStart } = require("./browser-failure-monitor.cjs");
+const { browserFailureMonitor, navigation, replacedDocumentRequests, untilLastInitializingStart } = require("./browser-failure-monitor.cjs");
 
 const origin = "http://fixture.test:8080";
 function setup(options = {}) {
@@ -977,4 +977,46 @@ test("a borrowed wait whose last start never comes fails by name, and stops list
     s.start(capabilities); finish(s, capabilities);
   }), /initial host: the console's last initializing start was not seen: missing the answer to its experience read for every mob/);
   assert.equal(s.context.listenerCount("requestfailed"), 1, "only the page's own monitor still listens");
+});
+
+// A scenario that judges its failed requests itself and reloads its page:
+// the reload cancels the requests of the document it replaces, and only
+// those are the reload's own (`replacedDocumentRequests`), by request, not
+// by URL.
+function reloadedPage() {
+  const page = new EventEmitter();
+  const frame = {};
+  page.mainFrame = () => frame;
+  const request = () => ({ url: () => `${origin}/console/experience?mobs=*` });
+  const start = item => { page.emit("request", item); return item; };
+  return { page, frame, request, start, documents: replacedDocumentRequests(page) };
+}
+
+test("a reload's own cancellations are the requests in flight when it begins and those begun before the frame navigates", () => {
+  const s = reloadedPage();
+  const finished = s.start(s.request()), failed = s.start(s.request()), inFlight = s.start(s.request());
+  s.page.emit("requestfinished", finished);
+  s.page.emit("requestfailed", failed);
+  assert.equal(s.documents.ofReplacedDocument(inFlight), false, "no reload has begun");
+  s.documents.reloading();
+  // The old document is still running until the frame navigates.
+  const late = s.start(s.request());
+  s.page.emit("framenavigated", {});
+  assert.equal(s.documents.ofReplacedDocument(late), true, "another frame's navigation is not this document's end");
+  const last = s.start(s.request());
+  s.page.emit("framenavigated", s.frame);
+  const fresh = s.start(s.request());
+  assert.deepEqual([finished, failed, inFlight, late, last, fresh].map(item => s.documents.ofReplacedDocument(item)),
+    [false, false, true, true, true, false]);
+});
+
+test("each reload replaces one document: a request of the document before it is no longer its own", () => {
+  const s = reloadedPage();
+  const first = s.start(s.request());
+  s.documents.reloading(); s.page.emit("framenavigated", s.frame);
+  const second = s.start(s.request());
+  assert.deepEqual([first, second].map(item => s.documents.ofReplacedDocument(item)), [true, false]);
+  s.page.emit("requestfailed", first);
+  s.documents.reloading(); s.page.emit("framenavigated", s.frame);
+  assert.deepEqual([first, second].map(item => s.documents.ofReplacedDocument(item)), [false, true]);
 });

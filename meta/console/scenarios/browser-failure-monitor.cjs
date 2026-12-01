@@ -409,4 +409,27 @@ async function untilLastInitializingStart(page, { origin, reason, initialization
   } finally { lifecycle.stop(); }
 }
 
-module.exports = { browserFailureMonitor, navigation, untilLastInitializingStart };
+// For a scenario that judges its failed requests itself and reloads its
+// page: the reload cancels the requests of the document it replaces, the
+// ones in flight when the reload begins and the ones that document still
+// begins before the frame navigates. Those are the reload's own, by request
+// and not by URL: a request of the new document never is, and neither is
+// one that had ended before the reload. The scenario calls `reloading()`
+// when its reload begins and asks `ofReplacedDocument(request)` of a failed
+// request while the reload's allowance is open. Each reload replaces one
+// document.
+function replacedDocumentRequests(page) {
+  const inFlight = new Set();
+  let replaced = new Set(), collecting = false;
+  const ended = request => inFlight.delete(request);
+  page.on("request", request => { inFlight.add(request); if (collecting) replaced.add(request); });
+  page.on("requestfinished", ended);
+  page.on("requestfailed", ended);
+  page.on("framenavigated", frame => { if (frame === page.mainFrame()) collecting = false; });
+  return {
+    reloading() { replaced = new Set(inFlight); collecting = true; },
+    ofReplacedDocument: request => replaced.has(request),
+  };
+}
+
+module.exports = { browserFailureMonitor, navigation, replacedDocumentRequests, untilLastInitializingStart };

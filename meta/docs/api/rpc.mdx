@@ -1180,7 +1180,10 @@ facts enters no actor queue, reads no session and wakes no member.
   holds none for this member yet; both facts are then as fresh as that last
   read. A member that is seated and not running needs no such read: it reads
   `observed`, with no work in flight and `healthy`. `admission_parked` is
-  read as the request is answered.
+  read as the request is answered. Each row is its own reading, taken after
+  the members are listed: a member retired between the listing and its row
+  still has a row, and in that narrow window its work in flight and health
+  read `not_observed` with `never_observed`.
 - `in_flight_work` is the count `meta/member_status` reports as
   `progress.in_flight_work`: the member's open run, its pending tool calls
   and its pending operations. `health` is `healthy`, `degraded`, `wedged` or

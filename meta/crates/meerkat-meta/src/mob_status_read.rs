@@ -11,6 +11,11 @@
 //! Reading these facts enters no actor queue, reads no session and wakes no
 //! member.
 //!
+//! Each row is its own reading, taken after the members are listed, and the
+//! answer is no snapshot of the mob at one instant: a member retired between
+//! the listing and its row still has a row, and in that narrow window its
+//! recorded facts read `not_observed`, never observed.
+//!
 //! A fact a read does not hold is said so and never read as a zero: a fact
 //! is `observed` with its value or `not_observed` with its cause. A named
 //! member the caller is shown no member under reads `hidden`, with its name

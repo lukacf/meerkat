@@ -67,7 +67,7 @@ guides give the conditional wording for Connect 0.9.14.
   already names it wherever it is mounted. Apart from this the host's
   checks are unchanged. One of them runs the other way and is not opened by any of
   this: for a dynamically admitted member the tools its class's own factory
-  supplies, recorded when the member is admitted, have to be among the
+  supplies, recorded for the member, have to be among the
   built tools; that list holds the application's tools for the class and
   none of the runtime's.
 

@@ -1100,3 +1100,248 @@ async fn a_graceful_requeue_on_a_pending_attachment_reports_the_recorded_stop() 
     );
     assert!(!adapter.contains_session(&sid).await);
 }
+
+/// A prompt offered to a persistent session while its registration drains
+/// for a graceful unregister that requeues is refused at admission as not
+/// ready: it is not accepted and then ended by the stop. The order is seeded,
+/// not timed: run 1 is held inside the executor, the requeue unregister
+/// begins and its progress is on the lifecycle row (the registration
+/// drains), and prompt 2 is offered then, before run 1 is released.
+#[tokio::test]
+async fn a_prompt_offered_while_a_requeue_unregister_drains_is_refused() {
+    use meerkat_runtime::store::{MachineLifecycleObservation, RuntimeStore};
+    use meerkat_runtime::{
+        InMemoryRuntimeStore, LogicalRuntimeId, RuntimeDriverError, SessionServiceRuntimeExt,
+        UnregisterQueuedInputs,
+    };
+
+    const BOUND: Duration = Duration::from_secs(30);
+
+    let store = Arc::new(InMemoryRuntimeStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(&store) as Arc<dyn RuntimeStore>)
+            .expect("persistent machine"),
+    );
+    let sid = CoreSessionId::new();
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(Notify::new());
+    adapter
+        .register_session_with_executor(
+            sid.clone(),
+            Box::new(GatedExecutor {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+        )
+        .await
+        .expect("register session with executor");
+    let (first_outcome, _first_completion) = adapter
+        .accept_input_with_completion(&sid, make_prompt("run 1, held in the executor"))
+        .await
+        .expect("accept prompt 1");
+    assert!(first_outcome.is_accepted());
+    wait_for_flag(&entered, "executor should enter apply").await;
+
+    // The requeue unregister begins; run 1 holds it open, and its durable
+    // progress on the lifecycle row shows the registration drains.
+    let registration = adapter
+        .current_session_registration_witness(&sid)
+        .await
+        .expect("the session is registered");
+    adapter
+        .observe_unregister_session_registration_with_queued_inputs_if_current(
+            &registration,
+            UnregisterQueuedInputs::Requeue {
+                max_age: Duration::from_secs(90),
+            },
+        )
+        .await
+        .expect("the requeue unregister begins");
+    let runtime_id = LogicalRuntimeId::for_session(&sid);
+    tokio::time::timeout(BOUND, async {
+        loop {
+            if let MachineLifecycleObservation::Decoded { record, .. } = store
+                .observe_machine_lifecycle(&runtime_id)
+                .await
+                .expect("observe the lifecycle row")
+                && record.unregister_progress().is_some()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the unregister's durable progress is on the lifecycle row");
+
+    // Prompt 2 is offered while the registration drains, before the stop
+    // classifies anything (run 1 is still inside the executor).
+    let admission = adapter
+        .accept_input_with_completion(
+            &sid,
+            make_prompt("prompt 2, offered while the registration drains"),
+        )
+        .await;
+    assert!(
+        matches!(admission, Err(RuntimeDriverError::NotReady { .. })),
+        "a prompt offered while the registration drains is refused as not ready: {:?}",
+        admission.as_ref().map(|(outcome, _)| outcome)
+    );
+    let active = adapter
+        .list_active_inputs(&sid)
+        .await
+        .expect("the draining session's active inputs");
+    assert_eq!(
+        active.len(),
+        1,
+        "the refused prompt is not among the session's inputs: only run 1's is active"
+    );
+
+    release.notify_one();
+    tokio::time::timeout(BOUND, async {
+        while adapter.contains_session(&sid).await {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the unregister completes once run 1 returns");
+}
+
+/// A prompt offered to a persistent session right after a graceful
+/// unregister that requeues returned, before anything registered the session
+/// again, is refused at admission: the session is gone, and nothing is
+/// accepted into it. What the stop kept is untouched by the refused offer:
+/// the prompt that was queued behind run 1 is on the store, queued, with its
+/// requeue mark, and its waiter was told that it stays queued across the
+/// stop. The order is seeded: the prompt queued behind run 1 is accepted
+/// while the executor holds run 1, the unregister runs to its end, and only
+/// then is prompt 2 offered.
+#[tokio::test]
+async fn a_prompt_offered_right_after_a_requeue_unregister_returned_is_refused() {
+    use meerkat_runtime::completion::CompletionWaitError;
+    use meerkat_runtime::store::RuntimeStore;
+    use meerkat_runtime::{
+        AcceptOutcome, InMemoryRuntimeStore, InputLifecycleState, RuntimeDriverError, RuntimeState,
+        SessionServiceRuntimeExt, UnregisterQueuedInputs,
+    };
+
+    const BOUND: Duration = Duration::from_secs(30);
+
+    let store = Arc::new(InMemoryRuntimeStore::new());
+    let adapter = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::clone(&store) as Arc<dyn RuntimeStore>)
+            .expect("persistent machine"),
+    );
+    let sid = CoreSessionId::new();
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(Notify::new());
+    adapter
+        .register_session_with_executor(
+            sid.clone(),
+            Box::new(GatedExecutor {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+        )
+        .await
+        .expect("register session with executor");
+    let (first_outcome, _first_completion) = adapter
+        .accept_input_with_completion(&sid, make_prompt("run 1, held in the executor"))
+        .await
+        .expect("accept prompt 1");
+    assert!(first_outcome.is_accepted());
+    wait_for_flag(&entered, "executor should enter apply").await;
+    let (kept_outcome, kept_completion) = adapter
+        .accept_input_with_completion(&sid, make_prompt("queued behind run 1, kept by the stop"))
+        .await
+        .expect("accept the prompt queued behind run 1");
+    let AcceptOutcome::Accepted {
+        input_id: kept_id, ..
+    } = kept_outcome
+    else {
+        panic!("the prompt queued behind run 1 is accepted");
+    };
+
+    // The requeue unregister, to its end.
+    let registration = adapter
+        .current_session_registration_witness(&sid)
+        .await
+        .expect("the session is registered");
+    adapter
+        .observe_unregister_session_registration_with_queued_inputs_if_current(
+            &registration,
+            UnregisterQueuedInputs::Requeue {
+                max_age: Duration::from_secs(90),
+            },
+        )
+        .await
+        .expect("the requeue unregister begins");
+    release.notify_one();
+    tokio::time::timeout(BOUND, async {
+        while adapter.contains_session(&sid).await {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the unregister completes once run 1 returns");
+
+    // What the stop kept.
+    let kept_waited = tokio::time::timeout(
+        BOUND,
+        kept_completion
+            .expect("the queued prompt has a waiter")
+            .wait(),
+    )
+    .await
+    .expect("the queued prompt's waiter is answered");
+    assert!(
+        matches!(
+            kept_waited,
+            Err(CompletionWaitError::RequeuedAcrossStop { .. })
+        ),
+        "the queued prompt's waiter is told that it stays queued across the stop: \
+         {kept_waited:?}"
+    );
+    let kept_record = adapter
+        .input_state(&sid, &kept_id)
+        .await
+        .expect("read the queued prompt's record")
+        .expect("the queued prompt's record is on the store");
+    assert_eq!(kept_record.seed.phase, InputLifecycleState::Queued);
+    assert!(
+        kept_record.state.stop_requeue.is_some(),
+        "the kept prompt carries the stop's requeue mark"
+    );
+
+    // Prompt 2 is offered now, and nothing registered the session again.
+    let admission = adapter
+        .accept_input_with_completion(
+            &sid,
+            make_prompt("prompt 2, offered right after the unregister returned"),
+        )
+        .await;
+    assert!(
+        matches!(
+            admission,
+            Err(RuntimeDriverError::NotReady {
+                state: RuntimeState::Destroyed
+            })
+        ),
+        "a prompt offered to the unregistered session is refused as not ready: {:?}",
+        admission.as_ref().map(|(outcome, _)| outcome)
+    );
+    assert!(
+        !adapter.contains_session(&sid).await,
+        "the refused offer registers nothing"
+    );
+    let kept_after = adapter
+        .input_state(&sid, &kept_id)
+        .await
+        .expect("read the queued prompt's record after the refused offer")
+        .expect("the queued prompt's record is still on the store");
+    assert_eq!(kept_after.seed.phase, InputLifecycleState::Queued);
+    assert!(
+        kept_after.state.stop_requeue.is_some(),
+        "the refused offer leaves the kept prompt's requeue mark"
+    );
+}

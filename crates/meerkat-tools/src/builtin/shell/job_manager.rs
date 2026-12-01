@@ -3371,7 +3371,7 @@ pub struct SessionShellJobsEnd {
 ///
 /// For a session that is over (archived): nothing of it reads a job's
 /// result any more, so a job it left running is ended instead of running on
-/// without an owner. The jobs are found as [`own_stored_job`] finds one: the
+/// without an owner. The jobs are found as `own_stored_job` finds one: the
 /// same realm tag, the same origin session, a runner this module starts. A
 /// monitor an operator started for the session through the host's route is
 /// one of them: its notices have nowhere to go. A job of another session,

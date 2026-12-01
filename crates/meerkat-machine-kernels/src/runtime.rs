@@ -206,14 +206,6 @@ pub const KERNEL_UNIMPLEMENTED_NATIVE_HELPERS: &[(&str, &str)] = &[
         MEMBER_PEER_GAP,
     ),
     (
-        "mob_machine_member_peer_id_ownership_is_global",
-        INVARIANT_ONLY_GAP,
-    ),
-    (
-        "mob_machine_live_member_peer_ids_are_unique",
-        INVARIANT_ONLY_GAP,
-    ),
-    (
         "mob_machine_member_has_no_external_peer_edges",
         MEMBER_PEER_GAP,
     ),
@@ -338,6 +330,16 @@ pub const KERNEL_UNIMPLEMENTED_NATIVE_HELPERS: &[(&str, &str)] = &[
         "runtime_delivery_recipient_outcomes_after_set",
         "RuntimeDeliveryMachine recipient-outcome fold; the oracle refuses `unknown helper` on \
          any row that reaches it",
+    ),
+    // Added after 0.9.19, at the end: the released entries above keep their
+    // places.
+    (
+        "mob_machine_member_peer_id_ownership_is_global",
+        INVARIANT_ONLY_GAP,
+    ),
+    (
+        "mob_machine_live_member_peer_ids_are_unique",
+        INVARIANT_ONLY_GAP,
     ),
 ];
 

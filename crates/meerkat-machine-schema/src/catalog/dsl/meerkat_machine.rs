@@ -23283,6 +23283,12 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.pre_run_phase = Some(PreRunPhase::Idle);
                 self.turn_terminal_run_id = None;
+                // A declared reason of no action is the bound run's: binding
+                // a run drops the reason an earlier run left beside its
+                // completed terminal, so a run that ends without a turn of
+                // its own never carries it. Every arm that binds a run does
+                // this.
+                self.turn_no_action_reason = None;
                 self.runtime_completion_result_run_id = None;
                 self.runtime_completion_result_resolved = true;
             }
@@ -23308,6 +23314,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.pre_run_phase = Some(PreRunPhase::Idle);
                 self.turn_terminal_run_id = None;
+                self.turn_no_action_reason = None;
             }
             to Running
             emit SubmitRunPrimitive
@@ -23340,6 +23347,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.pre_run_phase = Some(PreRunPhase::Attached);
                 self.turn_terminal_run_id = None;
+                self.turn_no_action_reason = None;
                 self.runtime_completion_result_run_id = None;
                 self.runtime_completion_result_resolved = true;
             }
@@ -23365,6 +23373,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.pre_run_phase = Some(PreRunPhase::Attached);
                 self.turn_terminal_run_id = None;
+                self.turn_no_action_reason = None;
             }
             to Running
             emit SubmitRunPrimitive
@@ -23395,6 +23404,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.pre_run_phase = Some(PreRunPhase::Retired);
                 self.turn_terminal_run_id = None;
+                self.turn_no_action_reason = None;
                 self.runtime_completion_result_run_id = None;
                 self.runtime_completion_result_resolved = true;
             }
@@ -23416,6 +23426,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 }
                 self.pre_run_phase = Some(PreRunPhase::Retired);
                 self.turn_terminal_run_id = None;
+                self.turn_no_action_reason = None;
             }
             to Running
             emit SubmitRunPrimitive

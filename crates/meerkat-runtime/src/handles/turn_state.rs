@@ -2680,6 +2680,46 @@ mod tests {
         );
     }
 
+    /// A run that ends without a turn of its own takes over the completed
+    /// terminal an earlier run left. Binding the run drops the earlier
+    /// run's reason, so that terminal never reads as the later run's
+    /// declaration.
+    #[test]
+    fn the_no_action_reason_does_not_survive_a_later_runs_binding() {
+        let (session_id, dsl, handle) = registered_turn_handle(true);
+        let declared_run = RunId::new();
+        bind_run(&dsl, &session_id, &declared_run);
+        declare_and_complete(&handle, &declared_run);
+        dsl.apply_input(
+            mm_dsl::MeerkatMachineInput::ServiceTurnCommitted {
+                run_id: mm_dsl::RunId::from_domain(&declared_run),
+            },
+            "the declared run closes",
+        )
+        .expect("the declared run closes");
+        let later_run = RunId::new();
+        bind_run(&dsl, &session_id, &later_run);
+        dsl.apply_input(
+            mm_dsl::MeerkatMachineInput::RunCompleted {
+                run_id: mm_dsl::RunId::from_domain(&later_run),
+            },
+            "the later run completes without a turn",
+        )
+        .expect("the later run completes without a turn");
+        let state = dsl.snapshot_state();
+        assert_eq!(state.turn_phase, mm_dsl::TurnPhase::Completed);
+        assert_eq!(
+            state.turn_terminal_run_id,
+            Some(mm_dsl::RunId::from_domain(&later_run)),
+            "the completed terminal now names the later run"
+        );
+        assert_eq!(
+            handle.no_action_reason(),
+            None,
+            "the later run's completed terminal carries no earlier run's reason"
+        );
+    }
+
     /// #24 P2: applying a typed input while observing the phase yields the
     /// same effects and the same next phase as applying it and then reading
     /// the projection, or the same refusal (its kind, context and reason, so

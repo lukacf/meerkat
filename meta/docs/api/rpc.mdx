@@ -405,8 +405,10 @@ host's own word on where it came from. The member's model reads a host row
 right before the message, `Report from another mob` or `Report from an
 unverified source`, in the injected-context transcript role, which no
 sender's content takes: a reader of the transcript tells the host's row from
-a sender's text by that role, and the model reads the row as a message of
-its own before the content. Every reader of the member's events gets one agent
+a sender's text by that role. To the member's model the row is text before
+the content, and a sender's content can begin with the same words: the line
+a model reads is not proof of the source. The host reads neither the row's
+text nor the content as the source; the source is the event's. Every reader of the member's events gets one agent
 event, `cross_mob_report_received`, with `payload.source`: `{"kind": "mob"}`
 or `{"kind": "unknown", "cause": ...}`. The report names its source's kind,
 not its id: neither the row nor the event names the sending mob or member,

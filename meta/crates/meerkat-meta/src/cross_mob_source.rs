@@ -85,6 +85,13 @@ impl CrossMobSource {
     /// The host row the receiving member's model reads right before the
     /// message. It is delivered as injected context, a transcript role no
     /// sender's content takes, and it names the kind alone.
+    ///
+    /// The row is the host's word for a reader of the transcript, who
+    /// tells it from a sender's text by that role. To the member's model
+    /// it is text before the content, and a sender's content can begin
+    /// with the same words: the row is no proof of the source to the
+    /// model, and nothing reads the row's text, or the content, as the
+    /// source. The source is this typed value and the event made from it.
     pub(crate) fn context_row(self) -> meerkat_core::ContentInput {
         meerkat_core::ContentInput::Text(
             match self {
@@ -93,6 +100,23 @@ impl CrossMobSource {
             }
             .to_string(),
         )
+    }
+
+    /// The host row a delivery carries to the member's model, or none.
+    /// A delivery that steers a running turn (`steer`) and one to a member
+    /// that runs autonomously (`autonomous`) take no injected context: Core
+    /// refuses it for them, and that refusal is the whole turn. Such a
+    /// delivery carries the content alone, and the event is the host's
+    /// only word on its source.
+    pub(crate) fn host_row(
+        source: Option<Self>,
+        steer: bool,
+        autonomous: bool,
+    ) -> Option<meerkat_core::ContentInput> {
+        match source {
+            Some(source) if !steer && !autonomous => Some(source.context_row()),
+            _ => None,
+        }
     }
 
     /// The payload of [`REPORT_RECEIVED_EVENT`].
@@ -198,6 +222,32 @@ mod tests {
             CrossMobSource::of_remote_caller(Some(&key(KEY)), Some(&nameless)),
             unknown(SourceUnknownCause::ContactNamesNoMob)
         );
+    }
+
+    /// A delivery that steers a running turn, and one to a member that runs
+    /// autonomously, carry no host row; every other delivery from another
+    /// mob carries the row of its source, and a delivery with no source
+    /// carries none.
+    #[test]
+    fn a_steer_and_an_autonomous_member_take_no_host_row() {
+        let mob = Some(CrossMobSource::Mob);
+        let row = |source, steer, autonomous| {
+            serde_json::to_value(CrossMobSource::host_row(source, steer, autonomous)).unwrap()
+        };
+        let written = |source: CrossMobSource| serde_json::to_value(source.context_row()).unwrap();
+        assert_eq!(row(mob, false, false), written(CrossMobSource::Mob));
+        assert_eq!(
+            row(
+                Some(unknown(SourceUnknownCause::KeyNotPinned)),
+                false,
+                false
+            ),
+            written(unknown(SourceUnknownCause::KeyNotPinned))
+        );
+        assert_eq!(row(mob, true, false), serde_json::Value::Null);
+        assert_eq!(row(mob, false, true), serde_json::Value::Null);
+        assert_eq!(row(mob, true, true), serde_json::Value::Null);
+        assert_eq!(row(None, false, false), serde_json::Value::Null);
     }
 
     /// The event names the kind, and the cause of an unknown source.

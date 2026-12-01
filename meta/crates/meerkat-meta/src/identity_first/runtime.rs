@@ -12466,14 +12466,15 @@ impl IdentityRuntime {
         // generic autonomous work and on a steer, and that refusal is the
         // whole turn, so such a delivery carries the content without the
         // row.
-        if let Some(source) = source
-            && handling_mode != HandlingMode::Steer
-            && !matches!(
+        if let Some(row) = crate::cross_mob_source::CrossMobSource::host_row(
+            source,
+            handling_mode == HandlingMode::Steer,
+            matches!(
                 memory_runtime_mode,
                 meerkat_mob::MobRuntimeMode::AutonomousHost
-            )
-        {
-            injected_context.push(source.context_row());
+            ),
+        ) {
+            injected_context.push(row);
         }
 
         // Deliver through the session bridge when available.

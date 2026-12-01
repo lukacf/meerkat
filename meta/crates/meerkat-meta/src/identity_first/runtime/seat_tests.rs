@@ -6256,6 +6256,53 @@ async fn a_wake_beside_a_running_materialization_leaves_its_warming_entry_to_it(
     );
 }
 
+/// The eager pass records a refused seat on the identity's entry as its
+/// restore progress, beside the cause. Once the identity's wake succeeds the
+/// entry reads active and carries neither: a refused restore progress left
+/// on an active entry would still name the refusal.
+#[tokio::test]
+async fn a_successful_wake_clears_the_refused_restore_progress_with_the_cause() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+    register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
+        .await
+        .expect("registered live");
+    broken_bootstrap_entry(&runtime, &alice);
+    let refused = super::IdentityRestoreProgress::Refused {
+        code: -32000,
+        kind: Some("identity_wake_retryable".to_string()),
+    };
+    runtime.publish_restore_progress(
+        &alice,
+        refused.clone(),
+        Some("Core left the identity's declaration to its next apply".to_string()),
+    );
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        status
+            .identities
+            .get(&alice)
+            .map(|entry| (entry.state, entry.restore.clone())),
+        Some((super::IdentityBootstrapState::Broken, Some(refused))),
+        "the eager pass recorded the refused seat: {status:?}"
+    );
+
+    runtime.settle_successful_wake(&alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        status.identities.get(&alice).map(|entry| (
+            entry.state,
+            entry.error.clone(),
+            entry.restore.clone()
+        )),
+        Some((super::IdentityBootstrapState::Active, None, None)),
+        "the active entry carries no refusal, as a cause or as restore progress: {status:?}"
+    );
+    assert!(status.ready, "{status:?}");
+}
+
 /// A materialization or warm of a member Core already holds, which Core
 /// answers with its Broken verdict carrying a durable resume hold, answers
 /// the held refusal on the session Core names, and the identity records it.

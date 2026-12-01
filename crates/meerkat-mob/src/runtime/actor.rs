@@ -38276,8 +38276,10 @@ impl MobActor {
         let preparation_identity = agent_identity.clone();
         // A respawn's successor is built before the activation restores the
         // predecessor's wiring: its provision says so, and its session's
-        // listeners accept only once that wiring is realized.
-        let spawn_revival_intent = if matches!(spawn_source, super::handle::SpawnSource::Respawn) {
+        // listeners accept only once that wiring is realized. The activation
+        // takes them on the same fact (a respawn origin), so a hold that is
+        // asked is always released.
+        let spawn_revival_intent = if respawn_origin.is_some() {
             super::provisioner::RuntimeRevivalIntent::RespawnRestore
         } else {
             super::provisioner::RuntimeRevivalIntent::None

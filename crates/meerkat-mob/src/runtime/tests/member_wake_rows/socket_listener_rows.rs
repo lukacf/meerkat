@@ -1123,6 +1123,17 @@ fn a_spawn_releases_only_the_listeners_of_the_session_it_built() {
         activation.contains(".take(self.provisioner.as_ref(), &state.member_ref)"),
         "the activation takes the listeners of the session its spawn built"
     );
+    let taken = activation
+        .find(".take(self.provisioner.as_ref(), &state.member_ref)")
+        .expect("the take is there");
+    let respawn_only = activation[..taken]
+        .rfind("if receipt.classify_respawn_topology {")
+        .expect("the activation takes only for a respawn");
+    assert!(
+        !activation[respawn_only..taken].contains('}'),
+        "only a respawn's activation reads the comms runtime at its admission: a spawn that is \
+         no respawn reads nothing more than it did"
+    );
     let body_of = |signature: &str| {
         let body = function_body(&activation, signature)
             .unwrap_or_else(|| panic!("spawn_activation.rs has no shipped `{signature}`"));

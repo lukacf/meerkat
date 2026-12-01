@@ -1003,6 +1003,7 @@ impl MobActor {
         // accept held. Only the first notice releases: a later retry's
         // notice must not release a hold a newer rebuild of the member asked
         // for.
+        #[cfg(feature = "runtime-adapter")]
         if attempts == 1 {
             super::member_wake_turn::release_listeners_of(
                 self.provisioner.as_ref(),
@@ -1074,6 +1075,7 @@ impl MobActor {
         }
         // The rebuild's own cleanup is not proven, so a session it built may
         // stand: its listeners are not left bound with their accept held.
+        #[cfg(feature = "runtime-adapter")]
         super::member_wake_turn::release_listeners_of(
             self.provisioner.as_ref(),
             &work.rebuild.member_ref,

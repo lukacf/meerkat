@@ -1593,10 +1593,19 @@ impl MobActor {
         // from here to its wiring step, or to its own end.
         #[cfg(feature = "runtime-adapter")]
         let held_listeners = super::super::builder::RestoredMemberListeners::default();
+        // Only a respawn's successor is built with the hold, so only a
+        // respawn's activation reads the comms runtime here: a spawn that is
+        // no respawn has nothing to release and reads nothing more than it
+        // did.
         #[cfg(feature = "runtime-adapter")]
-        held_listeners
-            .take(self.provisioner.as_ref(), &state.member_ref)
-            .await;
+        {
+            let SpawnActivationRoute::Receipt(receipt) = &route;
+            if receipt.classify_respawn_topology {
+                held_listeners
+                    .take(self.provisioner.as_ref(), &state.member_ref)
+                    .await;
+            }
+        }
         // NOTE: nothing may settle a route between here and the pause
         // decision below — a settlement replies and can emit durable
         // respawn-topology abandonment, which is exactly what a graph-scoped

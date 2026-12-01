@@ -393,6 +393,7 @@ impl MobActor {
             // session is found by the member's ref (the work's guard holds
             // nothing when the build itself is the step that did not
             // settle).
+            #[cfg(feature = "runtime-adapter")]
             super::member_wake_turn::release_listeners_of(
                 self.provisioner.as_ref(),
                 &work.member_ref,

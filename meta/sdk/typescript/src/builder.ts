@@ -534,7 +534,7 @@ export class MetaBuilder {
   }
 
   /**
-   * Install the public OpenAI Live (`gpt-live-1`) stdio registration
+   * Install the public OpenAI Live (`gpt-live-1.1`) stdio registration
    * (`runtime_options.openai_live`).
    *
    * The gateway remains disabled when omitted. The selected binary must be

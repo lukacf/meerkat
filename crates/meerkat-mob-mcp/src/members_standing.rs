@@ -416,7 +416,15 @@ impl MobMcpState {
                 return MembersStandingView::of_unserved(unserved);
             }
             HostedMobIdle::Dormant | HostedMobIdle::DormantStopped => {}
-            _ => return not_readable(),
+            // Named one by one, so that a value added to the set's answers
+            // does not compile here until it is given its arm.
+            HostedMobIdle::Observed(_)
+            | HostedMobIdle::Unloading
+            | HostedMobIdle::Held
+            | HostedMobIdle::Quarantined
+            | HostedMobIdle::Loading
+            | HostedMobIdle::Changed
+            | HostedMobIdle::SetIncomplete => return not_readable(),
         }
         // The stored roster, read without loading the mob. `None` (the
         // mob's record changed since the set was read) and an error (the

@@ -714,8 +714,10 @@ async fn a_named_member_reads_the_same_whether_its_mob_is_loaded_or_not() {
 /// now (its unload or its load is in flight, it is held, quarantined or
 /// was replaced, or the set is not complete): `unknown` with
 /// `sessions_not_readable` and no member read, never idle and never the
-/// set's own word, which would tell the caller the mob's load state. An id
-/// the set holds no mob of keeps the set's word.
+/// set's own word, which would tell the caller the mob's load state. The
+/// read of a mob that is not served is never handed a served mob's
+/// observation, and answers it as it answers the rest. An id the set holds
+/// no mob of, and a mob this state destroyed, keep the set's word.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_named_members_of_a_mob_whose_store_may_not_be_read_are_unknown() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -723,7 +725,18 @@ async fn the_named_members_of_a_mob_whose_store_may_not_be_read_are_unknown() {
     let (launch, _helper) =
         planner_owning_a_quiet_helper(&state, "named-states", "named-states-helper").await;
     let named = [AgentIdentity::from("planner")];
+    let observed = state
+        .mob_idle_observation(&launch)
+        .await
+        .expect("the served mob's observation");
+    assert!(
+        matches!(observed, crate::HostedMobIdle::Observed(_)),
+        "the launch mob is served: {observed:?}"
+    );
+    // Every answer is printed before the first is judged.
+    let mut unknowns = Vec::new();
     for unserved in [
+        observed,
         crate::HostedMobIdle::Unloading,
         crate::HostedMobIdle::Held,
         crate::HostedMobIdle::Quarantined,
@@ -731,21 +744,17 @@ async fn the_named_members_of_a_mob_whose_store_may_not_be_read_are_unknown() {
         crate::HostedMobIdle::Changed,
         crate::HostedMobIdle::SetIncomplete,
     ] {
+        let name = match &unserved {
+            crate::HostedMobIdle::Observed(_) => "Observed".to_string(),
+            other => format!("{other:?}"),
+        };
         let answered = json!(
             state
                 .unserved_members_standing(&launch, &named, &unserved)
                 .await
         );
-        println!("ROW the named members, the mob {unserved:?}: {answered}");
-        assert_eq!(
-            answered,
-            json!({
-                "standing": "unknown",
-                "causes": ["sessions_not_readable"],
-                "members_read": 0
-            }),
-            "{unserved:?}"
-        );
+        println!("ROW the named members, the mob {name}: {answered}");
+        unknowns.push((name, answered));
     }
     let absent = json!(
         state
@@ -753,7 +762,28 @@ async fn the_named_members_of_a_mob_whose_store_may_not_be_read_are_unknown() {
             .await
     );
     println!("ROW the named members, no mob of the id: {absent}");
+    let destroyed = json!(
+        state
+            .unserved_members_standing(&launch, &named, &crate::HostedMobIdle::Destroyed)
+            .await
+    );
+    println!("ROW the named members, a mob this state destroyed: {destroyed}");
+    for (name, answered) in &unknowns {
+        assert_eq!(
+            *answered,
+            json!({
+                "standing": "unknown",
+                "causes": ["sessions_not_readable"],
+                "members_read": 0
+            }),
+            "{name}"
+        );
+    }
     assert_eq!(absent, json!({ "standing": "absent", "members_read": 0 }));
+    assert_eq!(
+        destroyed,
+        json!({ "standing": "finished", "members_read": 0 })
+    );
     destroy_all(&state).await;
 }
 

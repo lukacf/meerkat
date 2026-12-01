@@ -650,7 +650,47 @@ async fn read_ledger(
     })
 }
 
+/// A viewer's sight of a mob's members for one inbox read, as the host
+/// decides it.
+///
+/// The member tool audience answers for a member of the mob that asks. A
+/// host also reads a member's inbox for a viewer that is no member: a person
+/// its console signed in, say. For such a viewer the host states the sight
+/// itself, from its own access state for the viewer it bound to the call.
+/// Nothing in it comes from the call's parameters.
+pub trait MemberInboxSight: Send + Sync {
+    /// Whether `member`, with the labels on its roster row, is hidden from
+    /// the viewer. A hidden member is answered exactly as a member the mob
+    /// does not hold, and a row or a count of a hidden sender is left out.
+    fn hides(&self, member: &AgentIdentity, labels: &BTreeMap<String, String>) -> bool;
+
+    /// Whether the viewer is entitled to see every member of the mob,
+    /// whoever they are or will be. It depends on the viewer alone, never on
+    /// which members the mob holds. Answers no unless the host says
+    /// otherwise, so the read says that it may be incomplete.
+    fn shows_every_member(&self) -> bool {
+        false
+    }
+}
+
 impl MobHandle {
+    /// Read member `member`'s inbox as the viewer of `sight` is shown it.
+    ///
+    /// The same read as [`Self::member_inbox`], for a viewer the host states
+    /// the sight of itself: a member `sight` hides, and a member the mob
+    /// does not hold, both answer [`MobError::MemberNotFound`]; the rows and
+    /// counts of hidden senders are left out; and a viewer that is not
+    /// entitled to every member is shown what is queued, waiting and running
+    /// of the senders it is shown, and nothing else.
+    pub async fn member_inbox_seen_by(
+        &self,
+        _sight: &dyn MemberInboxSight,
+        member: &AgentIdentity,
+        ended_tail: usize,
+    ) -> Result<MemberInboxRead, MobError> {
+        self.member_inbox(None, member, ended_tail).await
+    }
+
     /// Read member `member`'s inbox as `caller` is shown it: the items its
     /// comms queue holds, its runtime's waiting and running inputs, and
     /// counts per sender; and, for a caller entitled to every member, the

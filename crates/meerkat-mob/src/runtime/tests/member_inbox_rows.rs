@@ -452,4 +452,61 @@ async fn a_member_inbox_read_shows_a_caller_its_visible_senders_and_nothing_of_a
         .expect_err("an absent member's inbox is not read");
     assert!(matches!(hidden_answer, MobError::MemberNotFound(_)));
     assert_eq!(masked(&kept, hidden_answer), masked(&nobody, absent_answer));
+
+    // The same read for a viewer that is no member, whose sight the host
+    // states itself. A sight that hides what the audience hides from the
+    // caller, and is not entitled to every member, reads exactly what the
+    // caller reads; an entitled sight reads the history; and a member the
+    // sight hides answers exactly as a name the mob does not hold.
+    settled(&service, &receiver_session, seen_peer).await;
+    let viewer = handle
+        .member_inbox_seen_by(&HostSight::KeptHidden, &receiver, 16)
+        .await
+        .expect("the viewer reads the receiver's inbox");
+    assert_eq!(viewer, before, "the host's sight reads as the audience's");
+    assert_eq!(format!("{viewer:?}"), format!("{before:?}"));
+    let entitled_viewer = handle
+        .member_inbox_seen_by(&HostSight::Everyone, &receiver, 16)
+        .await
+        .expect("the entitled viewer reads the receiver's inbox");
+    assert_eq!(
+        entitled_viewer.completeness,
+        MemberInboxCompleteness::Complete
+    );
+    assert_eq!(
+        delivered_requests(&entitled_viewer).len(),
+        1 + meerkat_core::PEER_INGRESS_RECENT_DELIVERED_PER_SENDER + crowd
+    );
+    let hidden_from_viewer = handle
+        .member_inbox_seen_by(&HostSight::KeptHidden, &kept, 16)
+        .await
+        .expect_err("a member the sight hides is not read");
+    let absent_for_viewer = handle
+        .member_inbox_seen_by(&HostSight::KeptHidden, &nobody, 16)
+        .await
+        .expect_err("an absent member's inbox is not read");
+    assert!(matches!(hidden_from_viewer, MobError::MemberNotFound(_)));
+    assert_eq!(
+        masked(&kept, hidden_from_viewer),
+        masked(&nobody, absent_for_viewer)
+    );
+}
+
+/// A host's own sight for a viewer that is no member of the mob.
+enum HostSight {
+    /// The viewer is shown no member whose row carries `kept_for`, and is
+    /// not entitled to every member.
+    KeptHidden,
+    /// The viewer is entitled to every member.
+    Everyone,
+}
+
+impl crate::MemberInboxSight for HostSight {
+    fn hides(&self, _member: &AgentIdentity, labels: &Labels) -> bool {
+        matches!(self, Self::KeptHidden) && labels.contains_key("kept_for")
+    }
+
+    fn shows_every_member(&self) -> bool {
+        matches!(self, Self::Everyone)
+    }
 }

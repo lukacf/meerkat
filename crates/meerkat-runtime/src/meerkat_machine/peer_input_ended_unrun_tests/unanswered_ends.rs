@@ -53,9 +53,11 @@
 //!   two failures on a store-backed session. A retry of an unregister that
 //!   failed after it had stopped the session's comms drain finds the
 //!   drain's slot empty and sends nothing;
-//! - a sweep of a retired runtime that is refused before it starts (the
-//!   runtime is not retired, its registration is gone, or the session is
-//!   degraded) ends no input and runs no pass;
+//! - a sweep of a retired runtime that is refused before it starts because
+//!   its registration is gone or the session is degraded ends no input and
+//!   runs no pass (the refusal of one whose runtime does not read as
+//!   retired yet has a row in `failing_ends`:
+//!   `a_retired_sweep_before_the_cancelled_runs_commit_is_refused_and_ends_nothing`);
 //! - a destroy or a sweep of a retired runtime whose publication of the
 //!   inputs it ended cannot be prepared or fails has committed, so its pass
 //!   runs (the rows in `pass_owned_by_the_end` and `failing_ends` run the

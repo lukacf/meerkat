@@ -28,6 +28,14 @@
 //! ([`a_stop_an_unregister_or_a_retire_that_fails_on_a_store_backed_session`],
 //! [`a_retired_sweep_that_fails_on_a_store_backed_session`]). The same two
 //! failures of a destroy are in `pass_owned_by_the_end`.
+//!
+//! A sweep of a retired runtime is refused before it starts while the
+//! runtime does not read as retired yet, which on a store-backed session
+//! lasts from a cancelled run's mark until that run's terminal commit is
+//! published: it ends nothing and sends nothing
+//! ([`a_retired_sweep_before_the_cancelled_runs_commit_is_refused_and_ends_nothing`]).
+//! The sweep rows' setup waits for that commit
+//! ([`the_retired_sweep_rows_setup_waits_for_the_cancelled_runs_commit`]).
 
 use super::*;
 
@@ -421,7 +429,27 @@ pub(super) struct RetiredWithAMarkedRecord {
 }
 
 impl RetiredWithAMarkedRecord {
+    /// The setup the rows use: the record is marked and the cancelled run
+    /// has settled ([`Self::settled`]), so the next commit the store sees is
+    /// the row's own.
     pub(super) async fn new() -> Self {
+        let (retired, _held) = Self::marked(false).await;
+        retired.settled().await;
+        retired
+    }
+
+    /// The setup up to the mark. A store-backed runtime reads as running
+    /// from the cancelled run's mark until that run's terminal commit is
+    /// published, and a sweep is refused before it starts until then. With
+    /// `hold_the_runs_commit` that commit is held where it starts and the
+    /// hold is returned: the record stands marked and the runtime still
+    /// reads as running until the hold is released.
+    async fn marked(
+        hold_the_runs_commit: bool,
+    ) -> (
+        Self,
+        Option<crate::store::memory::HeldMachineLifecycleCommit>,
+    ) {
         let (store, machine) = StoreBacked::machine();
         let session_id = SessionId::new();
         let (started, mut starts) = crate::tokio::sync::mpsc::unbounded_channel();
@@ -469,6 +497,9 @@ impl RetiredWithAMarkedRecord {
         crate::traits::RuntimeControlPlane::retire(session.machine.as_ref(), &runtime_id)
             .await
             .expect("retire");
+        // The retire has committed; the next lifecycle commit is the
+        // cancelled run's terminal commit.
+        let held = hold_the_runs_commit.then(|| session.store.hold_next_machine_lifecycle_commit());
         release.add_permits(1);
         tokio::time::timeout(BOUND, async {
             while !is_marked(&authority, message) {
@@ -477,6 +508,11 @@ impl RetiredWithAMarkedRecord {
         })
         .await
         .expect("the cancelled run marks the record");
+        if let Some(held) = &held {
+            tokio::time::timeout(BOUND, held.reached())
+                .await
+                .expect("the cancelled run reaches its terminal commit");
+        }
         assert_eq!(
             (
                 session.handle.end_answer_owed(message),
@@ -485,12 +521,125 @@ impl RetiredWithAMarkedRecord {
             (None, Vec::new()),
             "before the sweep: (an answer owed, answers sent)"
         );
-        Self {
-            session,
-            sender,
-            message,
-        }
+        (
+            Self {
+                session,
+                sender,
+                message,
+            },
+            held,
+        )
     }
+
+    /// Wait until the cancelled run's terminal commit is published: the
+    /// runtime then reads as retired and a sweep is no longer refused
+    /// before it starts.
+    async fn settled(&self) {
+        tokio::time::timeout(BOUND, async {
+            while self
+                .session
+                .machine
+                .existing_session_runtime_state(&self.session.session_id)
+                .await
+                != Some(crate::RuntimeState::Retired)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the cancelled run settles and the runtime reads as retired");
+    }
+
+    /// Sweep the retired runtime; the error's text where it fails.
+    async fn sweep(&self) -> Option<String> {
+        self.session
+            .machine
+            .abandon_retired_pending_inputs(&self.session.session_id, "retired cleanup")
+            .await
+            .err()
+            .map(|error| error.to_string())
+    }
+}
+
+/// THE SETUP WAITS FOR THE CANCELLED RUN'S COMMIT. The cancelled run has
+/// marked the record and its terminal commit is held, to be released a
+/// moment later: the runtime still reads as running, and a sweep started
+/// now is refused before it starts ("Runtime not ready: running"), ending
+/// nothing. The rows' setup therefore waits until the runtime reads as
+/// retired ([`RetiredWithAMarkedRecord::settled`]). With that wait the
+/// sweep that follows is the retired runtime's: it ends the session for the
+/// mark and sends the unfinished answer, once.
+#[tokio::test]
+async fn the_retired_sweep_rows_setup_waits_for_the_cancelled_runs_commit() {
+    let (retired, held) = RetiredWithAMarkedRecord::marked(true).await;
+    let held = held.expect("the cancelled run's terminal commit is held");
+    let releasing = tokio::spawn(async move {
+        tokio::time::sleep(PASS_SETTLE).await;
+        held.release();
+    });
+    retired.settled().await;
+    let swept = retired.sweep().await;
+    tokio::time::timeout(BOUND, releasing)
+        .await
+        .expect("the held commit is released")
+        .expect("the releasing task is not dropped");
+    assert_eq!(
+        (swept, retired.session.runtime.sent()),
+        (
+            None,
+            vec![(
+                retired.message,
+                retired.sender,
+                PeerInputEndOutcome::EndedUnfinished
+            )],
+        ),
+        "(the sweep's error, answers sent)"
+    );
+}
+
+/// A SWEEP BEFORE THE CANCELLED RUN'S COMMIT IS REFUSED. The cancelled run
+/// has marked the record and its terminal commit is held: the runtime still
+/// reads as running. A sweep of the retired runtime started now is refused
+/// before it starts: it ends no input, makes nothing owed and sends nothing.
+/// Once the commit is published the runtime reads as retired, and the sweep
+/// ends the session for the mark and sends the unfinished answer, once.
+#[tokio::test]
+async fn a_retired_sweep_before_the_cancelled_runs_commit_is_refused_and_ends_nothing() {
+    let (retired, held) = RetiredWithAMarkedRecord::marked(true).await;
+    let held = held.expect("the cancelled run's terminal commit is held");
+    let refused = retired.sweep().await;
+    let after_the_refusal = (
+        retired
+            .session
+            .handle
+            .end_answer_owed(retired.message)
+            .is_some(),
+        retired.session.runtime.sent(),
+    );
+
+    held.release();
+    retired.settled().await;
+    let swept = retired.sweep().await;
+    assert_eq!(
+        (
+            refused,
+            after_the_refusal,
+            swept,
+            retired.session.runtime.sent(),
+        ),
+        (
+            Some("Runtime not ready: running".to_string()),
+            (false, Vec::new()),
+            None,
+            vec![(
+                retired.message,
+                retired.sender,
+                PeerInputEndOutcome::EndedUnfinished
+            )],
+        ),
+        "(the sweep's error while the run's commit is held, (an answer owed, answers sent) after \
+         it, the sweep's error once the commit is published, answers sent)"
+    );
 }
 
 /// THE SWEEP OF A RETIRED RUNTIME THAT FAILS. A committed round of a run

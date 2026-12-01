@@ -352,7 +352,7 @@ pub trait WorkGraphStore: Send + Sync {
     /// apart: a store with no ledger answers it as `Write`, as
     /// `update_item_cas` answers it.
     ///
-    /// Two of the four have a fifth answer. `Ok(None)` from the claim and
+    /// Two of the five have one more answer. `Ok(None)` from the claim and
     /// from the readiness observation is the answer of the methods they
     /// are named after: nothing was written, and so nothing was marked.
     ///
@@ -957,6 +957,41 @@ pub trait WorkGraphStore: Send + Sync {
         _event: WorkGraphEvent,
         _targets: WorkItemTargetsUpdate,
     ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
+
+    /// `update_item_with_targets_cas` with what the write carries for the
+    /// attention weighing ledger: see `update_item_cas_written_by`. In a
+    /// store that keeps the ledger the item, its targets and the ledger's
+    /// mark are one write: a mark that cannot be made leaves all three as
+    /// they were. The default drops what the write carries, as its
+    /// siblings' defaults do.
+    async fn update_item_with_targets_cas_written_by(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+        targets: WorkItemTargetsUpdate,
+        _written_by: AttentionItemWriteMark,
+    ) -> Result<(WorkItem, WorkItemTargets), AttentionMarkedWriteError> {
+        self.update_item_with_targets_cas(item, expected_previous_revision, event, targets)
+            .await
+            .map_err(AttentionMarkedWriteError::Write)
+    }
+
+    /// `insert_goal_with_targets` with who made the binding: the targets of
+    /// `insert_goal_with_targets` and the creator of `insert_goal_created_by`
+    /// in one write. A store that does not provide it refuses: a goal is
+    /// never created first and given its targets by a second write.
+    async fn insert_goal_with_targets_created_by(
+        &self,
+        _item: WorkItem,
+        _item_event: WorkGraphEvent,
+        _attention: WorkAttentionBinding,
+        _attention_event: WorkGraphEvent,
+        _targets: WorkItemTargets,
+        _creator: AttentionBindingCreator,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
         Err(unsupported(self.kind()))
     }
 }
@@ -1661,6 +1696,24 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         )
         .await
         .map_err(AttentionMarkedWriteError::into_write_error)
+    }
+
+    async fn update_item_with_targets_cas_written_by(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+        targets: WorkItemTargetsUpdate,
+        written_by: AttentionItemWriteMark,
+    ) -> Result<(WorkItem, WorkItemTargets), AttentionMarkedWriteError> {
+        self.update_item_row(
+            item,
+            expected_previous_revision,
+            event,
+            Some(targets),
+            &written_by,
+        )
+        .await
     }
 
     async fn insert_item_admitted(
@@ -2439,6 +2492,29 @@ impl WorkGraphStore for MemoryWorkGraphStore {
                 creator,
             },
             WorkItemTargets::none(),
+        )
+        .await
+    }
+
+    async fn insert_goal_with_targets_created_by(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        targets: WorkItemTargets,
+        creator: AttentionBindingCreator,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            GoalRecordStart {
+                recreated: false,
+                creator,
+            },
+            targets,
         )
         .await
     }
@@ -4169,6 +4245,23 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         .map_err(AttentionMarkedWriteError::into_write_error)
     }
 
+    async fn update_item_with_targets_cas_written_by(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+        targets: WorkItemTargetsUpdate,
+        written_by: AttentionItemWriteMark,
+    ) -> Result<(WorkItem, WorkItemTargets), AttentionMarkedWriteError> {
+        self.update_item_row(
+            item,
+            expected_previous_revision,
+            event,
+            Some(targets),
+            &written_by,
+        )
+    }
+
     async fn insert_item_admitted(
         &self,
         item: WorkItem,
@@ -4993,6 +5086,29 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 creator,
             },
             WorkItemTargets::none(),
+        )
+        .await
+    }
+
+    async fn insert_goal_with_targets_created_by(
+        &self,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        targets: WorkItemTargets,
+        creator: AttentionBindingCreator,
+    ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        self.insert_goal_as(
+            item,
+            item_event,
+            attention,
+            attention_event,
+            GoalRecordStart {
+                recreated: false,
+                creator,
+            },
+            targets,
         )
         .await
     }

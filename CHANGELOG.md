@@ -275,13 +275,16 @@ them.
   turns and goes on with them closed: a state of its attention weighing
   ledger, not a failure of the start. An exhaustive `match` on the answer
   has an arm for it.
-- `meerkat-workgraph`: `WorkGraphStore` has four methods that take what an
+- `meerkat-workgraph`: `WorkGraphStore` has five methods that take what an
   item write carries for the attention weighing ledger,
-  `update_item_cas_written_by`, `claim_item_atomically_written_by`,
+  `update_item_cas_written_by`, `update_item_with_targets_cas_written_by`,
+  `claim_item_atomically_written_by`,
   `observe_readiness_atomically_written_by` and
   `update_item_and_attention_cas_written_by`, and the public types
   `AttentionItemWriteMark`, which they take, and
-  `AttentionMarkedWriteError`, which they answer. A store that keeps the
+  `AttentionMarkedWriteError`, which they answer. It also has
+  `insert_goal_with_targets_created_by`, which creates a goal with its
+  targets and a stated creator in one write. A store that keeps the
   ledger does the write's part in the ledger in the write's own
   transaction, so the write and that part commit together or not at all,
   at exactly the revisions the write made, even when the process is killed

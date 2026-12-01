@@ -300,7 +300,7 @@ operator.
 
 A paused binding takes part in no chain. A write made while it is paused
 never deepens what its record owes, so the turn it catches up with after a
-resume starts at the depth it owed before the pause, or in no chain when
+resume starts at most at the depth it owed before the pause, or in no chain when
 it owed nothing then, and what that turn writes begins from there. A chain
 can so pass a paused binding only by a resume, which is an act of the host
 or of a person and never of a turn: a chain made only of attention turns

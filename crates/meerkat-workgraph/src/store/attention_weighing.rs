@@ -2041,6 +2041,11 @@ fn owed_turn_held_if_carried(
             return Ok(None);
         };
         weighing = bound;
+        // This error is not reachable where the kernel agrees with its
+        // model: the audit's AuditVerdictExactlyOne holds, over its whole
+        // space at model_step_count <= 6, that exactly one classification
+        // arm is enabled in every state it reaches, a bind's result among
+        // them. It stays as the fail-closed answer, as in the decision.
         verdict = classify_weighing(&carried, weighing, offer.turn_starts_enabled)?;
     }
     if verdict != attention_dsl::AttentionWeighingVerdict::Owed {
@@ -17731,18 +17736,32 @@ pub(super) mod tests {
     enum ItemWriteSite {
         Update,
         UpdateWithAttention,
+        UpdateWithTargets,
         Claim,
         Readiness,
     }
 
     /// The claim comes last: a claim made at the gate observes the item's
     /// readiness itself and leaves a later observation nothing to record.
-    const ITEM_WRITE_SITES: [ItemWriteSite; 4] = [
+    const ITEM_WRITE_SITES: [ItemWriteSite; 5] = [
         ItemWriteSite::Update,
         ItemWriteSite::UpdateWithAttention,
+        ItemWriteSite::UpdateWithTargets,
         ItemWriteSite::Readiness,
         ItemWriteSite::Claim,
     ];
+
+    /// The finish-by time the rows' update with targets sets.
+    fn finish_by_of_the_rows() -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(4_102_444_800, 0).expect("a time")
+    }
+
+    /// The targets update the rows' update with targets carries.
+    fn target_set_by_the_rows() -> crate::WorkItemTargetsUpdate {
+        crate::WorkItemTargetsUpdate::with_finish_by(crate::WorkFinishByUpdate::Set(
+            finish_by_of_the_rows(),
+        ))
+    }
 
     /// One write that moves `item` through `site`, carrying `mark`: the
     /// item as the store answered it. `gate` is the time the item waits
@@ -17772,6 +17791,19 @@ pub(super) mod tests {
                         mark,
                     )
                     .await
+            }
+            ItemWriteSite::UpdateWithTargets => {
+                let (next, event) = renamed(item);
+                store
+                    .update_item_with_targets_cas_written_by(
+                        next,
+                        item.revision,
+                        event,
+                        target_set_by_the_rows(),
+                        mark,
+                    )
+                    .await
+                    .map(|(item, _)| item)
             }
             ItemWriteSite::Claim => store
                 .claim_item_atomically_written_by(
@@ -18542,7 +18574,7 @@ pub(super) mod tests {
     /// commit call, which is what a process killed there leaves. The file,
     /// opened again, holds the item at the revision before the write and
     /// the record with no mark. The other half, a kill after the commit,
-    /// is the row of the four sites above.
+    /// is the row of the five sites above.
     #[tokio::test]
     async fn attention_item_write_and_its_mark_are_both_gone_without_the_commit() {
         let scene = Durable::new(true);
@@ -18832,7 +18864,7 @@ pub(super) mod tests {
     /// NEVER DISPATCHED ON. Two members pursue one item. The stored binding
     /// of the second has no record and its body is not JSON at all; the
     /// row's target key cell is as written, then empty, then of no known
-    /// form. At each of the four sites the host's operator, a third member
+    /// form. At each of the five sites the host's operator, a third member
     /// and the member that binding was made for each make a marked write
     /// that carries their name, on the item and on another item of the
     /// namespace: every write is made. The first pursuer's record, which
@@ -19101,9 +19133,10 @@ pub(super) mod tests {
             .expect("the refusal of the commit call");
     }
 
-    /// AT EACH OF THE FOUR SITES A MARKED WRITE THAT IS NOT MADE LEAVES
+    /// AT EACH OF THE FIVE SITES A MARKED WRITE THAT IS NOT MADE LEAVES
     /// NOTHING, AND A FAILED COMMIT CALL IS ANSWERED "NOT KNOWN". Through
-    /// the update, the update with its bindings, the readiness observation
+    /// the update, the update with its bindings, the update with targets,
+    /// the readiness observation
     /// and the claim: a record of the item that does not read answers
     /// `MarkNotMade` naming its binding; a ledger head that does not read
     /// answers `MarkNotMade` naming none; and a commit call the engine
@@ -19560,7 +19593,7 @@ pub(super) mod tests {
     /// A HOLDER OF ANOTHER MODE AND A PURSUER ARE ANOTHER FOR EACH OTHER, AND
     /// NO WRITE MARKS ITS WRITER'S OWN RECORD. A named writer that holds a
     /// binding of the item in another mode, Review or Judge, is another
-    /// writer for the pursuer: at each of the four sites its write is made
+    /// writer for the pursuer: at each of the five sites its write is made
     /// and marks the pursuer's record, in the write's own transaction, and
     /// its own record is moved to the written revision with no mark, so a
     /// turn start offered for its own binding owes nothing. A started record
@@ -20479,7 +20512,7 @@ pub(super) mod tests {
 
     /// THE STORE MOVES THE WRITER'S OWN RECORD INSIDE ITS MARKED WRITE, ONCE
     /// PER REVISION. A member that pursues an item writes it with its name.
-    /// At each of the four sites its own record, baselined at the item's
+    /// At each of the five sites its own record, baselined at the item's
     /// revision, stands at the revision the write made when the write is
     /// answered: one write of the row, no mark, no start, and a turn start
     /// offered for the binding owes nothing. A claim and a readiness
@@ -25680,6 +25713,250 @@ pub(super) mod tests {
                     "a store value that holds no witness: its read is shown the held turn"
                 );
                 assert_eq!(kept.row(&second).await, held);
+            }
+        }
+    }
+
+    // THE WRITES THAT CARRY TARGETS. An item's targets ride beside its
+    // released members. A write that sets them is an item write like any
+    // other for the ledger: it carries what the write carries, it makes its
+    // mark in its own transaction, and a goal created with targets begins
+    // with its binding's first record.
+
+    /// The targets the store holds for `item`.
+    async fn targets_of(kept: &Kept, item: &WorkItem) -> crate::WorkItemTargets {
+        kept.store()
+            .read_item_targets(&[crate::types::WorkItemRef {
+                realm_id: item.realm_id.clone(),
+                namespace: item.namespace.clone(),
+                item_id: item.id.clone(),
+            }])
+            .await
+            .expect("the targets")
+            .pop()
+            .expect("one answer")
+    }
+
+    /// The binding's ledger row when it has one.
+    async fn row_if_any(kept: &Kept, binding: &WorkAttentionBinding) -> Option<AttentionLedgerRow> {
+        match kept {
+            Kept::Durable(scene) => scene.row(binding),
+            Kept::Memory { store, .. } => {
+                let key = super::attention_key(
+                    &binding.work_ref.realm_id,
+                    &binding.work_ref.namespace,
+                    &binding.binding_id,
+                );
+                store
+                    .inner
+                    .read()
+                    .await
+                    .attention_weighing
+                    .get(&key)
+                    .cloned()
+            }
+        }
+    }
+
+    /// AN UPDATE THAT SETS A TARGET CARRIES WHAT THE WRITE CARRIES. One
+    /// pursuer of an item two members pursue makes the marked update with
+    /// targets: the target is set, the item moves one revision, and the
+    /// other pursuer's record is marked for that write in the same write,
+    /// so that it is owed exactly one turn, as link 1 of an exchange. On
+    /// the durable store a record of the item that does not read refuses
+    /// the write whole: the item is as it stood and no target is set.
+    #[tokio::test]
+    async fn attention_item_update_with_targets_sets_the_target_and_marks_in_the_same_write() {
+        for kept in Kept::both().await {
+            let (item, first) = kept.goal("an update that carries a target", None).await;
+            let second = another_pursuer(&kept, &item).await;
+            let item = kept.item(&item).await;
+            assert_eq!(
+                targets_of(&kept, &item).await,
+                crate::WorkItemTargets::none()
+            );
+            let written = write_item_through(
+                kept.store(),
+                ItemWriteSite::UpdateWithTargets,
+                &item,
+                Utc::now(),
+                written_by(member_of(&first)),
+            )
+            .await
+            .expect("the update with targets");
+            assert_eq!(written.revision, item.revision + 1);
+            assert_eq!(
+                targets_of(&kept, &written).await,
+                crate::WorkItemTargets::with_finish_by(finish_by_of_the_rows()),
+                "{}: the target is set",
+                kept.name()
+            );
+            assert_eq!(
+                depths(&kept, &second).await,
+                (0, 1),
+                "{}: the other pursuer's record is told of the write, in the write",
+                kept.name()
+            );
+            assert_eq!(
+                decided(&kept, &second, &written).await,
+                AttentionTurnStartDecision::Started { starts: 1 },
+                "{}: and is owed one turn for it",
+                kept.name()
+            );
+
+            if let Kept::Durable(scene) = &kept {
+                let (item, one) = scene.goal("a target and a mark that cannot be made").await;
+                let damaged = scene
+                    .raw()
+                    .execute(
+                        "UPDATE workgraph_attention_weighing SET weighing_json = '{'
+                          WHERE binding_id = ?1",
+                        [one.binding_id.as_str()],
+                    )
+                    .expect("the record");
+                assert_eq!(damaged, 1);
+                let answer = write_item_through(
+                    scene.store.as_ref(),
+                    ItemWriteSite::UpdateWithTargets,
+                    &item,
+                    Utc::now(),
+                    written_by(operator()),
+                )
+                .await;
+                assert!(
+                    matches!(
+                        &answer,
+                        Err(AttentionMarkedWriteError::MarkNotMade { binding_id: Some(binding_id), .. })
+                            if binding_id == one.binding_id.as_str()
+                    ),
+                    "{answer:?}"
+                );
+                assert_eq!(scene.item_read_again(&item).await, item);
+                assert_eq!(
+                    targets_of(&kept, &item).await,
+                    crate::WorkItemTargets::none(),
+                    "a write whose mark cannot be made sets no target"
+                );
+            }
+        }
+    }
+
+    /// A GOAL CREATED WITH TARGETS BEGINS WITH ITS BINDING'S FIRST RECORD.
+    /// The goal's item holds the targets it was created with, and its
+    /// binding has the first weighing record a goal created without
+    /// targets has: baselined at the item's revision, so nothing is owed
+    /// until the item moves.
+    #[tokio::test]
+    async fn attention_goal_created_with_targets_begins_with_its_bindings_first_record() {
+        use attention_dsl::AttentionWeighingRecord as Record;
+        for kept in Kept::both().await {
+            let (plain_item, plain) = kept.goal("a goal without targets", None).await;
+            let plain_row = row_if_any(&kept, &plain).await.expect("its first record");
+            let goal = kept
+                .service()
+                .create_goal_with_targets(
+                    goal_request(
+                        "a goal with targets",
+                        WorkAttentionMode::Pursue,
+                        session_target(),
+                    ),
+                    crate::WorkItemTargets::with_finish_by(finish_by_of_the_rows()),
+                )
+                .await
+                .expect("the goal with targets");
+            let (item, targets) = goal.item.into_parts();
+            assert_eq!(
+                targets,
+                crate::WorkItemTargets::with_finish_by(finish_by_of_the_rows())
+            );
+            assert_eq!(targets_of(&kept, &item).await, targets);
+            let row = row_if_any(&kept, &goal.attention).await;
+            assert!(
+                row.is_some(),
+                "{}: a goal created with targets has its binding's first record",
+                kept.name()
+            );
+            let row = row.expect("the first record");
+            assert_eq!(
+                (row.weighing.record, row.weighing.weighed_item_revision),
+                (Record::Baselined, item.revision),
+                "{}: baselined at the item's revision",
+                kept.name()
+            );
+            assert_eq!(
+                (
+                    plain_row.weighing.record,
+                    plain_row.weighing.weighed_item_revision
+                ),
+                (Record::Baselined, plain_item.revision),
+                "{}: as a goal created without targets is",
+                kept.name()
+            );
+            assert_eq!(
+                decided(&kept, &goal.attention, &item).await,
+                AttentionTurnStartDecision::UpToDate,
+                "{}: nothing is owed until the item moves",
+                kept.name()
+            );
+        }
+    }
+
+    /// A GOAL CREATED WITH TARGETS AND A STATED CREATOR HOLDS BOTH. The
+    /// store creates the item, its targets, the binding and the binding's
+    /// first record in one write, and the creator decides how the record
+    /// begins exactly as it does without targets: made by another than its
+    /// target the binding owes its first turn, made by its own target it is
+    /// baselined.
+    #[tokio::test]
+    async fn attention_goal_created_with_targets_and_a_stated_creator_holds_both() {
+        use crate::store::AttentionBindingCreator as Creator;
+        use attention_dsl::AttentionWeighingRecord as Record;
+        for kept in Kept::both().await {
+            let (seed, _) = kept.goal("the scope of the created goals", None).await;
+            for (creator, begins, title) in [
+                (
+                    Creator::AnotherThanTheTarget,
+                    Record::NeverWeighed,
+                    "handed over with a target",
+                ),
+                (Creator::Target, Record::Baselined, "its own, with a target"),
+            ] {
+                let (item, item_event, attention, attention_event) = goal_parts(
+                    &seed.realm_id,
+                    &seed.namespace,
+                    title,
+                    WorkAttentionMode::Pursue,
+                );
+                let created = kept
+                    .store()
+                    .insert_goal_with_targets_created_by(
+                        item,
+                        item_event,
+                        attention,
+                        attention_event,
+                        crate::WorkItemTargets::with_finish_by(finish_by_of_the_rows()),
+                        creator,
+                    )
+                    .await;
+                assert!(
+                    created.is_ok(),
+                    "{}: {title}: the goal is created: {created:?}",
+                    kept.name()
+                );
+                let (item, binding) = created.expect("the goal");
+                assert_eq!(
+                    targets_of(&kept, &item).await,
+                    crate::WorkItemTargets::with_finish_by(finish_by_of_the_rows()),
+                    "{}: {title}: the item holds its targets",
+                    kept.name()
+                );
+                let row = row_if_any(&kept, &binding).await;
+                assert_eq!(
+                    row.map(|row| row.weighing.record),
+                    Some(begins),
+                    "{}: {title}: the first record begins as the creator says",
+                    kept.name()
+                );
             }
         }
     }

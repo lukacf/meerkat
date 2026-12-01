@@ -370,7 +370,7 @@ reconciliation leaves nothing owed by a chain. A member bound by a session
 the host cannot tie to it writes as a named writer that holds no binding,
 so no chain is counted through it. A write made while a binding is paused
 never raises the depth its record owes: a paused binding takes part in no
-chain, its turn after a resume starts at the depth it owed before the
+chain, its turn after a resume starts at most at the depth it owed before the
 pause, and each pass of a chain through it needs that resume, an act from
 outside the chain.
 

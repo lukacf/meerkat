@@ -224,13 +224,15 @@ impl NoActionDeclaration {
     }
 }
 
-/// The record a session keeps of its last run when that run ended by
-/// declaring no action: which run, and what its agent declared.
+/// The record a session keeps of the last run its transcript holds, when
+/// that run ended by declaring no action: which run, and what its agent
+/// declared.
 ///
 /// It is the one place the declaration is kept once the run is over. The
 /// run's result and its terminal events are those of any completed run and
 /// carry nothing of it; a caller that wants to know asks the session
-/// ([`crate::Session::no_action_record`]).
+/// ([`crate::Session::no_action_record`]) and compares [`Self::run_id`]
+/// with the run it asks about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct NoActionRecord {
@@ -248,6 +250,16 @@ impl NoActionRecord {
             run_id,
             declaration,
         }
+    }
+
+    /// This record, when it is the record of `run_id`; nothing otherwise.
+    ///
+    /// A record names one run. A caller that asks how a particular run
+    /// ended passes that run here: a record of another run, an earlier one
+    /// included, is not an answer for it.
+    #[must_use]
+    pub fn for_run(self, run_id: &crate::lifecycle::RunId) -> Option<Self> {
+        (self.run_id == *run_id).then_some(self)
     }
 }
 

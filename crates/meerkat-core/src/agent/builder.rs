@@ -871,6 +871,7 @@ impl AgentBuilder {
             noncommitting_live_bridge_run: false,
             turn_tool_dispatch_metadata: Default::default(),
             turn_tool_choice_plan: Vec::new(),
+            turn_output_form_required: false,
             tools_config: self.tools_config,
             owned_releases: Vec::new(),
         };

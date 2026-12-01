@@ -20019,6 +20019,19 @@ impl crate::ephemeral::SessionEventTailSource for EventStoreStreamTail {
 
 #[async_trait]
 impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionService<B> {
+    async fn read_no_action_record(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+        // The session's own record of its last run, from the same
+        // authoritative session the history read observes.
+        let session = self
+            .load_authoritative_session_base_for_observation(id)
+            .await?
+            .ok_or_else(|| SessionError::NotFound { id: id.clone() })?;
+        Ok(session.no_action_record())
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &SessionId,

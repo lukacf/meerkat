@@ -20063,6 +20063,24 @@
         ],
         "type": "object"
       },
+      "SessionNoActionRecordResult": {
+        "description": "Response payload for `session/no_action_record`.",
+        "properties": {
+          "record": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WireNoActionRecord"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The record, with the run it is about. Always present; `null` when\nnothing is on record: that run did not declare, something was stored\nafter it, the stored record is not consistent with the session, or\nthe request named another run.\n\nA run that started later and stored nothing is not in the stored\nsession: the record of the earlier run is then still answered, under\nthe earlier run's id."
+          }
+        },
+        "title": "SessionNoActionRecordResult",
+        "type": "object"
+      },
       "SessionTargetBinding": {
         "oneOf": [
           {
@@ -26812,6 +26830,24 @@
           }
         ]
       },
+      "WireNoActionRecord": {
+        "description": "The record a session keeps of a run that ended by declaring no action:\nwhich run, and the reason its agent declared. It is answered while that\nrun is the last thing the session's stored transcript holds.\n\nA later server may add members; a reader ignores a member it does not\nknow.",
+        "properties": {
+          "reason": {
+            "description": "The reason the agent declared. One of `nothing_to_do`,\n`already_done`, `not_addressed_to_me`, `waiting_on_another`,\n`superseded` today. The vocabulary may grow: a reader keeps a word\nit does not know.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run that ended by declaring no action. A record names one run:\ncompare it with the run you ask about, or give that run in the\nrequest.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "reason"
+        ],
+        "type": "object"
+      },
       "WireNonPortableResourceKind": {
         "description": "Merged vocabulary of resources that cannot cross hosts (A4).\n\nNo `ScheduleTools` kind (DEC-6): A3-final permits schedule tools on\nremote members, so no producer for that kind can exist — the wire and\nmachine vocabularies agree on these six.",
         "enum": [
@@ -32589,6 +32625,44 @@
           }
         },
         "summary": "Continue session with new message"
+      }
+    },
+    "/sessions/{id}/no_action_record": {
+      "get": {
+        "operationId": "get_sessions_id_no_action_record",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNoActionRecordResult"
+                }
+              }
+            },
+            "description": "Successful response"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WireError"
+                }
+              }
+            },
+            "description": "Error response"
+          }
+        },
+        "summary": "Read the record of the session's last run when it ended by declaring no action"
       }
     },
     "/sessions/{id}/peer-response-terminal": {

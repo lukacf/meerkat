@@ -11085,14 +11085,16 @@ where
         // staged: the tool's own answer says the turn ends, and here it does
         // not. A call of the batch that waits for an external callback
         // suspends the turn; a run that owes an answer in a required output
-        // form cannot end without it; a turn authority that records no
-        // declaration cannot end the turn by one.
+        // form cannot end without it, whether the run's own schema demands
+        // it or the host that started this turn said so (a flow step whose
+        // output is JSON); a turn authority that records no declaration
+        // cannot end the turn by one.
         let no_action_refusal = if dispatch_results
             .iter()
             .any(|(_, _, result, _)| matches!(result, Err(error) if error.is_callback_pending()))
         {
             Some(crate::no_action::NoActionRefusal::TurnSuspended)
-        } else if self.config.output_schema.is_some() {
+        } else if self.config.output_schema.is_some() || self.turn_output_form_required {
             Some(crate::no_action::NoActionRefusal::OutputFormRequired)
         } else if !self.runtime_turn_authority()?.records_no_action() {
             Some(crate::no_action::NoActionRefusal::NotSupported)

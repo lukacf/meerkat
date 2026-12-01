@@ -867,8 +867,14 @@ tool arguments. Without manage scope over the mob, the forker can still:
 
 - read any of its descendants with `mob_check_member`, which answers at once
   even while the member's turn runs (`progress.run_state` is `run_open`, the
-  output preview and token count are from its last completed turn, and a
-  `note` says so). Status reads of different members never hold each other
+  output preview and token count are as of its last completed turn, and a
+  `note` says so). The preview is the most recent assistant text in the
+  member's session, not a report of how its last turn ended: a turn that
+  declared no action without text writes none, so an earlier answer stays
+  there, and how a run ended is read from the session
+  (`session/no_action_record`, which answers a record with its run's id),
+  not from this status. Status reads of
+  different members never hold each other
   up, and concurrent reads of one member share one read; a session read that
   outlives its 1 s deadline keeps running (and keeps its share of the mob's
   read capacity) until it finishes, for at most 30 s, and later reads of that
@@ -1786,8 +1792,8 @@ Get the current date and time. Returns ISO 8601 formatted datetime and Unix time
 End the turn without acting. An agent that was woken (by a peer's message, a
 schedule, a work item) and found that the right thing is to do nothing calls
 this tool instead of answering in prose. The call ends the turn at once: the
-model is not asked again, and the run completes with the declaration as
-typed data.
+model is not asked again, the run completes, and the session keeps one typed
+record of what the agent declared.
 
 **Default enabled:** Yes
 
@@ -1812,25 +1818,41 @@ and the turn goes on.
 What a caller reads afterwards:
 
 - The run completes: its terminal outcome is a completion, not a failure and
-  not a new kind of terminal. A flow step, a watcher and a journal row read a
-  completed turn.
-- The run result, the `run_completed` event and, for a turn a tracked
-  request or step started, the `interaction_complete` event carry one
-  optional member, `no_action`, with the declared `reason`. A run that did
-  not end this way has no such member.
+  not a new kind of terminal. Its result, its `run_completed` event and, for
+  a turn a tracked request or step started, its `interaction_complete` event
+  are those of any completed run and carry nothing of the declaration. A
+  flow step, a watcher and a journal row read a completed turn.
+- The session keeps one record of a run that ended this way: the run's id
+  and the declared `reason`. Ask for it: `session/no_action_record` over
+  JSON-RPC, `GET /sessions/{id}/no_action_record` over REST,
+  `Session::no_action_record()` and `SessionService::read_no_action_record`
+  in Rust. The answer is the record, or nothing (`record: null`) when
+  nothing is on record. The record is the record of ONE run and is answered
+  while that run is the last thing the session's stored transcript holds:
+  anything stored after it, a later prompt alone included, ends the answer.
+  A caller that asks about a run gives its id (`run_id` in the request,
+  `?run_id=` over REST, `no_action_record_for_run` in Rust) and is answered
+  the record only if it is that run's, or compares the record's `run_id`
+  itself.
+- Limit: a run that started later and stored nothing (its process ended, or
+  it failed in a way that discards its session, before its first commit) is
+  not in the stored session. The stored read then still answers the earlier
+  run's record, under the earlier run's id; a caller that asks with the
+  later run's id is answered nothing. A later run that fails terminally
+  before its first commit does store its session, with the record removed.
 - The run's text is what the declaring reply itself said beside the call,
   and is empty when it said nothing.
 
 The reason is a vocabulary that may grow in a later release. Write a reader
-so that it keeps a word it does not know: the run completed, whatever the
-word. The Rust type carries such a word as `NoActionReason::Unrecognized`
-and writes it back unchanged.
+of the record so that it keeps a word it does not know: the run completed,
+whatever the word. The Rust type carries such a word as
+`NoActionReason::Unrecognized` and writes it back unchanged.
 
 The reason is what the agent declared, not a finding that nothing happened.
 A turn may read, or even write, before it declares; the declaration still
 stands, and the run's `tool_calls` count says what else ran. Nothing is read
 from the agent's prose: a reply that only says "nothing to do" is an ordinary
-completion with no `no_action` member, and a reply with no text and no call
+completion with nothing on record, and a reply with no text and no call
 still fails the turn.
 
 **Where a declaration is refused.** Where the call cannot end the turn, the
@@ -1849,20 +1871,50 @@ that says so, never with "the turn ends":
 | `refusal` | When | What happens next |
 |-----------|------|-------------------|
 | `turn_suspended` | Another call of the same reply suspends the turn for an external callback | The turn is suspended, not ended. The agent can declare again when it resumes |
-| `output_form_required` | The run must answer with structured output | The turn goes on, and the run ends with its answer in that form |
+| `output_form_required` | The turn owes an answer in a required form: the run has an output schema, or the turn is a flow step whose output is JSON | The turn goes on, and it ends with its answer in that form |
 | `no_turn_round` | The call was made outside a round of a turn: a call the host dispatches itself, an application's call, a call that runs later on a human's approval | Nothing ends; the caller gets the refusal as the call's result |
+| `not_supported` | A Rust host runs the agent on a turn-state authority of its own that records no declaration | The turn goes on; the agent answers in prose |
 
-A flow step whose output is kept as text may end with a declaration, and the
-step completes. A step that expects JSON treats a declared turn as it treats
-any answer that is not in its form.
+**Flow steps.** A step whose output is kept as text may end with a
+declaration: the step completes, with the declaring reply's text as its
+output (empty when it said nothing). A step whose output is JSON (its own
+format, or a schema to validate against) owes the flow an answer in that
+form: the engine says so to the member's turn, a declaration there is
+refused with `output_form_required`, and the turn goes on to give the
+answer. Two kinds of member do not receive that word from the engine: a
+member placed on another host, and a member that runs in autonomous host
+mode. Their turn can still end by declaring, and the step then judges the
+declaring reply's text as it judges any output: text that is not JSON fails
+the step, or retries it, as its definition says. The flow's ledger does not
+carry a declaration.
+
+**Stored state and earlier releases.** The record is one member of the
+session document's metadata, written with the run's final save, so it
+becomes durable with the run's terminal. That save is best effort, like any
+run's closing save: where it lands nothing, the store holds the round's
+commit with the declaration in its run cursor, and the record is written
+when the run is resumed. The record carries a SHA-256 over its session, its
+run, its reason word and the transcript's length at the run's end, checked
+at every read. What that check shows is that a stored record is consistent
+with the document it sits in: a copied or edited record, and a record with
+anything stored after it, is not answered, and a fork does not carry it. It
+does not show who wrote the record: the hash is unkeyed, so whoever can
+write the stored document can write a consistent record. Through this
+release's API only the declared end of a run writes the member (a raw
+metadata write, backfill or removal of its key is refused); a document
+authored outside that API that is consistent is answered. An earlier release
+reads the document, writes the metadata back as it read it, and does not
+remove the member when it runs a later run; whatever that run stores
+follows the record's place, so the read then answers that nothing is on
+record, never the earlier run's reason.
 
 **Restart.** In a durable session the run cursor carries the declaration
 with the commit after the declaring round's tools. A run resumed after that
 commit ends as declared, at its boundary, without asking the model again and
 without running a tool. A run resumed between the round's two commits runs
 the round's calls again, as any resumed round does, so the declaration is
-made again, once. A release without the member reads such a cursor, ignores
-the member and asks the model again.
+made again, once. A release without the cursor's member reads such a cursor,
+ignores the member and asks the model again.
 
 **Source:** `crates/meerkat-tools/src/builtin/utility/no_action.rs`
 </Accordion>

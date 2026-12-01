@@ -298,6 +298,12 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
             "SessionInstructionStatusResult",
         ),
         RpcMethodDescriptor::typed(
+            "session/no_action_record",
+            "Read the record of the session's last run when that run ended by declaring no action; `record` is null when nothing is on record.",
+            "SessionNoActionRecordParams",
+            "SessionNoActionRecordResult",
+        ),
+        RpcMethodDescriptor::typed(
             "session/transcript_revision",
             "Read a retained immutable transcript revision body",
             "ReadSessionTranscriptRevisionParams",
@@ -1760,6 +1766,46 @@ mod tests {
                 .iter()
                 .any(|name| name == "session/set_instruction"),
             "the session instruction verbs do not need the mob surface"
+        );
+    }
+
+    /// The no-action record read: one session method with its typed request
+    /// and result contract, answered inline and present without the mob
+    /// surface.
+    #[test]
+    fn no_action_record_method_advertises_typed_contracts() {
+        let methods = rpc_method_catalog(RpcMethodCatalogOptions::documented_surface());
+        let descriptors: Vec<_> = methods
+            .iter()
+            .filter(|method| method.name == "session/no_action_record")
+            .collect();
+        assert_eq!(
+            descriptors.len(),
+            1,
+            "missing or duplicated descriptor for session/no_action_record"
+        );
+        assert_eq!(
+            descriptors[0].params_type,
+            Some("SessionNoActionRecordParams")
+        );
+        assert_eq!(
+            descriptors[0].result_type,
+            Some("SessionNoActionRecordResult")
+        );
+        assert_eq!(
+            descriptors[0].request_lifecycle.resolve(None),
+            RequestLifecycle::InlineObservation,
+            "session/no_action_record answers inline"
+        );
+        let without_mob = rpc_method_names(RpcMethodCatalogOptions {
+            mob_enabled: false,
+            ..RpcMethodCatalogOptions::documented_surface()
+        });
+        assert!(
+            without_mob
+                .iter()
+                .any(|name| name == "session/no_action_record"),
+            "the no-action record read does not need the mob surface"
         );
     }
 

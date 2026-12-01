@@ -6049,6 +6049,11 @@ where
     /// the choice for the run's `k`-th provider call, `Auto` once exhausted.
     /// Set and cleared with the overlay, so it is run-local by construction.
     pub(crate) turn_tool_choice_plan: Vec<crate::lifecycle::run_primitive::ToolChoice>,
+    /// Whether the host that started the current turn said it owes an
+    /// answer in a required form
+    /// ([`crate::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY`]). Lives
+    /// with the turn's overlay: set with it, cleared with it.
+    pub(crate) turn_output_form_required: bool,
     /// Typed tool-execution policy (per-call timeouts + concurrency bound)
     /// applied to the normal LLM-driven tool dispatch loop. Populated by the
     /// composition seam via `AgentBuilder::with_tools_config`; defaults to

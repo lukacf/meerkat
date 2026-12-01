@@ -9738,6 +9738,14 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
         })?
     }
 
+    async fn read_no_action_record(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+        // The session's own record, read from the session its actor holds.
+        Ok(self.export_session(id).await?.no_action_record())
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &SessionId,

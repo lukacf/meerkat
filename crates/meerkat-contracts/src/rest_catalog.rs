@@ -453,6 +453,14 @@ pub fn rest_path_catalog() -> Vec<RestPathDescriptor> {
             )],
         ),
         RestPathDescriptor::new(
+            "/sessions/{id}/no_action_record",
+            vec![RestOperationDescriptor::json(
+                "get",
+                "Read the record of the session's last run when it ended by declaring no action",
+                "SessionNoActionRecordResult",
+            )],
+        ),
+        RestPathDescriptor::new(
             "/mob/{id}/events",
             vec![RestOperationDescriptor::event_stream(
                 "get",

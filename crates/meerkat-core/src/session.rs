@@ -2206,9 +2206,9 @@ pub const SESSION_RUN_CURSOR_KEY: &str = "session_run_cursor_v1";
 /// complete the provider-adjacent `ToolResults` set.
 pub(crate) const SESSION_PENDING_CALLBACK_BATCH_KEY: &str = "session_pending_callback_batch_v1";
 
-/// Metadata key holding the record of the session's last run when that run
-/// ended by declaring no action. Written with the run's final save, read
-/// through [`Session::no_action_record`].
+/// Metadata key holding the record of a run that ended by declaring no
+/// action. Written with the run's final save, read through
+/// [`Session::no_action_record`].
 pub(crate) const SESSION_NO_ACTION_RECORD_KEY: &str = "session_no_action_record_v1";
 
 /// The stored form of [`crate::no_action::NoActionRecord`]. A member another
@@ -2219,19 +2219,31 @@ struct StoredNoActionRecord {
     run_id: crate::lifecycle::RunId,
     /// The reason word, as declared.
     reason: crate::no_action::NoActionReason,
-    /// What binds the reason to its run and its session
+    /// How many messages the transcript held when the run ended. The record
+    /// is answered only while the transcript still holds exactly that many:
+    /// whatever a later run saved follows them.
+    transcript_len: usize,
+    /// What ties the three members above to this session
     /// ([`no_action_record_binding`]).
     binding: String,
 }
 
-/// The binding of a no-action record: a SHA-256 over the session, the run
-/// and the reason word. It ties the reason to the one run of the one session
-/// it was declared in; it is unkeyed, like the stored digests it stands
-/// beside, and does not stop a writer of the store.
+/// The binding of a no-action record: a SHA-256 over the session, the run,
+/// the reason word and the transcript's length at the run's end.
+///
+/// It shows that a stored record is CONSISTENT: the same reason, for the
+/// same run of the same session, at the same place in the transcript as
+/// when it was written. It does not show WHO wrote it. It is unkeyed, like
+/// the stored digests it stands beside: whoever can write the stored
+/// document can write a consistent record. In this build one function
+/// writes the member ([`Session::record_declared_no_action`], called by the
+/// declared end of a run) and no raw metadata call sets, backfills or
+/// removes it; a document written outside this API is outside that claim.
 fn no_action_record_binding(
     session_id: &SessionId,
     run_id: &crate::lifecycle::RunId,
     reason: &str,
+    transcript_len: usize,
 ) -> String {
     let mut hasher = Sha256::new();
     for part in [
@@ -2239,6 +2251,7 @@ fn no_action_record_binding(
         session_id.to_string().as_str(),
         run_id.to_string().as_str(),
         reason,
+        transcript_len.to_string().as_str(),
     ] {
         hasher.update(part.as_bytes());
         hasher.update([0_u8]);
@@ -8390,57 +8403,90 @@ impl Session {
 
     /// Record that run `run_id` ended by declaring no action.
     ///
-    /// This is the one persisted record of a declared run's end. The loop
-    /// writes it from the turn machine's fact at the completed terminal, in
-    /// the save that removes the run cursor, so it becomes durable with the
-    /// run's terminal and never beside it.
+    /// This is the one persisted record of a declared run's end and this is
+    /// its one writer. The loop calls it from the turn machine's fact at the
+    /// completed terminal, right before the save that removes the run
+    /// cursor, so a stored document never holds the record beside an open
+    /// cursor of its run, and the record becomes durable with the run's
+    /// terminal. That save is best effort like any run's closing save: where
+    /// it lands nothing, the store still holds the round's commit with the
+    /// declaration in its cursor, and the record is written when the run is
+    /// resumed from it or by the next save that lands.
     pub(crate) fn record_declared_no_action(
         &mut self,
         run_id: &crate::lifecycle::RunId,
         declaration: &crate::no_action::NoActionDeclaration,
     ) -> Result<(), serde_json::Error> {
+        let transcript_len = self.messages.len();
         let stored = StoredNoActionRecord {
             run_id: run_id.clone(),
             reason: declaration.reason.clone(),
-            binding: no_action_record_binding(&self.id, run_id, declaration.reason.as_str()),
+            transcript_len,
+            binding: no_action_record_binding(
+                &self.id,
+                run_id,
+                declaration.reason.as_str(),
+                transcript_len,
+            ),
         };
         let value = serde_json::to_value(stored)?;
         self.set_metadata_unchecked(SESSION_NO_ACTION_RECORD_KEY, value);
         Ok(())
     }
 
-    /// Remove the record of a declared run's end: a run that starts makes
-    /// the record's run an earlier one.
+    /// Remove the record of a declared run's end from the live session when
+    /// a run starts. The removal is durable with that run's first save; the
+    /// read does not rest on it ([`Self::no_action_record`]).
     pub(crate) fn clear_no_action_record(&mut self) {
         self.remove_metadata_unchecked(SESSION_NO_ACTION_RECORD_KEY);
     }
 
-    /// The record of this session's last run, when that run ended by
-    /// declaring no action ([`crate::no_action::NoActionRecord`]).
+    /// The record of the last run this session's transcript holds, when
+    /// that run ended by declaring no action
+    /// ([`crate::no_action::NoActionRecord`]).
     ///
-    /// `None` when nothing is on record that this session vouches for: the
-    /// last run did not declare, or the stored member is not this session's
-    /// record of its last run. The member is answered only when
+    /// `None` when nothing is on record that this document is consistent
+    /// with. The stored member is answered only when
     ///
-    /// - it decodes and its binding verifies for this session, its run and
-    ///   its reason (a copy in another session and an edited reason or run
-    ///   are not answered), and
-    /// - the latest assistant message of the transcript that names a run
-    ///   names the record's run. A build that does not know the record
-    ///   keeps the member through its own later runs; their messages follow
-    ///   the declaring one, so the earlier run's reason is never answered
-    ///   for them.
+    /// - it decodes and its binding verifies for this session, its run, its
+    ///   reason and its place in the transcript (a copy in another session
+    ///   and an edited reason, run or place are not answered);
+    /// - the transcript holds exactly as many messages as when the run
+    ///   ended: whatever a later run saved, a prompt alone included,
+    ///   follows them, so the record is not answered after it; and
+    /// - the latest assistant message that names a run names the record's.
     ///
-    /// The record speaks of the last run only: this build removes it when a
-    /// run starts. Compare [`crate::no_action::NoActionRecord::run_id`] with
-    /// the run you ask about.
+    /// A build that does not know the record keeps the member through its
+    /// own later runs and never removes it; the last two checks are what
+    /// keep the earlier run's reason from being answered for them. This
+    /// build also removes the member when a run starts.
+    ///
+    /// What the answer is not: it is not a statement about a run that left
+    /// nothing in this document. A run that started after the record's and
+    /// saved nothing (it failed before its first save, or the process ended
+    /// first) is not in the document, and the answer still names the
+    /// earlier run. The record always names its run: compare
+    /// [`crate::no_action::NoActionRecord::run_id`] with the run you ask
+    /// about. Nor does a consistent record show who wrote it: the binding is
+    /// an unkeyed SHA-256 over the session, the run, the reason word and the
+    /// transcript's length, so whoever can write the stored document can
+    /// write a consistent record. Through this build's API only the
+    /// declared end of a run writes the member.
     pub fn no_action_record(&self) -> Option<crate::no_action::NoActionRecord> {
         let stored: StoredNoActionRecord =
             serde_json::from_value(self.metadata.get(SESSION_NO_ACTION_RECORD_KEY)?.clone())
                 .ok()?;
         if stored.binding
-            != no_action_record_binding(&self.id, &stored.run_id, stored.reason.as_str())
+            != no_action_record_binding(
+                &self.id,
+                &stored.run_id,
+                stored.reason.as_str(),
+                stored.transcript_len,
+            )
         {
+            return None;
+        }
+        if self.messages.len() != stored.transcript_len {
             return None;
         }
         let latest_run = self.messages.iter().rev().find_map(|m| match m {
@@ -8454,6 +8500,16 @@ impl Session {
             stored.run_id,
             crate::no_action::NoActionDeclaration::new(stored.reason),
         ))
+    }
+
+    /// The record of `run_id`, when that run ended by declaring no action
+    /// and its record is answered ([`Self::no_action_record`]). A record of
+    /// another run, an earlier one included, is not an answer for `run_id`.
+    pub fn no_action_record_for_run(
+        &self,
+        run_id: &crate::lifecycle::RunId,
+    ) -> Option<crate::no_action::NoActionRecord> {
+        self.no_action_record()?.for_run(run_id)
     }
 
     /// Whether this session is a deferred template: it carries no messages

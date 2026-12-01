@@ -924,6 +924,17 @@ async fn a_copied_or_edited_record_is_not_answered() {
         "a record moved to another run is not answered"
     );
 
+    // Another place in the transcript under the same binding.
+    let mut shifted = live.session.clone();
+    let mut value = stored.clone();
+    value["transcript_len"] = serde_json::json!(live.session.messages().len() + 1);
+    shifted.set_metadata_unchecked_for_test(key, value);
+    assert_eq!(
+        shifted.no_action_record(),
+        None,
+        "a record moved to another place in the transcript is not answered"
+    );
+
     // A member that does not decode.
     let mut broken = live.session.clone();
     broken.set_metadata_unchecked_for_test(key, serde_json::json!("nothing_to_do"));
@@ -952,5 +963,234 @@ fn the_record_key_is_refused_to_raw_metadata_writes() {
             .metadata()
             .contains_key(crate::session::SESSION_NO_ACTION_RECORD_KEY),
         "a raw write of the record's key is refused"
+    );
+}
+
+/// A copy of the session document as v0.9.19 reads and writes it
+/// (`crates/meerkat-core/src/session.rs` at that tag: `SessionSerde`, lines
+/// 1075 to 1089, and the borrowed writer beside it): closed at the top
+/// level, with metadata as an open map. Messages, times and usage are kept
+/// as raw values here: the rows are about the top level and the map.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+struct ReleasedSessionDocument {
+    version: u32,
+    id: serde_json::Value,
+    messages: Vec<serde_json::Value>,
+    created_at: serde_json::Value,
+    updated_at: serde_json::Value,
+    #[serde(default)]
+    metadata: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<serde_json::Value>,
+    #[serde(default)]
+    model_routing_control: Vec<serde_json::Value>,
+}
+
+/// The document of `session` as the released reader decodes it.
+fn released_document(session: &Session) -> ReleasedSessionDocument {
+    serde_json::from_value(serde_json::to_value(session).expect("the session encodes"))
+        .expect("the released reader decodes a document that carries the record")
+}
+
+/// The session this build reads from a document the released writer wrote.
+fn reread(document: &ReleasedSessionDocument) -> Session {
+    serde_json::from_value(serde_json::to_value(document).expect("the released writer encodes"))
+        .expect("this build reads the rewritten document")
+}
+
+/// A build without the record reads the document that carries it (the
+/// record adds no member at the document's closed top level; it is one
+/// entry of the open metadata map) and writes the map back as it read it.
+/// What this build then answers:
+///
+/// - after a rewrite alone, the record: the document is as the declared run
+///   left it;
+/// - after that build's later run that answered, nothing: the member is
+///   still in the document, and the transcript no longer ends where the
+///   declared run left it;
+/// - after that build's later run that saved its prompt and no answer,
+///   nothing, for the same reason.
+///
+/// The earlier run's reason is answered in none of them.
+#[tokio::test]
+async fn a_released_reader_keeps_the_record_and_its_later_runs_are_answered_with_nothing() {
+    let live = declared_run(vec![(
+        "call-na",
+        NO_ACTION_TOOL_NAME,
+        r#"{"reason":"superseded"}"#,
+    )])
+    .await;
+    let key = crate::session::SESSION_NO_ACTION_RECORD_KEY;
+
+    // Read and rewritten, nothing else.
+    let document = released_document(&live.session);
+    assert!(
+        document.metadata.contains_key(key),
+        "the released reader holds the member in its metadata map"
+    );
+    let rewritten = reread(&document);
+    assert_eq!(
+        rewritten.no_action_record(),
+        live.session.no_action_record(),
+        "a rewrite alone keeps the record"
+    );
+    assert_eq!(
+        recorded(&rewritten),
+        declared(KnownNoActionReason::Superseded)
+    );
+
+    // That build's later run, which answered: its prompt and its stamped
+    // answer follow, and the member is still there.
+    let prompt = serde_json::to_value(Message::User(meerkat_core::types::UserMessage::text(
+        "a later prompt",
+    )))
+    .expect("a user message encodes");
+    let mut answer = BlockAssistantMessage::new(
+        vec![AssistantBlock::Text {
+            text: "a later answer".to_string(),
+            meta: None,
+        }],
+        StopReason::EndTurn,
+    );
+    answer.identity = meerkat_core::types::TranscriptMessageIdentity::default()
+        .with_run_id(meerkat_core::lifecycle::RunId::new());
+    let answer = serde_json::to_value(Message::BlockAssistant(answer)).expect("an answer encodes");
+
+    let mut answered = released_document(&live.session);
+    answered.messages.push(prompt.clone());
+    answered.messages.push(answer);
+    assert!(answered.metadata.contains_key(key));
+    assert_eq!(
+        reread(&answered).no_action_record(),
+        None,
+        "a later run that answered is never answered with the earlier run's reason"
+    );
+
+    // That build's later run, which saved its prompt and no answer.
+    let mut unanswered = released_document(&live.session);
+    unanswered.messages.push(prompt);
+    assert!(unanswered.metadata.contains_key(key));
+    assert_eq!(
+        reread(&unanswered).no_action_record(),
+        None,
+        "a later run that left only its prompt is not answered with the earlier run's reason"
+    );
+}
+
+/// The record has one writer in this build, the declared end of a run, and
+/// no raw metadata call sets, backfills or removes it. What the binding
+/// shows is that a stored record is consistent with its session, its run,
+/// its reason and the transcript's length; it does not show who wrote the
+/// document. A document written outside this API (by a writer of the
+/// store, or decoded from bytes a host authored) is answered when it is
+/// consistent: that is the stated limit, and the last assertion is its row.
+#[tokio::test]
+async fn the_record_has_one_writer_and_its_binding_shows_consistency_not_authorship() {
+    let live = declared_run(vec![(
+        "call-na",
+        NO_ACTION_TOOL_NAME,
+        r#"{"reason":"already_done"}"#,
+    )])
+    .await;
+    let key = crate::session::SESSION_NO_ACTION_RECORD_KEY;
+    let stored = live
+        .session
+        .metadata()
+        .get(key)
+        .cloned()
+        .expect("the record is stored");
+
+    // No raw call changes the member of a session that holds it.
+    let mut session = live.session.clone();
+    session.set_metadata(key, serde_json::json!("overwritten"));
+    assert!(!session.backfill_metadata_if_absent(key, serde_json::json!("backfilled")));
+    session.remove_metadata(key);
+    assert_eq!(
+        session.metadata().get(key),
+        Some(&stored),
+        "raw metadata calls leave the record as its one writer wrote it"
+    );
+
+    // Nor does one set it on a session that holds none.
+    let mut bare = fresh_session();
+    bare.set_metadata(key, stored.clone());
+    assert!(!bare.backfill_metadata_if_absent(key, stored.clone()));
+    assert!(!bare.metadata().contains_key(key));
+
+    // The limit: a document authored outside this API that carries a
+    // consistent member is answered. The binding is consistency, not
+    // authorship.
+    let authored = reread(&released_document(&live.session));
+    assert_eq!(authored.no_action_record(), live.session.no_action_record());
+}
+
+/// The stated limit of the read. A run that started later and stored
+/// nothing (it was stopped before its first save, as by a process death,
+/// or it failed there) is not in the stored document: the document is the
+/// one the declared run left, so its record is still answered, and it
+/// names the declared run, not the later one. The live session of the
+/// later run answers nothing. A caller that asks about a run compares the
+/// record's run id.
+#[tokio::test]
+async fn a_later_run_that_stored_nothing_leaves_the_stored_record_naming_the_earlier_run() {
+    let live = declared_run(vec![(
+        "call-na",
+        NO_ACTION_TOOL_NAME,
+        r#"{"reason":"nothing_to_do"}"#,
+    )])
+    .await;
+    let earlier = run_of(&live);
+
+    let client = ScriptedClient::new(vec![Step::Hang]);
+    let tools = RecordingTools::new(declaring_tools(), None);
+    let checkpointer = RecordingCheckpointer::new();
+    let mut agent = build_agent(
+        live.session.clone(),
+        &client,
+        &tools,
+        Some(Arc::clone(&checkpointer)),
+        true,
+        None,
+    )
+    .await;
+    let stopped = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        agent.run("a later prompt".into()),
+    )
+    .await;
+    assert!(
+        stopped.is_err(),
+        "the later run is stopped before its model answered"
+    );
+    assert!(
+        checkpointer.commits().is_empty(),
+        "the later run stored nothing"
+    );
+    assert_eq!(
+        agent.session().no_action_record(),
+        None,
+        "the later run's live session answers nothing"
+    );
+
+    // The stored document is the one the declared run left.
+    let stored = live
+        .session
+        .no_action_record()
+        .expect("the stored document still holds the declared run's record");
+    assert_eq!(
+        stored.run_id, earlier,
+        "the record names the run it is about, which is not the later run"
+    );
+    // A reader that holds another run's id is answered nothing for it; one
+    // that holds the declared run's id is answered its record.
+    assert_eq!(
+        live.session
+            .no_action_record_for_run(&meerkat_core::lifecycle::RunId::new()),
+        None
+    );
+    assert_eq!(
+        live.session.no_action_record_for_run(&earlier),
+        Some(stored)
     );
 }

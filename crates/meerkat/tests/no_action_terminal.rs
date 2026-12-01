@@ -223,6 +223,9 @@ struct Reading {
     transcript: Vec<&'static str>,
     /// How many requests the model was asked.
     model_requests: usize,
+    /// What the session has on record for its last run, as the service
+    /// answers it: `{"reason": word}`, or null when nothing is on record.
+    recorded: Value,
 }
 
 impl Fixture {
@@ -357,7 +360,23 @@ impl Fixture {
             input_status,
             transcript,
             model_requests: self.model.asked(),
+            recorded: self.recorded().await,
         }
+    }
+
+    /// What the session's service answers for the session's record:
+    /// `{"reason": word}`, or null when nothing is on record.
+    async fn recorded(&self) -> Value {
+        meerkat_core::service::SessionService::read_no_action_record(
+            self.service.as_ref(),
+            &self.session,
+        )
+        .await
+        .expect("the service reads the session's record")
+        .map_or(
+            Value::Null,
+            |record| json!({ "reason": record.declaration.reason.as_str() }),
+        )
     }
 
     async fn close(self) {
@@ -378,7 +397,7 @@ impl Fixture {
     /// interaction terminals the session publishes for it, as its sender
     /// reads them. Returns the completion, serialized, and every
     /// `interaction_complete` and `interaction_failed` event of the step.
-    async fn tracked_step_turn(&self) -> (Value, Vec<Value>) {
+    async fn tracked_step_turn(&self) -> (Value, Vec<Value>, Value) {
         let mut events = self
             .service
             .subscribe_session_events(&self.session)
@@ -442,7 +461,7 @@ impl Fixture {
                 wait = Duration::from_secs(1);
             }
         }
-        (completion, terminals)
+        (completion, terminals, self.recorded().await)
     }
 }
 
@@ -454,8 +473,8 @@ fn declares(reason: &'static str) -> Answer {
 }
 
 /// The agent's only answer is the declaration. The turn ends there: the
-/// model is not asked again, the run completes, and the run result and the
-/// run's terminal event carry the declared reason as typed data.
+/// model is not asked again, the run completes, and the session's record,
+/// read through its service, carries the declared reason as typed data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_declared_no_action_ends_the_turn_with_its_typed_reason() {
     tokio::time::timeout(TURN_DEADLINE, async {
@@ -463,14 +482,11 @@ async fn a_declared_no_action_ends_the_turn_with_its_typed_reason() {
         let reading = fixture.woken_turn().await;
 
         assert_eq!(
-            (
-                reading.completion["no_action"]["reason"].clone(),
-                reading.model_requests
-            ),
+            (reading.recorded["reason"].clone(), reading.model_requests),
             (json!("nothing_to_do"), 1),
-            "the run result carries no no-action declaration: {}; the model was asked {} time(s); \
+            "the session has no declaration on record: {}; the model was asked {} time(s); \
              the completion reads {}",
-            reading.completion["no_action"],
+            reading.recorded,
             reading.model_requests,
             reading.completion["completion_type"],
         );
@@ -482,10 +498,9 @@ async fn a_declared_no_action_ends_the_turn_with_its_typed_reason() {
         let event = reading
             .run_completed_event
             .expect("the session's stream holds the run's terminal event");
-        assert_eq!(
-            event["no_action"]["reason"],
-            json!("nothing_to_do"),
-            "the run's terminal event carries the declared reason: {event}"
+        assert!(
+            event.get("no_action").is_none() && reading.completion.get("no_action").is_none(),
+            "the run's result and terminal event are those of any completed run: {event}"
         );
         assert_eq!(
             (
@@ -517,7 +532,7 @@ async fn a_turn_that_answers_in_prose_declares_nothing() {
         assert_eq!(reading.completion["completion_type"], json!("completed"));
         assert_eq!(reading.completion["text"], json!(PROSE));
         assert!(
-            reading.completion.get("no_action").is_none(),
+            reading.recorded.is_null(),
             "a prose answer declares nothing: {}",
             reading.completion
         );
@@ -559,7 +574,7 @@ async fn every_closed_reason_is_carried_as_declared() {
             .await;
             let reading = fixture.woken_turn().await;
             assert_eq!(
-                reading.completion["no_action"],
+                reading.recorded,
                 json!({ "reason": reason }),
                 "the declared reason {reason} is on the run result: {}",
                 reading.completion
@@ -599,7 +614,7 @@ async fn a_declaration_after_a_tool_that_wrote_is_recorded_as_declared() {
         let reading = fixture.woken_turn().await;
 
         assert_eq!(
-            reading.completion["no_action"],
+            reading.recorded,
             json!({ "reason": "already_done" }),
             "the declaration stands after another tool call: {}",
             reading.completion
@@ -644,7 +659,7 @@ async fn a_reason_outside_the_closed_set_declares_nothing_and_the_turn_goes_on()
 
         assert_eq!(reading.completion["completion_type"], json!("completed"));
         assert!(
-            reading.completion.get("no_action").is_none(),
+            reading.recorded.is_null(),
             "an unknown word declares nothing: {}",
             reading.completion
         );
@@ -677,7 +692,7 @@ async fn a_turn_that_says_nothing_still_fails() {
             "an empty reply does not complete the turn: {}",
             reading.completion
         );
-        assert!(reading.completion.get("no_action").is_none());
+        assert!(reading.recorded.is_null());
         assert!(reading.run_completed_event.is_none());
         fixture.close().await;
     })
@@ -686,8 +701,8 @@ async fn a_turn_that_says_nothing_still_fails() {
 }
 
 /// A turn that a tracked step started declares no action: the step's
-/// interaction terminal is published once, it is a completion, and the party
-/// that sent the step reads the declared reason on it.
+/// interaction terminal is published once, it is the completion of any
+/// step, and the session's record carries the declared reason.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tracked_step_that_declares_publishes_one_completion_its_sender_reads() {
     tokio::time::timeout(TURN_DEADLINE, async {
@@ -696,13 +711,10 @@ async fn a_tracked_step_that_declares_publishes_one_completion_its_sender_reads(
             Answer::Text(FALLBACK),
         ])
         .await;
-        let (completion, terminals) = fixture.tracked_step_turn().await;
+        let (completion, terminals, recorded) = fixture.tracked_step_turn().await;
 
         assert_eq!(completion["completion_type"], json!("completed"));
-        assert_eq!(
-            completion["no_action"]["reason"],
-            json!("not_addressed_to_me")
-        );
+        assert_eq!(recorded["reason"], json!("not_addressed_to_me"));
         assert_eq!(
             terminals.len(),
             1,
@@ -714,10 +726,9 @@ async fn a_tracked_step_that_declares_publishes_one_completion_its_sender_reads(
             json!("interaction_complete"),
             "a declared step completes: {terminal}"
         );
-        assert_eq!(
-            terminal["no_action"]["reason"],
-            json!("not_addressed_to_me"),
-            "the sender reads the declared reason: {terminal}"
+        assert!(
+            terminal.get("no_action").is_none(),
+            "the step's terminal is the terminal of any completed step: {terminal}"
         );
         assert_eq!(fixture.model.asked(), 1, "the model is not asked again");
         fixture.close().await;
@@ -740,7 +751,7 @@ async fn a_tracked_step_that_declares_with_text_publishes_the_text_and_the_reaso
             Answer::Text(FALLBACK),
         ])
         .await;
-        let (completion, terminals) = fixture.tracked_step_turn().await;
+        let (completion, terminals, recorded) = fixture.tracked_step_turn().await;
 
         assert_eq!(completion["completion_type"], json!("completed"));
         assert_eq!(
@@ -751,7 +762,7 @@ async fn a_tracked_step_that_declares_with_text_publishes_the_text_and_the_reaso
         let terminal = &terminals[0];
         assert_eq!(terminal["type"], json!("interaction_complete"));
         assert_eq!(terminal["result"], json!(PROSE));
-        assert_eq!(terminal["no_action"]["reason"], json!("already_done"));
+        assert_eq!(recorded["reason"], json!("already_done"));
         fixture.close().await;
     })
     .await
@@ -759,12 +770,12 @@ async fn a_tracked_step_that_declares_with_text_publishes_the_text_and_the_reaso
 }
 
 /// Control: a tracked step whose turn answers in prose publishes one
-/// completion without the member.
+/// completion and leaves nothing on record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tracked_step_that_answers_in_prose_publishes_one_completion_without_the_member() {
     tokio::time::timeout(TURN_DEADLINE, async {
         let fixture = Fixture::new(vec![Answer::Text(PROSE)]).await;
-        let (completion, terminals) = fixture.tracked_step_turn().await;
+        let (completion, terminals, recorded) = fixture.tracked_step_turn().await;
 
         assert_eq!(completion["completion_type"], json!("completed"));
         assert_eq!(
@@ -776,8 +787,8 @@ async fn a_tracked_step_that_answers_in_prose_publishes_one_completion_without_t
         assert_eq!(terminal["type"], json!("interaction_complete"));
         assert_eq!(terminal["result"], json!(PROSE));
         assert!(
-            terminal.get("no_action").is_none(),
-            "a turn that declared nothing has no member: {terminal}"
+            recorded.is_null(),
+            "a turn that declared nothing leaves nothing on record: {recorded}"
         );
         fixture.close().await;
     })

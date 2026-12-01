@@ -537,6 +537,14 @@ where
                     message: format!("invalid turn-scoped deferred tool authorities: {error}"),
                 })?
                 .unwrap_or_default();
+            let output_form_required = dispatch_context
+                .remove(crate::service::TURN_OUTPUT_FORM_REQUIRED_CONTEXT_KEY)
+                .map(serde_json::from_value::<bool>)
+                .transpose()
+                .map_err(|error| ToolScopeStageError::Owner {
+                    message: format!("invalid turn-scoped output form requirement: {error}"),
+                })?
+                .unwrap_or(false);
             let allow = overlay
                 .allowed_tools
                 .map(|tools| tools.into_iter().collect::<HashSet<_>>());
@@ -552,9 +560,11 @@ where
             )?;
             self.turn_tool_dispatch_metadata = dispatch_context;
             self.turn_tool_choice_plan = overlay.tool_choice_plan;
+            self.turn_output_form_required = output_form_required;
         } else {
             self.turn_tool_dispatch_metadata.clear();
             self.turn_tool_choice_plan.clear();
+            self.turn_output_form_required = false;
             handle.clear_turn_overlay()?;
         }
         Ok(())
@@ -3924,6 +3934,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             noncommitting_live_bridge_run: true,
             turn_tool_dispatch_metadata: Default::default(),
             turn_tool_choice_plan: Vec::new(),
+            turn_output_form_required: false,
             tools_config: self.tools_config.clone(),
             // The operation agent borrows this agent's resources; it never
             // releases them.

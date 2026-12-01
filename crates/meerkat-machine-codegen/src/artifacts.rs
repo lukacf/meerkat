@@ -6691,6 +6691,46 @@ mod tests {
         }
     }
 
+    /// The two peer id invariants call a native predicate each. The Rust
+    /// natives read each endpoint once; the model keeps the pairwise
+    /// statement, so TLC checks the property as it was stated before.
+    #[test]
+    fn mob_peer_id_invariant_natives_are_stated_pairwise_in_the_tla_model() {
+        let model = render_machine_semantic_model(&mob_machine()).expect("render MobMachine model");
+        let body_after = |definition: &str| {
+            let mut lines = model.lines().skip_while(|line| *line != definition);
+            assert_eq!(lines.next(), Some(definition), "the model defines it");
+            lines
+                .take_while(|line| line.starts_with("    "))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            body_after(
+                "mob_machine_member_peer_id_ownership_is_global(current_endpoints, prior_endpoints) =="
+            ),
+            [
+                "    /\\ \\A agent_identity \\in DOMAIN current_endpoints : mob_machine_member_peer_id_available_for_identity(current_endpoints, prior_endpoints, agent_identity, current_endpoints[agent_identity])",
+                "    /\\ \\A agent_identity \\in DOMAIN prior_endpoints : \\A prior_endpoint \\in prior_endpoints[agent_identity] : mob_machine_member_peer_id_available_for_identity(current_endpoints, prior_endpoints, agent_identity, prior_endpoint)",
+            ]
+        );
+        assert_eq!(
+            body_after("mob_machine_live_member_peer_ids_are_unique(current_endpoints) =="),
+            [
+                "    \\A agent_identity \\in DOMAIN current_endpoints : \\A other_identity \\in DOMAIN current_endpoints : agent_identity = other_identity \\/ current_endpoints[agent_identity].peer_id /= current_endpoints[other_identity].peer_id",
+            ]
+        );
+        for invariant in [
+            "member_peer_id_ownership_is_global_across_generations == mob_machine_member_peer_id_ownership_is_global(member_peer_endpoints, member_prior_peer_endpoints)",
+            "live_member_peer_ids_are_unique == mob_machine_live_member_peer_ids_are_unique(member_peer_endpoints)",
+        ] {
+            assert!(
+                model.lines().any(|line| line == invariant),
+                "the model states the invariant as one call: {invariant}"
+            );
+        }
+    }
+
     #[test]
     fn mob_placed_kickoff_correlation_tla_helper_covers_every_shared_input_namespace() {
         let model = render_machine_semantic_model(&mob_machine()).expect("render MobMachine model");
@@ -12144,6 +12184,35 @@ impl<'a> MachineTlaCompiler<'a> {
         pushln!(
             out,
             "    /\\ \\A other_identity \\in DOMAIN prior_endpoints : other_identity = agent_identity \\/ \\A endpoint \\in prior_endpoints[other_identity] : endpoint.peer_id /= candidate_endpoint.peer_id"
+        );
+        // The two peer id invariants' predicates. The Rust natives read each
+        // endpoint once; the model states the property pairwise, as the
+        // invariants read before they called a native.
+        writeln!(
+            out,
+            "{}(current_endpoints, prior_endpoints) ==",
+            prefix("mob_machine_member_peer_id_ownership_is_global")
+        )
+        .expect("write to string");
+        pushln!(
+            out,
+            "    /\\ \\A agent_identity \\in DOMAIN current_endpoints : {}(current_endpoints, prior_endpoints, agent_identity, current_endpoints[agent_identity])",
+            prefix("mob_machine_member_peer_id_available_for_identity")
+        );
+        pushln!(
+            out,
+            "    /\\ \\A agent_identity \\in DOMAIN prior_endpoints : \\A prior_endpoint \\in prior_endpoints[agent_identity] : {}(current_endpoints, prior_endpoints, agent_identity, prior_endpoint)",
+            prefix("mob_machine_member_peer_id_available_for_identity")
+        );
+        writeln!(
+            out,
+            "{}(current_endpoints) ==",
+            prefix("mob_machine_live_member_peer_ids_are_unique")
+        )
+        .expect("write to string");
+        pushln!(
+            out,
+            "    \\A agent_identity \\in DOMAIN current_endpoints : \\A other_identity \\in DOMAIN current_endpoints : agent_identity = other_identity \\/ current_endpoints[agent_identity].peer_id /= current_endpoints[other_identity].peer_id"
         );
         writeln!(
             out,

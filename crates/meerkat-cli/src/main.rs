@@ -17059,240 +17059,58 @@ async fn resume_session_with_llm_override(
         let (manifest, persistence) = create_persistence_bundle(scope).await?;
         let store = persistence.session_store();
         log_stage("load_persisted");
-        let session = store
-            .load(&session_id)
+        let session = load_cli_resumable_session(store.as_ref(), &session_id)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to load session: {e}"))?
-            .ok_or_else(|| exit_status::session_not_found(&session_id))?;
-        // A help session continues only on the live session its help entry
-        // point built: refuse the rebuild before anything is composed.
-        meerkat::help::HelpSessionNotResumable::check(&session).map_err(anyhow::Error::new)?;
-        let message_count = session.messages().len();
-        let stored_metadata = session
-            .session_metadata()
-            .ok_or_else(|| anyhow::anyhow!("persisted session {session_id} is missing metadata"))?;
-        // A mob member's session is its mob's to materialize: a standalone
-        // resume would build the member outside its mob, bypassing its wake,
-        // its wiring and its tools. No mob runs in this command's process, so
-        // it is refused typed; deliver to the member through its mob, which
-        // wakes it.
-        if let Some(binding) = stored_metadata.mob_member_binding.as_ref() {
-            return Err(exit_status::typed_failure(
-                meerkat_core::SessionError::Unsupported(format!(
-                    "session {session_id} belongs to member '{}' of mob '{}': deliver to the member through its mob, which wakes it",
-                    binding.member, binding.mob_id
-                )),
-                ToString::to_string,
-            ));
-        }
-        let build_state = session.build_state().unwrap_or_default();
-        let mut tooling = stored_metadata.tooling.clone();
-        let explicit_tooling = if yolo || tools.is_some() {
-            Some(resolve_tool_preset(tools.unwrap_or(ToolPreset::Safe), yolo))
-        } else {
-            None
-        };
-        if let Some(resolved) = explicit_tooling {
-            tooling.builtins =
-                meerkat_core::ToolCategoryOverride::from_effective(resolved.builtins);
-            tooling.shell = meerkat_core::ToolCategoryOverride::from_effective(resolved.shell);
-            tooling.memory = meerkat_core::ToolCategoryOverride::from_effective(resolved.memory);
-            tooling.workgraph =
-                meerkat_core::ToolCategoryOverride::from_effective(resolved.workgraph);
-            tooling.mob = meerkat_core::ToolCategoryOverride::from_effective(resolved.mob);
-        }
-
-        let model_override = if provider.is_some() && model.is_none() {
-            Some(stored_metadata.model.clone())
-        } else {
-            model
-        };
-        let mut limits = build_state
-            .budget_limits
-            .clone()
-            .unwrap_or_else(|| config.budget_limits());
-        if let Some(dur) = duration {
-            limits.max_duration = Some(dur);
-        }
-        if let Some(calls) = max_tool_calls {
-            limits.max_tool_calls = Some(calls);
-        }
-        let budget_override = if has_max_duration || has_max_tool_calls {
-            Some(limits)
-        } else {
-            None
-        };
-
-        let keep_alive_override = (keep_alive || stdin_events).then_some(true);
-        let keep_alive =
-            resolve_keep_alive(keep_alive_override.unwrap_or(stored_metadata.keep_alive))?;
-        log_stage("load_mcp_external_tools");
-
-        // Build factory with flags restored from stored session metadata
-        let project_root = scope.context_root.clone().unwrap_or_else(|| {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            find_project_root(&cwd).unwrap_or(cwd)
-        });
-        let store_path = persistence
-            .store_path()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| realm_store_path(&manifest, scope));
-
-        let mut factory = AgentFactory::new(store_path)
-            .session_store(store.clone())
-            .runtime_root(
-                meerkat_store::realm_paths_in(
-                    &scope.locator.state_root,
-                    scope.locator.realm.as_str(),
-                )
-                .root,
-            )
-            .project_root(project_root.clone())
-            .builtins(tooling.builtins.resolve(config.tools.builtins_enabled))
-            .shell(tooling.shell.resolve(config.tools.shell_enabled))
-            .workgraph(tooling.workgraph.resolve(config.tools.workgraph_enabled))
-            .schedule(config.tools.schedule_enabled)
-            .mob(config.tools.mob_enabled);
-        if let Some(context_root) = scope.context_root.clone() {
-            factory = factory.context_root(context_root);
-        }
-        if let Some(user_root) = scope.user_config_root.clone() {
-            factory = factory.user_config_root(user_root);
-        }
-        let factory = with_cli_confinement(factory, &config, scope, &project_root)?;
-        let host_launch_guard = cli_host_launch_guard(&factory);
-
-        #[cfg(feature = "comms")]
-        let factory = factory.comms(
-            !comms_overrides.disabled
-                && (tooling.comms.resolve(config.tools.comms_enabled)
-                    || keep_alive
-                    || comms_overrides.requires_runtime()),
-        );
-        let (governed_mcp, governed_refused_mcp) = match governed_configured_mcp_servers(
-            &persistence,
-            scope,
-            &config.tools.mcp_servers,
-            factory.host_confinement(),
-        )
-        .await?
-        {
-            Some(governed) => (Some(governed.servers), governed.refused),
-            None => (None, Vec::new()),
-        };
-        let factory = with_governed_mcp_auth(factory, scope, governed_mcp.as_deref(), mcp_auth)?;
-        // The loader's router launches stdio servers inside the factory's
-        // own launch boundary.
-        let mcp_stdio_profile = cli_mcp_stdio_profile(&factory);
-
-        log_stage("build_cli_persistent_service");
-        // Build persistent session service for resume — durable runtime
-        // semantics AND the canonical reconfigure host.
-        //
-        // Resume must not take the hostless path: the factory advertises
-        // `brain_swap` from the same config every other CLI path uses, so a
-        // resumed session would accept the call, commit the request, and never
-        // realize it. Routing through the shared CLI builder is what keeps
-        // resume identical to a fresh run.
-        let schedule_service = persistence.schedule_service();
-        // Whether this host's agents may write a schedule that creates a
-        // session, from the host's own configuration.
-        schedule_service
-            .allow_agent_session_creation(config.tools.agent_schedules_may_create_sessions);
-        #[cfg(feature = "mob")]
-        let run_schedule_service = schedule_service.clone();
-        let default_schedule_tools =
-            Some(Arc::new(ScheduleToolDispatcher::new(schedule_service))
-                as Arc<dyn AgentToolDispatcher>);
-        let default_workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
-            scoped_workgraph_service(scope, &persistence),
-        )) as Arc<dyn AgentToolDispatcher>);
-        let (service, resume_adapter) = build_cli_runtime_backed_service_waiting_for_mcp(
-            factory,
-            config.clone(),
-            persistence.clone(),
-            config_base_dir.join("config_state.json"),
-            default_schedule_tools,
-            default_workgraph_tools,
-            Some(scope),
-            governed_mcp_wait(governed_mcp.as_deref(), wait_for_mcp),
-        )?;
-
-        log_stage("compose_external_tool_dispatchers");
-        #[cfg(feature = "mob")]
-        let run_mob_tools = if tooling.mob.resolve(config.tools.mob_enabled) {
-            log_stage("get_or_create_mob_persistent_service");
-            let mob_persistent = remember_mob_persistent_service(scope, Arc::clone(&service))?;
-            let run_mob_service: Arc<dyn meerkat_mob::MobSessionService> =
-                Arc::new(MobCliSessionService::new(mob_persistent));
-            let ctx = prepare_run_mob_tools(scope, run_mob_service).await?;
-            // The members of these mobs hold the schedule tools of this
-            // run's schedule service: their schedule writes are judged by
-            // the mobs' own wiring.
-            run_schedule_service.attach_write_judge(Arc::new(
-                meerkat_mob_mcp::MobScheduleWriteJudge::new(&ctx.state),
-            ));
-            if keep_alive {
-                ctx.state.set_detached_completion_delivery(
-                    meerkat_mob_mcp::DetachedCompletionDelivery::Available,
-                );
-                if let Err(error) = ctx.state.bind_continuations(
-                    persistence.runtime_delivery_inbox(),
-                    &persistence.continuation_bindings(),
-                ) {
-                    tracing::warn!(%error, "fork_off and council run in the turn: continuation owner not bound");
-                }
-            }
-            Some(ctx)
-        } else {
-            None
-        };
-        #[cfg(not(feature = "mob"))]
-        let run_mob_tools: Option<()> = None;
-        // Prepare epoch-local bindings before MCP startup so resumed sessions
-        // stage and apply MCP surface lifecycle directly on the session-owned
-        // MeerkatMachine handle.
-        let resume_bindings = resume_adapter
-            .prepare_bindings(session_id.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("runtime bindings: {e}"))?;
-        #[cfg(feature = "local-authorization")]
-        bind_stock_session_agent(
-            &persistence,
-            &resume_adapter,
+            .map_err(|refusal| refusal.into_command_error(&session_id))?;
+        let CliResumedSessionParts {
+            service,
+            resume_adapter,
+            mcp_adapter,
+            #[cfg(feature = "mob")]
+                run_mob_tools: _run_mob_tools,
+            host_launch_guard,
+            keep_alive,
+            model,
+            max_tokens,
+            build,
+            parsed_labels,
+        } = compose_cli_resumed_session(
             &session_id,
-            governed_mcp.as_deref().unwrap_or_default(),
-        )
-        .await?;
-
-        // Load optional MCP tools immediately before external tool composition so
-        // later early-return windows cannot skip adapter shutdown.
-        let (mcp_external_tools, mcp_adapter) = if governed_mcp.is_some() {
-            (None, None)
-        } else {
-            load_mcp_external_tools(
-                scope,
-                &config.tools.mcp_servers,
+            session,
+            scope,
+            &config,
+            &config_base_dir,
+            &manifest,
+            &persistence,
+            CliResumeOverrides {
+                yolo,
+                tools,
+                provider,
+                model,
+                duration,
+                max_tool_calls,
+                has_max_duration,
+                has_max_tool_calls,
+                keep_alive,
+                stdin_events,
+                comms_overrides: comms_overrides.clone(),
+                hooks_override,
+                merged_provider_params,
+                reasoning_effort,
+                max_tokens,
+                parsed_output_schema,
+                no_web_search,
+                runtime_preload_skills,
+                parsed_app_context,
+                auth_binding,
+                labels,
                 wait_for_mcp,
                 mcp_auth,
-                Some(Arc::clone(resume_bindings.external_tool_surface())),
-                mcp_stdio_profile,
-                Some(&CliMcpRouterOwner::resumed(&session_id, &stored_metadata)),
-            )
-            .await?
-        };
-        // Mob tools now flow through mob_tools (factory pattern), not external_tools.
-        // Only MCP tools remain as external_tools.
-        let external_tools = mcp_external_tools;
-        #[cfg(feature = "mob")]
-        let mob_tools_factory: Option<Arc<dyn meerkat_core::service::MobToolsFactory>> =
-            run_mob_tools.as_ref().map(|ctx| {
-                Arc::new(meerkat_mob_mcp::AgentMobToolSurfaceFactory::new(
-                    Arc::clone(&ctx.state),
-                )) as Arc<dyn meerkat_core::service::MobToolsFactory>
-            });
-        #[cfg(not(feature = "mob"))]
-        let mob_tools_factory: Option<Arc<dyn meerkat_core::service::MobToolsFactory>> = None;
+                llm_override,
+            },
+            &log_stage,
+        )
+        .await?;
 
         let output_pipeline = CliOutputPipeline::new(
             stream,
@@ -17308,127 +17126,10 @@ async fn resume_session_with_llm_override(
             cli_run_total_source(keep_alive),
         )?;
 
-        // Wave-c C-12: lift runtime-side preload-skill names into typed
-        // `SkillKey`s (builtin source) before the SessionBuildOptions
-        // construction so a parse error surfaces loud on resume instead
-        // of panicking at the collect site.
-        let resumed_preload_skills: Option<Vec<meerkat_core::skills::SkillKey>> =
-            if runtime_preload_skills.is_empty() {
-                None
-            } else {
-                let keys: Result<Vec<_>, _> = runtime_preload_skills
-                    .into_iter()
-                    .map(|raw| {
-                        meerkat_core::skills::SkillName::parse(&raw)
-                            .map(meerkat_core::skills::SkillKey::builtin)
-                            .map_err(|e| {
-                                anyhow::anyhow!("invalid preloaded skill name `{raw}`: {e}")
-                            })
-                    })
-                    .collect();
-                Some(keys?)
-            };
-
-        let hooks_override =
-            (hooks_override != HookRunOverrides::default()).then_some(hooks_override);
-        let comms_name_override = if cfg!(feature = "comms") && !comms_overrides.disabled {
-            comms_overrides.name.clone().or_else(|| {
-                comms_overrides
-                    .requires_runtime()
-                    .then(|| format!("cli/{session_id}"))
-            })
-        } else {
-            None
-        };
         // A resume-time CLI system prompt is turn input, not recovered session
         // configuration. Keep it outside the recovery/build identity ledger and
         // admit it exactly once with the runtime prompt below.
         let turn_system_prompt = system_prompt;
-        let recovery_overrides = meerkat_core::session_recovery::SurfaceSessionRecoveryOverrides {
-            model: model_override,
-            provider: provider.map(Provider::as_core),
-            provider_params: merged_provider_params
-                .map(meerkat_core::lifecycle::run_primitive::TurnMetadataOverride::Set),
-            // `--reasoning-effort` sets the session's level, and
-            // `--no-reasoning-effort` removes it; neither keeps it.
-            reasoning_effort,
-            max_tokens,
-            output_schema: parsed_output_schema,
-            keep_alive: keep_alive_override,
-            comms_name: comms_name_override,
-            peer_meta: comms_overrides.peer_meta,
-            hooks_override,
-            budget_limits: budget_override,
-            override_builtins: explicit_tooling.map(|resolved| resolved.builtins),
-            override_shell: explicit_tooling.map(|resolved| resolved.shell),
-            override_memory: explicit_tooling.map(|resolved| resolved.memory),
-            override_workgraph: explicit_tooling.map(|resolved| resolved.workgraph),
-            override_mob: explicit_tooling.map(|resolved| resolved.mob),
-            override_web_search: if no_web_search { Some(false) } else { None },
-            preload_skills: resumed_preload_skills,
-            app_context: parsed_app_context,
-            ..Default::default()
-        };
-        // A resume that names the reasoning effort level in two places that
-        // disagree is the caller's request. The recovery applies this rule
-        // too, but reports its refusal as text; asked here first, with the
-        // same inputs, the typed refusal stays in the error chain and the
-        // command exits as an invalid request, as on a new session.
-        meerkat_core::resolve_session_provider_params(
-            stored_metadata.provider_params.as_ref(),
-            recovery_overrides
-                .provider_params
-                .as_ref()
-                .map(meerkat_core::lifecycle::run_primitive::TurnMetadataOverride::as_ref),
-            recovery_overrides.reasoning_effort.clone(),
-        )
-        .map_err(anyhow::Error::new)?;
-        let recovered = meerkat_core::session_recovery::build_recovered_session(
-            session,
-            &recovery_overrides,
-            meerkat_core::session_recovery::SurfaceSessionRecoveryContext {
-                realm_id: Some(scope.locator.realm.clone()),
-                instance_id: scope.instance_id.clone(),
-                backend: Some(manifest.backend.as_str().to_string()),
-                config_generation: stored_metadata.config_generation,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let model = recovered.model;
-        let max_tokens = recovered.max_tokens;
-        let keep_alive = resolve_keep_alive(recovered.keep_alive)?;
-        let mut build = recovered.build;
-        build.external_tools = external_tools;
-        // Recovery leaves the declarative servers empty; a governed resume
-        // re-supplies the effective set for the factory to authorize.
-        if let Some(servers) = governed_mcp {
-            build.mcp_servers = servers;
-        }
-        build.refused_mcp_servers = governed_refused_mcp;
-        build.llm_client_override =
-            llm_override.map(meerkat::encode_llm_client_override_for_service);
-        build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(resume_bindings);
-        if let Some(auth_binding) = auth_binding {
-            build.auth_binding = Some(auth_binding);
-        }
-        build.mob_tools = mob_tools_factory;
-
-        let parsed_labels = if labels.is_empty() {
-            None
-        } else {
-            Some(std::collections::BTreeMap::from_iter(labels))
-        };
-        meerkat::surface::validate_raw_labels(parsed_labels.as_ref())
-            .map_err(|e| anyhow::anyhow!(e))?;
-
-        tracing::info!(
-            "Resuming session {} with {} messages (provider: {:?}, model: {})",
-            session_id,
-            message_count,
-            build.provider,
-            model
-        );
 
         #[cfg(feature = "comms")]
         let mut stdin_reader_handle: Option<tokio::task::JoinHandle<()>> = None;
@@ -17438,23 +17139,19 @@ async fn resume_session_with_llm_override(
             // staged in the build config. The service builds the agent (which picks up
             // the resume_session), runs the first turn, and returns RunResult.
             log_stage("service.create_session(start)");
-            let create_result = service
-                .create_session(CreateSessionRequest {
-                    injected_context: Vec::new(),
-                    model,
-                    prompt: prompt.clone().into(),
-                    system_prompt: meerkat_core::SystemPromptOverride::Inherit,
-                    max_tokens,
-                    event_tx: output_pipeline.event_sender(),
-
-                    // Always defer — runtime adapter handles execution.
-                    initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
-                    deferred_prompt_policy: DeferredPromptPolicy::Discard,
-                    build: Some(build),
-                    labels: parsed_labels,
-                })
-                .await
-                .map_err(session_err_to_anyhow)?;
+            let create_result = start_cli_resumed_session(
+                &service,
+                &resume_adapter,
+                scope,
+                &persistence,
+                model,
+                prompt.clone(),
+                max_tokens,
+                output_pipeline.event_sender(),
+                build,
+                parsed_labels,
+            )
+            .await?;
 
             let additional_instructions = if instructions.is_empty() {
                 None
@@ -17464,33 +17161,6 @@ async fn resume_session_with_llm_override(
 
             // Route through runtime adapter (same pattern as run command)
             let session_id = create_result.session_id.clone();
-            let publication_actor_witness = service
-                .live_session_actor_witness(&session_id)
-                .await
-                .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "resumed session {session_id} has no exact live actor publication authority"
-                )
-            })?;
-            let executor = Box::new(CliRuntimeExecutor {
-                service: service.clone() as Arc<dyn meerkat_core::service::SessionService>,
-                #[cfg(feature = "session-store")]
-                persistent_service: Some(service.clone()),
-                #[cfg(feature = "session-store")]
-                publication_actor_witness: Some(publication_actor_witness),
-                session_id: session_id.clone(),
-                runtime_adapter: resume_adapter.clone(),
-                workgraph_service: Some(scoped_workgraph_service(scope, &persistence)),
-                event_tx: output_pipeline.event_sender(),
-            });
-            resume_adapter
-                .register_session_with_executor(session_id.clone(), executor)
-                .await
-                .map_err(|error| {
-                    exit_status::typed_failure(error, |error| {
-                        format!("runtime executor registration failed: {error}")
-                    })
-                })?;
 
             #[cfg(feature = "comms")]
             if stdin_events && keep_alive {
@@ -17664,6 +17334,579 @@ async fn resume_session_with_llm_override(
 
         Ok(())
     }
+}
+
+/// Why a stored session is not resumed, before anything is composed for it.
+#[cfg(feature = "session-store")]
+enum CliResumeLoadRefusal {
+    /// The store did not answer the load.
+    Load(meerkat::SessionStoreError),
+    /// The store holds no such session.
+    NotFound,
+    /// A help session continues only on the live session its help entry
+    /// point built.
+    Help(meerkat::help::HelpSessionNotResumable),
+    /// The stored record holds no session metadata.
+    MissingMetadata,
+    /// A mob member's session is its mob's to materialize.
+    MobMember { member: String, mob_id: String },
+}
+
+#[cfg(feature = "session-store")]
+impl CliResumeLoadRefusal {
+    /// The error `rkat resume` exits with, as before the load had a type.
+    fn into_command_error(self, session_id: &SessionId) -> anyhow::Error {
+        match self {
+            Self::Load(e) => anyhow::anyhow!("Failed to load session: {e}"),
+            Self::NotFound => exit_status::session_not_found(session_id),
+            Self::Help(refusal) => anyhow::Error::new(refusal),
+            Self::MissingMetadata => {
+                anyhow::anyhow!("persisted session {session_id} is missing metadata")
+            }
+            Self::MobMember { member, mob_id } => exit_status::typed_failure(
+                meerkat_core::SessionError::Unsupported(format!(
+                    "session {session_id} belongs to member '{member}' of mob '{mob_id}': deliver to the member through its mob, which wakes it"
+                )),
+                ToString::to_string,
+            ),
+        }
+    }
+}
+
+/// Load a stored session for a resume and refuse the ones that are not
+/// resumed standalone, in the order `rkat resume` always asked: the load
+/// itself, a session the store does not hold, a help session, a record with
+/// no session metadata, a mob member's session.
+#[cfg(feature = "session-store")]
+async fn load_cli_resumable_session(
+    store: &dyn meerkat::SessionStore,
+    session_id: &SessionId,
+) -> Result<Session, CliResumeLoadRefusal> {
+    let session = store
+        .load(session_id)
+        .await
+        .map_err(CliResumeLoadRefusal::Load)?
+        .ok_or(CliResumeLoadRefusal::NotFound)?;
+    // A help session continues only on the live session its help entry
+    // point built: refuse the rebuild before anything is composed.
+    meerkat::help::HelpSessionNotResumable::check(&session).map_err(CliResumeLoadRefusal::Help)?;
+    let stored_metadata = session
+        .session_metadata()
+        .ok_or(CliResumeLoadRefusal::MissingMetadata)?;
+    // A mob member's session is its mob's to materialize: a standalone
+    // resume would build the member outside its mob, bypassing its wake,
+    // its wiring and its tools. No mob runs in this command's process, so
+    // it is refused typed; deliver to the member through its mob, which
+    // wakes it.
+    if let Some(binding) = stored_metadata.mob_member_binding.as_ref() {
+        return Err(CliResumeLoadRefusal::MobMember {
+            member: binding.member.to_string(),
+            mob_id: binding.mob_id.to_string(),
+        });
+    }
+    Ok(session)
+}
+
+/// What a resume supplies beyond the stored session's own facts: the
+/// command's flags. A resume that supplies nothing leaves every field at
+/// its empty value.
+#[cfg(feature = "session-store")]
+struct CliResumeOverrides {
+    yolo: bool,
+    tools: Option<ToolPreset>,
+    provider: Option<Provider>,
+    model: Option<String>,
+    duration: Option<Duration>,
+    max_tool_calls: Option<usize>,
+    has_max_duration: bool,
+    has_max_tool_calls: bool,
+    keep_alive: bool,
+    stdin_events: bool,
+    comms_overrides: CommsOverrides,
+    hooks_override: HookRunOverrides,
+    merged_provider_params: Option<meerkat_core::lifecycle::run_primitive::ProviderParamsOverride>,
+    reasoning_effort: Option<
+        meerkat_core::lifecycle::run_primitive::TurnMetadataOverride<
+            meerkat_core::model_profile::capabilities::EffortLevel,
+        >,
+    >,
+    max_tokens: Option<u32>,
+    parsed_output_schema: Option<OutputSchema>,
+    no_web_search: bool,
+    runtime_preload_skills: Vec<String>,
+    parsed_app_context: Option<serde_json::Value>,
+    auth_binding: Option<AuthBindingRef>,
+    labels: Vec<(String, String)>,
+    wait_for_mcp: bool,
+    mcp_auth: CliMcpAuthMode,
+    llm_override: Option<Arc<dyn meerkat_client::LlmClient>>,
+}
+
+/// A stored session composed for a resume, up to its create: the session
+/// service and runtime it will live in, what must stay alive beside it,
+/// and the request its create takes.
+#[cfg(feature = "session-store")]
+struct CliResumedSessionParts {
+    service: Arc<CliPersistentService>,
+    resume_adapter: Arc<meerkat_runtime::MeerkatMachine>,
+    mcp_adapter: Option<Arc<McpRouterAdapter>>,
+    #[cfg(feature = "mob")]
+    run_mob_tools: Option<RunMobToolsContext>,
+    host_launch_guard: Option<Arc<meerkat_core::confinement::UntrustedPathFn>>,
+    keep_alive: bool,
+    model: String,
+    max_tokens: Option<u32>,
+    build: SessionBuildOptions,
+    parsed_labels: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// Compose a stored session for a resume: the factory with the session's
+/// stored tool flags, the realm's governed MCP servers, the session service
+/// and runtime, the mob tools, the session's runtime bindings and its stock
+/// agent binding, the MCP tools, and the build recovered from the session's
+/// own facts under `overrides`. `rkat resume` composes with its flags; a
+/// schedule host that makes a stored session live for a due delivery
+/// composes with none, so the session is bound and served as the same
+/// session resumed by hand.
+#[cfg(feature = "session-store")]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn compose_cli_resumed_session(
+    session_id: &SessionId,
+    session: Session,
+    scope: &RuntimeScope,
+    config: &Config,
+    config_base_dir: &std::path::Path,
+    manifest: &meerkat_store::RealmManifest,
+    persistence: &PersistenceBundle,
+    overrides: CliResumeOverrides,
+    log_stage: &(dyn Fn(&str) + Sync),
+) -> anyhow::Result<CliResumedSessionParts> {
+    let CliResumeOverrides {
+        yolo,
+        tools,
+        provider,
+        model,
+        duration,
+        max_tool_calls,
+        has_max_duration,
+        has_max_tool_calls,
+        keep_alive,
+        stdin_events,
+        comms_overrides,
+        hooks_override,
+        merged_provider_params,
+        reasoning_effort,
+        max_tokens,
+        parsed_output_schema,
+        no_web_search,
+        runtime_preload_skills,
+        parsed_app_context,
+        auth_binding,
+        labels,
+        wait_for_mcp,
+        mcp_auth,
+        llm_override,
+    } = overrides;
+    let store = persistence.session_store();
+    let message_count = session.messages().len();
+    let stored_metadata = session
+        .session_metadata()
+        .ok_or_else(|| anyhow::anyhow!("persisted session {session_id} is missing metadata"))?;
+    let build_state = session.build_state().unwrap_or_default();
+    let mut tooling = stored_metadata.tooling.clone();
+    let explicit_tooling = if yolo || tools.is_some() {
+        Some(resolve_tool_preset(tools.unwrap_or(ToolPreset::Safe), yolo))
+    } else {
+        None
+    };
+    if let Some(resolved) = explicit_tooling {
+        tooling.builtins = meerkat_core::ToolCategoryOverride::from_effective(resolved.builtins);
+        tooling.shell = meerkat_core::ToolCategoryOverride::from_effective(resolved.shell);
+        tooling.memory = meerkat_core::ToolCategoryOverride::from_effective(resolved.memory);
+        tooling.workgraph = meerkat_core::ToolCategoryOverride::from_effective(resolved.workgraph);
+        tooling.mob = meerkat_core::ToolCategoryOverride::from_effective(resolved.mob);
+    }
+
+    let model_override = if provider.is_some() && model.is_none() {
+        Some(stored_metadata.model.clone())
+    } else {
+        model
+    };
+    let mut limits = build_state
+        .budget_limits
+        .clone()
+        .unwrap_or_else(|| config.budget_limits());
+    if let Some(dur) = duration {
+        limits.max_duration = Some(dur);
+    }
+    if let Some(calls) = max_tool_calls {
+        limits.max_tool_calls = Some(calls);
+    }
+    let budget_override = if has_max_duration || has_max_tool_calls {
+        Some(limits)
+    } else {
+        None
+    };
+
+    let keep_alive_override = (keep_alive || stdin_events).then_some(true);
+    let keep_alive = resolve_keep_alive(keep_alive_override.unwrap_or(stored_metadata.keep_alive))?;
+    log_stage("load_mcp_external_tools");
+
+    // Build factory with flags restored from stored session metadata
+    let project_root = scope.context_root.clone().unwrap_or_else(|| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        find_project_root(&cwd).unwrap_or(cwd)
+    });
+    let store_path = persistence
+        .store_path()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| realm_store_path(&manifest, scope));
+
+    let mut factory = AgentFactory::new(store_path)
+        .session_store(store.clone())
+        .runtime_root(
+            meerkat_store::realm_paths_in(&scope.locator.state_root, scope.locator.realm.as_str())
+                .root,
+        )
+        .project_root(project_root.clone())
+        .builtins(tooling.builtins.resolve(config.tools.builtins_enabled))
+        .shell(tooling.shell.resolve(config.tools.shell_enabled))
+        .workgraph(tooling.workgraph.resolve(config.tools.workgraph_enabled))
+        .schedule(config.tools.schedule_enabled)
+        .mob(config.tools.mob_enabled);
+    if let Some(context_root) = scope.context_root.clone() {
+        factory = factory.context_root(context_root);
+    }
+    if let Some(user_root) = scope.user_config_root.clone() {
+        factory = factory.user_config_root(user_root);
+    }
+    let factory = with_cli_confinement(factory, &config, scope, &project_root)?;
+    let host_launch_guard = cli_host_launch_guard(&factory);
+
+    #[cfg(feature = "comms")]
+    let factory = factory.comms(
+        !comms_overrides.disabled
+            && (tooling.comms.resolve(config.tools.comms_enabled)
+                || keep_alive
+                || comms_overrides.requires_runtime()),
+    );
+    let (governed_mcp, governed_refused_mcp) = match governed_configured_mcp_servers(
+        &persistence,
+        scope,
+        &config.tools.mcp_servers,
+        factory.host_confinement(),
+    )
+    .await?
+    {
+        Some(governed) => (Some(governed.servers), governed.refused),
+        None => (None, Vec::new()),
+    };
+    let factory = with_governed_mcp_auth(factory, scope, governed_mcp.as_deref(), mcp_auth)?;
+    // The loader's router launches stdio servers inside the factory's
+    // own launch boundary.
+    let mcp_stdio_profile = cli_mcp_stdio_profile(&factory);
+
+    log_stage("build_cli_persistent_service");
+    // Build persistent session service for resume — durable runtime
+    // semantics AND the canonical reconfigure host.
+    //
+    // Resume must not take the hostless path: the factory advertises
+    // `brain_swap` from the same config every other CLI path uses, so a
+    // resumed session would accept the call, commit the request, and never
+    // realize it. Routing through the shared CLI builder is what keeps
+    // resume identical to a fresh run.
+    let schedule_service = persistence.schedule_service();
+    // Whether this host's agents may write a schedule that creates a
+    // session, from the host's own configuration.
+    schedule_service.allow_agent_session_creation(config.tools.agent_schedules_may_create_sessions);
+    #[cfg(feature = "mob")]
+    let run_schedule_service = schedule_service.clone();
+    let default_schedule_tools = Some(
+        Arc::new(ScheduleToolDispatcher::new(schedule_service)) as Arc<dyn AgentToolDispatcher>
+    );
+    let default_workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
+        scoped_workgraph_service(scope, &persistence),
+    )) as Arc<dyn AgentToolDispatcher>);
+    let (service, resume_adapter) = build_cli_runtime_backed_service_waiting_for_mcp(
+        factory,
+        config.clone(),
+        persistence.clone(),
+        config_base_dir.join("config_state.json"),
+        default_schedule_tools,
+        default_workgraph_tools,
+        Some(scope),
+        governed_mcp_wait(governed_mcp.as_deref(), wait_for_mcp),
+    )?;
+
+    log_stage("compose_external_tool_dispatchers");
+    #[cfg(feature = "mob")]
+    let run_mob_tools = if tooling.mob.resolve(config.tools.mob_enabled) {
+        log_stage("get_or_create_mob_persistent_service");
+        let mob_persistent = remember_mob_persistent_service(scope, Arc::clone(&service))?;
+        let run_mob_service: Arc<dyn meerkat_mob::MobSessionService> =
+            Arc::new(MobCliSessionService::new(mob_persistent));
+        let ctx = prepare_run_mob_tools(scope, run_mob_service).await?;
+        // The members of these mobs hold the schedule tools of this
+        // run's schedule service: their schedule writes are judged by
+        // the mobs' own wiring.
+        run_schedule_service.attach_write_judge(Arc::new(
+            meerkat_mob_mcp::MobScheduleWriteJudge::new(&ctx.state),
+        ));
+        if keep_alive {
+            ctx.state.set_detached_completion_delivery(
+                meerkat_mob_mcp::DetachedCompletionDelivery::Available,
+            );
+            if let Err(error) = ctx.state.bind_continuations(
+                persistence.runtime_delivery_inbox(),
+                &persistence.continuation_bindings(),
+            ) {
+                tracing::warn!(%error, "fork_off and council run in the turn: continuation owner not bound");
+            }
+        }
+        Some(ctx)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "mob"))]
+    let run_mob_tools: Option<()> = None;
+    // Prepare epoch-local bindings before MCP startup so resumed sessions
+    // stage and apply MCP surface lifecycle directly on the session-owned
+    // MeerkatMachine handle.
+    let resume_bindings = resume_adapter
+        .prepare_bindings(session_id.clone())
+        .await
+        .map_err(|e| anyhow::anyhow!("runtime bindings: {e}"))?;
+    #[cfg(feature = "local-authorization")]
+    bind_stock_session_agent(
+        &persistence,
+        &resume_adapter,
+        &session_id,
+        governed_mcp.as_deref().unwrap_or_default(),
+    )
+    .await?;
+
+    // Load optional MCP tools immediately before external tool composition so
+    // later early-return windows cannot skip adapter shutdown.
+    let (mcp_external_tools, mcp_adapter) = if governed_mcp.is_some() {
+        (None, None)
+    } else {
+        load_mcp_external_tools(
+            scope,
+            &config.tools.mcp_servers,
+            wait_for_mcp,
+            mcp_auth,
+            Some(Arc::clone(resume_bindings.external_tool_surface())),
+            mcp_stdio_profile,
+            Some(&CliMcpRouterOwner::resumed(&session_id, &stored_metadata)),
+        )
+        .await?
+    };
+    // Mob tools now flow through mob_tools (factory pattern), not external_tools.
+    // Only MCP tools remain as external_tools.
+    let external_tools = mcp_external_tools;
+    #[cfg(feature = "mob")]
+    let mob_tools_factory: Option<Arc<dyn meerkat_core::service::MobToolsFactory>> =
+        run_mob_tools.as_ref().map(|ctx| {
+            Arc::new(meerkat_mob_mcp::AgentMobToolSurfaceFactory::new(
+                Arc::clone(&ctx.state),
+            )) as Arc<dyn meerkat_core::service::MobToolsFactory>
+        });
+    #[cfg(not(feature = "mob"))]
+    let mob_tools_factory: Option<Arc<dyn meerkat_core::service::MobToolsFactory>> = None;
+
+    // Wave-c C-12: lift runtime-side preload-skill names into typed
+    // `SkillKey`s (builtin source) before the SessionBuildOptions
+    // construction so a parse error surfaces loud on resume instead
+    // of panicking at the collect site.
+    let resumed_preload_skills: Option<Vec<meerkat_core::skills::SkillKey>> =
+        if runtime_preload_skills.is_empty() {
+            None
+        } else {
+            let keys: Result<Vec<_>, _> = runtime_preload_skills
+                .into_iter()
+                .map(|raw| {
+                    meerkat_core::skills::SkillName::parse(&raw)
+                        .map(meerkat_core::skills::SkillKey::builtin)
+                        .map_err(|e| anyhow::anyhow!("invalid preloaded skill name `{raw}`: {e}"))
+                })
+                .collect();
+            Some(keys?)
+        };
+
+    let hooks_override = (hooks_override != HookRunOverrides::default()).then_some(hooks_override);
+    let comms_name_override = if cfg!(feature = "comms") && !comms_overrides.disabled {
+        comms_overrides.name.clone().or_else(|| {
+            comms_overrides
+                .requires_runtime()
+                .then(|| format!("cli/{session_id}"))
+        })
+    } else {
+        None
+    };
+    let recovery_overrides = meerkat_core::session_recovery::SurfaceSessionRecoveryOverrides {
+        model: model_override,
+        provider: provider.map(Provider::as_core),
+        provider_params: merged_provider_params
+            .map(meerkat_core::lifecycle::run_primitive::TurnMetadataOverride::Set),
+        // `--reasoning-effort` sets the session's level, and
+        // `--no-reasoning-effort` removes it; neither keeps it.
+        reasoning_effort,
+        max_tokens,
+        output_schema: parsed_output_schema,
+        keep_alive: keep_alive_override,
+        comms_name: comms_name_override,
+        peer_meta: comms_overrides.peer_meta,
+        hooks_override,
+        budget_limits: budget_override,
+        override_builtins: explicit_tooling.map(|resolved| resolved.builtins),
+        override_shell: explicit_tooling.map(|resolved| resolved.shell),
+        override_memory: explicit_tooling.map(|resolved| resolved.memory),
+        override_workgraph: explicit_tooling.map(|resolved| resolved.workgraph),
+        override_mob: explicit_tooling.map(|resolved| resolved.mob),
+        override_web_search: if no_web_search { Some(false) } else { None },
+        preload_skills: resumed_preload_skills,
+        app_context: parsed_app_context,
+        ..Default::default()
+    };
+    // A resume that names the reasoning effort level in two places that
+    // disagree is the caller's request. The recovery applies this rule
+    // too, but reports its refusal as text; asked here first, with the
+    // same inputs, the typed refusal stays in the error chain and the
+    // command exits as an invalid request, as on a new session.
+    meerkat_core::resolve_session_provider_params(
+        stored_metadata.provider_params.as_ref(),
+        recovery_overrides
+            .provider_params
+            .as_ref()
+            .map(meerkat_core::lifecycle::run_primitive::TurnMetadataOverride::as_ref),
+        recovery_overrides.reasoning_effort.clone(),
+    )
+    .map_err(anyhow::Error::new)?;
+    let recovered = meerkat_core::session_recovery::build_recovered_session(
+        session,
+        &recovery_overrides,
+        meerkat_core::session_recovery::SurfaceSessionRecoveryContext {
+            realm_id: Some(scope.locator.realm.clone()),
+            instance_id: scope.instance_id.clone(),
+            backend: Some(manifest.backend.as_str().to_string()),
+            config_generation: stored_metadata.config_generation,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let model = recovered.model;
+    let max_tokens = recovered.max_tokens;
+    let keep_alive = resolve_keep_alive(recovered.keep_alive)?;
+    let mut build = recovered.build;
+    build.external_tools = external_tools;
+    // Recovery leaves the declarative servers empty; a governed resume
+    // re-supplies the effective set for the factory to authorize.
+    if let Some(servers) = governed_mcp {
+        build.mcp_servers = servers;
+    }
+    build.refused_mcp_servers = governed_refused_mcp;
+    build.llm_client_override = llm_override.map(meerkat::encode_llm_client_override_for_service);
+    build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(resume_bindings);
+    if let Some(auth_binding) = auth_binding {
+        build.auth_binding = Some(auth_binding);
+    }
+    build.mob_tools = mob_tools_factory;
+
+    let parsed_labels = if labels.is_empty() {
+        None
+    } else {
+        Some(std::collections::BTreeMap::from_iter(labels))
+    };
+    meerkat::surface::validate_raw_labels(parsed_labels.as_ref())
+        .map_err(|e| anyhow::anyhow!(e))?;
+
+    tracing::info!(
+        "Resuming session {} with {} messages (provider: {:?}, model: {})",
+        session_id,
+        message_count,
+        build.provider,
+        model
+    );
+
+    Ok(CliResumedSessionParts {
+        service,
+        resume_adapter,
+        mcp_adapter,
+        #[cfg(feature = "mob")]
+        run_mob_tools,
+        host_launch_guard,
+        keep_alive,
+        model,
+        max_tokens,
+        build,
+        parsed_labels,
+    })
+}
+
+/// Create a composed resumed session with its first turn deferred, and
+/// register the CLI's runtime executor for it with its runtime. Nothing is
+/// admitted here: the caller admits the turn's input through the runtime.
+#[cfg(feature = "session-store")]
+#[allow(clippy::too_many_arguments)]
+async fn start_cli_resumed_session(
+    service: &Arc<CliPersistentService>,
+    resume_adapter: &Arc<meerkat_runtime::MeerkatMachine>,
+    scope: &RuntimeScope,
+    persistence: &PersistenceBundle,
+    model: String,
+    prompt: String,
+    max_tokens: Option<u32>,
+    event_tx: Option<mpsc::Sender<EventEnvelope<AgentEvent>>>,
+    build: SessionBuildOptions,
+    parsed_labels: Option<std::collections::BTreeMap<String, String>>,
+) -> anyhow::Result<meerkat_core::RunResult> {
+    let create_result = service
+        .create_session(CreateSessionRequest {
+            injected_context: Vec::new(),
+            model,
+            prompt: prompt.into(),
+            system_prompt: meerkat_core::SystemPromptOverride::Inherit,
+            max_tokens,
+            event_tx: event_tx.clone(),
+
+            // Always defer — runtime adapter handles execution.
+            initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+            deferred_prompt_policy: DeferredPromptPolicy::Discard,
+            build: Some(build),
+            labels: parsed_labels,
+        })
+        .await
+        .map_err(session_err_to_anyhow)?;
+
+    let session_id = create_result.session_id.clone();
+    let publication_actor_witness = service
+        .live_session_actor_witness(&session_id)
+        .await
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "resumed session {session_id} has no exact live actor publication authority"
+            )
+        })?;
+    let executor = Box::new(CliRuntimeExecutor {
+        service: service.clone() as Arc<dyn meerkat_core::service::SessionService>,
+        #[cfg(feature = "session-store")]
+        persistent_service: Some(service.clone()),
+        #[cfg(feature = "session-store")]
+        publication_actor_witness: Some(publication_actor_witness),
+        session_id: session_id.clone(),
+        runtime_adapter: resume_adapter.clone(),
+        workgraph_service: Some(scoped_workgraph_service(scope, &persistence)),
+        event_tx,
+    });
+    resume_adapter
+        .register_session_with_executor(session_id.clone(), executor)
+        .await
+        .map_err(|error| {
+            exit_status::typed_failure(error, |error| {
+                format!("runtime executor registration failed: {error}")
+            })
+        })?;
+    Ok(create_result)
 }
 
 #[cfg(feature = "session-store")]

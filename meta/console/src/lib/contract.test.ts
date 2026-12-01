@@ -1576,6 +1576,7 @@ const DOOR_PER_MOB_METHODS_OUTSIDE_THE_CONTRACT = [
   "meta/get_member",
   "meta/list_members",
   "meta/mob_events/subscribe",
+  "meta/mob_status",
   "meta/workgraph/attention/break_glass_reassign",
   "meta/workgraph/attention/list",
   "meta/workgraph/attention/prune",

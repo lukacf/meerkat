@@ -850,7 +850,8 @@ learned nothing about its input.
   answers. A caller that is about to take the wire away waits for the
   session's sends in flight first, under a bound of its own
   (`MeerkatMachine::wait_owed_peer_end_answer_sends`).
-- A mob's retirement of a member does that: it cancels the member's queued
+- A mob's retirement of a member whose runtime the retiring process itself
+  holds does that: it cancels the member's queued
   inputs by the exact cancel of each and its active turn, then waits until
   none of the session's owed answers has its send in flight, for at most 10
   seconds (a third of the 30 seconds a retire gives its caller), and then
@@ -859,7 +860,12 @@ learned nothing about its input.
   to its transport while its sender still accepts the member's frames,
   unless its send outlasts that wait: the retirement goes on, the answer is
   no longer owed, and it may meet a peer that no longer trusts the member
-  and drops it. A requester whose own queue is full and never drained for
+  and drops it. This does not yet hold for a placed member, whose runtime
+  another host holds: the cancels and the wait act on the runtime of the
+  retiring process, a placed member's queued inputs are ended only when its
+  host releases it at the archive, after the trust is removed, and their
+  answers can still reach nobody (established by reading the stages; no
+  test shows it yet). A requester whose own queue is full and never drained for
   that whole wait gets no answer from a retiring member. A peer's input that
   arrives at the member after the retirement's cancels and before its
   detach is not ended by those cancels, and it is not established that its

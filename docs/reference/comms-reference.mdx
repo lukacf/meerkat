@@ -249,6 +249,30 @@ woken (from inside its own build) to a member that is not live is refused
 `sender_waking` instead of waiting, so two builds that message each other
 cannot wait on each other.
 
+A member whose session has a socket listener of its own (`comms.mode` `tcp`
+or `uds`) is reached by a wired peer in another process over that listener.
+When its mob restores the member (a start that resumes the mob, or a wake),
+the session is built first and the trust rows of the member's edges are
+restored after it. The build binds the listener, so the member's address is
+there, and the listener accepts only once the rows are restored. A connection
+a wired peer makes in between waits in the listener's queue and is served
+then: its envelope is taken and acknowledged. If the restore outlasts the
+sender's `ack_timeout_secs`, the sender reads the ordinary ambiguous delivery
+and the envelope can still be taken when the listener begins to accept, so
+reconcile before retrying, as above. A restore that fails or is stopped ends
+the session it built and the listener with it: the waiting connection is
+closed with nothing written and nothing was taken. Where the mob cannot end
+that session (a rollback that does not settle, a start that fails after it
+restored the member, a step that ended without its own result on a session
+the mob already knows), it releases the listener, which then accepts as a
+listener that was never held does. One case is left: a restore cut off while
+the member's provision is still in flight can leave the session that
+provision was building, or had built and not yet reported, with its listener
+bound and not accepting until the
+session ends, and a sender to it waits for its own `ack_timeout_secs`. A
+sender the member is not wired to gets the answer it always got, once its
+connection is served: the connection is closed without an acknowledgement.
+
 External events use `session/external_event`, stdin, REST webhook, or an
 explicit plain TCP/UDS event listener. Plain listeners are separate from the
 signed peer listener and require an explicit open-auth posture. Do not expose

@@ -1813,8 +1813,10 @@ run_machine_verify() {
 # alone: seventy-two TLC runs, 400 s locally with 4 TLC workers on a loaded
 # host. It has not run on a hosted runner. An estimate, not a measurement:
 # about 440-740 s at 1.1-1.85x (the instruction boundary audit with --mutants
-# took 38 s on that host and 41-70 s hosted); the shard's first hosted run
-# replaces the estimate;
+# took 38 s on that host and 41-70 s hosted). The top of that range is above
+# the 720 s a shard is sized to and under the pull request budget: the shard
+# stays one, and if its first hosted run passes 720 s the seeded defects are
+# cut over two shards; that run replaces the estimate;
 # audits-k, audits-m, audits-n and audits-o = the identity entry audit's
 # declared apply parts with --mutants, each alone: apply 384-460 (the shard
 # 396-484 s), legacy 596-726 (605-751 s), roles 563-740 (604-745 s, and

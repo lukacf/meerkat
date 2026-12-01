@@ -2741,9 +2741,14 @@ pub async fn handle_member_status(
                 meerkat_contracts::WireMemberRef::encode(mob_id.as_str(), agent_identity.as_str());
             match snapshot.to_member_status_result(member_ref) {
                 Ok(mut result) => {
-                    if let (Some(raw_session_id), Some(realm_id)) =
-                        (result.current_session_id.as_deref(), runtime.realm_id())
-                    {
+                    // A member records its background jobs under its mob's
+                    // realm tag (the tag its sessions are built under), not
+                    // the host's own: the host derives that tag from the mob
+                    // id and lists the member's jobs under it.
+                    if let (Some(raw_session_id), Ok(realm_id)) = (
+                        result.current_session_id.as_deref(),
+                        meerkat_core::mob_realm_id(mob_id.as_str()),
+                    ) {
                         let session_id = match meerkat_core::SessionId::parse(raw_session_id) {
                             Ok(session_id) => session_id,
                             Err(error) => {

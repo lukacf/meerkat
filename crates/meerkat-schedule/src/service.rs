@@ -11,7 +11,7 @@ use crate::store::{
 use crate::trigger::{next_due_after, occurrences_for_horizon};
 use crate::types::{
     CreateScheduleRequest, DeliveryReceipt, Occurrence, OccurrenceId, OccurrencePhase, Schedule,
-    ScheduleId, SchedulePhase, TargetBinding, UpdateScheduleRequest,
+    ScheduleId, SchedulePhase, ScheduleRevision, TargetBinding, UpdateScheduleRequest,
 };
 use chrono::{Duration, Utc};
 use meerkat_core::SessionId;
@@ -90,6 +90,12 @@ fn newest_planned_due_utc(
         (pending, recorded) => pending.or(recorded),
     }
 }
+
+/// The revision a schedule is created with: the schedule lifecycle
+/// machine's initial revision, which a create leaves as it is and every
+/// revise raises by one. A schedule above it has earlier revisions, whose
+/// occurrences may have fired.
+const FIRST_SCHEDULE_REVISION: ScheduleRevision = ScheduleRevision(1);
 
 impl ScheduleService {
     fn observe_effectless_occurrence_commit(
@@ -812,12 +818,14 @@ impl ScheduleService {
     /// Refill one store-selected durable candidate without re-reading its
     /// schedule, store clock, or Pending set through separate connections.
     ///
-    /// That holds for the first plan of a revision that has planned a due
-    /// time. A revision that has planned nothing (after a revise, for one)
-    /// starts its walk one minute before now, and the first plan then reads
-    /// the due times an earlier revision fired in that minute
-    /// ([`Self::due_times_fired_by_earlier_revisions`]), so that none of
-    /// them is planned again. When the store refuses its batch with
+    /// That holds for the first plan, with one more read in the two
+    /// situations [`Self::due_times_fired_by_earlier_revisions`] names: a
+    /// revision that has planned nothing (its walk starts one minute before
+    /// now), and a revised schedule whose walk starts in the past, at its
+    /// newest planned due time. Such a walk can reach a due time an earlier
+    /// revision fired, and the first plan then reads those due times from
+    /// the walk's start on, so that none of them is planned again. When the
+    /// store refuses its batch with
     /// [`ScheduleStoreError::Concurrency`], the candidate no longer
     /// describes the store (the revision holds a due time the candidate's
     /// pending occurrences do not show, or, on a store that answers a
@@ -1158,44 +1166,63 @@ impl ScheduleService {
     }
 
     /// The due times a plan of `schedule` must leave out because an earlier
-    /// revision already fired them: the due times, from the walk's fallback
-    /// start on (one minute before `store_now_utc`), at which an occurrence
-    /// of an earlier revision of the schedule had a delivery started
-    /// (`dispatched_at_utc` is set).
+    /// revision already fired them: the due times, from the start of the
+    /// plan's walk on, at which an occurrence of an earlier revision of the
+    /// schedule had a delivery started (`dispatched_at_utc` is set).
     ///
-    /// A revise clears the planning cursor, so the new revision's first walk
-    /// starts at that fallback and reaches due times of the last minute. One
-    /// the old revision already delivered is not planned again; one whose
-    /// old occurrence was still pending at the revise (superseded with no
-    /// delivery started) is not in this set, and the new revision plans it.
+    /// A revise clears the planning cursor, so the new revision's walks start
+    /// behind due times the old revision held. One the old revision already
+    /// delivered is not planned again; one whose old occurrence was never
+    /// delivered (pending at the revise, or claimed with no dispatch started)
+    /// is not in this set, and the new revision plans it.
     ///
-    /// The store is read only when the walk will start at the fallback: the
-    /// schedule is active and its revision has planned nothing
-    /// ([`newest_planned_due_utc`] of `existing` is `None`). A walk from a
-    /// planned due time answers the empty set without a read. The read is
-    /// bounded by its due time: a schedule's history before the fallback
-    /// start is not read.
+    /// The store is read in two situations, for an active schedule:
+    ///
+    /// 1. The revision has planned nothing ([`newest_planned_due_utc`] of
+    ///    `existing` is `None`): the walk starts at its fallback, one minute
+    ///    before `store_now_utc`, and the read starts there.
+    /// 2. The revision has planned, its walk's start (the newest planned due
+    ///    time) is before `store_now_utc`, and the schedule was revised (its
+    ///    revision is above [`FIRST_SCHEDULE_REVISION`]): the read starts at
+    ///    the walk's start. The new revision's first plan stops where its
+    ///    horizon is full, which can be short of a due time the old revision
+    ///    fired; the walks that follow reach it from here.
+    ///
+    /// Any other plan answers the empty set without a read: a schedule that
+    /// was never revised has no earlier revision, and once the walk's start
+    /// is at or ahead of `store_now_utc` no fired due time lies ahead of it.
+    /// So, once a revision has planned, the read's cost falls only on the
+    /// catching-up refills of revised schedules. Each read is bounded by its
+    /// due time: a schedule's history before the walk's start is not read.
     async fn due_times_fired_by_earlier_revisions(
         &self,
         schedule: &Schedule,
         store_now_utc: chrono::DateTime<Utc>,
         existing: &[Occurrence],
     ) -> Result<BTreeSet<chrono::DateTime<Utc>>, ScheduleDomainError> {
-        if schedule.phase != SchedulePhase::Active
-            || newest_planned_due_utc(schedule, existing).is_some()
-        {
+        if schedule.phase != SchedulePhase::Active {
             return Ok(BTreeSet::new());
         }
-        let from_the_fallback_start = self
+        let read_from_utc = match newest_planned_due_utc(schedule, existing) {
+            None => store_now_utc - Duration::minutes(1),
+            Some(walk_start_utc)
+                if walk_start_utc < store_now_utc
+                    && schedule.revision > FIRST_SCHEDULE_REVISION =>
+            {
+                walk_start_utc
+            }
+            Some(_) => return Ok(BTreeSet::new()),
+        };
+        let from_the_walk_start = self
             .store
             .list_occurrences(OccurrenceFilter {
                 schedule_id: Some(schedule.schedule_id.clone()),
                 include_terminal: true,
-                due_after_utc: Some(store_now_utc - Duration::minutes(1)),
+                due_after_utc: Some(read_from_utc),
                 ..OccurrenceFilter::default()
             })
             .await?;
-        Ok(from_the_fallback_start
+        Ok(from_the_walk_start
             .into_iter()
             .filter(|occurrence| {
                 occurrence.schedule_revision < schedule.revision
@@ -1976,6 +2003,42 @@ mod tests {
             .iter()
             .map(|write| write.occurrence().due_at_utc)
             .collect()
+    }
+
+    /// A created schedule holds [`FIRST_SCHEDULE_REVISION`] and a revise
+    /// raises it. The planner takes a schedule at that revision for one with
+    /// no earlier revision, whose refills read no fired due time: a created
+    /// schedule above it would be planned as revised, and one below it would
+    /// make a revised schedule pass for a new one.
+    #[tokio::test]
+    async fn before_a_revise_a_schedule_holds_the_first_revision() -> Result<(), ScheduleDomainError>
+    {
+        let store = Arc::new(MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let start_at_utc = Utc
+            .timestamp_millis_opt((Utc::now() + Duration::seconds(5)).timestamp_millis())
+            .single()
+            .expect("millisecond timestamp");
+        let created = service
+            .create(interval_request("every-ten-seconds", start_at_utc, 10, 1))
+            .await?;
+        assert_eq!(created.revision, FIRST_SCHEDULE_REVISION);
+
+        let revised = service
+            .update(
+                &created.schedule_id,
+                UpdateScheduleRequest {
+                    trigger: Some(TriggerSpec::Interval(IntervalTriggerSpec {
+                        start_at_utc,
+                        every_seconds: 20,
+                        end_at_utc: None,
+                    })),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await?;
+        assert!(revised.revision > FIRST_SCHEDULE_REVISION);
+        Ok(())
     }
 
     /// A refill reads the schedule's pending occurrences. When the only

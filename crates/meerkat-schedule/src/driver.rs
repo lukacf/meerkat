@@ -4857,6 +4857,179 @@ mod tests {
         );
     }
 
+    /// A due time that fired behind one the new revision plans again. The
+    /// old revision held two due times of the last minute: the earlier one
+    /// pending again, because its claim was given back before dispatch (it
+    /// was never delivered), and the later one delivered. A revise plans the
+    /// earlier one again, under the new revision, and no further: that due
+    /// time is the new revision's planning cursor. The next refill's walk
+    /// starts there, in the past, and reaches the later due time. That one
+    /// fired, so the refill does not plan it again: it keeps its one
+    /// occurrence, the old revision's, and its one delivery, and the earlier
+    /// due time is delivered exactly once, under the new revision.
+    #[tokio::test]
+    async fn a_refill_after_a_revise_plans_no_fired_due_time_past_the_one_planned_again() {
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::default());
+        let service = ScheduleService::new(store.clone());
+        let created = service
+            .create(every_ten_seconds_request())
+            .await
+            .expect("create schedule");
+        let schedule_id = created.schedule_id.clone();
+        let earlier_due_utc = due_times_of(&service, &schedule_id).await[0];
+        let later_due_utc = earlier_due_utc + Duration::seconds(10);
+        let delivery = Arc::new(CompletingDelivery::default());
+        let dispatched = Arc::clone(&delivery.dispatched_occurrences);
+        let driver = completing_driver(store.clone(), delivery.clone());
+
+        // The earlier due time is claimed, and its handling has not started.
+        let executor_lease = test_executor_lease(&store).await;
+        let claimed = store
+            .claim_due_occurrences(
+                &executor_lease,
+                ClaimDueRequest {
+                    owner_id: "driver-owner".into(),
+                    limit: 1,
+                    lease_duration: Duration::seconds(30),
+                },
+            )
+            .await
+            .expect("claim the earlier due time");
+        store
+            .release_executor_lease(executor_lease)
+            .await
+            .expect("release the executor lease");
+        let earlier = claimed
+            .transitions
+            .into_iter()
+            .next()
+            .expect("the earlier due time is claimed")
+            .successor()
+            .clone();
+        assert_eq!(earlier.due_at_utc, earlier_due_utc);
+
+        // While it is claimed the schedule is refilled, and the later due
+        // time fires.
+        let refilled: Vec<_> = service
+            .refill_horizon(&schedule_id)
+            .await
+            .expect("refill")
+            .into_iter()
+            .map(|occurrence| occurrence.due_at_utc)
+            .collect();
+        assert_eq!(refilled, [later_due_utc]);
+        let tick = driver.tick_once().await.expect("the later due time's tick");
+        assert_eq!(tick.claimed_occurrences, 1, "{tick:?}");
+
+        // The earlier due time's target probe fails: the driver gives its
+        // claim back, and it is pending again with nothing delivered.
+        let driver_whose_probe_fails = ScheduleDriver::new(
+            ScheduleService::new(store.clone()),
+            store.clone(),
+            Arc::new(FailsOnceProbe::default()),
+            delivery,
+            "driver-owner",
+            ScheduleDriverConfig {
+                claim_limit: 8,
+                lease_duration: Duration::seconds(30),
+            },
+        );
+        let failed = driver_whose_probe_fails
+            .handle_claimed_occurrence(earlier, claimed.store_now_utc, None)
+            .await;
+        assert!(
+            matches!(&failed, Err(error) if error.to_string().contains("target probe failed")),
+            "the driver reports the probe fault: {failed:?}"
+        );
+        assert_eq!(
+            revisions_of_the_due_time(&service, &schedule_id, earlier_due_utc).await,
+            [(created.revision, OccurrencePhase::Pending, false)],
+            "the earlier due time's claim was given back"
+        );
+        assert_eq!(
+            occurrences_and_deliveries_of(&service, &schedule_id, earlier_due_utc, &dispatched)
+                .await,
+            (1, 0),
+            "the earlier due time was never delivered"
+        );
+        assert_eq!(
+            occurrences_and_deliveries_of(&service, &schedule_id, later_due_utc, &dispatched).await,
+            (1, 1),
+            "the later due time fired"
+        );
+
+        let revised = service
+            .update(
+                &schedule_id,
+                UpdateScheduleRequest {
+                    target: Some(materialize_on_demand_target("another prompt")),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("revise");
+        assert!(revised.revision > created.revision, "a new revision");
+        assert_eq!(
+            revised.planning_cursor_utc,
+            Some(earlier_due_utc),
+            "the revise plans the earlier due time again, and no further"
+        );
+
+        // The new revision's occurrence of the earlier due time is delivered,
+        // and the tick after it refills the schedule from that due time on.
+        let tick = driver.tick_once().await.expect("the tick after the revise");
+        assert!(tick.refill_faults.is_empty(), "{tick:?}");
+        let tick = driver.tick_once().await.expect("the refill's tick");
+        assert!(tick.refill_faults.is_empty(), "{tick:?}");
+
+        assert_eq!(
+            occurrences_and_deliveries_of(&service, &schedule_id, later_due_utc, &dispatched).await,
+            (1, 1),
+            "the later due time, which fired, has its one occurrence and was delivered once"
+        );
+        let later_delivery_started: Vec<_> =
+            revisions_of_the_due_time(&service, &schedule_id, later_due_utc)
+                .await
+                .into_iter()
+                .map(|(revision, _phase, dispatched)| (revision, dispatched))
+                .collect();
+        assert_eq!(
+            later_delivery_started,
+            [(created.revision, true)],
+            "the later due time's one occurrence is the old revision's"
+        );
+        assert_eq!(
+            occurrences_and_deliveries_of(&service, &schedule_id, earlier_due_utc, &dispatched)
+                .await,
+            (2, 1),
+            "the earlier due time was delivered exactly once"
+        );
+        let earlier_delivery_started: Vec<_> =
+            revisions_of_the_due_time(&service, &schedule_id, earlier_due_utc)
+                .await
+                .into_iter()
+                .map(|(revision, _phase, dispatched)| (revision, dispatched))
+                .collect();
+        assert_eq!(
+            earlier_delivery_started,
+            [(created.revision, false), (revised.revision, true)],
+            "the earlier due time's delivery was the new revision's"
+        );
+        let planned_by_the_new_revision: Vec<_> = service
+            .list_occurrences(&schedule_id)
+            .await
+            .expect("occurrences")
+            .into_iter()
+            .filter(|occurrence| occurrence.schedule_revision == revised.revision)
+            .map(|occurrence| occurrence.due_at_utc)
+            .collect();
+        assert_eq!(
+            planned_by_the_new_revision,
+            [earlier_due_utc, later_due_utc + Duration::seconds(10)],
+            "the refill plans the due time after the one that fired"
+        );
+    }
+
     /// A delivery adapter fault on one claimed occurrence fails the tick only
     /// after the rest of the claimed batch is delivered: the other due
     /// occurrence still fires, and the tick returns the fault.

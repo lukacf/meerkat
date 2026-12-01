@@ -325,6 +325,25 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
         {
             return Err(ToolError::access_denied(call.name));
         }
+        // The caller of this call is the host's fact for the session it is
+        // dispatched in: the member whose session it is, else the session
+        // itself. A dispatch with no runtime identity acts for no caller.
+        // The host is asked only for a call whose answer depends on the
+        // caller, so its failure refuses nothing else.
+        let bound;
+        let service = match context.origin_session_id() {
+            Some(session_id) if call_depends_on_caller(call.name, &args) => {
+                bound = self
+                    .service
+                    .for_session_caller(session_id)
+                    .await
+                    .map_err(|error| ToolError::ExecutionFailed {
+                        message: error.to_string(),
+                    })?;
+                &bound
+            }
+            _ => &self.service,
+        };
         let mut scoped_close = None;
         if let Some(projection) = projection {
             let allowed = allowed_tools_for_projection(projection);
@@ -366,18 +385,18 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             // The scoped close writes through the goal's own entry and
             // answers what every close answers: its receipt, or the whole
             // item when the call asked for it. The option is read before the
-            // write, so a call that names another answer writes nothing.
+            // write, so a call that names another answer writes nothing. The
+            // write and the receipt's read go through the caller's service,
+            // so the close's events name the caller as every write's do.
             let answer = MutationAnswer::of(&args, MutationAnswer::Receipt)
                 .map_err(|error| ToolError::invalid_arguments(call.name, error.message))?;
-            let closed = self
-                .service
-                .goal_request_close(request)
-                .await
-                .map_err(|error| ToolError::ExecutionFailed {
+            let closed = service.goal_request_close(request).await.map_err(|error| {
+                ToolError::ExecutionFailed {
                     message: error.to_string(),
-                })?;
+                }
+            })?;
             let result = crate::tools::mutation_answer(
-                &self.service,
+                service,
                 answer,
                 closed.item,
                 crate::tools::Change::Closed,
@@ -406,19 +425,35 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             ),
             None => LinkScope::Whole,
         };
-        let result = run_workgraph_tools_call(
-            &self.service,
-            call.name,
-            &args,
-            MutationAnswer::Receipt,
-            &links,
-        )
-        .await
-        .map_err(|error| ToolError::ExecutionFailed {
-            message: format!("{} (code {})", error.message, error.code),
-        })?;
+        let result =
+            run_workgraph_tools_call(service, call.name, &args, MutationAnswer::Receipt, &links)
+                .await
+                .map_err(|error| ToolError::ExecutionFailed {
+                    message: format!("{} (code {})", error.message, error.code),
+                })?;
         Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into())
     }
+}
+
+/// Whether the answer of this call depends on who makes it. A write does:
+/// its events name the caller as their actor. An event read does when it
+/// asks for the caller's own events to be left out (any `exclude_own` other
+/// than `false`). The other reads do not. A name this function does not
+/// know is treated as a write.
+fn call_depends_on_caller(name: &str, args: &Value) -> bool {
+    use crate::tools::WorkGraphToolContract as Tool;
+    let caller_free_read = [Tool::Get, Tool::List, Tool::Ready, Tool::Snapshot]
+        .iter()
+        .any(|tool| tool.name() == name);
+    if caller_free_read {
+        return false;
+    }
+    if name == Tool::Events.name() {
+        return args
+            .get("exclude_own")
+            .is_some_and(|asked| !matches!(asked, Value::Bool(false) | Value::Null));
+    }
+    true
 }
 
 async fn validate_attention_projection_current(

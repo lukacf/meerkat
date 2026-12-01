@@ -14,18 +14,64 @@ import {
 } from "./network";
 import { mapFramesToTimelineEntries } from "./adapters";
 import type { ConsoleFrame } from "../types";
+import type { ConsoleTransportState } from "../../../packages/console-core/src/timeline-subscription";
 import { accessSaveFailure, accessSaveNotice, type AccessSaveEdit } from "./errors";
 
-// Wait until `condition` holds or fail after `timeoutMs`. The timeline
-// subscription reconnects after a jittered 200-300 ms backoff, and parallel
-// test files can hold a timer past any fixed margin, so the tests wait for
-// what they observe rather than for a fixed time.
-async function until(condition: () => boolean, label: string, timeoutMs = 5_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+// The bound of a wait in this file. Nothing here needs more than one jittered
+// 200-300 ms reconnect backoff, so the bound judges nothing about speed: it
+// only ends a wait whose fact never comes. It is far above the one standstill
+// seen so far: in a hosted run the process of this file made no turn of its
+// event loop for about 4.9 s at the start of a reconnect test (the cause is
+// not known), and a 5 s bound counted that against a reconnect that was
+// 200 ms away.
+const HANG_BOUND_MS = 30_000;
+
+// Wait until `condition` holds: the fact a test waits for, read from what the
+// test observed. A wait that reaches the bound fails with what had been seen
+// by then (`lastSeen`), how long it waited and the longest time between two
+// looks, which tells a process that stood still from a fact that never came.
+// The clock is the monotonic one: tests in this file replace Date.now.
+async function until(
+  condition: () => boolean,
+  label: string,
+  lastSeen: () => string,
+  boundMs = HANG_BOUND_MS,
+): Promise<void> {
+  const started = performance.now();
+  let previous = started;
+  let longestGapMs = 0;
   while (!condition()) {
-    if (Date.now() > deadline) assert.fail(`timed out after ${timeoutMs} ms waiting for ${label}`);
+    const now = performance.now();
+    longestGapMs = Math.max(longestGapMs, now - previous);
+    previous = now;
+    if (now - started > boundMs) {
+      assert.fail(
+        `${label} had not come after ${Math.round(now - started)} ms (the bound of this wait is ${boundMs} ms; `
+        + `the longest time between two looks was ${Math.round(longestGapMs)} ms). Last seen: ${lastSeen()}`,
+      );
+    }
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
+
+// What a subscription test had observed when it is asked: the frames
+// delivered, the stream requests with their Last-Event-ID, and the transport
+// states the subscription reported, each with its time since the witness was
+// made (just before the test subscribes).
+function subscriptionWitness(seen: readonly string[], lastEventIds: ReadonlyArray<string | undefined>) {
+  const started = performance.now();
+  const states: string[] = [];
+  return {
+    onTransportState(state: ConsoleTransportState): void {
+      const retry = state.retryInMs === undefined ? "" : ` (retry in ${state.retryInMs} ms)`;
+      states.push(`${state.phase}${retry} at ${Math.round(performance.now() - started)} ms`);
+    },
+    lastSeen(): string {
+      const requests = lastEventIds.map((id) => id ?? "none");
+      return `frames ${JSON.stringify(seen)}; stream requests: ${requests.length}, their Last-Event-ID ${JSON.stringify(requests)}; `
+        + `transport states: ${states.join(", ") || "none reported"}`;
+    },
+  };
 }
 
 // How long a test watches for a reconnect the subscription must not make:
@@ -176,11 +222,19 @@ test("timeline stream HTTP errors expose bounded previews as transport state, wi
   globalThis.fetch = (async () => new Response(body, { status: 502 })) as typeof fetch;
   const frames: ConsoleFrame[] = [];
   const errors: unknown[] = [];
+  const phases: string[] = [];
   const unsubscribe = subscribeTimelineEvents("http://127.0.0.1:7000", {}, (frame) => frames.push(frame), {
-    onTransportState: (state) => { if (state.error) errors.push(state.error); },
+    onTransportState: (state) => {
+      phases.push(state.phase);
+      if (state.error) errors.push(state.error);
+    },
   });
   try {
-    await until(() => errors.length > 0, "the stream's transport error");
+    await until(
+      () => errors.length > 0,
+      "the stream's transport error",
+      () => `${frames.length} frames; transport states ${JSON.stringify(phases)}, none of them with an error`,
+    );
     assert.equal(frames.length, 0);
     const message = String((errors[0] as Error)?.message || "");
     assert.match(message, /interaction stream request failed 502/);
@@ -680,13 +734,16 @@ test("subscribeTimelineEvents reconnects with the latest aggregate cursor", asyn
   }) as typeof fetch;
 
   try {
+    const witness = subscriptionWitness(seen, lastEventIds);
     unsubscribe = subscribeTimelineEvents("http://127.0.0.1:7000", {}, (frame) => {
       seen.push(frame.event);
       if (frame.cursor === "console:11") {
         unsubscribe();
       }
-    });
-    await until(() => seen.length === 2, "the frame after the reconnect");
+    }, { onTransportState: witness.onTransportState });
+    // The fact: the frame the reconnect's stream carries was delivered. The
+    // exact frames and requests are judged below.
+    await until(() => seen.includes("text_complete"), "the frame after the reconnect", witness.lastSeen);
     assert.equal(calls[0], "http://127.0.0.1:7000/console/timeline/stream");
     assert.equal(calls[1], "http://127.0.0.1:7000/console/timeline/stream");
     assert.deepEqual(lastEventIds, [undefined, "console:10"]);
@@ -730,6 +787,7 @@ test("subscribeTimelineEvents reports stale cursor without adopting an unaccepte
   }) as typeof fetch;
 
   try {
+    const witness = subscriptionWitness(seen, lastEventIds);
     unsubscribe = subscribeTimelineEvents(
       "http://127.0.0.1:7000",
       { after: "bad" },
@@ -739,8 +797,9 @@ test("subscribeTimelineEvents reports stale cursor without adopting an unaccepte
           unsubscribe();
         }
       },
+      { onTransportState: witness.onTransportState },
     );
-    await until(() => seen.length === 1, "the replay_unavailable report");
+    await until(() => seen.includes("replay_unavailable"), "the replay_unavailable report", witness.lastSeen);
     await new Promise((resolve) => setTimeout(resolve, NO_RECONNECT_WINDOW_MS));
     assert.equal(calls[0], "http://127.0.0.1:7000/console/timeline/stream");
     assert.equal(calls.length, 1);
@@ -785,6 +844,7 @@ test("subscribeTimelineEvents delegates in-stream gap recovery without skipping 
   }) as typeof fetch;
 
   try {
+    const witness = subscriptionWitness(seen, lastEventIds);
     unsubscribe = subscribeTimelineEvents(
       "http://127.0.0.1:7000",
       {},
@@ -794,8 +854,9 @@ test("subscribeTimelineEvents delegates in-stream gap recovery without skipping 
           unsubscribe();
         }
       },
+      { onTransportState: witness.onTransportState },
     );
-    await until(() => seen.length === 1, "the replay_unavailable report");
+    await until(() => seen.includes("replay_unavailable"), "the replay_unavailable report", witness.lastSeen);
     await new Promise((resolve) => setTimeout(resolve, NO_RECONNECT_WINDOW_MS));
     assert.equal(calls[0], "http://127.0.0.1:7000/console/timeline/stream");
     assert.equal(calls.length, 1);
@@ -841,6 +902,7 @@ test("subscribeTimelineEvents reconnects from the last delivered cursor after st
   }) as typeof fetch;
 
   try {
+    const witness = subscriptionWitness(seen, lastEventIds);
     unsubscribe = subscribeTimelineEvents(
       "http://127.0.0.1:7000",
       {},
@@ -850,8 +912,13 @@ test("subscribeTimelineEvents reconnects from the last delivered cursor after st
           unsubscribe();
         }
       },
+      { onTransportState: witness.onTransportState },
     );
-    await until(() => seen.length === 2, "the frame replayed after the reconnect");
+    await until(
+      () => seen.includes("text_complete:console:42"),
+      "the frame replayed after the reconnect",
+      witness.lastSeen,
+    );
     assert.equal(calls[0], "http://127.0.0.1:7000/console/timeline/stream");
     assert.equal(calls[1], "http://127.0.0.1:7000/console/timeline/stream");
     assert.deepEqual(lastEventIds, [undefined, "console:41"]);

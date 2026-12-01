@@ -62,6 +62,19 @@ async fn spawn_lead(handle: &MobHandle, identity: &str) -> SessionId {
 pub(super) async fn wired_trio() -> Trio {
     let (handle, service) =
         create_test_mob_with_runtime_backed_real_comms(sample_definition()).await;
+    trio_over(handle, service).await
+}
+
+/// The same trio in a mob whose session service keeps durable sessions and
+/// whose members' runtimes commit to a store: the mob keeps a member's
+/// session where it would on a durable service.
+pub(super) async fn wired_trio_with_durable_sessions() -> Trio {
+    let (handle, service) =
+        create_test_mob_with_durable_sessions_and_real_comms(sample_definition()).await;
+    trio_over(handle, service).await
+}
+
+async fn trio_over(handle: MobHandle, service: Arc<RuntimeBackedRealCommsSessionService>) -> Trio {
     service.set_keep_alive_turns_complete_immediately(true);
     let sid_sender = spawn_lead(&handle, SENDER).await;
     let sid_receiver = spawn_lead(&handle, RECEIVER).await;

@@ -6,6 +6,7 @@ const { chromium } = require("playwright");
 const { randomUUID } = require("node:crypto");
 const { startFixture, eventually, rpc } = require("../acceptance-runtime.cjs");
 const { startFromEmptyFirstPane } = require("./empty-first-pane.cjs");
+const { untilLastInitializingStart } = require("./browser-failure-monitor.cjs");
 
 const evidence = process.env.META_BROWSER_EVIDENCE || path.join(__dirname, "../../output/playwright/console-acceptance");
 const prose = index => `## Investigation ${index}\n\nThe reviewer checks the **candidate workgraph** and records the exact evidence. Repeated phrase, repeated phrase. Unicode: A\u030A, \u00e5 and \ud83d\ude80.\n\n- [x] Source inspected\n- [ ] Peer review pending\n\n| Check | Result |\n| --- | --- |\n| Runtime | Healthy |\n| Delivery | Confirmed |\n\n\`\`\`ts\nconst check = ${index};\n\`\`\`\n\n[Reference](https://example.com) and ![remote tracking image](https://example.com/tracker.png).\n\n`;
@@ -22,10 +23,26 @@ function browserErrors(page) {
   });
   return {
     errors, expected,
-    async during(reason, action, matches = request => new URL(request.url()).pathname.endsWith("/timeline/stream")) {
+    // An allowance is open while its action runs. An action that initializes
+    // a console document names the document's origin (`initializes`) and
+    // then ends on the console's last initializing start, not on what the
+    // action itself awaited: the page reads "live" on a start the console
+    // still replaces (on a gateway that lists mob addressing it starts its
+    // subscription once more after it has read the experience for every
+    // mob), and the cancelled stream of that replaced start is this
+    // action's. The shared failure monitor reads the last start from the
+    // browser's requests (`untilLastInitializingStart`); only its wait is
+    // used here, the failures are judged by this monitor's own matcher as
+    // before. A cancellation after that start is outside every allowance
+    // and an error.
+    async during(reason, action, matches = request => new URL(request.url()).pathname.endsWith("/timeline/stream"), { initializes } = {}) {
       assert.equal(allowed, null, "failure allowances must not overlap");
       allowed = { reason, matches };
-      try { return await action(); } finally { allowed = null; }
+      try {
+        return initializes
+          ? await untilLastInitializingStart(page, { origin: initializes, reason }, action)
+          : await action();
+      } finally { allowed = null; }
     },
   };
 }
@@ -218,7 +235,7 @@ function initializationCancellation(request) {
 }
 
 async function open(page, fixture, host, monitor) {
-  if (monitor) return monitor.during("initial host authority initialization", () => open(page, fixture, host), initializationCancellation);
+  if (monitor) return monitor.during("initial host authority initialization", () => open(page, fixture, host), initializationCancellation, { initializes: fixture.baseUrl });
   await page.goto(fixture.baseUrl + (host === "shared" ? "/shared" : "/console"));
   if (host === "stock") {
     await page.locator('.agent[role="button"], .cc-sidebar-row').filter({ hasText: /router/i }).first().click();
@@ -641,7 +658,7 @@ async function presentation(host) {
       await page.reload();
       if (host === "stock" && !await page.locator(".conv__body").count()) await page.locator('.agent[role="button"], .cc-sidebar-row').filter({ hasText: /router/i }).first().click();
       await page.locator('[data-testid="console-transport-status"][data-phase="live"]').waitFor();
-    }, initializationCancellation);
+    }, initializationCancellation, { initializes: fixture.baseUrl });
     const reloadedViewport = transcript(page, host);
     const ownerInput = (await timeline(fixture)).frames.find(frame => frame.id === first.input_frame_id);
     assert(ownerInput, `${host} owner retains the original accepted input frame`);

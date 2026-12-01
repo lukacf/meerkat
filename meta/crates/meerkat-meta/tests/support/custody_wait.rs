@@ -52,7 +52,7 @@ const CUSTODY_POLL: Duration = Duration::from_millis(10);
 /// makes. One read of the table can skip a held entry (the kernel hands it
 /// out a page at a time), so one reading without a holder is not yet a free
 /// lock.
-pub const FREE_READINGS: usize = 3;
+const FREE_READINGS: usize = 3;
 
 /// Wait, at most [`CUSTODY_WAIT`], until nothing holds the execution custody
 /// of the runtime store in `state_dir`. Call it after the predecessor's
@@ -87,37 +87,38 @@ pub async fn predecessor_custody_wait(state_dir: &Path) -> CustodyWait {
     predecessor_custody_wait_counted(state_dir).await.0
 }
 
-/// [`predecessor_custody_wait`], with the number of readings the wait made.
-/// The wait pauses only after a reading that names a holder, so a wait that
-/// made [`FREE_READINGS`] readings and no more returned without a pause,
-/// however long the host took over each reading.
+/// [`predecessor_custody_wait`], with the number of pauses the wait made
+/// between its readings. A wait that made none returned at once, however
+/// long the host took over each reading.
 pub async fn predecessor_custody_wait_counted(state_dir: &Path) -> (CustodyWait, usize) {
     let mut custody = state_dir
         .join(meerkat_meta::storage_layout::RUNTIME_DB_FILE_NAME)
         .into_os_string();
     custody.push(EXECUTION_CUSTODY_SUFFIX);
     let custody = Path::new(&custody);
-    let mut readings = 0;
-    let outcome = wait_for_release(CUSTODY_WAIT, || {
-        readings += 1;
-        custody_holder_named(custody)
-    })
-    .await;
-    (outcome, readings)
+    wait_for_release(CUSTODY_WAIT, || custody_holder_named(custody)).await
+}
+
+/// One pause of the wait, counted where it is made.
+async fn pause(pauses: &mut usize) {
+    *pauses += 1;
+    tokio::time::sleep(CUSTODY_POLL).await;
 }
 
 /// The wait itself, for at most `bound`, over `reading`: `Some(true)` when a
 /// holder is named, `Some(false)` when none is, `None` when the reading could
 /// not be made. It ends after [`FREE_READINGS`] readings in a row that name
 /// no holder, pauses [`CUSTODY_POLL`] after each reading that names one, and
-/// ends at once on a reading that could not be made.
+/// ends at once on a reading that could not be made. It returns what its
+/// readings saw and the number of pauses it made.
 pub async fn wait_for_release(
     bound: Duration,
     mut reading: impl FnMut() -> Option<bool>,
-) -> CustodyWait {
+) -> (CustodyWait, usize) {
     let started = Instant::now();
     let mut seen_held = false;
     let mut free_readings = 0;
+    let mut pauses = 0;
     while free_readings < FREE_READINGS {
         match reading() {
             Some(false) => free_readings += 1,
@@ -130,11 +131,11 @@ pub async fn wait_for_release(
                          reopen goes on to the boot's own probe",
                         started.elapsed()
                     );
-                    return CustodyWait::TimedOut;
+                    return (CustodyWait::TimedOut, pauses);
                 }
-                tokio::time::sleep(CUSTODY_POLL).await;
+                pause(&mut pauses).await;
             }
-            None => return CustodyWait::Unavailable,
+            None => return (CustodyWait::Unavailable, pauses),
         }
     }
     if seen_held {
@@ -142,9 +143,9 @@ pub async fn wait_for_release(
             "the reopen waited {:?} for the predecessor's execution custody",
             started.elapsed()
         );
-        CustodyWait::HeldThenReleased
+        (CustodyWait::HeldThenReleased, pauses)
     } else {
-        CustodyWait::NeverSeen
+        (CustodyWait::NeverSeen, pauses)
     }
 }
 

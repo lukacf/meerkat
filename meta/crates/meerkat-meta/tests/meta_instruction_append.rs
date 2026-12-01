@@ -765,10 +765,9 @@ fn child_root_released(outcome: &meerkat_meta::ChildMobStandDownOutcome) -> bool
 /// a release the row has not made. That such a wait ends once the lock is
 /// free is its own report: it ended on its free readings, and a wait that
 /// still names a holder at its bound says so and fails the row. A wait that
-/// read no holder must have returned at once: it made the three free readings
-/// and no other, and the wait pauses only after a reading that names a
-/// holder. That outcome, and a wait that could not make a reading, prove
-/// nothing of the release: where the
+/// read no holder must have returned at once: it made no pause between its
+/// readings, which the wait counts where it pauses. That outcome, and a wait
+/// that could not make a reading, prove nothing of the release: where the
 /// kernel's lock table cannot name the file (btrfs subvolumes, overlayfs)
 /// nothing can be read, and one reading can skip a held entry (the kernel
 /// hands the table out a page at a time and resumes by position). Such a run
@@ -778,13 +777,13 @@ fn child_root_released(outcome: &meerkat_meta::ChildMobStandDownOutcome) -> bool
 /// beside a wait that read no holder they tell whether a reading could name
 /// the holder here.
 ///
-/// No assertion is an upper bound on elapsed time: "at once" is the count of
-/// the wait's readings, which a host that is slow over the lock table does
+/// No assertion is an upper bound on elapsed time: "at once" is that the
+/// wait made no pause, which a host that is slow over the lock table does
 /// not change. The times are printed.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reopen_waits_until_the_execution_custody_is_released() {
-    use custody_wait::{CustodyWait, FREE_READINGS};
+    use custody_wait::CustodyWait;
 
     const HELD_FOR: Duration = Duration::from_millis(400);
     /// The readings of the lock table printed before the wait, as many as
@@ -824,11 +823,10 @@ async fn a_reopen_waits_until_the_execution_custody_is_released() {
         std::thread::sleep(HELD_FOR);
         drop(held);
     });
-    let (outcome, wait_readings) =
-        custody_wait::predecessor_custody_wait_counted(temp.path()).await;
+    let (outcome, pauses) = custody_wait::predecessor_custody_wait_counted(temp.path()).await;
     let waited = started.elapsed();
     eprintln!(
-        "the wait's own outcome: {outcome:?} ({}) after {waited:?} and {wait_readings} readings",
+        "the wait's own outcome: {outcome:?} ({}) after {waited:?} and {pauses} pauses",
         outcome_words(outcome)
     );
     match outcome {
@@ -840,10 +838,9 @@ async fn a_reopen_waits_until_the_execution_custody_is_released() {
         ),
         CustodyWait::NeverSeen => {
             assert_eq!(
-                wait_readings, FREE_READINGS,
-                "a wait that read no holder made {wait_readings} readings, not the \
-                 {FREE_READINGS} free ones of a wait that returns at once ({waited:?} after \
-                 the row's clock started)"
+                pauses, 0,
+                "a wait that read no holder paused {pauses} times, so it did not return at \
+                 once ({waited:?} after the row's clock started)"
             );
             eprintln!("{}", release_not_observed_line(outcome, waited, &before));
         }
@@ -858,24 +855,23 @@ async fn a_reopen_waits_until_the_execution_custody_is_released() {
     release.join().expect("the holder's thread");
 
     let started = std::time::Instant::now();
-    let (outcome, wait_readings) =
-        custody_wait::predecessor_custody_wait_counted(temp.path()).await;
+    let (outcome, pauses) = custody_wait::predecessor_custody_wait_counted(temp.path()).await;
     let waited = started.elapsed();
     eprintln!(
         "with no holder the wait's own outcome: {outcome:?} ({}) after {waited:?} and \
-         {wait_readings} readings",
+         {pauses} pauses",
         outcome_words(outcome)
     );
     assert!(
         matches!(outcome, CustodyWait::NeverSeen | CustodyWait::Unavailable),
         "with no holder the wait reported {outcome:?}"
     );
-    // At once: the free readings and no other (fewer when one could not be
-    // made), so no pause, whatever each reading took.
-    assert!(
-        wait_readings <= FREE_READINGS,
-        "with no holder the wait made {wait_readings} readings in {waited:?}, more than the \
-         {FREE_READINGS} free ones of a wait that returns at once"
+    // At once: the wait did not pause between its readings, whatever each
+    // reading took.
+    assert_eq!(
+        pauses, 0,
+        "with no holder the wait paused {pauses} times in {waited:?}, so it did not return \
+         at once"
     );
 }
 
@@ -911,9 +907,11 @@ fn release_not_observed_line(
 
 /// The control of the wait: on scripted readings, with no lock table and no
 /// file, the wait's loop (`support/custody_wait.rs`) reports what those
-/// readings were and takes exactly as many as it needs. A wait that ignored
-/// a holder it read would report on the first script that it read none,
-/// after three readings, and fail here.
+/// readings were, takes exactly as many as it needs, and pauses once after
+/// each reading that names a holder and never after another. A wait that
+/// ignored a holder it read would report on the first script that it read
+/// none, after three readings, and fail here; so would a wait that paused
+/// after a free reading.
 #[tokio::test]
 async fn a_reopen_wait_reports_what_its_own_readings_saw() {
     use custody_wait::CustodyWait;
@@ -921,54 +919,55 @@ async fn a_reopen_wait_reports_what_its_own_readings_saw() {
     const HELD: Option<bool> = Some(true);
     const FREE: Option<bool> = Some(false);
     const FAILED: Option<bool> = None;
-    /// The wait's loop on `script`: what it reported, and how many readings
-    /// it took. A reading asked past the script's end is one that could not
-    /// be made: it ends a wait that asks for it, and shows in the count.
-    async fn wait_on(bound: Duration, script: &[Option<bool>]) -> (CustodyWait, usize) {
+    /// The wait's loop on `script`: what it reported, how many readings it
+    /// took, and how many pauses it made. A reading asked past the script's
+    /// end is one that could not be made: it ends a wait that asks for it,
+    /// and shows in the count.
+    async fn wait_on(bound: Duration, script: &[Option<bool>]) -> (CustodyWait, usize, usize) {
         let mut taken = 0;
-        let outcome = custody_wait::wait_for_release(bound, || {
+        let (outcome, pauses) = custody_wait::wait_for_release(bound, || {
             let reading = script.get(taken).copied().unwrap_or(FAILED);
             taken += 1;
             reading
         })
         .await;
-        (outcome, taken)
+        (outcome, taken, pauses)
     }
     let bound = Duration::from_secs(10);
 
     assert_eq!(
         wait_on(bound, &[HELD, HELD, FREE, FREE, FREE]).await,
-        (CustodyWait::HeldThenReleased, 5),
+        (CustodyWait::HeldThenReleased, 5, 2),
         "a holder read, then three free readings in a row"
     );
     assert_eq!(
         wait_on(bound, &[FREE, FREE, HELD, FREE, FREE, FREE]).await,
-        (CustodyWait::HeldThenReleased, 6),
+        (CustodyWait::HeldThenReleased, 6, 1),
         "a holder read after two free readings is not ignored"
     );
     assert_eq!(
         wait_on(bound, &[HELD, FREE, FREE, HELD, FREE, FREE, FREE]).await,
-        (CustodyWait::HeldThenReleased, 7),
+        (CustodyWait::HeldThenReleased, 7, 2),
         "the free readings count again from zero after a holder"
     );
     assert_eq!(
         wait_on(bound, &[FREE, FREE, FREE]).await,
-        (CustodyWait::NeverSeen, 3),
-        "three free readings and no holder"
+        (CustodyWait::NeverSeen, 3, 0),
+        "three free readings and no holder, with no pause"
     );
     assert_eq!(
         wait_on(bound, &[HELD, FAILED]).await,
-        (CustodyWait::Unavailable, 2),
+        (CustodyWait::Unavailable, 2, 1),
         "a reading that could not be made ends the wait, a holder read before it or not"
     );
     assert_eq!(
         wait_on(bound, &[FAILED]).await,
-        (CustodyWait::Unavailable, 1),
+        (CustodyWait::Unavailable, 1, 0),
         "a first reading that could not be made"
     );
     assert_eq!(
         wait_on(Duration::ZERO, &[HELD]).await,
-        (CustodyWait::TimedOut, 1),
+        (CustodyWait::TimedOut, 1, 0),
         "a holder still named at the bound"
     );
 

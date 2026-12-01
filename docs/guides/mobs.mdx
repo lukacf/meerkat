@@ -1181,8 +1181,10 @@ eager policy) loads it there. Under `OnDemand` the first lookup of the mob
 after the idle unload made it dormant loads it, and so does the host's next
 start: with the mobs whose members hold work, or in the sweep over the
 dormant stores that follows (see
-[Restoring mobs on demand](#restoring-mobs-on-demand)). Any other load of
-the mob's store by its host ends it the same way. The archive of a
+[Restoring mobs on demand](#restoring-mobs-on-demand)). Under either policy
+any other load of the mob's store by its host ends it the same way: the
+host owner's redefinition of a stopped mob (`MobMcpState::mob_redefine`)
+loads it again. The archive of a
 store-owned identity is such a retirement: each of the mobs its agent
 created is removed with its store in the same way, and unarchiving the
 identity does not bring them back. A session

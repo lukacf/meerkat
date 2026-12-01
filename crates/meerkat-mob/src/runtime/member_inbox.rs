@@ -168,16 +168,21 @@ pub struct MemberInboxInput {
 
 /// What one sender has with the member now, counted over the rows this
 /// answer shows.
+///
+/// Each count says how it was read: the number when its reading was made
+/// (the comms queue for `arriving`, the runtime's ledger for `waiting` and
+/// `running`), or why not. A count of a reading that was not made is never
+/// a number: nothing here says zero for what was not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MemberInboxSenderCounts {
     pub sender: MemberInboxSender,
     /// Items of this sender the comms queue holds now.
-    pub arriving: usize,
+    pub arriving: Observed<usize, MemberInboxUnread>,
     /// Admitted inputs of this sender that wait for a run.
-    pub waiting: usize,
+    pub waiting: Observed<usize, MemberInboxUnread>,
     /// Admitted inputs of this sender a run has taken.
-    pub running: usize,
+    pub running: Observed<usize, MemberInboxUnread>,
     /// How many of this sender's hand-offs the queue keeps a row of now: the
     /// sender's rows in [`MemberInboxRead::delivered`], at most the queue's
     /// bound for one sender and none once the queue keeps nothing of the
@@ -226,7 +231,10 @@ pub struct MemberInboxRead {
     /// Counts per sender the caller is shown, ordered by sender. A sender the
     /// caller is not shown has no entry, and no entry counts its items. For
     /// a caller who is not entitled to every member only a sender with an
-    /// item queued, waiting or running has an entry.
+    /// item queued, waiting or running has an entry. The list names the
+    /// senders seen in the parts that were read: a sender whose items are
+    /// all in a part that was not read has no entry, and that part says
+    /// that it was not read.
     pub senders: Vec<MemberInboxSenderCounts>,
 }
 
@@ -558,6 +566,13 @@ fn join_inbox(
     // rows are: hidden from a caller not entitled to every member, and with
     // the cause where the queue could not be read.
     let queue_unread = queue.as_ref().err().copied();
+    let ledger_unread = ledger.as_ref().err().copied();
+    // A count of a reading that was not made is that reading's cause, never
+    // a number.
+    let counted = |unread: Option<MemberInboxUnread>, count: usize| match unread {
+        Some(cause) => Observed::NotObserved { cause },
+        None => Observed::Observed { value: count },
+    };
     let delivered_kept = |kept: usize| {
         if !sight.entitled_to_all {
             Observed::Hidden
@@ -619,9 +634,9 @@ fn join_inbox(
             .into_iter()
             .map(|(sender, tally)| MemberInboxSenderCounts {
                 sender,
-                arriving: tally.arriving,
-                waiting: tally.waiting,
-                running: tally.running,
+                arriving: counted(queue_unread, tally.arriving),
+                waiting: counted(ledger_unread, tally.waiting),
+                running: counted(ledger_unread, tally.running),
                 delivered_kept: delivered_kept(tally.delivered_kept),
             })
             .collect(),
@@ -650,7 +665,97 @@ async fn read_ledger(
     })
 }
 
+/// A viewer's sight of a mob's members for one inbox read, as the host
+/// decides it.
+///
+/// The member tool audience answers for a member of the mob that asks. A
+/// host also reads a member's inbox for a viewer that is no member: a person
+/// its console signed in, say. For such a viewer the host states the sight
+/// itself, from its own access state for the viewer it bound to the call.
+/// Nothing in it comes from the call's parameters.
+pub trait MemberInboxSight: Send + Sync {
+    /// Whether `member`, with the labels on its roster row, is hidden from
+    /// the viewer. A hidden member is answered exactly as a member the mob
+    /// does not hold, and a row or a count of a hidden sender is left out.
+    fn hides(&self, member: &AgentIdentity, labels: &BTreeMap<String, String>) -> bool;
+
+    /// Whether the viewer is entitled to see every member of the mob,
+    /// whoever they are or will be. It depends on the viewer alone, never on
+    /// which members the mob holds. Answers no unless the host says
+    /// otherwise, so the read says that it may be incomplete.
+    ///
+    /// A sight that answers yes hides no member: that is the contract a
+    /// host keeps. The read takes both answers as they are given and does
+    /// not check one against the other, since a word of the answer that
+    /// moved with whether a hidden member exists would tell a viewer so. A
+    /// sight that broke it would have the read call an answer complete that
+    /// leaves a hidden sender's rows out, and show history whose bounds are
+    /// shared with that sender.
+    fn shows_every_member(&self) -> bool {
+        false
+    }
+}
+
+/// The sight a host states, laid over the mob's members: each as its
+/// identity, the labels on its roster row and its comms peer id.
+fn sight_stated_over<'a>(
+    members: impl Iterator<
+        Item = (
+            &'a AgentIdentity,
+            &'a BTreeMap<String, String>,
+            Option<PeerId>,
+        ),
+    >,
+    sight: &dyn MemberInboxSight,
+) -> SenderSight {
+    let mut by_peer = BTreeMap::new();
+    let mut hidden = BTreeSet::new();
+    for (member, labels, peer_id) in members {
+        if let Some(peer_id) = peer_id {
+            by_peer.insert(peer_id, member.clone());
+        }
+        if sight.hides(member, labels) {
+            hidden.insert(member.clone());
+        }
+    }
+    SenderSight {
+        by_peer,
+        hidden,
+        entitled_to_all: sight.shows_every_member(),
+    }
+}
+
 impl MobHandle {
+    /// Read member `member`'s inbox as the viewer of `sight` is shown it.
+    ///
+    /// The same read as [`Self::member_inbox`], for a viewer the host states
+    /// the sight of itself: a member `sight` hides, and a member the mob
+    /// does not hold, both answer [`MobError::MemberNotFound`]; the rows and
+    /// counts of hidden senders are left out; and a viewer that is not
+    /// entitled to every member is shown what is queued, waiting and running
+    /// of the senders it is shown, and nothing else.
+    pub async fn member_inbox_seen_by(
+        &self,
+        sight: &dyn MemberInboxSight,
+        member: &AgentIdentity,
+        ended_tail: usize,
+    ) -> Result<MemberInboxRead, MobError> {
+        let roster = self.roster().await;
+        // A member the sight hides, and a member the mob does not hold,
+        // answer the same, before anything of the member is read.
+        match roster.get(member) {
+            Some(entry) if !sight.hides(member, &entry.labels) => {}
+            _ => return Err(MobError::MemberNotFound(member.clone())),
+        }
+        let sight = sight_stated_over(
+            roster
+                .list()
+                .map(|entry| (&entry.agent_identity, &entry.labels, entry.peer_id())),
+            sight,
+        );
+        Ok(self.read_member_inbox(member, &sight, ended_tail).await)
+    }
+
     /// Read member `member`'s inbox as `caller` is shown it: the items its
     /// comms queue holds, its runtime's waiting and running inputs, and
     /// counts per sender; and, for a caller entitled to every member, the
@@ -700,7 +805,17 @@ impl MobHandle {
             hidden: self.members_hidden_from(caller, &members).await,
             entitled_to_all,
         };
+        Ok(self.read_member_inbox(member, &sight, ended_tail).await)
+    }
 
+    /// The two owners' readings of `member`, joined for the viewer of
+    /// `sight`. The caller has already answered a hidden or absent member.
+    async fn read_member_inbox(
+        &self,
+        member: &AgentIdentity,
+        sight: &SenderSight,
+        ended_tail: usize,
+    ) -> MemberInboxRead {
         let session_id = self.resolve_bridge_session_id(member).await;
         let queue = match session_id.as_ref() {
             None => Err(MemberInboxUnread::MemberNotBuilt),
@@ -713,7 +828,7 @@ impl MobHandle {
             },
         };
         let mut counts = SenderCounts::new();
-        let shown = queue.map(|queue| shown_queue(&sight, &queue, &mut counts));
+        let shown = queue.map(|queue| shown_queue(sight, &queue, &mut counts));
 
         #[cfg(feature = "runtime-adapter")]
         let adapter: Option<Arc<meerkat_runtime::MeerkatMachine>> = self.runtime_adapter.clone();
@@ -723,13 +838,11 @@ impl MobHandle {
             (None, _) => Err(MemberInboxUnread::MemberNotBuilt),
             (Some(_), None) => Err(MemberInboxUnread::NoRuntimeAdapter),
             (Some(session_id), Some(adapter)) => {
-                read_ledger(adapter, session_id, entitled_to_all, ended_tail).await
+                read_ledger(adapter, session_id, sight.entitled_to_all, ended_tail).await
             }
         };
 
-        Ok(join_inbox(
-            member, &sight, shown, ledger, ended_tail, counts,
-        ))
+        join_inbox(member, sight, shown, ledger, ended_tail, counts)
     }
 }
 
@@ -833,6 +946,108 @@ mod tests {
             ended_tail,
             counts,
         )
+    }
+
+    /// A count whose reading was made.
+    fn counted(value: usize) -> Observed<usize, MemberInboxUnread> {
+        Observed::Observed { value }
+    }
+
+    /// A count of a reading that was not made says so with that reading's
+    /// cause and is never a number: with the queue unread, a sender's
+    /// waiting input is counted and its queued count reads unread; with the
+    /// ledger unread, its queued item is counted and its waiting and running
+    /// counts read unread.
+    #[test]
+    fn a_senders_count_of_a_part_that_was_not_read_is_not_a_number() {
+        let seen_peer = PeerId(uuid::Uuid::new_v4());
+        let kept_peer = PeerId(uuid::Uuid::new_v4());
+        let sight = two_sender_sight(seen_peer, kept_peer, true);
+        let seen = MemberInboxSender::Member(AgentIdentity::from("seen"));
+        let receiver = AgentIdentity::from("receiver");
+        let unread = |cause| Observed::<usize, MemberInboxUnread>::NotObserved { cause };
+
+        // The queue could not be read; the ledger holds one waiting input.
+        let ledger = LedgerRows {
+            running: Vec::new(),
+            waiting: vec![input_row(
+                InputId(uuid::Uuid::new_v4()),
+                InputLifecycleState::Queued,
+                peer_origin(seen_peer),
+                1,
+            )],
+            ended: Vec::new(),
+        };
+        let without_queue = join_inbox(
+            &receiver,
+            &sight,
+            Err(MemberInboxUnread::CommsReadFailed),
+            Ok(ledger),
+            2,
+            SenderCounts::new(),
+        );
+        assert_eq!(
+            without_queue.arriving,
+            Observed::NotObserved {
+                cause: MemberInboxUnread::CommsReadFailed
+            }
+        );
+        let [counts] = without_queue.senders.as_slice() else {
+            panic!("one sender is named: {:?}", without_queue.senders);
+        };
+        assert_eq!(counts.sender, seen);
+        assert_eq!(
+            counts.arriving,
+            unread(MemberInboxUnread::CommsReadFailed),
+            "the queue was not read: its count is not zero"
+        );
+        assert_eq!(counts.waiting, counted(1));
+        assert_eq!(counts.running, counted(0));
+        assert_eq!(
+            counts.delivered_kept,
+            unread(MemberInboxUnread::CommsReadFailed)
+        );
+
+        // The ledger could not be read; the queue holds one item.
+        let mut tally = SenderCounts::new();
+        count_for(&mut tally, &seen).arriving = 1;
+        let queue = ShownQueue {
+            arriving: vec![MemberInboxArriving {
+                interaction_id: None,
+                sender: seen.clone(),
+                kind: PeerIngressKind::Message,
+                class: PeerInputClass::ActionableMessage,
+                enqueued_at: None,
+            }],
+            delivered: Vec::new(),
+            sender_by_input: BTreeMap::new(),
+        };
+        let without_ledger = join_inbox(
+            &receiver,
+            &sight,
+            Ok(queue),
+            Err(MemberInboxUnread::RuntimeReadFailed),
+            2,
+            tally,
+        );
+        assert_eq!(
+            without_ledger.waiting,
+            Observed::NotObserved {
+                cause: MemberInboxUnread::RuntimeReadFailed
+            }
+        );
+        let [counts] = without_ledger.senders.as_slice() else {
+            panic!("one sender is named: {:?}", without_ledger.senders);
+        };
+        assert_eq!(counts.sender, seen);
+        assert_eq!(counts.arriving, counted(1));
+        assert_eq!(
+            counts.waiting,
+            unread(MemberInboxUnread::RuntimeReadFailed),
+            "the ledger was not read: its counts are not zero"
+        );
+        assert_eq!(counts.running, unread(MemberInboxUnread::RuntimeReadFailed));
+        assert_eq!(counts.delivered_kept, counted(0));
     }
 
     /// A caller who is not entitled to every member gets the same answer,
@@ -987,12 +1202,17 @@ mod tests {
                 .iter()
                 .map(|counts| (
                     counts.sender.clone(),
-                    counts.arriving,
-                    counts.waiting,
-                    counts.running
+                    counts.arriving.clone(),
+                    counts.waiting.clone(),
+                    counts.running.clone()
                 ))
                 .collect::<Vec<_>>(),
-            vec![(MemberInboxSender::Member(seen.clone()), 0, 1, 0)]
+            vec![(
+                MemberInboxSender::Member(seen.clone()),
+                counted(0),
+                counted(1),
+                counted(0)
+            )]
         );
         assert!(
             quiet
@@ -1108,6 +1328,127 @@ mod tests {
             },
             entitled_to_all,
         }
+    }
+
+    /// A sight the host states itself leaves out the rows and the counts of
+    /// a sender it hides, as the audience's sight does. The hidden sender
+    /// has inputs waiting and running when the viewer reads; the answer is
+    /// the one the viewer gets when that sender sent nothing, byte for
+    /// byte, and it is the answer of the audience's sight over the same
+    /// members.
+    #[test]
+    fn a_host_stated_sight_leaves_out_what_a_hidden_sender_has_waiting_and_running() {
+        struct KeptHidden;
+        impl MemberInboxSight for KeptHidden {
+            fn hides(&self, _member: &AgentIdentity, labels: &BTreeMap<String, String>) -> bool {
+                labels.contains_key("kept_for")
+            }
+        }
+
+        let seen_peer = PeerId(uuid::Uuid::new_v4());
+        let kept_peer = PeerId(uuid::Uuid::new_v4());
+        let seen = AgentIdentity::from("seen");
+        let kept = AgentIdentity::from("kept");
+        let plain = BTreeMap::new();
+        let kept_labels = BTreeMap::from([("kept_for".to_string(), "vault".to_string())]);
+        let stated = sight_stated_over(
+            [
+                (&seen, &plain, Some(seen_peer)),
+                (&kept, &kept_labels, Some(kept_peer)),
+            ]
+            .into_iter(),
+            &KeptHidden,
+        );
+
+        // The seen sender in both scenes: one input that waits.
+        let seen_input = InputId(uuid::Uuid::new_v4());
+        let seen_waits = |sequence| {
+            input_row_admitted(
+                seen_input.clone(),
+                InputLifecycleState::Queued,
+                peer_origin(seen_peer),
+                1,
+                sequence,
+            )
+        };
+        let quiet = || LedgerRows {
+            running: Vec::new(),
+            waiting: vec![seen_waits(1)],
+            ended: Vec::new(),
+        };
+        // The hidden sender's inputs: one a run has taken, two that wait
+        // before and after the seen sender's.
+        let kept_row = |phase, sequence| {
+            input_row_admitted(
+                InputId(uuid::Uuid::new_v4()),
+                phase,
+                peer_origin(kept_peer),
+                0,
+                sequence,
+            )
+        };
+        let busy = || LedgerRows {
+            running: vec![kept_row(InputLifecycleState::Applied, 1)],
+            waiting: vec![
+                kept_row(InputLifecycleState::Queued, 2),
+                seen_waits(3),
+                kept_row(InputLifecycleState::Queued, 4),
+            ],
+            ended: Vec::new(),
+        };
+        let of_kept = |rows: &[SessionInputRow]| {
+            rows.iter()
+                .filter(|row| row.origin_peer_id() == Some(kept_peer.0.to_string().as_str()))
+                .count()
+        };
+        assert_eq!(
+            (of_kept(&busy().running), of_kept(&busy().waiting)),
+            (1, 2),
+            "the hidden sender has inputs running and waiting when the viewer reads"
+        );
+        let queue = queue_with(Vec::new(), Vec::new());
+
+        let quiet_answer = answer(&stated, &queue, quiet(), 2);
+        let busy_answer = answer(&stated, &queue, busy(), 2);
+        assert_eq!(
+            busy_answer, quiet_answer,
+            "a sender the stated sight hides changes nothing the viewer is shown"
+        );
+        assert_eq!(format!("{busy_answer:?}"), format!("{quiet_answer:?}"));
+        assert_eq!(
+            busy_answer.completeness,
+            MemberInboxCompleteness::MayBeIncomplete
+        );
+        let senders: Vec<_> = busy_answer
+            .senders
+            .iter()
+            .map(|counts| {
+                (
+                    counts.sender.clone(),
+                    counts.waiting.clone(),
+                    counts.running.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            senders,
+            vec![(
+                MemberInboxSender::Member(seen.clone()),
+                counted(1),
+                counted(0)
+            )],
+            "the seen sender's count alone"
+        );
+        assert_eq!(
+            busy_answer,
+            answer(
+                &two_sender_sight(seen_peer, kept_peer, false),
+                &queue,
+                busy(),
+                2
+            ),
+            "the stated sight reads as the audience's sight over the same members"
+        );
     }
 
     /// A caller who is not entitled to every member gets the same answer,

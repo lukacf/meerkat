@@ -54490,6 +54490,7 @@ impl MobActor {
         // entry's member), and a worker's successor is a worker, whatever
         // the successor spec or a customizer says.
         replacement_spec.entry_custody = false;
+        replacement_spec.created_custody = false;
         if replacement_spec.identity != original_identity {
             return Err(MobRespawnError::from(MobError::Internal(format!(
                 "spawn customizer cannot change respawn identity from '{original_identity}' to '{}'",

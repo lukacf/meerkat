@@ -82,6 +82,31 @@ the design, not a gap. The wider `MessageIntent` table in the guide
 classification of incoming traffic and is never valid `send_request` input.
 Ordinary collaboration should use `send_message` or `reply_to_peer`.
 
+### Briefs: the latest word on a topic
+
+`send_message` takes an optional `brief`: `{"topic": "<text>"}`. It marks the
+message as the sender's latest word on that topic for this peer. The topic is
+the sender's own text, at most 128 bytes, with no control character and no
+white space at either end; a topic that does not read refuses the call as an
+invalid argument and nothing is sent.
+
+| Fact | Contract |
+| --- | --- |
+| What a brief replaces | The same sender's earlier brief on the same topic at the same receiver, while that one is unread: still waiting, taken by no run and not joined to a running turn |
+| What is never replaced | A brief a run has taken or one written into a running turn; another sender's brief on the same topic; the same sender's brief on another topic; a message without `brief`; a request |
+| How the replaced one ends | With the existing outcome "superseded by" the later brief. It stays in the session's inputs as ended and is never dropped without a record |
+| Who decides | The receiving session. It keys a brief by the sender its transport established (a verified signature, or a sender in the same process) and the topic. Nothing in a message's content sets a key, and a sender that is not authenticated has no mark, so its messages all arrive |
+| What the sender learns | The answer of a send with `brief` has `marks_delivery` beside `receipt`: `{"taken": ["brief"]}` when the receiver said it took the mark, `{}` when it said nothing (a receiver that does not know delivery marks delivers every brief as an ordinary message and replaces nothing) |
+| What the sender is not told | Nothing is sent to the sender about the replaced brief: it sent the replacement itself. A send without `brief` answers the released shape |
+
+A reader of a session's inputs can ask what an input answers and what it
+replaced, by typed ids and without reading content:
+`SessionServiceRuntimeExt::session_input_cause(session, input)` (Rust) answers
+the delivery a message says it answers (`in_reply_to`), the inputs that ended
+superseded by it, and the input that took its own place.
+`SessionInputsRead::cause_of` gives the same answer over the rows of one read
+and names no row outside it. No tool and no RPC method exposes it yet.
+
 ## Peer Identity And Naming
 
 | Fact | Contract |

@@ -199,3 +199,48 @@ async fn a_later_message_under_one_key_does_not_supersede_one_a_run_has_taken() 
          the answers owed for the two, their records left, answers sent)"
     );
 }
+
+/// ANOTHER AUTHORITY BATCH STAYS. Two plain messages of one peer under one
+/// supersession key, admitted for two different requesters: inputs of
+/// different requesters never share a run, and the later one does not end
+/// the earlier one either. Both stay queued, each with its record.
+#[tokio::test]
+async fn a_later_message_under_one_key_leaves_one_of_another_requester_in_place() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle) = idle_session(&machine).await;
+    let sender = PeerId::new();
+    let queued = "Queued, attempts 0, run on record false";
+    let requester = |name: &str| {
+        meerkat_core::PrincipalRef::in_domain(
+            meerkat_core::PrincipalKind::ServiceAccount,
+            name,
+            meerkat_core::TrustDomainId::new("native-test").expect("a trust domain"),
+        )
+        .expect("a qualified principal")
+    };
+
+    let mut inputs = Vec::new();
+    let mut interactions = Vec::new();
+    for name in ["one", "other"] {
+        let interaction = PeerCorrelationId::new();
+        handle
+            .message_received(interaction, sender)
+            .expect("the inbound message's sender is recorded");
+        let mut input = with_the_key(peer_input(Kind::Message, interaction, sender));
+        input.header_mut().requester = Some(requester(name));
+        let (input_id, _waiter) = accept(&machine, &session_id, input).await;
+        inputs.push(input_id);
+        interactions.push(interaction);
+    }
+
+    assert_eq!(
+        (
+            stored(&machine, &session_id, &inputs[0]).await,
+            stored(&machine, &session_id, &inputs[1]).await,
+            [interactions[0], interactions[1]]
+                .map(|interaction| handle.inbound_message_sender(interaction).is_some()),
+        ),
+        (queued.to_string(), queued.to_string(), [true, true]),
+        "(the first's stored input, the second's, their records left)"
+    );
+}

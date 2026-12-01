@@ -2057,9 +2057,15 @@ Send a fire-and-forget collaboration message to a trusted peer.
   Use `"queue"` for ordinary delivery or `"steer"` for immediate steer processing on runtime-backed sessions.
 </ParamField>
 
+<ParamField body="brief" type="Object">
+  Optional: `{"topic": "<text>"}`. Marks the message as your latest word on that topic for this peer; while the peer has not read your earlier brief on the same topic, this one takes its place. The topic is at most 128 bytes, with no control character and no white space at either end. See [Briefs](/reference/comms-reference#briefs-the-latest-word-on-a-topic).
+</ParamField>
+
 ```json
 { "status": "sent", "kind": "peer_message", "receipt": { ... } }
 ```
+
+A send with `brief` answers one more key, `marks_delivery`: `{"taken": ["brief"]}` when the receiver said it took the mark, `{}` when it said nothing.
 
 **Source:** `crates/meerkat-comms/src/mcp/tools.rs`
 </Accordion>

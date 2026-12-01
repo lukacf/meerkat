@@ -916,6 +916,19 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertIn("node console/voice-e2e-live.cjs --self-test-audio\n", block)
         self.assertNotIn("run e2e:voice:live", block)
 
+    def test_the_vitest_files_are_type_checked_once_in_the_console_job(self):
+        """Vitest transforms a test file without checking its types, and the
+        contracts type check reads three fixtures. The console job therefore
+        runs the check of the vitest pass's own files beside it: the tool's
+        rows first, then the program against its counted baseline. It is one
+        step of that job and of no other."""
+        step = "      - run: npm --prefix console run typecheck:vitest --silent\n"
+        self.assertEqual(CI_WORKFLOW.read_text().count("typecheck:vitest"), 1)
+        self.assertIn("      - run: npm --prefix console run typecheck:contracts --silent\n" + step, job_block("console"))
+        package = json.loads((ROOT / "console/package.json").read_text())
+        self.assertEqual(package["scripts"]["typecheck:vitest"],
+                         "node --test typecheck-vitest.test.cjs && node typecheck-vitest.cjs")
+
     def test_console_backends_are_built_once_from_fresh_bundles(self):
         """console-backends builds the five acceptance backends and the
         incident pack's two binaries after `run build` (they embed

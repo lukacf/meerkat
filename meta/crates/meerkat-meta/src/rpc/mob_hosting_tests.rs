@@ -212,6 +212,29 @@ async fn got(host: &UnifiedRuntime, mob_id: &str) -> Value {
     result(host, "meta/mobs/get", json!({"mob_id": mob_id})).await["mob"].clone()
 }
 
+/// The entry of `mob_id` once it reads `quarantined`: the fact a row waits
+/// for when the store is judged by a task of the host and not by the row's
+/// own request. The bound is a hang guard: a store that is never judged
+/// fails the row here, with the entry last read.
+async fn got_once_quarantined(host: &UnifiedRuntime, mob_id: &str) -> Value {
+    let mut last = Value::Null;
+    let judged = tokio::time::timeout(Duration::from_mins(1), async {
+        loop {
+            last = got(host, mob_id).await;
+            if last["state"] == json!("quarantined") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        judged.is_ok(),
+        "the host never judged the store of {mob_id}; its entry last read: {last}"
+    );
+    last
+}
+
 /// Whether `error` is the stdio dispatch's refusal of an id the host does
 /// not have, naming `requested` and the host's launch mob.
 fn is_not_a_mob_of_the_host(error: &Value, requested: &str, default_mob: &str) -> bool {
@@ -3108,6 +3131,25 @@ async fn a_get_whose_load_meets_a_store_that_cannot_be_opened_answers_the_quaran
 /// stop, a redefinition and a destroy of it answer the mob set's refusal of
 /// a quarantined mob, and so does a create under its id: the id stays taken
 /// until the store is repaired. The other mobs of the host are served.
+///
+/// What judges the store here is the host's own read of its stores after
+/// the start (the mob set's sweep, a task of the set), not the row's `get`.
+/// A `get` loads a mob only when its creator reads as the host, and after a
+/// restart the creator of this mob is in no record of the host and cannot
+/// be read from a store that does not open (the mob set's read of it
+/// answers "not known"). In the row before this one the mob was created by
+/// the same process, so the host's record holds its creator and the `get`'s
+/// own load quarantines the store.
+///
+/// The row reads the entry until it is `quarantined`, under a hang guard.
+/// So it shows that the host quarantines such a store with no request
+/// loading it. It does not show when: it would also pass if the sweep asked
+/// the store again before it loaded it. That the sweep loads a store that
+/// cannot be read at its first ask, and does not ask it again, is pinned in
+/// the mob set's own rows (meerkat-mob-mcp,
+/// `a_dormant_store_that_cannot_be_read_is_loaded_at_its_first_ask_and_quarantined`
+/// and
+/// `a_dormant_store_whose_read_fails_untyped_is_loaded_at_once_and_not_asked_again`).
 #[tokio::test]
 async fn a_mob_whose_store_cannot_be_opened_is_quarantined_and_keeps_its_id() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -3127,7 +3169,7 @@ async fn a_mob_whose_store_cannot_be_opened_is_quarantined_and_keeps_its_id() {
     std::fs::write(&store, b"this is not a mob store").expect("damage the second mob's store");
 
     let host = stored_host(&temp, &launch_mob).await;
-    let read = got(&host, &second).await;
+    let read = got_once_quarantined(&host, &second).await;
     assert_eq!(read["state"], json!("quarantined"), "{read}");
     assert_eq!(read["default"], json!(false), "{read}");
     assert!(read["quarantine"]["class"].is_string(), "{read}");

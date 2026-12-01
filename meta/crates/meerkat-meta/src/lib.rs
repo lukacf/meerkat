@@ -110,6 +110,7 @@ pub mod mob_composition_manifest;
 pub mod mob_handle_runtime;
 pub(crate) mod mob_memory_release;
 pub(crate) mod mob_schedules_release;
+pub(crate) mod mob_status_read;
 pub mod mobpack;
 pub mod mocks;
 pub(crate) mod native_realm;

@@ -1155,6 +1155,33 @@ struct Inner {
     /// Who follows the end of a member private to a person, and the ends
     /// held for it.
     ends: std::sync::Mutex<MemberEnds>,
+    /// Test builds only: where the seed stands still, once a test asked for
+    /// it, after the mob set answered which mobs it manages.
+    #[cfg(test)]
+    seed_standstill_in_tests: SeedStandstill,
+}
+
+/// Test builds only: a standstill of one seed right after the mob set
+/// answered which mobs it manages, before the seed reads any of them. A
+/// test arms it, waits until a seed stands there, changes what the set
+/// manages, and ends it.
+#[cfg(test)]
+#[derive(Default)]
+struct SeedStandstill {
+    armed: std::sync::atomic::AtomicBool,
+    reached: tokio::sync::Notify,
+    ended: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl SeedStandstill {
+    /// The seed stands here when a test armed the standstill, once.
+    async fn stand(&self) {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.ended.notified().await;
+        }
+    }
 }
 
 /// The mobs a launch composes for its host beside its launch mob, by id.
@@ -2842,6 +2869,29 @@ impl PrivateOwners {
         }
     }
 
+    /// Test builds only: the next seed stands still right after the mob set
+    /// answered which mobs it manages, before it reads any of them.
+    #[cfg(test)]
+    pub(crate) fn stand_the_next_seed_still_in_tests(&self) {
+        self.inner
+            .seed_standstill_in_tests
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test builds only: wait until a seed stands still
+    /// ([`Self::stand_the_next_seed_still_in_tests`]).
+    #[cfg(test)]
+    pub(crate) async fn a_seed_stands_still_in_tests(&self) {
+        self.inner.seed_standstill_in_tests.reached.notified().await;
+    }
+
+    /// Test builds only: the seed that stands still goes on.
+    #[cfg(test)]
+    pub(crate) fn end_the_seeds_standstill_in_tests(&self) {
+        self.inner.seed_standstill_in_tests.ended.notify_one();
+    }
+
     /// Seed in the background until the seed lands, waiting longer after
     /// each failure, up to [`SEED_RETRY_MAX`], then read each mob the mob
     /// set comes to manage later ([`Self::read_loaded_mobs_until_read`]),
@@ -3076,25 +3126,30 @@ impl PrivateOwners {
         Ok(())
     }
 
-    /// Read every mob the agent mob tools host: its event log first (so the
-    /// owners of the members that created mobs are known), then who created
-    /// it (its durable creation record).
+    /// Read every mob the agent mob tools manage now: its event log first
+    /// (so the owners of the members that created mobs are known), then who
+    /// created it (its durable creation record). It loads no mob: the mobs
+    /// are taken from the set's snapshot of its handles, never from the
+    /// set's lookup of one mob, which loads a mob that is stored and not
+    /// loaded (a mob put to sleep between a list and that lookup would be
+    /// loaded again, for a read nobody asked of it). A mob that is not
+    /// loaded when the seed reads, or whose idle unload is admitted, is read
+    /// by the follower at its next reading of the mobs the set manages
+    /// ([`Self::read_loaded_mobs_until_read`]): when the set loads the mob
+    /// again, or, for a mob whose actor declined the unload and stayed
+    /// managed, at the reading the next change of the set brings. A
+    /// destroyed one has no member that spawns and needs no owner.
     async fn read_child_mobs(&self, state: &meerkat_mob_mcp::MobMcpState) -> Result<(), String> {
-        // Before the mobs are listed: a mob created under an id from here
-        // on is not the mob this pass holds.
+        // Before the mobs are read: a mob created under an id from here on
+        // is not the mob this pass holds.
         let admitted_before = self.creates_admitted();
         self.read_creations_of_mobs_not_loaded(state).await?;
-        let mobs = state.mob_list().await.map_err(|error| error.to_string())?;
-        let mut handles = Vec::with_capacity(mobs.len());
-        for (mob_id, _) in mobs {
-            match state.handle_for(&mob_id).await {
-                Ok(handle) => handles.push((mob_id, handle)),
-                // A mob destroyed or held while the seed reads: no member of
-                // it spawns, so it needs no owner now.
-                Err(MobError::MobNotFound(_)) => {}
-                Err(error) => return Err(error.to_string()),
-            }
-        }
+        let handles = state
+            .mob_handles_snapshot()
+            .await
+            .map_err(|error| error.to_string())?;
+        #[cfg(test)]
+        self.inner.seed_standstill_in_tests.stand().await;
         self.read_mobs(handles, &admitted_before).await
     }
 

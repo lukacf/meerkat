@@ -45,11 +45,11 @@ use super::member_wake::{
 use super::*;
 use crate::runtime::builder::{
     MemberRestoreCommit, MemberRestorePlan, MemberRestoreProvisionOutcome, MemberSuccessorSearch,
-    PersistedMemberSessionIndex, RecordedContinuity, ResumeMemberRestoreContext,
-    ResumeRestoreCandidate, RetryableRestoreCause, SeatedMemberRestoreOutcome,
-    append_recovered_session_binding, apply_member_restore_plan, member_endpoint_broken_reason,
-    member_endpoint_mismatch_detail, member_restore_failure, provision_durable_member_restore,
-    restore_error_is_retryable, restore_resumed_member,
+    PersistedMemberSessionIndex, RecordedContinuity, RestoreOverlays, RestoreRoster,
+    ResumeMemberRestoreContext, ResumeRestoreCandidate, RetryableRestoreCause,
+    SeatedMemberRestoreOutcome, append_recovered_session_binding, apply_member_restore_plan,
+    member_endpoint_broken_reason, member_endpoint_mismatch_detail, member_restore_failure,
+    provision_durable_member_restore, restore_error_is_retryable, restore_resumed_member,
 };
 
 /// The wake one turn runs.
@@ -1050,8 +1050,6 @@ impl MobActor {
             .member_wakes
             .continuity
             .slice_for(&entry.agent_identity);
-        let mut roster = self.roster.write().await;
-        let mut retained_overlays = self.per_spawn_external_tools.write().await;
         let mut restored_overlays = BTreeMap::new();
         let mut successor_index = None;
         let mut recovered_without_endpoint = HashSet::new();
@@ -1077,10 +1075,16 @@ impl MobActor {
             operator_instruction_journal: None,
             operator_instruction_member_rows: None,
         };
+        // The published forms: each write of the plan takes the roster's or
+        // the overlays' guard for that write alone, so neither stands while
+        // the plan's routed runtime binding request is with the runtime, and
+        // the mob's handles keep reading both.
         let mut commit = MemberRestoreCommit {
             authority: &mut self.dsl_authority,
-            roster: roster.restore_projection_mut(),
-            per_spawn_external_tools_seed: &mut retained_overlays,
+            roster: RestoreRoster::Published(&self.roster),
+            per_spawn_external_tools_seed: RestoreOverlays::Published(
+                &self.per_spawn_external_tools,
+            ),
             restored_overlays: &mut restored_overlays,
             tool_handle: &tool_handle,
             composition_binding: &self.composition_binding,

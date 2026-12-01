@@ -2340,8 +2340,7 @@ mod tests {
     /// - a row whose retirement ended (its retired row is there) says
     ///   nothing of a member seated again at that generation;
     /// - a retirement that ended, with the member seated again at the next
-    ///   generation, and a successor seated before its predecessor's
-    ///   retired row is written, leave the member seated now unmarked;
+    ///   generation, leaves the member seated now unmarked;
     /// - WHERE THE TWO READINGS DIFFER: a seat row of the same generation
     ///   AFTER a retirement-started row, with no retired row. A start
     ///   recovers that retirement as pending whatever seat row follows, so
@@ -2432,18 +2431,6 @@ mod tests {
             vec![(second, false)]
         );
 
-        let successor_before_the_retired_row =
-            journal(vec![seat(), started(), seat_at_the_next_generation()]);
-        assert_eq!(
-            marks(&successor_before_the_retired_row),
-            vec![(second, false)],
-            "the predecessor's retirement is pending, and it is not the successor's"
-        );
-        assert_eq!(
-            pending_retirement_starts(&successor_before_the_retired_row),
-            BTreeSet::from([1])
-        );
-
         let seated_again_at_the_same_generation = journal(vec![seat(), started(), seat()]);
         println!(
             "ROW a seat row of the same generation after a started retirement: {:?}",
@@ -2458,6 +2445,113 @@ mod tests {
             pending_retirement_starts(&seated_again_at_the_same_generation),
             BTreeSet::from([1])
         );
+    }
+
+    /// One journal for the two phase gates of a cold read: `desk` seated
+    /// with the label `team = blue`, its retirement started, then `tail`;
+    /// and `desk`'s identity row, which holds `team = green` and records a
+    /// label restamp as owed. Answers the cold row's `team` label and
+    /// whether the row is marked as retiring.
+    fn cold_reading_after(tail: Vec<MobEventKind>) -> (String, bool) {
+        let session = session_id();
+        let desk = AgentIdentity::from("desk");
+        let row_labels = BTreeMap::from([("team".to_string(), "green".to_string())]);
+        let seat = spawned_kind(
+            "desk",
+            "worker",
+            MobRuntimeMode::TurnDriven,
+            MemberRef::from_bridge_session_id(session.clone()),
+            BTreeMap::from([("team".to_string(), "blue".to_string())]),
+        );
+        let started = MobEventKind::MemberRetirementStarted {
+            agent_identity: desk.clone(),
+            agent_runtime_id: AgentRuntimeId::initial(desk.clone()),
+            generation: Generation::INITIAL,
+            role: ProfileName::from("worker"),
+            releasing: None,
+            session_id: Some(session),
+            retiring_peer_endpoint: None,
+            preserve_machine_topology: false,
+            rotation: None,
+            cause: None,
+        };
+        let events: Vec<MobEvent> = [seat, started]
+            .into_iter()
+            .chain(tail)
+            .zip(1..)
+            .map(|(kind, cursor)| make_event(cursor, kind))
+            .collect();
+        let label_rows = [(
+            desk,
+            crate::identity::SeatLabelRow {
+                labels: &row_labels,
+                label_restamp_owed: true,
+                adopted_from_roster: false,
+            },
+        )];
+        let rows = Roster::stored_members(&events, &label_rows);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        (
+            rows[0].labels.get("team").cloned().unwrap_or_default(),
+            rows[0].retirement_started,
+        )
+    }
+
+    /// THE LABEL GATE OF A COLD READ, the start's own. A start lets a seat
+    /// read its identity row's labels only in a running or stopped mob
+    /// whose storage is not being finalized for a destroy. So a seat owed
+    /// its restamp reads the identity row's label in a running and in a
+    /// stopped mob, and the journal's in a completed mob and in a mob whose
+    /// storage is being finalized, also where a later row moved the phase
+    /// on: the gate reads the finalizing row itself.
+    #[test]
+    fn a_cold_read_follows_an_identity_rows_labels_only_where_a_start_does() {
+        let labels = |tail: Vec<MobEventKind>| cold_reading_after(tail).0;
+        let readings = [
+            ("running", labels(vec![])),
+            ("stopped", labels(vec![MobEventKind::MobStopped])),
+            ("completed", labels(vec![MobEventKind::MobCompleted])),
+            (
+                "storage finalizing",
+                labels(vec![MobEventKind::MobDestroyStorageFinalizing]),
+            ),
+            (
+                "stopped after the finalizing row",
+                labels(vec![
+                    MobEventKind::MobDestroyStorageFinalizing,
+                    MobEventKind::MobStopped,
+                ]),
+            ),
+        ];
+        println!("ROW the cold row's team label by phase: {readings:?}");
+        let expected = ["green", "green", "blue", "blue", "blue"];
+        for ((phase, label), expected) in readings.iter().zip(expected) {
+            assert_eq!(label, expected, "{phase}: {readings:?}");
+        }
+    }
+
+    /// THE RETIREMENT GATE OF A COLD READ, the start's own. A start
+    /// recovers pending retirements in a running, stopped or completed
+    /// mob, and recovers nothing for a mob whose storage is being finalized
+    /// for a destroy. So a started retirement with no retired row marks its
+    /// cold row in the first three and not in the last.
+    #[test]
+    fn a_cold_read_marks_a_pending_retirement_only_where_a_start_recovers_it() {
+        let mark = |tail: Vec<MobEventKind>| cold_reading_after(tail).1;
+        let readings = [
+            ("running", mark(vec![])),
+            ("stopped", mark(vec![MobEventKind::MobStopped])),
+            ("completed", mark(vec![MobEventKind::MobCompleted])),
+            (
+                "storage finalizing",
+                mark(vec![MobEventKind::MobDestroyStorageFinalizing]),
+            ),
+        ];
+        println!("ROW the cold row's retirement mark by phase: {readings:?}");
+        let expected = [true, true, true, false];
+        for ((phase, marked), expected) in readings.iter().zip(expected) {
+            assert_eq!(*marked, expected, "{phase}: {readings:?}");
+        }
     }
 
     #[test]

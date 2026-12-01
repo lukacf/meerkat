@@ -747,11 +747,26 @@ async fn the_stored_roster_of_a_mob_that_is_not_loaded_is_read_without_loading_i
         .first()
         .and_then(|facts| facts.6.clone())
         .expect("the planner's session");
-    let live_before = state
-        .session_service
-        .comms_runtime(&planner_session)
-        .await
-        .is_some();
+    // The unload ends the planner's session here; its teardown may still
+    // run when the unload answers, so wait for its comms runtime to go. A
+    // session that stayed live could not show a wake, and the row says so.
+    let mut live_before = true;
+    for _ in 0..200 {
+        live_before = state
+            .session_service
+            .comms_runtime(&planner_session)
+            .await
+            .is_some();
+        if !live_before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    println!("ROW the planner's session live before the stored read: {live_before}");
+    assert!(
+        !live_before,
+        "the unload left the planner's session live: the row could not show a wake"
+    );
     let opens_before = state.store_opens_for_test();
     let stored = state
         .stored_members(&launch)
@@ -769,8 +784,9 @@ async fn the_stored_roster_of_a_mob_that_is_not_loaded_is_read_without_loading_i
         .comms_runtime(&planner_session)
         .await
         .is_some();
+    println!("ROW the planner's session live after the stored read: {live_after}");
     assert!(
-        live_before || !live_after,
+        !live_after,
         "reading the stored roster woke the planner's session"
     );
     let cold: Vec<RosterFacts> = stored

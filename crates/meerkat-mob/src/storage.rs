@@ -821,14 +821,29 @@ impl MobStorage {
     /// puts on the entries of the identities whose row is their record
     /// (a label restamp owed, or an adoption from a roster spec whose seat
     /// is as the adoption found it). Both facts a start derives are
-    /// derived here by the start's own functions
-    /// ([`crate::roster::Roster::stored_members`]). No actor is built, no
+    /// derived here by the start's own functions (the roster's
+    /// `stored_members`). No actor is built, no
     /// member is restored and this read writes nothing.
     ///
     /// These are cold rows: see [`StoredRosterMember`] for what they
     /// cannot hold (a member's status, whether it is materialized, the
-    /// role its session was last built under). An identity row or a
-    /// journal that cannot be read is an error, never a shorter roster.
+    /// role its session was last built under). A journal read or an
+    /// identity scan that fails is an error, never a shorter roster. An
+    /// identity row this build does not read (a later format, an absent
+    /// identity, a row with no spec) takes no part in the labels, as a
+    /// start leaves it: its member keeps the journal's labels.
+    ///
+    /// LIMIT: a start first repairs the journal from the placed-spawn
+    /// carriers, so a committed placed member whose seat row a crash lost
+    /// gets its row at the mob's next start. This read does not read the
+    /// carriers: until that start, such a member is missing from its
+    /// answer, and nothing in the answer says so.
+    ///
+    /// LIMIT: the read projects the journal and pairs its retirement rows
+    /// as a start does; it does not replay the journal through the mob's
+    /// machine, which is what refuses a journal. A journal a start would
+    /// refuse (a successor seated before its predecessor's retired row,
+    /// for one) is still answered.
     pub async fn stored_roster(
         &self,
         mob_id: &crate::MobId,

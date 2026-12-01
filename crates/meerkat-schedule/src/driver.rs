@@ -3326,11 +3326,15 @@ mod tests {
         }
 
         async fn wait_for_admission_count(&self, expected: usize) {
-            for _ in 0..50 {
+            let deadline = std::time::Instant::now() + FACT_WAIT;
+            loop {
                 if self.admissions.lock().await.len() >= expected {
                     return;
                 }
-                sleep(std::time::Duration::from_millis(10)).await;
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                sleep(FACT_POLL).await;
             }
             panic!("timed out waiting for {expected} keyed input admissions");
         }
@@ -6435,6 +6439,10 @@ mod tests {
             })
             .await?;
         let delivery = Arc::new(ControlledCompletionDelivery::default());
+        // A lease a stalled host cannot spend between two renewals: the
+        // renewal runs at half of it. What the row waits on are the store's
+        // own facts, never the time that passed.
+        let lease = Duration::seconds(1);
         let driver = ScheduleDriver::new(
             service.clone(),
             store.clone(),
@@ -6443,7 +6451,7 @@ mod tests {
             "driver-owner",
             ScheduleDriverConfig {
                 claim_limit: 8,
-                lease_duration: Duration::milliseconds(25),
+                lease_duration: lease,
             },
         );
 
@@ -6454,27 +6462,23 @@ mod tests {
             .lease_expires_at_utc
             .expect("dispatched occurrence must hold a lease");
         // The waiter's renewal loop (~lease/2 cadence) must extend the
-        // machine-owned lease while the delivery is still running.
-        let mut renewed = None;
-        for _ in 0..100 {
-            let current = wait_for_occurrence_attempt(&service, &schedule.schedule_id, 1).await?;
-            if current
-                .lease_expires_at_utc
-                .is_some_and(|at| at > initial_expiry)
-            {
-                renewed = current.lease_expires_at_utc;
-                break;
-            }
-            sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            renewed.is_some(),
-            "lease renewal must extend lease_expires_at while the delivery runs"
-        );
+        // machine-owned lease while the delivery is still running: the
+        // stored expiry moves past the first one.
+        let renewed =
+            wait_for_lease_expiry_after(&service, &schedule.schedule_id, 1, initial_expiry).await?;
+        assert_eq!(renewed.attempt_count, 1);
 
-        // Run well past several lease periods: no reclaim, no second
-        // dispatch, no lease-expired receipt, attempt stays 1.
-        sleep(std::time::Duration::from_millis(60)).await;
+        // The delivery outlives several lease periods: the stored expiry
+        // moves two whole leases past the first one, which only renewals
+        // can do. Then two ticks: no reclaim, no second dispatch, no
+        // lease-expired receipt, attempt stays 1.
+        wait_for_lease_expiry_after(
+            &service,
+            &schedule.schedule_id,
+            1,
+            initial_expiry + lease + lease,
+        )
+        .await?;
         driver.tick_once().await?;
         driver.tick_once().await?;
         let occurrence = wait_for_occurrence_attempt(&service, &schedule.schedule_id, 1).await?;
@@ -6572,6 +6576,9 @@ mod tests {
             })
             .await?;
         let delivery = Arc::new(HeldAdmissionDelivery::default());
+        // A lease a stalled host cannot spend between two renewals; the row
+        // waits on the store's own facts, never on the time that passed.
+        let lease = Duration::seconds(1);
         let driver = ScheduleDriver::new(
             service.clone(),
             store.clone(),
@@ -6580,16 +6587,14 @@ mod tests {
             "driver-owner",
             ScheduleDriverConfig {
                 claim_limit: 8,
-                lease_duration: Duration::milliseconds(25),
+                lease_duration: lease,
             },
         );
 
         let observe_open_admission = async {
-            for _ in 0..100 {
-                if delivery.calls.load(Ordering::SeqCst) >= 1 {
-                    break;
-                }
-                sleep(std::time::Duration::from_millis(10)).await;
+            let opened = std::time::Instant::now() + FACT_WAIT;
+            while delivery.calls.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < opened {
+                sleep(FACT_POLL).await;
             }
             assert_eq!(
                 delivery.calls.load(Ordering::SeqCst),
@@ -6601,14 +6606,20 @@ mod tests {
             let initial_expiry = admitting
                 .lease_expires_at_utc
                 .expect("a dispatching occurrence holds a lease");
-            // Several lease periods pass while the call stays open.
-            sleep(std::time::Duration::from_millis(100)).await;
-            let current = wait_for_occurrence_attempt(&service, &schedule.schedule_id, 1).await?;
-            assert!(
-                current
-                    .lease_expires_at_utc
-                    .is_some_and(|at| at > initial_expiry),
-                "the lease must be renewed while the admission call is open"
+            // Several lease periods pass while the call stays open: the
+            // stored expiry moves two whole leases past the first one, which
+            // only renewals can do.
+            let current = wait_for_lease_expiry_after(
+                &service,
+                &schedule.schedule_id,
+                1,
+                initial_expiry + lease + lease,
+            )
+            .await?;
+            assert_eq!(
+                current.phase,
+                OccurrencePhase::Dispatching,
+                "the lease is renewed while the admission call is open"
             );
             delivery.release.notify_one();
             Ok::<_, ScheduleDomainError>(current.occurrence_id)
@@ -9653,22 +9664,37 @@ mod tests {
         assert_eq!(spec.model, "claude-sonnet-4-6");
     }
 
+    /// How long a row waits for a fact the driver, a delivery or a store
+    /// establishes on a task of its own. Generous: on a loaded host a row
+    /// only takes longer; it does not read a slow host as a missing fact.
+    const FACT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+    /// The pause between two reads of a fact a row waits for.
+    const FACT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
     async fn wait_for_sender_count(delivery: &ControlledCompletionDelivery, expected: usize) {
-        for _ in 0..50 {
+        let deadline = std::time::Instant::now() + FACT_WAIT;
+        loop {
             if delivery.senders.lock().await.len() >= expected {
                 return;
             }
-            sleep(std::time::Duration::from_millis(10)).await;
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            sleep(FACT_POLL).await;
         }
         panic!("timed out waiting for {expected} delivery senders");
     }
 
     async fn wait_for_admission_count(delivery: &IdempotentDelivery, expected: usize) {
-        for _ in 0..50 {
+        let deadline = std::time::Instant::now() + FACT_WAIT;
+        loop {
             if delivery.admissions.lock().await.len() >= expected {
                 return;
             }
-            sleep(std::time::Duration::from_millis(10)).await;
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            sleep(FACT_POLL).await;
         }
         panic!("timed out waiting for {expected} delivery admissions");
     }
@@ -9678,7 +9704,8 @@ mod tests {
         schedule_id: &crate::ScheduleId,
         attempt_count: u32,
     ) -> Result<Occurrence, ScheduleDomainError> {
-        for _ in 0..50 {
+        let deadline = std::time::Instant::now() + FACT_WAIT;
+        loop {
             let occurrences = service.list_occurrences(schedule_id).await?;
             if let Some(occurrence) = occurrences
                 .into_iter()
@@ -9686,10 +9713,46 @@ mod tests {
             {
                 return Ok(occurrence);
             }
-            sleep(std::time::Duration::from_millis(10)).await;
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            sleep(FACT_POLL).await;
         }
         Err(ScheduleDomainError::Internal(format!(
             "timed out waiting for occurrence attempt {attempt_count}"
+        )))
+    }
+
+    /// The occurrence at attempt `attempt_count` once its stored lease
+    /// expiry is later than `after`: a renewal the store committed, read
+    /// from the store, not from the time that passed.
+    async fn wait_for_lease_expiry_after(
+        service: &ScheduleService,
+        schedule_id: &crate::ScheduleId,
+        attempt_count: u32,
+        after: DateTime<Utc>,
+    ) -> Result<Occurrence, ScheduleDomainError> {
+        let deadline = std::time::Instant::now() + FACT_WAIT;
+        loop {
+            let occurrences = service.list_occurrences(schedule_id).await?;
+            let found = occurrences
+                .into_iter()
+                .find(|occurrence| occurrence.attempt_count == attempt_count);
+            if let Some(occurrence) = found
+                && occurrence
+                    .lease_expires_at_utc
+                    .is_some_and(|expiry| expiry > after)
+            {
+                return Ok(occurrence);
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            sleep(FACT_POLL).await;
+        }
+        Err(ScheduleDomainError::Internal(format!(
+            "timed out waiting for the lease of occurrence attempt {attempt_count} to be renewed \
+             past {after}"
         )))
     }
 
@@ -9698,7 +9761,8 @@ mod tests {
         schedule_id: &crate::ScheduleId,
         expected_phase: OccurrencePhase,
     ) -> Result<Occurrence, ScheduleDomainError> {
-        for _ in 0..50 {
+        let deadline = std::time::Instant::now() + FACT_WAIT;
+        loop {
             let occurrences = service.list_occurrences(schedule_id).await?;
             if let Some(occurrence) = occurrences
                 .into_iter()
@@ -9706,7 +9770,10 @@ mod tests {
             {
                 return Ok(occurrence);
             }
-            sleep(std::time::Duration::from_millis(10)).await;
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            sleep(FACT_POLL).await;
         }
         Err(ScheduleDomainError::Internal(format!(
             "timed out waiting for occurrence phase {expected_phase:?}"

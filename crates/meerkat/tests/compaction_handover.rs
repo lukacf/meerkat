@@ -759,9 +759,10 @@ mod tests {
     /// (its summary), so a prompt of the first cycle and a reply of the
     /// second sit at one offset. After two compactions a search for every
     /// discarded message, prompt or reply, finds it, answers the offset it
-    /// had and an index time, and no two messages are answered with the same
-    /// pair of range and time. Every unmet fact is reported, so one run
-    /// shows all of them.
+    /// had and an index time, the messages one compaction discarded share
+    /// one index time and the two compactions have two, and no two messages
+    /// are answered with the same pair of range and time. Every unmet fact
+    /// is reported, so one run shows all of them.
     #[tokio::test]
     async fn a_search_after_two_compactions_names_each_message_by_its_range_and_index_time() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -850,6 +851,33 @@ mod tests {
             unmet.push(format!(
                 "no message of one compaction is answered with the range of a message of the \
                  other, so the index time had nothing to tell apart: {answered:?}"
+            ));
+        }
+
+        // The index time is the time of the compaction: every message one
+        // compaction discarded is answered with one time, and the two
+        // compactions with two.
+        let times_of = |by: usize| -> std::collections::BTreeSet<String> {
+            answered
+                .iter()
+                .filter(|(_, round, _)| *round == by)
+                .filter_map(|(_, _, (_, indexed_at))| indexed_at.clone())
+                .collect()
+        };
+        for round in [1_usize, 2] {
+            let times = times_of(round);
+            if times.len() != 1 {
+                unmet.push(format!(
+                    "the messages compaction {round} discarded are answered with {} index \
+                     times, not one: {times:?}",
+                    times.len()
+                ));
+            }
+        }
+        if !times_of(1).is_disjoint(&times_of(2)) {
+            unmet.push(format!(
+                "the two compactions are answered with one index time: {:?}",
+                times_of(1)
             ));
         }
 

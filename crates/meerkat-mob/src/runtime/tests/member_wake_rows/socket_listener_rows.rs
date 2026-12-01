@@ -984,6 +984,16 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
             "`{signature}`: a rebuild whose cleanup did not settle releases the listeners it leaves"
         );
     }
+    assert!(
+        body_in(
+            &resume,
+            "explicit_resume.rs",
+            "async fn explicit_resume_member_cleanup_held(",
+        )
+        .contains("if attempts == 1 {"),
+        "a retained cleanup releases at its first notice only: a later notice must not release \
+         a hold a newer rebuild of the member asked for"
+    );
     // The Resume releases when its topology step ended, before it reads the
     // outcome, at every end of its attempt, and when the next one begins.
     let control = shipped("actor/resume_topology_control.rs");
@@ -1076,6 +1086,13 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
 /// RED: let a spawn's settle release by its member's identity. An
 /// activation declined because a successor owns the identity by then
 /// releases the successor's listeners before the successor's trust rows.
+///
+/// This is a source row: it reads the shipped text of the activation and
+/// runs none of it. It holds that the guard is there and that nothing in
+/// the activation releases by a member's identity or ref, which is the form
+/// that cannot reach a successor. It does not show a declined stale
+/// activation leaving a successor's listeners held: no row drives one
+/// activation across a respawn of its own identity.
 #[test]
 fn a_spawn_releases_only_the_listeners_of_the_session_it_built() {
     use super::super::fail_stop_cause::{function_body, shipped_code};

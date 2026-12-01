@@ -606,6 +606,15 @@ pub(in crate::runtime) struct PendingSpawnActivation {
     /// `rollback_failed_spawn` (retire + unwire), which is exactly the
     /// destructive graph mutation the control is serializing against.
     deferred_outcome: Option<Box<SpawnActivationStageOutcome>>,
+    /// The listeners of the session this activation's spawn built. A
+    /// respawn's successor is built with their accept held; the wiring step
+    /// releases them once it has realized the restored wiring, and an
+    /// activation that ends otherwise drops this guard, so the listeners of
+    /// a session it leaves standing accept as a session built without the
+    /// hold does. The guard holds the comms runtime that spawn built, never
+    /// whatever session the identity names later.
+    #[cfg(feature = "runtime-adapter")]
+    held_listeners: super::super::builder::RestoredMemberListeners,
 }
 
 /// Why one activation is parked, and since when (observability only; the
@@ -1580,6 +1589,14 @@ impl MobActor {
         Box::pin(self.tick_spawn_activation_custody()).await;
         let state = SpawnActivateState::admit(ctx, admitted);
         let custody = SpawnActivationCustody::from_state(&state);
+        // The activation holds the listeners of the session its spawn built
+        // from here to its wiring step, or to its own end.
+        #[cfg(feature = "runtime-adapter")]
+        let held_listeners = super::super::builder::RestoredMemberListeners::default();
+        #[cfg(feature = "runtime-adapter")]
+        held_listeners
+            .take(self.provisioner.as_ref(), &state.member_ref)
+            .await;
         // NOTE: nothing may settle a route between here and the pause
         // decision below — a settlement replies and can emit durable
         // respawn-topology abandonment, which is exactly what a graph-scoped
@@ -1606,6 +1623,8 @@ impl MobActor {
             inflight: None,
             parked: None,
             deferred_outcome: None,
+            #[cfg(feature = "runtime-adapter")]
+            held_listeners,
         };
         // The membership commit already happened on the actor; this member
         // exists in MobMachine. If a graph-scoped control owns the mob, hold
@@ -2015,9 +2034,18 @@ impl MobActor {
             ticket,
             route,
             custody,
+            #[cfg(feature = "runtime-adapter")]
+            held_listeners,
             ..
         } = pending;
         self.pending_spawn_activations.remove(&ticket);
+        // The activation ended, however it ended: its guard over the
+        // listeners of the session its spawn built goes here. An activation
+        // that ended before its wiring step (a failure whose unwinding did
+        // not end the session) leaves no listener bound with its accept
+        // held; one released at the wiring step is left as it is.
+        #[cfg(feature = "runtime-adapter")]
+        drop(held_listeners);
         // The activation ended, however it ended: a key route still held
         // back for it (it never reached its membership step) is published
         // as machine state names the member now.
@@ -2077,13 +2105,6 @@ impl MobActor {
         // The note a refusal for a held transport key left in this turn. It
         // is taken at every settle, so it never outlives its spawn.
         let refused_for_held_key = self.take_spawn_refused_for_held_key(&agent_identity);
-        // No spawn ends with its member's listeners bound and their accept
-        // held: an activation that ended before its wiring step released
-        // them (a failure whose unwinding left the member seated) releases
-        // them here. A member that left the roster has no session to name,
-        // and one released before is left as it is.
-        self.release_restored_member_listeners(&agent_identity)
-            .await;
         let reply = match outcome {
             Ok(outcome) => {
                 let mut receipt = outcome.receipt;
@@ -2254,11 +2275,8 @@ impl MobActor {
                         // its predecessor's trust rows, so they begin to
                         // accept. A session with no held listener (every
                         // spawn that is no respawn) is left as it is.
-                        super::member_wake_turn::release_listeners_of(
-                            self.provisioner.as_ref(),
-                            &pending.state.member_ref,
-                        )
-                        .await;
+                        #[cfg(feature = "runtime-adapter")]
+                        pending.held_listeners.release();
                         pending.phase = SpawnActivationPhase::Kickoff;
                         SpawnActivationStep::Continue
                     }

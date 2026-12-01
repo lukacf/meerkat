@@ -1000,12 +1000,16 @@ impl MobActor {
         );
         // The rollback of the rebuild did not settle, so the session it
         // built may stand: its listeners are not left bound with their
-        // accept held.
-        super::member_wake_turn::release_listeners_of(
-            self.provisioner.as_ref(),
-            &work.rebuild.member_ref,
-        )
-        .await;
+        // accept held. Only the first notice releases: a later retry's
+        // notice must not release a hold a newer rebuild of the member asked
+        // for.
+        if attempts == 1 {
+            super::member_wake_turn::release_listeners_of(
+                self.provisioner.as_ref(),
+                &work.rebuild.member_ref,
+            )
+            .await;
+        }
         if attempts == 1 && automatic_retry {
             if retry_tx.send(()).is_err() {
                 Box::pin(self.explicit_resume_member_unproven(

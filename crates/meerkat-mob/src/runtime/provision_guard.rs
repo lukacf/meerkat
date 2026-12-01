@@ -189,6 +189,18 @@ impl PendingProvision {
                 Ok(())
             }
             Err(error) => {
+                // The rollback did not settle, so the session this provision
+                // built may stand. A rebuild builds a socket member's session
+                // with the accept of its comms listeners held; they are not
+                // left bound and silent (a session built without the hold is
+                // left as it is). Only the first failure releases: a retry
+                // that fails later must not release a hold a newer rebuild of
+                // the same session asked for.
+                if !self.rollback_attempted
+                    && let Some(comms) = self.provisioner.comms_runtime(&member_ref).await
+                {
+                    comms.release_held_listeners();
+                }
                 self.rollback_attempted = true;
                 self.member_ref = Some(member_ref);
                 Err(error)

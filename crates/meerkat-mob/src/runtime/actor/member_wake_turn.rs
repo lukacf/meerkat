@@ -1694,7 +1694,7 @@ impl MobActor {
     /// against the restored rows. A member with no held listener (an
     /// in-process comms runtime, or none) is left as it is, and so is one
     /// released before.
-    pub(super) async fn release_restored_member_listeners(&self, identity: &AgentIdentity) {
+    async fn release_restored_member_listeners(&self, identity: &AgentIdentity) {
         let Some(entry) = self.roster.read().await.get(identity).cloned() else {
             return;
         };

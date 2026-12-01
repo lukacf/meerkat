@@ -493,6 +493,32 @@ impl WakeFixture {
         wake_retry_backoff: Option<(Duration, Duration)>,
         storage: MobStorage,
     ) -> Self {
+        Self::build_with_runtime_store(
+            label,
+            configure,
+            edit,
+            member_seats,
+            wake_retry_backoff,
+            storage,
+            |store| store,
+        )
+        .await
+    }
+
+    /// [`Self::build_with_storage`], with the realm's runtime store passed
+    /// through `wrap` (a row that injects a runtime store fault wraps it and
+    /// keeps the wrapper).
+    async fn build_with_runtime_store(
+        label: &str,
+        configure: impl FnOnce(&mut meerkat::Config),
+        edit: impl FnOnce(&mut MobDefinition),
+        member_seats: bool,
+        wake_retry_backoff: Option<(Duration, Duration)>,
+        storage: MobStorage,
+        wrap: impl FnOnce(
+            Arc<dyn meerkat_runtime::RuntimeStore>,
+        ) -> Arc<dyn meerkat_runtime::RuntimeStore>,
+    ) -> Self {
         let root = tempfile::Builder::new()
             .prefix("meerkat-member-wake-")
             .tempdir()
@@ -521,10 +547,10 @@ impl WakeFixture {
         builder.default_session_store = Some(Arc::new(meerkat_store::StoreAdapter::new(
             session_store.clone(),
         )));
-        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = Arc::new(
+        let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> = wrap(Arc::new(
             meerkat_runtime::SqliteRuntimeStore::new_head_canonical(&db)
                 .expect("head-canonical runtime store"),
-        );
+        ));
         let service = Arc::new(Service::new(
             builder,
             16,

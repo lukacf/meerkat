@@ -21,6 +21,8 @@ use super::*;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod rebuild_rows;
+
 /// The socket every member session of a row's fixture listens on. A row
 /// spawns one member, so one path serves.
 fn member_socket(sockets: &Path) -> PathBuf {
@@ -38,6 +40,17 @@ async fn socket_member_fixture_over(
     label: &str,
     storage: MobStorage,
 ) -> (WakeFixture, tempfile::TempDir) {
+    socket_member_fixture_wrapping(label, storage, |store| store).await
+}
+
+/// [`socket_member_fixture_over`], with the realm's runtime store passed
+/// through `wrap` (a row that degrades a member's registration wraps the
+/// store with its fault and keeps the wrapper).
+async fn socket_member_fixture_wrapping(
+    label: &str,
+    storage: MobStorage,
+    wrap: impl FnOnce(Arc<dyn meerkat_runtime::RuntimeStore>) -> Arc<dyn meerkat_runtime::RuntimeStore>,
+) -> (WakeFixture, tempfile::TempDir) {
     let sockets = tempfile::Builder::new()
         .prefix("mk-sock-")
         .tempdir()
@@ -46,7 +59,7 @@ async fn socket_member_fixture_over(
         .to_str()
         .expect("a UTF-8 socket path")
         .to_string();
-    let fixture = WakeFixture::build_with_storage(
+    let fixture = WakeFixture::build_with_runtime_store(
         label,
         move |config| {
             config.comms.mode = meerkat_core::CommsRuntimeMode::Uds;
@@ -56,6 +69,7 @@ async fn socket_member_fixture_over(
         false,
         None,
         storage,
+        wrap,
     )
     .await;
     (fixture, sockets)

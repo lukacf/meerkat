@@ -2541,8 +2541,8 @@ struct MockSessionService {
 }
 
 impl MockSessionService {
-    /// Answer the read of `session_id`'s background work that has not ended
-    /// with these job ids, once the session is archived.
+    /// What this mock answers when asked for `session_id`'s background work
+    /// that has not ended: these job ids, once the session is archived.
     fn set_background_work_not_ended(&self, session_id: &SessionId, jobs: &[&str]) {
         self.background_work_not_ended
             .lock()
@@ -2553,8 +2553,8 @@ impl MockSessionService {
             );
     }
 
-    /// Answer the read of every session a row set nothing for with these job
-    /// ids.
+    /// What this mock answers for every session a row set nothing for:
+    /// these job ids.
     fn set_default_background_work_not_ended(&self, jobs: &[&str]) {
         *self
             .background_work_not_ended_default
@@ -2563,7 +2563,7 @@ impl MockSessionService {
             Some(jobs.iter().map(ToString::to_string).collect());
     }
 
-    /// Refuse the read of `session_id`'s background work that has not ended.
+    /// Refuse to say which of `session_id`'s background work has not ended.
     fn refuse_background_work_not_ended(&self, session_id: &SessionId, error: &str) {
         self.background_work_not_ended
             .lock()

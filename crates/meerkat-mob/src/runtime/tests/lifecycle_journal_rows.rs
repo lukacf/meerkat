@@ -676,7 +676,7 @@ async fn a_rotation_onto_a_fresh_session_names_the_old_sessions_jobs() {
     mob.service
         .set_default_background_work_not_ended(&["job-of-another-session"]);
     let new = mob.rotate(worker_spec("rotated")).await;
-    assert_ne!(old, new, "the rotation seats a new session");
+    assert_ne!(old, new, "the rotation moves the member onto a new session");
     let records = mob.lifecycle().await;
     assert_eq!(
         jobs_not_ended(&records, "rotated", G0),

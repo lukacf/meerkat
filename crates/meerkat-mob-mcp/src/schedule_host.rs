@@ -1222,10 +1222,9 @@ impl SurfaceScheduleMobHost for MobMcpScheduleHost {
             // Missing on a positive fact: the member's life ended, or the
             // identity is archived (an operator's record that it takes no
             // prompt until it is unarchived; the probe of an occurrence due
-            // after its unarchive is answered ready, and its prompt is
-            // delivered once the identity is seated, inside the schedule's
-            // lateness window). And missing as before for a name the mob
-            // holds nothing for.
+            // after its unarchive is answered ready, and its delivery is
+            // deferred while the identity has no member seated). And missing
+            // as before for a name the mob holds nothing for.
             Ok(
                 MemberDeliveryStanding::IdentityEnded { detail }
                 | MemberDeliveryStanding::Archived { detail }

@@ -805,3 +805,37 @@ async fn sqlite_the_schedule_tool_door_answers_an_overtaken_pause_with_the_pause
     let (store, _dir) = sqlite_store();
     the_schedule_tool_door_answers_an_overtaken_pause_with_the_paused_schedule(store).await;
 }
+
+/// The five operations still run inside a spawned task, which takes only a
+/// future that can move between threads: a host calls them from its request
+/// handlers and from tasks of its own. This row is a compile-time guard
+/// first (a future that could no longer be sent would not build here); it
+/// then runs the five on a schedule nobody else writes.
+#[tokio::test]
+async fn the_operations_that_act_on_the_schedule_as_it_is_run_in_a_spawned_task() {
+    let (store, _dir) = memory_store();
+    let service = ScheduleService::new(store);
+    let schedule_id = service
+        .create(every_ten_minutes())
+        .await
+        .expect("create the schedule")
+        .schedule_id;
+
+    let task = tokio::spawn(async move {
+        let (paused, changed) = service.pause_for_target(&schedule_id).await?;
+        assert!(changed);
+        assert_eq!(paused.phase, SchedulePhase::Paused);
+        let (resumed, changed) = service.resume_for_target(&schedule_id).await?;
+        assert!(changed);
+        assert_eq!(resumed.phase, SchedulePhase::Active);
+        service.pause(&schedule_id).await?;
+        service.resume(&schedule_id).await?;
+        service.delete(&schedule_id).await
+    });
+
+    let deleted = task
+        .await
+        .expect("the task ran to its end")
+        .expect("each of the five operations answered the schedule");
+    assert_eq!(deleted.phase, SchedulePhase::Deleted);
+}

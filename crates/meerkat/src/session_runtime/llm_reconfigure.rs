@@ -844,12 +844,17 @@ impl SessionRuntimeLlmReconfigureHostBlueprint {
     ///
     /// The machine holds one host. When one already stands there (a host
     /// process that composes a second service over the bundle of its first),
-    /// the new host keeps it: each service holds its own live session
+    /// the hosts of both are kept: each service holds its own live session
     /// actors, and a session's reconfiguration is carried out by the host
-    /// whose service holds the session. A host set on the machine directly
+    /// whose service holds the session. A host is kept only while its
+    /// service lives. The services composed over one machine must stand on
+    /// one persistence bundle, and a session is taken to be live in one of
+    /// them at a time.
+    ///
+    /// These installs wait for one another, so two on one machine lose
+    /// neither host. A host set on the machine directly
     /// (`MeerkatMachine::set_session_llm_reconfigure_host`) replaces
-    /// whatever stands. Installs on one machine are made one after another,
-    /// as compositions are.
+    /// whatever stands.
     pub fn install(
         self,
         runtime_adapter: &Arc<meerkat_runtime::MeerkatMachine>,
@@ -866,12 +871,7 @@ impl SessionRuntimeLlmReconfigureHostBlueprint {
             config_runtime: Arc::new(std::sync::RwLock::new(Some(config_runtime))),
             realm_inheritance: self.realm_inheritance,
         };
-        let host: Arc<dyn SessionLlmReconfigureHost> =
-            match runtime_adapter.session_llm_reconfigure_host() {
-                Some(earlier) => Arc::new(SessionRoutedLlmReconfigureHost { own, earlier }),
-                None => Arc::new(own),
-            };
-        runtime_adapter.set_session_llm_reconfigure_host(host);
+        SessionRoutedLlmReconfigureHost::install(runtime_adapter, own);
     }
 }
 
@@ -1716,40 +1716,87 @@ impl SessionLlmReconfigureHost for SessionRuntimeLlmReconfigureHost {
 }
 
 /// The host a later [`SessionRuntimeLlmReconfigureHostBlueprint::install`]
-/// puts in a machine's one host slot when a host already stands there: its
-/// own host and the earlier one.
+/// puts in a machine's one host slot when a host already stands there: the
+/// hosts of the services composed over that machine, newest first.
 ///
-/// Each service holds its own live session actors, so a session's
-/// reconfiguration is carried out by the host whose service holds it:
+/// Each service holds its own live session actors, so what the machine asks
+/// about a session is answered by the host whose service holds it:
 ///
-/// - `own`, when its service holds a live actor for the session or stages
-///   it;
-/// - else `earlier`, which may itself be one of these;
-/// - `own` again when `earlier` answers the typed
-///   [`RuntimeDriverError::Destroyed`]: no service is left behind it, and
-///   this host answers as it would have without an earlier one.
+/// - the newest kept host whose service holds a live actor for the session,
+///   or stages it;
+/// - when none holds it, the oldest kept host;
+/// - when that host answers the typed [`RuntimeDriverError::Destroyed`], it
+///   is dropped and the choice is made again; the last host left answers
+///   for itself, as a host that stands alone does.
 ///
-/// A host whose own service is gone holds nothing. A session that no live
-/// service holds is therefore answered by the oldest host whose service is
-/// alive. The one call that names no session,
-/// [`SessionLlmReconfigureHost::resolve_target_session_llm_identity`], stays
-/// with `own`.
+/// A host is kept only while its service lives. Every install and every
+/// call drops the canonical hosts whose service is gone, so a process that
+/// composes a service for each piece of work, and drops it after, keeps the
+/// hosts of the services that live. When no service is left, the newest host
+/// stays and answers `Destroyed`.
+///
+/// The host that stood on the machine before the first of these installs is
+/// kept as the oldest. This module cannot read its type (it is the first
+/// install's own canonical host, or a host another crate set), so it is
+/// never asked whether it holds a session, and it is dropped only by its own
+/// `Destroyed`.
+///
+/// The one call that names no session,
+/// [`SessionLlmReconfigureHost::resolve_target_session_llm_identity`], is
+/// answered by the newest kept host.
+///
+/// Two limits. The kept hosts must stand on one persistence bundle: a
+/// session no live service holds is answered by the oldest kept host, and
+/// a host over another store would answer the read of the committed
+/// model-routing log from that store. The facade's own surface compositions
+/// build only so. And a session is taken to be live in
+/// one service of the machine at a time. The session hosting claim does not
+/// refuse a second service of the same machine a live copy (it is scoped to
+/// the machine), and a session made live in a second service while a
+/// reconfiguration of the first runs can have that transaction's calls
+/// answered by two hosts.
 ///
 /// Every method of the trait is forwarded, the provided ones too: a provided
 /// method left to its default here would pass by what the host it is handed
 /// to implements for it.
 struct SessionRoutedLlmReconfigureHost {
-    own: SessionRuntimeLlmReconfigureHost,
-    earlier: Arc<dyn SessionLlmReconfigureHost>,
+    /// Newest first. It holds a host for as long as this one is installed.
+    kept: std::sync::RwLock<Vec<Arc<KeptHost>>>,
 }
 
-impl SessionRoutedLlmReconfigureHost {
-    /// Whether `own`'s service holds `session_id`: a live actor, or a
-    /// session this host stages. A service that is gone holds nothing. A
-    /// read that fails with anything but the typed not-found is `own`'s to
-    /// answer, as it was before this host kept an earlier one.
-    async fn own_holds(&self, session_id: &SessionId) -> bool {
-        let Ok(service) = self.own.service() else {
+/// One host a [`SessionRoutedLlmReconfigureHost`] keeps.
+enum KeptHost {
+    /// The host of one of the installs: its service is read here.
+    Canonical(SessionRuntimeLlmReconfigureHost),
+    /// The host that stood on the machine before the first of them.
+    Standing(Arc<dyn SessionLlmReconfigureHost>),
+}
+
+impl KeptHost {
+    fn host(&self) -> &dyn SessionLlmReconfigureHost {
+        match self {
+            Self::Canonical(host) => host,
+            Self::Standing(host) => host.as_ref(),
+        }
+    }
+
+    /// Whether the host's service is not known to be gone.
+    fn may_be_alive(&self) -> bool {
+        match self {
+            Self::Canonical(host) => host.service.strong_count() > 0,
+            Self::Standing(_) => true,
+        }
+    }
+
+    /// Whether the host's service holds `session_id`: a live actor, or a
+    /// session the host stages. A service that is gone holds nothing. A
+    /// read that fails with anything but the typed not-found is this host's
+    /// to answer, as it is for a host that stands alone.
+    async fn holds(&self, session_id: &SessionId) -> bool {
+        let Self::Canonical(host) = self else {
+            return false;
+        };
+        let Ok(service) = host.service() else {
             return false;
         };
         if !matches!(
@@ -1758,28 +1805,140 @@ impl SessionRoutedLlmReconfigureHost {
         ) {
             return true;
         }
-        self.own.staged_sessions.contains(session_id).await
+        host.staged_sessions.contains(session_id).await
+    }
+}
+
+/// Every routed host of this process that is still installed, held weakly.
+///
+/// [`SessionLlmReconfigureHost`] has no downcast, so an install finds out
+/// here, by address, whether the host that stands on its machine is a routed
+/// host, and then adds its own host to that one's list in place of a second
+/// routed host around it. The list holds weak pointers only: it keeps no
+/// host, service, factory or configuration reader alive, and every install
+/// drops the entries whose host is gone. Its lock also makes the installs of
+/// this module wait for one another, so two of them on one machine lose
+/// neither host.
+static ROUTED_HOSTS: std::sync::Mutex<Vec<std::sync::Weak<SessionRoutedLlmReconfigureHost>>> =
+    std::sync::Mutex::new(Vec::new());
+
+impl SessionRoutedLlmReconfigureHost {
+    /// Put `own` on `machine`: alone when no host stands there, as the
+    /// newest host of the routed host that stands there, or in a new routed
+    /// host in front of the host that does.
+    fn install(
+        machine: &Arc<meerkat_runtime::MeerkatMachine>,
+        own: SessionRuntimeLlmReconfigureHost,
+    ) {
+        let mut routed_hosts = ROUTED_HOSTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        routed_hosts.retain(|routed| routed.strong_count() > 0);
+        let Some(standing) = machine.session_llm_reconfigure_host() else {
+            machine.set_session_llm_reconfigure_host(Arc::new(own));
+            return;
+        };
+        let known = routed_hosts
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|routed| std::ptr::addr_eq(Arc::as_ptr(routed), Arc::as_ptr(&standing)));
+        if let Some(routed) = known {
+            routed.keep_newest(own);
+            return;
+        }
+        let routed = Arc::new(Self {
+            kept: std::sync::RwLock::new(vec![
+                Arc::new(KeptHost::Canonical(own)),
+                Arc::new(KeptHost::Standing(standing)),
+            ]),
+        });
+        routed_hosts.push(Arc::downgrade(&routed));
+        machine.set_session_llm_reconfigure_host(routed);
+    }
+
+    /// Keep `own` as the newest host and drop the hosts whose service is
+    /// gone.
+    fn keep_newest(&self, own: SessionRuntimeLlmReconfigureHost) {
+        let mut kept = self
+            .kept
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.insert(0, Arc::new(KeptHost::Canonical(own)));
+        Self::drop_the_gone(&mut kept);
+    }
+
+    /// Drop the hosts whose service is gone. When none would be left, the
+    /// newest stays to answer that its service is gone.
+    fn drop_the_gone(kept: &mut Vec<Arc<KeptHost>>) {
+        let newest = kept.first().cloned();
+        kept.retain(|host| host.may_be_alive());
+        if kept.is_empty()
+            && let Some(newest) = newest
+        {
+            kept.push(newest);
+        }
+    }
+
+    /// The kept hosts, newest first, after dropping those whose service is
+    /// gone.
+    fn kept(&self) -> Vec<Arc<KeptHost>> {
+        {
+            let kept = self
+                .kept
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if kept.iter().all(|host| host.may_be_alive()) {
+                return kept.clone();
+            }
+        }
+        let mut kept = self
+            .kept
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::drop_the_gone(&mut kept);
+        kept.clone()
+    }
+
+    /// The host that answers for `session_id`, and whether it is the last
+    /// one left: the newest that holds the session, else the oldest.
+    async fn holder(&self, session_id: &SessionId) -> Option<(Arc<KeptHost>, bool)> {
+        let kept = self.kept();
+        let last = kept.len() <= 1;
+        for host in &kept {
+            if host.holds(session_id).await {
+                return Some((Arc::clone(host), last));
+            }
+        }
+        kept.last().map(|oldest| (Arc::clone(oldest), last))
+    }
+
+    /// Drop `gone`, which answered that its service is gone, unless it is
+    /// the last host left.
+    fn forget(&self, gone: &Arc<KeptHost>) {
+        let mut kept = self
+            .kept
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.len() > 1 {
+            kept.retain(|host| !Arc::ptr_eq(host, gone));
+        }
     }
 }
 
 /// Make `$call` on the host that holds `$session_id`
 /// ([`SessionRoutedLlmReconfigureHost`]); `$host` names that host in `$call`.
+/// A host that answers that its service is gone is dropped, and the call is
+/// made again on the host chosen then.
 macro_rules! ask_holder {
     ($routed:expr, $session_id:expr, |$host:ident| $call:expr) => {
-        if $routed.own_holds($session_id).await {
-            let $host = &$routed.own;
-            $call.await
-        } else {
-            let earlier = {
-                let $host = $routed.earlier.as_ref();
-                $call.await
+        loop {
+            let Some((kept, last)) = $routed.holder($session_id).await else {
+                break Err(RuntimeDriverError::Destroyed);
             };
-            match earlier {
-                Err(RuntimeDriverError::Destroyed) => {
-                    let $host = &$routed.own;
-                    $call.await
-                }
-                answer => answer,
+            let $host = kept.host();
+            match $call.await {
+                Err(RuntimeDriverError::Destroyed) if !last => $routed.forget(&kept),
+                answer => break answer,
             }
         }
     };
@@ -1807,13 +1966,18 @@ impl SessionLlmReconfigureHost for SessionRoutedLlmReconfigureHost {
             .hydrate_session_llm_state(session_id))
     }
 
-    /// Names no session, so it cannot be handed on: `own` resolves it.
+    /// Names no session, so it cannot be handed to a holder: the newest
+    /// kept host resolves it.
     async fn resolve_target_session_llm_identity(
         &self,
         request: &SessionLlmReconfigureRequest,
         current_identity: &SessionLlmIdentity,
     ) -> Result<ResolvedSessionLlmReconfigure, RuntimeDriverError> {
-        self.own
+        let Some(newest) = self.kept().into_iter().next() else {
+            return Err(RuntimeDriverError::Destroyed);
+        };
+        newest
+            .host()
             .resolve_target_session_llm_identity(request, current_identity)
             .await
     }

@@ -833,9 +833,10 @@ advertising those generic atoms.
 
 ## Public GPT Live registration (`runtime_options.openai_live`)
 
-Meerkat 0.8.38 ships a public OpenAI Live path for the released `gpt-live-1`
-catalog row behind the `openai-live` feature (meta forwards it as
-`crates/meerkat-meta/openai-live`). It reuses the strict channel machinery above
+Meerkat ships a public OpenAI Live path behind the `openai-live` feature (meta
+forwards it as `crates/meerkat-meta/openai-live`): for the released
+`gpt-live-1` catalog row since 0.8.38, and since Core 0.9.20 for
+`gpt-live-1.1`, the model a Meta host now opens. It reuses the strict channel machinery above
 (pending/active receipts, WebRTC answer, playback custody, client-context
 delegation) but has no operator, Gate0 qualification, or factory identity:
 the released catalog row, the host's configured OpenAI API-key binding, and
@@ -861,8 +862,8 @@ non-empty strings; `auth_binding.profile` and `session_instructions` are
 optional (omitted or `null`). `auth_binding.realm` must equal `realm`, the
 binding origin is always `Configured`, and unknown fields anywhere in the
 object are rejected. The gateway fixes the execution identity to provider
-OpenAI, model `gpt-live-1`, and that binding, then composes the public open
-authority. Like `experimental_live`, the registration is independent of
+OpenAI, model `gpt-live-1.1` (`meerkat::GPT_LIVE_PUBLIC_MODEL`), and that
+binding, then composes the public open authority. Like `experimental_live`, the registration is independent of
 `runtime_options.live` and does not mount the HTTP `/live/ws` route.
 
 Capabilities advertise `live.execution_identity.v1` and
@@ -870,7 +871,8 @@ Capabilities advertise `live.execution_identity.v1` and
 `openai.gpt-live-1.client-context.v1` (SDK constant
 `OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID`) through the versioned
 `execution_identity` request; it is a reserved id that hosts cannot rename or
-override. The SDK builders expose it as `openaiLive(...)` /
+override. The id names the client-context profile, not the model revision,
+so it did not change with the move to `gpt-live-1.1`. The SDK builders expose it as `openaiLive(...)` /
 `openai_live(...)`.
 
 `runtime_options.experimental_live` (the private ChatGPT-brokered

@@ -57,13 +57,33 @@ use tokio::task::JoinHandle;
 
 use crate::session_runtime::live_orchestration::RealtimeSessionOpenProjection;
 
-/// Public Live client-context execution profile: the released `gpt-live-1`
+/// Public Live client-context execution profile: a released public Live
 /// voice model speaks while the channel-bound Meerkat executor performs
 /// delegated work and returns commentary. Consumers select this identity
 /// through `live/open { execution_identity: { version: "v1", profile_id } }`.
+///
+/// The id names the profile, not the model revision: the host identity owns
+/// the model, so the id is the same for `gpt-live-1.1` as it was for
+/// `gpt-live-1` and no consumer changes its selection.
 pub const GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID: &str = "openai.gpt-live-1.client-context.v1";
-/// Catalog model row served by the public Live broker.
-pub const GPT_LIVE_PUBLIC_MODEL: &str = "gpt-live-1";
+/// Catalog model row the public Live path serves by default: the current
+/// public Live model. A host identity may name any released public Live row
+/// instead (`gpt-live-1`, to keep the original model's behaviour); see
+/// [`ExperimentalGptLiveOpenAuthority::new_public`].
+pub const GPT_LIVE_PUBLIC_MODEL: &str = "gpt-live-1.1";
+
+/// Whether the canonical catalog lists `model` as a released public Live
+/// row. The catalog is the one list and the public broker owns the rule
+/// (`PublicLiveBrokerFactory::admit_model_profile`, which it applies again to
+/// the resolved target at open), so a new released Live model is a catalog
+/// row and nothing here.
+fn is_released_public_live_model(model: &str) -> bool {
+    meerkat_models::canonical()
+        .profile_for(meerkat_core::Provider::OpenAI, model)
+        .is_some_and(|profile| {
+            meerkat_openai::PublicLiveBrokerFactory::admit_model_profile(&profile).is_ok()
+        })
+}
 
 /// Sanitized failure from the host-injected experimental open authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -394,15 +414,17 @@ pub struct ExperimentalGptLiveOpenAuthorityConfig {
     pub voice: String,
 }
 
-/// Host composition for the public Live (`gpt-live-1`) open authority.
+/// Host composition for the public Live open authority.
 ///
 /// `execution_identity` is the host-owned voice identity: provider OpenAI,
-/// model `gpt-live-1`, and a configured auth binding in `realm` that resolves
-/// to an OpenAI API key. Session instructions default to the platform
-/// client-context guidance; hosts may replace them with their own trusted
-/// voice guidance. No operator, Gate0, or realm admission exists for the
-/// public path: the catalog row, the configured binding, and the compiled
-/// `openai-live` feature are the admission.
+/// a released public Live model ([`GPT_LIVE_PUBLIC_MODEL`], `gpt-live-1.1`,
+/// by default; `gpt-live-1` to keep the original model), and a configured
+/// auth binding in `realm` that resolves to an OpenAI API key. Session
+/// instructions default to the platform client-context guidance; hosts may
+/// replace them with their own trusted voice guidance. No operator, Gate0,
+/// or realm admission exists for the public path: the catalog row, the
+/// configured binding, and the compiled `openai-live` feature are the
+/// admission.
 pub struct PublicGptLiveOpenAuthorityConfig {
     pub agent_factory: crate::AgentFactory,
     pub config_source: Arc<dyn ExperimentalLiveCurrentConfigSource>,
@@ -984,7 +1006,7 @@ impl ExperimentalGptLiveOpenAuthority {
             &config.voice,
             &config.execution_identity,
             &config.realm,
-            "gpt-live-1-codex",
+            |model| model == "gpt-live-1-codex",
         )?;
         Ok(Self::compose(
             config.agent_factory,
@@ -1000,7 +1022,13 @@ impl ExperimentalGptLiveOpenAuthority {
         ))
     }
 
-    /// Compose the public Live (`gpt-live-1`) authority.
+    /// Compose the public Live authority.
+    ///
+    /// The host identity names a released public Live catalog row:
+    /// [`GPT_LIVE_PUBLIC_MODEL`] (`gpt-live-1.1`) or, for a host that pins
+    /// the original model, `gpt-live-1`. Any other model, the experimental
+    /// `gpt-live-1-codex` row included, is refused here, before an authority
+    /// exists.
     pub fn new_public(
         config: PublicGptLiveOpenAuthorityConfig,
     ) -> Result<Self, ExperimentalGptLiveOpenAuthorityError> {
@@ -1008,7 +1036,7 @@ impl ExperimentalGptLiveOpenAuthority {
             &config.voice,
             &config.execution_identity,
             &config.realm,
-            GPT_LIVE_PUBLIC_MODEL,
+            is_released_public_live_model,
         )?;
         Ok(Self::compose(
             config.agent_factory,
@@ -1108,13 +1136,13 @@ impl ExperimentalGptLiveOpenAuthority {
         voice: &str,
         execution_identity: &meerkat_core::SessionLlmIdentity,
         realm: &meerkat_core::RealmId,
-        model: &str,
+        model_admitted: impl FnOnce(&str) -> bool,
     ) -> Result<(), ExperimentalGptLiveOpenAuthorityError> {
         if voice.trim().is_empty() {
             return Err(ExperimentalGptLiveOpenAuthorityError::MissingVoice);
         }
         if execution_identity.provider != meerkat_core::Provider::OpenAI
-            || execution_identity.model != model
+            || !model_admitted(&execution_identity.model)
             || execution_identity.self_hosted_server_id.is_some()
             || execution_identity.provider_params.is_some()
             || !matches!(
@@ -10559,7 +10587,7 @@ mod tests {
     async fn spoken_context_waits_for_the_open_user_turn_within_a_bound() {
         let adapter = Arc::new(ExperimentalGptLiveDeferredAdapter::new(
             meerkat_core::SessionLlmIdentity {
-                model: "gpt-live-1".to_string(),
+                model: GPT_LIVE_PUBLIC_MODEL.to_string(),
                 provider: meerkat_core::Provider::OpenAI,
                 self_hosted_server_id: None,
                 provider_params: None,
@@ -10609,7 +10637,7 @@ mod tests {
     fn quiet_user_test_adapter() -> Arc<ExperimentalGptLiveDeferredAdapter> {
         Arc::new(ExperimentalGptLiveDeferredAdapter::new(
             meerkat_core::SessionLlmIdentity {
-                model: "gpt-live-1".to_string(),
+                model: GPT_LIVE_PUBLIC_MODEL.to_string(),
                 provider: meerkat_core::Provider::OpenAI,
                 self_hosted_server_id: None,
                 provider_params: None,
@@ -12584,7 +12612,7 @@ mod tests {
     }
 
     // ----------------------------------------------------------------------
-    // Public GPT Live (`gpt-live-1`) open path. These tests never touch the
+    // Public GPT Live (`gpt-live-1.1`) open path. These tests never touch the
     // network or real credentials: the host identity carries an inline API
     // key binding and any provider destination is a local listener.
     // ----------------------------------------------------------------------
@@ -13096,8 +13124,38 @@ mod tests {
         assert_eq!(
             compose("marin", configured_live_identity(selected_binding.clone())).err(),
             Some(ExperimentalGptLiveOpenAuthorityError::InvalidExecutionIdentity),
-            "the deprecated gpt-live-1-codex row is not the public model"
+            "the deprecated gpt-live-1-codex row is not a public model"
         );
+        for refused in ["gpt-realtime-2", "gpt-5.5", "gpt-live-2"] {
+            assert_eq!(
+                compose(
+                    "marin",
+                    meerkat_core::SessionLlmIdentity {
+                        model: refused.to_string(),
+                        ..public_live_identity(selected_binding.clone())
+                    }
+                )
+                .err(),
+                Some(ExperimentalGptLiveOpenAuthorityError::InvalidExecutionIdentity),
+                "{refused} is not a released public Live catalog row"
+            );
+        }
+        // The default is the current public Live model; a host may pin the
+        // original one. Both are released `gpt-live` catalog rows.
+        assert_eq!(GPT_LIVE_PUBLIC_MODEL, "gpt-live-1.1");
+        for admitted in [GPT_LIVE_PUBLIC_MODEL, "gpt-live-1"] {
+            assert!(
+                compose(
+                    "marin",
+                    meerkat_core::SessionLlmIdentity {
+                        model: admitted.to_string(),
+                        ..public_live_identity(selected_binding.clone())
+                    }
+                )
+                .is_ok(),
+                "{admitted} is a released public Live catalog row"
+            );
+        }
         assert_eq!(
             compose(
                 "marin",
@@ -13462,7 +13520,7 @@ mod tests {
         }
 
         async fn serve_sideband(mut socket: WebSocket, capture: SharedCapture) {
-            let snapshot = json!({"id":"live_fixture","model":"gpt-live-1","status":"active","expires_at":12345.5});
+            let snapshot = json!({"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":12345.5});
             send_json(
                 &mut socket,
                 json!({"type":"session.started","event_id":"s","session":snapshot}),
@@ -13630,7 +13688,7 @@ mod tests {
         }
     }
 
-    /// One resolved `gpt-live-1` target over the plain OpenAI API backend with
+    /// One resolved `gpt-live-1.1` target over the plain OpenAI API backend with
     /// an inline fixture secret, exactly what `resolve_public_live_target`
     /// hands the pending channel.
     #[cfg(feature = "test-realtime-fixtures")]
@@ -13648,7 +13706,7 @@ mod tests {
         let identity = public_live_identity(selected_binding.clone());
         let witness = registry
             .profile_witness_for_provider(Provider::OpenAI, &identity.model)
-            .expect("gpt-live-1 catalog witness");
+            .expect("gpt-live-1.1 catalog witness");
         let backend_kind = meerkat_openai::OpenAiBackendKind::OpenAiApi;
         let connection = ResolvedConnection {
             provider: Provider::OpenAI,

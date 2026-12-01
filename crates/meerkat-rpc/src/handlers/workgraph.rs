@@ -284,7 +284,13 @@ pub async fn handle_events(
         Ok(service) => service,
         Err(response) => return response,
     };
-    match service.events_page(filter).await {
+    // The feed page is the event page answer with what the store recorded
+    // beside each event (who wrote it, the labels before it); this method
+    // asks for no feed filter.
+    match service
+        .events_page_in_feed(filter, &meerkat::WorkGraphFeedFilter::default())
+        .await
+    {
         Ok(page) => RpcResponse::success(id, page),
         Err(error) => map_workgraph_error(id, error),
     }

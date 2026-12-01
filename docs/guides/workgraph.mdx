@@ -278,7 +278,12 @@ filters are arguments of the `workgraph_events` tool (in Rust,
 `WorkGraphFeedFilter` with `WorkGraphService::events_page_in_feed`, which
 answers each event as a `WorkGraphEventRecord`: the event, its `actor` and
 its `previous_labels`). The `workgraph/events` method of the host surfaces
-reads the whole feed and answers the events alone.
+(JSON-RPC, `GET /workgraph/events`, `rkat workgraph events --json`) takes no
+feed filter: it reads the whole feed, and answers each event with its `actor`
+and `previous_labels` too. The SDKs read that answer with
+`list_workgraph_event_records` (Python) and `listWorkGraphEventRecords`
+(TypeScript), beside `list_workgraph_events` and `listWorkGraphEvents`, which
+answer the events alone as before.
 
 Who wrote an event and the labels before it are recorded by the store, in
 the write that appends the event. The memory and SQLite stores record both.

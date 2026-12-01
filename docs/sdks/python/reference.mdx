@@ -177,8 +177,13 @@ entries missing required identity, policy, planning, or timestamp facts.
 WorkGraph is a host-observation surface in the SDK. Use
 `get_workgraph_item`, `list_workgraph_items`, `list_ready_workgraph_items`,
 `get_workgraph_snapshot`, `list_workgraph_events`,
+`list_workgraph_event_records`,
 `get_workgraph_goal_status`, and `list_workgraph_attention`. Agents own graph
-mutation through their WorkGraph tools.
+mutation through their WorkGraph tools. `list_workgraph_event_records` reads
+the method `list_workgraph_events` reads and answers a `WorkGraphFeedPage`:
+each event with the `actor` and the `previous_labels` the store recorded
+beside it (both `None` where nothing was recorded, and on a server that
+predates them).
 
 ## Session runtime input helpers
 

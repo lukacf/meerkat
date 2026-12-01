@@ -3722,7 +3722,7 @@ Read the public event history of the namespace. Params are a
   Maximum events returned; above 1,000 is `INVALID_PARAMS`.
 </ParamField>
 
-The feed filters of the `workgraph_events` tool (`labels`, `exclude_own`) are not parameters of this method: it reads the whole public feed of the namespace. Its events are the events alone; the `actor` and `previous_labels` the tool answers beside each event are not part of this result.
+The feed filters of the `workgraph_events` tool (`labels`, `exclude_own`) are not parameters of this method: it reads the whole public feed of the namespace.
 
 The result is `{"events": [...], "truncated": bool, "next_after_seq": N,
 "event_high_water_mark": N}`, in `seq` order. `truncated` is true when
@@ -3738,7 +3738,13 @@ Each event carries `seq`, `realm_id`, `namespace`, optional `item_id`, `kind`
 `attention_updated`), `at`, a kind-specific `payload` (an item event carries
 the whole item), and any typed `facts`
 committed with the mutation (`{"kind": "item_ready" | "lease_expired" |
-"namespace_terminal", ...}`). Flow execution-binding events are kept in the
+"namespace_terminal", ...}`). Beside an event's own members the answer carries
+what the store recorded with the event: an optional `actor` (the key of the
+caller whose call wrote it, when the host knew one) and, on an update that
+changed the item's labels, `previous_labels` (the labels before it). The two
+are typed by the schema entry `WorkGraphFeedPage` and its `WorkGraphEventRecord`;
+the entry `WorkGraphEventsResponse` and its `WorkGraphEvent` are unchanged, and a
+reader of those reads past the two members. Flow execution-binding events are kept in the
 durable journal but omitted from this projection.
 
 ### workgraph/goal/status

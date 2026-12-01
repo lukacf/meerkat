@@ -6620,13 +6620,15 @@ async fn workgraph_snapshot(
         .map_err(workgraph_error_to_api)
 }
 
+/// The event page answer with what the store recorded beside each event (who
+/// wrote it, the labels before it). The route takes no feed filter.
 async fn workgraph_events(
     State(state): State<AppState>,
     Query(query): Query<WorkGraphEventsQuery>,
-) -> Result<Json<meerkat::WorkGraphEventsResponse>, ApiError> {
+) -> Result<Json<meerkat::WorkGraphFeedPage>, ApiError> {
     state
         .workgraph_service
-        .events_page(query.into())
+        .events_page_in_feed(query.into(), &meerkat::WorkGraphFeedFilter::default())
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)

@@ -2700,29 +2700,55 @@ async fn the_live_close_replay_doors_drive_the_read_through_the_machine() {
 }
 
 /// `MeerkatMachineRuntimeInternalInput` is a published field-less enum: a
-/// member's position is its discriminant and its place in `ALL`, so a member
-/// added anywhere but last moves every member after it. The replay's two
-/// inputs follow 0.9.19's last member (`AbandonQueuedInput`), which keeps
-/// the position it was published with.
+/// member's position is its discriminant and its place in `ALL`. It holds
+/// the members 0.9.19 published, each at the position it was published
+/// with, and gains none. The replay's two inputs came after 0.9.19: they
+/// are classified in the list of later inputs, with the owner group of the
+/// live topology, and stand in the runtime's manifest of runtime-internal
+/// inputs through that list alone.
 #[test]
-fn the_live_close_replay_inputs_follow_every_published_runtime_internal_input() {
+fn the_live_close_replay_inputs_are_classified_in_the_list_of_later_inputs() {
+    use crate::MeerkatMachineLaterRuntimeInternalInput as Later;
     use crate::MeerkatMachineRuntimeInternalInput as Input;
 
     let pinned = [
         (Input::RecordLiveCommandAccepted, 133),
         (Input::AbandonQueuedInput, 383),
-        (Input::BeginLiveCloseReplay, 384),
-        (Input::EndLiveCloseReplay, 385),
     ];
     for (input, position) in pinned {
         assert_eq!(
             input as usize, position,
-            "{input:?} moved: a new runtime-internal input goes last"
+            "{input:?} moved: the published list keeps every position"
         );
         assert_eq!(
             Input::ALL.get(position),
             Some(&input),
             "{input:?} is not at {position} in ALL"
+        );
+    }
+    assert_eq!(
+        Input::ALL.len(),
+        384,
+        "the published list of runtime-internal inputs gained or lost a member"
+    );
+
+    let manifest = crate::canonical_meerkat_machine_runtime_internal_input_variant_manifest();
+    for input in [Later::BeginLiveCloseReplay, Later::EndLiveCloseReplay] {
+        assert!(Later::ALL.contains(&input), "{input:?} is not in ALL");
+        assert_eq!(
+            input.reason(),
+            crate::MeerkatMachineRuntimeInternalReason::LiveTopologyReconfiguration,
+            "{input:?}"
+        );
+        assert!(
+            manifest.contains(&input.input_variant()),
+            "{input:?} is not in the manifest of runtime-internal inputs"
+        );
+        assert!(
+            !Input::ALL
+                .iter()
+                .any(|published| published.input_variant() == input.input_variant()),
+            "{input:?} is also a member of the published list"
         );
     }
 }

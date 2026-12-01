@@ -3712,9 +3712,13 @@ pub trait SessionAgentBuilder: Send + Sync {
     /// [`Self::end_archived_session_background_work`] it names the work that
     /// was asked to end and has not ended yet, and the work that call did
     /// not reach. Work named here may end a moment later; whether it has is
-    /// read from the work itself. A builder whose agents start no such work
-    /// names none, which is the default; a builder that wraps another
-    /// forwards it.
+    /// read from the work itself.
+    ///
+    /// `Some` is this builder's answer after it looked, and an empty list is
+    /// then its word that none is left. `None` says the builder did not or
+    /// could not look, which is the default: "not known" is never "none
+    /// left". A builder that wraps another forwards the call; one that does
+    /// not answers "not known" for every session.
     ///
     /// # Errors
     ///
@@ -3723,9 +3727,9 @@ pub trait SessionAgentBuilder: Send + Sync {
     async fn archived_session_background_work_not_ended(
         &self,
         session: &meerkat_core::Session,
-    ) -> Result<Vec<String>, SessionError> {
+    ) -> Result<Option<Vec<String>>, SessionError> {
         let _ = session;
-        Ok(Vec::new())
+        Ok(None)
     }
 }
 
@@ -5001,7 +5005,7 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
     pub(crate) async fn archived_session_background_work_not_ended(
         &self,
         session: &meerkat_core::Session,
-    ) -> Result<Vec<String>, SessionError> {
+    ) -> Result<Option<Vec<String>>, SessionError> {
         self.builder
             .archived_session_background_work_not_ended(session)
             .await

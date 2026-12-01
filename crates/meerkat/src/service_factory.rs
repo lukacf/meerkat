@@ -2111,20 +2111,24 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
     async fn archived_session_background_work_not_ended(
         &self,
         session: &Session,
-    ) -> Result<Vec<String>, SessionError> {
+    ) -> Result<Option<Vec<String>>, SessionError> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             // The same store and the same realm tag the end of the session's
-            // jobs reads: where either is absent no build of the session
-            // recorded a job, so none is left.
+            // jobs reads. Without a job store this builder cannot look, and
+            // without a realm tag on the session it has no tag to look
+            // under. Neither is knowledge that no job exists (another
+            // composition over the same stores may have recorded one), so
+            // both answer "not known". Only a listing that was made answers
+            // a list, an empty one included.
             let Some(job_store) = self.session_detached_job_store() else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
             let Some(realm_id) = session
                 .session_metadata()
                 .and_then(|metadata| metadata.realm_id)
             else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
             let session_id = session.id();
             let jobs = meerkat_tools::builtin::shell::session_shell_jobs_not_ended(
@@ -2138,12 +2142,12 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
                     "the background shell jobs of archived session {session_id} could not be listed: {error}"
                 )))
             })?;
-            Ok(jobs.iter().map(ToString::to_string).collect())
+            Ok(Some(jobs.iter().map(ToString::to_string).collect()))
         }
         #[cfg(target_arch = "wasm32")]
         {
             let _ = session;
-            Ok(Vec::new())
+            Ok(None)
         }
     }
 }

@@ -33,7 +33,7 @@ use meerkat_authorization::grant_policy::{
     WorkOwnerAllowance, single_tool_operation_target,
 };
 use meerkat_authorization::grants::{
-    ChildApprovalRule, GrantDeviceTrust, LocalGrantAuthority, LocalGrantConfiguration,
+    ChildApprovalRule, GrantDeviceTrust, GrantRefusal, LocalGrantAuthority, LocalGrantConfiguration,
 };
 use meerkat_authorization::policy::{
     LocalOperationValues, LocalPolicyAllowance, LocalPolicyPurpose,
@@ -997,6 +997,67 @@ fn mob_definition() -> MobDefinition {
     definition
 }
 
+/// The runtime's own custody of controller grants, with the grant owner's
+/// state held across its first revocation: a reader of the grant owner holds
+/// the owner's state for the whole of that attempt (as every read of the
+/// owner does for a moment), so the grant owner refuses it. Every later
+/// attempt is the runtime's alone. It records what each attempt answered.
+struct HeldFirstRevocation {
+    machine: Arc<MeerkatMachine>,
+    answers: Mutex<Vec<Result<(), GrantRefusal>>>,
+}
+
+impl HeldFirstRevocation {
+    /// What each attempt answered, in order.
+    fn answers(&self) -> Vec<Result<(), GrantRefusal>> {
+        self.answers.lock().expect("answers").clone()
+    }
+}
+
+impl ApprovalControllerCustody for HeldFirstRevocation {
+    fn revoke_controller(
+        &self,
+        grants: &LocalGrantAuthority,
+        issuer: &PrincipalRef,
+        grant: &GrantLineageRef,
+    ) -> Result<(), GrantRefusal> {
+        let first = self.answers.lock().expect("answers").is_empty();
+        let answer = if first {
+            std::thread::scope(|scope| {
+                let (held, is_held) = std::sync::mpsc::channel::<()>();
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                // The owner's listing runs its selector under the owner's
+                // state: the reader holds it from its first candidate until
+                // the attempt has answered.
+                let reader = scope.spawn(move || {
+                    let entered = AtomicBool::new(false);
+                    grants.unrevoked_grants(|_| {
+                        if !entered.swap(true, Ordering::SeqCst) {
+                            held.send(()).expect("the attempt waits for the hold");
+                            let _ = released.recv();
+                        }
+                        false
+                    })
+                });
+                is_held
+                    .recv()
+                    .expect("the reader holds the grant owner's state");
+                let answer = self.machine.revoke_controller(grants, issuer, grant);
+                release.send(()).expect("the reader waits for the release");
+                reader
+                    .join()
+                    .expect("the reader ends")
+                    .expect("the owner lists its grants");
+                answer
+            })
+        } else {
+            self.machine.revoke_controller(grants, issuer, grant)
+        };
+        self.answers.lock().expect("answers").push(answer);
+        answer
+    }
+}
+
 /// The grant owner's grants: the owner's agent's controller grant (which
 /// may have one more level, its branches'), the owner's delegation for the
 /// source under the owner's child rule (the offering grant), and its grant
@@ -1087,6 +1148,9 @@ struct Flow {
     executor: DecisionExecutorLoop,
     owner_member: AgentIdentity,
     owner_session: SessionId,
+    /// The custody whose first revocation is held, in the flow composed
+    /// with one ([`Self::holding_the_first_revocation`]).
+    revocations: Option<Arc<HeldFirstRevocation>>,
 }
 
 /// What one run of the flow left.
@@ -1102,6 +1166,19 @@ impl Flow {
 
     /// The flow over the decision store `store`.
     async fn with_store(store: Arc<dyn DecisionStore>) -> Self {
+        Self::composed(store, false).await
+    }
+
+    /// The flow whose runtime custody has the grant owner's state held
+    /// across its first revocation ([`HeldFirstRevocation`]).
+    async fn holding_the_first_revocation() -> Self {
+        Self::composed(Arc::new(InMemoryDecisionStore::new()), true).await
+    }
+
+    /// The flow over the decision store `store`; with
+    /// `hold_first_revocation`, the custody that revokes a retired branch's
+    /// controller grant is the runtime's behind [`HeldFirstRevocation`].
+    async fn composed(store: Arc<dyn DecisionStore>, hold_first_revocation: bool) -> Self {
         let realm = support::member_realm();
         let blob_store: Arc<dyn meerkat_core::BlobStore> =
             Arc::new(meerkat_store::MemoryBlobStore::default());
@@ -1165,7 +1242,16 @@ impl Flow {
             opened_sessions: Mutex::new(Vec::new()),
         });
         let route = Arc::new(Route::default());
-        let custody: Arc<dyn ApprovalControllerCustody> = machine.clone();
+        let revocations = hold_first_revocation.then(|| {
+            Arc::new(HeldFirstRevocation {
+                machine: Arc::clone(&machine),
+                answers: Mutex::new(Vec::new()),
+            })
+        });
+        let custody: Arc<dyn ApprovalControllerCustody> = match &revocations {
+            Some(held) => held.clone(),
+            None => machine.clone(),
+        };
         let approval_grants = ApprovalGrants::new(ApprovalGrantsConfiguration::new(
             decisions.clone(),
             Arc::clone(&grants.owner),
@@ -1222,6 +1308,7 @@ impl Flow {
             executor,
             owner_member,
             owner_session,
+            revocations,
         }
     }
 
@@ -1556,6 +1643,12 @@ async fn another_console_viewer_and_the_distiller_see_nothing_of_the_approved_wo
     );
 }
 
+/// The branch is retired when the approved work's reply settles, and its
+/// controller grant is revoked with it, with no pass after the retirement.
+/// This row's own reads of the grant owner can hold the owner's state at the
+/// instant the watcher attempts the revocation, which the grant owner then
+/// refuses without waiting: the row passes because the watcher attempts the
+/// cleanup again until it is done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_branch_is_retired_when_the_reply_settles() {
     let Outcome { flow, decision } = run().await;
@@ -1586,6 +1679,66 @@ async fn the_branch_is_retired_when_the_reply_settles() {
     .await
     .expect("the branch's controller grant is revoked once the branch retired");
     let _ = &flow.machine;
+}
+
+/// The duty to revoke a retired branch's controller grant is not discharged
+/// by one refused attempt. The grant owner's state is held across the first
+/// attempt, which the grant owner therefore refuses, and no pass runs after
+/// the branch retired: the revocation is attempted again, the grant owner no
+/// longer lists the grant unrevoked, and the decision's cleanup is settled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_revocation_of_a_retired_branchs_controller_grant_is_attempted_again() {
+    let Outcome { flow, decision } = run_on(Flow::holding_the_first_revocation().await).await;
+    let revocations = flow.revocations.clone().expect("the held custody");
+    let controller = branch_controller_grant_id(&decision.decision_id).expect("id");
+    assert!(
+        flow.grants
+            .owner
+            .issued_reference(&controller)
+            .expect("owner")
+            .is_some(),
+        "the branch's controller grant was issued"
+    );
+    tokio::time::timeout(BOUND, async {
+        while revocations.answers().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the revocation is attempted once the branch retired");
+    assert_eq!(
+        revocations.answers().first(),
+        Some(&Err(GrantRefusal::Unavailable)),
+        "the grant owner refused the attempt its state was held across"
+    );
+    // No pass runs from here on: only another attempt revokes the grant.
+    tokio::time::timeout(BOUND, async {
+        loop {
+            let unrevoked = flow
+                .grants
+                .owner
+                .unrevoked_grants(|id| *id == controller)
+                .expect("the grant owner lists its unrevoked grants");
+            let settled = flow
+                .decisions
+                .get(&decision.decision_id)
+                .expect("the decision")
+                .state
+                .cleanup
+                == meerkat_core::approval::decision::DecisionCleanup::Settled;
+            if unrevoked.is_empty() && settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the refused revocation is attempted again until the grant is revoked");
+    assert_eq!(
+        revocations.answers().last(),
+        Some(&Ok(())),
+        "a later attempt of the same custody revoked it"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

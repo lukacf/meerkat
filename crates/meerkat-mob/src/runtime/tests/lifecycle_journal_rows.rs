@@ -571,24 +571,40 @@ async fn a_plain_retirement_journals_its_session_and_no_rotation() {
     );
 }
 
-/// The job ids the `Retired` fact of `name` at `generation` names as not
-/// ended.
+/// What the journal says of the jobs a retirement left running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RetiredJobs {
+    /// The journal holds no such `Retired` fact.
+    NoRow,
+    /// The fact says it is not known.
+    NotKnown,
+    /// The fact keeps the list its read answered, which may be empty.
+    Read(Vec<String>),
+}
+
+/// What the `Retired` fact of `name` at `generation` says of the jobs that
+/// had not ended.
 fn jobs_not_ended(
     records: &[MemberLifecycleRecord],
     name: &str,
     generation: Generation,
-) -> Option<Vec<String>> {
-    records.iter().find_map(|record| match &record.event {
-        MemberLifecycleEvent::Retired {
-            agent_identity,
-            generation: retired,
-            jobs_not_ended,
-            ..
-        } if agent_identity.as_str() == name && *retired == generation => {
-            Some(jobs_not_ended.clone())
-        }
-        _ => None,
-    })
+) -> RetiredJobs {
+    records
+        .iter()
+        .find_map(|record| match &record.event {
+            MemberLifecycleEvent::Retired {
+                agent_identity,
+                generation: retired,
+                jobs_not_ended,
+                ..
+            } if agent_identity.as_str() == name && *retired == generation => Some(
+                jobs_not_ended
+                    .clone()
+                    .map_or(RetiredJobs::NotKnown, RetiredJobs::Read),
+            ),
+            _ => None,
+        })
+        .unwrap_or(RetiredJobs::NoRow)
 }
 
 /// A retirement names the background shell jobs of its session that had not
@@ -610,7 +626,7 @@ async fn a_retirement_names_the_jobs_of_its_session_that_had_not_ended() {
     let records = mob.lifecycle().await;
     assert_eq!(
         jobs_not_ended(&records, "worker", G0),
-        Some(named.clone()),
+        RetiredJobs::Read(named.clone()),
         "the retirement names the two jobs that had not ended"
     );
     assert_eq!(
@@ -621,22 +637,25 @@ async fn a_retirement_names_the_jobs_of_its_session_that_had_not_ended() {
     mob.restart().await;
     assert_eq!(
         jobs_not_ended(&mob.lifecycle().await, "worker", G0),
-        Some(named),
+        RetiredJobs::Read(named),
         "the journal row keeps the names across a restart"
     );
 }
 
-/// A retirement whose session service cannot say what is left names no job
-/// and retires all the same: a service that answers nothing for the session
-/// (the default of a service without such work), one that answers that none
-/// is left, and one whose read is refused. The names are a record beside
-/// the retirement, never a condition of it.
+/// A retirement keeps what it could not read apart from "none was left".
+/// A session service that answers that none is left gives a row that says
+/// so: an empty list, the read's own word. One that answers nothing for the
+/// session (the default of a service without such work) and one whose read
+/// is refused give a row that says it is not known. All three retire all
+/// the same: the fact is a record beside the retirement, never a condition
+/// of it. The difference survives a restart, so it is in the stored row.
 ///
-/// Guard: holds before and after the retirement reads the jobs; it fails
-/// when a refused read fails the retirement or a guess is recorded.
+/// RED (while an unread answer and "none left" were one empty list): the
+/// rows of the service that cannot say and of the refused read read as
+/// "none left".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retirement_that_cannot_read_what_is_left_names_no_job() {
-    let mob = JournalMob::new("retirement-names-no-job").await;
+async fn a_retirement_keeps_what_it_could_not_read_apart_from_none_left() {
+    let mut mob = JournalMob::new("retirement-names-no-job").await;
     for name in ["unsaid", "none-left", "refused"] {
         mob.spawn_worker(name).await;
     }
@@ -648,12 +667,26 @@ async fn a_retirement_that_cannot_read_what_is_left_names_no_job() {
     for name in ["unsaid", "none-left", "refused"] {
         mob.retire(name).await;
     }
+    let expected = [
+        ("unsaid", RetiredJobs::NotKnown),
+        ("none-left", RetiredJobs::Read(Vec::new())),
+        ("refused", RetiredJobs::NotKnown),
+    ];
     let records = mob.lifecycle().await;
-    for name in ["unsaid", "none-left", "refused"] {
+    for (name, fact) in &expected {
         assert_eq!(
-            jobs_not_ended(&records, name, G0),
-            Some(Vec::new()),
-            "{name} is retired and its row names no job"
+            &jobs_not_ended(&records, name, G0),
+            fact,
+            "{name} is retired, and its row says what its read answered and no more"
+        );
+    }
+    mob.restart().await;
+    let records = mob.lifecycle().await;
+    for (name, fact) in &expected {
+        assert_eq!(
+            &jobs_not_ended(&records, name, G0),
+            fact,
+            "{name}: the stored row keeps the difference across a restart"
         );
     }
 }
@@ -680,7 +713,7 @@ async fn a_rotation_onto_a_fresh_session_names_the_old_sessions_jobs() {
     let records = mob.lifecycle().await;
     assert_eq!(
         jobs_not_ended(&records, "rotated", G0),
-        Some(vec!["job-old".to_string()]),
+        RetiredJobs::Read(vec!["job-old".to_string()]),
         "the rotation's retirement names the old session's job"
     );
 }

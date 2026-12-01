@@ -19742,10 +19742,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     /// ([`SessionAgentBuilder::archived_session_background_work_not_ended`]):
     /// each a name its own read takes (a background shell job's job id).
     ///
-    /// `None` says nothing is known: the store holds no such session, or its
+    /// `None` says nothing is known: the store holds no such session, its
     /// own authority does not say the session is archived (a session that is
-    /// not archived keeps its work, and none of it was asked to end).
-    /// `Some` of an empty list says the session is archived and none of its
+    /// not archived keeps its work, and none of it was asked to end), or
+    /// the builder did not look (its default, and the answer of a wrapping
+    /// builder that does not forward the call). `Some` of an empty list
+    /// says the session is archived, the builder looked, and none of its
     /// work is left. It reads and ends nothing, and work it names may end a
     /// moment later.
     ///
@@ -19766,7 +19768,6 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         self.inner
             .archived_session_background_work_not_ended(&session)
             .await
-            .map(Some)
     }
 
     /// Apply a live hard cancel from a `MeerkatMachine` executor handle.
@@ -25185,6 +25186,66 @@ mod tests {
             owner.asked.load(Ordering::SeqCst),
             1,
             "the owner's own settle never asks the owner"
+        );
+        assert!(registry.retract(&session_id, &Arc::downgrade(&owner_entry)));
+    }
+
+    /// A cold attach of a session whose owner refuses its wake for now (a
+    /// mob that is stopped, a mob set whose launch has not served the
+    /// session's mob yet) is refused with the owner's retryable answer and
+    /// materializes nothing: the attach never goes on as if no owner held
+    /// the session.
+    #[tokio::test]
+    async fn a_cold_attach_of_a_session_whose_owner_refuses_for_now_attaches_nothing() {
+        use meerkat_core::session_owner_wake::{
+            SessionOwnerWakeFuture, SessionOwnerWakeRegistry, SessionOwnerWaker,
+        };
+
+        struct RefusingOwner {
+            asked: AtomicUsize,
+        }
+
+        impl SessionOwnerWaker for RefusingOwner {
+            fn wake_session_owner(&self, session_id: &SessionId) -> SessionOwnerWakeFuture {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                let id = session_id.clone();
+                Box::pin(async move { Err(SessionError::Busy { id }) })
+            }
+        }
+
+        let service = PersistentSessionService::new(
+            DummyBuilder,
+            4,
+            Arc::new(MemoryStore::new()),
+            Arc::new(InMemoryRuntimeStore::new()),
+            memory_blob_store(),
+        );
+        let session_id = SessionId::new();
+        let owner = Arc::new(RefusingOwner {
+            asked: AtomicUsize::new(0),
+        });
+        let owner_entry: Arc<dyn SessionOwnerWaker> = owner.clone();
+        let registry = SessionOwnerWakeRegistry::global();
+        registry.publish(session_id.clone(), Arc::downgrade(&owner_entry));
+
+        let claim = service
+            .grant_session_hosting(&session_id)
+            .expect("the service's hosting claim");
+        let refused = service
+            .prepare_cold_attach_reporting(&session_id, claim)
+            .await;
+        assert!(
+            matches!(&refused, Err(SessionError::Busy { id }) if id == &session_id),
+            "the owner's refusal for now is the attach's answer: {refused:?}"
+        );
+        assert_eq!(owner.asked.load(Ordering::SeqCst), 1);
+        assert!(
+            !service
+                .inner
+                .has_live_session(&session_id)
+                .await
+                .expect("the live session read"),
+            "the refused attach materialized nothing"
         );
         assert!(registry.retract(&session_id, &Arc::downgrade(&owner_entry)));
     }
@@ -50504,6 +50565,34 @@ mod tests {
             asked_sessions(&asked),
             vec![id.clone(), id],
             "the archive that finds the session archived asks again"
+        );
+    }
+
+    /// A builder that does not say what an archived session's background
+    /// work left (the trait's default, which is also what a wrapping builder
+    /// that does not forward the call answers) makes the service say "not
+    /// known" for the archived session, never "none is left".
+    ///
+    /// RED (while the builder's answer was a plain list with an empty
+    /// default): the service answers `Some` of an empty list.
+    #[tokio::test]
+    async fn a_builder_that_does_not_say_what_is_left_makes_the_service_say_not_known() {
+        let (service, machine, id, _asked) =
+            a_session_whose_archive_asks_for_its_background_work(BackgroundWorkAnswer::Ends).await;
+        service
+            .archive_with_machine_protocol(
+                &id,
+                MachineSessionArchiveProtocol::from_machine(&machine),
+            )
+            .await
+            .expect("archive the session");
+        assert_eq!(
+            service
+                .archived_session_background_work_not_ended(&id)
+                .await
+                .expect("the service answers"),
+            None,
+            "an archived session whose builder did not look is not known, never an empty list"
         );
     }
 

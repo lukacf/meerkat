@@ -47430,6 +47430,41 @@ async fn modeled_publish_matches_runtime_for_active_ahead_state() {
     fixture.cleanup().await;
 }
 
+/// The machine holds one LLM reconfigure host: the read answers none before
+/// a host is set, and after it the very host that was set last.
+#[test]
+fn the_reconfigure_host_read_answers_the_host_set_last() {
+    fn a_host() -> Arc<dyn SessionLlmReconfigureHost> {
+        Arc::new(TestLlmReconfigureHost {
+            current_identity: Arc::new(std::sync::Mutex::new(test_llm_identity())),
+            current_visibility_state: Arc::new(std::sync::Mutex::new(Default::default())),
+            target_identity: test_llm_identity(),
+            current_capability_surface: None,
+            target_capability_surface: test_llm_capability_surface(true),
+            base_tool_names: BTreeSet::new(),
+            fail_persist: false,
+        })
+    }
+    let is = |read: Option<Arc<dyn SessionLlmReconfigureHost>>,
+              set: &Arc<dyn SessionLlmReconfigureHost>| {
+        read.is_some_and(|read| std::ptr::addr_eq(Arc::as_ptr(&read), Arc::as_ptr(set)))
+    };
+
+    let machine = MeerkatMachine::ephemeral();
+    assert!(machine.session_llm_reconfigure_host().is_none());
+    assert!(!machine.has_session_llm_reconfigure_host());
+
+    let first = a_host();
+    machine.set_session_llm_reconfigure_host(Arc::clone(&first));
+    assert!(machine.has_session_llm_reconfigure_host());
+    assert!(is(machine.session_llm_reconfigure_host(), &first));
+
+    let second = a_host();
+    machine.set_session_llm_reconfigure_host(Arc::clone(&second));
+    assert!(is(machine.session_llm_reconfigure_host(), &second));
+    assert!(!is(machine.session_llm_reconfigure_host(), &first));
+}
+
 #[derive(Clone)]
 struct TestLlmReconfigureHost {
     current_identity: Arc<std::sync::Mutex<meerkat_core::SessionLlmIdentity>>,
@@ -56292,6 +56327,12 @@ fn summarize_runtime_parity_command_result(result: &MeerkatMachineCommandResult)
         MeerkatMachineCommandResult::ActiveInputs(inputs) => {
             format!("active_inputs:{}", inputs.len())
         }
+        MeerkatMachineCommandResult::SessionInputs(read) => format!(
+            "session_inputs:waiting={},running={},ended_tail={}",
+            read.waiting.len(),
+            read.running.len(),
+            read.ended_tail.len()
+        ),
         MeerkatMachineCommandResult::LlmReconfigured(report) => format!(
             "llm_reconfigured:{}->{}",
             report.previous_identity.model, report.new_identity.model

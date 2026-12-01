@@ -2872,7 +2872,7 @@ async fn an_internal_only_identity_refuses_a_cross_mob_send_as_an_external_send(
     let content = meerkat_core::ContentInput::Text("hello".to_string());
 
     let cross_mob = runtime
-        .send_through_identity_door(&alice, alice.as_str(), &content)
+        .send_through_identity_door(&alice, alice.as_str(), &content, None)
         .await;
     let external = runtime
         .send_with_mode_and_interaction_tracked(&alice, &content, HandlingMode::Queue, None)
@@ -5929,6 +5929,378 @@ async fn a_warm_core_refuses_retryably_puts_the_bootstrap_entry_back_as_it_was()
         "{status:?}"
     );
     assert!(!status.ready, "{status:?}");
+}
+
+/// The bootstrap pass's snapshot of one identity whose wake the pass met
+/// refused for a cause that is not final (Core left its declaration to its
+/// next apply): `Broken` with that cause, and the bootstrap not ready.
+/// Answers the pass's generation.
+fn broken_bootstrap_entry(runtime: &IdentityRuntime, identity: &AgentIdentity) -> u64 {
+    let generation =
+        runtime.begin_identity_bootstrap_pending(super::IdentityBootstrapMode::EagerMaterialize);
+    runtime.modify_bootstrap_status(Some(generation), |snapshot| {
+        snapshot.identities.insert(
+            identity.clone(),
+            super::IdentityBootstrapEntry {
+                state: super::IdentityBootstrapState::Broken,
+                error: Some(format!(
+                    "identity '{identity}': Core left the identity's declaration to its next \
+                     apply; retry the wake"
+                )),
+                restore: None,
+            },
+        );
+        snapshot.complete = true;
+        snapshot.refresh_aggregates();
+    });
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (status.counts.broken, status.ready),
+        (1, false),
+        "the pass left the identity broken and the bootstrap not ready: {status:?}"
+    );
+    generation
+}
+
+/// What the bootstrap snapshot must read of `identity` once it is a live
+/// member again: active, with no cause left, and the bootstrap ready.
+fn assert_bootstrap_entry_active(runtime: &IdentityRuntime, identity: &AgentIdentity, path: &str) {
+    let status = runtime.identity_bootstrap_status();
+    let entry = status
+        .identities
+        .get(identity)
+        .unwrap_or_else(|| panic!("{path}: the snapshot still tracks the identity: {status:?}"));
+    assert_eq!(
+        (
+            entry.state,
+            entry.error.as_deref(),
+            status.counts.broken,
+            status.ready
+        ),
+        (super::IdentityBootstrapState::Active, None, 0, true),
+        "{path}: a broken entry and its cause outlived the identity's successful wake: {status:?}"
+    );
+}
+
+/// An identity a pass settled broken for a refusal that is not final, which
+/// a later declaration binds to a session: the declaration settles its views
+/// as a wake does, and its bootstrap entry reads active with no cause left.
+#[tokio::test]
+async fn a_declaration_that_binds_a_broken_identity_reads_its_bootstrap_entry_active() {
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+    let alice = identity("personal:alice");
+    broken_bootstrap_entry(&runtime, &alice);
+    let specs = vec![spec(&alice)];
+
+    let result = crate::identity_first::orchestrator::lazy_register_flow(&runtime, &specs, None)
+        .await
+        .expect("the pass runs");
+
+    assert!(
+        core.session_of(&alice).is_some(),
+        "the declaration bound the identity to a session: {:?}",
+        result.outcomes.get(&alice)
+    );
+    assert_bootstrap_entry_active(&runtime, &alice, "a declaration that binds the identity");
+}
+
+/// The same for an identity Core answers hosted on its first use: a lazy
+/// pass leaves it for that use, and the strict membership a flow's admission
+/// asks for creates its member through its host, on the session of its
+/// pending first-boot row.
+#[tokio::test]
+async fn a_hosted_create_of_a_broken_identity_reads_its_bootstrap_entry_active() {
+    let placed_identity = identity("personal:placed");
+    let session = SessionId::new();
+    let state_dir = tempfile::tempdir().expect("state dir");
+    FirstBootManifest::write_new(
+        state_dir.path(),
+        vec![FirstBootRow::Resume {
+            identity: placed_identity.clone(),
+            session: session.clone(),
+        }],
+    )
+    .expect("the manifest writes");
+    let core = Arc::new(SeatCore {
+        resumes_onto_session: true,
+        ..SeatCore::default()
+    });
+    let runtime = runtime_over(Some(state_dir.path()), &core);
+    let specs = vec![placed(&placed_identity)];
+    let result = crate::identity_first::orchestrator::lazy_register_flow(&runtime, &specs, None)
+        .await
+        .expect("the lazy pass runs");
+    assert!(
+        matches!(
+            result.outcomes.get(&placed_identity),
+            Some(crate::identity_first::orchestrator::RestoreOutcome::Dormant { .. })
+        ),
+        "the lazy pass leaves the placed identity for its first use: {:?}",
+        result.outcomes.get(&placed_identity)
+    );
+    broken_bootstrap_entry(&runtime, &placed_identity);
+
+    runtime
+        .materialize_all_required()
+        .await
+        .expect("the required membership is made");
+
+    assert_eq!(
+        (
+            core.creates.load(Ordering::SeqCst),
+            core.resumes.load(Ordering::SeqCst)
+        ),
+        (0, 1),
+        "the host created the member by resuming the row's session"
+    );
+    assert_eq!(
+        core.session_of(&placed_identity).as_ref(),
+        Some(&session),
+        "on the row's session"
+    );
+    assert_bootstrap_entry_active(&runtime, &placed_identity, "a hosted create");
+}
+
+/// A lazy pass with a background warm over two live identities whose wakes
+/// the pass met refused: `alice` for a cause that clears on its own (Core
+/// left her declaration to its next apply), `bob` for one that does not.
+/// Publishes the pass's snapshot, which starts the pass's warm, and waits
+/// for that warm to end. Answers the two causes as the pass recorded them.
+async fn install_a_pass_that_refused_two(
+    runtime: &Arc<IdentityRuntime>,
+    core: &Arc<SeatCore>,
+    alice: &AgentIdentity,
+    bob: &AgentIdentity,
+) -> (String, String) {
+    use crate::identity_first::orchestrator::{RestoreFlowResult, RestoreOutcome};
+
+    for identity in [alice, bob] {
+        register_live(runtime, &core.core, spec(identity), 0, SessionId::new())
+            .await
+            .expect("registered live");
+    }
+    let mode = super::IdentityBootstrapMode::LazyWithBackgroundWarm {
+        concurrency: Some(1),
+    };
+    let generation = runtime.begin_identity_bootstrap_pending(mode.clone());
+    {
+        let mut entries = runtime.entries.write().await;
+        for identity in [alice, bob] {
+            entries
+                .get_mut(identity)
+                .expect("the entry is bound to the pass")
+                .bootstrap_generation = generation;
+        }
+    }
+    let clearing = IdentityRuntimeError::IdentityWakeRetryable {
+        identity: alice.clone(),
+        session_id: None,
+        detail: "Core left the identity's declaration to its next apply".to_string(),
+    };
+    let lasting = IdentityRuntimeError::Internal("the host's build of the member failed".into());
+    assert!(
+        clearing.clears_on_its_own() && !lasting.clears_on_its_own(),
+        "one refusal of each class"
+    );
+    let causes = (clearing.to_string(), lasting.to_string());
+    let result = RestoreFlowResult {
+        outcomes: std::collections::BTreeMap::from([
+            (alice.clone(), RestoreOutcome::Refused(Arc::new(clearing))),
+            (bob.clone(), RestoreOutcome::Refused(Arc::new(lasting))),
+        ]),
+        managed_edges: Vec::new(),
+        unlisted: std::collections::BTreeMap::new(),
+        roster_listings_superseded: std::collections::BTreeSet::new(),
+    };
+    runtime
+        .install_identity_bootstrap(generation, mode, &[spec(alice), spec(bob)], &result)
+        .await;
+    let warm = runtime.bootstrap_task.lock().await.take();
+    if let Some(warm) = warm {
+        tokio::time::timeout(std::time::Duration::from_secs(30), warm)
+            .await
+            .expect("the pass's warm ends")
+            .expect("the pass's warm does not panic");
+    }
+    causes
+}
+
+/// The pass's own warm asks Core again for an identity the pass settled
+/// broken for a refusal that clears on its own, and for no other broken
+/// identity: Core answers the first live, so it reads active with no cause
+/// left, and the identity whose refusal does not clear stays broken with its
+/// cause, never asked.
+#[tokio::test]
+async fn the_pass_warm_asks_core_again_only_where_the_refusal_clears_on_its_own() {
+    let alice = identity("personal:alice");
+    let bob = identity("personal:bob");
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+
+    let (_, bob_cause) = install_a_pass_that_refused_two(&runtime, &core, &alice, &bob).await;
+
+    assert_eq!(
+        core.wakes.load(Ordering::SeqCst),
+        1,
+        "the warm asked Core once: for the identity whose refusal clears on its own"
+    );
+    let status = runtime.identity_bootstrap_status();
+    let entry = |identity: &AgentIdentity| {
+        status
+            .identities
+            .get(identity)
+            .map(|entry| (entry.state, entry.error.clone()))
+    };
+    assert_eq!(
+        entry(&alice),
+        Some((super::IdentityBootstrapState::Active, None)),
+        "{status:?}"
+    );
+    assert_eq!(
+        entry(&bob),
+        Some((super::IdentityBootstrapState::Broken, Some(bob_cause))),
+        "{status:?}"
+    );
+    assert_eq!(
+        (status.counts.broken, status.counts.warming, status.ready),
+        (1, 0, false),
+        "{status:?}"
+    );
+}
+
+/// A warm whose second ask Core refuses again in the same class ends after
+/// that one ask: the entry stays broken with the cause the pass recorded,
+/// nothing reads warming, and nothing is asked a third time.
+#[tokio::test]
+async fn a_pass_warm_core_refuses_again_leaves_the_entry_broken_and_ends() {
+    let alice = identity("personal:alice");
+    let bob = identity("personal:bob");
+    let core = Arc::new(SeatCore::default());
+    *lock(&core.wake_refusal) = Some(meerkat_mob::MemberWakeRefusal::WakeTimedOut);
+    let runtime = runtime_over(None, &core);
+
+    let (alice_cause, bob_cause) =
+        install_a_pass_that_refused_two(&runtime, &core, &alice, &bob).await;
+
+    assert_eq!(
+        core.wakes.load(Ordering::SeqCst),
+        1,
+        "the warm asked Core once and did not ask again"
+    );
+    let status = runtime.identity_bootstrap_status();
+    let entry = |identity: &AgentIdentity| {
+        status
+            .identities
+            .get(identity)
+            .map(|entry| (entry.state, entry.error.clone()))
+    };
+    assert_eq!(
+        entry(&alice),
+        Some((super::IdentityBootstrapState::Broken, Some(alice_cause))),
+        "the entry keeps the cause the pass recorded: {status:?}"
+    );
+    assert_eq!(
+        entry(&bob),
+        Some((super::IdentityBootstrapState::Broken, Some(bob_cause))),
+        "{status:?}"
+    );
+    assert_eq!(
+        (status.counts.broken, status.counts.warming, status.ready),
+        (2, 0, false),
+        "{status:?}"
+    );
+}
+
+/// A wake that succeeds while an explicit materialization of the identity is
+/// running leaves the warming entry to that materialization, so the
+/// bootstrap does not read ready before its later steps. What the
+/// materialization puts back when it then ends refused for a cause that
+/// clears on its own is active, never the broken entry it had replaced.
+#[tokio::test]
+async fn a_wake_beside_a_running_materialization_leaves_its_warming_entry_to_it() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+    register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
+        .await
+        .expect("registered live");
+    let generation = broken_bootstrap_entry(&runtime, &alice);
+
+    runtime.mark_bootstrap_materialization_started(&alice, Some(generation));
+    runtime.settle_successful_wake(&alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        (
+            status.identities.get(&alice).map(|entry| entry.state),
+            status.counts.warming,
+            status.ready
+        ),
+        (Some(super::IdentityBootstrapState::Warming), 1, false),
+        "the entry stays the running materialization's: {status:?}"
+    );
+
+    let refused = IdentityRuntimeError::IdentityWakeRetryable {
+        identity: alice.clone(),
+        session_id: None,
+        detail: "Core's wake timed out".to_string(),
+    };
+    runtime
+        .mark_bootstrap_materialization_finished(&alice, Some(&refused), Some(generation))
+        .await;
+    assert_bootstrap_entry_active(
+        &runtime,
+        &alice,
+        "a materialization that ended refused after the wake succeeded",
+    );
+}
+
+/// The eager pass records a refused seat on the identity's entry as its
+/// restore progress, beside the cause. Once the identity's wake succeeds the
+/// entry reads active and carries neither: a refused restore progress left
+/// on an active entry would still name the refusal.
+#[tokio::test]
+async fn a_successful_wake_clears_the_refused_restore_progress_with_the_cause() {
+    let alice = identity("personal:alice");
+    let core = Arc::new(SeatCore::default());
+    let runtime = runtime_over(None, &core);
+    register_live(&runtime, &core.core, spec(&alice), 0, SessionId::new())
+        .await
+        .expect("registered live");
+    broken_bootstrap_entry(&runtime, &alice);
+    let refused = super::IdentityRestoreProgress::Refused {
+        code: -32000,
+        kind: Some("identity_wake_retryable".to_string()),
+    };
+    runtime.publish_restore_progress(
+        &alice,
+        refused.clone(),
+        Some("Core left the identity's declaration to its next apply".to_string()),
+    );
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        status
+            .identities
+            .get(&alice)
+            .map(|entry| (entry.state, entry.restore.clone())),
+        Some((super::IdentityBootstrapState::Broken, Some(refused))),
+        "the eager pass recorded the refused seat: {status:?}"
+    );
+
+    runtime.settle_successful_wake(&alice).await;
+
+    let status = runtime.identity_bootstrap_status();
+    assert_eq!(
+        status.identities.get(&alice).map(|entry| (
+            entry.state,
+            entry.error.clone(),
+            entry.restore.clone()
+        )),
+        Some((super::IdentityBootstrapState::Active, None, None)),
+        "the active entry carries no refusal, as a cause or as restore progress: {status:?}"
+    );
+    assert!(status.ready, "{status:?}");
 }
 
 /// A materialization or warm of a member Core already holds, which Core

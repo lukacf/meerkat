@@ -4019,9 +4019,10 @@ or a message is a `record_id`.
   names both must name one record with them and is then served as its
   `memory_id` alone is; one that names two records is refused invalid params
   (`-32602`) with `data.kind` `memory_target_mismatch`, and changes nothing.
-- Every id is read in the memory of the identity the request names. An id of
-  another identity's record is answered as an id no record has, in each of
-  these methods.
+- Every id is read in the memory of the identity the request names. A
+  `record_id` of another identity's record is answered as an id no record
+  has, and so are two ids of such a record in one request, and its
+  `memory_id` in a `forget`.
 - A provider that keeps no record ids refuses a request by `record_id` as
   unsupported (`-32601`).
 
@@ -4079,7 +4080,8 @@ with the bundled store its text stays in the store like a forgotten
 record's. With the bundled store the new version keeps what the request
 cannot name: the record's kind and its description, the tag that records how
 an agent learned the fact (`epistemic:...`, kept beside the request's tags
-and not counted against their limit; a record holds at most 64 such tags),
+and not counted against their limit; a record holds at most 64 such tags,
+and an update cannot remove one),
 and, while the body is unchanged, the
 evidence and the verification claim that back it. A
 `memory_id` that is unknown, is not active (already replaced or forgotten)

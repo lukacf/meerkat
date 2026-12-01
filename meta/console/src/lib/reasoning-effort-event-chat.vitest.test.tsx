@@ -60,7 +60,7 @@ const runtimeEventLines = (entries: Entries, eventType: string) => entries.filte
   entry.kind === "message" && entry.runtimeEvent?.eventType === eventType);
 const peerBlocks = (entries: Entries) => entries
   .flatMap((entry) => (entry.kind === "message" ? entry.blocks || [] : []))
-  .filter((block) => block.type === "tool-call" && block.peerIncoming);
+  .filter((block): block is Extract<typeof block, { type: "tool-call" }> => block.type === "tool-call" && block.peerIncoming);
 const assistantTexts = (entries: Entries) => entries
   .filter((entry) => entry.identity.role === "assistant")
   .map((entry) => conversationEntryText(entry));

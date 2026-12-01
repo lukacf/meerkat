@@ -1257,7 +1257,8 @@ impl AgentCustomizer for RefusingBuildsWhile {
 /// of the mob's identities drives, and a start runs) and seats the agent's
 /// member in a step of its own. The lifecycle projection reaches that seat
 /// in Core's journal, and the entry reads active with no further pass and no
-/// use of the agent by its host; the first message runs once.
+/// use of the agent by its host; the first message has run once when it is
+/// read again after a short quiet time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_created_agent_reads_active_once_core_makes_the_seat_it_owed_with_no_pass_and_no_use() {
     use meerkat_meta::identity_first::IdentityBootstrapState;
@@ -1370,13 +1371,16 @@ async fn a_created_agent_reads_active_once_core_makes_the_seat_it_owed_with_no_p
         rig.asked(KICKOFF).await,
         "the seat Core made is embodied: the agent's first message runs"
     );
+    // Read again after a short quiet time: a second run of the first message
+    // would have reached the model by then.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         rig.requests()
             .iter()
             .filter(|request| request.contains(KICKOFF))
             .count(),
         1,
-        "the first message runs once"
+        "the first message has run once"
     );
     rig.shutdown().await;
 }

@@ -6498,7 +6498,9 @@ async fn a_seat_of_a_member_with_no_session_reads_the_broken_entry_active_and_te
 /// bootstrap does not read ready before its later steps. The seat is not
 /// lost: what the materialization puts back when it then ends refused for a
 /// cause that clears on its own is active, never the broken entry the pass
-/// had settled while Core held no member.
+/// had settled while Core held no member. No materialization runs on the
+/// Core double: the row makes the two marks a materialization makes itself,
+/// its start and its end refused.
 #[tokio::test]
 async fn a_seat_beside_a_running_materialization_leaves_its_warming_entry_to_it() {
     let (runtime, core, alice) = a_pass_left_an_unseated_identity_broken().await;

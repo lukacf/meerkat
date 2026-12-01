@@ -14829,6 +14829,29 @@ auth_profile = "openai_key"
             another_store_failure.into_response().status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+
+        // A store refusal that no other writer caused (one occurrence for
+        // one due time, for one) reaches REST as the service's internal
+        // error with its own wording. It stays a server error: a repeat of
+        // the request cannot cure it, so it is not answered as a conflict.
+        let no_writer_overtook = schedule_error_to_api(meerkat::ScheduleDomainError::Internal(
+            "the schedule store refused the write of this update although no other writer changed the schedule or its pending occurrences after they were read, so applying it again cannot succeed: concurrency error: schedule the-schedule revision 1 already has an occurrence due at a due time"
+                .to_string(),
+        ));
+        let response = no_writer_overtook.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the error body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON error body");
+        assert_eq!(body["code"], "INTERNAL_ERROR", "{body}");
+        assert!(
+            body["error"].as_str().is_some_and(|text| {
+                text.starts_with("internal error: the schedule store refused the write")
+                    && text.contains("no other writer changed the schedule")
+            }),
+            "{body}"
+        );
     }
 
     /// `POST /schedules` and `PATCH /schedules/{id}` refuse a

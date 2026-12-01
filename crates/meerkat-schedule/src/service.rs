@@ -97,6 +97,28 @@ fn newest_planned_due_utc(
 /// occurrences may have fired.
 const FIRST_SCHEDULE_REVISION: ScheduleRevision = ScheduleRevision(1);
 
+/// What an attempt of [`ScheduleService::act_on_the_schedule_as_it_is`]
+/// reads from the store before it applies its operation.
+#[derive(Clone, Copy)]
+enum AttemptReads {
+    /// The schedule: a pause, a delete, a pause for the target. They plan
+    /// nothing.
+    TheSchedule,
+    /// The schedule and its pending occurrences: a resume, a resume for the
+    /// target, an update. They plan from both.
+    TheScheduleAndItsPendingOccurrences,
+}
+
+/// What one attempt read, and what is read again after a refused commit to
+/// tell whether another writer changed any of it.
+#[derive(Clone, PartialEq)]
+struct ReadForAnAttempt {
+    schedule: Schedule,
+    /// The schedule's pending occurrences, in the store's order, for an
+    /// attempt that plans; empty, and not read, for one that does not.
+    pending: Vec<Occurrence>,
+}
+
 /// How many more times an operation that acts on the schedule as it is (a
 /// pause, a resume or a delete), or an update, is applied after the store
 /// refused its commit as overtaken by another writer. Each further time
@@ -543,18 +565,21 @@ impl ScheduleService {
             self.refuse_undeliverable_identity_target(target).await?;
         }
         let _planning_guard = self.planning_lock.lock().await;
-        Self::act_on_the_schedule_as_it_is(schedule_id, "update", || {
-            self.update_once(schedule_id, request.clone())
-        })
+        self.act_on_the_schedule_as_it_is(
+            schedule_id,
+            "update",
+            AttemptReads::TheScheduleAndItsPendingOccurrences,
+            |read| self.update_once(read.schedule, read.pending, request.clone()),
+        )
         .await
     }
 
     async fn update_once(
         &self,
-        schedule_id: &ScheduleId,
+        current: Schedule,
+        pending: Vec<Occurrence>,
         request: UpdateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
-        let current = self.get(schedule_id).await?;
         let store_now = self.store.get_store_time_utc().await?;
         let mut mutator = Schedule::apply(
             Some(current),
@@ -570,7 +595,7 @@ impl ScheduleService {
         mutator.record_commissioning_agent(self.commissioning_agent.clone());
 
         let planned = self
-            .plan_schedule_occurrences(mutator.schedule(), store_now)
+            .plan_schedule_occurrences_over(mutator.schedule(), store_now, &pending)
             .await?;
         if let Some(planning_mutator) = planned.schedule_mutator {
             mutator
@@ -612,38 +637,101 @@ impl ScheduleService {
     ///
     /// The operation runs once and at most [`AS_IT_IS_FURTHER_ATTEMPTS`]
     /// more times; a refusal of the last one is its answer. The caller
-    /// holds the planning lock across all of them. Every refusal the store
-    /// answers as `Concurrency` is taken this way, also one that is not
-    /// about another writer (the store's rule of one occurrence for one due
-    /// time, for the occurrences a resume or an update plans): that one is
-    /// refused again each time and is the answer at the bound.
+    /// holds the planning lock across all of them.
+    ///
+    /// Whether another writer overtook a refused commit is read from the
+    /// store, not from the refusal, whose two causes arrive as one class
+    /// and differ only in their text. What an attempt applies its operation
+    /// to is read before it and read again after a refusal
+    /// ([`ReadForAnAttempt`]): the schedule, and for an operation that plans
+    /// (a resume, an update) the schedule's pending occurrences, which the
+    /// planner plans from. Where either differs, another writer changed it,
+    /// and the operation is applied again to what that writer left. Where
+    /// both are as the attempt read them, nobody overtook it: the store
+    /// refused the write for a reason of its own (its rule of one
+    /// occurrence for one due time is one: a revision that already holds an
+    /// occurrence, no longer pending, for a due time the planner plans),
+    /// the same attempt would be refused again, and repeating the call
+    /// cannot help either. That refusal is answered at once as this
+    /// service's internal error, with the store's reason, and not as the
+    /// store's concurrency class, which tells a caller that another writer
+    /// was faster and that the call can be made again.
+    ///
+    /// Why those two reads are enough (read from the three commits these
+    /// operations make and from every writer of the store in this
+    /// repository). `commit_schedule_write` (a pause) and
+    /// `commit_schedule_mutation` (a delete) refuse only on the schedule's
+    /// own stored record. `commit_schedule_refill` (a resume, an update)
+    /// refuses on that record and on the occurrences it is to write new: an
+    /// occurrence id that is held, or a due time the revision holds. An
+    /// occurrence that is new to a revision is written only by a planner,
+    /// in one commit with the planning cursor on the schedule, so a planner
+    /// that takes the due time first changes the schedule. The driver and a
+    /// delivery change occurrences that exist (a claim, a dispatch, a
+    /// completion) and write no new one: a pending occurrence the driver
+    /// claims between the read and the commit was read as pending, so its
+    /// due time was not planned, and the commit is not refused for it. A
+    /// writer outside this repository that writes a pending occurrence
+    /// straight through the store, without the schedule, is seen in the
+    /// pending occurrences. What is left unseen is an occurrence written
+    /// and taken out of pending between the read and the commit with the
+    /// schedule untouched: the planner cannot see that one on a repeat
+    /// either, so the internal error is the true answer for it too.
     async fn act_on_the_schedule_as_it_is<T, Attempt, Running>(
+        &self,
         schedule_id: &ScheduleId,
         operation: &'static str,
+        reads: AttemptReads,
         mut attempt: Attempt,
     ) -> Result<T, ScheduleDomainError>
     where
-        Attempt: FnMut() -> Running,
+        Attempt: FnMut(ReadForAnAttempt) -> Running,
         Running: std::future::Future<Output = Result<T, ScheduleDomainError>>,
     {
+        let mut read = self.read_for_an_attempt(schedule_id, reads).await?;
         let mut overtaken = 0usize;
         loop {
-            match attempt().await {
-                Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(detail)))
-                    if overtaken < AS_IT_IS_FURTHER_ATTEMPTS =>
-                {
-                    overtaken += 1;
-                    tracing::debug!(
-                        schedule_id = %schedule_id,
-                        operation,
-                        overtaken,
-                        detail = %detail,
-                        "the store refused the schedule write as overtaken; the operation is applied again to the schedule as it is now"
-                    );
+            let refusal = match attempt(read.clone()).await {
+                Err(ScheduleDomainError::Store(refusal @ ScheduleStoreError::Concurrency(_))) => {
+                    refusal
                 }
                 answer => return answer,
+            };
+            let left_by_others = self.read_for_an_attempt(schedule_id, reads).await?;
+            if left_by_others == read {
+                return Err(ScheduleDomainError::Internal(format!(
+                    "the schedule store refused the write of this {operation} although no other writer changed the schedule or its pending occurrences after they were read, so applying it again cannot succeed: {refusal}"
+                )));
             }
+            if overtaken == AS_IT_IS_FURTHER_ATTEMPTS {
+                return Err(ScheduleDomainError::Store(refusal));
+            }
+            overtaken += 1;
+            tracing::debug!(
+                schedule_id = %schedule_id,
+                operation,
+                overtaken,
+                refusal = %refusal,
+                "another writer overtook the schedule write; the operation is applied again to the schedule as it is now"
+            );
+            read = left_by_others;
         }
+    }
+
+    /// Read what an attempt applies its operation to.
+    async fn read_for_an_attempt(
+        &self,
+        schedule_id: &ScheduleId,
+        reads: AttemptReads,
+    ) -> Result<ReadForAnAttempt, ScheduleDomainError> {
+        let schedule = self.get(schedule_id).await?;
+        let pending = match reads {
+            AttemptReads::TheSchedule => Vec::new(),
+            AttemptReads::TheScheduleAndItsPendingOccurrences => {
+                self.pending_occurrences(schedule_id).await?
+            }
+        };
+        Ok(ReadForAnAttempt { schedule, pending })
     }
 
     /// Pause the schedule as it is. A pause whose commit another writer
@@ -653,12 +741,13 @@ impl ScheduleService {
     /// schedule does. Only a refusal of the last time is the answer.
     pub async fn pause(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        Self::act_on_the_schedule_as_it_is(schedule_id, "pause", || self.pause_once(schedule_id))
-            .await
+        self.act_on_the_schedule_as_it_is(schedule_id, "pause", AttemptReads::TheSchedule, |read| {
+            self.pause_once(read.schedule)
+        })
+        .await
     }
 
-    async fn pause_once(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
-        let current = self.get(schedule_id).await?;
+    async fn pause_once(&self, current: Schedule) -> Result<Schedule, ScheduleDomainError> {
         let mutator = Schedule::apply(
             Some(current),
             ScheduleLifecycleInput::Pause {
@@ -682,12 +771,20 @@ impl ScheduleService {
     /// Only a refusal of the last time is the answer.
     pub async fn resume(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        Self::act_on_the_schedule_as_it_is(schedule_id, "resume", || self.resume_once(schedule_id))
-            .await
+        self.act_on_the_schedule_as_it_is(
+            schedule_id,
+            "resume",
+            AttemptReads::TheScheduleAndItsPendingOccurrences,
+            |read| self.resume_once(read.schedule, read.pending),
+        )
+        .await
     }
 
-    async fn resume_once(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
-        let current = self.get(schedule_id).await?;
+    async fn resume_once(
+        &self,
+        current: Schedule,
+        pending: Vec<Occurrence>,
+    ) -> Result<Schedule, ScheduleDomainError> {
         let mut mutator = Schedule::apply(
             Some(current),
             ScheduleLifecycleInput::Resume {
@@ -697,7 +794,7 @@ impl ScheduleService {
         .map_err(|error| ScheduleDomainError::InvalidSchedule(error.to_string()))?;
         let store_now = self.store.get_store_time_utc().await?;
         let planned = self
-            .plan_schedule_occurrences(mutator.schedule(), store_now)
+            .plan_schedule_occurrences_over(mutator.schedule(), store_now, &pending)
             .await?;
         if let Some(planning_mutator) = planned.schedule_mutator {
             mutator
@@ -742,17 +839,19 @@ impl ScheduleService {
         schedule_id: &ScheduleId,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        Self::act_on_the_schedule_as_it_is(schedule_id, "pause for target", || {
-            self.pause_for_target_once(schedule_id)
-        })
+        self.act_on_the_schedule_as_it_is(
+            schedule_id,
+            "pause for target",
+            AttemptReads::TheSchedule,
+            |read| self.pause_for_target_once(read.schedule),
+        )
         .await
     }
 
     async fn pause_for_target_once(
         &self,
-        schedule_id: &ScheduleId,
+        current: Schedule,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
-        let current = self.get(schedule_id).await?;
         let mutator = Schedule::apply(
             Some(current.clone()),
             ScheduleLifecycleInput::PauseForTarget {
@@ -789,17 +888,20 @@ impl ScheduleService {
         schedule_id: &ScheduleId,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        Self::act_on_the_schedule_as_it_is(schedule_id, "resume for target", || {
-            self.resume_for_target_once(schedule_id)
-        })
+        self.act_on_the_schedule_as_it_is(
+            schedule_id,
+            "resume for target",
+            AttemptReads::TheScheduleAndItsPendingOccurrences,
+            |read| self.resume_for_target_once(read.schedule, read.pending),
+        )
         .await
     }
 
     async fn resume_for_target_once(
         &self,
-        schedule_id: &ScheduleId,
+        current: Schedule,
+        pending: Vec<Occurrence>,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
-        let current = self.get(schedule_id).await?;
         let mut mutator = Schedule::apply(
             Some(current.clone()),
             ScheduleLifecycleInput::ResumeForTarget {
@@ -813,7 +915,7 @@ impl ScheduleService {
         }
         let store_now = self.store.get_store_time_utc().await?;
         let planned = self
-            .plan_schedule_occurrences(mutator.schedule(), store_now)
+            .plan_schedule_occurrences_over(mutator.schedule(), store_now, &pending)
             .await?;
         if let Some(planning_mutator) = planned.schedule_mutator {
             mutator
@@ -840,12 +942,16 @@ impl ScheduleService {
     /// deleted schedule does. Only a refusal of the last time is the answer.
     pub async fn delete(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        Self::act_on_the_schedule_as_it_is(schedule_id, "delete", || self.delete_once(schedule_id))
-            .await
+        self.act_on_the_schedule_as_it_is(
+            schedule_id,
+            "delete",
+            AttemptReads::TheSchedule,
+            |read| self.delete_once(read.schedule),
+        )
+        .await
     }
 
-    async fn delete_once(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
-        let current = self.get(schedule_id).await?;
+    async fn delete_once(&self, current: Schedule) -> Result<Schedule, ScheduleDomainError> {
         let store_now = self.store.get_store_time_utc().await?;
         let mutator = Schedule::apply(
             Some(current),
@@ -1282,22 +1388,43 @@ impl ScheduleService {
         schedule: &Schedule,
         store_now_utc: chrono::DateTime<Utc>,
     ) -> Result<PlannedScheduleOccurrences, ScheduleDomainError> {
-        let existing = self
+        let existing = self.pending_occurrences(&schedule.schedule_id).await?;
+        self.plan_schedule_occurrences_over(schedule, store_now_utc, &existing)
+            .await
+    }
+
+    /// The schedule's pending occurrences, which the planner plans from.
+    async fn pending_occurrences(
+        &self,
+        schedule_id: &ScheduleId,
+    ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
+        Ok(self
             .store
             .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
+                schedule_id: Some(schedule_id.clone()),
                 include_terminal: false,
                 phase: Some(OccurrencePhase::Pending),
                 ..OccurrenceFilter::default()
             })
-            .await?;
+            .await?)
+    }
+
+    /// The plan for `schedule` over pending occurrences its caller already
+    /// read (`existing`): [`Self::plan_schedule_occurrences`] without that
+    /// read.
+    async fn plan_schedule_occurrences_over(
+        &self,
+        schedule: &Schedule,
+        store_now_utc: chrono::DateTime<Utc>,
+        existing: &[Occurrence],
+    ) -> Result<PlannedScheduleOccurrences, ScheduleDomainError> {
         let fired_earlier = self
-            .due_times_fired_by_earlier_revisions(schedule, store_now_utc, &existing)
+            .due_times_fired_by_earlier_revisions(schedule, store_now_utc, existing)
             .await?;
         self.plan_schedule_occurrences_from_snapshot_skipping(
             schedule,
             store_now_utc,
-            &existing,
+            existing,
             &fired_earlier,
         )
     }

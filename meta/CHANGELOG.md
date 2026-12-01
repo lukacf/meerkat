@@ -321,9 +321,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   stand. `-32009` `schedule_revision_conflict` is still the answer when the
   schedule moved to a new revision between the call's read and its write,
   and when the write is overtaken at every one of the service's four
-  attempts (then with equal revisions, as above). The door's code is not
-  changed; "Changes made meanwhile" in `docs/api/rpc.mdx` says what it now
-  answers.
+  attempts (then with the revision the door reads after the last of them,
+  equal to the expected one unless the last of those writers made a new
+  revision). A write the store refuses although no other writer changed
+  the schedule (its rule of one occurrence for one due time, for one) no
+  longer answers `-32009`: the service answers it as its internal error
+  and the door passes that on (`-32000`), since reading the schedule again
+  does not cure it. The door's code is not changed, only its comments;
+  "Changes made meanwhile" in `docs/api/rpc.mdx` says what it now answers.
 
 ### Security
 

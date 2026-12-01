@@ -544,11 +544,28 @@ then:
 JSON-RPC and the schedule tools have no conflict answer of REST's kind, so
 they answer as they did before.
 
-Every refusal the store answers as a concurrency refusal is taken this way.
-One of them is not about another writer: the store's rule of one occurrence
-for one due time, for the occurrences a resume or an update plans. An
-operation that meets it plans again from the store each time, and where it
-is refused every time that refusal is its answer.
+A refusal that no other writer caused is not taken this way, and the
+service tells the two apart by a read, not by the refusal's text: after a
+refusal it reads again what the operation was applied to, the schedule and,
+for an operation that plans (a resume, an update), the schedule's pending
+occurrences. Where either differs, another writer changed it, and the
+operation is applied again to what that writer left: another planner that
+planned the same due time first, for one, or a pending occurrence written
+for it straight through the store. Where both are as the operation read
+them, it was overtaken by nobody: the store refused the write for a reason
+of its own, and neither another attempt nor a repeat of the call can change
+that. The store's rule of one occurrence for one due time is such a reason,
+for the occurrences a resume or an update plans (it takes a revision that
+already holds an occurrence, no longer pending, for a due time after its
+planning cursor; no writer in this repository leaves one). That refusal is
+answered at once, after the one commit, as the service's internal error
+(`ScheduleDomainError::Internal`) with its own wording and the store's
+reason: REST answers `500` `INTERNAL_ERROR`, JSON-RPC `-32603`, the
+schedule tools `-32000`. So `409` on REST says one thing only: another
+writer was faster every time, and the request can be made again. The
+driver's claim of a pending occurrence between an operation's read and its
+commit refuses nothing: the occurrence was read as pending, so its due time
+is not planned again.
 
 Occurrence phase is more detailed:
 

@@ -188,6 +188,7 @@ them.
   What a caller of a surface sees does not change in code or status: the schedule tools, JSON-RPC, REST, the MCP server and the Meta console answer both classes as their internal error (read from their mappings). Only the message text of such a refusal changes, from `internal error: Internal error: ...` to `concurrency error: ...`.
 
   A difference between the two stores remains, and nothing reads it: where the occurrence lifecycle machine refuses a transition after the claim evidence matched (in `claim_due_occurrences`, `renew_occurrence_lease_if_current`, `transition_occurrence_if_current` and `transition_occurrence_with_receipt_if_current`), the in-memory store answers `Concurrency` and the SQLite store `Internal`.
+- `meerkat-mob-mcp`: four tool descriptions, which the model reads, said that the mobs a retired or respawned member created, and its delegates, end "at the next start of the host". Such a mob ends when its store is next loaded, at the latest at the next start of the host: under on-demand restore a lookup of the mob after the idle unload made it dormant ends it earlier, and it lives while it stays loaded. The descriptions of `mob_retire_member` (the agent's tool and the mob tool of `MobMcpDispatcher`), of `mob_respawn` and of `meerkat_mob_respawn` on the public MCP surface now read "each at its next load, at the latest the next start of the host". No behaviour changes; 0.9.19 has the same rule. See "Identity And Respawn" in `docs/guides/mobs.mdx`.
 
 ### Security
 

@@ -8115,18 +8115,29 @@ impl MobMcpState {
     /// from the session's metadata, without the session's body and without
     /// opening any mob store:
     ///
+    /// - a state that has stood down: not this set's (`NotOwned`), for
+    ///   every session. It hosts no mob any more;
     /// - no binding, or a binding that names a mob this set does not know:
     ///   not this set's (`NotOwned`), and nothing is loaded;
-    /// - the host's default mob: `NotOwned` at once. The launch serves that
-    ///   mob and the set never unloads it, so its own actor answers for its
-    ///   members; the wake neither waits for the launch's serve nor loads
-    ///   the mob;
+    /// - the host's default mob, while it awaits its launch's first serve
+    ///   ([`Self::with_default_mob`]): the retryable refusal, at once. The
+    ///   launch has not served its mob, so nobody can say yet whether the
+    ///   session is a member's and whether that member may be woken, and
+    ///   the road must not go on as if no mob held the session. The wake
+    ///   neither waits for the launch's serve (it may come from inside it)
+    ///   nor loads the mob, opens no store and asks the composition for
+    ///   nothing. The wait is the declared record's: a serve refused on its
+    ///   arguments does not end it. Once it has ended, the default mob is
+    ///   answered for like every other mob of the set, as follows;
+    /// - a mob that is served: the wake is handed to the entry the mob's
+    ///   actor published for the session, once the actor has answered one
+    ///   question (it publishes its members' sessions before it serves a
+    ///   command). The mob's answer is the wake's, also when it says that
+    ///   its member no longer binds the session;
     /// - a mob that is known and not served now (not loaded, or its idle
     ///   unload admitted): it is loaded as the lookup that loads for work
-    ///   loads it ([`Self::handle_for_work`]), and the wake is handed to the
-    ///   entry the loaded mob's actor published for the session. The mob's
-    ///   answer is the wake's, also when it says that its member no longer
-    ///   binds the session;
+    ///   loads it ([`Self::handle_for_work`]), and then answers as a served
+    ///   mob does;
     /// - a mob that is stopped and not loaded is not loaded for a wake:
     ///   the retryable refusal ([`SessionError::Busy`]), which admits
     ///   nothing, as the loaded stopped mob refuses work;
@@ -8191,8 +8202,13 @@ impl MobMcpState {
         let Some(mob_id) = view.as_ref().and_then(persisted_mob_binding) else {
             return Ok(SessionOwnerWakeOutcome::NotOwned);
         };
-        if self.hosted.is_default_mob(&mob_id) {
-            return Ok(SessionOwnerWakeOutcome::NotOwned);
+        // The launch's mob, while its launch has not served it: the set
+        // cannot say whose the session is, and it neither waits for the
+        // serve nor loads the mob. The declared record says whether the
+        // wait is on; once it has ended the mob is answered for like any
+        // other.
+        if self.hosted.read().await.awaits_launch(&mob_id) {
+            return Err(retryable());
         }
         // The census is taken under the restore lock. A wake that arrives
         // while another caller takes it does not wait for it: the wake may
@@ -11131,6 +11147,12 @@ impl MobMcpState {
     /// sweep over the dormant mobs), and the idle unload never asks it.
     /// What hands out no handle does not wait: the mob is listed as known
     /// and not loaded ([`MobInventory::dormant`]) from the first verb on.
+    /// The wake of a session by its id does not wait either: for a session
+    /// whose stored binding names the default mob it is refused in the
+    /// retryable form for as long as that wait is on
+    /// ([`Self::answer_wakes_of_unserved_member_sessions`]). A state that
+    /// has stood down hosts no mob: it answers such a wake as not owned,
+    /// during the wait as after it.
     /// A stand-down releases the waiters with its own error.
     ///
     /// Declare it at construction, before the state is shared.
@@ -41132,14 +41154,18 @@ mod tests {
                 .unwrap_or_else(|_| panic!("{what} does not wait for the launch's serve"))
         }
 
-        /// A wake of a session of the launch mob's own member, while that mob
-        /// awaits the launch's first serve, answers at once that no owner
-        /// holds the session: it does not wait for the serve, loads nothing
-        /// and asks the composition for nothing. The launch serves its mob,
-        /// and the mob's own actor then answers for its member. So it is on
-        /// a host whose only mob is its launch's.
+        /// A wake of a session whose stored binding names the launch's mob,
+        /// while that mob awaits the launch's first serve, is refused for
+        /// now, at once: nobody can say yet whether the session is a
+        /// member's and whether that member may be woken, so a road that
+        /// holds only the session's id must not go on as if no mob held it.
+        /// The wake does not wait for the serve, loads nothing, opens no
+        /// store and asks the composition for nothing. Once the launch has
+        /// served its mob, the mob answers for itself: its member's session
+        /// is woken, and a session its member does not bind is not owned.
+        /// So it is on a host whose only mob is its launch's.
         #[tokio::test]
-        async fn a_wake_of_a_session_neither_waits_for_the_launchs_serve_nor_loads_its_mob() {
+        async fn a_wake_of_a_session_is_refused_for_now_until_the_launch_served_its_mob() {
             const LAUNCH: &str = row_id!("launch-mob");
             use meerkat_core::session_owner_wake::{
                 SessionOwnerWakeOutcome, SessionOwnerWakeRegistry,
@@ -41178,6 +41204,21 @@ mod tests {
                 .expect("worker bridge session");
             end_process(&first).await;
             drop(first);
+            // A second session that carries the member's stored binding,
+            // which the mob never bound.
+            let binding = svc
+                .persisted_sessions
+                .read()
+                .await
+                .get(&session)
+                .and_then(Session::session_metadata)
+                .expect("the worker's stored session names its member");
+            let mut unbound = Session::with_id(SessionId::new());
+            unbound
+                .set_session_metadata(binding)
+                .expect("a second session with the member's binding");
+            let unbound_session = unbound.id().clone();
+            svc.insert_persisted_session(unbound).await;
             let svc = Arc::new(svc.cold_restart().await);
             let composition = RecordingComposition::new(&svc);
             let state = host_state(
@@ -41191,20 +41232,28 @@ mod tests {
             still_awaits_its_serve(LAUNCH, &state, &composition).await;
             let opens = state.store_opens_for_test();
 
-            let woken = at_once(
-                SessionOwnerWakeRegistry::global().wake(&session),
-                "a wake of a session of the launch mob's member",
-            )
-            .await;
-            assert!(
-                matches!(woken, None | Some(Ok(SessionOwnerWakeOutcome::NotOwned))),
-                "the set answers for no session of the launch's mob: {woken:?}"
-            );
+            for (asked, what) in [
+                (&session, "a wake of a session of the launch mob's member"),
+                (
+                    &unbound_session,
+                    "a wake of a session that only names the launch mob's member",
+                ),
+            ] {
+                let refused = at_once(SessionOwnerWakeRegistry::global().wake(asked), what).await;
+                assert!(
+                    matches!(
+                        &refused,
+                        Some(Err(meerkat_core::service::SessionError::Busy { id })) if id == asked
+                    ),
+                    "{what} is refused for now while the launch has not served its mob: \
+                     {refused:?}"
+                );
+            }
             still_awaits_its_serve(LAUNCH, &state, &composition).await;
             assert_eq!(
                 state.store_opens_for_test(),
                 opens,
-                "the wake opened no store"
+                "the wakes opened no store"
             );
 
             state
@@ -41215,6 +41264,118 @@ mod tests {
             assert!(
                 matches!(woken, Some(Ok(SessionOwnerWakeOutcome::Ready))),
                 "the launch mob's own actor answers for its member: {woken:?}"
+            );
+            let not_owned = SessionOwnerWakeRegistry::global()
+                .wake(&unbound_session)
+                .await;
+            assert!(
+                matches!(
+                    not_owned,
+                    None | Some(Ok(SessionOwnerWakeOutcome::NotOwned))
+                ),
+                "the served mob does not own a session its member does not bind: {not_owned:?}"
+            );
+        }
+
+        /// A wake of a session of the launch mob's member, after a serve
+        /// that left the mob's store quarantined, is refused for good, as
+        /// the wake of a session of any quarantined mob is: the road must
+        /// not go on as if no mob held the session. The wait for the launch
+        /// has ended, so the answer is the set's own reading of the store,
+        /// and no longer "for now".
+        #[tokio::test]
+        async fn a_wake_of_a_session_of_a_launch_mob_left_quarantined_is_refused_for_good() {
+            const LAUNCH: &str = row_id!("launch-mob");
+            use meerkat_core::session_owner_wake::SessionOwnerWakeRegistry;
+
+            let svc = Arc::new(MockSessionSvc::new());
+            let dir = tempfile::tempdir().expect("tempdir");
+            let launch = MobId::from(LAUNCH);
+            let worker = AgentIdentity::from("worker-1");
+            let first = host_state(
+                LAUNCH,
+                &svc,
+                dir.path(),
+                &RecordingComposition::new(&svc),
+                MobRestorePolicy::Eager,
+            );
+            first
+                .serve_default_mob(explicit_definition(LAUNCH))
+                .await
+                .expect("the first launch creates the default mob");
+            first
+                .mob_spawn(
+                    &launch,
+                    ProfileName::from("worker"),
+                    worker.clone(),
+                    Some(MobRuntimeMode::TurnDriven),
+                    None,
+                    None,
+                )
+                .await
+                .expect("seat a worker in the launch's mob");
+            let session = first
+                .mob_resolve_bridge_session_id(&launch, &worker)
+                .await
+                .expect("resolve bridge session")
+                .expect("worker bridge session");
+            end_process(&first).await;
+            drop(first);
+            std::fs::write(launch_store(dir.path()), b"not a sqlite database")
+                .expect("write an undecodable store at the default mob's place");
+            let svc = Arc::new(svc.cold_restart().await);
+            let composition = RecordingComposition::new(&svc);
+            let state = host_state(
+                LAUNCH,
+                &svc,
+                dir.path(),
+                &composition,
+                MobRestorePolicy::OnDemand,
+            );
+            state.answer_wakes_of_unserved_member_sessions();
+
+            let for_now = at_once(
+                SessionOwnerWakeRegistry::global().wake(&session),
+                "a wake before the serve",
+            )
+            .await;
+            assert!(
+                matches!(
+                    &for_now,
+                    Some(Err(meerkat_core::service::SessionError::Busy { id })) if id == &session
+                ),
+                "before the serve the wake is refused for now: {for_now:?}"
+            );
+            let refused = state
+                .serve_default_mob(explicit_definition(LAUNCH))
+                .await
+                .map(|_| ())
+                .expect_err("an unreadable store has no mob to serve")
+                .error;
+            assert_eq!(
+                quarantine_data(&refused)["class"],
+                "store_unreadable",
+                "{refused:?}"
+            );
+
+            let for_good = at_once(
+                SessionOwnerWakeRegistry::global().wake(&session),
+                "a wake after the serve",
+            )
+            .await;
+            assert!(
+                matches!(
+                    &for_good,
+                    Some(Err(error))
+                        if !matches!(error, meerkat_core::service::SessionError::Busy { .. })
+                ),
+                "the wake of a session of a quarantined launch mob is refused for good: \
+                 {for_good:?}"
+            );
+            assert_eq!(
+                quarantined_ids(&state.mob_inventory().await.expect("the inventory")),
+                vec![launch],
+                "the wake re-attempted nothing: the store stays quarantined"
             );
         }
 

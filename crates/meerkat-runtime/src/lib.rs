@@ -156,6 +156,7 @@ pub(crate) mod runtime_loop;
 pub mod runtime_state;
 pub mod service_ext;
 pub mod session_hosting;
+pub mod session_inputs;
 pub(crate) mod session_quiescence;
 pub(crate) mod silent_intent;
 pub mod stack_relief;

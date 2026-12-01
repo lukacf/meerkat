@@ -2491,8 +2491,18 @@ mod tests {
     /// admission. With that look removed, 6 of 3,300 rounds took the
     /// envelope (3 of 11 runs red); with the look kept and the yield before
     /// it removed, 36 of 6,000 (14 of 20 runs red); as written, none of
-    /// 12,300. The row that is red every time without the look is the
-    /// current-thread one above.
+    /// 18,600. The two faulty forms were measured under different load and
+    /// their shares are not compared with each other: each shows that its
+    /// fault is seen, not how much the yield adds. One green run says
+    /// little; this row guards over many runs, and the row that is red
+    /// every time without the look is the current-thread one above.
+    ///
+    /// What no count here excludes: the look reads the readiness the I/O
+    /// driver has reported. When another worker thread is inside the
+    /// driver's turn at that instant, a close that has already arrived can
+    /// still be unreported, and the envelope is taken. That interleaving
+    /// did not show in any round, and a test cannot force it without a
+    /// pause.
     #[cfg(feature = "workspace-tests")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_kept_envelope_whose_sender_hung_up_is_not_taken_on_a_multi_thread_runtime() {

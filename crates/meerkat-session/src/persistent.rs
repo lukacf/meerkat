@@ -55624,6 +55624,177 @@ mod tests {
         );
     }
 
+    /// An archive that leaves early because it converged a terminal an
+    /// earlier attempt left pending (it answers not found and realizes no
+    /// archive of its own) still runs the step that ends the archived
+    /// session's background work: the earlier attempt may have stopped
+    /// before it asked. The rig is the one of the row above (a retired
+    /// runtime with a pending directed terminal and no live session), with
+    /// a builder that records what it is asked.
+    ///
+    /// What it shows: the step is called on that early return, for that
+    /// session. What it does not: what a real job of the session does there
+    /// (the builder here records and ends nothing).
+    #[tokio::test]
+    async fn an_archive_that_converges_an_earlier_attempts_terminal_asks_for_the_background_work() {
+        struct InvalidReceiptArchiveTerminalPublisher;
+
+        #[async_trait::async_trait]
+        impl CoreExecutorPublicationHandle for InvalidReceiptArchiveTerminalPublisher {
+            async fn publish_interaction_terminals(
+                &self,
+                _events: &[AgentEvent],
+            ) -> Result<
+                Vec<CoreInteractionTerminalPublicationReceipt>,
+                meerkat_core::lifecycle::CoreExecutorError,
+            > {
+                // As in the row above: a receipt set that does not match
+                // leaves the committed outbox pending.
+                Ok(Vec::new())
+            }
+        }
+
+        struct ArchiveFixtureExecutor {
+            publisher: Arc<InvalidReceiptArchiveTerminalPublisher>,
+        }
+
+        #[async_trait::async_trait]
+        impl meerkat_core::lifecycle::CoreExecutor for ArchiveFixtureExecutor {
+            fn publication_handle(&self) -> Option<Arc<dyn CoreExecutorPublicationHandle>> {
+                Some(Arc::clone(&self.publisher) as Arc<_>)
+            }
+
+            async fn apply(
+                &mut self,
+                _run_id: RunId,
+                _primitive: meerkat_core::lifecycle::run_primitive::RunPrimitive,
+            ) -> Result<
+                meerkat_core::lifecycle::core_executor::CoreApplyOutput,
+                meerkat_core::lifecycle::CoreExecutorError,
+            > {
+                Err(meerkat_core::lifecycle::CoreExecutorError::Internal(
+                    "archive fixture input must remain queued until stop".to_string(),
+                ))
+            }
+
+            async fn cancel_after_boundary(
+                &mut self,
+                _reason: String,
+            ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+                Ok(())
+            }
+
+            async fn stop_runtime_executor(
+                &mut self,
+                _reason: String,
+            ) -> Result<(), meerkat_core::lifecycle::CoreExecutorError> {
+                Ok(())
+            }
+        }
+
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+        let runtime_store = Arc::new(InMemoryRuntimeStore::new());
+        let event_store: Arc<dyn EventStore> = Arc::new(RecordingEventStore::default());
+        let projection_dir = tempfile::tempdir().expect("projection tempdir");
+        let service = PersistentSessionService::new(
+            BackgroundWorkProbeBuilder {
+                asked: Arc::clone(&asked),
+                answer: BackgroundWorkAnswer::Ends,
+            },
+            4,
+            Arc::clone(&store),
+            Arc::clone(&runtime_store) as Arc<dyn RuntimeStore>,
+            memory_blob_store(),
+        )
+        .with_event_projection(
+            event_store,
+            Arc::new(SessionProjector::new(projection_dir.path().join(".rkat"))),
+        );
+        let session = Session::new();
+        let id = session.id().clone();
+        let runtime_id =
+            PersistentSessionService::<BackgroundWorkProbeBuilder>::runtime_id_for_session(&id);
+        runtime_store
+            .commit_session_snapshot(
+                &runtime_id,
+                SerializedSessionSnapshot {
+                    session_snapshot: serde_json::to_vec(&session)
+                        .expect("serialize RuntimeStore body")
+                        .into(),
+                },
+            )
+            .await
+            .expect("seed RuntimeStore body");
+
+        let before_restart = Arc::new(
+            meerkat_runtime::MeerkatMachine::persistent(
+                Arc::clone(&runtime_store) as Arc<dyn RuntimeStore>,
+                memory_blob_store(),
+            )
+            .expect("construct runtime authority"),
+        );
+        before_restart
+            .prepare_bindings(id.clone())
+            .await
+            .expect("prepare durable runtime authority");
+        before_restart
+            .ensure_session_with_executor(
+                id.clone(),
+                Box::new(ArchiveFixtureExecutor {
+                    publisher: Arc::new(InvalidReceiptArchiveTerminalPublisher),
+                }),
+            )
+            .await
+            .expect("attach the publication capability before directed admission");
+        let directed = meerkat_runtime::mob_adapter::create_tracked_flow_step_input(
+            "archive-terminal-step",
+            ContentInput::Text("pending directed archive work".to_string()),
+            "archive-terminal-flow",
+            None,
+            &InputId::new().0.to_string(),
+        )
+        .expect("build tracked directed input");
+        assert!(
+            before_restart
+                .accept_input_without_wake(&id, directed)
+                .await
+                .expect("admit the directed input")
+                .is_accepted(),
+            "staging: the directed input is queued"
+        );
+        before_restart
+            .stop_runtime_executor(&id, "archive fixture stop")
+            .await
+            .expect_err("staging: the stop leaves its terminal pending");
+        drop(before_restart);
+        assert!(
+            asked_sessions(&asked).is_empty(),
+            "staging: nothing asked for the session's background work yet"
+        );
+
+        let after_restart = meerkat_runtime::MeerkatMachine::persistent(
+            Arc::clone(&runtime_store) as Arc<dyn RuntimeStore>,
+            memory_blob_store(),
+        )
+        .expect("construct runtime authority");
+        let converged = service
+            .archive_with_machine_protocol(
+                &id,
+                MachineSessionArchiveProtocol::from_machine(&after_restart),
+            )
+            .await;
+        assert!(
+            matches!(converged, Err(SessionError::NotFound { id: ref missing }) if missing == &id),
+            "the archive that converges the pending terminal answers not found: {converged:?}"
+        );
+        assert_eq!(
+            asked_sessions(&asked),
+            vec![id],
+            "the early return asks for the session's background work, once"
+        );
+    }
+
     /// Live Destroyed is already a quiescent RuntimeStore terminal. Duplicate
     /// archive keeps NotFound without rewriting the content body.
     #[tokio::test]

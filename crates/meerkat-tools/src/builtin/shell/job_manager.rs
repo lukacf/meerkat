@@ -7901,4 +7901,77 @@ mod durable_tests {
             "a second step finds nothing left to ask"
         );
     }
+
+    /// The read of a session's shell jobs that have not ended names exactly
+    /// those: a job of the session with no terminal result. A job of the
+    /// session that has ended, a job of another session, a job of the session
+    /// that another runner runs and any job under another realm tag are not
+    /// named. Once the named job has ended, none is named.
+    #[tokio::test]
+    async fn the_jobs_of_a_session_that_have_not_ended_are_named_and_no_other() {
+        let temp = TempDir::new().expect("tempdir");
+        let store: Arc<dyn DetachedJobStore> = Arc::new(
+            SqliteDetachedJobStore::open(temp.path().join("jobs.db"))
+                .expect("open detached job store"),
+        );
+        let service = DetachedJobService::new(store.clone());
+        let session = SessionId::new();
+        let other_session = SessionId::new();
+        let a_spec = |origin: &SessionId, tag: &str| {
+            let mut spec = test_job_spec(origin.clone());
+            spec.execution_intent_id =
+                ExecutionIntentId::from_string(format!("not-ended-intent-{tag}")).expect("intent");
+            spec.submission_key =
+                JobSubmissionKey::new(format!("not-ended-submission-{tag}")).expect("submission");
+            spec
+        };
+        let open = service
+            .submit(a_spec(&session, "open"))
+            .await
+            .expect("submit")
+            .job_id;
+        let ended = service
+            .submit(a_spec(&session, "ended"))
+            .await
+            .expect("submit")
+            .job_id;
+        let cancelled = service.request_cancel(&ended).await.expect("cancel");
+        assert_eq!(
+            cancelled.terminal_result,
+            Some(JobTerminalResult::Cancelled),
+            "staging: an unclaimed job is cancelled at once"
+        );
+        service
+            .submit(a_spec(&other_session, "other-session"))
+            .await
+            .expect("submit");
+        let mut other_kind = a_spec(&session, "other-kind");
+        other_kind.runner =
+            meerkat_jobs::RunnerIdentity::new("host.callback", "v1").expect("runner");
+        service.submit(other_kind).await.expect("submit");
+
+        assert_eq!(
+            session_shell_jobs_not_ended(store.clone(), "test-realm", &session)
+                .await
+                .expect("read the session's jobs"),
+            vec![open.clone()],
+            "only the session's own shell job without a terminal result is named"
+        );
+        assert!(
+            session_shell_jobs_not_ended(store.clone(), "another-realm", &session)
+                .await
+                .expect("read under another realm tag")
+                .is_empty(),
+            "no job is named under another realm tag"
+        );
+
+        service.request_cancel(&open).await.expect("cancel");
+        assert!(
+            session_shell_jobs_not_ended(store, "test-realm", &session)
+                .await
+                .expect("read again")
+                .is_empty(),
+            "once its end is recorded the job is named no more"
+        );
+    }
 }

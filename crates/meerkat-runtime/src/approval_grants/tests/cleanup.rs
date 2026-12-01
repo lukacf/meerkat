@@ -446,10 +446,7 @@ async fn a_revocation_refused_for_good_ends_the_watchers_attempts() {
     let decision = executed(&fixture).await;
     settle_the_notice(&fixture, &decision);
     let watcher = watching(&fixture, &decision);
-    assert_eq!(
-        watched(watcher).await,
-        executor::WatchedCleanup::LeftToThePass
-    );
+    assert_eq!(watched(watcher).await, executor::WatchedCleanup::Refused);
     tokio::time::sleep(std::time::Duration::from_mins(10)).await;
     assert_eq!(
         custody.tries.load(Ordering::SeqCst),
@@ -489,10 +486,7 @@ async fn settle_refused_for_good(refuse: impl FnOnce(&DecisionRows, &DecisionId)
     let decision = executed(&fixture).await;
     refuse(&rows, &decision);
     let watcher = watching(&fixture, &decision);
-    assert_eq!(
-        watched(watcher).await,
-        executor::WatchedCleanup::LeftToThePass
-    );
+    assert_eq!(watched(watcher).await, executor::WatchedCleanup::Refused);
     tokio::time::sleep(std::time::Duration::from_mins(10)).await;
     assert_eq!(
         fixture.branches.retired(),

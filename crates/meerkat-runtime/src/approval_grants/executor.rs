@@ -234,6 +234,25 @@ impl Attempter {
             Attempt::Refused
         }
     }
+
+    /// A step the grant owner refused (`now`): the listing of the unrevoked
+    /// grants, the read of the grant and the revocation all answer through
+    /// here, so whether a refusal may clear ([`may_clear`]) is decided in
+    /// one place for the three of them.
+    fn refused_by_the_grant_owner(
+        self,
+        decision: &DecisionId,
+        refusal: GrantRefusal,
+        now: &str,
+    ) -> Attempt {
+        self.left(
+            decision,
+            &refusal,
+            now,
+            "the next pass revokes it",
+            may_clear(refusal),
+        )
+    }
 }
 
 /// The pause before a watcher makes its second attempt at a cleanup.
@@ -247,10 +266,13 @@ const CLEANUP_RETRY_MAX: Duration = Duration::from_secs(30);
 pub(crate) enum WatchedCleanup {
     /// The cleanup is done.
     Done,
-    /// A step was refused with an answer that waiting does not change: the
-    /// cleanup is left to the host's pass, as every cleanup a watcher's one
-    /// attempt left was before the watcher attempted again.
-    LeftToThePass,
+    /// A step was refused with an answer that waiting does not change, and
+    /// the watcher attempts no more. A refusal of the grant owner leaves
+    /// the grant unrevoked for the host's pass. A decision that cannot be
+    /// read, or is not found, when its cleanup fact is settled leaves only
+    /// that fact owed: the branch is retired and the grant revoked by then,
+    /// so no pass visits the decision again.
+    Refused,
     /// The runtime's custody object or the composition is dropped: the
     /// runtime the branch ran in is gone, with the cleanup left to the next
     /// runtime's pass.
@@ -327,25 +349,21 @@ impl ApprovalGrants {
                 None => return Attempt::Done,
             },
             Err(refusal) => {
-                return by.left(
+                return by.refused_by_the_grant_owner(
                     decision,
-                    &refusal,
+                    refusal,
                     "the grant owner cannot say now whether the branch controller grant is \
                      revoked",
-                    "the next pass revokes it",
-                    may_clear(refusal),
                 );
             }
         };
         let issuer = match inner.grants.retained_grant(&reference) {
             Ok(retained) => retained.issuer,
             Err(refusal) => {
-                return by.left(
+                return by.refused_by_the_grant_owner(
                     decision,
-                    &refusal,
+                    refusal,
                     "the branch controller grant cannot be read now",
-                    "the next pass revokes it",
-                    may_clear(refusal),
                 );
             }
         };
@@ -358,12 +376,10 @@ impl ApprovalGrants {
         };
         match custody.revoke_controller(&inner.grants, &issuer, &reference) {
             Ok(()) => Attempt::Done,
-            Err(refusal) => by.left(
+            Err(refusal) => by.refused_by_the_grant_owner(
                 decision,
-                &refusal,
+                refusal,
                 "the branch controller grant cannot be revoked now",
-                "the next pass revokes it",
-                may_clear(refusal),
             ),
         }
     }
@@ -611,16 +627,21 @@ impl ApprovalGrants {
     /// cleanup is idempotent, so a pass that cleans the decision up first
     /// makes the next attempt answer done; the pass stays the backstop.
     ///
-    /// The attempts end without the cleanup in two cases, and the cleanup
-    /// is then the host's pass's, as before the watcher attempted again.
-    /// A step was refused with an answer that waiting does not change (the
-    /// grant owner refuses the revocation, or the read of the grant, for
-    /// another reason than the ones above, [`may_clear`]; the decision
-    /// cannot be read, or is not found, when its cleanup fact is settled).
-    /// Or the runtime's custody object, or this composition, is dropped:
-    /// that is how the end of the runtime the branch ran in is read, so a
-    /// runtime that is shut down while its custody object is still held is
-    /// attempted until that object goes.
+    /// The attempts end before the cleanup is complete in three cases.
+    /// The grant owner refuses the listing, the read of the grant or the
+    /// revocation with an answer that waiting does not change
+    /// ([`may_clear`]): the grant stays unrevoked, and the host's pass
+    /// finds it and attempts the cleanup, as before the watcher attempted
+    /// again. Or the decision cannot be read, or is not found, when its
+    /// cleanup fact is settled: by then the same attempt has retired the
+    /// branch and revoked the grant, so the sweep (which finds a decision
+    /// through an unrevoked controller grant or an open branch) visits it
+    /// no more, and only its cleanup fact stays owed, on a row that cannot
+    /// be read or is gone. Or the runtime's custody object, or this
+    /// composition, is dropped: that is how the end of the runtime the
+    /// branch ran in is read, so a runtime that is shut down while its
+    /// custody object is still held is attempted until that object goes,
+    /// and the next runtime's pass sweeps what is left.
     ///
     /// A step left undone is logged at warn by the first attempt and at
     /// debug by the later ones.
@@ -640,7 +661,7 @@ impl ApprovalGrants {
                 .await;
             let end = match attempt {
                 Attempt::Done => Some(WatchedCleanup::Done),
-                Attempt::Refused => Some(WatchedCleanup::LeftToThePass),
+                Attempt::Refused => Some(WatchedCleanup::Refused),
                 Attempt::NotNow if watcher.0.controller_custody.upgrade().is_none() => {
                     Some(WatchedCleanup::RuntimeEnded)
                 }

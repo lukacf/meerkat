@@ -4224,6 +4224,9 @@ const DENY_NAME_COMMS_TOOLS: [&str; 5] = [
     "send_response",
 ];
 const DENY_NAME_CATALOG_TOOLS: [&str; 2] = ["tool_catalog_load", "tool_catalog_search"];
+/// The handover tool, which every member has: a member's session can be
+/// compacted.
+const DENY_NAME_HANDOVER_TOOL: &str = meerkat_core::COMPACTION_HANDOVER_TOOL_NAME;
 
 /// A host's own tool named `ask_user`, as a host puts one among a member
 /// build's external tools.
@@ -4405,6 +4408,7 @@ fn deny_name_tools(built: &DenyNameBuilt, with_ask_user: bool) -> Vec<String> {
         .iter()
         .map(ToString::to_string)
         .collect();
+    tools.push(DENY_NAME_HANDOVER_TOOL.to_string());
     if !built.hosts_own_tool {
         tools.extend(DENY_NAME_CATALOG_TOOLS.iter().map(ToString::to_string));
     }

@@ -19,6 +19,19 @@
 //! input's completion bridge, a task the retirement does not wait for: the
 //! retirement returned with the answer claimed and unsent, and the sender
 //! was told nothing.
+//!
+//! The answer's send runs in work the runtime owns and is not cut at the
+//! bound of a pass, and the retirement waits for the session's sends in
+//! flight before it detaches the member. Two rows hold the claim for longer
+//! than that bound, at a retirement and at a plain cancel on a session that
+//! lives on. They pass with and without the uncut send: a blocked claiming
+//! thread cannot be cut by a pass's timer, so the cut itself shows only
+//! where the transport is parked (the runtime's rows). The retirement row
+//! holds the retirement's wait: with that wait taken out it fails, the
+//! retirement returns with the answer claimed and unsent and the sender is
+//! shown nothing. A last row lets three queued messages outlast the
+//! retirement's budget: the first retire answers that it is in progress,
+//! the second finishes, and no answer is lost.
 
 use super::*;
 
@@ -43,6 +56,10 @@ enum Retirement {
 type Left = (bool, bool, Result<(), String>, Vec<String>);
 
 async fn retirement_with_the_answer_held_between_claim_and_send(retirement: Retirement) -> Left {
+    retirement_with_the_answer_held_for(retirement, HELD).await
+}
+
+async fn retirement_with_the_answer_held_for(retirement: Retirement, held_for: Duration) -> Left {
     let trio = wired_trio().await;
     hold_the_receivers_run_starts(&trio).await;
     let sender_baseline = baseline_of(&trio, &trio.sid_sender).await;
@@ -84,7 +101,7 @@ async fn retirement_with_the_answer_held_between_claim_and_send(retirement: Reti
 
     // The answer stands claimed and unsent: does the retirement go on to its
     // end, past the removal of the receiver from the sender's trust?
-    let returned_while_held = tokio::time::timeout(HELD, &mut retiring).await;
+    let returned_while_held = tokio::time::timeout(held_for, &mut retiring).await;
     held.release();
     let (returned_while_held, retired) = match returned_while_held {
         Ok(retired) => (true, retired.expect("the retirement's task is not dropped")),
@@ -151,5 +168,192 @@ async fn a_respawn_does_not_take_the_wire_away_while_its_answer_is_claimed_and_u
         told_once_after_the_hold(),
         "(the respawn returned while the answer stood claimed and unsent, the answer still read \
          as owed once claimed, the respawn's answer, what the sender was shown about the message)"
+    );
+}
+
+/// How long a row holds a claimed answer to outlast the bound of a pass
+/// (5 seconds) while it stays under the bound of its transport.
+const HELD_PAST_THE_PASS_BOUND: Duration = Duration::from_millis(6_500);
+
+/// A RETIREMENT WHOSE CLAIMED ANSWER OUTLASTS THE BOUND OF A PASS. The same
+/// retirement, with the answer held between its claim and its send for
+/// longer than a pass waits.
+///
+/// - The send is not cut at the bound of the pass: once the hold is let go
+///   the sender's model is shown the one notice.
+/// - The retirement does not return while the answer stands claimed and
+///   unsent: it waits for the send in flight before it takes the wire away,
+///   so the sender still accepts the receiver's frame when the send ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retirement_waits_for_a_claimed_answer_whose_send_outlasts_the_bound_of_a_pass() {
+    let _serial = lock_real_comms_tests();
+    assert_eq!(
+        retirement_with_the_answer_held_for(Retirement::Retire, HELD_PAST_THE_PASS_BOUND).await,
+        told_once_after_the_hold(),
+        "(the retirement returned while the answer stood claimed and unsent, the answer still \
+         read as owed once claimed, the retirement's answer, what the sender was shown about \
+         the message)"
+    );
+}
+
+/// AN EXACT CANCEL ON A SESSION THAT LIVES ON, WITH ITS ANSWER HELD PAST THE
+/// BOUND OF A PASS. A plain message is queued at a peer whose run starts are
+/// held; the host cancels exactly that input, and nothing is retired. The
+/// answer is held between its claim and its send for longer than a pass
+/// waits.
+///
+/// - The cancel answers its caller, as settled.
+/// - The send is not cut at the bound of the pass: once the hold is let go
+///   the sender's model is shown the one notice, with the wire standing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exact_cancel_does_not_cut_a_claimed_answer_at_the_bound_of_a_pass() {
+    let _serial = lock_real_comms_tests();
+    let trio = wired_trio().await;
+    hold_the_receivers_run_starts(&trio).await;
+    let sender_baseline = baseline_of(&trio, &trio.sid_sender).await;
+    let envelope_id = sent_id(
+        send_to_the_receiver(&trio, Sent::Message)
+            .await
+            .expect("the receiver accepts the message"),
+    );
+    let corr_id = meerkat_core::PeerCorrelationId::from_uuid(envelope_id);
+    let sender = trio.sender_comms.public_key().to_peer_id();
+    let key = format!("peer-ingress:{sender}:{envelope_id}");
+    let input_id = tokio::time::timeout(STEP, async {
+        loop {
+            if let Ok(Some(stored)) =
+                <meerkat_runtime::MeerkatMachine as meerkat_runtime::SessionServiceRuntimeExt>::input_state_by_idempotency_key(
+                    &trio.service.runtime_adapter,
+                    &trio.sid_receiver,
+                    &key,
+                )
+                .await
+            {
+                break stored.state.input_id.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the receiver holds the message as an input");
+
+    let held = meerkat_runtime::handles::end_answer_claim_hold::hold(corr_id);
+    let cancelling = tokio::spawn({
+        let adapter = trio.service.runtime_adapter.clone();
+        let session_id = trio.sid_receiver.clone();
+        async move {
+            adapter
+                .cancel_input_if_present(&session_id, &input_id, "the row cancels the message")
+                .await
+                .map_err(|error| error.to_string())
+        }
+    });
+    tokio::time::timeout(STEP, held.reached())
+        .await
+        .expect("the cancel's end of the queued message has its answer claimed");
+    tokio::time::sleep(HELD_PAST_THE_PASS_BOUND).await;
+    held.release();
+    let cancelled = tokio::time::timeout(Duration::from_mins(1), cancelling)
+        .await
+        .expect("the cancel answers")
+        .expect("the cancel's task is not dropped");
+
+    let notice = message_notice();
+    let _ = the_sender_is_shown(&trio, sender_baseline, &notice).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let shown: Vec<String> = shown_since(&trio, &trio.sid_sender, sender_baseline)
+        .await
+        .into_iter()
+        .filter(|text| mentions_the_outcome(text))
+        .collect();
+    assert_eq!(
+        (cancelled, shown),
+        // The notice is its run's provider-visible prompt and that run's one
+        // runtime-authored append: the same text, each once.
+        (Ok(true), vec![notice.clone(), notice]),
+        "(the cancel's answer, what the sender was shown about the message)"
+    );
+}
+
+/// How long the row below holds each claimed answer: under the bound of a
+/// pass, and long enough that three in a row outlast a retirement's budget
+/// (10 seconds in this build).
+const HELD_UNDER_THE_PASS_BOUND: Duration = Duration::from_millis(4_500);
+
+/// A RETIREMENT THAT RUNS OUT OF ITS BUDGET OVER SEVERAL QUEUED MESSAGES.
+/// Three plain messages are queued at a peer whose run starts are held; the
+/// mob retires the peer, and each message's answer is held for a while
+/// between its claim and its send. The retirement cancels the queued inputs
+/// one after another and waits for each, so the three together outlast its
+/// budget.
+///
+/// - The first retire answers that the retirement is in progress. It has
+///   removed nothing: the wire stands.
+/// - The second retire finishes the retirement.
+/// - Nothing is lost: the sender's model is shown one notice for each of the
+///   three messages.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retirement_past_its_budget_over_several_queued_messages_loses_no_answer() {
+    let _serial = lock_real_comms_tests();
+    let trio = wired_trio().await;
+    hold_the_receivers_run_starts(&trio).await;
+    let sender_baseline = baseline_of(&trio, &trio.sid_sender).await;
+    let mut letting_go = Vec::new();
+    for _ in 0..3 {
+        let envelope_id = sent_id(
+            send_to_the_receiver(&trio, Sent::Message)
+                .await
+                .expect("the receiver accepts the message"),
+        );
+        let held = meerkat_runtime::handles::end_answer_claim_hold::hold(
+            meerkat_core::PeerCorrelationId::from_uuid(envelope_id),
+        );
+        letting_go.push(tokio::spawn(async move {
+            held.reached().await;
+            tokio::time::sleep(HELD_UNDER_THE_PASS_BOUND).await;
+            held.release();
+        }));
+    }
+
+    let first = trio
+        .handle
+        .retire(AgentIdentity::from(RECEIVER))
+        .await
+        .map_err(|error| error.to_string());
+    for held in letting_go {
+        tokio::time::timeout(Duration::from_mins(1), held)
+            .await
+            .expect("each claimed answer is let go")
+            .expect("the task that lets it go is not dropped");
+    }
+    let second = trio
+        .handle
+        .retire(AgentIdentity::from(RECEIVER))
+        .await
+        .map_err(|error| error.to_string());
+
+    let notice = message_notice();
+    let _ = the_sender_is_shown(&trio, sender_baseline, &notice).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let shown: Vec<String> = shown_since(&trio, &trio.sid_sender, sender_baseline)
+        .await
+        .into_iter()
+        .filter(|text| mentions_the_outcome(text))
+        .collect();
+    assert_eq!(
+        (
+            first
+                .as_ref()
+                .is_err_and(|error| error.contains("in progress")),
+            second,
+            shown.len(),
+            shown.iter().all(|text| *text == notice),
+        ),
+        // Each notice is its run's provider-visible prompt and that run's one
+        // runtime-authored append: the same text, twice for each message.
+        (true, Ok(()), 6, true),
+        "(the first retire answered that the retirement is in progress: {first:?}, the second \
+         retire's answer, how many texts about the three messages the sender was shown, each is \
+         the notice)"
     );
 }

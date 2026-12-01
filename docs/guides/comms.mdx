@@ -774,25 +774,44 @@ learned nothing about its input.
   A claimed answer's send is tried once, no timer sends what stays owed, and
   no store holds it.
 - The exact cancel of a queued input sends what the session owes before it
-  resolves the input's waiter, and answers its caller after that send. A
-  mob's retirement of a member cancels the member's queued inputs this way
-  before it removes the member from its peers' trust, so the answer for an
-  input that was queued at the member is handed to the transport while its
-  sender still accepts the member's frames. The observer of an input's own
-  end is a task nothing waits for, and it claims before it sends. Where it
-  is the first to claim and the wire to the sender is taken away before its
-  send, the claimed answer reaches nobody and is not sent again. Two ends
-  are still claimed by that observer first: an input that a run had only
-  staged when a retirement cancelled the run, and an input recalled just
-  before a retirement.
-- That pass is bounded at 5 seconds. An answer whose send is in flight when
-  the bound is reached is already claimed: it is not owed any more and its
-  send is not repeated. The send is cut where it stands, and the runtime
-  that owed the answer does not learn whether it reached the peer. An answer
-  the pass had not reached stays owed and is sent at the next end of the
-  same registration, if one comes. The wait for a change to the session that
-  is under way when the pass starts counts in the bound: a pass that waits
-  past it sends nothing and leaves everything owed as it was.
+  resolves the input's waiter, and a retire sends what it made owed before
+  it answers. Both send in work the runtime owns, and their sends are not
+  cut: a pass waits for its sends for 5 seconds and starts no further send
+  after that, so an answer it had not claimed stays owed, while a send it
+  has started stays with its transport until the transport answers. The
+  transport's own bound ends it: on the in-process lane and on a stream
+  after its write that is the configured acknowledgement timeout (30
+  seconds by default); a TCP connect to a host that does not answer is
+  bounded by the operating system. A retire answers only once no such send
+  of its session is in flight. The exact cancel answers its caller at the
+  bound of its pass; a caller that is about to take the wire away waits for
+  the session's sends in flight first
+  (`MeerkatMachine::wait_owed_peer_end_answer_sends`).
+- A mob's retirement of a member does that: it cancels the member's queued
+  inputs by the exact cancel of each, then waits until none of the session's
+  owed answers has its send in flight, and only then detaches the member and
+  removes it from its peers' trust, so an answer is handed to its transport
+  while its sender still accepts the member's frames. All of it counts
+  against the retirement's one budget (30 seconds): the cancels run one
+  after another, each can take up to the bound of its pass on a slow
+  transport, and a retirement that reaches its budget answers that it is in
+  progress and has removed nothing; the sends go on, and the next retire
+  finishes. The observer of an input's own end is a task nothing waits for,
+  and it claims before it sends. Where it is the first to claim and the wire
+  to the sender is taken away before its send, the claimed answer reaches
+  nobody and is not sent again. Two ends are still claimed by that observer
+  first: an input that a run had only staged when a retirement cancelled the
+  run, and an input recalled just before a retirement.
+- The pass of a stop, of an unregister, of a destroy and of the sweep of a
+  retired runtime is bounded at 5 seconds and ends its sends there. An
+  answer whose send is in flight when that bound is reached is already
+  claimed: it is not owed any more and its send is not repeated. The send is
+  cut where it stands, and the runtime that owed the answer does not learn
+  whether it reached the peer. An answer a pass had not reached stays owed
+  and is sent at the next end of the same registration, if one comes. The
+  wait for a change to the session that is under way when a pass starts
+  counts in its bound: a pass that waits past it sends nothing and leaves
+  everything owed as it was.
 - An input whose run failed and that went back to its lane has not ended,
   and the peer's record stands. Its delivery has no waiter left to observe a
   later end: when it ends while its session lives on, its answer is owed and

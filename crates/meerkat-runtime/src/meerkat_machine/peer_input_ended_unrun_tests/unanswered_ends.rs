@@ -389,25 +389,25 @@ impl meerkat_core::agent::CommsRuntime for StallingTransport {
     }
 }
 
-/// THE BOUNDED PASS. Two queued peer messages end without a run at a retire,
-/// and the transport of the runtime the session's drain serves does not
-/// return. The retire's pass takes one answer, claims it and awaits the
-/// transport; the bound fires and the retire returns.
+/// THE BOUND OF A RETIRE'S PASS. Two queued peer messages end without a run
+/// at a retire, and the transport of the runtime the session's drain serves
+/// does not return. The retire's pass takes one answer, claims it and hands
+/// it to the transport, in work the runtime owns.
 ///
-/// - The answer that was in flight is no longer owed: it was claimed before
-///   the transport was tried. Its send is cut at the bound, and no later
-///   pass sends it again, at this registration's next end or ever. Whether
-///   a cut send reached the peer this row cannot say: its stand-in's
-///   transport never returns, so nothing is recorded as sent. In production
-///   the awaited send of a reply returns at the hand-off, without waiting
-///   for the peer's acknowledgement (an in-process peer's queue admits the
-///   frame, or the frame is written to a socket), so a send cut there may
-///   already have left.
-/// - The answer the pass had not reached stays owed, in memory. No later
-///   attempt is scheduled for it. The destroy that follows is the next end
-///   of the same registration: its transport returns, and that answer is
-///   sent there, once. Had no further end come, it would have stayed unsent
-///   too.
+/// - The answer that is in flight is no longer owed: it was claimed before
+///   the transport was tried. Its send is not cut at the bound of the pass:
+///   it stays with its transport, and the retire does not answer while it
+///   is in flight, so a caller that takes the wire away after the retire
+///   does so after the send has ended. No later pass sends it again, at
+///   this registration's next end or ever. This row's stand-in transport
+///   never returns, where a real one ends at its own bound, so here the
+///   retire is still waiting when the row stops reading it and nothing is
+///   recorded as sent.
+/// - The pass starts no further send once its bound has passed, so the
+///   answer it had not reached stays owed, in memory. No later attempt is
+///   scheduled for it. The destroy that follows is the next end of the same
+///   registration: its transport returns, and that answer is sent there,
+///   once. Had no further end come, it would have stayed unsent too.
 #[tokio::test]
 async fn an_answer_in_flight_at_the_bound_is_no_longer_owed_and_one_not_reached_stays_owed() {
     let machine = Arc::new(MeerkatMachine::ephemeral());
@@ -437,24 +437,25 @@ async fn an_answer_in_flight_at_the_bound_is_no_longer_owed_and_one_not_reached_
     }
 
     let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
-    let retired = tokio::time::timeout(
-        BOUND,
+    // Longer than the bound of a pass (5 seconds): the pass has gone on by
+    // then, and the retire waits for the send that is in flight.
+    let retire_answered = tokio::time::timeout(
+        Duration::from_millis(6_500),
         crate::traits::RuntimeControlPlane::retire(machine.as_ref(), &runtime_id),
     )
     .await
-    .expect("the retire returns at the bound of its pass")
-    .map(|report| report.inputs_abandoned)
-    .map_err(|error| error.to_string());
+    .is_ok();
     // Which of the two the pass took first is the machine's own order.
     let still_owed: Vec<PeerCorrelationId> = interactions
         .into_iter()
         .filter(|interaction| handle.end_answer_owed(*interaction).is_some())
         .collect();
     assert_eq!(
-        (retired, runtime.sent(), still_owed.len()),
-        (Ok(2), Vec::new(), 1),
-        "at the retire whose transport stalled: (inputs it abandoned, answers sent, answers \
-         still owed): one was claimed and is in flight, the other was not reached"
+        (retire_answered, runtime.sent(), still_owed.len()),
+        (false, Vec::new(), 1),
+        "at the retire whose transport stalled: (the retire answered while its claimed send was \
+         in flight, answers sent, answers still owed): one was claimed and is in flight, the \
+         other was not reached"
     );
     let not_reached = still_owed[0];
     assert_eq!(

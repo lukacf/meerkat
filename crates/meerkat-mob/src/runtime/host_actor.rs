@@ -10134,6 +10134,9 @@ impl MobHostActor {
                 .await;
             return;
         }
+        // The row is in the member's trust store: a connection the acceptor
+        // kept open for this peer's envelope can be answered now.
+        self.registry.trust_rows_changed();
         self.send_reply(
             candidate,
             HostBridgeReply::completed(BridgeReply::Ack(BridgeAck { ok: true })),
@@ -10637,7 +10640,16 @@ impl MobHostActor {
     /// materialize transition/recovery witness (DEC-P3H-7). Idempotent for
     /// the SAME pubkey under the same owner: a stale entry (dead inbox from
     /// a previous incarnation) is replaced, because the member keypair is
-    /// durable while the inbox is per-runtime.
+    /// durable while the inbox is per-runtime. The registry inserts or
+    /// replaces in one step, so the key never resolves to nothing between
+    /// the two.
+    ///
+    /// A runtime built just now holds the supervisor's trust row only: the
+    /// rows of the member's wired peers arrive later, in the controller's
+    /// route installs. The registration therefore opens the acceptor's
+    /// rows-owed span, in which a wired peer's envelope waits for its row
+    /// instead of being refused
+    /// (`HostAcceptorIdentityRegistry::register_identity_owing_rows`).
     fn register_member_identity(
         &self,
         member: &crate::runtime::host_materialize::LiveMemberRuntime,
@@ -10650,30 +10662,14 @@ impl MobHostActor {
             .router()
             .inbox_sender()
             .clone();
-        match self.registry.register_identity(
-            &self.registry_owner,
-            pubkey,
-            Arc::clone(&member.ack_keypair),
-            inbox_sender.clone(),
-        ) {
-            Ok(()) => Ok(()),
-            Err(meerkat_comms::HostAcceptorError::IdentityAlreadyRegistered { .. }) => {
-                // Stale entry from a previous incarnation (dead inbox); the
-                // member keypair is durable while the inbox is per-runtime —
-                // replace under the same owner.
-                self.registry
-                    .remove_identity(&self.registry_owner, &pubkey)?;
-                self.registry
-                    .register_identity(
-                        &self.registry_owner,
-                        pubkey,
-                        Arc::clone(&member.ack_keypair),
-                        inbox_sender,
-                    )
-                    .map_err(MobHostActorError::from)
-            }
-            Err(error) => Err(error.into()),
-        }
+        self.registry
+            .register_identity_owing_rows(
+                &self.registry_owner,
+                pubkey,
+                Arc::clone(&member.ack_keypair),
+                inbox_sender,
+            )
+            .map_err(MobHostActorError::from)
     }
 
     /// Remove a member identity from the acceptor demux, gated by a release

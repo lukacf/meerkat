@@ -1126,6 +1126,17 @@ impl InboxSender {
         Arc::ptr_eq(&self.notify, &other.notify)
     }
 
+    /// Whether this inbox's trust store holds a row for `sender` now: the
+    /// store its admission reads. A reading for the host acceptor, which
+    /// keeps a connection open while such a row is still owed; admission
+    /// itself still decides what is taken.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn trusts_sender(&self, sender: &crate::identity::PubKey) -> bool {
+        self.classification_context
+            .as_ref()
+            .is_some_and(|context| context.trusted_peers.read().contains(&sender.to_peer_id()))
+    }
+
     /// Record that this inbox left the in-process registry through its own
     /// runtime: the runtime released its route, was dropped, or a successor
     /// replaced it. Set by the registry under its write lock, on exactly

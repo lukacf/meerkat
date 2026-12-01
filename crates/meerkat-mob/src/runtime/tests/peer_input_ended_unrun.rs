@@ -745,3 +745,7 @@ mod respawn;
 /// Held work with a message behind it, an ordinary interrupt, and a
 /// replacement of the sender.
 mod held_work_and_replaced_sender;
+
+/// A retirement does not take the wire away while the answer it made owed is
+/// claimed and unsent.
+mod answer_before_the_wire_goes;

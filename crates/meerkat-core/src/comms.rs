@@ -2609,6 +2609,41 @@ pub enum SendError {
         in_reply_to: crate::interaction::InteractionId,
         addressee: PeerId,
     },
+    /// The message is larger than the transport to the peer carries in one
+    /// frame. It is judged before any transport: nothing reached the peer,
+    /// no delivery is pending, and the same message is refused again. A
+    /// smaller message can be sent, or the same content in parts.
+    #[error(
+        "message too large: {actual_bytes} bytes on the wire, the transport to this peer carries at most {limit_bytes}; nothing was sent"
+    )]
+    MessageTooLarge {
+        /// The most bytes one message takes on the transport to this peer.
+        limit_bytes: u64,
+        /// The bytes this message takes on that transport.
+        actual_bytes: u64,
+        /// The largest attachment the message carries inline, if it has one.
+        largest_attachment: Option<InlineAttachmentSize>,
+    },
+}
+
+/// The size of an attachment a message carries inline: what the sender named
+/// its media type, and the bytes of its encoded form. It says nothing of what
+/// the attachment holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InlineAttachmentSize {
+    pub media_type: String,
+    pub bytes: u64,
+}
+
+impl InlineAttachmentSize {
+    /// The size `bytes` of an inline attachment the sender named `media_type`.
+    pub fn new(media_type: impl Into<String>, bytes: u64) -> Self {
+        Self {
+            media_type: media_type.into(),
+            bytes,
+        }
+    }
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -2663,10 +2698,8 @@ mod marks;
 pub use marks::PeerMessageMarks;
 mod marks_delivery;
 pub use marks_delivery::{MarkedSendReceipt, PeerMessageMarksDelivery};
-// The word a receiver uses for a member it took is exported with its first
-// use from another crate, the acknowledgement that names it.
-#[allow(dead_code)]
 mod message_member;
+pub use message_member::PeerMessageMember;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

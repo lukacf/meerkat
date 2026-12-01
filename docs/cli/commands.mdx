@@ -203,6 +203,57 @@ Provider-native capabilities and image generation also have separate controls;
 the preset does not globally deny their use.
 </Warning>
 
+### Scheduled deliveries
+
+A realm's schedules are delivered by a schedule host. An `rkat run` whose mob
+tools are on (`--tools full`, or `tools.mob_enabled` in the realm's config)
+starts one for the realm, for as long as the command runs. A run without the
+mob tools and `rkat resume` start none: a schedule that falls due while only
+such a command runs is not delivered by it. The servers (`rkat-rpc`,
+`rkat-rest`, `rkat-mcp`) host schedules for as long as they run.
+
+While such a run's schedule host is up, a fire for a session target
+(`exact_session`, `resumable_session`) is delivered:
+
+- into the run's own session, when that session is the target: the run's live
+  session takes the scheduled input, and no second live copy of it is built;
+- into any other stored session of the realm, by making it live in this
+  process. The session is composed as `rkat resume <id>` composes it with no
+  flag: its stored tool flags, the realm's MCP servers and mob tools, its
+  bindings. Nothing is added to the session but the scheduled input. As with
+  `rkat resume` without `--wait-for-mcp`, the scheduled turn can start before
+  the realm's MCP servers have connected. The session stays
+  live until the process ends, and a later fire for it is delivered into it.
+
+Before the host loads or builds anything for a stored session, it takes the
+realm's hosting claim for it: an OS lock per session, held by the process
+that serves the session. SQLite and JSONL realms have these claims; a memory
+realm cannot be opened by another process. So:
+
+- a session that another process serves (or another runtime of this process)
+  is never made live a second time. The fire fails with the occurrence's
+  failure class `target_materialization_failed` and a detail that says another
+  runtime owner on the realm serves the session;
+- on a store whose locks cannot be trusted (its filesystem's), the host cannot
+  tell who serves a session, so it never builds one for a fire: the fire fails
+  the same way and says so.
+
+Other fires that are not delivered:
+
+- a stored session that is not resumed fails the fire with
+  `target_materialization_failed` and the reason in its detail: a help session
+  (its tools exist only in the live session that ended), or a record the
+  session service refuses to build from;
+- a store that does not answer the load of the stored record is "not now",
+  not a failure: the occurrence stays owed, and the driver drives it again
+  once its claim on it has lapsed (60 seconds). What happens then follows the
+  schedule's misfire policy: under `skip`, whose grace is 30 seconds, the late
+  occurrence is marked misfired; with a catch-up window that covers the wait
+  it is delivered;
+- in a governed realm the schedule host refuses the fire before any session is
+  made live (`schedule_mandate_unavailable`), as it does for a session a
+  schedule would create.
+
 ### Provider and structured output controls
 
 Use `--param` for common tuning and `--params-json` as the escape hatch:

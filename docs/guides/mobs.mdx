@@ -1114,7 +1114,13 @@ Since 0.9.4 a hook that refuses a restored member's registration
 (`select_destination`, `select_agent_mandate`, `prepare_member_surface` or
 `verify_member_surface`) gets the same cleanup as a refusal for a new member:
 the restore removes that registration exactly (recorded in the session's
-history; inputs it still held end `Stopped`) and releases its owner context.
+history) and releases its owner context. Since 0.9.5 that removal keeps the
+inputs the registration recovered from the store as the store holds them,
+queued for the next start: the refusal ends nothing a later start would run.
+What still ends `Stopped`: an input admitted while the registration stood;
+the inputs bound to a run the registration marked resumable whose stop was
+asked; and, once the registration had served live work (an admission, a
+deduplicated resubmission or a recycle), every input it still held.
 The member stays Broken with `MobError::MemberRegistrationRefused`, shown as
 `registration_refusal` in its status, until an explicit repair, and
 `ensure_member_live` returns that refusal without asking the hook again. The

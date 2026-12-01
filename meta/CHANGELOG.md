@@ -207,6 +207,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   TypeScript SDK types are as they were. Shown by tests of the runtime, one
   of them over a real Core mob (a pass that declares its identity while the
   earlier warm's wake is still in flight); no gateway and no SDK was run.
+- The identity bootstrap status reads an identity `active` once Core seats
+  its member in a step of its own. A roster pass settles an identity Core
+  holds no member of (it awaits its host's preparation, its held creation
+  or its seat) as `broken` with that cause; that is unchanged. But when the
+  wait ended (the host settled the preparation, Core made the seat it owed)
+  nothing told the bootstrap status: the entry stayed `broken`, and the
+  bootstrap not ready, until the next roster pass or an explicit
+  materialization, although Core held the member seated. A message sent to
+  the identity did not change it either.
+
+  Now the lifecycle projection, which reads Core's member lifecycle journal
+  for `after_create` and the retirement side effects, also raises the entry
+  at a seat of the identity that the journal still holds current: `broken`
+  or `dormant` becomes `active` and the cause is cleared, on a host with or
+  without a customizer. Only a seat Core journaled after the pass's own
+  reads raises: an earlier one told the pass nothing new, and does not undo
+  what the pass settled for a wake it met refused. A seat raises nothing
+  where Core holds the member Broken or refused the identity's declaration
+  for good, or where Core's entry of the identity cannot be read. An entry
+  that reads `warming` stays with the materialization that is running.
+
+  A roster pass also reads Core's entry once more, after it published its
+  snapshot, for each identity it settled `broken` because Core held no
+  member of it: a seat Core made between the pass's read and its
+  publication is then seen.
+
+  Limits. Where the lifecycle projection is off (`/healthz` says so) no
+  seat raises anything, and the entry reads `active` at the next roster
+  pass, as before. Core's entry is the state
+  Core last published, which can trail its journal by the step it is
+  committing: a pass whose second read falls inside that one step, after
+  the projection already ran the seat, leaves the entry `broken` until the
+  next roster pass (a host's roster refresh, `meta/reconcile_identity`, or
+  a restart). The second read is made only for an identity Core held no
+  member of; an identity whose wake the pass met refused is not read again.
+
+  No field, state name or wire shape changes. Shown by tests: over a real
+  Core mob, a created agent whose preparation its host settles reads
+  `active` with no further pass and no message to it; the seat Core owed,
+  the pass that crosses a seat, and the two cases that must not raise, on
+  the runtime with a Core double. No gateway and no SDK was run.
 - Identity calls (`meta/identity/*`, and an agent's identity tools) no
   longer treat the members of a mob the host loaded a moment ago as private
   to a person until the host has read who they are private to. The host

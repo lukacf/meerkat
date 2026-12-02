@@ -1,0 +1,1729 @@
+//! Wrapper forwarding gate.
+//!
+//! A trait gains a PROVIDED method, and a production wrapper of that trait
+//! compiles unchanged: it keeps the trait's default (a typed refusal, a
+//! constant, an empty answer) where the service it wraps has a real one. The
+//! compiler cannot see it, and the caller gets the default.
+//!
+//! This gate reads the declaration file `ci/trait-wrapper-forwarding.toml`
+//! and the source, and fails closed on these things:
+//!
+//! - a declared trait that parses to fewer methods than its declared
+//!   minimum (the read is stale, and the gate would pass on nothing);
+//! - a production impl of a declared trait that the file does not declare,
+//!   as a `wrapper`, as a `base` with the reason it wraps nothing, or as
+//!   `unused` with its reason, and a declared impl the source no longer has;
+//! - a wrapper impl that does not define a method of its trait, unless the
+//!   method is listed under the impl's `keeps_default` with a reason;
+//! - a `keeps_default` line that outlived its cause: the impl defines the
+//!   method now, or the trait no longer has it;
+//! - a type declared `unused` that production code of its crate names
+//!   outside its own definition and impls.
+//!
+//! The three roles. A `wrapper` holds another implementor of the trait and
+//! must name every method. A `base` answers for itself; its methods are not
+//! checked. An `unused` type holds another implementor, but no production
+//! code constructs it (its crate's tests do): its methods are not checked
+//! either, and the gate reads its crate to hold the claim, so the day a
+//! shipped path names the type the gate fails and the type becomes a
+//! wrapper. Every run prints each `unused` type with its reason.
+//!
+//! A `keeps_default` line may carry a `note`: what a first read of the
+//! method's callers found, kept for whoever judges the line. The gate
+//! decides nothing from it.
+//!
+//! The gate checks that a method is NAMED in the wrapper's impl block. A
+//! method the wrapper answers with a body of its own passes: whether that
+//! body is right is a reader's judgment, not a parse's.
+//!
+//! What counts as production follows `storage_ambient_gate`: files under
+//! `tests`, `examples`, `benches`, `generated` and `target` directories and
+//! files named `tests.rs` or `*_tests.rs` are not read; items under
+//! `#[cfg(test)]` or `#[cfg(all(test, ...))]` are stripped. A module file
+//! is test-only when EVERY `mod` declaration that reaches it is: the gate
+//! reads the files of the directories above it (and every file under the
+//! scan roots that holds a `#[path]` attribute), resolves each declaration
+//! to the file it names (inline modules add their directories, `#[path]`
+//! is followed), and takes the file for production as soon as one
+//! declaration compiles outside tests, or when it finds none. A declaration
+//! in a file that is itself test-only counts as test-only. An item under
+//! `#[cfg(any(test, ...))]` also compiles outside tests and is read. A
+//! trait method under a test-only attribute is never required.
+//!
+//! An impl is found wherever an item can stand: at the top of a file, in an
+//! inline module, in a function body or a block.
+//!
+//! A feature-gated trait method is required like any other. Where the
+//! wrapper's crate can build without the feature, the forward carries the
+//! same attribute, or the method is listed with that reason.
+//!
+//! Limits, stated (the run prints them too):
+//!
+//! - Macros. A macro body under the scan roots that spells `impl ... <a
+//!   declared trait> ... for` fails the gate, since the impl in it cannot
+//!   be read. An impl a macro produces without spelling the trait (the
+//!   trait passed in as a parameter), and an impl produced by a call of a
+//!   macro defined outside the scan roots, are not seen. Methods a macro
+//!   call inside an impl block would define are not seen and count as
+//!   missing.
+//! - Renamed imports. The trait of an impl is matched by the last segment
+//!   of its path as written: `use path::Trait as Other; impl Other for T`
+//!   is not matched.
+//! - An inline module that carries a `#[path]` attribute of its own is
+//!   resolved as if it had none.
+//! - Module declarations the walk does not see. Three forms of a `mod`
+//!   declaration are not taken for what they are: one that stands inside a
+//!   macro call; one in a crate root that is not named `lib.rs`, `main.rs`
+//!   or `mod.rs` (a file under `src/bin`, a manifest `path`), which is
+//!   resolved as an ordinary module file, one directory too low; and one
+//!   with `#[path]` in a production file outside the scan roots. Each
+//!   matters only where another declaration of the same file IS seen and
+//!   gates it for tests: the file is then taken for test-only although the
+//!   unseen declaration compiles it for production. A file with no seen
+//!   declaration is production.
+//! - The `unused` hold reads the type's own crate and does not look at the
+//!   type's visibility: a public type that another crate constructs is not
+//!   caught.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use quote::ToTokens;
+use serde::Deserialize;
+use syn::visit::Visit;
+
+use crate::storage_ambient_gate::{attr_requires_test, strip_test_only_items, walk_rs_files};
+
+/// The declaration file, relative to the repository root.
+pub const DECLARATION_FILE: &str = "ci/trait-wrapper-forwarding.toml";
+
+/// The reason of a `keeps_default` line nobody has judged yet: the method
+/// was already kept at its default when the gate landed. The clean line
+/// counts these, so the debt is printed on every run.
+pub const INHERITED_REASON: &str = "inherited at the gate's landing, not yet judged";
+
+/// What this read does not see, printed at the head of every run.
+pub const LIMITS_LINE: &str = "wrapper-forwarding gate: not seen by this read: an impl a macro \
+     produces without spelling the trait, or by a call of a macro defined outside the scan roots; \
+     an impl through a renamed import of a declared trait; a `mod` declaration inside a macro \
+     call, in a crate root not named lib.rs, main.rs or mod.rs, or with `#[path]` in a file \
+     outside the scan roots (a file such a declaration compiles for production is taken for \
+     test-only when a seen declaration gates it for tests); a type declared unused that \
+     another crate constructs (the hold reads its own crate, not its visibility)";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declaration {
+    /// Directories, relative to the repository root, whose Rust files are
+    /// read for impls of the declared traits.
+    scan_roots: Vec<String>,
+    #[serde(rename = "trait", default)]
+    traits: Vec<TraitDeclaration>,
+    #[serde(rename = "impl", default)]
+    impls: Vec<ImplDeclaration>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TraitDeclaration {
+    name: String,
+    /// The file that defines the trait, relative to the repository root.
+    file: String,
+    /// A read that finds fewer methods than this is stale, not lucky.
+    min_methods: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImplDeclaration {
+    #[serde(rename = "trait")]
+    trait_name: String,
+    /// The impl's self type as written, without whitespace.
+    target: String,
+    file: String,
+    role: Role,
+    /// Required for a base and for an unused type: why it is not a wrapper.
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    keeps_default: Vec<KeepsDefault>,
+}
+
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    /// Holds another implementor of the trait: must name every method.
+    Wrapper,
+    /// Answers for itself: its methods are not checked.
+    Base,
+    /// Holds another implementor, and no production code constructs it:
+    /// its methods are not checked, and the gate reads its crate for a
+    /// production mention of the type.
+    Unused,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeepsDefault {
+    method: String,
+    reason: String,
+    /// What a first read of the method's callers found, kept for the reader
+    /// who judges the line. It decides nothing here.
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// What one run found, and the lines it prints when it found nothing.
+#[derive(Debug)]
+pub struct WrapperForwardingReport {
+    pub findings: Vec<String>,
+    pub traits: usize,
+    pub wrapper_impls: usize,
+    pub base_impls: usize,
+    pub unused_impls: usize,
+    pub keeps_default_lines: usize,
+    pub inherited_lines: usize,
+    /// One line per type declared `unused`, with its reason.
+    pub unused_types: Vec<String>,
+}
+
+impl WrapperForwardingReport {
+    pub fn clean_line(&self) -> String {
+        format!(
+            "wrapper-forwarding gate clean: {} trait(s), {} wrapper impl(s) naming every method, \
+             {} base impl(s), {} impl(s) of a type no production code constructs; \
+             {} keeps-default line(s), {} of them inherited and not yet judged",
+            self.traits,
+            self.wrapper_impls,
+            self.base_impls,
+            self.unused_impls,
+            self.keeps_default_lines,
+            self.inherited_lines,
+        )
+    }
+}
+
+pub fn run_wrapper_forwarding_gate() -> Result<()> {
+    let root = crate::public_contracts::repo_root()?;
+    println!("{LIMITS_LINE}");
+    let report = check_wrapper_forwarding(&root)?;
+    for line in &report.unused_types {
+        println!("{line}");
+    }
+    if report.findings.is_empty() {
+        println!("{}", report.clean_line());
+        return Ok(());
+    }
+    for finding in &report.findings {
+        eprintln!("{finding}");
+    }
+    eprintln!(
+        "a wrapper that omits a provided method answers the trait's default instead of the \
+         implementor it wraps: forward the method, or list it under keeps_default in \
+         {DECLARATION_FILE} with the reason"
+    );
+    bail!(
+        "wrapper-forwarding gate failed: {} finding(s)",
+        report.findings.len()
+    );
+}
+
+/// Reads the repository's declaration file and checks the tree against it.
+pub fn check_wrapper_forwarding(root: &Path) -> Result<WrapperForwardingReport> {
+    let path = root.join(DECLARATION_FILE);
+    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let declaration: Declaration =
+        toml::from_str(&text).with_context(|| format!("parse {DECLARATION_FILE}"))?;
+    check_declaration(root, &declaration)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MethodFacts {
+    provided: bool,
+    test_only: bool,
+}
+
+type TraitMethods = BTreeMap<String, MethodFacts>;
+
+#[derive(Debug)]
+struct FoundImpl {
+    trait_name: String,
+    target: String,
+    file: String,
+    line: usize,
+    methods: BTreeSet<String>,
+}
+
+fn check_declaration(root: &Path, declaration: &Declaration) -> Result<WrapperForwardingReport> {
+    let mut findings = Vec::new();
+    declaration_findings(declaration, &mut findings);
+
+    let mut traits: BTreeMap<&str, TraitMethods> = BTreeMap::new();
+    for entry in &declaration.traits {
+        if let Some(methods) = read_trait(root, entry, &mut findings)? {
+            traits.insert(entry.name.as_str(), methods);
+        }
+    }
+
+    let trait_names: BTreeSet<&str> = declaration
+        .traits
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    let found = scan_impls(root, &declaration.scan_roots, &trait_names, &mut findings)?;
+
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    let mut wrapper_impls = 0;
+    let mut base_impls = 0;
+    let mut unused_impls = 0;
+    for found_impl in &found {
+        let declared = declaration.impls.iter().enumerate().find(|(_, entry)| {
+            entry.trait_name == found_impl.trait_name
+                && entry.target == found_impl.target
+                && entry.file == found_impl.file
+        });
+        let Some((index, entry)) = declared else {
+            findings.push(format!(
+                "{}:{}: `impl {} for {}` is not declared in {DECLARATION_FILE}: add it with \
+                 role = \"wrapper\", with role = \"base\" and the reason it wraps no other \
+                 implementor, or with role = \"unused\" and the reason no production code \
+                 constructs it",
+                found_impl.file, found_impl.line, found_impl.trait_name, found_impl.target,
+            ));
+            continue;
+        };
+        seen.insert(index);
+        match entry.role {
+            Role::Base => base_impls += 1,
+            Role::Unused => unused_impls += 1,
+            Role::Wrapper => {
+                wrapper_impls += 1;
+                if let Some(methods) = traits.get(found_impl.trait_name.as_str()) {
+                    wrapper_findings(found_impl, entry, methods, &mut findings);
+                }
+            }
+        }
+    }
+    for (index, entry) in declaration.impls.iter().enumerate() {
+        if !seen.contains(&index) {
+            findings.push(format!(
+                "{DECLARATION_FILE}: declared `impl {} for {}` was not found in {}: remove the \
+                 entry, or correct its target or file",
+                entry.trait_name, entry.target, entry.file,
+            ));
+        }
+        if let Some(methods) = traits.get(entry.trait_name.as_str()) {
+            for line in &entry.keeps_default {
+                match methods.get(&line.method) {
+                    None => findings.push(format!(
+                        "{DECLARATION_FILE}: keeps_default line `{}` of `impl {} for {}` names a \
+                         method the trait does not have: remove the line",
+                        line.method, entry.trait_name, entry.target,
+                    )),
+                    Some(facts) if facts.test_only => findings.push(format!(
+                        "{DECLARATION_FILE}: keeps_default line `{}` of `impl {} for {}` names a \
+                         test-only method, which is never required: remove the line",
+                        line.method, entry.trait_name, entry.target,
+                    )),
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    let unused_types = unused_type_lines(root, declaration, &mut findings)?;
+
+    findings.sort();
+    findings.dedup();
+    let keeps_default_lines = declaration
+        .impls
+        .iter()
+        .map(|entry| entry.keeps_default.len())
+        .sum();
+    let inherited_lines = declaration
+        .impls
+        .iter()
+        .flat_map(|entry| &entry.keeps_default)
+        .filter(|line| line.reason == INHERITED_REASON)
+        .count();
+    Ok(WrapperForwardingReport {
+        findings,
+        traits: traits.len(),
+        wrapper_impls,
+        base_impls,
+        unused_impls,
+        keeps_default_lines,
+        inherited_lines,
+        unused_types,
+    })
+}
+
+/// What the declaration file says wrongly about itself, before any source
+/// is read.
+fn declaration_findings(declaration: &Declaration, findings: &mut Vec<String>) {
+    if declaration.scan_roots.is_empty() {
+        findings.push(format!("{DECLARATION_FILE}: scan_roots is empty"));
+    }
+    let mut trait_names = BTreeSet::new();
+    for entry in &declaration.traits {
+        if !trait_names.insert(entry.name.as_str()) {
+            findings.push(format!(
+                "{DECLARATION_FILE}: trait `{}` is declared more than once",
+                entry.name
+            ));
+        }
+    }
+    let mut impl_keys = BTreeSet::new();
+    let mut unused_reasons: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    for entry in &declaration.impls {
+        let name = format!("`impl {} for {}`", entry.trait_name, entry.target);
+        if !trait_names.contains(entry.trait_name.as_str()) {
+            findings.push(format!(
+                "{DECLARATION_FILE}: {name} names a trait the file does not declare"
+            ));
+        }
+        if !impl_keys.insert((&entry.trait_name, &entry.target, &entry.file)) {
+            findings.push(format!(
+                "{DECLARATION_FILE}: {name} in {} is declared more than once",
+                entry.file
+            ));
+        }
+        let reason = entry
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty());
+        match entry.role {
+            Role::Wrapper => {}
+            Role::Base | Role::Unused => {
+                let role = if entry.role == Role::Base {
+                    "base"
+                } else {
+                    "unused"
+                };
+                if reason.is_none() {
+                    findings.push(format!(
+                        "{DECLARATION_FILE}: {role} {name} needs the reason it is not a wrapper"
+                    ));
+                }
+                if !entry.keeps_default.is_empty() {
+                    findings.push(format!(
+                        "{DECLARATION_FILE}: {role} {name} carries keeps_default lines; its \
+                         methods are not checked"
+                    ));
+                }
+            }
+        }
+        if entry.role == Role::Unused
+            && let Some(reason) = reason
+        {
+            // One type, one reason: the run prints it once.
+            let known = unused_reasons
+                .entry((entry.target.as_str(), entry.file.as_str()))
+                .or_insert(reason);
+            if *known != reason {
+                findings.push(format!(
+                    "{DECLARATION_FILE}: unused type {} in {} is given two different reasons",
+                    entry.target, entry.file
+                ));
+            }
+        }
+        let mut methods = BTreeSet::new();
+        for line in &entry.keeps_default {
+            if line.reason.trim().is_empty() {
+                findings.push(format!(
+                    "{DECLARATION_FILE}: keeps_default line `{}` of {name} has no reason",
+                    line.method
+                ));
+            }
+            if line
+                .note
+                .as_deref()
+                .is_some_and(|note| note.trim().is_empty())
+            {
+                findings.push(format!(
+                    "{DECLARATION_FILE}: keeps_default line `{}` of {name} has an empty note",
+                    line.method
+                ));
+            }
+            if !methods.insert(line.method.as_str()) {
+                findings.push(format!(
+                    "{DECLARATION_FILE}: keeps_default line `{}` of {name} is written more than once",
+                    line.method
+                ));
+            }
+        }
+    }
+}
+
+fn wrapper_findings(
+    found_impl: &FoundImpl,
+    entry: &ImplDeclaration,
+    methods: &TraitMethods,
+    findings: &mut Vec<String>,
+) {
+    for (method, facts) in methods {
+        if facts.test_only {
+            continue;
+        }
+        let defined = found_impl.methods.contains(method);
+        let listed = entry
+            .keeps_default
+            .iter()
+            .any(|line| &line.method == method);
+        match (defined, listed) {
+            (true, true) => findings.push(format!(
+                "{DECLARATION_FILE}: keeps_default line `{method}` of `impl {} for {}` is stale: \
+                 the impl in {} defines the method; remove the line",
+                found_impl.trait_name, found_impl.target, found_impl.file,
+            )),
+            (false, false) => findings.push(format!(
+                "{}:{}: wrapper `impl {} for {}` does not define `{method}` ({}): forward it, or \
+                 list it under keeps_default in {DECLARATION_FILE} with the reason",
+                found_impl.file,
+                found_impl.line,
+                found_impl.trait_name,
+                found_impl.target,
+                if facts.provided {
+                    "a provided method: the trait's default answers"
+                } else {
+                    "a required method"
+                },
+            )),
+            _ => {}
+        }
+    }
+}
+
+/// Parses the declared trait. `None` when a finding already says why it
+/// could not be read.
+fn read_trait(
+    root: &Path,
+    entry: &TraitDeclaration,
+    findings: &mut Vec<String>,
+) -> Result<Option<TraitMethods>> {
+    let path = root.join(&entry.file);
+    if !path.is_file() {
+        findings.push(format!(
+            "{DECLARATION_FILE}: trait `{}` names the file {}, which does not exist",
+            entry.name, entry.file
+        ));
+        return Ok(None);
+    }
+    let source = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let mut parsed = syn::parse_file(&source)
+        .with_context(|| format!("wrapper-forwarding gate cannot parse {}", entry.file))?;
+    strip_test_only_items(&mut parsed.items);
+    let mut matches = Vec::new();
+    collect_traits(&parsed.items, &entry.name, &mut matches);
+    let [item_trait] = matches.as_slice() else {
+        findings.push(format!(
+            "{}:1: expected exactly one `trait {}`, found {}",
+            entry.file,
+            entry.name,
+            matches.len()
+        ));
+        return Ok(None);
+    };
+    let mut methods = TraitMethods::new();
+    for item in &item_trait.items {
+        if let syn::TraitItem::Fn(method) = item {
+            methods.insert(
+                method.sig.ident.to_string(),
+                MethodFacts {
+                    provided: method.default.is_some(),
+                    test_only: method.attrs.iter().any(attr_requires_test),
+                },
+            );
+        }
+    }
+    if methods.len() < entry.min_methods {
+        findings.push(format!(
+            "{}:{}: read only {} method(s) of `trait {}`, fewer than the declared minimum {}: \
+             the read is stale and the gate would pass on nothing",
+            entry.file,
+            item_trait.trait_token.span.start().line,
+            methods.len(),
+            entry.name,
+            entry.min_methods,
+        ));
+        return Ok(None);
+    }
+    Ok(Some(methods))
+}
+
+fn collect_traits<'a>(items: &'a [syn::Item], name: &str, output: &mut Vec<&'a syn::ItemTrait>) {
+    for item in items {
+        match item {
+            syn::Item::Trait(item_trait) if item_trait.ident == name => output.push(item_trait),
+            syn::Item::Mod(module) => {
+                if let Some((_, nested)) = &module.content {
+                    collect_traits(nested, name, output);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The production Rust files under one directory, sorted.
+fn production_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    walk_rs_files(dir, &mut |path| {
+        files.push(path.to_path_buf());
+        Ok(())
+    })?;
+    files.sort();
+    Ok(files)
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Every production impl of a declared trait under the scan roots.
+fn scan_impls(
+    root: &Path,
+    scan_roots: &[String],
+    trait_names: &BTreeSet<&str>,
+    findings: &mut Vec<String>,
+) -> Result<Vec<FoundImpl>> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for scan_root in scan_roots {
+        let dir = root.join(scan_root);
+        if !dir.is_dir() {
+            findings.push(format!(
+                "{DECLARATION_FILE}: scan root {scan_root} is not a directory"
+            ));
+            continue;
+        }
+        files.extend(production_files(&dir)?);
+    }
+    files.sort();
+    files.dedup();
+
+    // First pass, text only: the files that can hold an impl of a declared
+    // trait, and the files whose `#[path]` attributes can declare a module
+    // file from anywhere.
+    let mut modules = ModuleTree::default();
+    let mut relevant = Vec::new();
+    for path in &files {
+        let source =
+            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        if source.contains("#[path") {
+            modules.path_attr_files.push(path.clone());
+        }
+        // A file that never spells a declared trait's name holds no impl of
+        // one and no macro body naming one: skipping the parse is sound.
+        if trait_names.iter().any(|name| source.contains(name)) {
+            relevant.push(path.clone());
+        }
+    }
+
+    let mut found = Vec::new();
+    for path in &relevant {
+        let source =
+            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let rel = relative(root, path);
+        // Fail closed on production code the gate cannot parse.
+        let mut parsed = syn::parse_file(&source)
+            .with_context(|| format!("wrapper-forwarding gate cannot parse {rel}"))?;
+        strip_test_only_items(&mut parsed.items);
+        let mut collector = ImplCollector {
+            trait_names,
+            rel: &rel,
+            found: Vec::new(),
+            macro_findings: Vec::new(),
+        };
+        collector.visit_file(&parsed);
+        if collector.found.is_empty() && collector.macro_findings.is_empty() {
+            continue;
+        }
+        if modules.test_only(root, path, 0)? {
+            continue;
+        }
+        found.extend(collector.found);
+        findings.extend(collector.macro_findings);
+    }
+    Ok(found)
+}
+
+/// Finds the impls of the declared traits wherever an item can stand, and
+/// the macro bodies that spell one.
+struct ImplCollector<'a> {
+    trait_names: &'a BTreeSet<&'a str>,
+    rel: &'a str,
+    found: Vec<FoundImpl>,
+    macro_findings: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for ImplCollector<'_> {
+    fn visit_item_impl(&mut self, item_impl: &'ast syn::ItemImpl) {
+        if let Some((_, path, _)) = &item_impl.trait_
+            && let Some(segment) = path.segments.last()
+        {
+            let trait_name = segment.ident.to_string();
+            if self.trait_names.contains(trait_name.as_str()) {
+                let methods = item_impl
+                    .items
+                    .iter()
+                    .filter_map(|impl_item| match impl_item {
+                        syn::ImplItem::Fn(method) => Some(method.sig.ident.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                self.found.push(FoundImpl {
+                    trait_name,
+                    target: type_text(&item_impl.self_ty),
+                    file: self.rel.to_owned(),
+                    line: item_impl.impl_token.span.start().line,
+                    methods,
+                });
+            }
+        }
+        syn::visit::visit_item_impl(self, item_impl);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        for trait_name in self.trait_names {
+            if tokens_hold_an_impl_of(mac.tokens.clone(), trait_name) {
+                self.macro_findings.push(format!(
+                    "{}:{}: a macro body holds an impl of `{trait_name}`, which the gate cannot \
+                     read: write the impl out",
+                    self.rel,
+                    mac.path.segments.first().map_or(1, |segment| segment
+                        .ident
+                        .span()
+                        .start()
+                        .line),
+                ));
+            }
+        }
+        syn::visit::visit_macro(self, mac);
+    }
+}
+
+/// The self type as written, without whitespace: `Wrapper`,
+/// `other_crate::Service<B>`.
+fn type_text(ty: &syn::Type) -> String {
+    ty.to_token_stream()
+        .to_string()
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect()
+}
+
+/// True when the tokens hold `impl`, then the trait's name, then `for`,
+/// with no braced block between them, at any nesting depth.
+fn tokens_hold_an_impl_of(tokens: proc_macro2::TokenStream, trait_name: &str) -> bool {
+    // 0: nothing yet; 1: `impl` seen; 2: the trait's name seen after it.
+    let mut stage = 0u8;
+    for token in tokens {
+        match token {
+            proc_macro2::TokenTree::Ident(ident) => {
+                if ident == "impl" {
+                    stage = 1;
+                } else if stage >= 1 && ident == trait_name {
+                    stage = 2;
+                } else if stage == 2 && ident == "for" {
+                    return true;
+                }
+            }
+            proc_macro2::TokenTree::Group(group) => {
+                if tokens_hold_an_impl_of(group.stream(), trait_name) {
+                    return true;
+                }
+                if group.delimiter() == proc_macro2::Delimiter::Brace {
+                    stage = 0;
+                }
+            }
+            proc_macro2::TokenTree::Punct(punct) => {
+                if punct.as_char() == ';' {
+                    stage = 0;
+                }
+            }
+            proc_macro2::TokenTree::Literal(_) => {}
+        }
+    }
+    false
+}
+
+/// Decides whether a module file is reached only through test-only `mod`
+/// declarations. Fail closed: a file is test-only when at least one
+/// declaration reaches it and every one of them is test-only, by its own
+/// attributes, by an inline module around it, or because the file that
+/// holds it is itself test-only.
+#[derive(Default)]
+struct ModuleTree {
+    /// Files under the scan roots whose text holds a `#[path]` attribute:
+    /// they can declare a module file from any directory.
+    path_attr_files: Vec<PathBuf>,
+    parsed: BTreeMap<PathBuf, Option<syn::File>>,
+    verdicts: BTreeMap<PathBuf, bool>,
+}
+
+/// One `mod` declaration that names a given file.
+struct Reach {
+    declared_in: PathBuf,
+    test_only: bool,
+}
+
+impl ModuleTree {
+    fn test_only(&mut self, root: &Path, file: &Path, depth: usize) -> Result<bool> {
+        if let Some(verdict) = self.verdicts.get(file) {
+            return Ok(*verdict);
+        }
+        // A module tree deeper than this is not one the repository has; a
+        // declaration cycle ends here as production.
+        if depth > 64 {
+            return Ok(false);
+        }
+        let reaches = self.reaches(root, file)?;
+        let mut verdict = !reaches.is_empty();
+        for reach in &reaches {
+            if !reach.test_only && !self.test_only(root, &reach.declared_in, depth + 1)? {
+                verdict = false;
+                break;
+            }
+        }
+        self.verdicts.insert(file.to_path_buf(), verdict);
+        Ok(verdict)
+    }
+
+    /// Every declaration, in the files that can hold one, that names `file`.
+    fn reaches(&mut self, root: &Path, file: &Path) -> Result<Vec<Reach>> {
+        let Some((module_name, file_name)) = module_names(file) else {
+            return Ok(Vec::new());
+        };
+        // A crate root is declared by its manifest, not by a `mod`.
+        if matches!(file_name.as_str(), "lib.rs" | "main.rs") {
+            return Ok(Vec::new());
+        }
+        let needle = format!("mod {module_name}");
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        // The files of every directory from the file's own up to its crate.
+        let mut dir = file.parent();
+        while let Some(current) = dir {
+            if current == root || !current.starts_with(root) {
+                break;
+            }
+            for entry in
+                fs::read_dir(current).with_context(|| format!("read dir {}", current.display()))?
+            {
+                let path = entry?.path();
+                if path.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                    candidates.push(path);
+                }
+            }
+            if current.join("Cargo.toml").is_file() {
+                break;
+            }
+            dir = current.parent();
+        }
+        candidates.extend(self.path_attr_files.iter().cloned());
+        candidates.sort();
+        candidates.dedup();
+
+        let target = normalize(file);
+        let mut reaches = Vec::new();
+        for candidate in candidates {
+            if candidate == file {
+                continue;
+            }
+            if !self.parsed.contains_key(&candidate) {
+                let source = fs::read_to_string(&candidate)
+                    .with_context(|| format!("read {}", candidate.display()))?;
+                // Parse only a file that can name the module: by a `mod`
+                // of its name, or by a `#[path]` to its file. A file left
+                // unparsed here is asked again for the next module.
+                if !(source.contains(&needle)
+                    || (source.contains("#[path") && source.contains(file_name.as_str())))
+                {
+                    continue;
+                }
+                // A file the gate cannot parse declares nothing it can use;
+                // what it would have gated is read as production.
+                self.parsed
+                    .insert(candidate.clone(), syn::parse_file(&source).ok());
+            }
+            let Some(Some(parsed)) = self.parsed.get(&candidate) else {
+                continue;
+            };
+            let mut inline = Vec::new();
+            collect_reaches(
+                &parsed.items,
+                &candidate,
+                &mut inline,
+                false,
+                &target,
+                &mut reaches,
+            );
+        }
+        Ok(reaches)
+    }
+}
+
+/// The module name a file answers to and its file name: `x` for `x.rs`,
+/// the directory's name for `mod.rs`.
+fn module_names(file: &Path) -> Option<(String, String)> {
+    let file_name = file.file_name()?.to_str()?.to_owned();
+    let module_name = if file_name == "mod.rs" {
+        file.parent()?.file_name()?.to_str()?.to_owned()
+    } else {
+        file.file_stem()?.to_str()?.to_owned()
+    };
+    Some((module_name, file_name))
+}
+
+/// Adds every `mod name;` of `items` that resolves to `target`. `inline` is
+/// the chain of inline modules around the items; `inherited` is true once
+/// one of them is test-only.
+fn collect_reaches(
+    items: &[syn::Item],
+    declared_in: &Path,
+    inline: &mut Vec<String>,
+    inherited: bool,
+    target: &Path,
+    reaches: &mut Vec<Reach>,
+) {
+    for item in items {
+        let syn::Item::Mod(module) = item else {
+            continue;
+        };
+        let test_only = inherited || module.attrs.iter().any(attr_requires_test);
+        match &module.content {
+            Some((_, nested)) => {
+                inline.push(module.ident.to_string());
+                collect_reaches(nested, declared_in, inline, test_only, target, reaches);
+                inline.pop();
+            }
+            None => {
+                let named = declared_files(
+                    declared_in,
+                    inline,
+                    &module.ident.to_string(),
+                    path_attribute(&module.attrs).as_deref(),
+                );
+                if named.iter().any(|path| path == target) {
+                    reaches.push(Reach {
+                        declared_in: declared_in.to_path_buf(),
+                        test_only,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// The files a `mod name;` can name, by the language's rules: beside a
+/// `mod.rs`, `lib.rs` or `main.rs`, in the directory named after any other
+/// file, below the directories of the inline modules around it; a `#[path]`
+/// replaces the file name, from the declaring file's directory when no
+/// inline module surrounds the declaration.
+fn declared_files(
+    declared_in: &Path,
+    inline: &[String],
+    name: &str,
+    path_attr: Option<&str>,
+) -> Vec<PathBuf> {
+    let Some(dir) = declared_in.parent() else {
+        return Vec::new();
+    };
+    let file_name = declared_in
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let mut base = dir.to_path_buf();
+    if !matches!(file_name, "mod.rs" | "lib.rs" | "main.rs")
+        && let Some(stem) = declared_in.file_stem()
+    {
+        base.push(stem);
+    }
+    for module in inline {
+        base.push(module);
+    }
+    match path_attr {
+        Some(path) if inline.is_empty() => vec![normalize(&dir.join(path))],
+        Some(path) => vec![normalize(&base.join(path))],
+        None => vec![
+            normalize(&base.join(format!("{name}.rs"))),
+            normalize(&base.join(name).join("mod.rs")),
+        ],
+    }
+}
+
+/// The value of a `#[path = "..."]` attribute.
+fn path_attribute(attrs: &[syn::Attribute]) -> Option<String> {
+    attrs.iter().find_map(|attr| {
+        if !attr.path().is_ident("path") {
+            return None;
+        }
+        match &attr.meta {
+            syn::Meta::NameValue(name_value) => match &name_value.value {
+                syn::Expr::Lit(literal) => match &literal.lit {
+                    syn::Lit::Str(value) => Some(value.value()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    })
+}
+
+/// Lexical normalization: `.` and `..` resolved without the file system.
+fn normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Holds the claim of every type declared `unused`: production code of its
+/// crate names it only in its own definition and impls. Returns one line
+/// per such type, with its reason, for the run to print.
+fn unused_type_lines(
+    root: &Path,
+    declaration: &Declaration,
+    findings: &mut Vec<String>,
+) -> Result<Vec<String>> {
+    let mut types: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    for entry in &declaration.impls {
+        if entry.role == Role::Unused {
+            types
+                .entry((entry.target.as_str(), entry.file.as_str()))
+                .or_insert(entry.reason.as_deref().unwrap_or_default().trim());
+        }
+    }
+    let mut lines = Vec::new();
+    for ((target, file), reason) in types {
+        lines.push(format!(
+            "wrapper-forwarding gate: no production code constructs `{target}` ({file}), by a \
+             read of its crate: {reason}"
+        ));
+        let type_name = target
+            .rsplit("::")
+            .next()
+            .unwrap_or(target)
+            .split('<')
+            .next()
+            .unwrap_or(target);
+        // The crate's source directory: the declared path up to its `src`.
+        let mut crate_src = PathBuf::new();
+        let mut has_src = false;
+        for component in Path::new(file).components() {
+            crate_src.push(component);
+            if component.as_os_str() == "src" {
+                has_src = true;
+                break;
+            }
+        }
+        if !has_src {
+            findings.push(format!(
+                "{DECLARATION_FILE}: unused type {target} names the file {file}, which is under \
+                 no `src` directory: the gate cannot read its crate"
+            ));
+            continue;
+        }
+        let crate_src = root.join(crate_src);
+        if !crate_src.is_dir() {
+            continue;
+        }
+        let mut modules = ModuleTree::default();
+        let files = production_files(&crate_src)?;
+        for path in &files {
+            let source =
+                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+            if source.contains("#[path") {
+                modules.path_attr_files.push(path.clone());
+            }
+        }
+        for path in &files {
+            let source =
+                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+            if !source.contains(type_name) {
+                continue;
+            }
+            let rel = relative(root, path);
+            let mut parsed = syn::parse_file(&source)
+                .with_context(|| format!("wrapper-forwarding gate cannot parse {rel}"))?;
+            strip_test_only_items(&mut parsed.items);
+            let mut mentions = Vec::new();
+            collect_mentions(&parsed.items, type_name, &mut mentions);
+            if mentions.is_empty() || modules.test_only(root, path, 0)? {
+                continue;
+            }
+            for line in mentions {
+                findings.push(format!(
+                    "{rel}:{line}: production code names `{type_name}`, which \
+                     {DECLARATION_FILE} declares as constructed by no production code: \
+                     declare its impls as wrappers"
+                ));
+            }
+        }
+    }
+    Ok(lines)
+}
+
+/// The lines where `type_name` is named outside its own struct item and
+/// the impl blocks for it.
+fn collect_mentions(items: &[syn::Item], type_name: &str, lines: &mut Vec<usize>) {
+    for item in items {
+        match item {
+            syn::Item::Struct(item_struct) if item_struct.ident == type_name => {}
+            syn::Item::Impl(item_impl) if type_ends_in(&item_impl.self_ty, type_name) => {}
+            syn::Item::Mod(module) if module.content.is_some() => {
+                if let Some((_, nested)) = &module.content {
+                    collect_mentions(nested, type_name, lines);
+                }
+            }
+            other => ident_lines(other.to_token_stream(), type_name, lines),
+        }
+    }
+}
+
+fn type_ends_in(ty: &syn::Type, type_name: &str) -> bool {
+    match ty {
+        syn::Type::Path(type_path) => type_path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == type_name),
+        syn::Type::Group(group) => type_ends_in(&group.elem, type_name),
+        syn::Type::Paren(paren) => type_ends_in(&paren.elem, type_name),
+        _ => false,
+    }
+}
+
+fn ident_lines(tokens: proc_macro2::TokenStream, name: &str, lines: &mut Vec<usize>) {
+    for token in tokens {
+        match token {
+            proc_macro2::TokenTree::Ident(ident) if ident == name => {
+                lines.push(ident.span().start().line);
+            }
+            proc_macro2::TokenTree::Group(group) => ident_lines(group.stream(), name, lines),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    const SERVICE_TRAIT: &str = r"
+pub trait Service {
+    fn required(&self) -> u8;
+    fn provided(&self) -> u8 {
+        0
+    }
+    fn refused(&self) -> Result<u8, ()> {
+        Err(())
+    }
+    #[cfg(test)]
+    fn for_tests(&self) {}
+}
+";
+
+    const BASE_IMPL: &str = r"
+pub struct Real;
+impl crate::service::Service for Real {
+    fn required(&self) -> u8 { 7 }
+    fn provided(&self) -> u8 { 8 }
+    fn refused(&self) -> Result<u8, ()> { Ok(9) }
+}
+";
+
+    const DECLARATION_HEAD: &str = r#"
+scan_roots = ["crates"]
+
+[[trait]]
+name = "Service"
+file = "crates/demo/src/service.rs"
+min_methods = 4
+
+[[impl]]
+trait = "Service"
+target = "Real"
+file = "crates/demo/src/real.rs"
+role = "base"
+reason = "the service itself"
+"#;
+
+    const FULL_WRAPPER: &str = r"
+pub struct Wrapper { inner: crate::real::Real }
+impl crate::service::Service for Wrapper {
+    fn required(&self) -> u8 { self.inner.required() }
+    fn provided(&self) -> u8 { self.inner.provided() }
+    fn refused(&self) -> Result<u8, ()> { self.inner.refused() }
+}
+";
+
+    const WRAPPER_DECLARATION: &str = r#"
+[[impl]]
+trait = "Service"
+target = "Wrapper"
+file = "crates/demo/src/wrapper.rs"
+role = "wrapper"
+"#;
+
+    fn check(files: &[(&str, &str)], declaration: &str) -> WrapperForwardingReport {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let mut all = vec![
+            (
+                "crates/demo/src/lib.rs",
+                "pub mod real;\npub mod service;\npub mod wrapper;\n",
+            ),
+            ("crates/demo/src/service.rs", SERVICE_TRAIT),
+            ("crates/demo/src/real.rs", BASE_IMPL),
+        ];
+        for (path, source) in files {
+            all.retain(|(known, _)| known != path);
+            all.push((*path, *source));
+        }
+        for (path, source) in all {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(&path, source).expect("write");
+        }
+        let declaration: Declaration = toml::from_str(declaration).expect("declaration");
+        check_declaration(root, &declaration).expect("check")
+    }
+
+    fn joined(report: &WrapperForwardingReport) -> String {
+        report.findings.join("\n")
+    }
+
+    #[test]
+    fn gate_is_clean_on_the_current_tree() {
+        let root = crate::public_contracts::repo_root().expect("repo root");
+        let report = check_wrapper_forwarding(&root).expect("check");
+        assert!(
+            report.findings.is_empty(),
+            "wrapper-forwarding gate found:\n{}",
+            joined(&report)
+        );
+        // Not vacuous: the declared set is read and holds wrappers.
+        assert!(report.traits >= 5, "{}", report.clean_line());
+        assert!(report.wrapper_impls >= 15, "{}", report.clean_line());
+        assert!(report.base_impls >= 1, "{}", report.clean_line());
+    }
+
+    #[test]
+    fn a_wrapper_that_names_every_method_is_clean() {
+        let report = check(
+            &[("crates/demo/src/wrapper.rs", FULL_WRAPPER)],
+            &format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}"),
+        );
+        assert!(report.findings.is_empty(), "{}", joined(&report));
+        assert_eq!(
+            (report.traits, report.wrapper_impls, report.base_impls),
+            (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn a_wrapper_that_forgets_a_provided_method_is_red() {
+        let forgetful = FULL_WRAPPER.replace(
+            "    fn refused(&self) -> Result<u8, ()> { self.inner.refused() }\n",
+            "",
+        );
+        let report = check(
+            &[("crates/demo/src/wrapper.rs", &forgetful)],
+            &format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}"),
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].starts_with("crates/demo/src/wrapper.rs:3: wrapper `impl Service for Wrapper` does not define `refused` (a provided method"),
+            "{}",
+            joined(&report)
+        );
+
+        // The same wrapper with the method listed and reasoned is clean, and
+        // the line is counted.
+        let listed = format!(
+            "{DECLARATION_HEAD}{WRAPPER_DECLARATION}keeps_default = [\n  {{ method = \"refused\", reason = \"{INHERITED_REASON}\", note = \"first read: no caller found\" }},\n]\n"
+        );
+        let report = check(&[("crates/demo/src/wrapper.rs", &forgetful)], &listed);
+        assert!(report.findings.is_empty(), "{}", joined(&report));
+        assert_eq!((report.keeps_default_lines, report.inherited_lines), (1, 1));
+    }
+
+    #[test]
+    fn an_undeclared_impl_is_red_and_so_is_a_declared_one_that_is_gone() {
+        let report = check(
+            &[("crates/demo/src/wrapper.rs", FULL_WRAPPER)],
+            DECLARATION_HEAD,
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].contains("`impl Service for Wrapper` is not declared"),
+            "{}",
+            joined(&report)
+        );
+
+        let report = check(
+            &[("crates/demo/src/wrapper.rs", "pub struct Wrapper;\n")],
+            &format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}"),
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].contains("declared `impl Service for Wrapper` was not found"),
+            "{}",
+            joined(&report)
+        );
+    }
+
+    #[test]
+    fn a_keeps_default_line_that_outlived_its_cause_is_red() {
+        // The impl defines the method now.
+        let listed = format!(
+            "{DECLARATION_HEAD}{WRAPPER_DECLARATION}keeps_default = [\n  {{ method = \"refused\", reason = \"judged\" }},\n]\n"
+        );
+        let report = check(&[("crates/demo/src/wrapper.rs", FULL_WRAPPER)], &listed);
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].contains("`refused`"),
+            "{}",
+            joined(&report)
+        );
+        assert!(
+            report.findings[0].contains("is stale"),
+            "{}",
+            joined(&report)
+        );
+
+        // The trait no longer has the method.
+        let gone = format!(
+            "{DECLARATION_HEAD}{WRAPPER_DECLARATION}keeps_default = [\n  {{ method = \"retired\", reason = \"judged\" }},\n]\n"
+        );
+        let report = check(&[("crates/demo/src/wrapper.rs", FULL_WRAPPER)], &gone);
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].contains("names a method the trait does not have"),
+            "{}",
+            joined(&report)
+        );
+    }
+
+    #[test]
+    fn a_test_only_trait_method_is_never_required_and_cannot_be_listed() {
+        // FULL_WRAPPER does not define `for_tests`, and is clean above. A
+        // line for it is refused: it would outlive any judgment.
+        let listed = format!(
+            "{DECLARATION_HEAD}{WRAPPER_DECLARATION}keeps_default = [\n  {{ method = \"for_tests\", reason = \"judged\" }},\n]\n"
+        );
+        let report = check(&[("crates/demo/src/wrapper.rs", FULL_WRAPPER)], &listed);
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].contains("names a test-only method"),
+            "{}",
+            joined(&report)
+        );
+    }
+
+    #[test]
+    fn impls_in_test_modules_and_test_only_files_are_not_read() {
+        let with_doubles = format!(
+            "{FULL_WRAPPER}
+#[cfg(test)]
+mod tests {{
+    struct Double;
+    impl crate::service::Service for Double {{
+        fn required(&self) -> u8 {{ 0 }}
+    }}
+}}
+"
+        );
+        let double_file = "pub struct FileDouble;\nimpl crate::service::Service for FileDouble {\n    fn required(&self) -> u8 { 0 }\n}\n";
+        let report = check(
+            &[
+                ("crates/demo/src/wrapper.rs", &with_doubles),
+                (
+                    "crates/demo/src/lib.rs",
+                    "pub mod real;\npub mod service;\npub mod wrapper;\n#[cfg(test)]\nmod doubles;\nmod nested;\n",
+                ),
+                ("crates/demo/src/doubles.rs", double_file),
+                // Test-only by the module above it, two levels up.
+                (
+                    "crates/demo/src/nested/mod.rs",
+                    "#[cfg(all(test, unix))]\nmod inner;\n",
+                ),
+                ("crates/demo/src/nested/inner/mod.rs", "mod deep;\n"),
+                ("crates/demo/src/nested/inner/deep.rs", double_file),
+                // Skipped by its name and by its directory.
+                ("crates/demo/src/wrapper_tests.rs", double_file),
+                ("crates/demo/tests/double.rs", double_file),
+            ],
+            &format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}"),
+        );
+        assert!(report.findings.is_empty(), "{}", joined(&report));
+
+        // The same file declared without the attribute is production, and
+        // `any(test, ...)` compiles outside tests: both are read.
+        let report = check(
+            &[
+                ("crates/demo/src/wrapper.rs", FULL_WRAPPER),
+                (
+                    "crates/demo/src/lib.rs",
+                    "pub mod real;\npub mod service;\npub mod wrapper;\nmod doubles;\n#[cfg(any(test, feature = \"test-support\"))]\nmod support;\n",
+                ),
+                ("crates/demo/src/doubles.rs", double_file),
+                ("crates/demo/src/support.rs", double_file),
+            ],
+            &format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}"),
+        );
+        assert_eq!(report.findings.len(), 2, "{}", joined(&report));
+        assert!(
+            report.findings[0].starts_with(
+                "crates/demo/src/doubles.rs:2: `impl Service for FileDouble` is not declared"
+            ),
+            "{}",
+            joined(&report)
+        );
+        assert!(
+            report.findings[1].starts_with(
+                "crates/demo/src/support.rs:2: `impl Service for FileDouble` is not declared"
+            ),
+            "{}",
+            joined(&report)
+        );
+    }
+
+    #[test]
+    fn an_impl_header_broken_over_lines_is_found() {
+        let broken = r"
+pub struct Wrapper<B> { inner: B }
+impl<B>
+    crate::service::Service
+    for other_crate::Wrapper<B>
+where
+    B: crate::service::Service,
+{
+    fn required(&self) -> u8 { self.inner.required() }
+    fn provided(&self) -> u8 { self.inner.provided() }
+}
+";
+        let declaration = format!(
+            "{DECLARATION_HEAD}{}",
+            WRAPPER_DECLARATION.replace("\"Wrapper\"", "\"other_crate::Wrapper<B>\"")
+        );
+        let report = check(&[("crates/demo/src/wrapper.rs", broken)], &declaration);
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].starts_with("crates/demo/src/wrapper.rs:3: wrapper `impl Service for other_crate::Wrapper<B>` does not define `refused`"),
+            "{}",
+            joined(&report)
+        );
+    }
+
+    #[test]
+    fn a_trait_read_below_its_minimum_is_red() {
+        let declaration = format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}")
+            .replace("min_methods = 4", "min_methods = 5");
+        let report = check(
+            &[("crates/demo/src/wrapper.rs", FULL_WRAPPER)],
+            &declaration,
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].contains(
+                "read only 4 method(s) of `trait Service`, fewer than the declared minimum 5"
+            ),
+            "{}",
+            joined(&report)
+        );
+        assert_eq!(report.traits, 0);
+    }
+
+    #[test]
+    fn an_impl_inside_a_macro_definition_is_red() {
+        let with_macro = format!(
+            "{FULL_WRAPPER}
+macro_rules! forward_service {{
+    ($name:ident) => {{
+        impl crate::service::Service for $name {{
+            fn required(&self) -> u8 {{ 0 }}
+        }}
+    }};
+}}
+// A mention that is no impl header stays quiet.
+macro_rules! mention {{
+    () => {{
+        fn takes(_: impl Fn(), service: &dyn Service) {{ for _ in 0..1 {{}} }}
+    }};
+}}
+"
+        );
+        let report = check(
+            &[("crates/demo/src/wrapper.rs", &with_macro)],
+            &format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}"),
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].contains("a macro body holds an impl of `Service`"),
+            "{}",
+            joined(&report)
+        );
+    }
+
+    #[test]
+    fn the_declaration_file_is_checked_before_the_source() {
+        let declaration = format!(
+            "{DECLARATION_HEAD}{WRAPPER_DECLARATION}keeps_default = [\n  {{ method = \"refused\", reason = \" \", note = \"\" }},\n  {{ method = \"refused\", reason = \"twice\" }},\n]\n\n[[impl]]\ntrait = \"Unknown\"\ntarget = \"Real\"\nfile = \"crates/demo/src/real.rs\"\nrole = \"base\"\n"
+        );
+        let forgetful = FULL_WRAPPER.replace(
+            "    fn refused(&self) -> Result<u8, ()> { self.inner.refused() }\n",
+            "",
+        );
+        let report = check(&[("crates/demo/src/wrapper.rs", &forgetful)], &declaration);
+        let text = joined(&report);
+        assert!(text.contains("has no reason"), "{text}");
+        assert!(text.contains("has an empty note"), "{text}");
+        assert!(text.contains("is written more than once"), "{text}");
+        assert!(
+            text.contains("names a trait the file does not declare"),
+            "{text}"
+        );
+        assert!(
+            text.contains("needs the reason it is not a wrapper"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_impl_inside_a_function_body_or_a_block_is_found() {
+        let nested = format!(
+            "{FULL_WRAPPER}
+pub fn build() -> u8 {{
+    struct Local;
+    impl crate::service::Service for Local {{
+        fn required(&self) -> u8 {{ 0 }}
+    }}
+    const _: () = {{
+        struct InABlock;
+        impl crate::service::Service for InABlock {{
+            fn required(&self) -> u8 {{ 0 }}
+        }}
+    }};
+    0
+}}
+"
+        );
+        let report = check(
+            &[("crates/demo/src/wrapper.rs", &nested)],
+            &format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}"),
+        );
+        assert_eq!(report.findings.len(), 2, "{}", joined(&report));
+        assert!(
+            report.findings[0].contains("`impl Service for InABlock` is not declared")
+                || report.findings[1].contains("`impl Service for InABlock` is not declared"),
+            "{}",
+            joined(&report)
+        );
+        assert!(
+            report.findings[0].contains("`impl Service for Local` is not declared")
+                || report.findings[1].contains("`impl Service for Local` is not declared"),
+            "{}",
+            joined(&report)
+        );
+    }
+
+    const UNUSED_DECLARATION: &str = r#"
+[[impl]]
+trait = "Service"
+target = "Wrapper"
+file = "crates/demo/src/wrapper.rs"
+role = "unused"
+reason = "only this crate's tests construct it"
+"#;
+
+    #[test]
+    fn a_type_declared_unused_is_held_to_it_by_a_read_of_its_crate() {
+        // The forgetful wrapper is not checked for its methods while nothing
+        // in production names it; its tests may.
+        let forgetful = format!(
+            "{}
+impl Wrapper {{
+    fn new(inner: crate::real::Real) -> Self {{ Self {{ inner }} }}
+}}
+#[cfg(test)]
+mod tests {{
+    fn built() -> super::Wrapper {{ super::Wrapper::new(crate::real::Real) }}
+}}
+",
+            FULL_WRAPPER.replace(
+                "    fn refused(&self) -> Result<u8, ()> { self.inner.refused() }\n",
+                "",
+            )
+        );
+        let declaration = format!("{DECLARATION_HEAD}{UNUSED_DECLARATION}");
+        let report = check(&[("crates/demo/src/wrapper.rs", &forgetful)], &declaration);
+        assert!(report.findings.is_empty(), "{}", joined(&report));
+        assert_eq!(
+            (report.wrapper_impls, report.base_impls, report.unused_impls),
+            (0, 1, 1)
+        );
+        assert_eq!(report.unused_types.len(), 1, "{:?}", report.unused_types);
+        assert!(
+            report.unused_types[0].contains("`Wrapper` (crates/demo/src/wrapper.rs)")
+                && report.unused_types[0].ends_with("only this crate's tests construct it"),
+            "{:?}",
+            report.unused_types
+        );
+
+        // A shipped path that names it, in its own file or in another file
+        // of the crate, fails the gate.
+        let constructed_here = format!(
+            "{forgetful}\npub fn shipped() -> Wrapper {{ Wrapper::new(crate::real::Real) }}\n"
+        );
+        let report = check(
+            &[("crates/demo/src/wrapper.rs", &constructed_here)],
+            &declaration,
+        );
+        assert!(!report.findings.is_empty(), "{}", joined(&report));
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.starts_with("crates/demo/src/wrapper.rs:")
+                    && finding.contains("production code names `Wrapper`")),
+            "{}",
+            joined(&report)
+        );
+
+        let report = check(
+            &[
+                ("crates/demo/src/wrapper.rs", &forgetful),
+                (
+                    "crates/demo/src/lib.rs",
+                    "pub mod real;\npub mod service;\npub mod wrapper;\npub mod host;\n",
+                ),
+                (
+                    "crates/demo/src/host.rs",
+                    "pub fn shipped(inner: crate::real::Real) -> u8 {\n    let _ = crate::wrapper::Wrapper::new(inner);\n    0\n}\n",
+                ),
+            ],
+            &declaration,
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0]
+                .starts_with("crates/demo/src/host.rs:2: production code names `Wrapper`"),
+            "{}",
+            joined(&report)
+        );
+
+        // And it needs its reason.
+        let report = check(
+            &[("crates/demo/src/wrapper.rs", &forgetful)],
+            &declaration.replace("reason = \"only this crate's tests construct it\"\n", ""),
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].contains("unused `impl Service for Wrapper` needs the reason"),
+            "{}",
+            joined(&report)
+        );
+    }
+
+    const FILE_DOUBLE: &str = "pub struct FileDouble;\nimpl crate::service::Service for FileDouble {\n    fn required(&self) -> u8 { 0 }\n}\n";
+
+    /// `doubles.rs` holds an undeclared impl. The files given decide which
+    /// declarations reach it; the gate must report the impl exactly when one
+    /// of them compiles outside tests.
+    fn double_findings(case_files: &[(&str, &str)]) -> Vec<String> {
+        let mut files = vec![
+            ("crates/demo/src/wrapper.rs", FULL_WRAPPER),
+            ("crates/demo/src/doubles.rs", FILE_DOUBLE),
+        ];
+        files.extend_from_slice(case_files);
+        check(&files, &format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}")).findings
+    }
+
+    fn assert_double_is_production(findings: &[String]) {
+        assert_eq!(findings.len(), 1, "{}", findings.join("\n"));
+        assert!(
+            findings[0].starts_with(
+                "crates/demo/src/doubles.rs:2: `impl Service for FileDouble` is not declared"
+            ),
+            "{}",
+            findings.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_file_one_crate_root_declares_for_tests_and_the_other_for_production_is_production() {
+        assert_double_is_production(&double_findings(&[
+            (
+                "crates/demo/src/lib.rs",
+                "pub mod real;\npub mod service;\npub mod wrapper;\n#[cfg(test)]\nmod doubles;\n",
+            ),
+            ("crates/demo/src/main.rs", "mod doubles;\nfn main() {}\n"),
+        ]));
+    }
+
+    #[test]
+    fn a_file_declared_under_cfg_test_and_under_cfg_not_test_is_production() {
+        assert_double_is_production(&double_findings(&[(
+            "crates/demo/src/lib.rs",
+            "pub mod real;\npub mod service;\npub mod wrapper;\n#[cfg(test)]\nmod doubles;\n#[cfg(not(test))]\nmod doubles;\n",
+        )]));
+    }
+
+    #[test]
+    fn a_same_named_module_inside_an_inline_test_module_does_not_exempt_the_real_file() {
+        // `mod doubles;` inside `mod checks { }` names `checks/doubles.rs`,
+        // another file.
+        assert_double_is_production(&double_findings(&[(
+            "crates/demo/src/lib.rs",
+            "pub mod real;\npub mod service;\npub mod wrapper;\n#[cfg(test)]\nmod checks {\n    mod doubles;\n}\nmod doubles;\n",
+        )]));
+    }
+
+    #[test]
+    fn a_file_every_declaration_gates_for_tests_stays_exempt() {
+        // Both crate roots gate it.
+        let findings = double_findings(&[
+            (
+                "crates/demo/src/lib.rs",
+                "pub mod real;\npub mod service;\npub mod wrapper;\n#[cfg(test)]\nmod doubles;\n",
+            ),
+            (
+                "crates/demo/src/main.rs",
+                "#[cfg(test)]\nmod doubles;\nfn main() {}\n",
+            ),
+        ]);
+        assert!(findings.is_empty(), "{}", findings.join("\n"));
+
+        // The file an inline test module's declaration does name is test-only,
+        // and a `#[path]` that points a test-only module at a file is followed.
+        let report = check(
+            &[
+                ("crates/demo/src/wrapper.rs", FULL_WRAPPER),
+                (
+                    "crates/demo/src/lib.rs",
+                    "pub mod real;\npub mod service;\npub mod wrapper;\n#[cfg(test)]\nmod checks {\n    mod doubles;\n}\n#[cfg(test)]\n#[path = \"elsewhere/moved.rs\"]\nmod moved;\n",
+                ),
+                ("crates/demo/src/checks/doubles.rs", FILE_DOUBLE),
+                ("crates/demo/src/elsewhere/moved.rs", FILE_DOUBLE),
+            ],
+            &format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}"),
+        );
+        assert!(report.findings.is_empty(), "{}", joined(&report));
+    }
+}

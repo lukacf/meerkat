@@ -263,6 +263,9 @@ jobs:
       - name: Storage ambient-resolution gate
         run: make storage-ambient-gate
 
+      - name: Wrapper forwarding gate
+        run: make wrapper-forwarding-gate
+
       - name: Machine authority docs gate
         run: make machine-authority-docs-gate
 

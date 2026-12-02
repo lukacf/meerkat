@@ -2836,10 +2836,12 @@ mod tests {
         );
 
         // One request per cell reached its client, none the silent model's.
-        // Each carried the level in its route's typed fields and offered the
-        // probe tool alone. The sessions are built on the routes' bindings,
-        // so, as on every Copilot session, no provider-native tool rides
-        // along.
+        // Each carried the level in its route's typed fields and offered two
+        // tools: the probe, and the handover tool the factory mounts in
+        // every session that can be compacted, as these are. The sessions
+        // are built on the routes' bindings, so, as on every Copilot
+        // session, no provider-native tool rides along.
+        let offered = [PROBE_TOOL, meerkat_core::COMPACTION_HANDOVER_TOOL_NAME];
         assert_eq!(silent.requests().len(), 0);
         let sent = responses.requests();
         let [
@@ -2853,7 +2855,7 @@ mod tests {
         };
         assert_eq!(tag.reasoning_effort, Some(ReasoningEffort::Low));
         assert!(tag.web_search.is_none(), "{tag:?}");
-        assert_eq!(tools, &[PROBE_TOOL]);
+        assert_eq!(tools, &offered);
         let sent = messages.requests();
         let [
             Seen {
@@ -2872,7 +2874,7 @@ mod tests {
             )
         );
         assert!(tag.web_search.is_none(), "{tag:?}");
-        assert_eq!(tools, &[PROBE_TOOL]);
+        assert_eq!(tools, &offered);
         let sent = chat.requests();
         let [Seen { tag, tools }] = sent.as_slice() else {
             panic!("one Gemini request: {sent:?}");
@@ -2881,7 +2883,7 @@ mod tests {
             !matches!(tag, Some(ProviderTag::Gemini(tag)) if tag.google_search.is_some()),
             "{tag:?}"
         );
-        assert_eq!(tools, &[PROBE_TOOL]);
+        assert_eq!(tools, &offered);
     }
 
     /// Two cells whose first answers `error`, run with an agent loop that

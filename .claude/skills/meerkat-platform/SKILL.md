@@ -573,10 +573,11 @@ surface, not the old live-adapter/docs-refresh snapshot:
 - Mob persistence is SQLite/WAL-backed (`MobStorage::persistent()` opens `SqliteMobStores`). In-memory storage is used for tests, WASM and `rkat mob deploy`. The previous exclusive-handle mob store has been removed.
 - Rust hosts: a mob closes admission once the last exported `MobHandle` clone drops and it is idle (`MobError::AdmissionClosed` for later spawns, work, flows, wiring and resume; stop, destroy, retirement and reads stay available), so keep a handle for as long as the mob must admit work. Since 0.9.4 an admitted Shutdown, an admitted destroy, a durability fail-stop, a lost actor and a dispatch failure close admission too (reasons `shutdown`, `destroyed`, `durability fail-stop`, `actor lost`, `dispatch failure`), and `acquire_owner` is refused after any of them; while a Shutdown drains, other requests get the retryable `MobError::ShutdownInProgress`. A destroy removes the mob's database files only after its actor ended and its observer drained; while a handle or store in the process still holds it, every surface answers the retryable `mob_destroy_incomplete` and keeps the files: drop the handles and retry.
 - Prefabs are gone. All mob creation uses `MobDefinition` only (CLI, REST, RPC, MCP, SDKs).
-- `AgentMobToolSurface` in `meerkat-mob-mcp` has thirteen base definitions:
+- `AgentMobToolSurface` in `meerkat-mob-mcp` has fourteen base definitions:
   `delegate`, `conclude_objective`, `mob_create`, `mob_destroy`,
   `mob_spawn_member`, `fork_off`, `council`, `mob_retire_member`,
-  `mob_check_member`, `mob_list_members`, `mob_list`, `mob_wire`, `mob_unwire`.
+  `mob_check_member`, `mob_member_inbox`, `mob_list_members`, `mob_list`,
+  `mob_wire`, `mob_unwire`.
   `conclude_objective` accepts the final outcome for this turn's pre-addressed
   kickoff objective. `fork_off` takes a task and child identity, forks a durable
   committed transcript prefix through the resume path, and retains the child.

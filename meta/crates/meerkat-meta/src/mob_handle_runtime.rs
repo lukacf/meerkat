@@ -3134,11 +3134,26 @@ impl AutoWireParentMobToolDispatcher {
             // own future, whose layout every member build computes.
             return Box::pin(self.dispatch_identity_tool(call, context)).await;
         }
+        // The inbox read checks its member argument for Meta's reserved
+        // spelling first, before any member is looked up.
+        if call.name == "mob_member_inbox" {
+            let args = serde_json::from_str::<Value>(call.args.get()).map_err(|error| {
+                meerkat_core::ToolError::invalid_arguments(call.name, error.to_string())
+            })?;
+            if let Some((field, alias)) = reserved_raw_member_tool_argument(call.name, &args) {
+                return Err(meerkat_core::ToolError::invalid_arguments(
+                    call.name,
+                    reserved_member_namespace_refusal(field, &alias),
+                ));
+            }
+        }
         // A member private to a person the caller is not private to is
-        // checked and retired as a name no member holds: nothing tells the
-        // caller it exists, and nothing is done to it.
-        if matches!(call.name, "mob_check_member" | "mob_retire_member")
-            && let Some(caller) = self.caller.as_ref()
+        // checked, read and retired as a name no member holds: nothing tells
+        // the caller it exists, and nothing is done to it.
+        if matches!(
+            call.name,
+            "mob_check_member" | "mob_member_inbox" | "mob_retire_member"
+        ) && let Some(caller) = self.caller.as_ref()
         {
             let args = serde_json::from_str::<Value>(call.args.get()).map_err(|error| {
                 meerkat_core::ToolError::invalid_arguments(call.name, error.to_string())
@@ -3178,9 +3193,7 @@ impl AutoWireParentMobToolDispatcher {
             if let Some((field, alias)) = reserved_raw_member_tool_argument(call.name, &args) {
                 return Err(meerkat_core::ToolError::invalid_arguments(
                     call.name,
-                    format!(
-                        "{field} '{alias}' uses Meta's reserved rt:* / mk-- member namespace; use a public non-reserved alias or the IdentityRuntime authority"
-                    ),
+                    reserved_member_namespace_refusal(field, &alias),
                 ));
             }
             // Which identity a member is, is never a caller's to say: an
@@ -3350,6 +3363,14 @@ impl AutoWireParentMobToolDispatcher {
     }
 }
 
+/// The refusal of a mob tool argument `field` that names a member in
+/// Meta's reserved spelling, whose public form is `alias`.
+fn reserved_member_namespace_refusal(field: &str, alias: &str) -> String {
+    format!(
+        "{field} '{alias}' uses Meta's reserved rt:* / mk-- member namespace; use a public non-reserved alias or the IdentityRuntime authority"
+    )
+}
+
 /// Return the first raw mob-tool argument that attempts to create or mutate
 /// an identity-runtime alias. Agent tools dispatch directly to meerkat-mob's
 /// lower plane, so permitting either the public or encoded form here would
@@ -3378,6 +3399,7 @@ fn raw_member_tool_arguments(tool_name: &str, args: &Value) -> Vec<(&'static str
         "delegate"
         | "mob_spawn_member"
         | "mob_retire_member"
+        | "mob_member_inbox"
         | "spawn_member"
         | "retire_member"
         | "force_cancel_member"

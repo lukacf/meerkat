@@ -11677,6 +11677,434 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------
+    // The close of a member's release: its mark, its two ends, and the
+    // runtime retire the mark refuses.
+    // -----------------------------------------------------------------
+
+    /// A Live member whose routed binding recorded its registration's epoch:
+    /// the member a release closes.
+    fn releasable_member(
+        name: &str,
+        key_byte: u8,
+    ) -> (MobMachineAuthority, SeatedMember, RuntimeEpochId) {
+        let mut authority = MobMachineAuthority::new();
+        let member = seat_live_member_with_endpoint(&mut authority, name, key_byte);
+        let epoch = RuntimeEpochId(format!("{name}-epoch"));
+        authority
+            .apply_signal(MobMachineSignal::ObserveRuntimeReady {
+                agent_runtime_id: member.runtime_id.clone(),
+                fence_token: member.fence_token,
+                runtime_epoch_id: Some(epoch.clone()),
+            })
+            .expect("the routed binding records the registration's epoch");
+        (authority, member, epoch)
+    }
+
+    fn begin_release_close(member: &SeatedMember) -> MobMachineInput {
+        MobMachineInput::BeginMemberReleaseClose {
+            agent_identity: member.identity.clone(),
+            agent_runtime_id: member.runtime_id.clone(),
+            fence_token: member.fence_token,
+        }
+    }
+
+    fn release_closed(member: &SeatedMember) -> MobMachineInput {
+        MobMachineInput::ResolveMemberReleaseClosed {
+            agent_identity: member.identity.clone(),
+            agent_runtime_id: member.runtime_id.clone(),
+        }
+    }
+
+    fn release_closed_nothing(member: &SeatedMember) -> MobMachineInput {
+        MobMachineInput::EndMemberReleaseClose {
+            agent_identity: member.identity.clone(),
+            agent_runtime_id: member.runtime_id.clone(),
+        }
+    }
+
+    fn release_closing(authority: &MobMachineAuthority, member: &SeatedMember) -> bool {
+        authority
+            .state()
+            .member_release_closing
+            .get(&member.identity)
+            == Some(&member.runtime_id)
+    }
+
+    fn residency(
+        authority: &MobMachineAuthority,
+        member: &SeatedMember,
+    ) -> Option<MemberMaterializationPhase> {
+        authority
+            .state()
+            .member_materialization
+            .get(&member.identity)
+            .copied()
+    }
+
+    /// One close of a member's registration runs at a time, and only for the
+    /// member's current, Live incarnation. The begin marks it; a second begin
+    /// is refused while the mark stands and changes nothing; a close that
+    /// closed nothing ends the mark and leaves the member Live; a begin that
+    /// names another fence or another runtime id is refused.
+    ///
+    /// RED: drop the begin's `member_release_not_closing` guard. The second
+    /// begin is admitted.
+    #[test]
+    fn a_release_close_is_marked_once_for_the_current_live_incarnation() {
+        let (mut authority, member, _epoch) = releasable_member("close-marked", 51);
+        MobMachineMutator::apply(&mut authority, begin_release_close(&member))
+            .expect("the close of a Live member's registration begins");
+        assert!(release_closing(&authority, &member));
+        assert_eq!(
+            residency(&authority, &member),
+            Some(MemberMaterializationPhase::Live),
+            "a member whose registration is closing stays Live"
+        );
+
+        let marked = authority.state().clone();
+        let second = MobMachineMutator::apply(&mut authority, begin_release_close(&member));
+        assert!(
+            second.is_err(),
+            "a second close of a marked member's registration is refused"
+        );
+        assert_eq!(
+            authority.state(),
+            &marked,
+            "a refused begin changes nothing"
+        );
+
+        MobMachineMutator::apply(&mut authority, release_closed_nothing(&member))
+            .expect("a close that closed nothing ends");
+        assert!(!release_closing(&authority, &member));
+        assert_eq!(
+            residency(&authority, &member),
+            Some(MemberMaterializationPhase::Live),
+            "a close that closed nothing leaves the member as it is"
+        );
+
+        let stale_fence = MobMachineInput::BeginMemberReleaseClose {
+            agent_identity: member.identity.clone(),
+            agent_runtime_id: member.runtime_id.clone(),
+            fence_token: FenceToken(member.fence_token.0 + 1),
+        };
+        assert!(
+            MobMachineMutator::apply(&mut authority, stale_fence).is_err(),
+            "a begin under another fence is refused"
+        );
+        let other_runtime = MobMachineInput::BeginMemberReleaseClose {
+            agent_identity: member.identity.clone(),
+            agent_runtime_id: AgentRuntimeId("close-marked:1".to_string()),
+            fence_token: member.fence_token,
+        };
+        assert!(
+            MobMachineMutator::apply(&mut authority, other_runtime).is_err(),
+            "a begin for an incarnation that is not the current one is refused"
+        );
+        assert!(!release_closing(&authority, &member));
+    }
+
+    /// No runtime retire is routed to a registration that is closing. A
+    /// retire of a marked member has no arm, whether it releases the member's
+    /// session or keeps its binding; once the close ended with nothing
+    /// closed, the same retire is admitted and routes the runtime retire.
+    ///
+    /// RED: drop `member_release_not_closing` from `RetireRunningReleasing`.
+    /// The retire of the marked member is admitted and routes a runtime
+    /// retire to the registration that is closing.
+    #[test]
+    fn a_member_whose_release_is_closing_takes_no_routed_retire() {
+        let (mut authority, member, _epoch) = releasable_member("close-not-retired", 52);
+        MobMachineMutator::apply(&mut authority, begin_release_close(&member))
+            .expect("the close begins");
+        let marked = authority.state().clone();
+
+        let releasing = MobMachineMutator::apply(
+            &mut authority,
+            retire_input(&member, Some(member.session_id.clone())),
+        );
+        assert!(
+            releasing.is_err(),
+            "a retire that releases the session of a marked member is refused"
+        );
+        let preserving = MobMachineMutator::apply(&mut authority, retire_input(&member, None));
+        assert!(
+            preserving.is_err(),
+            "a retire that keeps the binding of a marked member is refused"
+        );
+        assert_eq!(
+            authority.state(),
+            &marked,
+            "a refused retire changes nothing"
+        );
+
+        MobMachineMutator::apply(&mut authority, release_closed_nothing(&member))
+            .expect("the close ends with nothing closed");
+        let retired = MobMachineMutator::apply(
+            &mut authority,
+            retire_input(&member, Some(member.session_id.clone())),
+        )
+        .expect("the retire of a Live member whose close ended is admitted");
+        assert!(
+            routes_runtime_retire(&retired),
+            "its registration stands, so the runtime is asked to retire it"
+        );
+    }
+
+    /// A closed registration makes the marked member Dormant whatever a
+    /// release of that registration would be answered. A release that names
+    /// another epoch of the member's registration is Stale and leaves the
+    /// member Live with its mark; the close's own report then makes it
+    /// Dormant, clears its epoch and ends the mark, and says so with the
+    /// release effect; the registration's routed release afterwards is the
+    /// Stale no-op, and a retire of the Dormant member routes no runtime
+    /// retire.
+    ///
+    /// RED: drop the write of Dormant from `ResolveMemberReleaseClosed`. The
+    /// close's report ends the mark and leaves the member Live.
+    #[test]
+    fn a_closed_registration_makes_the_marked_member_dormant() {
+        let (mut authority, member, epoch) = releasable_member("close-demotes", 53);
+        MobMachineMutator::apply(&mut authority, begin_release_close(&member))
+            .expect("the close begins");
+
+        let stale = authority
+            .apply_signal(MobMachineSignal::ReleaseMemberMaterialization {
+                agent_runtime_id: Some(member.runtime_id.clone()),
+                fence_token: Some(member.fence_token),
+                runtime_epoch_id: Some(RuntimeEpochId("another-epoch".to_string())),
+                cause: MemberMaterializationLossCause::RegistrationReleased,
+            })
+            .expect("a release of another epoch is answered");
+        assert!(stale.effects().iter().any(|effect| matches!(
+            effect,
+            MobMachineEffect::MemberMaterializationReleased {
+                outcome: MemberMaterializationReleaseOutcome::Stale,
+                ..
+            }
+        )));
+        assert!(
+            release_closing(&authority, &member),
+            "a Stale release ends no mark"
+        );
+        assert_eq!(
+            residency(&authority, &member),
+            Some(MemberMaterializationPhase::Live)
+        );
+
+        let closed = MobMachineMutator::apply(&mut authority, release_closed(&member))
+            .expect("the close reports the registration closed");
+        assert!(closed.effects().iter().any(|effect| matches!(
+            effect,
+            MobMachineEffect::MemberMaterializationReleased {
+                agent_runtime_id: Some(agent_runtime_id),
+                outcome: MemberMaterializationReleaseOutcome::Released,
+                ..
+            } if agent_runtime_id == &member.runtime_id
+        )));
+        assert_eq!(
+            residency(&authority, &member),
+            Some(MemberMaterializationPhase::Dormant)
+        );
+        assert!(!release_closing(&authority, &member));
+        assert!(
+            !authority
+                .state()
+                .member_materialization_epoch
+                .contains_key(&member.identity),
+            "the closed registration's epoch is cleared"
+        );
+
+        let routed = authority
+            .apply_signal(MobMachineSignal::ReleaseMemberMaterialization {
+                agent_runtime_id: Some(member.runtime_id.clone()),
+                fence_token: Some(member.fence_token),
+                runtime_epoch_id: Some(epoch),
+                cause: MemberMaterializationLossCause::RegistrationReleased,
+            })
+            .expect("the routed release of the closed registration is answered");
+        assert!(routed.effects().iter().any(|effect| matches!(
+            effect,
+            MobMachineEffect::MemberMaterializationReleased {
+                outcome: MemberMaterializationReleaseOutcome::Stale,
+                ..
+            }
+        )));
+        let retired = MobMachineMutator::apply(
+            &mut authority,
+            retire_input(&member, Some(member.session_id.clone())),
+        )
+        .expect("the Dormant member's retire is admitted");
+        assert!(
+            !routes_runtime_retire(&retired),
+            "a Dormant member's retirement asks no runtime"
+        );
+    }
+
+    /// A closed registration under a sealed boot plan leaves a marked member
+    /// that has no durable endpoint Dormant and owed one (`EndpointPending`,
+    /// the seal's typed exception). A release of that registration is
+    /// answered Stale for the missing endpoint, and the close's report
+    /// cannot refuse a registration that is closed.
+    ///
+    /// RED: leave the owed endpoint out of `ResolveMemberReleaseClosed`. The
+    /// member ends Dormant under a sealed plan with no endpoint and none
+    /// owed.
+    #[test]
+    fn a_closed_registration_after_the_seal_owes_a_member_without_an_endpoint_one() {
+        let identity = AgentIdentity("close-no-endpoint".to_string());
+        let runtime_id = AgentRuntimeId("close-no-endpoint:0".to_string());
+        let mut authority = MobMachineAuthority::new();
+        let session_id = seed_live_member(&mut authority, &identity, &runtime_id);
+        let fence_token = live_fence(&authority, &runtime_id);
+        let member = SeatedMember {
+            identity,
+            runtime_id,
+            session_id,
+            fence_token,
+        };
+        let epoch = RuntimeEpochId("close-no-endpoint-epoch".to_string());
+        authority
+            .apply_signal(MobMachineSignal::ObserveRuntimeReady {
+                agent_runtime_id: member.runtime_id.clone(),
+                fence_token: member.fence_token,
+                runtime_epoch_id: Some(epoch.clone()),
+            })
+            .expect("the routed binding records the registration's epoch");
+        MobMachineMutator::apply(&mut authority, MobMachineInput::SealBootMaterializationPlan)
+            .expect("the seal admits a Live member without an endpoint");
+        assert!(
+            !authority
+                .state()
+                .member_peer_endpoints
+                .contains_key(&member.identity),
+            "the member has no durable endpoint"
+        );
+
+        MobMachineMutator::apply(&mut authority, begin_release_close(&member))
+            .expect("the close begins");
+        let routed = authority
+            .apply_signal(MobMachineSignal::ReleaseMemberMaterialization {
+                agent_runtime_id: Some(member.runtime_id.clone()),
+                fence_token: Some(member.fence_token),
+                runtime_epoch_id: Some(epoch),
+                cause: MemberMaterializationLossCause::RegistrationReleased,
+            })
+            .expect("the routed release is answered");
+        assert!(
+            routed.effects().iter().any(|effect| matches!(
+                effect,
+                MobMachineEffect::MemberMaterializationReleased {
+                    outcome: MemberMaterializationReleaseOutcome::Stale,
+                    ..
+                }
+            )),
+            "the release route refuses a sealed member without an endpoint"
+        );
+        assert_eq!(
+            residency(&authority, &member),
+            Some(MemberMaterializationPhase::Live)
+        );
+
+        MobMachineMutator::apply(&mut authority, release_closed(&member))
+            .expect("the close reports the registration closed");
+        assert_eq!(
+            residency(&authority, &member),
+            Some(MemberMaterializationPhase::Dormant)
+        );
+        assert!(!release_closing(&authority, &member));
+        assert_eq!(
+            authority
+                .state()
+                .member_boot_obligation_owed
+                .get(&member.identity),
+            Some(&MemberBootObligationCause::EndpointPending),
+            "a Dormant member without an endpoint is owed one once the plan is sealed"
+        );
+    }
+
+    /// The two ends of a close are total: without a mark of the incarnation
+    /// they name, each is accepted and changes nothing, and neither ends the
+    /// mark of another incarnation.
+    ///
+    /// RED: let `EndMemberReleaseClose` end the member's mark whatever
+    /// incarnation it names. An end for another incarnation ends the mark of
+    /// the close that runs.
+    #[test]
+    fn the_ends_of_a_release_close_touch_only_their_own_mark() {
+        let (mut authority, member, _epoch) = releasable_member("close-ends", 54);
+        let unmarked = authority.state().clone();
+        let closed = MobMachineMutator::apply(&mut authority, release_closed(&member))
+            .expect("a closed report without a mark is accepted");
+        assert!(
+            closed.effects().is_empty(),
+            "a closed report without a mark says nothing"
+        );
+        MobMachineMutator::apply(&mut authority, release_closed_nothing(&member))
+            .expect("an end without a mark is accepted");
+        assert_eq!(authority.state(), &unmarked);
+
+        MobMachineMutator::apply(&mut authority, begin_release_close(&member))
+            .expect("the close begins");
+        let marked = authority.state().clone();
+        let other = SeatedMember {
+            identity: member.identity.clone(),
+            runtime_id: AgentRuntimeId("close-ends:1".to_string()),
+            session_id: member.session_id.clone(),
+            fence_token: member.fence_token,
+        };
+        MobMachineMutator::apply(&mut authority, release_closed(&other))
+            .expect("a closed report for another incarnation is accepted");
+        MobMachineMutator::apply(&mut authority, release_closed_nothing(&other))
+            .expect("an end for another incarnation is accepted");
+        assert_eq!(
+            authority.state(),
+            &marked,
+            "an end that names another incarnation leaves the mark and the member"
+        );
+    }
+
+    /// The mark follows the phase. A drift takes the marked member from Live
+    /// to Waking and ends the mark; the close's report of a closed
+    /// registration then finds no mark and changes nothing, so the wake the
+    /// drift opened goes on.
+    ///
+    /// RED: leave the drop of the mark out of the drift arm
+    /// (`ClassifyMemberLiveMaterializationRevivable`). The mark outlives the
+    /// Live phase, and the close's report makes the Waking member Dormant
+    /// under its open wake attempt.
+    #[test]
+    fn a_drift_ends_the_mark_and_the_closed_report_then_changes_nothing() {
+        let (mut authority, member, _epoch) = releasable_member("close-drift", 55);
+        MobMachineMutator::apply(&mut authority, begin_release_close(&member))
+            .expect("the close begins");
+        authority
+            .apply_signal(MobMachineSignal::ClassifyMemberLiveMaterialization {
+                agent_identity: member.identity.clone(),
+                observation: MemberLiveMaterializationObservationKind::DurableSnapshotPresent,
+                reason: "a delivery observed the member missing".to_string(),
+            })
+            .expect("the drift arm reopens the Live member's wake");
+        assert_eq!(
+            residency(&authority, &member),
+            Some(MemberMaterializationPhase::Waking)
+        );
+        assert!(
+            !release_closing(&authority, &member),
+            "the mark ends with the Live phase"
+        );
+
+        let waking = authority.state().clone();
+        let closed = MobMachineMutator::apply(&mut authority, release_closed(&member))
+            .expect("the closed report is accepted");
+        assert!(closed.effects().is_empty());
+        assert_eq!(
+            authority.state(),
+            &waking,
+            "the closed report of a close whose mark ended changes nothing"
+        );
+    }
+
     /// A held identity (a respawn's preserved topology) respawned PLACED joins
     /// a Dormant local neighbour to a placed member through its kept edge.
     /// The placed begin records the neighbour owed (PlacedPeerWired) for the

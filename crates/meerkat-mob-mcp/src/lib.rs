@@ -905,12 +905,12 @@ impl MobStandingWords {
             standing,
             reason,
             causes,
-            counts: Some(meerkat_contracts::WireMobStandingCounts {
-                roster_transitions: count(observation.busy.roster_transitions),
-                runs: count(observation.busy.runs),
-                parked_admission: count(observation.busy.parked_admission),
-                foreground_owners: count(observation.busy.foreground_owners),
-            }),
+            counts: Some(meerkat_contracts::WireMobStandingCounts::new(
+                count(observation.busy.roster_transitions),
+                count(observation.busy.runs),
+                count(observation.busy.parked_admission),
+                count(observation.busy.foreground_owners),
+            )),
             composed: None,
         }
     }
@@ -938,10 +938,10 @@ impl MobStandingWords {
             reason: None,
             causes: Vec::new(),
             counts: own.counts,
-            composed: Some(meerkat_contracts::WireMobStandingComposed {
-                own_standing: own.standing,
-                own_causes: own.causes,
-            }),
+            composed: Some(meerkat_contracts::WireMobStandingComposed::new(
+                own.standing,
+                own.causes,
+            )),
         }
     }
 
@@ -1093,14 +1093,14 @@ impl MobStandingWords {
     }
 
     fn into_wire(self, mob_id: &MobId) -> meerkat_contracts::MobStandingResult {
-        meerkat_contracts::MobStandingResult {
-            mob_id: mob_id.to_string(),
-            standing: self.standing,
-            reason: self.reason,
-            causes: self.causes,
-            counts: self.counts,
-            composed: self.composed,
-        }
+        meerkat_contracts::MobStandingResult::new(
+            mob_id.to_string(),
+            self.standing,
+            self.reason,
+            self.causes,
+            self.counts,
+            self.composed,
+        )
     }
 }
 

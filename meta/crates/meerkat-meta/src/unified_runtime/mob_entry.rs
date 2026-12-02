@@ -1669,6 +1669,30 @@ impl MobResolver {
         Err(not_the_default)
     }
 
+    /// Whether this host serves the mob `mob_id`, for a caller that must
+    /// tell "no" from "not known": `Some(true)` for the default mob and for
+    /// a mob the mob set serves beside it, loaded or stored and not loaded;
+    /// `Some(false)` for a mob the set's records do not serve; `None` when
+    /// a record could not be read, or the runtime's table of the host's
+    /// other mobs is gone. Nothing is built or loaded.
+    /// [`Self::served_mob_id`] answers a request from the same reads and
+    /// takes "not known" for "no".
+    pub(crate) async fn serves_without_a_load(&self, mob_id: &MobId) -> Option<bool> {
+        #[cfg(test)]
+        {
+            if self.second_mob_in_tests(Some(mob_id), false).is_some() {
+                return Some(true);
+            }
+        }
+        if mob_id == &self.default_resolved.mob_id {
+            return Some(true);
+        }
+        match self.hosted_mobs.upgrade() {
+            Some(other_mobs) => other_mobs.serves_read(mob_id).await,
+            None => None,
+        }
+    }
+
     /// Remove the topology state of the mob `mob_id`, a mob this host
     /// served beside its default mob and its mob set destroyed: the state
     /// file of every incarnation of that id and its lock, beside where the

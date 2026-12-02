@@ -67,8 +67,21 @@
 //!   call inside an impl block would define are not seen and count as
 //!   missing.
 //! - Renamed imports. The trait of an impl is matched by the last segment
-//!   of its path as written: `use path::Trait as Other; impl Other for T`
-//!   is not matched.
+//!   of its path as written, under the trait's own name or under a name a
+//!   `use ... as` gives it in a production file of the same crate (`use
+//!   path::Trait as Other; impl Other for T` is read as an impl of `Trait`
+//!   in every file of that crate: a child module can take its parent's
+//!   rename with `use super::*`). A rename of such a name gives the trait
+//!   that name too, to the end of the chain. The crate of a file is the
+//!   nearest directory above it that holds a `Cargo.toml`. The name is
+//!   followed in no other crate: another crate's own `Other` is not the
+//!   trait. The match is by name alone: a rename of another item that has
+//!   a declared trait's name gives a name too, and inside the renaming
+//!   crate an unrelated trait of a taken name would be read as the
+//!   declared one; either can only make the gate fail, on an impl under
+//!   that name. Not followed, so an impl under such a name is not seen: a
+//!   name one crate gives the trait and another crate imports (a re-export
+//!   under a new name), and a rename made outside the scan roots.
 //! - An inline module that carries a `#[path]` attribute of its own is
 //!   resolved as if it had none.
 //! - Module declarations the walk does not see. Three forms of a `mod`
@@ -107,7 +120,8 @@ pub const INHERITED_REASON: &str = "inherited at the gate's landing, not yet jud
 /// What this read does not see, printed at the head of every run.
 pub const LIMITS_LINE: &str = "wrapper-forwarding gate: not seen by this read: an impl a macro \
      produces without spelling the trait, or by a call of a macro defined outside the scan roots; \
-     an impl through a renamed import of a declared trait; a `mod` declaration inside a macro \
+     an impl under a name a declared trait is given by a rename in another crate (a re-export \
+     under a new name) or outside the scan roots; a `mod` declaration inside a macro \
      call, in a crate root not named lib.rs, main.rs or mod.rs, or with `#[path]` in a file \
      outside the scan roots (a file such a declaration compiles for production is taken for \
      test-only when a seen declaration gates it for tests); a type declared unused that \
@@ -607,40 +621,96 @@ fn scan_impls(
     files.sort();
     files.dedup();
 
-    // First pass, text only: the files that can hold an impl of a declared
-    // trait, and the files whose `#[path]` attributes can declare a module
-    // file from anywhere.
+    // First pass, text only: the files that spell a declared trait's name,
+    // and the files whose `#[path]` attributes can declare a module file
+    // from anywhere.
     let mut modules = ModuleTree::default();
-    let mut relevant = Vec::new();
+    let mut naming = Vec::new();
     for path in &files {
         let source =
             fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         if source.contains("#[path") {
             modules.path_attr_files.push(path.clone());
         }
-        // A file that never spells a declared trait's name holds no impl of
-        // one and no macro body naming one: skipping the parse is sound.
         if trait_names.iter().any(|name| source.contains(name)) {
-            relevant.push(path.clone());
+            naming.push(path.clone());
         }
     }
 
+    // Second pass: parse the files that spell a declared trait's name, and
+    // take every other name a `use ... as` gives one of them, to a fixed
+    // point: a rename of a name the trait already has gives it that name
+    // too. A rename can only stand where the renamed name is spelled, so
+    // each sweep reads the parsed files again with the names known so far,
+    // and then parses the files of a crate that gained a name and spell one
+    // of its names. A name is taken once and never changed, and each sweep
+    // but the last takes one that a file spells, so the sweeps end; a
+    // rename of a name to itself, or back to a name already taken, takes
+    // none. A name is followed in every file of the crate that makes it (a
+    // child module takes its parent's renamed import with `use super::*`)
+    // and in no other crate, where the same name can be an unrelated item.
+    let mut parsed: BTreeMap<PathBuf, syn::File> = BTreeMap::new();
+    for path in &naming {
+        parsed.insert(path.clone(), parse_production_file(root, path)?);
+    }
+    let mut aliases: BTreeMap<PathBuf, BTreeMap<String, String>> = BTreeMap::new();
+    let mut rename_findings: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut grew: BTreeSet<PathBuf> = BTreeSet::new();
+        for (path, file) in &parsed {
+            let scope = crate_scope(root, path);
+            let names = aliases.entry(scope.clone()).or_default();
+            let before = names.len();
+            let mut renames = RenameCollector {
+                trait_names,
+                aliases: names,
+                findings: &mut rename_findings,
+                rel: relative(root, path),
+            };
+            renames.visit_file(file);
+            if names.len() > before {
+                grew.insert(scope);
+            }
+        }
+        if grew.is_empty() {
+            break;
+        }
+        for path in &files {
+            if parsed.contains_key(path) {
+                continue;
+            }
+            let scope = crate_scope(root, path);
+            if !grew.contains(&scope) {
+                continue;
+            }
+            let Some(names) = aliases.get(&scope) else {
+                continue;
+            };
+            let source =
+                fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+            if names.keys().any(|alias| source.contains(alias.as_str())) {
+                parsed.insert(path.clone(), parse_production_file(root, path)?);
+            }
+        }
+    }
+    findings.extend(rename_findings);
+
+    // The parsed files are the ones that can hold an impl of a declared
+    // trait or a macro body naming one: those that spell its name, and
+    // those that spell a name a rename of their own crate gave it. A file
+    // that spells neither holds none: skipping its parse is sound.
+    let no_aliases = BTreeMap::new();
     let mut found = Vec::new();
-    for path in &relevant {
-        let source =
-            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    for (path, file) in &parsed {
         let rel = relative(root, path);
-        // Fail closed on production code the gate cannot parse.
-        let mut parsed = syn::parse_file(&source)
-            .with_context(|| format!("wrapper-forwarding gate cannot parse {rel}"))?;
-        strip_test_only_items(&mut parsed.items);
         let mut collector = ImplCollector {
             trait_names,
+            aliases: aliases.get(&crate_scope(root, path)).unwrap_or(&no_aliases),
             rel: &rel,
             found: Vec::new(),
             macro_findings: Vec::new(),
         };
-        collector.visit_file(&parsed);
+        collector.visit_file(file);
         if collector.found.is_empty() && collector.macro_findings.is_empty() {
             continue;
         }
@@ -653,10 +723,96 @@ fn scan_impls(
     Ok(found)
 }
 
+/// One production file, parsed, without its test-only items. Fail closed on
+/// production code the gate cannot parse.
+fn parse_production_file(root: &Path, path: &Path) -> Result<syn::File> {
+    let source = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut parsed = syn::parse_file(&source).with_context(|| {
+        format!(
+            "wrapper-forwarding gate cannot parse {}",
+            relative(root, path)
+        )
+    })?;
+    strip_test_only_items(&mut parsed.items);
+    Ok(parsed)
+}
+
+/// The crate a file belongs to, as a directory: the nearest one above the
+/// file and below the repository root that holds a `Cargo.toml`; without
+/// one, the directory that holds the path's first `src`; without that, the
+/// file's own directory.
+fn crate_scope(root: &Path, path: &Path) -> PathBuf {
+    let mut dir = path.parent();
+    while let Some(current) = dir {
+        if current == root || !current.starts_with(root) {
+            break;
+        }
+        if current.join("Cargo.toml").is_file() {
+            return current.to_path_buf();
+        }
+        dir = current.parent();
+    }
+    let mut scope = root.to_path_buf();
+    for component in path.strip_prefix(root).unwrap_or(path).components() {
+        if component.as_os_str() == "src" {
+            return scope;
+        }
+        scope.push(component);
+    }
+    path.parent().unwrap_or(root).to_path_buf()
+}
+
+/// Takes the names a `use ... as` gives a declared trait in one crate:
+/// `use path::Service as CoreService` makes `CoreService` a name of
+/// `Service` there, and a rename of `CoreService` then gives it one more.
+/// `as _` gives no name. A name two declared traits are renamed to in one
+/// crate is a finding: the gate could not say which trait an impl under it
+/// is of, and keeps the name for the trait that took it first.
+struct RenameCollector<'a> {
+    trait_names: &'a BTreeSet<&'a str>,
+    aliases: &'a mut BTreeMap<String, String>,
+    findings: &'a mut BTreeSet<String>,
+    rel: String,
+}
+
+impl<'ast> Visit<'ast> for RenameCollector<'_> {
+    fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        let written = rename.ident.to_string();
+        let alias = rename.rename.to_string();
+        if alias == "_" || self.trait_names.contains(alias.as_str()) {
+            return;
+        }
+        let original = if self.trait_names.contains(written.as_str()) {
+            written
+        } else if let Some(known) = self.aliases.get(&written) {
+            known.clone()
+        } else {
+            return;
+        };
+        match self.aliases.get(&alias) {
+            Some(known) if known != &original => {
+                self.findings.insert(format!(
+                    "{}:{}: `{alias}` renames `{original}` here and `{known}` elsewhere in this \
+                     crate: the gate cannot tell which trait an impl under that name is of",
+                    self.rel,
+                    rename.rename.span().start().line,
+                ));
+            }
+            Some(_) => {}
+            None => {
+                self.aliases.insert(alias, original);
+            }
+        }
+    }
+}
+
 /// Finds the impls of the declared traits wherever an item can stand, and
-/// the macro bodies that spell one.
+/// the macro bodies that spell one. A trait is matched by the last segment
+/// of its path as written, under its own name or a name a rename of the
+/// file's crate gave it.
 struct ImplCollector<'a> {
     trait_names: &'a BTreeSet<&'a str>,
+    aliases: &'a BTreeMap<String, String>,
     rel: &'a str,
     found: Vec<FoundImpl>,
     macro_findings: Vec<String>,
@@ -667,8 +823,13 @@ impl<'ast> Visit<'ast> for ImplCollector<'_> {
         if let Some((_, path, _)) = &item_impl.trait_
             && let Some(segment) = path.segments.last()
         {
-            let trait_name = segment.ident.to_string();
-            if self.trait_names.contains(trait_name.as_str()) {
+            let written = segment.ident.to_string();
+            let trait_name = if self.trait_names.contains(written.as_str()) {
+                Some(written)
+            } else {
+                self.aliases.get(&written).cloned()
+            };
+            if let Some(trait_name) = trait_name {
                 let methods = item_impl
                     .items
                     .iter()
@@ -690,19 +851,30 @@ impl<'ast> Visit<'ast> for ImplCollector<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        for trait_name in self.trait_names {
-            if tokens_hold_an_impl_of(mac.tokens.clone(), trait_name) {
-                self.macro_findings.push(format!(
-                    "{}:{}: a macro body holds an impl of `{trait_name}`, which the gate cannot \
-                     read: write the impl out",
-                    self.rel,
-                    mac.path.segments.first().map_or(1, |segment| segment
-                        .ident
-                        .span()
-                        .start()
-                        .line),
-                ));
+        // Copies of the two references: the names borrow from the scan, not
+        // from this collector.
+        let trait_names = self.trait_names;
+        let aliases = self.aliases;
+        let own = trait_names.iter().map(|name| (*name, *name));
+        let renamed = aliases
+            .iter()
+            .map(|(alias, name)| (alias.as_str(), name.as_str()));
+        let mut named: BTreeSet<&str> = BTreeSet::new();
+        for (written, trait_name) in own.chain(renamed) {
+            if !named.contains(trait_name) && tokens_hold_an_impl_of(mac.tokens.clone(), written) {
+                named.insert(trait_name);
             }
+        }
+        for trait_name in named {
+            self.macro_findings.push(format!(
+                "{}:{}: a macro body holds an impl of `{trait_name}`, which the gate cannot \
+                 read: write the impl out",
+                self.rel,
+                mac.path
+                    .segments
+                    .first()
+                    .map_or(1, |segment| segment.ident.span().start().line),
+            ));
         }
         syn::visit::visit_macro(self, mac);
     }
@@ -1217,8 +1389,11 @@ role = "wrapper"
             "wrapper-forwarding gate found:\n{}",
             joined(&report)
         );
-        // Not vacuous: the declared set is read and holds wrappers.
-        assert!(report.traits >= 5, "{}", report.clean_line());
+        // Not vacuous: the declared set is read and holds wrappers. The two
+        // declared impls of the comms runtime trait are written under a
+        // renamed import: a read that did not follow the rename would report
+        // both as declared and not found.
+        assert!(report.traits >= 6, "{}", report.clean_line());
         assert!(report.wrapper_impls >= 15, "{}", report.clean_line());
         assert!(report.base_impls >= 1, "{}", report.clean_line());
     }
@@ -1723,6 +1898,219 @@ mod tests {{
                 ("crates/demo/src/elsewhere/moved.rs", FILE_DOUBLE),
             ],
             &format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}"),
+        );
+        assert!(report.findings.is_empty(), "{}", joined(&report));
+    }
+
+    const RENAMED_WRAPPER: &str = r"
+use crate::service::Service as RenamedService;
+pub struct Wrapper { inner: crate::real::Real }
+impl RenamedService for Wrapper {
+    fn required(&self) -> u8 { self.inner.required() }
+    fn provided(&self) -> u8 { self.inner.provided() }
+}
+";
+
+    /// The production impl of a trait is often written under the name the
+    /// file imports the trait by. The impl is read under the trait's own
+    /// name: it must be declared, and a wrapper is held to every method.
+    #[test]
+    fn an_impl_through_a_renamed_import_is_read_as_an_impl_of_the_trait() {
+        let report = check(
+            &[("crates/demo/src/wrapper.rs", RENAMED_WRAPPER)],
+            DECLARATION_HEAD,
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].starts_with(
+                "crates/demo/src/wrapper.rs:4: `impl Service for Wrapper` is not declared"
+            ),
+            "{}",
+            joined(&report)
+        );
+
+        let report = check(
+            &[("crates/demo/src/wrapper.rs", RENAMED_WRAPPER)],
+            &format!("{DECLARATION_HEAD}{WRAPPER_DECLARATION}"),
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].starts_with(
+                "crates/demo/src/wrapper.rs:4: wrapper `impl Service for Wrapper` does not define `refused`"
+            ),
+            "{}",
+            joined(&report)
+        );
+    }
+
+    /// The rename can stand in another file of the same crate (a parent
+    /// module's `use`, taken by `use super::*`), in a group, and in a file
+    /// that never spells the trait's own name.
+    #[test]
+    fn a_rename_made_in_another_file_is_followed() {
+        let report = check(
+            &[
+                (
+                    "crates/demo/src/lib.rs",
+                    "pub mod real;\npub mod service;\npub mod wrapper;\nuse crate::service::{Service as Svc};\n",
+                ),
+                (
+                    "crates/demo/src/wrapper.rs",
+                    "use super::*;\npub struct Wrapper { inner: crate::real::Real }\nimpl Svc for Wrapper {\n    fn required(&self) -> u8 { self.inner.required() }\n}\n",
+                ),
+            ],
+            DECLARATION_HEAD,
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].starts_with(
+                "crates/demo/src/wrapper.rs:3: `impl Service for Wrapper` is not declared"
+            ),
+            "{}",
+            joined(&report)
+        );
+    }
+
+    /// A rename of a name the trait already has gives it that name too: a
+    /// chain of renames is followed to its end, into a file that spells
+    /// neither the trait's own name nor its first other name, whatever the
+    /// order the renames are written in. A rename of a name to itself and a
+    /// ring of renames end.
+    #[test]
+    fn a_rename_of_a_renamed_name_is_followed_to_its_end() {
+        const RENAMING_ROOT: &str = "pub mod real;\npub mod service;\npub mod wrapper;\nuse crate::service::Service as Svc;\n";
+        let report = check(
+            &[
+                ("crates/demo/src/lib.rs", RENAMING_ROOT),
+                (
+                    "crates/demo/src/wrapper.rs",
+                    "use crate::Svc as Again;\npub struct Wrapper { inner: crate::real::Real }\nimpl Again for Wrapper {\n    fn required(&self) -> u8 { self.inner.required() }\n}\n",
+                ),
+            ],
+            DECLARATION_HEAD,
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].starts_with(
+                "crates/demo/src/wrapper.rs:3: `impl Service for Wrapper` is not declared"
+            ),
+            "{}",
+            joined(&report)
+        );
+
+        let report = check(
+            &[
+                ("crates/demo/src/lib.rs", RENAMING_ROOT),
+                (
+                    "crates/demo/src/wrapper.rs",
+                    "use crate::Mid as Last;\nuse crate::Svc as Mid;\nuse crate::Last as Svc;\nuse crate::Last as Last;\npub struct Wrapper { inner: crate::real::Real }\nimpl Last for Wrapper {\n    fn required(&self) -> u8 { self.inner.required() }\n}\n",
+                ),
+            ],
+            DECLARATION_HEAD,
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].starts_with(
+                "crates/demo/src/wrapper.rs:6: `impl Service for Wrapper` is not declared"
+            ),
+            "{}",
+            joined(&report)
+        );
+    }
+
+    /// A rename names the trait in the crate that makes it, and in no other:
+    /// another crate's own trait of that name is not the declared trait, and
+    /// an impl of it is no finding. The crate is told by its `src` directory
+    /// where it has no manifest, and by the nearest manifest above the file
+    /// where there is one: a crate nested under another's `src` is its own.
+    #[test]
+    fn a_rename_in_one_crate_names_nothing_in_another_crate() {
+        const RENAMING_ROOT: &str = "pub mod real;\npub mod service;\npub mod wrapper;\nuse crate::service::Service as Svc;\n";
+        const OTHER_CRATE: &str = "pub trait Svc {\n    fn own(&self) -> u8;\n}\npub struct Thing;\nimpl Svc for Thing {\n    fn own(&self) -> u8 { 1 }\n}\n";
+        let report = check(
+            &[
+                ("crates/demo/src/lib.rs", RENAMING_ROOT),
+                ("crates/demo/src/wrapper.rs", "pub struct Unrelated;\n"),
+                ("crates/other/src/lib.rs", OTHER_CRATE),
+            ],
+            DECLARATION_HEAD,
+        );
+        assert!(report.findings.is_empty(), "{}", joined(&report));
+
+        let report = check(
+            &[
+                ("crates/demo/src/lib.rs", RENAMING_ROOT),
+                ("crates/demo/src/wrapper.rs", "pub struct Unrelated;\n"),
+                (
+                    "crates/demo/src/nested/Cargo.toml",
+                    "[package]\nname = \"nested\"\n",
+                ),
+                ("crates/demo/src/nested/lib.rs", OTHER_CRATE),
+            ],
+            DECLARATION_HEAD,
+        );
+        assert!(report.findings.is_empty(), "{}", joined(&report));
+    }
+
+    /// One name given to two declared traits cannot be told apart in an impl
+    /// head: the gate says so. The name stays with the trait that took it
+    /// first.
+    #[test]
+    fn a_name_that_renames_two_declared_traits_is_a_finding() {
+        let declaration = format!(
+            "{DECLARATION_HEAD}\n[[trait]]\nname = \"Other\"\nfile = \"crates/demo/src/other.rs\"\nmin_methods = 1\n"
+        );
+        let report = check(
+            &[
+                (
+                    "crates/demo/src/lib.rs",
+                    "pub mod other;\npub mod real;\npub mod service;\npub mod wrapper;\n",
+                ),
+                (
+                    "crates/demo/src/other.rs",
+                    "pub trait Other {\n    fn other(&self) -> u8 { 0 }\n}\nuse crate::service::Service as Shared;\n",
+                ),
+                (
+                    "crates/demo/src/wrapper.rs",
+                    "use crate::other::Other as Shared;\n",
+                ),
+            ],
+            &declaration,
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].starts_with(
+                "crates/demo/src/wrapper.rs:1: `Shared` renames `Other` here and `Service` elsewhere"
+            ),
+            "{}",
+            joined(&report)
+        );
+    }
+
+    /// A macro body that spells the impl under the renamed import fails the
+    /// gate like one that spells the trait's own name; `as _` names nothing.
+    #[test]
+    fn a_renamed_import_is_followed_into_macro_bodies_and_underscore_is_no_name() {
+        let report = check(
+            &[(
+                "crates/demo/src/wrapper.rs",
+                "use crate::service::Service as RenamedService;\nmacro_rules! wrap {\n    ($t:ty) => {\n        impl RenamedService for $t {\n            fn required(&self) -> u8 { 1 }\n        }\n    };\n}\n",
+            )],
+            DECLARATION_HEAD,
+        );
+        assert_eq!(report.findings.len(), 1, "{}", joined(&report));
+        assert!(
+            report.findings[0].contains("a macro body holds an impl of `Service`"),
+            "{}",
+            joined(&report)
+        );
+
+        let report = check(
+            &[(
+                "crates/demo/src/wrapper.rs",
+                "use crate::service::Service as _;\npub struct Wrapper;\n",
+            )],
+            DECLARATION_HEAD,
         );
         assert!(report.findings.is_empty(), "{}", joined(&report));
     }

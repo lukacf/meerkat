@@ -2,9 +2,10 @@
 # (`cargo run -p xtask -- wrapper-forwarding`; crates/xtask/src/wrapper_forwarding.rs).
 #
 # A trait listed here has provided methods whose defaults refuse or answer
-# nothing, and production wrappers that hold another implementor of it. A
-# wrapper that does not define a provided method answers the default instead
-# of the implementor it wraps, and the compiler says nothing.
+# nothing, and production types that hold another implementor of it or may
+# come to hold one. A wrapper that does not define a provided method answers
+# the default instead of the implementor it wraps, and the compiler says
+# nothing.
 #
 # - [[trait]]: a checked trait, the file that defines it, and the fewest
 #   methods a sound read of it finds.
@@ -59,6 +60,25 @@ min_methods = 4
 name = "MobSessionService"
 file = "crates/meerkat-mob/src/runtime/session_service.rs"
 min_methods = 95
+
+[[trait]]
+name = "CommsRuntime"
+file = "crates/meerkat-core/src/agent.rs"
+min_methods = 48
+
+[[impl]]
+trait = "CommsRuntime"
+target = "CommsRuntime"
+file = "crates/meerkat-comms/src/runtime/comms_runtime.rs"
+role = "base"
+reason = "the comms runtime itself, the type the comms crate names CommsRuntime (its impl is written under the trait's renamed import CoreCommsRuntime): it holds no other implementor of the trait"
+
+[[impl]]
+trait = "CommsRuntime"
+target = "LocalCommsRuntime"
+file = "crates/meerkat-mob-mcp/src/lib.rs"
+role = "base"
+reason = "the comms runtime the mob surface's own in-memory session service gives each of its sessions: it holds no other implementor of the trait, and it keeps no interaction streams, so the stream lookup's default (no sender) and the give-back's default (the sender is dropped) are its own answers"
 
 [[impl]]
 trait = "SessionService"

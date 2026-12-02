@@ -3836,11 +3836,14 @@ comms = true
     /// targets alone (`read_item_targets`, the second read of an answer made
     /// by two) until a write of the row's has landed. An answer the store
     /// gives from one read never asks that second read, so nothing can land
-    /// between its item and its targets.
+    /// between its item and its targets. It can also be told to fail that
+    /// read: a write that reads the targets after its commit then meets a
+    /// failed read, and one that answers from itself does not.
     struct HeldSecondRead {
         inner: Arc<dyn meerkat::WorkGraphStore>,
         between: tokio::sync::Mutex<Option<WriteBetween>>,
         second_reads: std::sync::atomic::AtomicUsize,
+        second_reads_fail: std::sync::atomic::AtomicBool,
     }
 
     impl HeldSecondRead {
@@ -3849,12 +3852,19 @@ comms = true
                 inner,
                 between: tokio::sync::Mutex::new(None),
                 second_reads: std::sync::atomic::AtomicUsize::new(0),
+                second_reads_fail: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
         /// The write that lands when the next read of targets alone is asked.
         async fn land_between(&self, write: WriteBetween) {
             *self.between.lock().await = Some(write);
+        }
+
+        /// From now on a read of targets alone fails.
+        fn fail_second_reads(&self) {
+            self.second_reads_fail
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
 
         /// How many reads of targets alone were asked.
@@ -4009,11 +4019,63 @@ comms = true
         ) -> Result<Vec<meerkat::WorkItemTargets>, meerkat::WorkGraphError> {
             self.second_reads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .second_reads_fail
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(meerkat::WorkGraphError::Store(
+                    "this view cannot read targets alone".to_string(),
+                ));
+            }
             let between = self.between.lock().await.take();
             if let Some(write) = between {
                 write.await;
             }
             self.inner.read_item_targets(items).await
+        }
+
+        async fn update_item_with_targets_cas(
+            &self,
+            item: meerkat::WorkItem,
+            expected_previous_revision: u64,
+            event: meerkat::WorkGraphEvent,
+            targets: meerkat::WorkItemTargetsUpdate,
+        ) -> Result<(meerkat::WorkItem, meerkat::WorkItemTargets), meerkat::WorkGraphError>
+        {
+            self.inner
+                .update_item_with_targets_cas(item, expected_previous_revision, event, targets)
+                .await
+        }
+
+        async fn claim_item_atomically(
+            &self,
+            realm_id: &str,
+            namespace: &meerkat::WorkNamespace,
+            request: meerkat::ClaimWorkItemRequest,
+            observed_at: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Option<meerkat::WorkItem>, meerkat::WorkGraphError> {
+            self.inner
+                .claim_item_atomically(realm_id, namespace, request, observed_at)
+                .await
+        }
+
+        async fn reconcile_child_join_atomically(
+            &self,
+            realm_id: &str,
+            namespace: &meerkat::WorkNamespace,
+            parent_id: &meerkat::WorkItemId,
+            expected_revision: u64,
+            observed_at: chrono::DateTime<chrono::Utc>,
+        ) -> Result<Option<meerkat::WorkItem>, meerkat::WorkGraphError> {
+            self.inner
+                .reconcile_child_join_atomically(
+                    realm_id,
+                    namespace,
+                    parent_id,
+                    expected_revision,
+                    observed_at,
+                )
+                .await
         }
 
         async fn get_item_with_targets(
@@ -4116,6 +4178,189 @@ comms = true
             held.second_reads(),
             0,
             "one store read answered the item and its targets"
+        );
+        runtime.handle().stop().await.expect("stop");
+    }
+
+    /// A COMMITTED WRITE IS NEVER ANSWERED AS A FAILURE FOR A READ MADE
+    /// AFTER IT. The methods that write an item and are no create and no
+    /// update read the item's targets after the write, for their answer.
+    /// Over a store view that fails that read each still succeeds: it
+    /// answers the item as the write left it, its released members exactly
+    /// and no target, and `targets_not_read` with the one cause beside it.
+    /// A goal method answers its attention binding whole as well. An update
+    /// asks no read after its write and answers the target the item keeps.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_committed_write_is_answered_when_its_targets_cannot_be_read() {
+        let (runtime, service, _dispatcher, _dir, _mob_id) = bootstrapped_tool_plane().await;
+        let admission = runtime.workgraph_admission();
+        let create: meerkat::CreateWorkItemWithTargets =
+            serde_json::from_value(serde_json::json!({
+                "title": "written while the targets cannot be read",
+                "finish_by": FINISH_BY,
+            }))
+            .expect("create arguments");
+        let created = service
+            .create_with_targets(create.request, create.targets)
+            .await
+            .expect("create");
+        let goal = rpc_goal_create(
+            &service,
+            &admission,
+            "a goal written while the targets cannot be read",
+            serde_json::json!({ "kind": "session", "session_id": SESSION_FREE }),
+        )
+        .await
+        .expect("goal create");
+        let binding_id = goal["attention"]["binding_id"].clone();
+        let goal_id: meerkat::WorkItemId =
+            serde_json::from_value(goal["item"]["id"].clone()).expect("the goal's item id");
+
+        let held = HeldSecondRead::over(Arc::clone(service.store()));
+        held.fail_second_reads();
+        let writer = WorkGraphService::with_scope(
+            held.clone(),
+            service.default_realm_id().to_string(),
+            service.default_namespace().clone(),
+        );
+        let not_read = serde_json::json!({ "cause": "read_failed_after_write" });
+
+        let item_id = created.item.id.clone();
+        let mut revision = created.item.revision;
+        for (method, params) in [
+            (
+                "meta/workgraph/evidence/add",
+                serde_json::json!({ "evidence": { "kind": "finding", "id": "e1" } }),
+            ),
+            (
+                "meta/workgraph/claim",
+                serde_json::json!({ "owner": { "kind": "agent", "id": "a-worker" } }),
+            ),
+            ("meta/workgraph/release", serde_json::json!({})),
+            ("meta/workgraph/block", serde_json::json!({})),
+            (
+                "meta/workgraph/close",
+                serde_json::json!({ "status": "cancelled" }),
+            ),
+        ] {
+            let mut params = params;
+            params["id"] = serde_json::to_value(&item_id).expect("item id");
+            params["expected_revision"] = serde_json::json!(revision);
+            let answer = crate::rpc::workgraph_methods::handle_workgraph_method(
+                Some(&writer),
+                &admission,
+                crate::rpc::workgraph_methods::WorkgraphSurface::HostStdin,
+                method,
+                &params,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{method}: a committed write is answered: {error:?}"));
+            assert_eq!(answer["targets_not_read"], not_read, "{method}: {answer}");
+            assert_eq!(
+                answer.as_object().map(serde_json::Map::len),
+                Some(2),
+                "{method} answers the item and the one typed member: {answer}"
+            );
+            assert!(
+                answer["item"].get("finish_by").is_none(),
+                "{method} names no target it could not read: {answer}"
+            );
+            let written = service
+                .get(None, None, item_id.clone())
+                .await
+                .unwrap_or_else(|error| panic!("{method}: get: {error}"));
+            assert_eq!(
+                answer["item"],
+                serde_json::to_value(&written).expect("item"),
+                "{method} answers the item as the write left it"
+            );
+            assert!(written.revision > revision, "{method} moved the item");
+            revision = written.revision;
+        }
+
+        // The two goal methods: the item, the binding whole, and the member.
+        let mut goal_revision = goal["item"]["revision"].as_u64().expect("goal revision");
+        for (method, params) in [
+            (
+                "meta/workgraph/goal/confirm",
+                serde_json::json!({ "evidence": { "kind": "finding", "id": "e-goal" } }),
+            ),
+            (
+                "meta/workgraph/goal/request_close",
+                serde_json::json!({ "status": "cancelled" }),
+            ),
+        ] {
+            let mut params = params;
+            params["binding_id"] = binding_id.clone();
+            params["expected_revision"] = serde_json::json!(goal_revision);
+            let answer = crate::rpc::workgraph_methods::handle_workgraph_method(
+                Some(&writer),
+                &admission,
+                crate::rpc::workgraph_methods::WorkgraphSurface::HostStdin,
+                method,
+                &params,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{method}: a committed write is answered: {error:?}"));
+            assert_eq!(answer["targets_not_read"], not_read, "{method}: {answer}");
+            assert_eq!(
+                answer.as_object().map(serde_json::Map::len),
+                Some(3),
+                "{method} answers the item, the binding and the one typed member: {answer}"
+            );
+            assert_eq!(
+                answer["attention"]["binding_id"], binding_id,
+                "{method} answers its binding whole: {answer}"
+            );
+            let written = service
+                .get(None, None, goal_id.clone())
+                .await
+                .unwrap_or_else(|error| panic!("{method}: get: {error}"));
+            assert_eq!(
+                answer["item"],
+                serde_json::to_value(&written).expect("item"),
+                "{method} answers the goal's item as the write left it"
+            );
+            assert!(written.revision > goal_revision, "{method} moved the goal");
+            goal_revision = written.revision;
+        }
+        assert_eq!(
+            held.second_reads(),
+            7,
+            "each of the seven writes asked the targets once after it"
+        );
+
+        // An update asks no read after its write: a second item, renamed
+        // through the same view, is answered with the target it keeps.
+        let create: meerkat::CreateWorkItemWithTargets =
+            serde_json::from_value(serde_json::json!({
+                "title": "updated while the targets cannot be read alone",
+                "finish_by": FINISH_BY,
+            }))
+            .expect("create arguments");
+        let kept = service
+            .create_with_targets(create.request, create.targets)
+            .await
+            .expect("create");
+        let renamed = crate::rpc::workgraph_methods::handle_workgraph_method(
+            Some(&writer),
+            &admission,
+            crate::rpc::workgraph_methods::WorkgraphSurface::HostStdin,
+            "meta/workgraph/update",
+            &serde_json::json!({
+                "id": kept.item.id,
+                "expected_revision": kept.item.revision,
+                "title": "renamed",
+            }),
+        )
+        .await
+        .expect("update");
+        assert_eq!(renamed["item"]["finish_by"], FINISH_BY, "{renamed}");
+        assert!(renamed.get("targets_not_read").is_none(), "{renamed}");
+        assert_eq!(
+            held.second_reads(),
+            7,
+            "an update reads no targets after its write"
         );
         runtime.handle().stop().await.expect("stop");
     }

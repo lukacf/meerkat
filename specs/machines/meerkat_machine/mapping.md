@@ -941,6 +941,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResolveEmptyResumeRetirementKeepServingStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `KeepEmptyResumeForStarterJobStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ClaimCompositionResidencyIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -2870,6 +2885,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResolveAdmissionPlanWorkgraphAttentionContinuationRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ResolveAdmissionPlanOperationIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4319,6 +4349,231 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ClassifyOperationCompletionWakeIgnoreIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationContinuesIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationContinuesAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationContinuesRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationContinuesRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationContinuesStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterContinuationDeclinesStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingOwedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterOutstandingSettledStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `DeclareOperationStarterJobStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeAdmissibleStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyOperationStarterResumeRefusedStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobKeepsIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobKeepsAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobKeepsRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobKeepsRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobKeepsStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobWithdrawsStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleOperationStarterJobAfterEndStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainHoldingReservationIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainHoldingReservationAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainHoldingReservationRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainKeptIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainKeptAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResetStarterContinuationChainKeptRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnReservedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnReservedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnWithheldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnWithheldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReserveStarterJobEndedTurnWithheldRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleStarterJobEndedTurnReservationKeptIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleStarterJobEndedTurnReservationKeptAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleStarterJobEndedTurnReservationKeptRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleStarterJobEndedTurnReservationReleasedIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleStarterJobEndedTurnReservationReleasedAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `SettleStarterJobEndedTurnReservationReleasedRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ReleaseOperationStarterDeliveryStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `ClassifyOperationDurabilityDiscardIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4439,6 +4694,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `EvictCompletedOpStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `EvictCompletedOpHeldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EvictCompletedOpHeldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EvictCompletedOpHeldRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EvictCompletedOpHeldRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EvictCompletedOpHeldStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `CollectCompletedOpIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -4452,6 +4722,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `CollectCompletedOpStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CollectCompletedOpHeldStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `AdmitSurfaceRequestAcceptedInitializing`
@@ -9970,6 +10255,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `LiveCloseReplayEnded`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `OperationStarterContinuationClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `OperationStarterOutstandingClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `OperationStarterResumeClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `StarterJobEndedTurnReservation`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `CompletedOpEvictionHeld`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Invariants
 - `live_delegation_steer_records_are_authorized_and_single`
@@ -10219,6 +10519,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `no_action_reason_stands_only_at_a_round_end`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `starter_continuation_chain_is_within_its_bound`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `open_starter_turn_reservation_holds_a_place`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

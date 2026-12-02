@@ -1701,6 +1701,59 @@ meerkat_machine_later_runtime_internal_inputs!(
         BeginLiveCloseReplay,
         EndLiveCloseReplay,
     ],
+    // The starter fact of a background operation and its classifier, applied
+    // by the operations registry on its own instance: declared for the
+    // agent's own fresh start, settled before every end (the machine keeps
+    // the fact only for an end the job's own attempt observed), asked when a
+    // completion is about to wake the session.
+    OperationLifecycle => [
+        ClassifyOperationStarterContinuation,
+        DeclareOperationStarterJob,
+        SettleOperationStarterJob,
+    ],
+    // The reset of the job-end turn chain: the session's driver hands every
+    // admitted input's kind and origin, and the machine decides.
+    InputQueueLifecycle => [
+        ResetStarterContinuationChain,
+    ],
+    // Whether a job of the session's own agent is still owed its end's turn,
+    // asked by the operations registry of its own instance.
+    OperationLifecycle => [
+        ClassifyOperationStarterOutstanding,
+    ],
+    // Whether an ended starter job's turn may be asked as a resume of the
+    // starting run's retained work, asked by the operations registry of its
+    // own instance.
+    OperationLifecycle => [
+        ClassifyOperationStarterResume,
+    ],
+    // The reservation of a job-end turn that the retained-work carrier
+    // delivers, applied by the session's driver under the continuation
+    // arm's bound, one per wake that hands an end over.
+    InputQueueLifecycle => [
+        ReserveStarterJobEndedTurn,
+    ],
+    // The settle of a job-end turn's open reservation, applied by the
+    // session's driver: the place is kept when the wake committed a new
+    // delivery and given back when it did not.
+    InputQueueLifecycle => [
+        SettleStarterJobEndedTurnReservation,
+    ],
+    // The delivery owner's refusal of an ended starter job's committed
+    // delivery, applied by the operations registry on its own instance.
+    OperationLifecycle => [
+        ReleaseOperationStarterDelivery,
+    ],
+    // The admission plan of a job-end continuation, asked by the runtime's
+    // admission in place of `ResolveAdmissionPlan`.
+    InputQueueLifecycle => [
+        ResolveStarterJobEndAdmissionPlan,
+    ],
+    // The empty-resume verdict while a job of the session's own agent is
+    // still owed its end's turn: the registration keeps serving.
+    SessionUnregisterDrainLifecycle => [
+        KeepEmptyResumeForStarterJob,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

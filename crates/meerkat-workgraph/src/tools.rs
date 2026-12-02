@@ -5,7 +5,7 @@ use strum::IntoEnumIterator;
 
 use crate::service::ClaimWrite;
 use crate::store::WorkGraphEventFilter;
-use crate::targets::{CreateWorkItemWithTargets, UpdateWorkItemWithTargets, WorkItemTargets};
+use crate::targets::{CreateWorkItemWithTargets, UpdateWorkItemWithTargets};
 use crate::types::{
     AddEvidenceRequest, AttentionReassignRequest, ClaimWorkItemRequest, CloseWorkItemRequest,
     LinkWorkItemsRequest, PolicyEscalateRequest, ReadyWorkFilter, ReleaseWorkItemRequest,
@@ -597,25 +597,9 @@ pub(crate) async fn run_workgraph_tools_call(
             // The released request and, beside it in the same arguments, what
             // the update does to the item's targets.
             let update: UpdateWorkItemWithTargets = parse(arguments)?;
-            if update.targets.is_keep() {
-                // An update that keeps every target is the released update.
-                // It answers the item alone: a receipt names no target and
-                // costs no read of them, and a whole answer reads them after
-                // the write, as every other write's does.
-                let item = service
-                    .update(update.request.clone())
-                    .await
-                    .map_err(map_error)?;
-                let changed = Change::updated(
-                    &update.request,
-                    &update.targets,
-                    &item,
-                    &WorkItemTargets::none(),
-                );
-                return mutation_answer(service, answer, item, changed).await;
-            }
-            // An update that names a target writes item and targets in one
-            // store write, which answers both: no read follows it.
+            // An update writes item and targets in one store write, which
+            // answers both, an update that keeps every target included: no
+            // read follows it, whichever answer the call asked for.
             let view = service
                 .update_with_targets(update.request.clone(), update.targets.clone())
                 .await
@@ -2888,11 +2872,12 @@ mod tests {
         ]
     }
 
-    /// A RECEIPT COSTS NO READ OF THE TARGETS. An update that keeps the
-    /// item's target and answers a receipt asks the store for no targets:
-    /// the receipt names none. The same update asked whole reads them once,
-    /// for its answer. An update that names a target answers from its own
-    /// write, whichever answer it gives, and reads none after it.
+    /// A RECEIPT COSTS NO READ OF THE TARGETS, AND AN UPDATE ASKS NONE
+    /// AFTER ITS WRITE. An update that keeps the item's target and answers
+    /// a receipt asks the store for no targets: the receipt names none. The
+    /// same update asked whole answers the item with the target it keeps
+    /// from its own write, and reads none either. An update that names a
+    /// target answers from its own write as well, whichever answer it gives.
     #[tokio::test]
     async fn an_update_that_keeps_the_target_and_answers_a_receipt_reads_no_targets() {
         for (store, service, probe, _dir) in probed_stores() {
@@ -2940,8 +2925,8 @@ mod tests {
             assert_eq!(whole["item"]["finish_by"], FINISH_BY, "{store}: {whole}");
             assert_eq!(
                 probe.reads(),
-                1,
-                "{store}: the same update asked whole reads the targets once, for its answer"
+                0,
+                "{store}: the same update asked whole answers from its own write and reads no targets"
             );
 
             probe.forget();
@@ -2983,13 +2968,16 @@ mod tests {
     }
 
     /// A COMMITTED WRITE IS NEVER ANSWERED AS A FAILURE FOR A READ MADE
-    /// AFTER IT. A write asked for the whole item reads the item's targets
-    /// after it committed. Where that read fails the call still succeeds:
-    /// it answers the item as the write left it, its released members
-    /// exactly and no target, and beside it `targets_not_read` with the
-    /// one cause, so the caller reads the item and does not repeat the
-    /// write. A receipt asks no targets and is answered as ever. A read
-    /// back shows every write committed, and the target the item holds.
+    /// AFTER IT. A write that is no create and no update, asked for the
+    /// whole item, reads the item's targets after it committed. Where that
+    /// read fails the call still succeeds: it answers the item as the write
+    /// left it, its released members exactly and no target, and beside it
+    /// `targets_not_read` with the one cause, so the caller reads the item
+    /// and does not repeat the write. An update asks no such read: asked
+    /// whole while the targets cannot be read alone, it answers the item
+    /// with the target it keeps, from its own write, and nothing beside it.
+    /// A receipt asks no targets and is answered as ever. A read back shows
+    /// every write committed, and the target the item holds.
     #[tokio::test]
     async fn a_write_asked_whole_whose_targets_cannot_be_read_answers_the_item_and_says_so() {
         for (store, service, probe, _dir) in probed_stores() {
@@ -3013,7 +3001,6 @@ mod tests {
                     "workgraph_claim",
                     json!({ "owner": { "key": { "kind": "agent", "id": "a-worker" } } }),
                 ),
-                ("workgraph_update", json!({ "title": "renamed" })),
                 ("workgraph_release", json!({})),
                 ("workgraph_block", json!({})),
             ] {
@@ -3052,6 +3039,36 @@ mod tests {
                 );
                 revision = answered["item"]["revision"].clone();
             }
+
+            // An update that keeps the target asks no read after its write:
+            // while the targets cannot be read alone its whole answer is the
+            // item with the target it keeps, and nothing beside it.
+            let renamed = agent_call(
+                &service,
+                "workgraph_update",
+                json!({
+                    "id": id,
+                    "expected_revision": revision,
+                    "title": "renamed",
+                    "answer": "full",
+                }),
+            )
+            .await;
+            assert_eq!(
+                renamed.as_object().map(serde_json::Map::len),
+                Some(1),
+                "{store}: an update that keeps the target answers the item alone: {renamed}"
+            );
+            assert_eq!(
+                renamed["item"]["finish_by"], FINISH_BY,
+                "{store}: with the target it keeps, from its own write: {renamed}"
+            );
+            assert_eq!(renamed["item"]["title"], "renamed", "{store}: {renamed}");
+            assert!(
+                renamed["item"]["revision"].as_u64() > revision.as_u64(),
+                "{store}: the update moved the item: {renamed}"
+            );
+            revision = renamed["item"]["revision"].clone();
 
             // A receipt asks no targets: it is answered while they cannot be
             // read, and says nothing of them.

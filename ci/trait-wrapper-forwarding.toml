@@ -1,0 +1,348 @@
+# Wrapper forwarding declarations, read by `make wrapper-forwarding-gate`
+# (`cargo run -p xtask -- wrapper-forwarding`; crates/xtask/src/wrapper_forwarding.rs).
+#
+# A trait listed here has provided methods whose defaults refuse or answer
+# nothing, and production wrappers that hold another implementor of it. A
+# wrapper that does not define a provided method answers the default instead
+# of the implementor it wraps, and the compiler says nothing.
+#
+# - [[trait]]: a checked trait, the file that defines it, and the fewest
+#   methods a sound read of it finds.
+# - [[impl]]: EVERY production impl of a checked trait, by trait, self type
+#   as written (without whitespace) and file. role = "wrapper": the type
+#   holds another implementor; its impl must define every method of the
+#   trait that is not test-only, or list the method under keeps_default with
+#   the reason. role = "base": the type answers for itself; give the reason.
+#   role = "unused": the type holds another implementor, but no production
+#   code constructs it (its crate's tests do); give the reason. The gate
+#   reads the type's crate and fails when production code names the type
+#   outside its own definition and impls: it is a wrapper from that day.
+# - keeps_default: one line per method, { method = "...", reason = "..." }.
+#   The reason "inherited at the gate's landing, not yet judged" marks a
+#   method that was already kept at its default when this gate landed and
+#   that nobody has judged since; the gate prints their count on every run.
+#   Judging one ends in a forward (and the line goes) or in a real reason.
+# - note (optional, on a keeps_default line): what a first read of the
+#   method's callers found when the gate landed. "rank B": a call on the
+#   wrapper exists in the source, and no path of a shipped host was found
+#   that reaches it. "rank C": no call on the wrapper was found. A note is
+#   an aid to whoever judges the line, not a judgment: the gate ignores it.
+#
+# The gate fails on an impl missing from this file, on an entry whose impl
+# is gone, on a wrapper method neither defined nor listed, on a line whose
+# method is now defined or no longer in the trait, and on an unused type
+# that production code names.
+
+scan_roots = ["crates"]
+
+[[trait]]
+name = "SessionService"
+file = "crates/meerkat-core/src/service/mod.rs"
+min_methods = 24
+
+[[trait]]
+name = "SessionServiceCommsExt"
+file = "crates/meerkat-core/src/service/mod.rs"
+min_methods = 4
+
+[[trait]]
+name = "SessionServiceControlExt"
+file = "crates/meerkat-core/src/service/mod.rs"
+min_methods = 4
+
+[[trait]]
+name = "SessionServiceHistoryExt"
+file = "crates/meerkat-core/src/service/mod.rs"
+min_methods = 4
+
+[[trait]]
+name = "MobSessionService"
+file = "crates/meerkat-mob/src/runtime/session_service.rs"
+min_methods = 95
+
+[[impl]]
+trait = "SessionService"
+target = "EphemeralSessionService<B>"
+file = "crates/meerkat-session/src/ephemeral.rs"
+role = "base"
+reason = "the in-memory session service itself: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "SessionServiceCommsExt"
+target = "EphemeralSessionService<B>"
+file = "crates/meerkat-session/src/ephemeral.rs"
+role = "base"
+reason = "the in-memory session service itself: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "SessionServiceControlExt"
+target = "EphemeralSessionService<B>"
+file = "crates/meerkat-session/src/ephemeral.rs"
+role = "base"
+reason = "the in-memory session service itself: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "SessionServiceHistoryExt"
+target = "EphemeralSessionService<B>"
+file = "crates/meerkat-session/src/ephemeral.rs"
+role = "base"
+reason = "the in-memory session service itself: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "SessionService"
+target = "PersistentSessionService<B>"
+file = "crates/meerkat-session/src/persistent.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "update_session_mcp_attachment_intent", reason = "not offered by design: the trait method could not own the persist-or-discard settlement of the change; this service's door for it is its own update_session_mcp_attachment_intent_owned" },
+]
+
+[[impl]]
+trait = "SessionServiceCommsExt"
+target = "PersistentSessionService<B>"
+file = "crates/meerkat-session/src/persistent.rs"
+role = "wrapper"
+
+[[impl]]
+trait = "SessionServiceControlExt"
+target = "PersistentSessionService<B>"
+file = "crates/meerkat-session/src/persistent.rs"
+role = "wrapper"
+
+[[impl]]
+trait = "SessionServiceHistoryExt"
+target = "PersistentSessionService<B>"
+file = "crates/meerkat-session/src/persistent.rs"
+role = "wrapper"
+
+[[impl]]
+trait = "MobSessionService"
+target = "meerkat_session::EphemeralSessionService<B>"
+file = "crates/meerkat-mob/src/runtime/session_service.rs"
+role = "base"
+reason = "the in-memory session service itself: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "MobSessionService"
+target = "meerkat_session::PersistentSessionService<B>"
+file = "crates/meerkat-mob/src/runtime/session_service.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "keeps_durable_member_sessions", reason = "the default answers from supports_persistent_sessions, which this impl defines" },
+  { method = "revalidate_session_resume_authority", reason = "the default answers from observe_session_resume_authority, which this impl defines" },
+  { method = "session_belongs_to_mob", reason = "neither this service nor the in-memory service it holds answers this read: by the trait's doc the default stands for them until a persistent service implements the reconciliation" },
+  { method = "session_projection_visible", reason = "the default answers from load_persisted_session_metadata, which this impl defines as its authoritative metadata read; that read asks only the runtime store (the authority row and the committed metadata in load_committed_session_metadata, the catalog entry and the lifecycle row in session_archived_by_runtime_store_authority, both in crates/meerkat-session/src/persistent.rs), sends no command to the session's actor and takes no lock of the service, so it does not queue behind the turn a stop must cancel; the in-memory service's own answer reads its live registry, which does not know a stored session that is not live" },
+  { method = "start_turn_with_admission_notification", reason = "the one caller is the mob's direct turn admission for a member with no runtime adapter; under the mob crate's default runtime-adapter feature, which no manifest in the repository turns off, this service always hands a runtime adapter out, so its members' turns are admitted by the runtime and the call is not made on it" },
+]
+
+[[impl]]
+trait = "SessionService"
+target = "DelayedStatusService"
+file = "crates/meerkat-mob/src/runtime/member_status_test_support.rs"
+role = "base"
+reason = "a fixture service with no inner service, in a module compiled only under cfg(any(test, feature = \"test-support\"))"
+
+[[impl]]
+trait = "SessionServiceCommsExt"
+target = "DelayedStatusService"
+file = "crates/meerkat-mob/src/runtime/member_status_test_support.rs"
+role = "base"
+reason = "a fixture service with no inner service, in a module compiled only under cfg(any(test, feature = \"test-support\"))"
+
+[[impl]]
+trait = "SessionServiceControlExt"
+target = "DelayedStatusService"
+file = "crates/meerkat-mob/src/runtime/member_status_test_support.rs"
+role = "base"
+reason = "a fixture service with no inner service, in a module compiled only under cfg(any(test, feature = \"test-support\"))"
+
+[[impl]]
+trait = "SessionServiceHistoryExt"
+target = "DelayedStatusService"
+file = "crates/meerkat-mob/src/runtime/member_status_test_support.rs"
+role = "base"
+reason = "a fixture service with no inner service, in a module compiled only under cfg(any(test, feature = \"test-support\"))"
+
+[[impl]]
+trait = "MobSessionService"
+target = "DelayedStatusService"
+file = "crates/meerkat-mob/src/runtime/member_status_test_support.rs"
+role = "base"
+reason = "a fixture service with no inner service, in a module compiled only under cfg(any(test, feature = \"test-support\"))"
+
+[[impl]]
+trait = "SessionService"
+target = "LocalSessionService"
+file = "crates/meerkat-mob-mcp/src/lib.rs"
+role = "base"
+reason = "the mob surface's own in-memory session service: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "SessionServiceCommsExt"
+target = "LocalSessionService"
+file = "crates/meerkat-mob-mcp/src/lib.rs"
+role = "base"
+reason = "the mob surface's own in-memory session service: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "SessionServiceControlExt"
+target = "LocalSessionService"
+file = "crates/meerkat-mob-mcp/src/lib.rs"
+role = "base"
+reason = "the mob surface's own in-memory session service: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "SessionServiceHistoryExt"
+target = "LocalSessionService"
+file = "crates/meerkat-mob-mcp/src/lib.rs"
+role = "base"
+reason = "the mob surface's own in-memory session service: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "MobSessionService"
+target = "LocalSessionService"
+file = "crates/meerkat-mob-mcp/src/lib.rs"
+role = "base"
+reason = "the mob surface's own in-memory session service: it holds no other implementor of the trait"
+
+[[impl]]
+trait = "SessionService"
+target = "RpcMobSessionService"
+file = "crates/meerkat-rpc/src/session_runtime.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "cancel_after_boundary_for_run", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "interrupt_run_if_current", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "record_live_output_audio_degraded", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "record_live_terminal_error", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+]
+
+[[impl]]
+trait = "SessionServiceCommsExt"
+target = "RpcMobSessionService"
+file = "crates/meerkat-rpc/src/session_runtime.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "send_comms", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+]
+
+[[impl]]
+trait = "SessionServiceControlExt"
+target = "RpcMobSessionService"
+file = "crates/meerkat-rpc/src/session_runtime.rs"
+role = "wrapper"
+
+[[impl]]
+trait = "SessionServiceHistoryExt"
+target = "RpcMobSessionService"
+file = "crates/meerkat-rpc/src/session_runtime.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "list_transcript_revisions", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "read_instruction_activation_records", reason = "inherited at the gate's landing, not yet judged", note = "rank B" },
+  { method = "read_transcript_revision", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+]
+
+[[impl]]
+trait = "MobSessionService"
+target = "RpcMobSessionService"
+file = "crates/meerkat-rpc/src/session_runtime.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "fork_member_rewind_child", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "observe_member_rewind_child", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "preflight_member_rewind_fork", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "read_member_rewind_lineage_session", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "start_turn_with_admission_notification", reason = "this wrapper's start_turn makes its own admission checks, which a forward to the held service would pass by: the default's refusal stands until the wrapper has an admission-notifying start of its own" },
+  { method = "subscribe_session_events", reason = "inherited at the gate's landing, not yet judged", note = "reached on the wrapper; the default and the held service resolve to the same answer, by read" },
+]
+
+[[impl]]
+trait = "SessionService"
+target = "MobCliSessionService"
+file = "crates/meerkat-cli/src/main.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "cancel_after_boundary_for_run", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "cancel_after_boundary", reason = "inherited at the gate's landing, not yet judged", note = "rank B" },
+  { method = "interrupt_run_if_current", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "record_live_output_audio_degraded", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "record_live_terminal_error", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+]
+
+[[impl]]
+trait = "SessionServiceCommsExt"
+target = "MobCliSessionService"
+file = "crates/meerkat-cli/src/main.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "interaction_event_injector", reason = "inherited at the gate's landing, not yet judged", note = "reached on the wrapper; the default and the held service resolve to the same answer, by read" },
+  { method = "send_comms", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+]
+
+[[impl]]
+trait = "SessionServiceControlExt"
+target = "MobCliSessionService"
+file = "crates/meerkat-cli/src/main.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "stage_tool_results", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+]
+
+[[impl]]
+trait = "SessionServiceHistoryExt"
+target = "MobCliSessionService"
+file = "crates/meerkat-cli/src/main.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "list_transcript_revisions", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "read_instruction_activation_records", reason = "inherited at the gate's landing, not yet judged", note = "rank B" },
+  { method = "read_transcript_revision", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+]
+
+[[impl]]
+trait = "MobSessionService"
+target = "MobCliSessionService"
+file = "crates/meerkat-cli/src/main.rs"
+role = "wrapper"
+keeps_default = [
+  { method = "fork_member_rewind_child", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "observe_member_rewind_child", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "preflight_member_rewind_fork", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+  { method = "read_member_rewind_lineage_session", reason = "inherited at the gate's landing, not yet judged", note = "rank C" },
+]
+
+[[impl]]
+trait = "SessionService"
+target = "RunMobSessionService"
+file = "crates/meerkat-cli/src/main.rs"
+role = "unused"
+reason = "it holds the in-memory session service, but only this crate's tests construct it: the CLI's mob paths install MobCliSessionService"
+
+[[impl]]
+trait = "SessionServiceCommsExt"
+target = "RunMobSessionService"
+file = "crates/meerkat-cli/src/main.rs"
+role = "unused"
+reason = "it holds the in-memory session service, but only this crate's tests construct it: the CLI's mob paths install MobCliSessionService"
+
+[[impl]]
+trait = "SessionServiceControlExt"
+target = "RunMobSessionService"
+file = "crates/meerkat-cli/src/main.rs"
+role = "unused"
+reason = "it holds the in-memory session service, but only this crate's tests construct it: the CLI's mob paths install MobCliSessionService"
+
+[[impl]]
+trait = "SessionServiceHistoryExt"
+target = "RunMobSessionService"
+file = "crates/meerkat-cli/src/main.rs"
+role = "unused"
+reason = "it holds the in-memory session service, but only this crate's tests construct it: the CLI's mob paths install MobCliSessionService"
+
+[[impl]]
+trait = "MobSessionService"
+target = "RunMobSessionService"
+file = "crates/meerkat-cli/src/main.rs"
+role = "unused"
+reason = "it holds the in-memory session service, but only this crate's tests construct it: the CLI's mob paths install MobCliSessionService"

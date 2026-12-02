@@ -14422,7 +14422,11 @@ impl meerkat_core::lifecycle::CoreExecutor for CliRuntimeExecutor {
     }
 }
 
-/// Mob-facing session service wrapper used by CLI `run`/`resume` tool calls.
+/// Mob-facing session service wrapper over the in-memory session service.
+///
+/// No shipped path constructs it: the CLI's mob paths install
+/// `MobCliSessionService`. Only this crate's own tests build it, which is
+/// why the struct and its constructor allow dead code.
 ///
 /// Mob-managed meerkats are created through the same in-process session service as
 /// the parent CLI agent. Host-mode behavior is backend-driven by mob runtime
@@ -19633,6 +19637,24 @@ impl SessionService for MobCliSessionService {
             .update_session_mob_authority_context(id, authority_context)
             .await
     }
+
+    // Handed on to the persistent service's own answer, which is the
+    // trait's refusal, as this wrapper's was: a caller sees no change. The
+    // persistent service does not offer this trait method (its door for the
+    // change is its own owned form, which this wrapper does not reach).
+    async fn update_session_mcp_attachment_intent(
+        &self,
+        id: &SessionId,
+        mutation: meerkat_core::McpAttachmentIntentMutation,
+    ) -> Result<meerkat_core::McpAttachmentIntentRecorded, meerkat_core::service::SessionError>
+    {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as SessionService>::update_session_mcp_attachment_intent(
+            &self.inner,
+            id,
+            mutation,
+        )
+        .await
+    }
 }
 
 #[async_trait::async_trait]
@@ -20203,6 +20225,61 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
         <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::archived_session_background_work_not_ended(
             &self.inner,
             session_id,
+        )
+        .await
+    }
+
+    // The four methods below hand on the persistent service's own answer.
+    // For each of them that answer is, today, what this wrapper answered by
+    // the trait's default: the persistent service keeps the default of
+    // each, and the reads the derived ones answer from
+    // (`observe_session_resume_authority`, `load_persisted_session_metadata`)
+    // and `start_turn` are plain forwards here too. A caller sees no change;
+    // a method the persistent service comes to define is answered here from
+    // then on.
+
+    fn keeps_durable_member_sessions(&self) -> bool {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::keeps_durable_member_sessions(
+            &self.inner,
+        )
+    }
+
+    async fn revalidate_session_resume_authority(
+        &self,
+        session_id: &SessionId,
+        expected: &meerkat_mob::SessionResumeAuthority,
+    ) -> Result<Result<(), meerkat_mob::SessionResumeRejection>, meerkat_core::service::SessionError>
+    {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::revalidate_session_resume_authority(
+            &self.inner,
+            session_id,
+            expected,
+        )
+        .await
+    }
+
+    async fn session_projection_visible(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<bool, meerkat_core::service::SessionError> {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::session_projection_visible(
+            &self.inner,
+            session_id,
+        )
+        .await
+    }
+
+    async fn start_turn_with_admission_notification(
+        &self,
+        session_id: &SessionId,
+        req: meerkat_core::service::StartTurnRequest,
+        admitted: tokio::sync::oneshot::Sender<()>,
+    ) -> Result<meerkat_core::types::RunResult, meerkat_core::service::SessionError> {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::start_turn_with_admission_notification(
+            &self.inner,
+            session_id,
+            req,
+            admitted,
         )
         .await
     }

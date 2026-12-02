@@ -362,7 +362,7 @@ fn analyze_source(
 /// and `#[cfg(all(test, ...))]` forms — before detection; test-only code is
 /// not production surface. `any(test, ...)` / `not(test)` items also compile
 /// outside tests and are kept.
-fn strip_test_only_items(items: &mut Vec<syn::Item>) {
+pub(crate) fn strip_test_only_items(items: &mut Vec<syn::Item>) {
     items.retain(|item| !test_only_item(item));
     for item in items.iter_mut() {
         match item {
@@ -412,7 +412,7 @@ fn test_only_item(item: &syn::Item) -> bool {
 
 /// True when the attribute is a `#[cfg(...)]` whose predicate REQUIRES the
 /// `test` cfg: `test` itself, or an `all(...)` with a requiring element.
-fn attr_requires_test(attr: &syn::Attribute) -> bool {
+pub(crate) fn attr_requires_test(attr: &syn::Attribute) -> bool {
     if !attr.path().is_ident("cfg") {
         return false;
     }
@@ -432,7 +432,7 @@ fn predicate_requires_test(predicate: &syn::Meta) -> bool {
     }
 }
 
-fn walk_rs_files(dir: &Path, visit: &mut dyn FnMut(&Path) -> Result<()>) -> Result<()> {
+pub(crate) fn walk_rs_files(dir: &Path, visit: &mut dyn FnMut(&Path) -> Result<()>) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("read dir {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();

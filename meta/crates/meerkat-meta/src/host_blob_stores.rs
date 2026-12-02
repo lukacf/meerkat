@@ -22,15 +22,27 @@
 //! launch said and by recorded creations: the launch mob, every mob its
 //! members made and a mob no member and no host made use the launch's
 //! store; a mob the host created, and every mob its members made, use that
-//! mob's own. The members of a mob the record has not decided are given a
-//! store that waits for the decision ([`UndecidedMobBlobStore`]): their
-//! sessions are built, and until the record decides an image they would
-//! store is refused, never written to a store that may be another mob's.
+//! mob's own. The members of a mob the record has not decided yet use the
+//! launch's store, as every mob did before a host kept a mob's blobs
+//! apart, through a store that asks the record at each read and write
+//! ([`UndecidedMobBlobStore`]): their sessions are built and run as
+//! before, and from the moment the record decides their reads and writes
+//! go where it says.
 //!
 //! A mob's store has no lifecycle of its own. It is found by the mob's id
 //! (`<state_dir>/hosted-mobs.d/<the mob's segment>/blobs`), is made by the
 //! mob's first write, is read as empty while nothing was written, and is
-//! removed with the mob ([`HostBlobStores::release_mob`]).
+//! released before a mob is created under its id
+//! ([`HostBlobStores::release_mob`]).
+//!
+//! A read of a host-created mob that does not find a blob in the mob's own
+//! store reads the launch's ([`ReadsThroughToTheLaunch`]). Before a host
+//! kept a mob's blobs apart every mob wrote the launch's store, and what
+//! such a mob wrote there is still read by it: nothing is moved. Reads
+//! only: a write and a delete of the mob reach its own store alone. So a
+//! member of a host-created mob reads a blob of the launch's store by its
+//! address, as every mob did before, while the launch's readers and
+//! another host-created mob's read nothing of this mob's own store.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -62,8 +74,10 @@ enum HostedRoot {
     /// Nowhere of the host's: the launch's store was given by the
     /// embedder, and a place beside it cannot be derived. A mob the host
     /// created uses the store the embedder's answers for it
-    /// ([`BlobStore::store_of_mob`]), and where it answers none, a store
-    /// that refuses every write and finds no blob: never the launch's.
+    /// ([`BlobStore::store_of_mob`]), and where it answers none, the
+    /// embedder's store itself: that answer says the store keeps the
+    /// mob's blobs itself, as it did before a host kept a mob's blobs
+    /// apart.
     None,
 }
 
@@ -119,7 +133,7 @@ impl HostBlobStores {
 
     /// The stores of a host whose launch store the embedder gave: a mob the
     /// host creates uses the store the embedder's answers for that mob, and
-    /// where it answers none is refused its writes and its reads.
+    /// where it answers none, the embedder's store itself.
     pub(crate) fn over_injected(launch: Arc<dyn BlobStore>) -> Self {
         Self::new(launch, HostedRoot::None)
     }
@@ -137,40 +151,23 @@ impl HostBlobStores {
         })
     }
 
-    /// The store the launch's runtime machine is made with: what the
-    /// driver of a session has until the session's owner gives it the
-    /// session's own store
-    /// ([`meerkat_runtime::MeerkatMachine::bind_session_blob_store`]).
-    ///
-    /// A driver keeps the images of each input it admits, and the
-    /// machine cannot tell whose a session is. The session service
-    /// gives every session it builds its store before the session's
-    /// actor exists, so only an input admitted for a session this
-    /// process has not built meets this store. It takes nothing: such
-    /// an input is refused when it carries an image, and admitted as
-    /// ever when it carries none, so a session that may be a member of
-    /// a mob with a store of its own never writes the launch's.
-    pub(crate) fn for_unbound_drivers() -> Arc<dyn BlobStore> {
-        Arc::new(UnboundDriverBlobStore)
-    }
-
     /// The raw-bytes store a door of the mob `mob_id` reads and writes: the
     /// one that mob's members' sessions use. `launch` is the launch's
     /// raw-bytes store, answered for a mob whose members use the launch's.
     /// A mob the host created, and a mob its member made, answer that
-    /// mob's own. `None` for a mob whose members have no store yet or at
-    /// all (one the record has not decided, an embedder's launch store,
-    /// stores no launch named its mobs to): its door finds no blob and
-    /// stores none, and never reaches the launch's store.
+    /// mob's own, which reads through to the launch's for a blob it does
+    /// not hold. A mob the record has not decided yet answers the launch's,
+    /// as before a host kept a mob's blobs apart. `None` for stores no
+    /// launch named its mobs to: such a door finds no blob and stores
+    /// none.
     pub(crate) fn binary_of_mob(
         &self,
         mob_id: &str,
         launch: Option<&Arc<dyn BinaryBlobStore>>,
     ) -> Option<Arc<dyn BinaryBlobStore>> {
         match self.inner.owners.get()?.store_home_of(mob_id) {
-            StoreHome::Launch => launch.cloned(),
+            StoreHome::Launch | StoreHome::NotDecided => launch.cloned(),
             StoreHome::Hosted(hosted) => self.hosted_mob(&hosted).ok().map(|blobs| blobs.binary),
-            StoreHome::NotDecided => None,
         }
     }
 
@@ -188,7 +185,8 @@ impl HostBlobStores {
             StoreHome::Launch => Ok(None),
             StoreHome::Hosted(hosted) => Ok(Some(self.hosted_mob(&hosted)?.core)),
             // Whose the mob's members are is not decided yet (a creation
-            // on the way to it is not read): their store waits for it.
+            // on the way to it is not read): their store asks again at
+            // each read and write, and has the launch's until then.
             StoreHome::NotDecided => Ok(Some(Arc::new(UndecidedMobBlobStore {
                 stores: self.clone(),
                 mob_id: mob_id.to_string(),
@@ -196,17 +194,17 @@ impl HostBlobStores {
         }
     }
 
-    /// The store the members of the mob `mob_id` use, once the record
-    /// decides whose they are: the launch's, or a host-created mob's own.
-    /// `None` while it does not.
-    fn decided_store_of(&self, mob_id: &str) -> Result<Option<Arc<dyn BlobStore>>, BlobStoreError> {
+    /// The store the members of the mob `mob_id` use now: a host-created
+    /// mob's own once the record says the mob is under one, and otherwise
+    /// the launch's, which is also the answer while the record has not
+    /// decided.
+    fn store_now_of(&self, mob_id: &str) -> Result<Arc<dyn BlobStore>, BlobStoreError> {
         let Some(owners) = self.inner.owners.get() else {
-            return Ok(None);
+            return Ok(Arc::clone(&self.inner.launch));
         };
         Ok(match owners.store_home_of(mob_id) {
-            StoreHome::Launch => Some(Arc::clone(&self.inner.launch)),
-            StoreHome::Hosted(hosted) => Some(self.hosted_mob(&hosted)?.core),
-            StoreHome::NotDecided => None,
+            StoreHome::Launch | StoreHome::NotDecided => Arc::clone(&self.inner.launch),
+            StoreHome::Hosted(hosted) => self.hosted_mob(&hosted)?.core,
         })
     }
 
@@ -221,9 +219,18 @@ impl HostBlobStores {
         if let Some(blobs) = hosted.get(mob_id) {
             return Ok(blobs.clone());
         }
-        let of_raw_bytes = |binary: Arc<dyn BinaryBlobStore>| HostedMobBlobs {
-            core: Arc::new(Base64BlobStoreAdapter::new(Arc::clone(&binary))),
-            binary,
+        // The mob's own raw-bytes store, read through to the launch's for a
+        // blob it does not hold. The launch's raw bytes are read through
+        // its Core face, the one these stores were made with.
+        let of_raw_bytes = |own: Arc<dyn BinaryBlobStore>| {
+            let binary: Arc<dyn BinaryBlobStore> = Arc::new(ReadsThroughToTheLaunch {
+                own,
+                launch: Arc::new(BinaryBlobStoreAdapter::new(Arc::clone(&self.inner.launch))),
+            });
+            HostedMobBlobs {
+                core: Arc::new(Base64BlobStoreAdapter::new(Arc::clone(&binary))),
+                binary,
+            }
         };
         let blobs = match &self.inner.hosted_root {
             HostedRoot::Dir(dir) => of_raw_bytes(Arc::new(HostedMobBlobStore::at(
@@ -232,11 +239,12 @@ impl HostBlobStores {
             HostedRoot::Memory => of_raw_bytes(Arc::new(ObjectStoreBlobStore::memory())),
             HostedRoot::None => {
                 // The embedder's store is asked for the mob's own. One
-                // that answers none keeps every mob's blobs itself, and
-                // this mob's are then kept nowhere.
+                // that answers none says it keeps every mob's blobs itself
+                // ([`BlobStore::store_of_mob`]), as it did before a host
+                // kept a mob's blobs apart, and this mob's stay with it.
                 let core: Arc<dyn BlobStore> = match self.inner.launch.store_of_mob(mob_id)? {
                     Some(of_the_mob) => of_the_mob,
-                    None => Arc::new(NoStoreOfTheMob),
+                    None => Arc::clone(&self.inner.launch),
                 };
                 HostedMobBlobs {
                     binary: Arc::new(BinaryBlobStoreAdapter::new(Arc::clone(&core))),
@@ -354,60 +362,55 @@ impl BlobStore for HostBlobStore {
     }
 }
 
-/// The store of a host-created mob on a launch whose blob store the
-/// embedder gave, where that store keeps no store of the mob's own: it
-/// refuses every write and finds no blob, so the mob's members' sessions
-/// are built and nothing of theirs is kept in the launch's store.
-struct NoStoreOfTheMob;
-
-#[async_trait]
-impl BlobStore for NoStoreOfTheMob {
-    async fn put_image(&self, _media_type: &str, _data: &str) -> Result<BlobRef, BlobStoreError> {
-        Err(BlobStoreError::Unsupported(
-            "the host's blob store was given by its embedder, which keeps no store for a mob \
-             the host created"
-                .to_string(),
-        ))
-    }
-
-    async fn get(&self, blob_id: &BlobId) -> Result<BlobPayload, BlobStoreError> {
-        Err(BlobStoreError::NotFound(blob_id.clone()))
-    }
-
-    async fn delete(&self, _blob_id: &BlobId) -> Result<(), BlobStoreError> {
-        Ok(())
-    }
-
-    fn is_persistent(&self) -> bool {
-        false
-    }
+/// The raw-bytes store of one mob a host created: the mob's own store for
+/// every write and every delete, and for a read the mob's own store first
+/// and, where that holds no such blob, the launch's. What the mob wrote to
+/// the launch's store before its host kept its blobs apart is read there;
+/// nothing is copied and nothing of the launch's is removed.
+struct ReadsThroughToTheLaunch {
+    own: Arc<dyn BinaryBlobStore>,
+    launch: Arc<dyn BinaryBlobStore>,
 }
 
-/// The store of a session's driver before the session's owner gave it one
-/// ([`HostBlobStores::for_unbound_drivers`]): it takes nothing and holds
-/// nothing.
-struct UnboundDriverBlobStore;
-
 #[async_trait]
-impl BlobStore for UnboundDriverBlobStore {
-    async fn put_image(&self, _media_type: &str, _data: &str) -> Result<BlobRef, BlobStoreError> {
-        Err(BlobStoreError::Unsupported(
-            "this session has no blob store yet: the host keeps a mob's blobs apart, and \
-             the session has not been built in this process"
-                .to_string(),
-        ))
+impl BinaryBlobStore for ReadsThroughToTheLaunch {
+    async fn put_bytes(&self, media_type: &str, data: Bytes) -> Result<BlobRef, BlobStoreError> {
+        self.own.put_bytes(media_type, data).await
     }
 
-    async fn get(&self, blob_id: &BlobId) -> Result<BlobPayload, BlobStoreError> {
-        Err(BlobStoreError::NotFound(blob_id.clone()))
+    async fn put_bytes_addressed(
+        &self,
+        blob_id: BlobId,
+        media_type: &str,
+        data: Bytes,
+    ) -> Result<BlobRef, BlobStoreError> {
+        self.own
+            .put_bytes_addressed(blob_id, media_type, data)
+            .await
     }
 
-    async fn delete(&self, _blob_id: &BlobId) -> Result<(), BlobStoreError> {
-        Ok(())
+    async fn get_bytes(&self, blob_id: &BlobId) -> Result<BinaryBlobPayload, BlobStoreError> {
+        match self.own.get_bytes(blob_id).await {
+            Err(BlobStoreError::NotFound(_)) => self.launch.get_bytes(blob_id).await,
+            answered => answered,
+        }
+    }
+
+    async fn delete(&self, blob_id: &BlobId) -> Result<(), BlobStoreError> {
+        self.own.delete(blob_id).await
     }
 
     fn is_persistent(&self) -> bool {
-        false
+        self.own.is_persistent()
+    }
+
+    /// The size the mob's own store states, and where it states none or
+    /// holds no such blob, what the launch's states.
+    async fn stored_size(&self, blob_id: &BlobId) -> Result<Option<u64>, BlobStoreError> {
+        match self.own.stored_size(blob_id).await {
+            Ok(None) | Err(BlobStoreError::NotFound(_)) => self.launch.stored_size(blob_id).await,
+            answered => answered,
+        }
     }
 }
 
@@ -416,52 +419,36 @@ impl BlobStore for UnboundDriverBlobStore {
 /// record reads those in passes of its own, so a member can be built before
 /// the creation that decides its mob is read.
 ///
-/// Each read and write asks the record again. Once it decides, they go to
-/// the store it names (the launch's, or a host-created mob's own), and they
-/// go there from then on: the record's first word for a mob stands. Until
-/// then a write is refused and a reference is not found, so nothing of the
-/// mob's members is written to a store that may be another mob's. A session
-/// over this store is built and runs either way.
+/// Each read and write asks the record again. While it has not decided,
+/// they go to the launch's store, as every mob's did before a host kept a
+/// mob's blobs apart. Once it decides, they go to the store it names (the
+/// launch's, or a host-created mob's own) and go there from then on: the
+/// record's first word for a mob stands. What such a mob wrote to the
+/// launch's store before the decision is read by it afterwards too, since
+/// a host-created mob's read goes through to the launch's store.
 struct UndecidedMobBlobStore {
     stores: HostBlobStores,
     mob_id: String,
 }
 
 impl UndecidedMobBlobStore {
-    fn decided(&self) -> Result<Option<Arc<dyn BlobStore>>, BlobStoreError> {
-        self.stores.decided_store_of(&self.mob_id)
-    }
-
-    fn not_decided() -> BlobStoreError {
-        BlobStoreError::Unsupported(
-            "this mob's members have no blob store yet: the host keeps a mob's blobs apart, \
-             and whose this mob's are is not decided"
-                .to_string(),
-        )
+    fn now(&self) -> Result<Arc<dyn BlobStore>, BlobStoreError> {
+        self.stores.store_now_of(&self.mob_id)
     }
 }
 
 #[async_trait]
 impl BlobStore for UndecidedMobBlobStore {
     async fn put_image(&self, media_type: &str, data: &str) -> Result<BlobRef, BlobStoreError> {
-        match self.decided()? {
-            Some(store) => store.put_image(media_type, data).await,
-            None => Err(Self::not_decided()),
-        }
+        self.now()?.put_image(media_type, data).await
     }
 
     async fn put_artifact(&self, media_type: &str, data: &str) -> Result<BlobRef, BlobStoreError> {
-        match self.decided()? {
-            Some(store) => store.put_artifact(media_type, data).await,
-            None => Err(Self::not_decided()),
-        }
+        self.now()?.put_artifact(media_type, data).await
     }
 
     async fn get(&self, blob_id: &BlobId) -> Result<BlobPayload, BlobStoreError> {
-        match self.decided()? {
-            Some(store) => store.get(blob_id).await,
-            None => Err(BlobStoreError::NotFound(blob_id.clone())),
-        }
+        self.now()?.get(blob_id).await
     }
 
     async fn attest_address(
@@ -469,10 +456,7 @@ impl BlobStore for UndecidedMobBlobStore {
         blob_id: &BlobId,
         payload: &BlobPayload,
     ) -> Result<BlobAddressAttestation, BlobStoreError> {
-        match self.decided()? {
-            Some(store) => store.attest_address(blob_id, payload).await,
-            None => Ok(BlobAddressAttestation::Unattested),
-        }
+        self.now()?.attest_address(blob_id, payload).await
     }
 
     async fn get_with_encoded_limit(
@@ -480,28 +464,17 @@ impl BlobStore for UndecidedMobBlobStore {
         blob_id: &BlobId,
         max_encoded_bytes: usize,
     ) -> Result<BlobPayload, BlobStoreError> {
-        match self.decided()? {
-            Some(store) => {
-                store
-                    .get_with_encoded_limit(blob_id, max_encoded_bytes)
-                    .await
-            }
-            None => Err(BlobStoreError::NotFound(blob_id.clone())),
-        }
+        self.now()?
+            .get_with_encoded_limit(blob_id, max_encoded_bytes)
+            .await
     }
 
     async fn delete(&self, blob_id: &BlobId) -> Result<(), BlobStoreError> {
-        match self.decided()? {
-            Some(store) => store.delete(blob_id).await,
-            None => Ok(()),
-        }
+        self.now()?.delete(blob_id).await
     }
 
     async fn exists(&self, blob_id: &BlobId) -> Result<bool, BlobStoreError> {
-        match self.decided()? {
-            Some(store) => store.exists(blob_id).await,
-            None => Ok(false),
-        }
+        self.now()?.exists(blob_id).await
     }
 
     fn is_persistent(&self) -> bool {
@@ -586,6 +559,15 @@ impl BinaryBlobStore for HostedMobBlobStore {
     fn is_persistent(&self) -> bool {
         true
     }
+
+    /// What the mob's store states: a mob that wrote nothing holds no blob
+    /// and has no size to state, and nothing is opened for the question.
+    async fn stored_size(&self, blob_id: &BlobId) -> Result<Option<u64>, BlobStoreError> {
+        match self.for_a_read()? {
+            Some(store) => store.stored_size(blob_id).await,
+            None => Ok(None),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -596,6 +578,9 @@ mod tests {
 
     /// A PNG of one pixel, base64: a payload both faces of a store accept.
     const PNG: &str = "iVBORw0KGgo=";
+
+    /// A second payload of that kind, of other content.
+    const OTHER_PNG: &str = "iVBORw0KGgoA";
 
     fn launch_store() -> (Arc<dyn BinaryBlobStore>, Arc<dyn BlobStore>) {
         let binary: Arc<dyn BinaryBlobStore> = Arc::new(ObjectStoreBlobStore::memory());
@@ -715,24 +700,91 @@ mod tests {
         ));
     }
 
-    /// A blob of the launch mob is not found in a host-created mob's store,
-    /// and equal content written by both is one blob in each.
+    /// A blob the launch's store holds is read by a host-created mob's read
+    /// that does not find it in the mob's own store: before the host kept a
+    /// mob's blobs apart the mob wrote the launch's store, and what it
+    /// wrote there is still read, at its sessions and at its door. Nothing
+    /// is moved and nothing made by the read, a delete by the mob does not
+    /// reach the launch's store, and the mob's own write goes to its own
+    /// store, which the launch's readers do not read.
     #[tokio::test]
-    async fn a_launch_blob_is_not_in_a_host_created_mobs_store() {
+    async fn a_host_created_mob_reads_through_to_a_blob_the_launchs_store_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (stores, launch_binary) = stores_of_a_host(dir.path());
+        let core = stores.core();
+        // What an earlier release left: the mob's blob in the launch's store.
+        let earlier = core.put_image("image/png", PNG).await.unwrap();
+
+        let of_second = core.store_of_mob("second").unwrap().unwrap();
+        let read = of_second
+            .get(&earlier.blob_id)
+            .await
+            .expect("the mob's read reads through to the launch's store");
+        assert_eq!(
+            (read.media_type.as_str(), read.data.as_str()),
+            ("image/png", PNG)
+        );
+        assert!(
+            of_second
+                .get_with_encoded_limit(&earlier.blob_id, PNG.len())
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            of_second.get_with_encoded_limit(&earlier.blob_id, 0).await,
+            Err(BlobStoreError::ReadLimitExceeded { .. })
+        ));
+        let door = stores
+            .binary_of_mob("second", Some(&launch_binary))
+            .expect("the mob's own raw-bytes store");
+        assert_eq!(
+            door.get_bytes(&earlier.blob_id).await.unwrap().media_type,
+            "image/png"
+        );
+        assert!(
+            !dir.path().join("hosted-mobs.d").exists(),
+            "a read through makes nothing and moves nothing"
+        );
+
+        // A delete by the mob does not reach the launch's store.
+        of_second.delete(&earlier.blob_id).await.unwrap();
+        assert!(core.get(&earlier.blob_id).await.is_ok());
+
+        // The mob's own write goes to its own store. Equal content is one
+        // blob in each store; other content is in the mob's alone.
+        let again = of_second.put_image("image/png", PNG).await.unwrap();
+        assert_eq!(again.blob_id, earlier.blob_id);
+        let own = of_second.put_image("image/png", OTHER_PNG).await.unwrap();
+        assert!(of_second.get(&own.blob_id).await.is_ok());
+        assert!(matches!(
+            launch_binary.get_bytes(&own.blob_id).await,
+            Err(BlobStoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            core.get(&own.blob_id).await,
+            Err(BlobStoreError::NotFound(_))
+        ));
+        assert!(
+            dir.path()
+                .join("hosted-mobs.d")
+                .join("second")
+                .join("blobs")
+                .is_dir()
+        );
+    }
+
+    /// A mob the record has not decided reads the launch's store, as every
+    /// mob did before a host kept a mob's blobs apart.
+    #[tokio::test]
+    async fn an_undecided_mob_reads_the_launchs_store() {
         let dir = tempfile::tempdir().unwrap();
         let (stores, _launch_binary) = stores_of_a_host(dir.path());
         let core = stores.core();
         let of_launch = core.put_image("image/png", PNG).await.unwrap();
 
-        let of_second = core.store_of_mob("second").unwrap().unwrap();
-        assert!(matches!(
-            of_second.get(&of_launch.blob_id).await,
-            Err(BlobStoreError::NotFound(_))
-        ));
-        let again = of_second.put_image("image/png", PNG).await.unwrap();
-        assert_eq!(again.blob_id, of_launch.blob_id);
-        assert!(of_second.get(&again.blob_id).await.is_ok());
-        assert!(core.get(&of_launch.blob_id).await.is_ok());
+        let undecided = core.store_of_mob("nobody-knows").unwrap().unwrap();
+        assert!(undecided.get(&of_launch.blob_id).await.is_ok());
+        assert!(undecided.exists(&of_launch.blob_id).await.unwrap());
     }
 
     /// A read of a mob that wrote nothing finds no blob and makes no
@@ -798,63 +850,65 @@ mod tests {
         stores.release_mob("never-wrote").unwrap();
     }
 
-    /// The members of a mob whose creation the record does not hold are
-    /// given a store that waits: while the record does not decide whose
-    /// they are it takes nothing and holds nothing, so nothing of theirs
-    /// reaches the launch's store or another mob's; once the record
-    /// decides, the same store writes where the record says.
+    /// The members of a mob whose creation the record does not hold yet use
+    /// the launch's store, as every mob did before a host kept a mob's
+    /// blobs apart: nothing of theirs is refused. Once the record decides,
+    /// the same store writes where the record says, and a mob that turns
+    /// out to be under a host-created mob still reads what it wrote to the
+    /// launch's store before the decision.
     #[tokio::test]
-    async fn an_undecided_mobs_store_waits_for_the_record_to_decide() {
+    async fn an_undecided_mobs_store_is_the_launchs_until_the_record_decides() {
         let dir = tempfile::tempdir().unwrap();
         let (stores, launch_binary) = stores_of_a_host(dir.path());
         let owners = stores.inner.owners.get().unwrap();
         let core = stores.core();
-        let address = content_blob_id("image/png", PNG);
 
-        let of_launch_later = core
-            .store_of_mob("read-later-launch")
+        let of_second_later = core
+            .store_of_mob("read-later-second")
             .expect("the mob's members are given a store")
-            .expect("which is not the launch's while it is not decided");
-        let of_second_later = core.store_of_mob("read-later-second").unwrap().unwrap();
-        for store in [&of_launch_later, &of_second_later] {
-            assert!(matches!(
-                store.put_image("image/png", PNG).await,
-                Err(BlobStoreError::Unsupported(_))
-            ));
-            assert!(matches!(
-                store.get(&address).await,
-                Err(BlobStoreError::NotFound(_))
-            ));
-        }
-        assert!(matches!(
-            launch_binary.get_bytes(&address).await,
-            Err(BlobStoreError::NotFound(_))
-        ));
+            .expect("one that asks the record at each read and write");
+        let before = of_second_later.put_image("image/png", PNG).await.unwrap();
+        assert!(
+            launch_binary.get_bytes(&before.blob_id).await.is_ok(),
+            "while the record has not decided, the launch's store takes the blob, as before"
+        );
+        assert!(of_second_later.get(&before.blob_id).await.is_ok());
         assert!(!dir.path().join("hosted-mobs.d").exists());
 
-        // The record reads the creations: one mob is a launch mob's
-        // member's, the other a host-created mob's member's.
+        // The record reads the creation: the mob is a host-created mob's
+        // member's. From here its writes go to that mob's own store.
         owners.hold_the_creation_in_tests("read-later-second", Some("second"));
-        of_second_later.put_image("image/png", PNG).await.unwrap();
+        let after = of_second_later
+            .put_image("image/png", OTHER_PNG)
+            .await
+            .unwrap();
         assert!(matches!(
-            launch_binary.get_bytes(&address).await,
+            launch_binary.get_bytes(&after.blob_id).await,
             Err(BlobStoreError::NotFound(_))
         ));
         let of_second = core.store_of_mob("second").unwrap().unwrap();
-        assert!(of_second.get(&address).await.is_ok());
+        assert!(of_second.get(&after.blob_id).await.is_ok());
+        assert!(
+            of_second_later.get(&before.blob_id).await.is_ok(),
+            "what the mob wrote before the decision is read through to the launch's store"
+        );
 
+        // A mob the record then says is a launch mob's member's keeps the
+        // launch's store.
+        let of_launch_later = core.store_of_mob("read-later-launch").unwrap().unwrap();
         owners.hold_the_creation_in_tests("read-later-launch", Some("launch"));
-        of_launch_later.put_image("image/png", PNG).await.unwrap();
-        assert!(launch_binary.get_bytes(&address).await.is_ok());
+        let kept = of_launch_later.put_image("image/png", PNG).await.unwrap();
+        assert!(launch_binary.get_bytes(&kept.blob_id).await.is_ok());
+        assert!(core.store_of_mob("read-later-launch").unwrap().is_none());
     }
 
     /// Stores no launch has named its mobs to give no mob a store. An
-    /// embedder's launch store that keeps no store of a mob's own gives a
-    /// mob the host created one that refuses its writes and finds none of
-    /// its reads, at its sessions and at its door, and the embedder's
-    /// store takes nothing of it.
+    /// embedder's launch store that answers no store of a mob's own keeps
+    /// that mob's blobs itself, as it did before a host kept a mob's blobs
+    /// apart: a mob the host created reads and writes the embedder's
+    /// store, at its sessions and at its door.
     #[tokio::test]
-    async fn stores_with_no_record_and_an_embedders_store_refuse_a_mob() {
+    async fn stores_with_no_record_refuse_a_mob_and_an_embedders_store_keeps_it() {
         let (launch_binary, launch) = launch_store();
         let unnamed = HostBlobStores::in_memory(Arc::clone(&launch));
         assert!(matches!(
@@ -864,71 +918,31 @@ mod tests {
 
         let injected = HostBlobStores::over_injected(launch);
         injected.follow(owners_of_a_host());
-        let address = content_blob_id("image/png", PNG);
         let of_second = injected
             .core()
             .store_of_mob("second")
             .expect("the mob's sessions are built")
-            .expect("over a store that is not the launch's");
-        assert!(matches!(
-            of_second.put_image("image/png", PNG).await,
-            Err(BlobStoreError::Unsupported(_))
-        ));
-        assert!(matches!(
-            of_second.get(&address).await,
-            Err(BlobStoreError::NotFound(_))
-        ));
+            .expect("over the embedder's store");
+        let written = of_second.put_image("image/png", PNG).await.unwrap();
+        assert!(of_second.get(&written.blob_id).await.is_ok());
+        assert!(
+            launch_binary.get_bytes(&written.blob_id).await.is_ok(),
+            "the embedder's store keeps the mob's blob itself"
+        );
         let door = injected
             .binary_of_mob("second", Some(&launch_binary))
             .expect("the mob's door has a store to ask");
-        assert!(
-            door.put_bytes("image/png", Bytes::from_static(b"bytes"))
-                .await
-                .is_err()
+        assert_eq!(
+            door.get_bytes(&written.blob_id).await.unwrap().media_type,
+            "image/png"
         );
-        assert!(matches!(
-            door.get_bytes(&address).await,
-            Err(BlobStoreError::NotFound(_))
-        ));
-        assert!(matches!(
-            launch_binary.get_bytes(&address).await,
-            Err(BlobStoreError::NotFound(_))
-        ));
         assert!(injected.core().store_of_mob("launch").unwrap().is_none());
     }
 
-    /// The store the launch's runtime machine is made with takes nothing
-    /// and holds nothing, and the launch's store is not written through
-    /// it.
-    #[tokio::test]
-    async fn the_store_of_an_unbound_driver_takes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_stores, launch_binary) = stores_of_a_host(dir.path());
-        let unbound = HostBlobStores::for_unbound_drivers();
-        let address = content_blob_id("image/png", PNG);
-
-        assert!(matches!(
-            unbound.put_image("image/png", PNG).await,
-            Err(BlobStoreError::Unsupported(_))
-        ));
-        assert!(matches!(
-            unbound.put_artifact("text/plain", PNG).await,
-            Err(BlobStoreError::Unsupported(_))
-        ));
-        assert!(matches!(
-            unbound.get(&address).await,
-            Err(BlobStoreError::NotFound(_))
-        ));
-        assert!(matches!(
-            launch_binary.get_bytes(&address).await,
-            Err(BlobStoreError::NotFound(_))
-        ));
-    }
-
     /// The door of a mob reads the store its members write: the launch's
-    /// for the launch mob and a mob its member made, a host-created mob's
-    /// own for a mob that mob's member made, none for a mob whose members
-    /// have none yet.
+    /// for the launch mob, a mob its member made and a mob the record has
+    /// not decided, and a host-created mob's own for a mob that mob's
+    /// member made.
     #[tokio::test]
     async fn a_mobs_door_reads_the_store_its_members_write() {
         let dir = tempfile::tempdir().unwrap();
@@ -937,7 +951,7 @@ mod tests {
         owners.hold_the_creation_in_tests("made-by-launch", Some("launch"));
         owners.hold_the_creation_in_tests("made-by-second", Some("second"));
 
-        for mob in ["launch", "made-by-launch"] {
+        for mob in ["launch", "made-by-launch", "nobody-knows"] {
             let door = stores
                 .binary_of_mob(mob, Some(&launch_binary))
                 .expect("the launch's store");
@@ -960,10 +974,5 @@ mod tests {
             Arc::as_ptr(&of_second),
             Arc::as_ptr(&launch_binary)
         ));
-        assert!(
-            stores
-                .binary_of_mob("nobody-knows", Some(&launch_binary))
-                .is_none()
-        );
     }
 }

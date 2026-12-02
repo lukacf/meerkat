@@ -20167,8 +20167,10 @@ external_addressable = true
             crate::mob_handle_runtime::persistent_runtime_machine(
                 Arc::clone(&runtime_store),
                 // A session's driver is given its session's own store by
-                // the session service; until then it takes no image.
-                crate::host_blob_stores::HostBlobStores::for_unbound_drivers(),
+                // the session service; until then it has the launch's, as
+                // every session's driver had before a host kept a mob's
+                // blobs apart.
+                Arc::clone(&blob_store),
                 grant_configuration,
             )
             .map_err(|error| {
@@ -20724,8 +20726,10 @@ external_addressable = true
             crate::mob_handle_runtime::persistent_runtime_machine(
                 Arc::clone(&runtime_store),
                 // A session's driver is given its session's own store by
-                // the session service; until then it takes no image.
-                crate::host_blob_stores::HostBlobStores::for_unbound_drivers(),
+                // the session service; until then it has the launch's, as
+                // every session's driver had before a host kept a mob's
+                // blobs apart.
+                Arc::clone(&blob_store),
                 grant_configuration,
             )
             .map_err(|error| {

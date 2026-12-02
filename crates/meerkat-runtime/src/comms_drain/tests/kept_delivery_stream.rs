@@ -796,3 +796,224 @@ async fn a_host_input_whose_accept_fails_at_the_seed_read_is_finalized_and_its_s
          completion: {terminal:?}"
     );
 }
+
+/// Where an ended input's row is read from when its delivery is claimed
+/// again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndedRowHolder {
+    /// The machine has no store: its live driver holds the row.
+    LiveDriver,
+    /// The machine has a runtime store.
+    RuntimeStore,
+}
+
+fn machine_holding_ended_rows_in(holder: EndedRowHolder) -> Arc<MeerkatMachine> {
+    match holder {
+        EndedRowHolder::LiveDriver => Arc::new(MeerkatMachine::ephemeral()),
+        EndedRowHolder::RuntimeStore => Arc::new(
+            MeerkatMachine::persistent_without_blobs(Arc::new(
+                crate::store::InMemoryRuntimeStore::new(),
+            ))
+            .expect("a machine with a runtime store"),
+        ),
+    }
+}
+
+/// A host input reserves an interaction stream and the host holds the
+/// stream's consumer. Its admission write lands and the accept reads an
+/// error in the write's place, as it does for a commit whose
+/// acknowledgement was lost: the accept cannot say whether the input was
+/// admitted, the delivery is kept and the stream's sender is given back.
+/// The admitted input then runs to its end before the delivery is claimed
+/// again, so that claim is answered as a duplicate of an input that has
+/// ended, with no completion to wait for. Returns the interaction's id and
+/// what the consumer then reads from its stream.
+async fn the_stream_end_of_a_kept_host_input_whose_run_ended_before_its_claim(
+    owner: StreamOwner,
+    holder: EndedRowHolder,
+) -> (InteractionId, Option<AgentEvent>) {
+    let adapter = machine_holding_ended_rows_in(holder);
+    let session_id = SessionId::new();
+    adapter
+        .register_session_with_executor(session_id.clone(), completing_executor(&session_id))
+        .await
+        .expect("register the session with its executor");
+    let name = format!("duplicate-of-ended-input-{}", Uuid::new_v4().simple());
+    let comms =
+        Arc::new(meerkat_comms::CommsRuntime::inproc_only(&name).expect("the comms runtime"));
+    adapter
+        .test_install_session_peer_comms_handle_on_runtime(&session_id, comms.as_ref())
+        .await
+        .expect("the session's peer comms handle installs on the comms runtime");
+    if owner == StreamOwner::Machine {
+        let bindings = adapter
+            .prepare_bindings(session_id.clone())
+            .await
+            .expect("the session's bindings");
+        comms.install_interaction_stream_handle(Arc::clone(bindings.interaction_stream()));
+    }
+
+    let (receipt, mut stream) = CommsRuntime::send_and_stream(
+        comms.as_ref(),
+        CommsCommand::Input {
+            session_id: session_id.clone(),
+            body: "build failed".to_string(),
+            blocks: None,
+            handling_mode: HandlingMode::Queue,
+            source: meerkat_core::InputSource::Rpc,
+            stream: meerkat_core::InputStreamMode::ReserveInteraction,
+            allow_self_session: true,
+        },
+    )
+    .await
+    .expect("the host input is queued with its stream reserved");
+    let meerkat_core::SendReceipt::InputAccepted {
+        interaction_id,
+        stream_reserved: true,
+    } = receipt
+    else {
+        panic!("{owner:?} {holder:?}: the input is accepted with a reserved stream: {receipt:?}");
+    };
+
+    adapter.arm_test_accept_fault_after_admission(AcceptFault::WriteAnswer);
+    drain_until_it_exits(&adapter, &session_id, &comms).await;
+    assert_eq!(
+        admitted_queued_and_ended(&adapter, &session_id, &comms).await,
+        (1, 1, 0),
+        "{owner:?} {holder:?}: (inputs admitted, deliveries queued, deliveries ended) where \
+         the admission write landed and its answer was an error: the input is in the session \
+         and the delivery is kept"
+    );
+
+    // The accept failed before it asked the runtime to wake for the input,
+    // so another input's admission does: the runtime then runs what its
+    // queue holds. In a machine with a store a completed input leaves the
+    // live ledger once its terminal receipt is committed, so the wait does
+    // not count rows: it reads the waking input's own completion and then
+    // that no admitted input is left unended.
+    let (_, carry_on) = adapter
+        .accept_input_with_completion(
+            &session_id,
+            crate::Input::Prompt(crate::input::PromptInput::new("carry on", None)),
+        )
+        .await
+        .expect("another input is admitted and wakes the runtime");
+    tokio::time::timeout(
+        BOUND,
+        carry_on
+            .expect("a new prompt is answered a completion")
+            .wait(),
+    )
+    .await
+    .expect("the waking input's run ends within the bound")
+    .expect("the waking input's waiter is answered a completion");
+    let mut last_read = (0, 0);
+    let ended = tokio::time::timeout(BOUND, async {
+        loop {
+            last_read = admitted_and_unended(&adapter, &session_id).await;
+            if last_read.1 == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "{owner:?} {holder:?}: the admitted inputs' runs end within the bound; (inputs \
+         admitted, inputs not ended) last read {last_read:?}"
+    );
+
+    drain_until_it_exits(&adapter, &session_id, &comms).await;
+    let queue = CommsRuntime::peer_ingress_queue_snapshot(comms.as_ref())
+        .await
+        .expect("the comms runtime's queue snapshot");
+    assert_eq!(
+        (
+            queue.total_count,
+            queue.terminal_outcomes.accepted,
+            queue.terminal_outcomes.deduplicated,
+            queue.terminal_outcomes.rejected,
+        ),
+        (0, 0, 1, 0),
+        "{owner:?} {holder:?}: (deliveries queued, ended accepted, ended deduplicated, ended \
+         rejected) with the kept delivery claimed again: it ends as a duplicate of the input \
+         that stands"
+    );
+
+    let terminal = tokio::time::timeout(BOUND, stream.next())
+        .await
+        .expect("the stream's consumer reads the end of its stream within the bound")
+        .map(|envelope| envelope.payload);
+    (interaction_id, terminal)
+}
+
+/// A kept delivery that is claimed again after its admitted input's run
+/// has ended is a duplicate of an ended input. The drain reads what the
+/// machine holds for that input's end and sends it on the stream's sender:
+/// the consumer of a stream that is a channel only reads the completion of
+/// its interaction, not a stream that closed without a terminal event.
+async fn assert_a_transport_only_stream_ends_with_the_completion(holder: EndedRowHolder) {
+    let (interaction_id, terminal) =
+        the_stream_end_of_a_kept_host_input_whose_run_ended_before_its_claim(
+            StreamOwner::Transport,
+            holder,
+        )
+        .await;
+    assert!(
+        matches!(
+            &terminal,
+            Some(AgentEvent::InteractionComplete { interaction_id: completed, .. })
+                if *completed == interaction_id
+        ),
+        "{holder:?}: the consumer reads the completion of its interaction, not a stream \
+         that closed without a terminal event: {terminal:?}"
+    );
+}
+
+/// The same with a stream the machine owns: the consumer reads the
+/// completion of its interaction, not the typed failure of a stream the
+/// machine abandoned for a run that completed.
+async fn assert_a_machine_owned_stream_ends_with_the_completion(holder: EndedRowHolder) {
+    let (interaction_id, terminal) =
+        the_stream_end_of_a_kept_host_input_whose_run_ended_before_its_claim(
+            StreamOwner::Machine,
+            holder,
+        )
+        .await;
+    assert!(
+        matches!(
+            &terminal,
+            Some(AgentEvent::InteractionComplete { interaction_id: completed, .. })
+                if *completed == interaction_id
+        ),
+        "{holder:?}: the consumer reads the completion of its interaction, not the \
+         failure of an abandoned stream: {terminal:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_kept_delivery_claimed_after_its_run_ended_ends_its_transport_only_stream_with_the_completion()
+ {
+    assert_a_transport_only_stream_ends_with_the_completion(EndedRowHolder::LiveDriver).await;
+}
+
+#[tokio::test]
+async fn a_kept_delivery_claimed_after_its_run_ended_ends_its_machine_owned_stream_with_the_completion()
+ {
+    assert_a_machine_owned_stream_ends_with_the_completion(EndedRowHolder::LiveDriver).await;
+}
+
+/// The same two where the machine has a runtime store, so the ended
+/// input's row is read through the store's side of the reader.
+#[tokio::test]
+async fn a_kept_delivery_claimed_after_its_run_ended_ends_its_transport_only_stream_from_the_store()
+{
+    assert_a_transport_only_stream_ends_with_the_completion(EndedRowHolder::RuntimeStore).await;
+}
+
+#[tokio::test]
+async fn a_kept_delivery_claimed_after_its_run_ended_ends_its_machine_owned_stream_from_the_store()
+{
+    assert_a_machine_owned_stream_ends_with_the_completion(EndedRowHolder::RuntimeStore).await;
+}

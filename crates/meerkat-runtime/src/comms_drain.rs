@@ -567,13 +567,14 @@ pub fn spawn_comms_drain(
                             )
                             .await
                             {
-                                Ok(handle) => {
-                                    if subscriber.is_some() || handle.is_some() {
+                                Ok(admission) => {
+                                    if subscriber.is_some() || admission.completion.is_some() {
                                         spawn_completion_bridge(
                                             Some(comms_runtime.clone()),
                                             interaction_id,
                                             subscriber,
-                                            handle,
+                                            admission.completion,
+                                            admission.stored_end,
                                             None,
                                         );
                                     } else if !dsl_installed {
@@ -913,7 +914,7 @@ pub fn spawn_comms_drain(
                             .then_some(PeerInputEnd {
                                 settles_message_from: recorded_message_sender,
                             });
-                        let (handle, uncommitted) = match accept_routed_peer_ingress(
+                        let (admission, uncommitted) = match accept_routed_peer_ingress(
                             &adapter,
                             claim,
                             &session_id,
@@ -923,7 +924,7 @@ pub fn spawn_comms_drain(
                         )
                         .await
                         {
-                            Ok(handle) => (handle, None),
+                            Ok(admission) => (admission, None),
                             // The machine's admission stands and only the
                             // queue's commit of the claim failed. The
                             // stream's sender and the admission's completion
@@ -939,7 +940,14 @@ pub fn spawn_comms_drain(
                             Err(RoutedPeerIngressError::AdmittedUncommitted {
                                 error,
                                 completion,
-                            }) => (completion, Some(error)),
+                                stored_end,
+                            }) => (
+                                RoutedAdmission {
+                                    completion,
+                                    stored_end,
+                                },
+                                Some(error),
+                            ),
                             Err(RoutedPeerIngressError::Kept(err)) => {
                                 tracing::warn!(
                                     error = %err,
@@ -974,12 +982,17 @@ pub fn spawn_comms_drain(
                                 return;
                             }
                         };
-                        if subscriber.is_some() || handle.is_some() {
+                        // A stream's sender is bridged to the admission's
+                        // completion, or, for a duplicate of an input that
+                        // has ended, to the end the machine holds for that
+                        // input.
+                        if subscriber.is_some() || admission.completion.is_some() {
                             spawn_completion_bridge(
                                 Some(comms_runtime.clone()),
                                 interaction_id,
                                 subscriber,
-                                handle,
+                                admission.completion,
+                                admission.stored_end,
                                 peer_input_end,
                             );
                         } else {
@@ -1035,7 +1048,26 @@ enum RoutedPeerIngressError {
     AdmittedUncommitted {
         error: crate::RuntimeDriverError,
         completion: Option<crate::CompletionHandle>,
+        /// What the machine holds for the end of the input the delivery is
+        /// a duplicate of ([`RoutedAdmission::stored_end`]).
+        stored_end: Option<crate::completion::CompletionOutcome>,
     },
+}
+
+/// What the admission of a routed delivery answered for its stream.
+#[derive(Default)]
+struct RoutedAdmission {
+    /// The waiter for the admitted input's end. `None` where the input
+    /// needs none or has already ended.
+    completion: Option<crate::CompletionHandle>,
+    /// The outcome the machine holds for the end of the input this
+    /// delivery is a duplicate of. A duplicate of an input that has ended
+    /// is answered no completion; where the machine holds the input's
+    /// outcome and releases it to this caller, the stream's sender is sent
+    /// that end. `None` where none is held or released: nothing is
+    /// guessed, and the stream ends as for any admission without a
+    /// completion.
+    stored_end: Option<crate::completion::CompletionOutcome>,
 }
 
 impl From<crate::RuntimeDriverError> for RoutedPeerIngressError {
@@ -1077,7 +1109,7 @@ async fn accept_routed_peer_ingress(
     input: crate::Input,
     expected_member: Option<&BridgeMemberIncarnation>,
     governed: Option<crate::input_authority::PeerIngressCommsOrigin>,
-) -> Result<Option<crate::CompletionHandle>, RoutedPeerIngressError> {
+) -> Result<RoutedAdmission, RoutedPeerIngressError> {
     // A delivery Core may offer the installed binder is bound first, holding
     // only this claim: no drain, session, runtime or recovery lock.
     let (input, custody) = match governed {
@@ -1107,7 +1139,7 @@ async fn accept_routed_peer_ingress(
                     GovernedPeerBind::Bound { input, custody } => break (input, Some(custody)),
                     GovernedPeerBind::Refused(refusal) => {
                         refuse_peer_ingress_before_admission(adapter, claim, refusal.to_string())?;
-                        return Ok(None);
+                        return Ok(RoutedAdmission::default());
                     }
                     GovernedPeerBind::Pending(error) if volatile => {
                         let now = crate::tokio::time::Instant::now();
@@ -1117,7 +1149,7 @@ async fn accept_routed_peer_ingress(
                                 %error,
                                 "comms_drain: dropped a volatile peer delivery whose binding stayed pending past its deadline"
                             );
-                            return Ok(None);
+                            return Ok(RoutedAdmission::default());
                         }
                         crate::tokio::time::sleep(backoff.min(deadline - now)).await;
                         backoff = (backoff * 2).min(Duration::from_millis(64));
@@ -1186,6 +1218,7 @@ async fn accept_routed_peer_ingress(
                     completion,
                     admission_stands,
                     failed_after_admission,
+                    stored_end,
                 } => {
                     // The accept command failed after the delivery's input
                     // stood admitted. The machine finalized the claim by
@@ -1213,9 +1246,16 @@ async fn accept_routed_peer_ingress(
                         RoutedPeerIngressClaim::Durable(claim),
                         receipt,
                     ) {
-                        Ok(()) => Ok(completion),
+                        Ok(()) => Ok(RoutedAdmission {
+                            completion,
+                            stored_end,
+                        }),
                         Err(error) if admission_stands => {
-                            Err(RoutedPeerIngressError::AdmittedUncommitted { error, completion })
+                            Err(RoutedPeerIngressError::AdmittedUncommitted {
+                                error,
+                                completion,
+                                stored_end,
+                            })
                         }
                         Err(error) => Err(error.into()),
                     }
@@ -1228,42 +1268,75 @@ async fn accept_routed_peer_ingress(
         RoutedPeerIngressClaim::Volatile => match (custody, expected_member) {
             // A volatile delivery keeps nothing to retry: a definite refusal
             // of its binding admits nothing.
-            (Some(custody), _) => match admission_of_accept_end(
-                adapter
+            (Some(custody), _) => {
+                let end = adapter
                     .accept_governed_peer_input_end(session_id, input, residency(), Some(custody))
-                    .await,
-                session_id,
-                "a bound volatile peer delivery",
-            ) {
-                Ok((_, completion)) => Ok(completion),
-                Err(error) if is_definite_governed_peer_refusal(&error) => {
-                    tracing::warn!(
-                        %session_id,
-                        %error,
-                        "comms_drain: refused a bound volatile peer delivery"
-                    );
-                    Ok(None)
+                    .await;
+                match routed_admission_of_accept_end(
+                    adapter,
+                    end,
+                    session_id,
+                    "a bound volatile peer delivery",
+                )
+                .await
+                {
+                    Ok(admission) => Ok(admission),
+                    Err(error) if is_definite_governed_peer_refusal(&error) => {
+                        tracing::warn!(
+                            %session_id,
+                            %error,
+                            "comms_drain: refused a bound volatile peer delivery"
+                        );
+                        Ok(RoutedAdmission::default())
+                    }
+                    Err(error) => Err(error.into()),
                 }
-                Err(error) => Err(error.into()),
-            },
-            (None, Some(expected_member)) => admission_of_accept_end(
-                adapter
+            }
+            (None, Some(expected_member)) => {
+                let end = adapter
                     .accept_input_end_for_member_residency(session_id, input, Some(expected_member))
-                    .await,
-                session_id,
-                "a fenced volatile peer delivery",
-            )
-            .map(|(_, completion)| completion)
-            .map_err(RoutedPeerIngressError::from),
-            (None, None) => admission_of_accept_end(
-                adapter.accept_input_end(session_id, input).await,
-                session_id,
-                "a volatile peer delivery",
-            )
-            .map(|(_, completion)| completion)
-            .map_err(RoutedPeerIngressError::from),
+                    .await;
+                routed_admission_of_accept_end(
+                    adapter,
+                    end,
+                    session_id,
+                    "a fenced volatile peer delivery",
+                )
+                .await
+                .map_err(RoutedPeerIngressError::from)
+            }
+            (None, None) => {
+                let end = adapter.accept_input_end(session_id, input).await;
+                routed_admission_of_accept_end(adapter, end, session_id, "a volatile peer delivery")
+                    .await
+                    .map_err(RoutedPeerIngressError::from)
+            }
         },
     }
+}
+
+/// What a volatile delivery's accept answered for its stream: the admission's
+/// completion ([`admission_of_accept_end`]) and, for a duplicate of an input
+/// that has ended, what the machine holds for that input's end.
+async fn routed_admission_of_accept_end(
+    adapter: &MeerkatMachine,
+    end: crate::meerkat_machine::AcceptCommandEnd,
+    session_id: &SessionId,
+    delivery: &str,
+) -> Result<RoutedAdmission, crate::RuntimeDriverError> {
+    let end = adapter.read_stored_end_of_duplicate(session_id, end).await;
+    let stored_end = match &end {
+        crate::meerkat_machine::AcceptCommandEnd::Answered { stored_end, .. } => stored_end.clone(),
+        crate::meerkat_machine::AcceptCommandEnd::AdmittedThenFailed(failed) => {
+            failed.stored_end.clone()
+        }
+        crate::meerkat_machine::AcceptCommandEnd::Failed(_) => None,
+    };
+    let (_, completion) = admission_of_accept_end(end, session_id, delivery)?;
+    Ok(RoutedAdmission {
+        completion,
+        stored_end,
+    })
 }
 
 /// The admission a delivery is answered by, from its accept command's end.
@@ -1291,6 +1364,7 @@ fn admission_of_accept_end(
         crate::meerkat_machine::AcceptCommandEnd::Answered {
             outcome,
             completion,
+            stored_end: _,
         } => Ok((outcome, completion)),
         crate::meerkat_machine::AcceptCommandEnd::AdmittedThenFailed(failed) => {
             tracing::warn!(
@@ -10879,6 +10953,7 @@ mod tests {
             None,
             Some(pending_completion.take_handle()),
             None,
+            None,
         );
 
         drop(runtime);
@@ -10911,6 +10986,7 @@ mod tests {
                 crate::completion::CompletionHandle::already_completed_without_result()
                     .expect("a handle whose run completed"),
             ),
+            None,
             None,
         );
         // The bridge holds no sender, so it abandons nothing: its line is
@@ -20232,12 +20308,55 @@ async fn admit_peer_message_end_notice(
     }
 }
 
+/// Send the terminal event of `outcome` to the interaction's stream sender.
+/// Returns whether it was delivered.
+async fn deliver_interaction_terminal(
+    interaction_id: meerkat_core::interaction::InteractionId,
+    subscriber: Option<mpsc::Sender<AgentEvent>>,
+    outcome: crate::completion::CompletionOutcome,
+) -> bool {
+    let Some(tx) = subscriber else {
+        tracing::debug!(
+            %interaction_id,
+            "completion bridge has no interaction subscriber for terminal event"
+        );
+        return false;
+    };
+    let event = interaction_terminal_event(interaction_id, outcome);
+    match crate::tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(event)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => {
+            tracing::warn!(
+                %interaction_id,
+                "completion bridge could not deliver terminal event: subscriber closed"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                %interaction_id,
+                "completion bridge could not deliver terminal event: subscriber send timed out after 5s"
+            );
+            false
+        }
+    }
+}
+
 /// Bridge between a completion handle and the comms interaction lifecycle.
+///
+/// `stored_end` is what the machine holds for the end of the input a
+/// delivery is a duplicate of ([`RoutedAdmission::stored_end`]): such a
+/// delivery has no completion to wait for, and its stream's sender is sent
+/// that end at once, by the same projection a live completion takes. It is
+/// a value the machine's reader answered, never one made here: where there
+/// is neither a completion nor a stored end, no terminal event is
+/// fabricated.
 fn spawn_completion_bridge(
     comms_runtime: Option<Arc<dyn CommsRuntime>>,
     interaction_id: meerkat_core::interaction::InteractionId,
     subscriber: Option<mpsc::Sender<AgentEvent>>,
     handle: Option<crate::completion::CompletionHandle>,
+    stored_end: Option<crate::completion::CompletionOutcome>,
     peer_input_end: Option<PeerInputEnd>,
 ) {
     let comms_runtime = comms_runtime.map(|runtime| Arc::downgrade(&runtime));
@@ -20254,37 +20373,7 @@ fn spawn_completion_bridge(
         let delivered_terminal = if let Some(handle) = handle {
             match handle.try_wait().await {
                 Ok(outcome) => {
-                    if let Some(tx) = subscriber {
-                        let event = interaction_terminal_event(interaction_id, outcome);
-                        match crate::tokio::time::timeout(
-                            std::time::Duration::from_secs(5),
-                            tx.send(event),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => true,
-                            Ok(Err(_)) => {
-                                tracing::warn!(
-                                    %interaction_id,
-                                    "completion bridge could not deliver terminal event: subscriber closed"
-                                );
-                                false
-                            }
-                            Err(_) => {
-                                tracing::warn!(
-                                    %interaction_id,
-                                    "completion bridge could not deliver terminal event: subscriber send timed out after 5s"
-                                );
-                                false
-                            }
-                        }
-                    } else {
-                        tracing::debug!(
-                            %interaction_id,
-                            "completion bridge has no interaction subscriber for terminal event"
-                        );
-                        false
-                    }
+                    deliver_interaction_terminal(interaction_id, subscriber, outcome).await
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -20295,6 +20384,8 @@ fn spawn_completion_bridge(
                     false
                 }
             }
+        } else if let Some(outcome) = stored_end {
+            deliver_interaction_terminal(interaction_id, subscriber, outcome).await
         } else {
             tracing::debug!(
                 %interaction_id,
@@ -20312,9 +20403,10 @@ fn spawn_completion_bridge(
         // so the input may not have ended.
         //
         // A bridge started with no completion to wait for (a stream
-        // subscriber alone) has no input whose end the machine would see:
-        // the sender record its delivery made ends here, as it does where
-        // the drain starts no bridge.
+        // subscriber alone, or one with the stored end of a duplicate's
+        // input, which ended before this delivery) has no input whose end
+        // the machine would see: the sender record its delivery made ends
+        // here, as it does where the drain starts no bridge.
         if let (Some(end), Some(runtime)) = (peer_input_end, runtime.as_ref()) {
             if had_completion {
                 answer_owed_peer_input_end(runtime, interaction_id).await;

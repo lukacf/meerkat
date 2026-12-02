@@ -102,6 +102,9 @@ pub(crate) enum PeerIngressAcceptFinalization {
         /// by the admission all the same: the receipt records what the
         /// store holds, and the delivery is not offered again.
         failed_after_admission: Option<RuntimeDriverError>,
+        /// What the machine holds for the end of the input the delivery is
+        /// a duplicate of ([`AcceptCommandEnd::Answered`]'s `stored_end`).
+        stored_end: Option<crate::completion::CompletionOutcome>,
     },
     MechanismError(RuntimeDriverError),
 }
@@ -123,6 +126,9 @@ pub(crate) struct AdmittedThenFailed {
     pub(crate) outcome: AcceptOutcome,
     pub(crate) completion: Option<crate::completion::CompletionHandle>,
     pub(crate) error: RuntimeDriverError,
+    /// What the machine holds for the end of the input this delivery is a
+    /// duplicate of, as on [`AcceptCommandEnd::Answered`].
+    pub(crate) stored_end: Option<crate::completion::CompletionOutcome>,
 }
 
 /// How the accept command ended, for a caller inside this crate that can
@@ -136,6 +142,18 @@ pub(crate) enum AcceptCommandEnd {
     Answered {
         outcome: AcceptOutcome,
         completion: Option<crate::completion::CompletionHandle>,
+        /// The outcome the machine holds for the end of the input this
+        /// delivery is a duplicate of. A duplicate of an input that has
+        /// ended is answered no completion, since there is nothing left to
+        /// wait for; a caller that holds a stream for the input's end can
+        /// ask what that end was
+        /// ([`MeerkatMachine::read_stored_end_of_duplicate`]). `None`
+        /// until it is asked, and where the machine holds no outcome for
+        /// the input or the reader does not release it to this caller.
+        /// It is a value the machine's reader answered, not a completion:
+        /// no waiter is made for it and no released accept function
+        /// answers it.
+        stored_end: Option<crate::completion::CompletionOutcome>,
     },
     /// The input stands admitted and a later step of the command failed.
     AdmittedThenFailed(AdmittedThenFailed),
@@ -164,6 +182,7 @@ impl AcceptCommandEnd {
             }) => Self::Answered {
                 outcome,
                 completion: handle,
+                stored_end: None,
             },
             Ok(MeerkatMachineCommandResult::AcceptAdmittedThenFailed(failed)) => {
                 Self::AdmittedThenFailed(failed)
@@ -188,9 +207,40 @@ impl AcceptCommandEnd {
             Self::Answered {
                 outcome,
                 completion,
+                stored_end: _,
             } => Ok((outcome, completion)),
             Self::AdmittedThenFailed(failed) => Err(failed.error),
             Self::Failed(error) => Err(error),
+        }
+    }
+
+    /// The input this delivery is a duplicate of, where the command
+    /// answered no completion for it.
+    pub(crate) fn duplicate_without_completion(&self) -> Option<&InputId> {
+        let (outcome, completion) = match self {
+            Self::Answered {
+                outcome,
+                completion,
+                ..
+            } => (outcome, completion),
+            Self::AdmittedThenFailed(failed) => (&failed.outcome, &failed.completion),
+            Self::Failed(_) => return None,
+        };
+        match outcome {
+            AcceptOutcome::Deduplicated { existing_id, .. } if completion.is_none() => {
+                Some(existing_id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Record what the machine holds for the end of the input this delivery
+    /// is a duplicate of.
+    pub(crate) fn set_stored_end(&mut self, stored: crate::completion::CompletionOutcome) {
+        match self {
+            Self::Answered { stored_end, .. } => *stored_end = Some(stored),
+            Self::AdmittedThenFailed(failed) => failed.stored_end = Some(stored),
+            Self::Failed(_) => {}
         }
     }
 }
@@ -200,6 +250,11 @@ impl AcceptCommandEnd {
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TestAcceptFaultAfterAdmission {
+    /// The answer of the admission write: the write lands in the driver
+    /// and the command reads an error in its place, as it does for a commit
+    /// whose acknowledgement was lost. The command then cannot say whether
+    /// the input was admitted.
+    WriteAnswer,
     /// The read of the admitted seed's terminality, before any completion
     /// is registered.
     SeedTerminality,

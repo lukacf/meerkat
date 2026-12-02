@@ -93,7 +93,7 @@ async fn a_volatile_delivery_whose_accept_fails_after_admission_answers_the_comp
     )
     .await
     {
-        Ok(completion) => completion,
+        Ok(admission) => admission.completion,
         Err(error) => panic!(
             "an input that stood admitted answers its admission's completion, not the \
              accept's error: {error}"

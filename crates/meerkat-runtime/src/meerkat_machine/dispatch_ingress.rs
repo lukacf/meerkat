@@ -2225,8 +2225,54 @@ impl MeerkatMachine {
                 outcome,
                 completion,
                 error,
+                stored_end: None,
             },
         ))
+    }
+
+    /// For an `end` whose delivery is a duplicate, ask the machine what it
+    /// holds for the end of the input it duplicates, and record it on the
+    /// end ([`AcceptCommandEnd::Answered`]'s `stored_end`).
+    ///
+    /// Only a delivery that is a duplicate and was answered no completion
+    /// is asked for: its input has ended, or, where the accept failed at
+    /// the read of the existing seed's terminality, may have. The reader is
+    /// [`SessionServiceRuntimeExt::input_terminal_completion`] (the live
+    /// row or the store, the batch validated, scoped disclosure applied).
+    /// Where it answers no outcome nothing is recorded and nothing is
+    /// guessed: an input that ended without a receipt, a terminal whose
+    /// receipt is not committed yet, a session whose terminal is not
+    /// readable yet, an outcome the reader does not release to this
+    /// caller, or a read that failed. A stored `OutcomeUnknown`, and the
+    /// termination stored for an input that ended without a run, are
+    /// recorded as they are.
+    ///
+    /// Called after the accept command has returned, so it holds none of
+    /// the command's guards.
+    pub(crate) async fn read_stored_end_of_duplicate(
+        &self,
+        session_id: &SessionId,
+        mut end: AcceptCommandEnd,
+    ) -> AcceptCommandEnd {
+        let Some(existing_id) = end.duplicate_without_completion().cloned() else {
+            return end;
+        };
+        match self
+            .input_terminal_completion(session_id, &existing_id)
+            .await
+        {
+            Ok(Some(stored)) => end.set_stored_end(stored),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(
+                    %session_id,
+                    input_id = %existing_id,
+                    %error,
+                    "the stored end of a duplicate delivery's input was not read; none is answered"
+                );
+            }
+        }
+        end
     }
 
     /// Arm the one-shot test fault for `step` of the next accept command
@@ -2678,7 +2724,15 @@ impl MeerkatMachine {
                         .await?;
                     gate_guard = Some(answered.held_mutation_gate);
                     let _driver_guard = answered.driver;
-                    let result = match answered.result.map_err(Self::normalize_destroyed_error) {
+                    let write_result = answered.result;
+                    #[cfg(test)]
+                    let write_result = match self.take_test_accept_fault_after_admission(
+                        TestAcceptFaultAfterAdmission::WriteAnswer,
+                    ) {
+                        Some(reason) => Err(RuntimeDriverError::Internal(reason)),
+                        None => write_result,
+                    };
+                    let result = match write_result.map_err(Self::normalize_destroyed_error) {
                         Ok(r) => r,
                         Err(err) => {
                             // These typed failures are defined before acceptance.

@@ -17696,18 +17696,17 @@ impl MeerkatMachine {
         peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> super::PeerIngressAcceptFinalization {
         let submitted_input_id = input.id().clone();
-        self.finalize_peer_ingress_accept(
-            facts,
-            submitted_input_id,
-            self.accept_marked_peer_input_end(
+        let end = self
+            .accept_marked_peer_input_end(
                 session_id,
                 input,
                 MemberResidencyExpectation::Unfenced,
                 None,
                 peer_message_marks,
             )
-            .await,
-        )
+            .await;
+        let end = self.read_stored_end_of_duplicate(session_id, end).await;
+        self.finalize_peer_ingress_accept(facts, submitted_input_id, end)
     }
 
     pub(crate) async fn accept_peer_ingress_with_completion_for_member_residency(
@@ -17751,6 +17750,7 @@ impl MeerkatMachine {
             }
             other => other,
         };
+        let end = self.read_stored_end_of_duplicate(session_id, end).await;
         self.finalize_peer_ingress_accept(facts, submitted_input_id, end)
     }
 
@@ -17955,6 +17955,7 @@ impl MeerkatMachine {
             }
             other => other,
         };
+        let end = self.read_stored_end_of_duplicate(session_id, end).await;
         self.finalize_peer_ingress_accept(facts, submitted_input_id, end)
     }
 
@@ -17969,17 +17970,19 @@ impl MeerkatMachine {
         // failed finalizes the claim by its admission, like one whose
         // command ran to its end: the receipt records what the store holds,
         // and the delivery is not kept to be offered again as a duplicate.
-        let (admission, failed_after_admission) = match end {
+        let (admission, failed_after_admission, stored_end) = match end {
             super::AcceptCommandEnd::Answered {
                 outcome,
                 completion,
-            } => (Some((outcome, completion)), None),
+                stored_end,
+            } => (Some((outcome, completion)), None, stored_end),
             super::AcceptCommandEnd::AdmittedThenFailed(failed) => (
                 Some((failed.outcome, failed.completion)),
                 Some(failed.error),
+                failed.stored_end,
             ),
             super::AcceptCommandEnd::Failed(RuntimeDriverError::ValidationFailed { .. }) => {
-                (None, None)
+                (None, None, None)
             }
             super::AcceptCommandEnd::Failed(error) => {
                 return super::PeerIngressAcceptFinalization::MechanismError(error);
@@ -18020,6 +18023,7 @@ impl MeerkatMachine {
             completion,
             admission_stands,
             failed_after_admission,
+            stored_end,
         }
     }
 

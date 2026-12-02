@@ -2715,3 +2715,144 @@ async fn a_cancelled_running_job_continues_its_starter_when_another_managers_pas
  {
     a_pass_applies_a_running_jobs_cancelled_end_first(true).await;
 }
+
+/// A delivery a row can hold, which also counts the acknowledgements made
+/// through it.
+struct CountedDelivery {
+    held: Arc<Held>,
+    acknowledged: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl crate::builtin::shell::ShellJobDeliveryProjector for CountedDelivery {
+    async fn project_job(&self, _job_id: &str) -> Result<(), String> {
+        self.held.pass().await;
+        Ok(())
+    }
+
+    async fn acknowledge_applied(&self, _job_id: &str) -> Result<(), String> {
+        self.acknowledged
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// Collects the message of every warning and error logged on this thread
+/// while it is the thread's subscriber.
+struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        self.0.lock().unwrap().push(message.0);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// The other side of a job's end that a pass applies first: the job's own
+/// worker. It comes to apply the end after the pass has applied and
+/// acknowledged it. The worker must read the operation as over, apply
+/// nothing, and say nothing: the end is applied, so there is nothing for an
+/// operator to look into. It acknowledges the delivery as it does after its
+/// own apply, which changes nothing a second time.
+#[tokio::test]
+async fn a_worker_whose_end_a_pass_applied_first_warns_of_nothing() {
+    let host = Host::new();
+    let session = SessionId::new();
+    let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let delivery = Held::new();
+    let acknowledged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dispatcher = tools_over(
+        &host,
+        &session,
+        registry.clone(),
+        host.blobs.clone(),
+        Arc::new(CountedDelivery {
+            held: delivery.clone(),
+            acknowledged: acknowledged.clone(),
+        }),
+    );
+
+    let job = background_job(&dispatcher, "call-1", HOLDS_A_SLOT).await;
+    status_once(&dispatcher, &job, " running (").await;
+
+    // The worker ends the job in the store and is held at its delivery.
+    delivery.hold(1);
+    host.release("release");
+    tokio::time::timeout(Duration::from_secs(20), delivery.arrived())
+        .await
+        .expect("the job's worker comes to its delivery");
+
+    // A status call's pass applies the end and acknowledges it.
+    let answer = call_as(
+        &dispatcher,
+        "call-2",
+        "shell_job_status",
+        json!({ "job_id": job }),
+    )
+    .await;
+    assert_eq!(printed(&answer), "first done", "{answer}");
+    let operation = ended_operation(&registry, &job).await;
+    assert_eq!(
+        acknowledged.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the pass acknowledged the delivery"
+    );
+
+    // The worker goes on, with every warning it logs collected.
+    let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _collecting = tracing::subscriber::set_default(Warnings(warnings.clone()));
+    delivery.release();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if acknowledged.load(std::sync::atomic::Ordering::SeqCst) >= 2
+                || !warnings.lock().unwrap().is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker comes to the end of its settlement");
+
+    assert_eq!(
+        *warnings.lock().unwrap(),
+        Vec::<String>::new(),
+        "the worker warns of an end that is applied"
+    );
+    assert_eq!(
+        acknowledged.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the worker acknowledged the delivery after it read the operation as over"
+    );
+    assert_eq!(
+        ends_on_the_feed(&registry, &operation),
+        1,
+        "the job's end is on the session's feed once"
+    );
+}

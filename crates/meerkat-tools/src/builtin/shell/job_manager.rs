@@ -4575,7 +4575,14 @@ async fn finalize_attempt_projection(
                 .await
             {
                 Ok(()) => {
-                    if let Err(error) = project_legacy_operation(
+                    // A recovery pass may have applied this end already: it
+                    // finds the ended job in the store as soon as the
+                    // attempt has settled it. The operation is then over
+                    // and the end applied and acknowledged, which is no
+                    // failure of this worker and nothing to warn of. The
+                    // worker reads the operation as every other party does
+                    // and acknowledges the delivery either way.
+                    if let Err(error) = apply_end_unless_over(
                         ops_registry,
                         operation_id,
                         &view_status,

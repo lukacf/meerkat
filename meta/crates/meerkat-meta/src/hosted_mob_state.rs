@@ -283,13 +283,26 @@ impl HostedMobState {
     /// its directory, and the directory too when nothing else is in it. The
     /// other pieces, and anything there that is no listed piece, stay until
     /// a mob is created under the id. Nothing is opened, and a piece that
-    /// is not there is released already.
+    /// is not there is released already. No link is followed: what stands
+    /// at the mob's path is read as the release before a create reads it.
     ///
     /// # Errors
-    /// The first piece that could not be removed; every other piece was
-    /// still tried.
+    /// When what stands at the mob's path is no directory (a link to one
+    /// among them): nothing is removed. Otherwise the first piece that
+    /// could not be removed; every other piece was still tried.
     pub(crate) fn release_at_destroy(&self, mob_id: &meerkat_mob::MobId) -> std::io::Result<()> {
         let dir = self.required_dir_of(mob_id)?;
+        match std::fs::symlink_metadata(&dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(std::io::Error::other(
+                    "what stands where the mob's directory would be is no directory; nothing \
+                     was removed",
+                ));
+            }
+            Ok(_) => {}
+        }
         let mut first_failure = None;
         for path in PIECES
             .iter()
@@ -328,7 +341,7 @@ impl HostedMobState {
                     path = %entry.path().display(),
                     %error,
                     "what a release of a hosted mob's directory left could not be removed; it \
-                     stays for the next start"
+                     stays until the next create of a mob"
                 );
             }
         }
@@ -563,6 +576,38 @@ mod tests {
             .expect("a mob with no directory has nothing to release");
     }
 
+    /// A link under a mob's name is not followed at a destroy: the release
+    /// refuses, and the directory the link names, another mob's, is as it
+    /// was.
+    #[cfg(unix)]
+    #[test]
+    fn a_release_at_destroy_refuses_a_link_under_the_mobs_name_and_removes_nothing() {
+        let base = tempfile::tempdir().unwrap();
+        let state = HostedMobState::under(base.path());
+        let (second, third) = (mob("second"), mob("third"));
+        let of_the_third = filled(&state, &third);
+        let before = names_in(&of_the_third);
+        let under_the_seconds_name = state.dir_of(&second).unwrap();
+        std::os::unix::fs::symlink(&of_the_third, &under_the_seconds_name).unwrap();
+
+        assert!(
+            state.release_at_destroy(&second).is_err(),
+            "a link under the mob's name refuses the release"
+        );
+        assert_eq!(
+            names_in(&of_the_third),
+            before,
+            "the directory the link names is as it was"
+        );
+        assert!(
+            std::fs::symlink_metadata(&under_the_seconds_name)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself is not removed"
+        );
+    }
+
     /// The pieces that go at a destroy are the WorkGraph store and the
     /// blobs; the console log and the gating state stay until a create
     /// under the id.
@@ -579,8 +624,8 @@ mod tests {
         );
     }
 
-    /// What a release left under a released name is removed when a start
-    /// finishes the releases; a mob's own directory is not touched, and a
+    /// What a release left under a released name is removed when the next
+    /// create finishes the releases; a mob's own directory is not touched, and a
     /// host with no hosted directory has nothing read or made.
     #[test]
     fn finishing_the_releases_removes_released_directories_alone() {

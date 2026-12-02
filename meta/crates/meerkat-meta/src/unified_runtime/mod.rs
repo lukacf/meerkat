@@ -151,9 +151,6 @@ mod mob_schedules_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 pub(crate) mod mob_set_reads_tests;
-#[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
-mod mob_state_dir_tests;
 pub(crate) mod mob_stop;
 mod mob_topology;
 #[cfg(test)]

@@ -30,7 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   "Available from" / "From". The work item card now also shows its "From"
   day and the day of its "updated" time in the viewer's own time zone; it
   showed the UTC date. Finish-by changes no readiness, claim, ordering,
-  attention-authority, wake, or close rule.
+  attention-authority, wake, or close rule. `meta/workgraph/get`, like the
+  list, ready, snapshot and goal status methods, answers an item and its
+  target from one store read, and the move of a goal into its mob's realm at
+  start carries the target of the item as it was read.
 
 - `StdioDecisionConnection::notice_openings(owner)` (Rust): the task by which a stdio connection tells its host of open decisions without a list. A stdio gateway runs it in two steps: `DecisionOpeningsAtStart::read(owner)` before it reports that it is ready, and `StdioDecisionConnection::notice_openings_from(start)` once the connection serves. The gateway so lists its decision store before it is ready and not right after: a second process on the state directory that writes its first decision as soon as the gateway is ready meets no list of the gateway's. A connection that serves still reads the store of its own accord: once for each decision right before its notice (a decision that is no longer open by then is not noticed), and a list when its subscription fell behind the runtime's openings. Those reads record nothing, with one exception: a decision the connection is told its own runtime opened is read with the read that records an expiry it observes, as before. A decision it comes to by the list after a lag is read without recording, whoever opened it. An unsolicited notice of a decision another process opens after the gateway's reading is not supported; the list after a lag may happen to notice one.
 
@@ -103,6 +106,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A retired member's background shell jobs end with it under a gateway too. Core now ends the shell jobs and monitors of a session when that session is archived (see Core's changelog: a member's retirement, and the old session of a member respawned or reset onto a fresh one). The stdio gateway builds its members through a builder that wraps Core's, and that wrapper forwards the new step; without the forward a gateway's members would have kept their jobs running. A member or a helper that starts a background command and is then retired no longer leaves it running. No Meta method, type or SDK changes.
 
 - Docs: the RPC reference says which methods need the identity runtime and what a caller gets without it (`docs/api/rpc.mdx`, "Methods that need an identity runtime"). A gateway composes an identity runtime for its launch mob when its host supplies a roster provider. On a launch without one, 29 methods answer a request with `-32601`, the message `identity-first runtime not configured` and no `data`: the sends to an agent and their waits (`meta/send`, `meta/interact`, `meta/dispatch`, `meta/wait_for_turn` and the rest), the methods of an agent's life (`meta/status_identity`, `meta/reset`, `meta/delete_identity` and the rest), the operator instructions (`meta/instruction_status` among them) and the operator transcript verbs; the reference lists all of them. A notification gets no answer, and `meta/capabilities` lists none of the 29 for such a mob, so a client reads its `methods` to tell them from a method the gateway does not have, which answers the same code. A check that comes before a method's own step still answers first (a candidate launch's refusal of a change, an invalid `timeout_ms` of `meta/wait_for_turn`). The reference also states the other answers of a mob without an identity runtime: the five agent memory methods answer `-32601` with the message `agent memory is not configured`; the scoped tool grant methods and the methods that create, change and list a mob's long-term agents (`meta/identity/create`, `meta/identity/list` and the rest of that family) answer `-32601` `Method not found` and are not listed by `meta/capabilities`; and `meta/reload_member` and `meta/member_health`, which `meta/capabilities` lists on every launch, answer `-32000` with a message that says the method requires identity-first runtime authority. The methods answer as they did before: no behaviour, error code or SDK changes.
+
+- Console schedules: a `meta/schedule/resume` that another caller revised
+  under is now refused. When another caller changed what the schedule
+  sends, or when, after the resume had read the schedule, the resume could
+  still go through: where that change fell after the resume had recorded
+  its sender, the schedule was resumed and the answer showed it as the
+  other caller had left it, with that caller's message, a schedule the
+  resume's caller had not seen. A resume now records its sender and resumes
+  the schedule in one write at the revision it read, so it answers such a
+  change as an update does: `-32009` `schedule_revision_conflict`, with
+  `expected_revision` and `actual_revision`, and nothing is written. The
+  schedule stays paused, with the sender, the message and the revision the
+  other caller left. Read the schedule again and resume it from that
+  revision: that resume goes through. A change that made no new revision
+  meanwhile (a rename, for one) does not refuse the resume and shows in its
+  answer, as before. `docs/api/rpc.mdx` no longer says that a change made
+  between the resume's write and the resume shows in the answer.
 
 ### Fixed
 
@@ -392,8 +412,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   declared store. Which requests of a gateway can arrive in that window
   was not measured.
 
-- Console schedules: a `meta/schedule/update`, or the first write of a
-  `meta/schedule/resume`, that another writer overtakes between the
+- Console schedules: a `meta/schedule/update` or a
+  `meta/schedule/resume` that another writer overtakes between the
   schedule service's read and its commit now answers `-32009`
   `schedule_revision_conflict` and changes nothing. The store refuses such
   a write, and the door answered that refusal with its internal error
@@ -405,18 +425,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sees), `actual_revision` equals `expected_revision`: the schedule's record
   still changed after the call read it, and reading it again is still the
   remedy. When that second read fails,
-  its error is the answer. A `meta/schedule/pause`, a
-  `meta/schedule/delete` and the second write of a resume (the one that
-  resumes the schedule once the sender is recorded) take no revision. The
+  its error is the answer. A `meta/schedule/pause` and a
+  `meta/schedule/delete` take no revision. The
   schedule service now applies each of them again, up to three more times,
   to the schedule the other writer left (the root changelog has that
   change), so one lost race no longer shows at the door: the operation is
   answered, and the other writer's change is kept. When another writer
   overtakes every one of the four attempts, they still answer the internal
-  error (`-32000`), and the overtaken write is not written. A resume that
-  ends so has already made its first write, the one that records its
-  caller as the sender (read from the door; no row shows it): the schedule
-  is still paused. Shown through the door on the in-memory store and on
+  error (`-32000`), and the overtaken write is not written. Shown through the door on the in-memory store and on
   the SQLite store, with a second schedule service committing between the
   door's read and its write; not run with two gateway processes on one
   store.
@@ -443,8 +459,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   answer of the method; and the gateway's request line on stdin, which has
   no size limit. See `docs/api/rpc.mdx`.
 
-- Console schedules: a `meta/schedule/update`, or the first write of a
-  `meta/schedule/resume`, that loses one race to a writer that made no new
+- Console schedules: a `meta/schedule/update` or a
+  `meta/schedule/resume` that loses one race to a writer that made no new
   revision (a rename, for one, or the schedule host's own planning) now
   succeeds, where the entry above on an overtaken `meta/schedule/update`
   answers `-32009` with `actual_revision`
@@ -463,6 +479,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and the door passes that on (`-32000`), since reading the schedule again
   does not cure it. The door's code is not changed, only its comments;
   "Changes made meanwhile" in `docs/api/rpc.mdx` says what it now answers.
+
+- Console schedules: a `meta/schedule/resume` that is refused has
+  written nothing. A resume made two writes: it recorded its caller as the
+  sender at the revision it read, and then resumed the schedule. When the
+  second write failed the first one stood: a caller who took a paused
+  schedule over (`take_over_sender: true`) and whose resume another writer
+  overtook at every attempt read `-32000`, while the schedule, still
+  paused, already named that caller as its sender. A resume is now one
+  write (Core's new `ScheduleService::update_and_resume`; the root
+  changelog has it): the schedule holds the new sender and is active, or it
+  is as it was. A resume another writer overtakes at every one of the
+  schedule service's four attempts now answers `-32009`
+  `schedule_revision_conflict`, as an update so overtaken does, and no
+  longer the internal error; one that loses a race to a writer that made
+  no new revision is applied again to the schedule that writer left, and
+  answers it. One case stays as for every other schedule write: the
+  schedule service checks a write after the store committed it, and a
+  failure of that check answers the internal error for a schedule that
+  was written. Shown through the door on the in-memory store and on the
+  SQLite store, with a second schedule service committing between the
+  door's read and its write; not run with two gateway processes on one
+  store.
 
 ### Security
 

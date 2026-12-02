@@ -39,7 +39,7 @@ use std::sync::Arc;
 use meerkat::{
     AttentionListRequest, AttentionPauseRequest, CloseWorkItemRequest, GoalAttentionTarget,
     GoalCreateRequest, WorkAttentionBinding, WorkAttentionStatus, WorkAttentionTarget,
-    WorkGraphError, WorkGraphService, WorkItem, WorkOwnerKey, WorkStatus,
+    WorkGraphError, WorkGraphService, WorkItem, WorkItemTargets, WorkOwnerKey, WorkStatus,
 };
 use serde::{Deserialize, Serialize};
 
@@ -268,9 +268,12 @@ async fn run_migration(
             report.skipped_terminal += 1;
             continue;
         }
-        let item = service
-            .get(None, None, binding.work_ref.item_id.clone())
-            .await?;
+        // The item with its targets, from one store read: what moves is
+        // what this read answered.
+        let (item, targets) = service
+            .get_view(None, None, binding.work_ref.item_id.clone())
+            .await?
+            .into_parts();
         if matches!(
             item.status,
             WorkStatus::Completed | WorkStatus::Cancelled | WorkStatus::Failed
@@ -290,8 +293,15 @@ async fn run_migration(
             new_item_id: None,
         };
         if mode == WorkGraphRealmMigrationMode::Apply {
-            let (new_item_id, new_binding_id) =
-                migrate_one(service, &required_realm_id, &item, &binding, owner_key).await?;
+            let (new_item_id, new_binding_id) = migrate_one(
+                service,
+                &required_realm_id,
+                &item,
+                targets,
+                &binding,
+                owner_key,
+            )
+            .await?;
             record.new_item_id = Some(new_item_id);
             record.new_binding_id = Some(new_binding_id);
             tracing::info!(
@@ -320,11 +330,13 @@ async fn run_migration(
 }
 
 /// Re-create `item` + `binding` in `target_realm_id` and cancel the original.
-/// Returns the new item and binding ids.
+/// `targets` are the item's, read with it in one store read: they move with
+/// it, in the new goal's own write. Returns the new item and binding ids.
 async fn migrate_one(
     service: &WorkGraphService,
     target_realm_id: &str,
     item: &WorkItem,
+    targets: WorkItemTargets,
     binding: &WorkAttentionBinding,
     owner_key: &WorkOwnerKey,
 ) -> Result<(String, String), WorkGraphError> {
@@ -339,12 +351,6 @@ async fn migrate_one(
         WorkStatus::Blocked => Some(WorkStatus::Blocked),
         _ => None,
     };
-    // The item's targets move with it, in the new goal's own write.
-    let targets = service
-        .item_targets(std::slice::from_ref(item))
-        .await?
-        .pop()
-        .unwrap_or_default();
     let created = sibling
         .create_goal_with_targets(
             GoalCreateRequest {

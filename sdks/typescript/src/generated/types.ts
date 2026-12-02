@@ -3307,6 +3307,24 @@ export interface MobMemberStatusResult {
   tokens_used: number;
 }
 
+export interface MobMemberInboxParams {
+  agent_identity: string;
+  ended_tail?: number | null;
+  mob_id: string;
+}
+
+export interface MobMemberInboxResult {
+  agent_identity: string;
+  completeness: WireMemberInboxCompleteness;
+  delivered: WireMemberInboxDeliveredPart;
+  ended: WireMemberInboxInputsPart;
+  mob_id: string;
+  queued: WireMemberInboxQueuedPart;
+  running: WireMemberInboxInputsPart;
+  senders?: WireMemberInboxSenderCounts[] | null;
+  waiting: WireMemberInboxInputsPart;
+}
+
 export interface MobSnapshotResult {
   members: MobMemberListEntryWire[];
   mob_id: string;
@@ -4045,6 +4063,41 @@ export interface WireProviderParamsOverride {
 export interface MobStreamCursor {
   epoch: string;
   seq: number;
+}
+
+export interface WireMemberInboxQueuedRow {
+  from: WireMemberInboxSender;
+  interaction_id?: string | null;
+  kind: WireMemberInboxItemKind;
+  queued_at?: string | null;
+}
+
+export interface WireMemberInboxInputRow {
+  admission_sequence?: number | null;
+  admitted_at: string;
+  from: WireMemberInboxSender;
+  input_id: string;
+  outcome?: Record<string, unknown> | null;
+  phase: string;
+  updated_at: string;
+}
+
+export interface WireMemberInboxDeliveredRow {
+  delivered_at?: string | null;
+  from: WireMemberInboxSender;
+  input_id?: string | null;
+  interaction_id?: string | null;
+  kind: WireMemberInboxItemKind;
+  outcome: WireMemberInboxDeliveredOutcome;
+  queued_at?: string | null;
+}
+
+export interface WireMemberInboxSenderCounts {
+  delivered_kept: WireMemberInboxCountPart;
+  from: WireMemberInboxSender;
+  queued: WireMemberInboxCountPart;
+  running: WireMemberInboxCountPart;
+  waiting: WireMemberInboxCountPart;
 }
 
 export interface AttentionBindingRequest {
@@ -5080,6 +5133,112 @@ export type WireMobStanding = "busy" | "finished" | "closed" | "stopped" | "unkn
 export type WireMobStandingReason = "completed" | "destroyed" | "idle_close" | "last_owner_released" | "stand_down" | "shutdown" | "durability_fail_stop" | "actor_lost" | "dispatch_failed" | string;
 
 export type WireMobUnknownCause = "no_runtime_adapter" | "members_placed" | "sessions_not_readable" | "peer_delivery_not_traced" | "handoffs_not_tracked" | "observation_timed_out" | "observation_failed" | string;
+
+export type WireMemberInboxCompleteness = "complete" | "may_be_incomplete" | string;
+
+export type WireMemberInboxUnreadCause = "member_not_built" | "no_comms_runtime" | "comms_read_failed" | "no_runtime_adapter" | "runtime_read_failed" | "not_read" | string;
+
+export type WireMemberInboxItemKind = "message" | "request" | "response" | "ack" | "plain_event" | string;
+
+export interface WireMemberInboxSenderMember {
+  agent_identity: string;
+  kind: "member";
+}
+
+export interface WireMemberInboxSenderPeer {
+  display_name?: string | null;
+  kind: "peer";
+  peer_id: string;
+}
+
+export interface WireMemberInboxSenderNoPeer {
+  kind: "no_peer";
+}
+
+export interface WireMemberInboxSenderNotKnown {
+  kind: "not_known";
+}
+
+export type WireMemberInboxSender = WireMemberInboxSenderMember | WireMemberInboxSenderPeer | WireMemberInboxSenderNoPeer | WireMemberInboxSenderNotKnown;
+
+export interface WireMemberInboxDeliveredOutcomeRuntime {
+  answer: string;
+  by: "runtime";
+}
+
+export interface WireMemberInboxDeliveredOutcomeControl {
+  by: "control";
+}
+
+export interface WireMemberInboxDeliveredOutcomeNotKnown {
+  by: "not_known";
+}
+
+export type WireMemberInboxDeliveredOutcome = WireMemberInboxDeliveredOutcomeRuntime | WireMemberInboxDeliveredOutcomeControl | WireMemberInboxDeliveredOutcomeNotKnown;
+
+export interface WireMemberInboxQueuedPartObserved {
+  state: "observed";
+  value: WireMemberInboxQueuedRow[];
+}
+
+export interface WireMemberInboxQueuedPartNotObserved {
+  cause: WireMemberInboxUnreadCause;
+  state: "not_observed";
+}
+
+export interface WireMemberInboxQueuedPartHidden {
+  state: "hidden";
+}
+
+export type WireMemberInboxQueuedPart = WireMemberInboxQueuedPartObserved | WireMemberInboxQueuedPartNotObserved | WireMemberInboxQueuedPartHidden;
+
+export interface WireMemberInboxInputsPartObserved {
+  state: "observed";
+  value: WireMemberInboxInputRow[];
+}
+
+export interface WireMemberInboxInputsPartNotObserved {
+  cause: WireMemberInboxUnreadCause;
+  state: "not_observed";
+}
+
+export interface WireMemberInboxInputsPartHidden {
+  state: "hidden";
+}
+
+export type WireMemberInboxInputsPart = WireMemberInboxInputsPartObserved | WireMemberInboxInputsPartNotObserved | WireMemberInboxInputsPartHidden;
+
+export interface WireMemberInboxDeliveredPartObserved {
+  state: "observed";
+  value: WireMemberInboxDeliveredRow[];
+}
+
+export interface WireMemberInboxDeliveredPartNotObserved {
+  cause: WireMemberInboxUnreadCause;
+  state: "not_observed";
+}
+
+export interface WireMemberInboxDeliveredPartHidden {
+  state: "hidden";
+}
+
+export type WireMemberInboxDeliveredPart = WireMemberInboxDeliveredPartObserved | WireMemberInboxDeliveredPartNotObserved | WireMemberInboxDeliveredPartHidden;
+
+export interface WireMemberInboxCountPartObserved {
+  state: "observed";
+  value: number;
+}
+
+export interface WireMemberInboxCountPartNotObserved {
+  cause: WireMemberInboxUnreadCause;
+  state: "not_observed";
+}
+
+export interface WireMemberInboxCountPartHidden {
+  state: "hidden";
+}
+
+export type WireMemberInboxCountPart = WireMemberInboxCountPartObserved | WireMemberInboxCountPartNotObserved | WireMemberInboxCountPartHidden;
 
 export type WireMobRunStatus = "pending" | "running" | "completed" | "failed" | "canceled";
 

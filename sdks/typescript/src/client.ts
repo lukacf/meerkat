@@ -235,6 +235,8 @@ import type {
   ListSessionTranscriptRevisionsParams as RpcListSessionTranscriptRevisionsParams,
   SessionInputStateParams as RpcSessionInputStateParams,
   SessionInputStateResult as RpcSessionInputStateResult,
+  MobMemberInboxParams as RpcMobMemberInboxParams,
+  MobMemberInboxResult,
   SessionNoActionRecordParams as RpcSessionNoActionRecordParams,
   ListSessionsParams as RpcListSessionsParams,
   ListSessionsResult as RpcListSessionsResult,
@@ -468,6 +470,7 @@ import {
 import { EventStream, AsyncQueue } from "./streaming.js";
 import { parseUsage } from "./events.js";
 import { parseReasoningEffortReport } from "./reasoning-effort.js";
+import { parseMemberInbox } from "./member-inbox.js";
 import { parseNoActionRecord } from "./no-action.js";
 import type { RealtimeMessageOrigin } from "./events.js";
 import { EventSubscription, type SubscriptionEvent, type SubscriptionItem } from "./subscription.js";
@@ -4192,6 +4195,28 @@ export class MeerkatClient {
       payload.session_events = false;
     }
     return await this.request("mob/turn_start", payload);
+  }
+
+  /**
+   * Read what a mob member was sent (`mob/member_inbox`). See
+   * `Mob.memberInbox`.
+   */
+  async mobMemberInbox(
+    mobId: string,
+    agentIdentity: string,
+    options?: { endedTail?: number },
+  ): Promise<MobMemberInboxResult> {
+    const params: RpcMobMemberInboxParams = {
+      mob_id: mobId,
+      agent_identity: agentIdentity,
+    };
+    // An ended tail that is `undefined` or `null` is left to the server.
+    const endedTail = options?.endedTail;
+    if (endedTail !== undefined && endedTail !== null) {
+      params.ended_tail = endedTail;
+    }
+    const result = await this.request("mob/member_inbox", params);
+    return parseMemberInbox(result, "Invalid mob/member_inbox response");
   }
 
   async mobMemberStatus(

@@ -284,7 +284,8 @@ them.
   `AttentionItemWriteMark`, which they take, and
   `AttentionMarkedWriteError`, which they answer. It also has
   `insert_goal_with_targets_created_by`, which creates a goal with its
-  targets and a stated creator in one write. A store that keeps the
+  targets and a stated creator in one write; its default drops the
+  creator and calls `insert_goal_with_targets`. A store that keeps the
   ledger does the write's part in the ledger in the write's own
   transaction, so the write and that part commit together or not at all,
   at exactly the revisions the write made, even when the process is killed
@@ -347,7 +348,9 @@ them.
   wraps a store with a ledger forwards them. `AttentionItemWriteMark` has
   no public constructor: this crate builds one from the operation that
   makes the write. A store handle that holds no continuity witness marks
-  nothing, and the methods without the suffix mark nothing and are never
+  nothing, answers a failed commit call with the store's error as the
+  methods without the suffix answer it, and states no creator of a
+  binding; the methods without the suffix mark nothing and are never
   failed by the ledger. A write that carries a mark that names its writer
   records that writer as the actor of every event it appends (a member by
   its own key, the host operator by the key of its principal, kind
@@ -405,11 +408,12 @@ them.
   value bound to no caller, writes as before and cannot answer them, and
   no door calls `create_goal_with_targets` through a bound value: that
   half is reached from Rust. A host that did not opt in gets the replies
-  it got: in the SQLite store these two store methods, through a store
-  handle that holds no continuity witness, take the path of the methods
-  without the suffix, so a failed commit call is answered the store's
-  error and a goal states no creator, also over a file that holds a
-  ledger from an earlier start. Two costs are new on every host, opted in
+  it got: through a store handle that holds no continuity witness,
+  every store method that takes what an item write carries answers a
+  failed commit call with the store's error, and every store method
+  that states who made a binding states nobody, in both stores and
+  also over a file that holds a ledger from an earlier start. Two
+  costs are new on every host, opted in
   or not, where the host installed a session resolver. A bound caller's
   `update_with_targets` that sets or clears a target first reads the
   attention bindings of the item's namespace and asks the resolver about

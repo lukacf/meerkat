@@ -354,7 +354,10 @@ pub trait WorkGraphStore: Send + Sync {
     /// which; a caller neither reports the write as not made nor makes it
     /// again on that answer. The default below cannot tell that case
     /// apart: a store with no ledger answers it as `Write`, as
-    /// `update_item_cas` answers it.
+    /// `update_item_cas` answers it. So does a store's handle that holds
+    /// no continuity witness, at each of these methods: nothing is marked
+    /// through it, and a host that did not opt in is answered the store's
+    /// error, as the method without the suffix answers it.
     ///
     /// Two of the five have one more answer. `Ok(None)` from the claim and
     /// from the readiness observation is the answer of the methods they
@@ -555,7 +558,10 @@ pub trait WorkGraphStore: Send + Sync {
     /// attention weighing ledger overrides it and hands the creator to the
     /// ledger with the binding's first record; the default is a store with
     /// no ledger, for which the creator decides nothing. `insert_goal`
-    /// itself is this act with the creator not stated. The default drops
+    /// itself is this act with the creator not stated. A store's handle
+    /// that holds no continuity witness states no creator either, here and
+    /// at the siblings below: through it the binding begins as the method
+    /// that states no creator begins it. The default drops
     /// the creator: a store that wraps a store with a ledger must forward
     /// this method and its two siblings below, or every creation through
     /// it is recorded as not stated.
@@ -1060,18 +1066,21 @@ pub trait WorkGraphStore: Send + Sync {
 
     /// `insert_goal_with_targets` with who made the binding: the targets of
     /// `insert_goal_with_targets` and the creator of `insert_goal_created_by`
-    /// in one write. A store that does not provide it refuses: a goal is
-    /// never created first and given its targets by a second write.
+    /// in one write. The default drops the creator and calls
+    /// `insert_goal_with_targets`, as its siblings' defaults call the
+    /// methods they are named after: the goal is one write either way, and
+    /// a store with no form that takes targets refuses there.
     async fn insert_goal_with_targets_created_by(
         &self,
-        _item: WorkItem,
-        _item_event: WorkGraphEvent,
-        _attention: WorkAttentionBinding,
-        _attention_event: WorkGraphEvent,
-        _targets: WorkItemTargets,
+        item: WorkItem,
+        item_event: WorkGraphEvent,
+        attention: WorkAttentionBinding,
+        attention_event: WorkGraphEvent,
+        targets: WorkItemTargets,
         _creator: AttentionBindingCreator,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
-        Err(unsupported(self.kind()))
+        self.insert_goal_with_targets(item, item_event, attention, attention_event, targets)
+            .await
     }
 }
 
@@ -4263,11 +4272,15 @@ impl SqliteWorkGraphStore {
                 return Err(refused);
             }
             if let Err(error) = tx.commit() {
-                // Whether the write and its mark were committed is not known.
+                // Through a handle that holds the witness, whether the write
+                // and its mark were committed is not known. A handle that
+                // holds none marked nothing and is answered the store's
+                // error, as the method without the suffix answers it.
                 let detail = error.to_string();
-                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
-                    detail: detail.clone(),
-                });
+                typed_answer = attention_weighing::commit_call_failed(
+                    self.holds_attention_continuity_witness(),
+                    &detail,
+                );
                 return Err(WorkGraphError::Store(detail));
             }
             Ok((item, next))
@@ -4324,6 +4337,7 @@ impl SqliteWorkGraphStore {
             // only when the file has the ledger.
             attention_weighing::initialize_in_creating_transaction(
                 &tx,
+                self.holds_attention_continuity_witness(),
                 &attention,
                 Some(&item),
                 recreated,
@@ -4443,23 +4457,6 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         targets: WorkItemTargetsUpdate,
         written_by: AttentionItemWriteMark,
     ) -> Result<(WorkItem, WorkItemTargets), AttentionMarkedWriteError> {
-        // A handle that holds no continuity witness is the handle of a host
-        // that did not opt in: nothing is marked through it, so the write
-        // takes the path of the method without the suffix whole and is
-        // answered as that method answers it, a failed commit call
-        // included. This is the narrow form of one rule (a handle that
-        // holds no witness marks nothing, states no creator and types no
-        // commit answer), placed here because the service calls this
-        // method: the other four methods that carry a mark do not have it.
-        // On such a handle the write's events are so recorded for the
-        // view's actor, not for the mark's named writer; through a view
-        // made for a caller the two are one key.
-        if !self.holds_attention_continuity_witness() {
-            return self
-                .update_item_with_targets_cas(item, expected_previous_revision, event, targets)
-                .await
-                .map_err(AttentionMarkedWriteError::Write);
-        }
         self.update_item_row(
             item,
             expected_previous_revision,
@@ -4670,11 +4667,15 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 return Err(refused);
             }
             if let Err(error) = tx.commit() {
-                // Whether the write and its mark were committed is not known.
+                // Through a handle that holds the witness, whether the write
+                // and its mark were committed is not known. A handle that
+                // holds none marked nothing and is answered the store's
+                // error, as the method without the suffix answers it.
                 let detail = error.to_string();
-                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
-                    detail: detail.clone(),
-                });
+                typed_answer = attention_weighing::commit_call_failed(
+                    self.holds_attention_continuity_witness(),
+                    &detail,
+                );
                 return Err(WorkGraphError::Store(detail));
             }
             Ok(Some(item))
@@ -4806,11 +4807,15 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 return Err(refused);
             }
             if let Err(error) = tx.commit() {
-                // Whether the write and its mark were committed is not known.
+                // Through a handle that holds the witness, whether the write
+                // and its mark were committed is not known. A handle that
+                // holds none marked nothing and is answered the store's
+                // error, as the method without the suffix answers it.
                 let detail = error.to_string();
-                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
-                    detail: detail.clone(),
-                });
+                typed_answer = attention_weighing::commit_call_failed(
+                    self.holds_attention_continuity_witness(),
+                    &detail,
+                );
                 return Err(WorkGraphError::Store(detail));
             }
             Ok(Some(item))
@@ -5391,19 +5396,6 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         targets: WorkItemTargets,
         creator: AttentionBindingCreator,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
-        // A handle that holds no continuity witness is the handle of a host
-        // that did not opt in: its goals are created as the method that
-        // states no creator creates them, also over a file that holds a
-        // ledger from an earlier start. This is the narrow form of one
-        // rule (a handle that holds no witness marks nothing, states no
-        // creator and types no commit answer), placed here because the
-        // service calls this method: the other three methods that state a
-        // creator do not have it.
-        if !self.holds_attention_continuity_witness() {
-            return self
-                .insert_goal_with_targets(item, item_event, attention, attention_event, targets)
-                .await;
-        }
         self.insert_goal_as(
             item,
             item_event,
@@ -5499,6 +5491,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             // only when the file has the ledger.
             attention_weighing::initialize_in_creating_transaction(
                 &tx,
+                self.holds_attention_continuity_witness(),
                 &attention,
                 Some(&item),
                 false,
@@ -5621,6 +5614,7 @@ impl WorkGraphStore for SqliteWorkGraphStore {
             // row stays as it is.
             attention_weighing::initialize_in_creating_transaction(
                 &tx,
+                self.holds_attention_continuity_witness(),
                 &replacement,
                 None,
                 false,
@@ -5751,11 +5745,15 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 return Err(refused);
             }
             if let Err(error) = tx.commit() {
-                // Whether the write and its mark were committed is not known.
+                // Through a handle that holds the witness, whether the write
+                // and its mark were committed is not known. A handle that
+                // holds none marked nothing and is answered the store's
+                // error, as the method without the suffix answers it.
                 let detail = error.to_string();
-                typed_answer = Some(AttentionMarkedWriteError::CommitNotKnown {
-                    detail: detail.clone(),
-                });
+                typed_answer = attention_weighing::commit_call_failed(
+                    self.holds_attention_continuity_witness(),
+                    &detail,
+                );
                 return Err(WorkGraphError::Store(detail));
             }
             Ok(item)

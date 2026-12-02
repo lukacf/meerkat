@@ -60,6 +60,30 @@ if it issues that exact namespace in the session's
 }
 ```
 
+To the agent, each write answers a short receipt of the write, not the item:
+
+```json
+{
+  "receipt": {
+    "id": "work_verify_transport",
+    "revision": 1,
+    "status": "open",
+    "updated_at": "2026-05-18T09:00:00Z",
+    "changed": {
+      "kind": "created",
+      "title": "Verify client visit transport details",
+      "priority": "high"
+    },
+    "seq": 41
+  }
+}
+```
+
+The steps below use the receipt's `id`, and each later write passes the
+`revision` of the receipt before it as `expected_revision`. `workgraph_get`
+reads the whole item; `"answer": "full"` on a write answers the whole item in
+place of the receipt.
+
 ## 2. Link The Dependency
 
 ```json

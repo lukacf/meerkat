@@ -7189,6 +7189,14 @@ type AcceptInputWithCompletionFuture<'a> = std::pin::Pin<
     >,
 >;
 
+#[cfg(not(target_arch = "wasm32"))]
+type AcceptCommandEndFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = super::AcceptCommandEnd> + Send + 'a>>;
+
+#[cfg(target_arch = "wasm32")]
+type AcceptCommandEndFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = super::AcceptCommandEnd> + 'a>>;
+
 #[cfg(feature = "live")]
 fn dsl_live_channel_status_from_observation(
     status: &meerkat_core::live_adapter::LiveAdapterStatus,
@@ -18040,18 +18048,17 @@ impl MeerkatMachine {
         peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> super::PeerIngressAcceptFinalization {
         let submitted_input_id = input.id().clone();
-        self.finalize_peer_ingress_accept(
-            facts,
-            submitted_input_id,
-            self.accept_marked_peer_input(
+        let end = self
+            .accept_marked_peer_input_end(
                 session_id,
                 input,
                 MemberResidencyExpectation::Unfenced,
                 None,
                 peer_message_marks,
             )
-            .await,
-        )
+            .await;
+        let end = self.read_stored_end_of_duplicate(session_id, end).await;
+        self.finalize_peer_ingress_accept(facts, submitted_input_id, end)
     }
 
     pub(crate) async fn accept_peer_ingress_with_completion_for_member_residency(
@@ -18071,8 +18078,8 @@ impl MeerkatMachine {
             .map_or(MemberResidencyExpectation::PeerOnly, |expected| {
                 MemberResidencyExpectation::Placed(expected.clone())
             });
-        let result = self
-            .accept_marked_peer_input(
+        let end = self
+            .accept_marked_peer_input_end(
                 session_id,
                 input,
                 member_residency,
@@ -18084,14 +18091,19 @@ impl MeerkatMachine {
         // this addressed delivery, not an uncertain transport failure.  The
         // runtime-owned peer-ingress seam therefore terminalizes the queue
         // claim as Rejected so the sender cannot mistake a definite fence
-        // refusal for ambiguous delivery.
-        let result = match result {
-            Err(RuntimeDriverError::StaleAuthority { reason }) => {
-                Err(RuntimeDriverError::ValidationFailed { reason })
+        // refusal for ambiguous delivery. The fence is judged before the
+        // admission write, so only a command that admitted nothing is read
+        // this way: a stale-authority error after the input stood admitted
+        // (the runtime attachment lost on the way to a boundary cancel) is
+        // finalized by the admission below.
+        let end = match end {
+            super::AcceptCommandEnd::Failed(RuntimeDriverError::StaleAuthority { reason }) => {
+                super::AcceptCommandEnd::Failed(RuntimeDriverError::ValidationFailed { reason })
             }
             other => other,
         };
-        self.finalize_peer_ingress_accept(facts, submitted_input_id, result)
+        let end = self.read_stored_end_of_duplicate(session_id, end).await;
+        self.finalize_peer_ingress_accept(facts, submitted_input_id, end)
     }
 
     /// Terminalize a peer-ingress claim the drain refused before admission as
@@ -18105,7 +18117,7 @@ impl MeerkatMachine {
         self.finalize_peer_ingress_accept(
             facts,
             meerkat_core::lifecycle::InputId::new(),
-            Err(RuntimeDriverError::ValidationFailed { reason }),
+            super::AcceptCommandEnd::Failed(RuntimeDriverError::ValidationFailed { reason }),
         )
     }
 
@@ -18113,16 +18125,17 @@ impl MeerkatMachine {
     /// (`NativeWorkAuthorizationHost::bind_peer_ingress`), under the same
     /// key-only replay contract and member-residency fence as the delivery's
     /// unbound path, with the host's custody of the original it enrolled
-    /// settled by native admission exactly once.
-    pub(crate) async fn accept_governed_peer_input(
+    /// settled by native admission exactly once. Answers the command's end:
+    /// the drain reads the admission of a delivery whose input stood
+    /// admitted when a later step of the command failed.
+    pub(crate) async fn accept_governed_peer_input_end(
         &self,
         session_id: &SessionId,
         input: Input,
         member_residency: MemberResidencyExpectation,
         custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
-    ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
-    {
-        self.accept_marked_peer_input(
+    ) -> super::AcceptCommandEnd {
+        self.accept_marked_peer_input_end(
             session_id,
             input,
             member_residency,
@@ -18132,48 +18145,120 @@ impl MeerkatMachine {
         .await
     }
 
+    /// [`Self::accept_governed_peer_input_end`] as the released accept
+    /// functions answer, for the rows that read it so.
+    #[cfg(test)]
+    pub(crate) async fn accept_governed_peer_input(
+        &self,
+        session_id: &SessionId,
+        input: Input,
+        member_residency: MemberResidencyExpectation,
+        custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+    ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
+    {
+        self.accept_governed_peer_input_end(session_id, input, member_residency, custody)
+            .await
+            .into_released()
+    }
+
+    /// The command's end of [`Self::accept_input_with_completion`], for a
+    /// drain delivery that reads the admission of an input admitted before
+    /// a later step of the command failed. Boxed, as the other accepts a
+    /// drain awaits are.
+    pub(crate) fn accept_input_end<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        input: Input,
+    ) -> AcceptCommandEndFuture<'a> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            self.accept_command_end(
+                MeerkatMachineCommand::AcceptWithCompletion {
+                    session_id,
+                    input,
+                    register_completion: true,
+                    replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
+                    admission_requirement: crate::accept::AdmissionRequirement::Any,
+                    member_residency: MemberResidencyExpectation::Unfenced,
+                    expected_attachment: None,
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                },
+                None,
+                "accept_input_with_completion",
+            )
+            .await
+        })
+    }
+
+    /// The command's end of
+    /// [`Self::accept_input_with_completion_for_member_residency`], for a
+    /// drain delivery, as [`Self::accept_input_end`] is.
+    pub(crate) fn accept_input_end_for_member_residency<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        input: Input,
+        expected_member: Option<
+            &meerkat_contracts::wire::supervisor_bridge::BridgeMemberIncarnation,
+        >,
+    ) -> AcceptCommandEndFuture<'a> {
+        let session_id = session_id.clone();
+        let member_residency = expected_member
+            .map_or(MemberResidencyExpectation::PeerOnly, |expected| {
+                MemberResidencyExpectation::Placed(expected.clone())
+            });
+        Box::pin(async move {
+            self.accept_command_end(
+                MeerkatMachineCommand::AcceptWithCompletion {
+                    session_id,
+                    input,
+                    register_completion: true,
+                    replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
+                    admission_requirement: crate::accept::AdmissionRequirement::Any,
+                    member_residency,
+                    expected_attachment: None,
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
+                },
+                None,
+                "fenced accept",
+            )
+            .await
+        })
+    }
+
     /// Admit one peer delivery with the delivery marks its claim held: the
     /// ordinary ingress command under the key-only replay contract, the
     /// given member-residency fence and, for a governed delivery, the host's
     /// custody of the original it enrolled. The accept keeps the marks on
     /// the input's row; they decide nothing of the admission. The three
     /// durable peer-ingress entries and the volatile governed one meet here.
-    /// Boxed, as the other accepts a drain awaits are.
-    fn accept_marked_peer_input<'a>(
+    /// Boxed, as the other accepts a drain awaits are. Answers the command's
+    /// end: a delivery whose input stood admitted when a later step of the
+    /// command failed keeps its admission and its completion.
+    fn accept_marked_peer_input_end<'a>(
         &'a self,
         session_id: &'a SessionId,
         input: Input,
         member_residency: MemberResidencyExpectation,
         custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
         peer_message_marks: meerkat_core::comms::PeerMessageMarks,
-    ) -> AcceptInputWithCompletionFuture<'a> {
+    ) -> AcceptCommandEndFuture<'a> {
         let session_id = session_id.clone();
         Box::pin(async move {
-            match self
-                .execute_meerkat_machine_ingress_command_with_custody(
-                    MeerkatMachineCommand::AcceptWithCompletion {
-                        session_id,
-                        input,
-                        register_completion: true,
-                        replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
-                        admission_requirement: crate::accept::AdmissionRequirement::Any,
-                        member_residency,
-                        expected_attachment: None,
-                        peer_message_marks,
-                    },
-                    custody,
-                )
-                .await?
-            {
-                MeerkatMachineCommandResult::AcceptWithCompletion {
-                    outcome,
-                    handle,
-                    admission_signal: _,
-                } => Ok((outcome, handle)),
-                other => Err(RuntimeDriverError::Internal(format!(
-                    "unexpected peer accept result: {other:?}"
-                ))),
-            }
+            self.accept_command_end(
+                MeerkatMachineCommand::AcceptWithCompletion {
+                    session_id,
+                    input,
+                    register_completion: true,
+                    replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
+                    admission_requirement: crate::accept::AdmissionRequirement::Any,
+                    member_residency,
+                    expected_attachment: None,
+                    peer_message_marks,
+                },
+                custody,
+                "peer accept",
+            )
+            .await
         })
     }
 
@@ -18194,8 +18279,11 @@ impl MeerkatMachine {
     ) -> super::PeerIngressAcceptFinalization {
         let submitted_input_id = input.id().clone();
         let fenced = matches!(member_residency, MemberResidencyExpectation::Placed(_));
-        let result = match self
-            .accept_marked_peer_input(
+        // Both refusals below admit nothing (the fence is judged before the
+        // admission write, and the replay conflict is the write's own
+        // refusal), so only a command that ended `Failed` is read as one.
+        let end = match self
+            .accept_marked_peer_input_end(
                 session_id,
                 input,
                 member_residency,
@@ -18204,34 +18292,56 @@ impl MeerkatMachine {
             )
             .await
         {
-            Err(RuntimeDriverError::InputIdempotencyConflict { existing_id }) => {
-                Err(RuntimeDriverError::ValidationFailed {
-                    reason: format!(
-                        "governed peer delivery replay conflict: input {existing_id} was \
+            super::AcceptCommandEnd::Failed(RuntimeDriverError::InputIdempotencyConflict {
+                existing_id,
+            }) => super::AcceptCommandEnd::Failed(RuntimeDriverError::ValidationFailed {
+                reason: format!(
+                    "governed peer delivery replay conflict: input {existing_id} was \
                          admitted for this delivery under another binding"
-                    ),
-                })
-            }
-            Err(RuntimeDriverError::StaleAuthority { reason }) if fenced => {
-                Err(RuntimeDriverError::ValidationFailed { reason })
+                ),
+            }),
+            super::AcceptCommandEnd::Failed(RuntimeDriverError::StaleAuthority { reason })
+                if fenced =>
+            {
+                super::AcceptCommandEnd::Failed(RuntimeDriverError::ValidationFailed { reason })
             }
             other => other,
         };
-        self.finalize_peer_ingress_accept(facts, submitted_input_id, result)
+        let end = self.read_stored_end_of_duplicate(session_id, end).await;
+        self.finalize_peer_ingress_accept(facts, submitted_input_id, end)
     }
 
     fn finalize_peer_ingress_accept(
         &self,
         facts: meerkat_core::interaction::PeerIngressClaimCommitFacts,
         submitted_input_id: meerkat_core::lifecycle::InputId,
-        result: Result<
-            (AcceptOutcome, Option<crate::completion::CompletionHandle>),
-            RuntimeDriverError,
-        >,
+        end: super::AcceptCommandEnd,
     ) -> super::PeerIngressAcceptFinalization {
         use meerkat_core::interaction::PeerIngressClaimTerminalOutcome as Terminal;
-        let (terminal, completion) = match result {
-            Ok((outcome, completion)) => {
+        // An input that stood admitted when a later step of its command
+        // failed finalizes the claim by its admission, like one whose
+        // command ran to its end: the receipt records what the store holds,
+        // and the delivery is not kept to be offered again as a duplicate.
+        let (admission, failed_after_admission, stored_end) = match end {
+            super::AcceptCommandEnd::Answered {
+                outcome,
+                completion,
+                stored_end,
+            } => (Some((outcome, completion)), None, stored_end),
+            super::AcceptCommandEnd::AdmittedThenFailed(failed) => (
+                Some((failed.outcome, failed.completion)),
+                Some(failed.error),
+                failed.stored_end,
+            ),
+            super::AcceptCommandEnd::Failed(RuntimeDriverError::ValidationFailed { .. }) => {
+                (None, None, None)
+            }
+            super::AcceptCommandEnd::Failed(error) => {
+                return super::PeerIngressAcceptFinalization::MechanismError(error);
+            }
+        };
+        let (terminal, completion) = match admission {
+            Some((outcome, completion)) => {
                 let terminal = match &outcome {
                     AcceptOutcome::Accepted { input_id, .. } => Terminal::RuntimeAccepted {
                         input_id: input_id.clone(),
@@ -18250,13 +18360,12 @@ impl MeerkatMachine {
                 };
                 (terminal, completion)
             }
-            Err(RuntimeDriverError::ValidationFailed { .. }) => (
+            None => (
                 Terminal::RuntimeRejected {
                     input_id: submitted_input_id,
                 },
                 None,
             ),
-            Err(error) => return super::PeerIngressAcceptFinalization::MechanismError(error),
         };
         let admission_stands = !matches!(terminal, Terminal::RuntimeRejected { .. });
         super::PeerIngressAcceptFinalization::Finalized {
@@ -18265,6 +18374,8 @@ impl MeerkatMachine {
             )),
             completion,
             admission_stands,
+            failed_after_admission,
+            stored_end,
         }
     }
 
@@ -18478,32 +18589,9 @@ impl MeerkatMachine {
         >,
     ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
     {
-        let member_residency = expected_member
-            .map_or(MemberResidencyExpectation::PeerOnly, |expected| {
-                MemberResidencyExpectation::Placed(expected.clone())
-            });
-        match self
-            .execute_meerkat_machine_ingress_command(MeerkatMachineCommand::AcceptWithCompletion {
-                session_id: session_id.clone(),
-                input,
-                register_completion: true,
-                replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
-                admission_requirement: crate::accept::AdmissionRequirement::Any,
-                member_residency,
-                expected_attachment: None,
-                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
-            })
-            .await?
-        {
-            MeerkatMachineCommandResult::AcceptWithCompletion {
-                outcome,
-                handle,
-                admission_signal: _,
-            } => Ok((outcome, handle)),
-            other => Err(RuntimeDriverError::Internal(format!(
-                "unexpected fenced accept result: {other:?}"
-            ))),
-        }
+        self.accept_input_end_for_member_residency(session_id, input, expected_member)
+            .await
+            .into_released()
     }
 
     /// The runtime row of the tracked delivery its payload input id names, as

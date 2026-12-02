@@ -528,7 +528,7 @@ fn passes_by_itself(error: &meerkat_sqlite::SqliteStoreError) -> bool {
 /// The store's answer when one of its doors could not open the database:
 /// [`MobStoreError::Unavailable`] for a failure that passes by itself
 /// ([`passes_by_itself`]), and for every other failure the answer it has
-/// always had. The doors: [`open_connection`],
+/// always had. The doors: [`open_connection`], [`open_existing_connection`],
 /// [`open_existing_read_connection`], [`read_mob_store_file`], the identity
 /// store's read and write doors, and the fence claims of a definition
 /// update and of a verified resume.
@@ -718,17 +718,150 @@ mod caller_busy_wait {
     }
 }
 
+/// Counts the blocking store work started for the tasks that run under it
+/// ([`with_store_work_owner`]), so a host can wait for that work after it
+/// dropped or aborted those tasks.
+///
+/// The store runs an operation's work on a blocking thread. Dropping the
+/// future that awaits an operation, as an aborted task does, does not stop
+/// work that was already handed to the blocking pool: it runs to its end,
+/// with the store's database open. An owner counts such work from the
+/// moment it is handed over until it has returned and closed what it
+/// opened.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct StoreWorkOwner {
+    in_flight: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+impl Default for StoreWorkOwner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StoreWorkOwner {
+    /// An owner that counts nothing yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            in_flight: Arc::new(tokio::sync::watch::Sender::new(0)),
+        }
+    }
+
+    /// The blocking store work started under this owner that has not
+    /// returned yet.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        *self.in_flight.borrow()
+    }
+
+    /// Wait until no blocking store work started under this owner is still
+    /// running. Work started under it afterwards is not waited for.
+    pub async fn settled(&self) {
+        let mut in_flight = self.in_flight.subscribe();
+        // The sender lives in `self`, so the wait never ends on a closed
+        // channel.
+        let _ = in_flight.wait_for(|count| *count == 0).await;
+    }
+
+    fn begin(&self) -> StoreWorkInFlight {
+        self.in_flight.send_modify(|count| *count += 1);
+        StoreWorkInFlight {
+            in_flight: Arc::clone(&self.in_flight),
+        }
+    }
+}
+
+/// One piece of blocking work its owner counts until this is dropped.
+struct StoreWorkInFlight {
+    in_flight: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+impl Drop for StoreWorkInFlight {
+    fn drop(&mut self) {
+        self.in_flight
+            .send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
+/// Run `work` with `owner` counting the blocking store work it starts.
+///
+/// While `work` runs, every piece of blocking work the bundled SQLite mob
+/// store starts for the store work that `work` itself awaits is counted by
+/// `owner`: the operations of its stores, and file work run through
+/// [`run_store_file_work`]. The count goes up when the work is handed to
+/// the blocking pool and down when it has returned, whether or not `work`
+/// is still there to take its answer. A caller that drops or aborts `work`
+/// can therefore wait for [`StoreWorkOwner::settled`] and know that no
+/// store work of it is still running.
+///
+/// Nothing else changes, and nothing changes for any other caller. Work
+/// that `work` spawns onto another task is that task's: it is not counted.
+/// A store's open on the calling thread ([`SqliteMobStores::open`]) is not
+/// blocking-pool work and ends with the poll it runs in. The stores that
+/// keep no SQLite database start no such work.
+pub async fn with_store_work_owner<F: Future>(owner: StoreWorkOwner, work: F) -> F::Output {
+    caller_work_owner::scope(owner, work).await
+}
+
+/// Run plain file work for a store's host on a blocking thread, as the
+/// store's own operations run: counted by the calling task's
+/// [`StoreWorkOwner`] ([`with_store_work_owner`]), if it has one, until the
+/// work has returned.
+pub async fn run_store_file_work<T>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T>
+where
+    T: Send + 'static,
+{
+    spawn_store_work(work)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// The owner a caller of the store chose for the blocking work it starts
+/// ([`with_store_work_owner`]): held by the caller's task and asked once
+/// for each piece of work handed to the blocking pool
+/// ([`spawn_store_work`]).
+mod caller_work_owner {
+    use super::{StoreWorkInFlight, StoreWorkOwner};
+
+    tokio::task_local! {
+        /// The owner of the task that awaits the store's work.
+        static OF_THE_TASK: StoreWorkOwner;
+    }
+
+    pub(super) async fn scope<F: Future>(owner: StoreWorkOwner, work: F) -> F::Output {
+        OF_THE_TASK.scope(owner, work).await
+    }
+
+    /// Count one piece of blocking work for the calling task's owner, if
+    /// the task has one.
+    pub(super) fn begin() -> Option<StoreWorkInFlight> {
+        OF_THE_TASK.try_with(StoreWorkOwner::begin).ok()
+    }
+}
+
 /// Hand `work` of the store to a blocking thread, with the busy wait the
 /// calling task chose for its store work, if it chose one
-/// ([`with_busy_wait`]).
+/// ([`with_busy_wait`]), and counted by the owner the calling task chose
+/// for its store work, if it chose one ([`with_store_work_owner`]).
 fn spawn_store_work<T>(work: impl FnOnce() -> T + Send + 'static) -> tokio::task::JoinHandle<T>
 where
     T: Send + 'static,
 {
     let wait = caller_busy_wait::in_force();
+    // Counted here, on the calling task: work that still waits for a
+    // blocking thread is already work its owner must wait for.
+    let in_flight = caller_work_owner::begin();
     tokio::task::spawn_blocking(move || {
         let _carried = caller_busy_wait::carry(wait);
-        work()
+        let result = work();
+        // The work has returned and closed what it opened: only now does
+        // its owner stop counting it.
+        drop(in_flight);
+        result
     })
 }
 
@@ -2891,10 +3024,48 @@ impl std::ops::DerefMut for MobConn {
 /// the operation and nothing written, whether it meant to read or to write.
 /// Every other failure of the door answers as it always has.
 fn open_connection(path: &Path) -> Result<MobConn, MobStoreError> {
+    open_connection_as(path, meerkat_sqlite::ConnectionProfile::PRIMARY)
+}
+
+/// [`open_connection`] for an operation of a store whose own `open` already
+/// created the database: the same door, except that it never creates. An
+/// operation's blocking work can reach its door after its caller was
+/// cancelled ([`run_sqlite_task`]), and so after the store's directory was
+/// removed: through this door it then answers the door's error, and creates
+/// neither the database nor a directory for it, nor the fence lock file
+/// beside a database that is gone from a directory that still stands.
+fn open_existing_connection(path: &Path) -> Result<MobConn, MobStoreError> {
+    open_connection_as(
+        path,
+        meerkat_sqlite::ConnectionProfile::Primary { create: false },
+    )
+}
+
+/// The door of [`open_connection`] and [`open_existing_connection`], under
+/// `profile`.
+fn open_connection_as(
+    path: &Path,
+    profile: meerkat_sqlite::ConnectionProfile,
+) -> Result<MobConn, MobStoreError> {
+    #[cfg(any(test, feature = "test-support"))]
+    store_open_hold::hold_if_armed(path);
+    if profile != meerkat_sqlite::ConnectionProfile::PRIMARY && !path.exists() {
+        // The database is gone and this door does not make it. The
+        // operation guard would plant the fence lock file beside it where
+        // the directory still stands: answer without it. Another holder of
+        // the maintenance fence is honoured as the guard honours it.
+        meerkat_sqlite::OperationGuard::admit_missing_database(path).map_err(door_error)?;
+        return Err(door_error(meerkat_sqlite::SqliteStoreError::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("the database '{}' is gone", path.display()),
+            ),
+        )));
+    }
     let guard = meerkat_sqlite::OperationGuard::for_database(path).map_err(door_error)?;
     let mut conn = meerkat_sqlite::open_with(
         path,
-        meerkat_sqlite::ConnectionProfile::PRIMARY,
+        profile,
         door_options(
             path,
             meerkat_sqlite::OpenOptions {
@@ -3299,6 +3470,106 @@ mod store_read_park {
         };
         let _ = park.opened.send(());
         let _ = park.release.recv();
+    }
+}
+
+/// Test-support seam: the next write door of the store that opens the
+/// database at `path` ([`open_connection`], [`open_existing_connection`])
+/// waits BEFORE its open until the returned hold is released or dropped. A
+/// row holds a store operation's blocking work there, to change what the
+/// door will find or to watch who waits for that work. The seam fires
+/// once.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn hold_next_store_open_for_test(path: &Path) -> HeldStoreOpenForTest {
+    store_open_hold::arm(path)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use store_open_hold::HeldStoreOpen as HeldStoreOpenForTest;
+
+/// The seam behind [`hold_next_store_open_for_test`].
+#[cfg(any(test, feature = "test-support"))]
+mod store_open_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+
+    /// One armed hold.
+    struct Armed {
+        reached: tokio::sync::oneshot::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    fn armed() -> MutexGuard<'static, HashMap<PathBuf, Armed>> {
+        static ARMED: OnceLock<Mutex<HashMap<PathBuf, Armed>>> = OnceLock::new();
+        ARMED
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A hold armed by [`arm`]. Dropping it lets the held door go on, and
+    /// disarms the seam when no door reached it.
+    #[derive(Debug)]
+    pub struct HeldStoreOpen {
+        key: PathBuf,
+        reached: Option<tokio::sync::oneshot::Receiver<()>>,
+        release: mpsc::Sender<()>,
+    }
+
+    impl HeldStoreOpen {
+        /// Resolves once a door reached the hold: `true` then, `false` when
+        /// this was awaited before.
+        pub async fn reached(&mut self) -> bool {
+            match self.reached.take() {
+                Some(reached) => reached.await.is_ok(),
+                None => false,
+            }
+        }
+
+        /// Let the held door go on. Releasing again does nothing.
+        pub fn release(&self) {
+            let _ = self.release.send(());
+        }
+    }
+
+    impl Drop for HeldStoreOpen {
+        fn drop(&mut self) {
+            self.release();
+            armed().remove(&self.key);
+        }
+    }
+
+    /// Arm the hold for the database at `path`, which stands: the stores
+    /// open their database under its canonical path.
+    pub(super) fn arm(path: &Path) -> HeldStoreOpen {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        armed().insert(
+            key.clone(),
+            Armed {
+                reached: reached_tx,
+                release: release_rx,
+            },
+        );
+        HeldStoreOpen {
+            key,
+            reached: Some(reached_rx),
+            release: release_tx,
+        }
+    }
+
+    /// Hold a write door of the armed database `path` before its open,
+    /// until the hold is released or dropped.
+    pub(super) fn hold_if_armed(path: &Path) {
+        let Some(hold) = armed().remove(path) else {
+            return;
+        };
+        let _ = hold.reached.send(());
+        let _ = hold.release.recv();
     }
 }
 
@@ -10291,7 +10562,9 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
     ) -> Result<MobDefinitionUpdateClaim, MobStoreError> {
         let process = self.definition_resume_gate().write_owned().await;
         let path = self.path.clone();
-        let fence = tokio::task::spawn_blocking(move || {
+        // Through the store's runner, so the wait is counted for the
+        // calling task's owner like a store operation's work.
+        let fence = spawn_store_work(move || {
             meerkat_sqlite::ExclusiveFence::acquire(&path, fence_claim_wait(&path))
         })
         .await
@@ -10315,7 +10588,8 @@ impl private::MobEventStoreSealed for SqliteMobEventStore {
     ) -> Result<MobDefinitionResumeClaim, MobStoreError> {
         let process = self.definition_resume_gate().read_owned().await;
         let path = self.path.clone();
-        let guard = tokio::task::spawn_blocking(move || {
+        // Through the store's runner, as the definition update's claim.
+        let guard = spawn_store_work(move || {
             let started = std::time::Instant::now();
             let wait = fence_claim_wait(&path);
             loop {
@@ -12994,6 +13268,11 @@ impl MobSpecStore for SqliteMobSpecStore {
 /// (schema preflight + ledger migrations already applied there), and writes run
 /// inside one immediate transaction. No DDL runs at operation time and no
 /// connection is retained.
+///
+/// An operation never creates the database: the store's `open`, or the
+/// bundle that handed the store out, did. One that reaches a store whose
+/// file or directory was removed since answers an error and makes neither
+/// again.
 pub struct SqliteForkedParticipantStore {
     path: PathBuf,
     /// Owns the database's observer while this handle lives, so an observer
@@ -13054,7 +13333,7 @@ impl ForkedParticipantStore for SqliteForkedParticipantStore {
         let mut stored = record.clone();
         stored.revision = 1;
         run_sqlite_task(self.observer_owner(), move || {
-            let mut conn = open_connection(&path)?;
+            let mut conn = open_existing_connection(&path)?;
             let tx = begin_immediate(&mut conn)?;
             let capability_id = stored.capability_id.expose_bearer_token().to_string();
             let request_id = stored.request_id.as_str().to_string();
@@ -13093,7 +13372,7 @@ impl ForkedParticipantStore for SqliteForkedParticipantStore {
         let path = self.path.clone();
         let key = capability_id.expose_bearer_token().to_string();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_connection(&path)?;
+            let conn = open_existing_connection(&path)?;
             let row: Option<(Vec<u8>, i64)> = conn
                 .query_row(
                     "SELECT record_json, revision FROM mob_forked_participants \
@@ -13116,7 +13395,7 @@ impl ForkedParticipantStore for SqliteForkedParticipantStore {
         let path = self.path.clone();
         let key = request_id.as_str().to_string();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_connection(&path)?;
+            let conn = open_existing_connection(&path)?;
             let row: Option<(Vec<u8>, i64)> = conn
                 .query_row(
                     "SELECT record_json, revision FROM mob_forked_participants \
@@ -13139,7 +13418,7 @@ impl ForkedParticipantStore for SqliteForkedParticipantStore {
         let path = self.path.clone();
         let key = fork_session_id.to_string();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_connection(&path)?;
+            let conn = open_existing_connection(&path)?;
             let row: Option<(Vec<u8>, i64)> = conn
                 .query_row(
                     // Match the PLANNED child id: it is present from insert and
@@ -13196,7 +13475,7 @@ impl ForkedParticipantStore for SqliteForkedParticipantStore {
         next.revision = next_revision;
         next.updated_at = Utc::now();
         run_sqlite_task(self.observer_owner(), move || {
-            let mut conn = open_connection(&path)?;
+            let mut conn = open_existing_connection(&path)?;
             let tx = begin_immediate(&mut conn)?;
             let capability_id = next.capability_id.expose_bearer_token().to_string();
             let current: Option<i64> = tx
@@ -13263,7 +13542,7 @@ impl ForkedParticipantStore for SqliteForkedParticipantStore {
     async fn list_all(&self) -> Result<Vec<ForkedParticipantRecord>, MobStoreError> {
         let path = self.path.clone();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_connection(&path)?;
+            let conn = open_existing_connection(&path)?;
             let mut stmt = conn
                 .prepare(
                     "SELECT record_json, revision FROM mob_forked_participants \
@@ -13318,6 +13597,11 @@ impl SqliteTemporaryCouncilStore {
     /// Follows [`SqliteMobStores::open`] for schema ledger validation and
     /// migrations, without constructing a mob event-bus watcher for a database
     /// that is not itself a mob event log.
+    ///
+    /// Of this store's own functions only this creates the database. Its
+    /// operations open it without creating: one that reaches a store whose
+    /// file or directory was removed since answers an error and makes
+    /// neither again.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, MobError> {
         let path = path.as_ref().to_path_buf();
         let _conn = open_connection(&path)?;
@@ -13353,7 +13637,7 @@ impl TemporaryCouncilStore for SqliteTemporaryCouncilStore {
         let mut stored = record.clone();
         stored.revision = 1;
         run_sqlite_task(self.observer_owner(), move || {
-            let mut conn = open_connection(&path)?;
+            let mut conn = open_existing_connection(&path)?;
             let tx = begin_immediate(&mut conn)?;
             let council_id = stored.council_id.as_str().to_string();
             let temporary_mob_id = stored.temporary_mob_id.to_string();
@@ -13392,7 +13676,7 @@ impl TemporaryCouncilStore for SqliteTemporaryCouncilStore {
         let path = self.path.clone();
         let key = council_id.as_str().to_string();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_connection(&path)?;
+            let conn = open_existing_connection(&path)?;
             let row: Option<(Vec<u8>, i64)> = conn
                 .query_row(
                     "SELECT record_json, revision FROM mob_temporary_councils \
@@ -13424,7 +13708,7 @@ impl TemporaryCouncilStore for SqliteTemporaryCouncilStore {
         next.revision = next_revision;
         next.updated_at = Utc::now();
         run_sqlite_task(self.observer_owner(), move || {
-            let mut conn = open_connection(&path)?;
+            let mut conn = open_existing_connection(&path)?;
             let tx = begin_immediate(&mut conn)?;
             let council_id = next.council_id.as_str().to_string();
             let current: Option<i64> = tx
@@ -13484,7 +13768,7 @@ impl TemporaryCouncilStore for SqliteTemporaryCouncilStore {
     async fn list_all(&self) -> Result<Vec<TemporaryCouncilRecord>, MobStoreError> {
         let path = self.path.clone();
         run_sqlite_task(self.observer_owner(), move || {
-            let conn = open_connection(&path)?;
+            let conn = open_existing_connection(&path)?;
             let mut stmt = conn
                 .prepare(
                     "SELECT record_json, revision FROM mob_temporary_councils \
@@ -18978,6 +19262,342 @@ mod tests {
     async fn temporary_council_convener_survives_insert_load_and_commit() {
         let (_dir, store) = sqlite_temporary_council_store();
         temporary_council_contract::convener_survives_insert_load_and_commit(&store).await;
+    }
+
+    /// A council store operation whose blocking work reaches the store's
+    /// door after the store's directory was removed answers an error and
+    /// creates nothing: no directory, no database. Nothing waits for that
+    /// work once its caller was cancelled (a sweep a host's stand-down
+    /// aborts), so it can reach the door after the host removed the
+    /// directory. Through a creating door it made the directory again, with
+    /// an empty council store in it.
+    #[tokio::test]
+    async fn a_council_store_operation_after_the_stores_removal_creates_nothing() {
+        for operation in ["insert_new", "load", "commit", "list_all"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state_dir = dir.path().join("state");
+            let path = state_dir.join("council.sqlite3");
+            let store = SqliteTemporaryCouncilStore::open(&path).expect("open council store");
+            let record = temporary_council_contract::record("after-removal");
+            // Dropping the hold releases the door on every way out of this
+            // row: the runtime's shutdown waits for blocking work.
+            let mut held = store_open_hold::arm(&path);
+            let work = tokio::spawn(async move {
+                match operation {
+                    "insert_new" => store.insert_new(&record).await.map(|_| ()),
+                    "load" => store.load(&record.council_id).await.map(|_| ()),
+                    "commit" => store.commit(&record).await.map(|_| ()),
+                    _ => store.list_all().await.map(|_| ()),
+                }
+            });
+            assert!(
+                tokio::time::timeout(OBSERVER_HANG_GUARD, held.reached())
+                    .await
+                    .expect("the operation reaches its door within the hang guard"),
+                "{operation}: held before its open"
+            );
+            std::fs::remove_dir_all(&state_dir).expect("remove the store's directory");
+            held.release();
+            let answer = tokio::time::timeout(OBSERVER_HANG_GUARD, work)
+                .await
+                .expect("the released operation returns within the hang guard")
+                .expect("the operation's task ends");
+            assert_eq!(
+                (answer.is_err(), state_dir.exists()),
+                (true, false),
+                "{operation} after the removal answered {answer:?}"
+            );
+        }
+    }
+
+    /// The same with the store's files removed and its directory left
+    /// standing: the operation answers an error and the directory stays
+    /// empty. A door's operation guard plants the fence lock file beside
+    /// the database; the door that never creates must not leave that file
+    /// for a database that is gone.
+    #[tokio::test]
+    async fn a_council_store_operation_after_the_files_removal_leaves_the_directory_empty() {
+        for operation in ["insert_new", "load", "commit", "list_all"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state_dir = dir.path().join("state");
+            let path = state_dir.join("council.sqlite3");
+            let store = SqliteTemporaryCouncilStore::open(&path).expect("open council store");
+            let record = temporary_council_contract::record("after-removal");
+            // Dropping the hold releases the door on every way out of this
+            // row: the runtime's shutdown waits for blocking work.
+            let mut held = store_open_hold::arm(&path);
+            let work = tokio::spawn(async move {
+                match operation {
+                    "insert_new" => store.insert_new(&record).await.map(|_| ()),
+                    "load" => store.load(&record.council_id).await.map(|_| ()),
+                    "commit" => store.commit(&record).await.map(|_| ()),
+                    _ => store.list_all().await.map(|_| ()),
+                }
+            });
+            assert!(
+                tokio::time::timeout(OBSERVER_HANG_GUARD, held.reached())
+                    .await
+                    .expect("the operation reaches its door within the hang guard"),
+                "{operation}: held before its open"
+            );
+            std::fs::remove_dir_all(&state_dir).expect("remove the store's files");
+            std::fs::create_dir(&state_dir).expect("the directory stands again, empty");
+            held.release();
+            let answer = tokio::time::timeout(OBSERVER_HANG_GUARD, work)
+                .await
+                .expect("the released operation returns within the hang guard")
+                .expect("the operation's task ends");
+            let left: Vec<_> = std::fs::read_dir(&state_dir)
+                .expect("read the directory")
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect();
+            assert_eq!(
+                (answer.is_err(), left.is_empty()),
+                (true, true),
+                "{operation} after the removal answered {answer:?} and left {left:?}"
+            );
+        }
+    }
+
+    /// A forked-participant store operation whose blocking work reaches the
+    /// store's door after the store's directory was removed answers an
+    /// error and creates nothing, as the council store's operations do: the
+    /// two stores can stand on one file, and a host's stand-down aborts the
+    /// sweeper that lists this one.
+    #[tokio::test]
+    async fn a_forked_participant_store_operation_after_the_stores_removal_creates_nothing() {
+        for operation in [
+            "insert_reserved",
+            "load_by_capability_id",
+            "load_by_request_id",
+            "load_by_fork_session_id",
+            "load_exact",
+            "commit",
+            "list_all",
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state_dir = dir.path().join("state");
+            let path = state_dir.join("custody.sqlite3");
+            let store = SqliteForkedParticipantStore::open(&path).expect("open capability store");
+            let record = forked_participant_contract::record("after-removal");
+            let reference = forked_participant_contract::activated(&record)
+                .sidecar
+                .capability_ref
+                .expect("an activated record carries its reference");
+            // Dropping the hold releases the door on every way out of this
+            // row: the runtime's shutdown waits for blocking work.
+            let mut held = store_open_hold::arm(&path);
+            let work = tokio::spawn(async move {
+                match operation {
+                    "insert_reserved" => store.insert_reserved(&record).await.map(|_| ()),
+                    "load_by_capability_id" => store
+                        .load_by_capability_id(&record.capability_id)
+                        .await
+                        .map(|_| ()),
+                    "load_by_request_id" => store
+                        .load_by_request_id(&record.request_id)
+                        .await
+                        .map(|_| ()),
+                    "load_by_fork_session_id" => store
+                        .load_by_fork_session_id(&record.planned_child_session_id)
+                        .await
+                        .map(|_| ()),
+                    "load_exact" => store.load_exact(&reference).await.map(|_| ()),
+                    "commit" => store.commit(&record).await.map(|_| ()),
+                    _ => store.list_all().await.map(|_| ()),
+                }
+            });
+            assert!(
+                tokio::time::timeout(OBSERVER_HANG_GUARD, held.reached())
+                    .await
+                    .expect("the operation reaches its door within the hang guard"),
+                "{operation}: held before its open"
+            );
+            std::fs::remove_dir_all(&state_dir).expect("remove the store's directory");
+            held.release();
+            let answer = tokio::time::timeout(OBSERVER_HANG_GUARD, work)
+                .await
+                .expect("the released operation returns within the hang guard")
+                .expect("the operation's task ends");
+            assert_eq!(
+                (answer.is_err(), state_dir.exists()),
+                (true, false),
+                "{operation} after the removal answered {answer:?}"
+            );
+        }
+    }
+
+    /// Blocking store work a task started is counted by the task's owner
+    /// from the moment it is handed to the blocking pool until it has
+    /// returned, also when the task that awaited it was aborted meanwhile:
+    /// the owner settles only once the work is done.
+    #[tokio::test]
+    async fn store_work_of_an_aborted_task_is_counted_by_its_owner_until_it_returns() {
+        let (_dir, path) = temp_db_path();
+        let _stores = SqliteMobStores::open(&path).expect("open");
+        let store = SqliteTemporaryCouncilStore::open(&path).expect("open council store");
+        let owner = StoreWorkOwner::new();
+        // Dropping the hold releases the door on every way out of this row:
+        // the runtime's shutdown waits for blocking work.
+        let mut held = hold_next_store_open_for_test(&path);
+        let task = tokio::spawn(with_store_work_owner(owner.clone(), async move {
+            store.list_all().await.map(|records| records.len())
+        }));
+        assert!(
+            tokio::time::timeout(OBSERVER_HANG_GUARD, held.reached())
+                .await
+                .expect("the operation reaches its door within the hang guard"),
+            "held before its open"
+        );
+        assert_eq!(owner.in_flight(), 1, "counted while the task waits for it");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            (
+                owner.in_flight(),
+                tokio::time::timeout(Duration::from_millis(50), owner.settled())
+                    .await
+                    .is_ok()
+            ),
+            (1, false),
+            "still counted after its task was aborted"
+        );
+        held.release();
+        tokio::time::timeout(OBSERVER_HANG_GUARD, owner.settled())
+            .await
+            .expect("the released work returns within the hang guard");
+        assert_eq!(owner.in_flight(), 0);
+    }
+
+    /// A claim of the store's maintenance fence that a task was waiting
+    /// for when it was aborted is counted by the task's owner until its
+    /// blocking wait has returned: both claims start that wait through the
+    /// store's runner. Another holder keeps the fence meanwhile, by a lock
+    /// on the fence's lock file through a descriptor of its own, as another
+    /// process's fence is to this one.
+    #[tokio::test]
+    async fn a_fence_claim_of_an_aborted_task_is_counted_by_its_owner_until_it_returns() {
+        use private::MobEventStoreSealed as _;
+        for claim in ["definition update", "verified resume"] {
+            let (_dir, path) = temp_db_path();
+            let events = SqliteMobStores::open(&path).expect("open").event_store();
+            let foreign = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(meerkat_sqlite::fence_lock_path(&path))
+                .expect("the fence's lock file");
+            foreign.try_lock().expect("another holder takes the fence");
+            let owner = StoreWorkOwner::new();
+            let task = tokio::spawn(with_store_work_owner(owner.clone(), async move {
+                match claim {
+                    "definition update" => {
+                        events.acquire_definition_update_claim().await.map(|_| ())
+                    }
+                    _ => events.acquire_definition_resume_claim().await.map(|_| ()),
+                }
+            }));
+            let counted_by = std::time::Instant::now() + OBSERVER_HANG_GUARD;
+            while owner.in_flight() == 0 {
+                assert!(
+                    std::time::Instant::now() < counted_by,
+                    "{claim}: the claim's wait is counted by the task's owner"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(
+                (
+                    owner.in_flight(),
+                    tokio::time::timeout(Duration::from_millis(50), owner.settled())
+                        .await
+                        .is_ok()
+                ),
+                (1, false),
+                "{claim}: still counted after its task was aborted"
+            );
+            drop(foreign);
+            tokio::time::timeout(OBSERVER_HANG_GUARD, owner.settled())
+                .await
+                .expect("the claim's wait returns once the fence is free");
+            assert_eq!(owner.in_flight(), 0, "{claim}");
+        }
+    }
+
+    /// Store work that panics on its blocking thread answers its caller as
+    /// it did before there were owners, by the failed join (a store
+    /// operation's typed internal error, an error for file work), and its
+    /// owner counts it no more: nothing waits for work that is gone.
+    #[tokio::test]
+    async fn store_work_that_panics_answers_as_a_failed_join_and_is_counted_no_more() {
+        let owner = StoreWorkOwner::new();
+        let operation = with_store_work_owner(
+            owner.clone(),
+            run_sqlite_task(None, || -> Result<(), MobStoreError> {
+                std::panic::panic_any("the store operation panicked")
+            }),
+        )
+        .await;
+        assert!(
+            matches!(&operation, Err(MobStoreError::Internal(detail)) if detail.contains("sqlite task join failed")),
+            "a store operation whose work panicked answers the failed join: {operation:?}"
+        );
+        let file_work = with_store_work_owner(
+            owner.clone(),
+            run_store_file_work(|| -> std::io::Result<()> {
+                std::panic::panic_any("the file work panicked")
+            }),
+        )
+        .await;
+        assert!(
+            file_work.is_err(),
+            "file work that panicked answers an error: {file_work:?}"
+        );
+        tokio::time::timeout(OBSERVER_HANG_GUARD, owner.settled())
+            .await
+            .expect("no work is counted after the panics");
+        assert_eq!(owner.in_flight(), 0);
+    }
+
+    /// File work run through the store's runner is counted like a store
+    /// operation's work, and work started under no owner is counted by
+    /// nobody.
+    #[tokio::test]
+    async fn file_work_through_the_stores_runner_is_counted_by_the_tasks_owner() {
+        let owner = StoreWorkOwner::new();
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, parked) = mpsc::channel::<()>();
+        let task = tokio::spawn(with_store_work_owner(
+            owner.clone(),
+            run_store_file_work(move || {
+                let _ = entered_tx.send(());
+                let _ = parked.recv();
+                Ok(())
+            }),
+        ));
+        tokio::task::spawn_blocking(move || entered.recv_timeout(OBSERVER_HANG_GUARD))
+            .await
+            .expect("the wait for the file work")
+            .expect("the file work starts within the hang guard");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            owner.in_flight(),
+            1,
+            "still counted after its task was aborted"
+        );
+        release.send(()).expect("the parked work is still there");
+        tokio::time::timeout(OBSERVER_HANG_GUARD, owner.settled())
+            .await
+            .expect("the released work returns within the hang guard");
+
+        run_store_file_work(|| Ok(()))
+            .await
+            .expect("file work under no owner");
+        assert_eq!(owner.in_flight(), 0, "work under no owner is not counted");
     }
 
     /// The council row is plain JSON with no digest over it: a row as an

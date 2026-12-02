@@ -234,7 +234,10 @@ mod tests {
     /// The schedule tools (`meerkat_schedule_get`, the reply of every tool
     /// that returns one schedule, and `schedule/call`) answer with exactly
     /// this public projection, so the model and every host surface see one
-    /// shape of a schedule. The tools live below this crate and cannot
+    /// shape of a schedule (a tool that writes a schedule answers a short
+    /// receipt in its place when the call asks `answer: "receipt"`, and to
+    /// an agent's own call unless that asks `answer: "full"`). The tools
+    /// live below this crate and cannot
     /// convert into it; this row keeps the two in step, over a revised
     /// schedule whose superseded acks and planning state are populated.
     #[tokio::test]

@@ -7192,6 +7192,11 @@ impl SessionRuntime {
             project_root,
         );
         shell_config.confinement = self.factory.shell_confinement().clone();
+        // The session's limit on running operations is the host's, the one
+        // its factory gives the session's own tools: a monitor this route
+        // starts is counted against the same number in the same registry.
+        shell_config.max_concurrent_processes =
+            self.factory.shell_limits().max_concurrent_processes;
         let manager = Arc::new(
             meerkat_tools::builtin::shell::JobManager::new(shell_config)
                 .bind_canonical_async_ops(session_id.clone(), ops_registry)
@@ -52861,6 +52866,11 @@ mod governed_host_original_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #[path = "session_runtime/resumed_run_tests.rs"]
 mod resumed_run_tests;
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, clippy::large_futures)]
+#[path = "session_runtime/monitor_route_shell_limit_tests.rs"]
+mod monitor_route_shell_limit_tests;
 
 /// The RPC `MobSessionService` wrapper forwards the cold settle of a member
 /// session's owed compaction projections to the persistent service it

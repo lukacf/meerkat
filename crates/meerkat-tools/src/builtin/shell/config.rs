@@ -8,7 +8,7 @@ use meerkat_core::types::SecurityMode;
 use meerkat_core::{ExecutionPlacement, ShellDefaults};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -69,9 +69,103 @@ impl From<ShellError> for crate::builtin::BuiltinToolError {
         {
             return Self::EntryRefused(Box::new(refusal.0.clone()));
         }
+        // A capacity refusal is no IO failure: the model reads its own text.
+        if let Some(refusal) = ShellCapacityRefusal::of(&error) {
+            return Self::execution_failed(refusal.to_string());
+        }
         Self::execution_failed(error.to_string())
     }
 }
+
+/// Why the shell refused a call for want of a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ShellCapacityRefusalCause {
+    /// The limit had no room and this call does not wait: a foreground call,
+    /// a monitor, or a background command where nothing waits.
+    NoRoom,
+    /// The session's queue of waiting jobs is full.
+    QueueFull,
+    /// A mob's or the realm's limit is configured and the host's job store
+    /// cannot judge one, so no background command can be held to it.
+    StoreJudgesNoLimit,
+}
+
+/// The shell refused a call because a limit on running processes had no room
+/// and the call could not wait.
+///
+/// It is carried as the source of [`ShellError::Io`], so the released error
+/// enums keep their variants: a Rust caller reads it with
+/// [`ShellCapacityRefusal::of`], and the model gets its text. A background
+/// job is refused this way only where it cannot wait: the session's queue is
+/// full, or nothing may wait (`max_queued_jobs` is 0, or the job store cannot
+/// judge a limit). A foreground call and a monitor never wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShellCapacityRefusal {
+    /// Why the call was refused.
+    pub cause: ShellCapacityRefusalCause,
+    /// The scope whose limit refused the call.
+    pub scope: super::types::JobQueueScope,
+    /// That scope's limit on shell processes that run at once.
+    pub limit: u64,
+    /// How many were counted against it when the call was judged; 0 where
+    /// the store could not count.
+    pub running: u64,
+    /// The session's background jobs that were waiting for a slot.
+    pub queued: u64,
+    /// The most that may wait (`max_queued_jobs`); 0 where nothing may wait.
+    pub queue_bound: u64,
+}
+
+impl ShellCapacityRefusal {
+    /// The refusal a shell error carries, if it is one.
+    pub fn of(error: &ShellError) -> Option<&Self> {
+        match error {
+            ShellError::Io(io_error) => io_error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<Self>()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn into_error(self) -> ShellError {
+        ShellError::Io(std::io::Error::other(self))
+    }
+}
+
+impl fmt::Display for ShellCapacityRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scope = match self.scope {
+            super::types::JobQueueScope::Session => "session",
+            super::types::JobQueueScope::Mob => "mob",
+            super::types::JobQueueScope::Realm => "realm",
+        };
+        match self.cause {
+            ShellCapacityRefusalCause::QueueFull => write!(
+                f,
+                "the session's queue of waiting shell jobs is full ({} of {}); {} of {} shell \
+                 processes are running in this {scope}. Wait for one to end, or cancel a \
+                 waiting job.",
+                self.queued, self.queue_bound, self.running, self.limit
+            ),
+            ShellCapacityRefusalCause::NoRoom => write!(
+                f,
+                "shell process limit reached: {} of {} running in this {scope}, and this call \
+                 does not wait for a slot.",
+                self.running, self.limit
+            ),
+            ShellCapacityRefusalCause::StoreJudgesNoLimit => write!(
+                f,
+                "a limit of {} shell processes per {scope} is configured, but this host's job \
+                 store cannot judge one; the background job is refused and nothing is stored.",
+                self.limit
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ShellCapacityRefusal {}
 
 /// Trusted host configuration for mechanical process confinement.
 ///
@@ -132,10 +226,12 @@ pub struct ShellConfig {
     #[serde(default = "default_completed_job_ttl_secs")]
     pub completed_job_ttl_secs: u64,
 
-    /// Maximum number of concurrent running processes (default: 10)
+    /// Maximum number of concurrent running processes of one session
+    /// (default: 10). Set to 0 for unlimited.
     ///
-    /// When this limit is reached, new job spawn requests will be rejected.
-    /// Set to 0 for unlimited.
+    /// A foreground call over the limit is refused. A background job over it
+    /// waits in the session's queue (see [`ShellJobLimits::max_queued_jobs`])
+    /// and starts when a slot is free; where nothing may wait it is refused.
     #[serde(default = "default_max_concurrent_processes")]
     pub max_concurrent_processes: usize,
 
@@ -163,6 +259,231 @@ pub struct ShellConfig {
     #[serde(default = "default_max_output_chars")]
     pub max_output_chars: usize,
 }
+
+/// The limits that a durable job runtime holds for the session's background
+/// jobs: the bound of its queue, and the limits of its mob and of the realm
+/// that the job store judges. They act only where a durable job runtime is
+/// bound, since only there a background job exists and a store can judge a
+/// limit, so they are set on that runtime
+/// ([`DurableShellJobRuntime::with_job_limits`](super::DurableShellJobRuntime::with_job_limits)),
+/// not on [`ShellConfig`]. The session's own limit is
+/// [`ShellConfig::max_concurrent_processes`]. A host sets all four at once
+/// with [`ShellHostLimits`].
+///
+/// Non-exhaustive: start from [`Default`] and assign.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShellJobLimits {
+    /// The most background jobs of one session that wait for a slot
+    /// (default: 100). Set to 0 and nothing waits: a job that cannot start
+    /// at once is refused. A job over the bound is refused and stores
+    /// nothing. A waiting job stores its specification, up to 1 MiB of
+    /// standard-input text, so the bound also bounds what a queue can hold.
+    pub max_queued_jobs: usize,
+
+    /// The most shell processes of one mob's members that run at once
+    /// (default: 0, unlimited). The mob is read from the member address the
+    /// host records on each job, never from a call's arguments.
+    pub max_concurrent_processes_per_mob: usize,
+
+    /// The most shell processes of the realm that run at once (default: 0,
+    /// unlimited). Counted over the whole job store the host binds.
+    pub max_concurrent_processes_per_realm: usize,
+}
+
+impl Default for ShellJobLimits {
+    fn default() -> Self {
+        Self {
+            max_queued_jobs: DEFAULT_MAX_QUEUED_JOBS,
+            max_concurrent_processes_per_mob: 0,
+            max_concurrent_processes_per_realm: 0,
+        }
+    }
+}
+
+/// The limits a host sets on the shell processes of the sessions it serves:
+/// the session's own limit and the three a durable job runtime holds.
+///
+/// They are facts of the host process, not of a realm's configuration
+/// document: no document key states them, a child realm inherits none, and a
+/// configuration read does not show them. A Rust host gives them to its
+/// agent factory; the stock hosts read them once at launch from four
+/// operational variables ([`Self::from_host_environment`]). Two host
+/// processes that share one job store each judge by their own values, so
+/// they are given the same ones.
+///
+/// Non-exhaustive: start from [`Default`] and assign.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShellHostLimits {
+    /// The most operations of one session that run at once (default: 10; 0
+    /// is no limit). The factory writes it into each session's
+    /// [`ShellConfig::max_concurrent_processes`], where a job manager reads
+    /// it.
+    pub max_concurrent_processes: usize,
+
+    /// What each session's durable job runtime holds.
+    pub jobs: ShellJobLimits,
+}
+
+impl Default for ShellHostLimits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_processes: default_max_concurrent_processes(),
+            jobs: ShellJobLimits::default(),
+        }
+    }
+}
+
+impl ShellHostLimits {
+    /// The variable of [`Self::max_concurrent_processes`].
+    pub const MAX_CONCURRENT_PROCESSES_VARIABLE: &'static str =
+        "RKAT_SHELL_MAX_CONCURRENT_PROCESSES";
+    /// The variable of [`ShellJobLimits::max_queued_jobs`].
+    pub const MAX_QUEUED_JOBS_VARIABLE: &'static str = "RKAT_SHELL_MAX_QUEUED_JOBS";
+    /// The variable of [`ShellJobLimits::max_concurrent_processes_per_mob`].
+    pub const MAX_CONCURRENT_PROCESSES_PER_MOB_VARIABLE: &'static str =
+        "RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_MOB";
+    /// The variable of
+    /// [`ShellJobLimits::max_concurrent_processes_per_realm`].
+    pub const MAX_CONCURRENT_PROCESSES_PER_REALM_VARIABLE: &'static str =
+        "RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_REALM";
+    /// The most a variable may state.
+    pub const MAX_VARIABLE_VALUE: u64 = 1_000_000;
+
+    /// The limits four operational variables state, each read through
+    /// `read`. A variable that is not set leaves its default: 10, 100, no
+    /// mob limit, no realm limit.
+    ///
+    /// # Errors
+    ///
+    /// A variable that is set to anything but a whole number from 0 to
+    /// [`Self::MAX_VARIABLE_VALUE`] is refused by name. It is never ignored
+    /// and never replaced by the default: a host that cannot read a limit
+    /// its operator set does not start.
+    pub fn from_variables(
+        read: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, ShellLimitVariableRefusal> {
+        let mut limits = Self::default();
+        if let Some(value) = limit_variable(&read, Self::MAX_CONCURRENT_PROCESSES_VARIABLE)? {
+            limits.max_concurrent_processes = value;
+        }
+        if let Some(value) = limit_variable(&read, Self::MAX_QUEUED_JOBS_VARIABLE)? {
+            limits.jobs.max_queued_jobs = value;
+        }
+        if let Some(value) = limit_variable(&read, Self::MAX_CONCURRENT_PROCESSES_PER_MOB_VARIABLE)?
+        {
+            limits.jobs.max_concurrent_processes_per_mob = value;
+        }
+        if let Some(value) =
+            limit_variable(&read, Self::MAX_CONCURRENT_PROCESSES_PER_REALM_VARIABLE)?
+        {
+            limits.jobs.max_concurrent_processes_per_realm = value;
+        }
+        Ok(limits)
+    }
+
+    /// [`Self::from_variables`] over this process's environment: what a
+    /// stock host reads once at launch.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_variables`].
+    pub fn from_host_environment() -> Result<Self, ShellLimitVariableRefusal> {
+        Self::from_variables(|variable| std::env::var_os(variable))
+    }
+}
+
+/// One line that states the limits in force, by the variable that sets each:
+/// what a host writes to its log when it starts.
+impl fmt::Display for ShellHostLimits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "shell limits in force for this host process: {}={} {}={} {}={} {}={} (0: no limit; \
+             for the queue, nothing waits)",
+            Self::MAX_CONCURRENT_PROCESSES_VARIABLE,
+            self.max_concurrent_processes,
+            Self::MAX_QUEUED_JOBS_VARIABLE,
+            self.jobs.max_queued_jobs,
+            Self::MAX_CONCURRENT_PROCESSES_PER_MOB_VARIABLE,
+            self.jobs.max_concurrent_processes_per_mob,
+            Self::MAX_CONCURRENT_PROCESSES_PER_REALM_VARIABLE,
+            self.jobs.max_concurrent_processes_per_realm,
+        )
+    }
+}
+
+/// The value of one limit variable, `None` when it is not set.
+fn limit_variable(
+    read: &impl Fn(&str) -> Option<OsString>,
+    variable: &'static str,
+) -> Result<Option<usize>, ShellLimitVariableRefusal> {
+    let Some(raw) = read(variable) else {
+        return Ok(None);
+    };
+    let refuse = |reason| ShellLimitVariableRefusal {
+        variable,
+        value: raw.to_string_lossy().into_owned(),
+        reason,
+    };
+    let stated = raw
+        .to_str()
+        .and_then(|text| text.parse::<u64>().ok())
+        .ok_or_else(|| refuse(ShellLimitVariableRefusalReason::NotAWholeNumber))?;
+    if stated > ShellHostLimits::MAX_VARIABLE_VALUE {
+        return Err(refuse(ShellLimitVariableRefusalReason::AboveTheMost));
+    }
+    usize::try_from(stated)
+        .map(Some)
+        .map_err(|_| refuse(ShellLimitVariableRefusalReason::AboveTheMost))
+}
+
+/// Why a limit variable was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ShellLimitVariableRefusalReason {
+    /// The value is not a whole number of 0 or more: empty, with a minus
+    /// sign, with a unit or a space, or not text at all. (A leading plus
+    /// sign is read as the number.)
+    NotAWholeNumber,
+    /// The value is above [`ShellHostLimits::MAX_VARIABLE_VALUE`].
+    AboveTheMost,
+}
+
+/// A limit variable that is set to a value the host cannot take. The host
+/// that read it does not start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShellLimitVariableRefusal {
+    /// The variable.
+    pub variable: &'static str,
+    /// What it is set to, as text.
+    pub value: String,
+    /// Why that is refused.
+    pub reason: ShellLimitVariableRefusalReason,
+}
+
+impl fmt::Display for ShellLimitVariableRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reason = match self.reason {
+            ShellLimitVariableRefusalReason::NotAWholeNumber => "that is not a whole number",
+            ShellLimitVariableRefusalReason::AboveTheMost => "that is above the most it may be",
+        };
+        write!(
+            f,
+            "{} is set to {:?}: {reason}. It takes a whole number from 0 to {} (0: no limit; for \
+             {}, nothing waits). Unset it for the default. The host does not start with a limit \
+             it cannot read.",
+            self.variable,
+            self.value,
+            ShellHostLimits::MAX_VARIABLE_VALUE,
+            ShellHostLimits::MAX_QUEUED_JOBS_VARIABLE,
+        )
+    }
+}
+
+impl std::error::Error for ShellLimitVariableRefusal {}
 
 impl fmt::Debug for ShellConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -200,6 +521,10 @@ fn default_completed_job_ttl_secs() -> u64 {
 fn default_max_concurrent_processes() -> usize {
     10
 }
+
+/// The most background jobs of one session that wait for a slot, where a
+/// host states no other bound.
+const DEFAULT_MAX_QUEUED_JOBS: usize = 100;
 
 impl Default for ShellConfig {
     fn default() -> Self {
@@ -277,9 +602,11 @@ impl ShellConfig {
     /// Project the config-layer shell vocabulary into a tool config.
     ///
     /// This is the single seam through which a loaded `[shell]` section
-    /// (program, timeout, security mode, security patterns) reaches the shell
-    /// tool; [`ShellConfig::default`] only sees the embedded template
-    /// defaults. The default command timeout is read through
+    /// (program, timeout, security mode, security patterns, output cap)
+    /// reaches the shell tool; [`ShellConfig::default`] only sees the
+    /// embedded template defaults. The limits on running and waiting shell
+    /// processes are no part of the section: a host sets them
+    /// ([`ShellHostLimits`]). The default command timeout is read through
     /// `ToolTimeoutPolicy`, its one owner, never copied from `timeout_secs`
     /// directly.
     pub fn from_defaults(defaults: &ShellDefaults, project_root: PathBuf) -> Self {
@@ -669,6 +996,158 @@ mod tests {
         );
     }
 
+    // ==================== Host limit variables ====================
+
+    /// The four variables as a lookup, for a row's own environment.
+    fn variables(set: &[(&'static str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let set: Vec<(&'static str, OsString)> = set
+            .iter()
+            .map(|(variable, value)| (*variable, OsString::from(value)))
+            .collect();
+        move |variable| {
+            set.iter()
+                .find(|(name, _)| *name == variable)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    /// With no variable set a host's limits are the ones the released build
+    /// had (10 operations of one session at once, no mob limit, no realm
+    /// limit) and the queue's own default bound of 100.
+    #[test]
+    fn unset_limit_variables_leave_the_defaults() {
+        let limits = ShellHostLimits::from_variables(variables(&[])).expect("nothing is set");
+        assert_eq!(limits, ShellHostLimits::default());
+        assert_eq!(
+            (
+                limits.max_concurrent_processes,
+                limits.jobs.max_queued_jobs,
+                limits.jobs.max_concurrent_processes_per_mob,
+                limits.jobs.max_concurrent_processes_per_realm,
+            ),
+            (10, 100, 0, 0)
+        );
+        assert_eq!(
+            ShellConfig::default().max_concurrent_processes,
+            limits.max_concurrent_processes,
+            "the session's default is the shell configuration's own"
+        );
+    }
+
+    /// Each variable sets its own limit and no other; 0 is taken as stated.
+    #[test]
+    fn each_limit_variable_sets_its_own_limit() {
+        let limits = ShellHostLimits::from_variables(variables(&[
+            ("RKAT_SHELL_MAX_CONCURRENT_PROCESSES", "3"),
+            ("RKAT_SHELL_MAX_QUEUED_JOBS", "0"),
+            ("RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_MOB", "5"),
+            ("RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_REALM", "1000000"),
+        ]))
+        .expect("four whole numbers");
+        assert_eq!(
+            (
+                limits.max_concurrent_processes,
+                limits.jobs.max_queued_jobs,
+                limits.jobs.max_concurrent_processes_per_mob,
+                limits.jobs.max_concurrent_processes_per_realm,
+            ),
+            (3, 0, 5, 1_000_000)
+        );
+        let only_mob = ShellHostLimits::from_variables(variables(&[(
+            "RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_MOB",
+            "2",
+        )]))
+        .expect("one whole number");
+        let mut expected = ShellHostLimits::default();
+        expected.jobs.max_concurrent_processes_per_mob = 2;
+        assert_eq!(only_mob, expected);
+        assert_eq!(
+            limits.to_string(),
+            "shell limits in force for this host process: \
+             RKAT_SHELL_MAX_CONCURRENT_PROCESSES=3 RKAT_SHELL_MAX_QUEUED_JOBS=0 \
+             RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_MOB=5 \
+             RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_REALM=1000000 (0: no limit; for the \
+             queue, nothing waits)"
+        );
+    }
+
+    /// A variable that is set to something the host cannot take is refused
+    /// by name with what it holds. It is never read as unset and never as
+    /// the default.
+    #[test]
+    fn a_limit_variable_that_cannot_be_read_is_refused_by_name() {
+        for value in ["", " 5", "5 ", "-1", "ten", "1.5", "5k", "0x10"] {
+            let refusal = ShellHostLimits::from_variables(variables(&[(
+                "RKAT_SHELL_MAX_QUEUED_JOBS",
+                value,
+            )]))
+            .expect_err("no whole number");
+            assert_eq!(
+                (refusal.variable, refusal.value.as_str(), refusal.reason),
+                (
+                    "RKAT_SHELL_MAX_QUEUED_JOBS",
+                    value,
+                    ShellLimitVariableRefusalReason::NotAWholeNumber
+                ),
+                "{value:?}"
+            );
+        }
+        for value in ["1000001", "18446744073709551615"] {
+            let refusal = ShellHostLimits::from_variables(variables(&[(
+                "RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_REALM",
+                value,
+            )]))
+            .expect_err("above the most");
+            assert_eq!(
+                (refusal.variable, refusal.reason),
+                (
+                    "RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_REALM",
+                    ShellLimitVariableRefusalReason::AboveTheMost
+                ),
+                "{value:?}"
+            );
+        }
+        // A number no integer holds is no whole number the host can take.
+        let refusal = ShellHostLimits::from_variables(variables(&[(
+            "RKAT_SHELL_MAX_CONCURRENT_PROCESSES",
+            "99999999999999999999999",
+        )]))
+        .expect_err("too long for an integer");
+        assert_eq!(
+            refusal.to_string(),
+            "RKAT_SHELL_MAX_CONCURRENT_PROCESSES is set to \"99999999999999999999999\": that \
+             is not a whole number. It takes a whole number from 0 to 1000000 (0: no limit; \
+             for RKAT_SHELL_MAX_QUEUED_JOBS, nothing waits). Unset it for the default. The \
+             host does not start with a limit it cannot read."
+        );
+        // One refused variable refuses the whole read, the valid ones too.
+        assert!(
+            ShellHostLimits::from_variables(variables(&[
+                ("RKAT_SHELL_MAX_CONCURRENT_PROCESSES", "3"),
+                ("RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_MOB", "many"),
+            ]))
+            .is_err()
+        );
+    }
+
+    /// A value that is not text is refused, not skipped.
+    #[cfg(unix)]
+    #[test]
+    fn a_limit_variable_that_is_not_text_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        let refusal = ShellHostLimits::from_variables(|variable| {
+            (variable == "RKAT_SHELL_MAX_QUEUED_JOBS").then(|| OsString::from_vec(vec![0x35, 0xff]))
+        })
+        .expect_err("bytes that are no text");
+        assert_eq!(
+            (refusal.variable, refusal.reason),
+            (
+                "RKAT_SHELL_MAX_QUEUED_JOBS",
+                ShellLimitVariableRefusalReason::NotAWholeNumber
+            )
+        );
+    }
+
     // ==================== from_defaults Projection Test ====================
 
     #[test]
@@ -685,6 +1164,10 @@ mod tests {
         assert_eq!(
             config.max_output_chars, 1234,
             "output cap must be projected"
+        );
+        assert_eq!(
+            config.max_concurrent_processes, 10,
+            "the section states no limit on running processes: a host sets it"
         );
 
         assert!(config.enabled, "from_defaults must enable the shell tool");

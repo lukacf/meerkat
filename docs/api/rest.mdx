@@ -1270,6 +1270,8 @@ Accepted request forms:
 - Wrapped form with CAS:
   - `{ "config": <Config>, "expected_generation": <u64|null> }`
 
+A config is a JSON object, as the body and as the `config` member of the wrapped form, and a body with a top-level `config` member is read as the wrapped form only. A body that does not type (a member of the wrong type, an `expected_generation` that is not a generation, a JSON array) or whose config holds a top-level member that the config does not hold is refused with `422`, and nothing is written; the error text names the member, or is the type error of a body that is no JSON object. A body that names a member twice in one object is refused the same way (`duplicate field ...`). Only the top level is checked for such members: a misspelled key inside a section is skipped and written as its default. The wrapped form's other top-level members are ignored, so a read envelope sent back is written with no generation check: the check is asked for by `expected_generation`, not by the `generation` member a read answers. One limit stands: a section given as a JSON array inside an otherwise valid config (`{"retry": []}`) is still read by position by the config type, an empty one as the section's defaults.
+
 ### PATCH /config
 
 Applies RFC 7396 merge patch.
@@ -1281,6 +1283,8 @@ Accepted request forms:
   - `{ "patch": <JSON>, "expected_generation": <u64|null> }`
 
 If `expected_generation` is stale, the server returns `400` with a generation-conflict message.
+
+A patch is a JSON object, and a body with a top-level `patch` member is read as the wrapped form only. A patch that is not a JSON object (it would replace the whole document), an `expected_generation` that is not a generation, a patch that names a top-level member the config does not hold, and a body that names a member twice in one object are refused with `422`, and nothing is written; the error text names the member, or is the type error of a patch that is no JSON object. A `null` for a member the config does not hold is still applied: it removes a stale key from the document. A stale key named `patch` is removed by the wrapped form (`{"patch": {"patch": null}}`): a direct `{"patch": null}` has a top-level `patch` member, so it is read as the wrapped form and refused. Only the top level of a patch is checked for such members.
 
 A `PUT` or `PATCH` that would administer a section the host administers in the
 document itself returns `400` with code `CONFIG_WRITE_REFUSED`, and nothing is

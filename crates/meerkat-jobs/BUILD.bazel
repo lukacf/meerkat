@@ -54,6 +54,7 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -85,6 +86,7 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = [
@@ -124,6 +126,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
@@ -175,6 +178,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/cancel_request_contention.rs",
@@ -227,6 +231,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/health_census.rs",
@@ -279,6 +284,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/machine_contract.rs",
@@ -331,6 +337,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/notification_outbox.rs",
@@ -383,6 +390,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/predicate_watch.rs",
@@ -435,6 +443,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/public_projection.rs",
@@ -487,6 +496,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/recovery_fencing.rs",
@@ -539,6 +549,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/sqlite_store_conformance.rs",
@@ -591,6 +602,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/store_contract.rs",
@@ -643,6 +655,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/subscriptions.rs",
@@ -695,6 +708,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "tests/released/v0_9_19_persisted_machine_state.rs.txt",
     ],
     srcs = [
         "tests/terminal_outbox.rs",

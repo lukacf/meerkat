@@ -1,14 +1,17 @@
 use std::sync::Arc;
 
 use crate::machines::detached_job as dsl;
-use crate::store::{InsertJobOutcome, PredicateDeliveryCommitOutcome, StoredJob};
+use crate::store::{
+    CapacityClaimOutcome, InsertJobOutcome, JobCapacityRequest, JobCapacityScope,
+    PredicateDeliveryCommitOutcome, StoredJob,
+};
 use crate::{
     AttemptClaim, AttemptClaimReceipt, AttemptId, AttemptWriteAuthority, CheckpointRef,
-    DetachedJobError, DetachedJobStore, FenceToken, JobDescription, JobFailureCode,
-    JobHealthCondition, JobHealthCoverage, JobHealthSnapshot, JobId, JobNotification,
-    JobNotificationReceipt, JobOutboxEntry, JobOutboxPayload, JobProgress, JobReceipt,
-    JobReference, JobResultRef, JobSnapshot, JobSubscription, JobSubscriptionId, JobTerminalResult,
-    NotificationId, PredicateDeliveryCommit, PredicateDeliveryIdentity,
+    DetachedJobError, DetachedJobStore, FenceToken, JobCapacityWait, JobDescription,
+    JobFailureCode, JobHealthCondition, JobHealthCoverage, JobHealthSnapshot, JobId,
+    JobNotification, JobNotificationReceipt, JobOutboxEntry, JobOutboxPayload, JobProgress,
+    JobReceipt, JobReference, JobResultRef, JobSnapshot, JobSubscription, JobSubscriptionId,
+    JobTerminalResult, NotificationId, PredicateDeliveryCommit, PredicateDeliveryIdentity,
     PredicateDeliveryNotificationReceipt, PredicateDeliveryOutcome, PredicateEvaluation,
     PredicateEvaluationReceipt, PredicateObservation, PredicateWatch,
 };
@@ -319,37 +322,91 @@ impl DetachedJobService {
             runner_handle: claim.runner_handle.as_str().to_string(),
         };
         let (stored, effects) = self.apply(job_id, input, |_, _| Ok(())).await?;
-        let mut claimed = None;
-        for effect in effects {
-            if let dsl::DetachedJobEffect::AttemptClaimed {
-                attempt_id: emitted_attempt_id,
-                attempt_count,
-                fence,
-                lease_expires_at_ms,
-                resume_checkpoint,
-            } = effect
-            {
-                if claimed.is_some() {
-                    return Err(DetachedJobError::InvalidTransition {
-                        job_id: job_id.clone(),
-                        detail: "machine emitted multiple claim acknowledgements".into(),
-                    });
-                }
-                claimed = Some(AttemptClaimReceipt {
-                    attempt_id: AttemptId::new(emitted_attempt_id)?,
-                    attempt_count,
-                    fence: FenceToken::new(fence),
-                    lease_expires_at_ms,
-                    resume_checkpoint: resume_checkpoint.map(CheckpointRef::new).transpose()?,
-                });
-            }
-        }
-        let receipt = claimed.ok_or_else(|| DetachedJobError::InvalidTransition {
-            job_id: job_id.clone(),
-            detail: "machine emitted no claim acknowledgement".into(),
-        })?;
+        let receipt = claim_receipt(job_id, effects)?;
         debug_assert_eq!(stored.machine_state.attempt_count, receipt.attempt_count);
         Ok(receipt)
+    }
+
+    /// Claim a job's attempt only while every limit of `capacity` has room.
+    ///
+    /// The machine's claim is applied to the job as [`Self::claim_attempt`]
+    /// applies it; the store then judges the limits and writes the claimed
+    /// job as one atomic step
+    /// ([`DetachedJobStore::compare_and_swap_within_capacity`]). A limit
+    /// without room leaves the job exactly as it was and is answered as
+    /// [`CapacityAttemptClaim::Held`].
+    pub async fn claim_attempt_within_capacity(
+        &self,
+        job_id: &JobId,
+        claim: AttemptClaim,
+        capacity: &JobCapacityRequest,
+    ) -> Result<CapacityAttemptClaim, DetachedJobError> {
+        let current = self.required(job_id).await?;
+        let attempt_id = AttemptId::generated();
+        let input = dsl::DetachedJobInput::ClaimAttempt {
+            attempt_id: attempt_id.as_str().to_string(),
+            worker_id: claim.worker_id.as_str().to_string(),
+            claimed_at_ms: claim.claimed_at_ms,
+            lease_expires_at_ms: claim.lease_expires_at_ms,
+            runner_handle: claim.runner_handle.as_str().to_string(),
+        };
+        let mut authority =
+            dsl::DetachedJobMachineAuthority::recover_from_state(current.machine_state.clone())
+                .map_err(|error| DetachedJobError::InvalidTransition {
+                    job_id: job_id.clone(),
+                    detail: format!("machine recovery rejected persisted state: {error:?}"),
+                })?;
+        let transition =
+            dsl::DetachedJobMachineMutator::apply(&mut authority, input).map_err(|error| {
+                DetachedJobError::InvalidTransition {
+                    job_id: job_id.clone(),
+                    detail: format!("{error:?}"),
+                }
+            })?;
+        let effects = transition.effects().to_vec();
+        let expected_revision = current.revision;
+        let mut replacement = current;
+        replacement.machine_state = authority.state().clone();
+        match self
+            .store
+            .compare_and_swap_within_capacity(expected_revision, replacement, capacity)
+            .await?
+        {
+            CapacityClaimOutcome::Committed(stored) => {
+                let receipt = claim_receipt(job_id, effects)?;
+                debug_assert_eq!(stored.machine_state.attempt_count, receipt.attempt_count);
+                Ok(CapacityAttemptClaim::Claimed(receipt))
+            }
+            CapacityClaimOutcome::Held {
+                scope,
+                limit,
+                running,
+                next_lease_expiry_ms,
+            } => Ok(CapacityAttemptClaim::Held {
+                scope,
+                limit,
+                running,
+                next_lease_expiry_ms,
+            }),
+        }
+    }
+
+    /// Record on a queued job the scope whose limit on running jobs holds it
+    /// back. The job stays queued; its claim clears the record. Recording the
+    /// scope it already holds writes nothing.
+    pub async fn hold_for_capacity(
+        &self,
+        job_id: &JobId,
+        scope: JobCapacityWait,
+    ) -> Result<JobSnapshot, DetachedJobError> {
+        let (stored, _) = self
+            .apply(
+                job_id,
+                dsl::DetachedJobInput::HoldForCapacity { scope },
+                |_, _| Ok(()),
+            )
+            .await?;
+        job_snapshot(stored)
     }
 
     pub async fn report_progress(
@@ -1138,6 +1195,59 @@ impl DetachedJobService {
         }
         Ok((committed, effects))
     }
+}
+
+/// The answer to [`DetachedJobService::claim_attempt_within_capacity`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CapacityAttemptClaim {
+    /// Every limit had room; the attempt is claimed.
+    Claimed(AttemptClaimReceipt),
+    /// A limit had no room; the job is unchanged.
+    Held {
+        scope: JobCapacityScope,
+        limit: u64,
+        running: u64,
+        /// The earliest instant at which the attempt lease of a job counted
+        /// against the limit runs out, in Unix milliseconds.
+        next_lease_expiry_ms: Option<u64>,
+    },
+}
+
+/// The one claim acknowledgement among a claim's generated effects.
+fn claim_receipt(
+    job_id: &JobId,
+    effects: Vec<dsl::DetachedJobEffect>,
+) -> Result<AttemptClaimReceipt, DetachedJobError> {
+    let mut claimed = None;
+    for effect in effects {
+        if let dsl::DetachedJobEffect::AttemptClaimed {
+            attempt_id: emitted_attempt_id,
+            attempt_count,
+            fence,
+            lease_expires_at_ms,
+            resume_checkpoint,
+        } = effect
+        {
+            if claimed.is_some() {
+                return Err(DetachedJobError::InvalidTransition {
+                    job_id: job_id.clone(),
+                    detail: "machine emitted multiple claim acknowledgements".into(),
+                });
+            }
+            claimed = Some(AttemptClaimReceipt {
+                attempt_id: AttemptId::new(emitted_attempt_id)?,
+                attempt_count,
+                fence: FenceToken::new(fence),
+                lease_expires_at_ms,
+                resume_checkpoint: resume_checkpoint.map(CheckpointRef::new).transpose()?,
+            });
+        }
+    }
+    claimed.ok_or_else(|| DetachedJobError::InvalidTransition {
+        job_id: job_id.clone(),
+        detail: "machine emitted no claim acknowledgement".into(),
+    })
 }
 
 /// Whether a generated effect is a committed outbox entry the delivery owner

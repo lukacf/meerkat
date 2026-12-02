@@ -509,6 +509,97 @@ mod tests {
         assert_eq!(occurrence.phase, OccurrencePhase::Misfired);
     }
 
+    /// `schedule/call` answers a write as released: a call that names no
+    /// `answer` gets the whole schedule, equal to the public wire schedule.
+    /// Asked with `answer: "receipt"` it answers the short receipt of the
+    /// write, whose shared members hold the schedule's values.
+    #[tokio::test]
+    async fn schedule_call_answers_the_whole_schedule_unless_it_asks_for_the_receipt() {
+        let temp = TempDir::new().expect("temp dir");
+        let runtime = test_runtime(&temp);
+        let call = |name: &'static str, arguments: Value| {
+            let runtime = runtime.clone();
+            async move {
+                let params = serde_json::value::RawValue::from_string(
+                    json!({ "name": name, "arguments": arguments }).to_string(),
+                )
+                .expect("params");
+                let response =
+                    handle_call(Some(RpcId::Num(1)), Some(params.as_ref()), runtime).await;
+                assert!(
+                    response.error.is_none(),
+                    "schedule/call {name}: {:?}",
+                    response.error
+                );
+                let result = response.result.as_ref().expect("schedule/call result");
+                serde_json::from_str::<Value>(result.get()).expect("schedule/call JSON")
+            }
+        };
+        let whole = |runtime: Arc<SessionRuntime>, schedule_id: ScheduleId| async move {
+            let stored = schedule_service(&runtime)
+                .get(&schedule_id)
+                .await
+                .expect("stored schedule");
+            serde_json::to_value(meerkat_contracts::wire::Schedule::from(&stored))
+                .expect("public wire schedule")
+        };
+
+        let mut args = missing_target_schedule_tool_args();
+        args["trigger"] = json!({
+            "type": "once",
+            "due_at_utc": (Utc::now() + Duration::days(1)).to_rfc3339(),
+        });
+        let created = call("meerkat_schedule_create", args).await;
+        let schedule_id = ScheduleId::parse(
+            created["schedule_id"]
+                .as_str()
+                .expect("the created schedule's id"),
+        )
+        .expect("valid schedule id");
+        assert_eq!(
+            created,
+            whole(runtime.clone(), schedule_id.clone()).await,
+            "a call that names no answer is answered the whole schedule, as released"
+        );
+
+        let paused = call(
+            "meerkat_schedule_pause",
+            json!({ "schedule_id": schedule_id.to_string(), "answer": "receipt" }),
+        )
+        .await;
+        let mut members: Vec<&str> = paused
+            .as_object()
+            .expect("the receipt is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            [
+                "changed",
+                "next_occurrence_ordinal",
+                "phase",
+                "revision",
+                "schedule_id"
+            ],
+            "asked for the receipt, schedule/call answers it: {paused}"
+        );
+        assert_eq!(paused["changed"]["kind"], "paused");
+        let schedule = whole(runtime.clone(), schedule_id).await;
+        for shared in [
+            "schedule_id",
+            "phase",
+            "revision",
+            "next_occurrence_ordinal",
+        ] {
+            assert_eq!(
+                paused[shared], schedule[shared],
+                "the receipt's {shared} is the schedule's"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn schedule_get_unknown_id_returns_schedule_not_found_code() {
         let temp_result = TempDir::new();

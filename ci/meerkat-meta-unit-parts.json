@@ -143,6 +143,7 @@
       "unified_runtime::mob_memory_release_tests",
       "unified_runtime::mob_memory_tests",
       "unified_runtime::mob_set_reads_tests",
+      "unified_runtime::mob_state_dir_tests",
       "unified_runtime::mob_topology_tests",
       "unified_runtime::mob_topology_unload_tests",
       "unified_runtime::mob_workgraph_tests",

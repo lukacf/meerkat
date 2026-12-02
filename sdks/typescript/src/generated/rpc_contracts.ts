@@ -285,6 +285,8 @@ import type {
   SessionInstructionStatusParams,
   SessionInstructionStatusResult,
   SessionInstructionWriteResult,
+  SessionNoActionRecordParams,
+  SessionNoActionRecordResult,
   SessionPeerResponseTerminalParams,
   SessionStreamCloseParams,
   SessionStreamCloseResult,
@@ -1123,6 +1125,10 @@ export interface RpcMethodContracts {
   "mob/member_inbox": {
     params: MobMemberInboxParams;
     result: (MobMemberInboxResult) & Record<string, unknown>;
+  };
+  "session/no_action_record": {
+    params: SessionNoActionRecordParams;
+    result: (SessionNoActionRecordResult) & Record<string, unknown>;
   };
   "mob/standing": {
     params: MobIdParams;

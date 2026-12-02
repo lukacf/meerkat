@@ -47934,6 +47934,28 @@
     "title": "SessionInstructionStatusParams",
     "type": "object"
   },
+  "SessionNoActionRecordParams": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Request payload for `session/no_action_record`.",
+    "properties": {
+      "run_id": {
+        "description": "The run the caller asks about. When given, the record is answered\nonly if it is that run's: a record of another run, an earlier one\nincluded, is answered as `record: null`.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "session_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "session_id"
+    ],
+    "title": "SessionNoActionRecordParams",
+    "type": "object"
+  },
   "SessionPeerResponseTerminalParams": {
     "$defs": {
       "PeerCorrelationId": {

@@ -2732,6 +2732,31 @@ documents and never wakes or materializes a member."""
 
 
 @dataclass
+class WireNoActionRecord:
+    """The record a session keeps of a run that ended by declaring no action:
+which run, and the reason its agent declared. It is answered while that
+run is the last thing the session holds.
+
+A later server may add members; a reader ignores a member it does not
+know."""
+    reason: str
+    run_id: str
+
+
+@dataclass
+class SessionNoActionRecordParams:
+    """Request payload for `session/no_action_record`."""
+    session_id: str
+    run_id: Optional[str] = None
+
+
+@dataclass
+class SessionNoActionRecordResult:
+    """Response payload for `session/no_action_record`."""
+    record: Optional[WireNoActionRecord] = None
+
+
+@dataclass
 class WireCanonicalPart:
     """One canonical part of a rendering: consecutive byte ranges on character
 boundaries of at most the presenter's part size, each with its own

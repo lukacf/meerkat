@@ -1285,6 +1285,7 @@ export type WireMemberInboxCountPart = DeepReadonly<Generated.WireMemberInboxCou
 export type WireCompactionRequestOutcome = Generated.WireCompactionRequestOutcome;
 export type RecallInputResult = DeepReadonly<Generated.RecallInputResult>;
 export type WireQueuedInputRecall = DeepReadonly<Generated.WireQueuedInputRecall>;
+export type WireNoActionRecord = DeepReadonly<Generated.WireNoActionRecord>;
 export type WireRunStopReceipt = DeepReadonly<Generated.WireRunStopReceipt>;
 export type WireRunStopContributor = DeepReadonly<Generated.WireRunStopContributor>;
 export type LiveOpenTransport = Generated.LiveOpenTransport;

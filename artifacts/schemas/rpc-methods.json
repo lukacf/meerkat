@@ -1176,6 +1176,12 @@
       "result_type": "MobMemberInboxResult"
     },
     {
+      "description": "Read the session's no-action record: the id and the reason of a run that ended by declaring no action. `record` is null when nothing is on record; with `run_id`, only that run's record is answered.",
+      "name": "session/no_action_record",
+      "params_type": "SessionNoActionRecordParams",
+      "result_type": "SessionNoActionRecordResult"
+    },
+    {
       "description": "Where a mob stands: busy, finished, closed, stopped or unknown, or why it is not served; reads without loading the mob and never answers idle",
       "name": "mob/standing",
       "params_type": "MobIdParams",

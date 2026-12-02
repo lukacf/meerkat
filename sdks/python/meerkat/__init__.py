@@ -170,6 +170,7 @@ from .types import (
     WireCompactionRequestOutcome,
     RecallInputResult,
     WireQueuedInputRecall,
+    WireNoActionRecord,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
     MobMemberJobParams,
@@ -472,6 +473,7 @@ from .member_inbox import (
     member_inbox_is_complete,
     member_inbox_part_value,
 )
+from .no_action import NO_ACTION_REASONS, is_known_no_action_reason
 from .errors import (
     WIRE_AUTH_ERROR_DETAILS,
     WIRE_AUTH_ERROR_REASONS,
@@ -725,6 +727,7 @@ __all__ = [
     "WireCompactionRequestOutcome",
     "RecallInputResult",
     "WireQueuedInputRecall",
+    "WireNoActionRecord",
     "MobMemberHistoryParams",
     "MobMemberHistoryResult",
     "MobMemberJobParams",
@@ -1024,6 +1027,8 @@ __all__ = [
     "MEMBER_INBOX_PARTS",
     "member_inbox_is_complete",
     "member_inbox_part_value",
+    "NO_ACTION_REASONS",
+    "is_known_no_action_reason",
     "BinaryIntegrityError",
     "CapabilityUnavailableError",
     "HostUnavailableError",

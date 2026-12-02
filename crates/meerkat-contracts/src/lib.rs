@@ -768,3 +768,5 @@ pub use wire::{
     WireMemberInboxQueuedRow, WireMemberInboxSender, WireMemberInboxSenderCounts,
     WireMemberInboxUnreadCause,
 };
+// The no-action record read: its request, its result and the record.
+pub use wire::{SessionNoActionRecordParams, SessionNoActionRecordResult, WireNoActionRecord};

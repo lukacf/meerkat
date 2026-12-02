@@ -520,6 +520,11 @@ PUBLIC_RPC_CATALOG_OBJECT_TYPES = [
     "MobInstructionStatusParams",
     "MobInstructionWriteResult",
     "MobInstructionStatusResult",
+    # The no-action record read (`session/no_action_record`). The record
+    # precedes the result that carries it.
+    "WireNoActionRecord",
+    "SessionNoActionRecordParams",
+    "SessionNoActionRecordResult",
     # Durable decisions (`decision/*`). The records precede the params and
     # results that carry them.
     "WireCanonicalPart",

@@ -107,6 +107,7 @@ from .generated.types import (
     WireCompactionRequestOutcome as WireCompactionRequestOutcome,
     RecallInputResult as RecallInputResult,
     WireQueuedInputRecall as WireQueuedInputRecall,
+    WireNoActionRecord as WireNoActionRecord,
     ToolDispatchSettlementFailure as ToolDispatchSettlementFailure,
     WireRunStopContributor as WireRunStopContributor,
     WireRunStopReceipt as WireRunStopReceipt,

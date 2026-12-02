@@ -3020,6 +3020,9 @@ impl MethodRouter {
             "session/instruction_status" => {
                 routed_arm(|| self.handle_session_instruction_status(id, params)).await
             }
+            "session/no_action_record" => {
+                routed_arm(|| self.handle_session_no_action_record(id, params)).await
+            }
             "session/restore_transcript_revision" => {
                 routed_arm(|| self.handle_session_restore_transcript_revision(id, params)).await
             }
@@ -4871,6 +4874,71 @@ impl MethodRouter {
             Ok(read) => RpcResponse::success(
                 id,
                 meerkat_contracts::SessionInstructionStatusResult::from_read(&session_id, &read),
+            ),
+            Err(error) => RpcResponse::from_error(id, error),
+        }
+    }
+
+    /// `session/no_action_record`: the session's no-action record, the id
+    /// and the reason of a run that ended by declaring no action, or
+    /// `record: null` when nothing is on record. With `run_id`, only that
+    /// run's record is answered. A mob member's session is read through its
+    /// mob's session service.
+    async fn handle_session_no_action_record(
+        &self,
+        id: Option<crate::protocol::RpcId>,
+        params: Option<&serde_json::value::RawValue>,
+    ) -> RpcResponse {
+        let params: meerkat_contracts::SessionNoActionRecordParams =
+            match handlers::parse_params(params) {
+                Ok(params) => params,
+                Err(response) => return response.with_id(id),
+            };
+        let session_id = match handlers::parse_session_id_for_runtime(
+            id.clone(),
+            &params.session_id,
+            &self.runtime,
+        ) {
+            Ok(session_id) => session_id,
+            Err(response) => return response,
+        };
+        // A caller that asks about one run names it: the record is then
+        // answered only if it is that run's.
+        let asked_run = match params.run_id.as_deref().map(uuid::Uuid::parse_str) {
+            Some(Ok(run_id)) => Some(meerkat_core::lifecycle::RunId(run_id)),
+            Some(Err(parse_error)) => {
+                return RpcResponse::error(
+                    id,
+                    error::INVALID_PARAMS,
+                    format!("run_id is not a run id: {parse_error}"),
+                );
+            }
+            None => None,
+        };
+        let read = match self.resolve_session_owner(&session_id).await {
+            Some(SessionOwner::Runtime) => self.runtime.read_no_action_record(&session_id).await,
+            #[cfg(feature = "mob")]
+            Some(SessionOwner::Mob) => self
+                .mob_state
+                .session_service()
+                .read_no_action_record(&session_id)
+                .await
+                .map_err(crate::session_runtime::session_error_to_rpc),
+            None => {
+                return RpcResponse::error(
+                    id,
+                    error::SESSION_NOT_FOUND,
+                    format!("Session not found: {session_id}"),
+                );
+            }
+        };
+        match read {
+            Ok(record) => RpcResponse::success(
+                id,
+                meerkat_contracts::SessionNoActionRecordResult::from_record_for(
+                    record,
+                    asked_run.as_ref(),
+                ),
             ),
             Err(error) => RpcResponse::from_error(id, error),
         }

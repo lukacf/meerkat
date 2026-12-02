@@ -74,6 +74,7 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "session/inject_context": (MeerkatClient, "inject_context"),
     "session/input_status": (MeerkatClient, "input_state"),
     "session/recall_input": (Session, "recall_input"),
+    "session/no_action_record": (MeerkatClient, "no_action_record"),
     "session/compact": (Session, "compact"),
     "turn/start": (Session, "turn"),
     "turn/interrupt": (Session, "interrupt"),

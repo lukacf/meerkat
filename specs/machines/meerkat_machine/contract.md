@@ -501,6 +501,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `compaction_requested`: `Bool`
 - `staged_rollback_ended_run`: `Option<RunId>`
 - `staged_rollback_ended_inputs`: `Set<String>`
+- `turn_no_action_reason`: `Option<NoActionReason>`
 
 ## Inputs
 - `RegisterSession`(session_id: SessionId, runtime_epoch_id: Option<RuntimeEpochId>, initial_run_start_holds: Set<RunStartHoldReason>)
@@ -952,6 +953,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `PeerMessageInputSettled`(corr_id: PeerCorrelationId, sender: PeerId)
 - `PeerMarkedInputSessionEnded`(corr_id: PeerCorrelationId, reason: InputAbandonReason)
 - `ForgoLiveContextBootstrap`(session_id: String, channel_id: String, lease_id: String, reserved_cursor: u64, retained_sessions: Map<String, String>, retained_cursors: Map<String, u64>, retained_digests: Map<String, String>, retained_commits: Map<String, String>, retained_dispositions: Map<String, LiveContextRowDisposition>, retained_append_by_cursor: Map<u64, String>)
+- `DeclareNoAction`(run_id: RunId, reason: NoActionReason)
+- `ResumeDeclaredNoAction`(run_id: RunId, reason: NoActionReason)
 
 ## Signals
 - `Initialize`
@@ -1596,6 +1599,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `tool_grant_open_names_are_gated`
 - `tool_grant_not_mounted_are_not_gated`
 - `tool_grant_ungated_servers_are_not_gated`
+- `no_action_reason_stands_only_at_a_round_end`
 
 ## Transitions
 ### `Initialize`
@@ -11926,6 +11930,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_current`
   - `turn_waiting_for_ops`
   - `barrier_not_satisfied`
+  - `no_action_not_declared`
 - Emits: `TurnCheckCompaction`
 - To: `Running`
 
@@ -11954,6 +11959,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_current`
   - `turn_draining_boundary`
   - `cancel_after_boundary_not_requested`
+  - `no_action_not_declared`
 - Emits: `TurnBoundaryApplied`, `TurnCheckCompaction`
 - To: `Running`
 
@@ -11993,6 +11999,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `run_matches_current`
   - `turn_draining_boundary`
+  - `no_action_not_declared`
 - To: `Running`
 
 ### `ExtractionStart`
@@ -12162,6 +12169,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `standalone_terminal_effect_matches`
   - `standalone_turn_terminal`
   - `standalone_completed_coherent`
+  - `standalone_no_action_only_beside_completed`
   - `standalone_cancelled_coherent`
   - `standalone_failed_specific`
   - `standalone_failed_coherent`
@@ -12176,6 +12184,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_binding`
   - `turn_completed_or_failed`
   - `completed_terminal_is_coherent`
+  - `no_action_only_beside_completed`
   - `failed_terminal_has_specific_cause`
   - `failed_terminal_outcome_matches_cause`
 - To: `Idle`
@@ -12188,6 +12197,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_binding`
   - `turn_completed_or_failed`
   - `completed_terminal_is_coherent`
+  - `no_action_only_beside_completed`
   - `failed_terminal_has_specific_cause`
   - `failed_terminal_outcome_matches_cause`
 - To: `Attached`
@@ -12200,6 +12210,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_binding`
   - `turn_completed_or_failed`
   - `completed_terminal_is_coherent`
+  - `no_action_only_beside_completed`
   - `failed_terminal_has_specific_cause`
   - `failed_terminal_outcome_matches_cause`
 - To: `Retired`
@@ -31922,6 +31933,22 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `exact_failed_preparation`
   - `reserved_prefix_is_not_yet_crossed`
   - `retained_outbox_is_exact_forgone_complement`
+- To: `Running`
+
+### `DeclareNoActionRecorded`
+- From: `Running`
+- On: `DeclareNoAction`(run_id, reason)
+- Guards:
+  - `run_matches_current`
+  - `turn_waiting_for_ops`
+- To: `Running`
+
+### `ResumeDeclaredNoActionToBoundary`
+- From: `Running`
+- On: `ResumeDeclaredNoAction`(run_id, reason)
+- Guards:
+  - `run_matches_current`
+  - `turn_calling_llm`
 - To: `Running`
 
 ## Coverage

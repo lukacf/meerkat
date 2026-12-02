@@ -421,9 +421,14 @@ Governed work: a stock governed realm maps neither the write the
 declares, and it hides neither tool. A governed session there is offered
 `memory_handover` (and `memory_search` where it has a memory store), a call of
 either is refused (the model gets the refusal as that call's result and the
-turn continues), and the notice that a compaction is near is still given. A
+turn continues), and the notice that a compaction is near is still given; it
+says that a refused call records nothing. A
 refused handover call records nothing: such a session's compactions carry the
 summary, and with it only a handover the session already recorded.
+
+Read-only tool access (a member of a read-only profile) stands the same way.
+`memory_handover` declares no read-only class, so it stays visible and the
+notice is given, and the execution gate refuses the call (`access_denied`).
 
 ### Parameters
 
@@ -498,6 +503,11 @@ close again is told again. The notice is given only to a session that is
 offered the tool: where a tool filter hides `memory_handover` or the session
 has no such tool, the model is told nothing. A compaction a host asks for
 directly comes without the notice.
+
+The notice ends by saying what a refused call leaves: "A call that is refused
+(where the host has not permitted it, or its arguments are invalid) records
+nothing, and nothing of it is carried over." Every notice says so, whatever
+the run; it does not predict whether a call will be permitted.
 
 The notice is a `Generic` system notice holding a runtime-notice block of
 category `compaction_near`. Its payload, which is stored and not sent to the

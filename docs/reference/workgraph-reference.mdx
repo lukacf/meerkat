@@ -484,6 +484,23 @@ wait's deadline, and as undeliverable from that pass on, unless another host
 that serves the store delivered it first: the read then shows it as
 delivered.
 
+A wake's delivery can give the same answer when it is asked: its own
+readying of the session finds that this host does not deliver the wake to
+it, and nothing is admitted. Such a wake is treated exactly as one the
+session host states it will never deliver: it stays owed with that reason,
+the wait is told at every pass, and the wake ends as undeliverable at that
+host's first pass at or after the wait's deadline plus seven days. One thing
+differs: the delivery is asked again at each later pass of that host, so a
+host that can deliver after all (the session's other owner let go of it, or
+a hold on it was lifted) delivers the wake at its next pass, before it ends.
+The answer itself asks for no pass: the next one is a pass the host makes
+for another reason or, at the latest, the pass of the wait's carrier at the
+wait's deadline plus seven days. `rkat-rest` answers so for a
+stored session another runtime owner serves on the realm, and for one whose
+durable run is withheld from resume. A delivery that cannot ready the
+session right now is another case: the wake stays owed, does not age, and
+is asked for again.
+
 A wake is delivered only where a scheduled prompt would be. For a session's
 wake the host first reads what its session host states about the session,
 then asks its schedule mandate gate, and acts on what it read only where the
@@ -653,9 +670,12 @@ schedule on it or retarget one to it`.
   days unless that other process's host delivers it first.
 - **What a session host cannot tell from "not now" stays owed and is asked
   again, as before.** That is every readiness refusal of `rkat-rpc`,
-  `rkat-rest`, `rkat-mcp` and an embedder's runtime host that the host does
-  not state as a session it will never deliver a wake to, asked again after
-  a pause that doubles from one second up to fifteen minutes. A session
+  `rkat-rest`, `rkat-mcp` and an embedder's runtime host that the host
+  neither states, nor answers when the delivery is asked, as a session it
+  will never deliver a wake to, asked again after a pause that doubles from
+  one second up to fifteen minutes. The two cases of `rkat-rest` named under
+  How a wake ends are not in that set: its delivery answers them as a
+  session that host does not deliver the wake to. A session
   record the host of an `rkat` run cannot build from is refused for good by
   that host: the wake stays owed there and that host does not ask for it
   again by itself.

@@ -35,6 +35,7 @@ export const CONSOLE_RPC_METHODS = {
   resetIdentity: "meta/reset",
   stopMemberRun: "meta/stop_member_run",
   forkMember: "meta/fork_member",
+  memberInbox: "meta/member_inbox",
   scheduleList: "meta/schedule/list",
   scheduleCreate: "meta/schedule/create",
   scheduleUpdate: "meta/schedule/update",
@@ -220,6 +221,7 @@ export const CONSOLE_PER_MOB_RPC_METHODS = [
   CONSOLE_RPC_METHODS.send,
   CONSOLE_RPC_METHODS.recoverSend,
   CONSOLE_RPC_METHODS.stopMemberRun,
+  CONSOLE_RPC_METHODS.memberInbox,
   CONSOLE_RPC_METHODS.scheduleList,
   CONSOLE_RPC_METHODS.scheduleCreate,
   CONSOLE_RPC_METHODS.scheduleUpdate,
@@ -316,6 +318,7 @@ export const CONSOLE_MEMBER_PARAMS_BY_METHOD: Readonly<Record<string, readonly s
   [CONSOLE_RPC_METHODS.resetIdentity]: ["identity"],
   [CONSOLE_RPC_METHODS.stopMemberRun]: ["member_id"],
   [CONSOLE_RPC_METHODS.forkMember]: ["source_member_id", "agent_identity"],
+  [CONSOLE_RPC_METHODS.memberInbox]: ["identity"],
   [CONSOLE_RPC_METHODS.scheduleList]: ["identity"],
   [CONSOLE_RPC_METHODS.scheduleCreate]: ["identity"],
   [CONSOLE_RPC_METHODS.scheduleUpdate]: ["identity"],
@@ -387,6 +390,7 @@ export const CONSOLE_MEMBER_MOB_ID_METHODS = [
   "meta/console/inspect_identity",
   "meta/console/query_timeline",
   "meta/console/send",
+  "meta/member_inbox",
   "meta/retire",
 ] as const;
 

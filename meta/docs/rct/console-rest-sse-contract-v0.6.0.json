@@ -304,11 +304,12 @@
       "placement": "A top-level member of the request's params on POST /console/rpc, on the methods that take it. No route takes it.",
       "rule": "A request that carries member_mob_id names the member of exactly that mob by exactly the name its member word carries: the bare name, never parsed. The mob is the request's own mob (the launch mob's id on the launch mob's door) or a mob listed below it. Absent or null: the member word alone names the member, as before.",
       "methods": {
-        "rule": "The gateway's door holds the closed list of the methods that take it: these eight, and no other. Every other method refuses it (member_mob_id_not_accepted).",
+        "rule": "The gateway's door holds the closed list of the methods that take it: these nine, and no other. Every other method refuses it (member_mob_id_not_accepted).",
         "of_this_contract": [
           "meta/console/inspect_identity",
           "meta/console/query_timeline",
           "meta/console/send",
+          "meta/member_inbox",
           "meta/retire"
         ],
         "outside_this_contract": {
@@ -326,6 +327,7 @@
           "meta/console/send": "identity",
           "meta/get_member": "member_id",
           "meta/inspect_identity": "identity",
+          "meta/member_inbox": "identity",
           "meta/member_status": "member_id",
           "meta/retire": "identity",
           "meta/status_identity": "identity"
@@ -1660,6 +1662,51 @@
             "source_member_id",
             "agent_identity"
           ]
+        },
+        "meta/member_inbox": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "identity"
+            ],
+            "note": "identity names a member of the mob the request is served for (the launch mob, or the mob mob_id names) as that mob's roster names it, or, on the launch mob's door, a member of a mob nested under the launch mob: by the one string <nested mob id>/<name>, or by member_mob_id and its bare name (#/mob_addressing/member_mob_id). A nested member is read in its own mob while that mob is loaded. The read loads no mob: a member of a nested mob that is not loaded is answered as a name no member holds. A member of a mob nested under another hosted mob is not part of this contract in this version. What the caller is shown is stated from the access view of the caller the door bound to the request, in the member's mob, and from nothing the request carries. Gated on agent.view for the member (-32030) where access rules are enforced. Offered in meta/capabilities. Console-only: the stdin gateway does not dispatch it."
+          },
+          "success": {
+            "body": "member_inbox",
+            "required_fields": [
+              "mob_id",
+              "agent_identity",
+              "completeness",
+              "queued",
+              "waiting",
+              "running",
+              "delivered",
+              "ended"
+            ],
+            "optional_fields": [
+              "senders"
+            ],
+            "note": "What the member was sent and has not finished, with no content of any message and no total. mob_id names the mob the member sits in (the nested mob's id for a member of a nested mob) and agent_identity its name there. completeness is complete only for a caller no member can be kept from (a named administrator); every other caller reads may_be_incomplete on every read, whether or not anything was left out, and a reader takes any other word as may_be_incomplete. On a console with no named administrator every caller's read therefore says may_be_incomplete and shows no delivered and no ended part. A caller who is not shown every member is shown only what members it may view have sent that is queued, waiting or running now: no input that no peer sent (a person's message from the Console, a flow step, an external event, the system's own), nothing of a peer that is no member of the mob, no peer lifecycle notice and no row whose sender is not known; from is then member in every row it reads. A row or a count of a sender the caller may not view is left out, with no count, name or mark of what was left out. Each of queued, waiting, running, delivered and ended is a part tagged by state: observed with value (its rows, which may be none), not_observed with cause (member_not_built, no_comms_runtime, comms_read_failed, no_runtime_adapter, runtime_read_failed, or not_read; open: a reader shows a cause it does not know as not read), or hidden (not said to this caller: delivered, and ended, the sixteen most recently ended inputs, are hidden from every caller who is not shown every member). A part that was not read is never an empty list. queued rows (items in the member's comms queue its runtime has not taken): from, kind (message, request, response, ack or plain_event), interaction_id and queued_at where known. waiting, running and ended rows (inputs the runtime admitted): input_id, from, phase, admitted_at, updated_at, admission_sequence (only for a caller shown every member) and outcome on an ended input. delivered rows (items the queue handed on and still keeps a row of): from, kind, interaction_id, queued_at, delivered_at, outcome (by runtime with its answer, by control, or by not_known) and input_id where known. from is tagged by kind: member with agent_identity, peer with peer_id and display_name where known, no_peer (a person's message, a flow step, an event or the system's own), or not_known. senders is a plain list of the senders seen in the parts that were read, each with from and four counts, queued, waiting, running and delivered_kept, each a part holding an integer: observed with value, not_observed with cause, or hidden. No count is a bare number: a reader never reads a count that was not read as 0. senders is left out of the answer when none of queued, waiting and running was read; a reader never reads an absent list as an empty one. Clocks are RFC 3339 in UTC with milliseconds."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32001,
+                -32602,
+                -32004,
+                -32000
+              ],
+              "note": "meta/member_inbox answers a name the caller is not shown exactly as a name no member holds: -32001 (unknown identity, no data) for both, value for value apart from the name the request gave, which the answer spells as the request did (the one string, or the bare name beside member_mob_id). A member of a nested mob that is not loaded is answered the same, to every caller. -32602 for a missing identity, for one string that two members spell where the caller is answered for both (member_mob_id_required, #/mob_addressing/member_mob_id/refusals) and for a mob the gateway does not serve to the caller (#/mob_addressing/mob_id/refusal). -32000 when the read fails, and with data.kind stale_identity_runtime_binding for a runtime member id that is no longer its identity's registered one, as meta/member_status, outside this contract, answers it."
+            }
+          ],
+          "mob_scope": "one_mob",
+          "member_params": [
+            "identity"
+          ],
+          "member_mob_id": "#/mob_addressing/member_mob_id",
+          "mob_note": "With mob_id: for a mob whose identity plane is not attached yet the request is answered -32004 with no data, before the member is read; the caller may ask again."
         },
         "meta/schedule/list": {
           "policy_error_refs": [

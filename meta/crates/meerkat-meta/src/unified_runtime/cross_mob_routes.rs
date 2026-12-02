@@ -944,6 +944,36 @@ impl MobEntry {
         }
     }
 
+    /// The first-load read of the wake contacts this mob's gateway recorded
+    /// for its members' links to members of other gateways
+    /// ([`super::cross_mob::supply_recorded_wake_contacts`]), once per entry,
+    /// beside [`Self::restore_cross_mob_wake_routes`]. Nobody is built and
+    /// nothing is dialed: the contacts go into the mob's cache. A launch
+    /// that does not speak for the composition is handed none. A load whose
+    /// read of the store's link list failed handed nothing: the entry stays
+    /// unsupplied and the next call reads again.
+    pub(super) async fn supply_recorded_wake_contacts(
+        &self,
+        store: &Arc<dyn crate::runtime::PersistentMetadataStore>,
+    ) {
+        if !self.mob_runtime.speaks_for_composition() || self.actor_closed() {
+            return;
+        }
+        if self
+            .recorded_wake_contacts_supplied
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let read =
+            super::cross_mob::supply_recorded_wake_contacts(store, &self.mob_runtime.handle())
+                .await;
+        if !read {
+            self.recorded_wake_contacts_supplied
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// This mob's part goes: see [`close_part`].
     pub(super) fn close_cross_mob_links(&self) {
         if let Some(part) = self.cross_mob_routes.get() {
@@ -964,6 +994,15 @@ impl UnifiedRuntime {
     /// [`MobEntry::restore_cross_mob_wake_routes`].
     pub(super) async fn restore_cross_mob_wake_routes(&self) {
         self.default_mob().restore_cross_mob_wake_routes().await;
+    }
+
+    /// The default mob is handed the wake contacts this gateway recorded
+    /// for its members' links to other gateways: see
+    /// [`MobEntry::supply_recorded_wake_contacts`].
+    pub(super) async fn supply_recorded_wake_contacts(&self) {
+        self.default_mob()
+            .supply_recorded_wake_contacts(&self.persistent_metadata)
+            .await;
     }
 
     /// The default mob's part goes: see [`close_part`].

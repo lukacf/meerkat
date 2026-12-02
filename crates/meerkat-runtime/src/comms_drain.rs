@@ -878,6 +878,12 @@ pub fn spawn_comms_drain(
                             }
                         };
                         if candidate_class == PeerInputClass::ActionableMessage {
+                            // A plain message its sender marked as a brief is keyed
+                            // by that sender and the brief's topic, so the machine's
+                            // admission can let it take the place of the same
+                            // sender's earlier unread brief. What the message
+                            // attaches changes no key.
+                            crate::peer_brief::key_a_brief(&mut input, &message_marks);
                             // What the message attaches is shown to the
                             // receiving agent by this host, as host context
                             // before the message's own notice.

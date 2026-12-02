@@ -183,7 +183,8 @@ pub(super) async fn of_a_nested_member<'a>(
         )
         .await
     {
-        Ok(read) => Ok(MemberInbox::of(nested_mob, &read)),
+        Ok(read) => MemberInbox::of(nested_mob, &read)
+            .map_err(|refusal| NestedMemberUnread::Failed(refusal.to_owned())),
         Err(meerkat_mob::MobError::MemberNotFound(_)) => {
             Err(NestedMemberUnread::NoMember { spelled })
         }
@@ -321,18 +322,32 @@ fn unread_word(cause: MemberInboxUnread) -> &'static str {
     }
 }
 
+/// The refusal for a part of the mob's read whose state this build does not
+/// name. One text for every part, so that the refusal says nothing of which
+/// part it was.
+const UNNAMED_PART_STATE: &str = "a part of the read is in a state this build does not name";
+
 /// A part of the mob's read as a part of the answer: its three states kept.
-fn part<T, R>(read: &Observed<T, MemberInboxUnread>, value: impl FnOnce(&T) -> R) -> Part<R> {
-    match read {
+/// A part in a state this build does not name refuses the answer whole: it
+/// is never written as hidden or as not read in its place.
+fn part<T, R>(
+    read: &Observed<T, MemberInboxUnread>,
+    value: impl FnOnce(&T) -> R,
+) -> Result<Part<R>, &'static str> {
+    Ok(match read {
         Observed::Observed { value: read } => Observed::Observed { value: value(read) },
         Observed::NotObserved { cause } => Observed::NotObserved {
             cause: unread_word(*cause),
         },
         Observed::Hidden => Observed::Hidden,
-    }
+        _ => return Err(UNNAMED_PART_STATE),
+    })
 }
 
-fn rows<T, R>(read: &Observed<Vec<T>, MemberInboxUnread>, row: impl Fn(&T) -> R) -> Part<Vec<R>> {
+fn rows<T, R>(
+    read: &Observed<Vec<T>, MemberInboxUnread>,
+    row: impl Fn(&T) -> R,
+) -> Result<Part<Vec<R>>, &'static str> {
     part(read, |rows| rows.iter().map(row).collect())
 }
 
@@ -397,10 +412,12 @@ impl InputRow {
 }
 
 impl MemberInbox {
-    /// The answer for `read`, a read of a member of the mob `mob_id`.
-    pub(super) fn of(mob_id: &str, read: &MemberInboxRead) -> Self {
+    /// The answer for `read`, a read of a member of the mob `mob_id`, or
+    /// the refusal text when a part of the read is in a state this build
+    /// does not name.
+    pub(super) fn of(mob_id: &str, read: &MemberInboxRead) -> Result<Self, &'static str> {
         use meerkat_core::PeerIngressDeliveredOutcome as Outcome;
-        Self {
+        Ok(Self {
             mob_id: mob_id.to_string(),
             agent_identity: read.member.as_str().to_string(),
             completeness: match read.completeness {
@@ -414,9 +431,9 @@ impl MemberInbox {
                 kind: kind_word(row.kind),
                 interaction_id: row.interaction_id.map(|id| id.0.to_string()),
                 queued_at: row.enqueued_at.and_then(clock),
-            }),
-            waiting: rows(&read.waiting, InputRow::of),
-            running: rows(&read.running, InputRow::of),
+            })?,
+            waiting: rows(&read.waiting, InputRow::of)?,
+            running: rows(&read.running, InputRow::of)?,
             delivered: rows(&read.delivered, |row| DeliveredRow {
                 from: Sender::of(Some(&row.sender)),
                 kind: kind_word(row.kind),
@@ -429,8 +446,8 @@ impl MemberInbox {
                     _ => DeliveredOutcome::NotKnown,
                 },
                 input_id: row.runtime_input_id.as_ref().map(ToString::to_string),
-            }),
-            ended: rows(&read.ended_tail, InputRow::of),
+            })?,
+            ended: rows(&read.ended_tail, InputRow::of)?,
             // The senders are the ones seen in the parts that were read. With
             // none of the three read there is no list to give: it is left
             // out, never given empty.
@@ -440,15 +457,18 @@ impl MemberInbox {
             .then(|| {
                 read.senders
                     .iter()
-                    .map(|counts| SenderRow {
-                        from: Sender::of(Some(&counts.sender)),
-                        queued: part(&counts.arriving, |count| *count),
-                        waiting: part(&counts.waiting, |count| *count),
-                        running: part(&counts.running, |count| *count),
-                        delivered_kept: part(&counts.delivered_kept, |kept| *kept),
+                    .map(|counts| {
+                        Ok(SenderRow {
+                            from: Sender::of(Some(&counts.sender)),
+                            queued: part(&counts.arriving, |count| *count)?,
+                            waiting: part(&counts.waiting, |count| *count)?,
+                            running: part(&counts.running, |count| *count)?,
+                            delivered_kept: part(&counts.delivered_kept, |kept| *kept)?,
+                        })
                     })
-                    .collect()
-            }),
-        }
+                    .collect::<Result<Vec<_>, &'static str>>()
+            })
+            .transpose()?,
+        })
     }
 }

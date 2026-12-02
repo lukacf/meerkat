@@ -345,6 +345,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `member_instruction_blocked`: `Map<AgentIdentity, MemberInstructionBlock>`
 - `member_dispatch_admission_lineage`: `Map<AgentIdentity, AgentRuntimeId>`
 - `member_instruction_lineage`: `Map<AgentIdentity, AgentIdentity>`
+- `member_release_closing`: `Map<AgentIdentity, AgentRuntimeId>`
 
 ## Inputs
 - `RunFlow`(run_id: RunId, step_ids: Set<StepId>, ordered_steps: Seq<StepId>, step_status: Map<StepId, Option<StepRunStatus>>, output_recorded: Map<StepId, Bool>, step_condition_results: Map<StepId, Option<Bool>>, step_has_conditions: Map<StepId, Bool>, step_dependencies: Map<StepId, Seq<StepId>>, step_dependency_modes: Map<StepId, DependencyMode>, step_branches: Map<StepId, Option<BranchId>>, step_collection_policies: Map<StepId, CollectionPolicyKind>, step_quorum_thresholds: Map<StepId, u32>, step_target_counts: Map<StepId, u64>, step_target_success_counts: Map<StepId, u64>, step_target_terminal_failure_counts: Map<StepId, u64>, escalation_threshold: u64, max_step_retries: u32, max_active_nodes: u64, max_active_frames: u64, max_frame_depth: u64)
@@ -385,6 +386,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `Shutdown`
 - `ForceCancel`(agent_identity: AgentIdentity)
 - `ConcludeObjective`(member_id: AgentIdentity, objective_id: String, outcome: String)
+- `BeginMemberReleaseClose`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken)
+- `ResolveMemberReleaseClosed`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId)
+- `EndMemberReleaseClose`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId)
 
 ## Surface-only Inputs
 - `FlowStatus`
@@ -1126,6 +1130,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `candidate_composition_never_wakes`
 - `waking_has_an_open_attempt`
 - `attempt_and_epoch_follow_the_phase`
+- `release_closing_follows_the_phase`
 - `only_a_running_mob_wakes`
 - `rotation_intent_is_a_retiring_member`
 - `rotation_target_recorded_with_its_intent`
@@ -7309,6 +7314,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_binding_matches`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestKickoffQuiesce`
 - To: `Running`
 
@@ -7560,6 +7566,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_binding_matches`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestSessionIngressDetachForMobDestroy`, `RequestKickoffQuiesce`
 - To: `Running`
 
@@ -7601,6 +7608,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_binding_matches`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestSessionIngressDetachForMobDestroy`, `RequestKickoffQuiesce`
 - To: `Stopped`
 
@@ -13681,6 +13689,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_matches_releasing`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
   - `runtime_retire_routable`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestSessionIngressDetachForMobDestroy`, `MemberSessionBindingChanged`, `RequestKickoffQuiesce`
 - To: `Running`
@@ -13751,6 +13760,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_binding_matches`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
   - `runtime_retire_routable`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestKickoffQuiesce`
 - To: `Running`
@@ -13801,6 +13811,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_matches_releasing`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
   - `runtime_retire_routable`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestSessionIngressDetachForMobDestroy`, `MemberSessionBindingChanged`, `RequestKickoffQuiesce`
 - To: `Stopped`
@@ -13915,6 +13926,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_binding_matches`
   - `member_not_dormant`
   - `member_not_waking`
+  - `member_release_not_closing`
   - `runtime_retire_routable`
 - Emits: `AppendLifecycleJournal`, `RequestRuntimeRetire`, `RequestKickoffQuiesce`
 - To: `Stopped`
@@ -21341,6 +21353,108 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `PeerWakeAdmissionResolved`
 - To: `Running`
 
+### `BeginMemberReleaseCloseRunning`
+- From: `Running`
+- On: `BeginMemberReleaseClose`(agent_identity, agent_runtime_id, fence_token)
+- Guards:
+  - `identity_binding_matches`
+  - `fence_token_matches`
+  - `member_live`
+  - `member_release_not_closing`
+- To: `Running`
+
+### `BeginMemberReleaseCloseStopped`
+- From: `Stopped`
+- On: `BeginMemberReleaseClose`(agent_identity, agent_runtime_id, fence_token)
+- Guards:
+  - `identity_binding_matches`
+  - `fence_token_matches`
+  - `member_live`
+  - `member_release_not_closing`
+- To: `Stopped`
+
+### `BeginMemberReleaseCloseCompleted`
+- From: `Completed`
+- On: `BeginMemberReleaseClose`(agent_identity, agent_runtime_id, fence_token)
+- Guards:
+  - `identity_binding_matches`
+  - `fence_token_matches`
+  - `member_live`
+  - `member_release_not_closing`
+- To: `Completed`
+
+### `ResolveMemberReleaseClosedRunning`
+- From: `Running`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_marked`
+- Emits: `MemberMaterializationReleased`
+- To: `Running`
+
+### `ResolveMemberReleaseClosedStopped`
+- From: `Stopped`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_marked`
+- Emits: `MemberMaterializationReleased`
+- To: `Stopped`
+
+### `ResolveMemberReleaseClosedCompleted`
+- From: `Completed`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_marked`
+- Emits: `MemberMaterializationReleased`
+- To: `Completed`
+
+### `ResolveMemberReleaseClosedStaleRunning`
+- From: `Running`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_not_marked`
+- To: `Running`
+
+### `ResolveMemberReleaseClosedStaleStopped`
+- From: `Stopped`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_not_marked`
+- To: `Stopped`
+
+### `ResolveMemberReleaseClosedStaleCompleted`
+- From: `Completed`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_not_marked`
+- To: `Completed`
+
+### `ResolveMemberReleaseClosedStaleDestroyed`
+- From: `Destroyed`
+- On: `ResolveMemberReleaseClosed`(agent_identity, agent_runtime_id)
+- Guards:
+  - `release_closing_not_marked`
+- To: `Destroyed`
+
+### `EndMemberReleaseCloseRunning`
+- From: `Running`
+- On: `EndMemberReleaseClose`(agent_identity, agent_runtime_id)
+- To: `Running`
+
+### `EndMemberReleaseCloseStopped`
+- From: `Stopped`
+- On: `EndMemberReleaseClose`(agent_identity, agent_runtime_id)
+- To: `Stopped`
+
+### `EndMemberReleaseCloseCompleted`
+- From: `Completed`
+- On: `EndMemberReleaseClose`(agent_identity, agent_runtime_id)
+- To: `Completed`
+
+### `EndMemberReleaseCloseDestroyed`
+- From: `Destroyed`
+- On: `EndMemberReleaseClose`(agent_identity, agent_runtime_id)
+- To: `Destroyed`
+
 ## Coverage
 ### Code Anchors
 - `mob_handle_surface` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/handle.rs` — identity-first public MobMachine handle surface for ensure member, reconcile, and member command routing
@@ -21360,6 +21474,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `mob_identity_entry_respawn_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine refuses a fresh-life respawn of an identity entry's member in every phase an entry lives in, realized by the actor: the respawn routes on that verdict, respawning an entry's member on its own session, and the retire-then-spawn admission answers the refusal typed, emitting the respawn refused effect
 - `mob_rotation_target_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/dormant_seat.rs` — MobMachine rotation targets realized by the actor: a same-session successor starts its retirement archive-only on the member's kept binding with its rotation recorded in one step, and its terminal seats the next incarnation Dormant on the same session after the shell released the runtime and kept the session; a restart records a rotation again from its retirement's start row and re-drives it; the intent and its target are recorded together, and a same-session rotation keeps its binding
 - `mob_scoped_release_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine scoped member release realized by the actor: a release scoped to a member incarnation that is not the current one on its session is classified stale and releases nothing
+- `mob_member_release_close_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine member release close realized by the actor: the incarnation whose registration a release closes is marked as closing in the step that starts the close, no runtime retire is routed to it while the mark stands, and the close's commit reports its end, a closed registration making the member dormant whatever a release of that registration would be answered by then and a close that closed nothing ending the mark alone
 - `mob_flow_fault_topology_escalation_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/flow.rs` — MobMachine flow-step fault, topology-edge, and supervisor-escalation classifiers owned by the flow engine: classify step output fault retry or terminal malformed json into a step fault disposition; evaluate topology edge rule allow deny or default into a policy decision verdict; and escalate to supervisor target found with a real supervisor identity or no eligible target, emitting the step output fault classified, topology edge verdict resolved, supervisor escalation requested, and supervisor escalation failed effects
 
 ### Scenarios

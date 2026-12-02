@@ -33,6 +33,8 @@ agent's turn calls workgraph tools. A light workbench panel is secondary.
   auto-preloads for opted-in profiles. 15 tool names:
   `workgraph_create|get|list|ready|snapshot|events|claim|release|update|
   policy_escalate|block|close|link|add_evidence|attention_reassign`.
+  Added 2026-12-01: `workgraph_wait`, listed only while a schedule host
+  serves the store's waits (the count above is this note's own, as written).
 - Attention overlays: `MobBuilder::with_workgraph_service(Option<WorkGraphService>)`
   (`meerkat-mob/src/runtime/builder.rs:1952`) → provisioner injects
   `inject_workgraph_attention_turn_overlay` BEFORE `apply_runtime_turn`

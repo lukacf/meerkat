@@ -3186,13 +3186,13 @@ async fn sqlite_an_update_overtaken_by_a_rename_is_a_conflict() -> TestResult {
     .await
 }
 
-/// A resume records its caller as the sender at the revision it read, and
-/// only then resumes. Here another writer commits a change of the schedule
-/// between the schedule service's read and its commit of that first write,
-/// before every commit that write makes of the schedule (counted, as for an
-/// update: [`others_commits_before_the_conflict`]): the door answers the
-/// conflict, the schedule stays paused and nothing of the resume is
-/// written.
+/// A resume records its caller as the sender and resumes the schedule in
+/// one write, at the revision it read. Here another writer commits a change
+/// of the schedule between the schedule service's read and its commit of
+/// that write, before every commit the write makes of the schedule
+/// (counted, as for an update: [`others_commits_before_the_conflict`]): the
+/// door answers the conflict, the schedule stays paused and nothing of the
+/// resume is written.
 async fn a_resume_another_writer_overtook_is_a_conflict(
     mob_id: &str,
     inner: Arc<dyn ScheduleStore>,
@@ -3240,7 +3240,7 @@ async fn a_resume_another_writer_overtook_is_a_conflict(
     assert_eq!(
         overtaking.others_commits(),
         others_commits_before_the_conflict(meanwhile),
-        "the other writer overtook every commit the resume's first write made of the schedule: \
+        "the other writer overtook every commit the resume's write made of the schedule: \
          four for a rename (the service applies the write again), one for a new revision \
          ({meanwhile:?})"
     );
@@ -3344,14 +3344,17 @@ async fn an_overtaken_update_whose_read_again_fails_answers_that_reads_error() -
     Ok(())
 }
 
-/// The writes of the door that name no revision of the schedule: the
-/// schedule service applies each to the schedule as it is.
+/// The writes of the door the schedule service applies again to the schedule
+/// as another writer left it, shown here with a writer that renames it: a
+/// pause and a delete, which name no revision, and a resume, whose one
+/// write names the revision the resume read and is applied again after a
+/// change that made no new revision.
 #[derive(Clone, Copy, Debug)]
 enum AsItIs {
     Pause,
     Delete,
-    /// The write of a resume that resumes the schedule, after the one that
-    /// records the sender at the revision the resume read.
+    /// A resume by the schedule's sender: one write, which records the
+    /// sender again and resumes the schedule.
     Resume,
 }
 
@@ -3373,8 +3376,7 @@ struct OvertakenAsItIs {
 /// Call `operation` through the door for a schedule of a firing host, while
 /// another writer renames the schedule between the schedule service's read
 /// and its commit of the operation: once, or before every commit of it. A
-/// resume is called for a paused schedule, and its first write, which
-/// records the sender, is not overtaken.
+/// resume is called for a paused schedule.
 async fn overtaken_as_it_is(
     mob_id: &str,
     inner: &Arc<dyn ScheduleStore>,
@@ -3386,9 +3388,9 @@ async fn overtaken_as_it_is(
     let schedule_id = create_as(&fixture, Caller::human(ERIN)).await?;
     let id = ScheduleId::parse(&schedule_id)?;
     let params = json!({ "identity": "alpha", "schedule_id": schedule_id });
-    let (method, first_writes) = match operation {
-        AsItIs::Pause => ("meta/schedule/pause", 0),
-        AsItIs::Delete => ("meta/schedule/delete", 0),
+    let method = match operation {
+        AsItIs::Pause => "meta/schedule/pause",
+        AsItIs::Delete => "meta/schedule/delete",
         AsItIs::Resume => {
             let paused = call(
                 &fixture,
@@ -3398,7 +3400,7 @@ async fn overtaken_as_it_is(
             )
             .await;
             assert_eq!(paused["result"]["phase"], json!("paused"), "{paused:#?}");
-            ("meta/schedule/resume", 1)
+            "meta/schedule/resume"
         }
     };
     let before = held_in(inner, &id).await;
@@ -3406,7 +3408,7 @@ async fn overtaken_as_it_is(
         &id,
         Meanwhile::Renamed,
         Overtakes {
-            after: first_writes,
+            after: 0,
             every: at_every_attempt,
         },
     );
@@ -3420,10 +3422,10 @@ async fn overtaken_as_it_is(
     })
 }
 
-/// A pause, a delete and the write of a resume that resumes name no
-/// revision, and the schedule service applies each again when the store
-/// refuses its commit as overtaken by another writer. Here another writer
-/// renames the schedule between the service's read and its commit, once.
+/// A pause, a delete and a resume are applied again by the schedule service
+/// when the store refuses the commit as overtaken by another writer that
+/// made no new revision. Here another writer renames the schedule between
+/// the service's read and its commit, once.
 /// The door answers the operation, made on the schedule that writer left:
 /// the store keeps the rename, and the answer of a pause and of a resume
 /// names it (a delete's answer carries no name).
@@ -3532,8 +3534,7 @@ async fn sqlite_a_delete_overtaken_once_deletes_what_the_other_writer_left() -> 
 }
 
 #[tokio::test]
-async fn memory_a_resume_overtaken_once_at_its_second_write_resumes_what_the_other_writer_left()
--> TestResult {
+async fn memory_a_resume_overtaken_once_resumes_what_the_other_writer_left() -> TestResult {
     let (store, _dir) = memory_store();
     an_operation_overtaken_once_acts_on_what_the_other_writer_left(
         "console-schedules-overtaken-resume-5",
@@ -3544,8 +3545,7 @@ async fn memory_a_resume_overtaken_once_at_its_second_write_resumes_what_the_oth
 }
 
 #[tokio::test]
-async fn sqlite_a_resume_overtaken_once_at_its_second_write_resumes_what_the_other_writer_left()
--> TestResult {
+async fn sqlite_a_resume_overtaken_once_resumes_what_the_other_writer_left() -> TestResult {
     let (store, _dir) = sqlite_store();
     an_operation_overtaken_once_acts_on_what_the_other_writer_left(
         "console-schedules-overtaken-resume-6",
@@ -3555,14 +3555,13 @@ async fn sqlite_a_resume_overtaken_once_at_its_second_write_resumes_what_the_oth
     .await
 }
 
-/// The schedule service applies a pause, a delete and the write of a resume
-/// that resumes a bounded number of times. Here another writer renames the
-/// schedule before every commit of the operation. The door answers what it
-/// answers today for the store's refusal of the last one, its internal
-/// error, and nothing of the overtaken write is written: the store holds
-/// what the other writer left last. A resume's first write, which records
-/// the sender and is not overtaken here, was committed before; the row
-/// judges only that the schedule is still paused.
+/// The schedule service applies a pause and a delete a bounded number of
+/// times. Here another writer renames the schedule before every commit of
+/// the operation. The door answers what it answers today for the store's
+/// refusal of the last one, its internal error, and nothing of the
+/// overtaken write is written: the store holds what the other writer left
+/// last. A resume so overtaken answers the revision conflict, as an update
+/// does (`a_resume_another_writer_overtook_is_a_conflict`).
 async fn an_operation_overtaken_at_every_attempt_answers_the_refusal(
     mob_id: &str,
     inner: Arc<dyn ScheduleStore>,
@@ -3650,26 +3649,149 @@ async fn sqlite_a_delete_overtaken_at_every_attempt_answers_the_stores_refusal()
     .await
 }
 
+/// What a resume may change of a console schedule, as the store holds it:
+/// who it sends as, its phase and its revision.
+async fn sender_phase_and_revision(
+    fixture: &Fixture,
+    inner: &Arc<dyn ScheduleStore>,
+    schedule_id: &str,
+) -> Result<(Option<String>, meerkat::SchedulePhase, u64), Box<dyn std::error::Error + Send + Sync>>
+{
+    let sender = stored_send(fixture, schedule_id)
+        .await?
+        .sender
+        .principal()
+        .map(str::to_string);
+    let (schedule, _occurrences) = held_in(inner, &ScheduleId::parse(schedule_id)?).await;
+    Ok((sender, schedule.phase, schedule.revision.0))
+}
+
+/// A resume is whole: it records its caller as the sender and resumes the
+/// schedule, or it does neither. Here another caller resumes a paused
+/// schedule and takes its sender over, while another writer is armed to
+/// rename the schedule before the commits `overtakes` names. A resume that
+/// answers an error has left the sender, the phase and the revision as they
+/// were; one that answers a result has made its caller the sender and the
+/// schedule active. The other writer's commits are counted
+/// (`others_commits_expected`): a resume is one write, so a writer armed to
+/// let the schedule's next commit pass and to overtake every later one
+/// never commits (when a resume made a second write, that writer overtook
+/// it and the sender stood without the resume), and a writer armed for
+/// every commit overtakes each of the schedule service's attempts.
+async fn a_takeover_resume_is_whole(
+    mob_id: &str,
+    inner: Arc<dyn ScheduleStore>,
+    overtakes: Overtakes,
+    others_commits_expected: usize,
+) -> TestResult {
+    let overtaking = OvertakingStore::over(Arc::clone(&inner));
+    let fixture = overtaken_fixture(mob_id, &overtaking).await?;
+    let schedule_id = create_as(&fixture, Caller::human(ERIN)).await?;
+    let id = ScheduleId::parse(&schedule_id)?;
+    let paused = call(
+        &fixture,
+        Caller::human(ERIN),
+        "meta/schedule/pause",
+        json!({ "identity": "alpha", "schedule_id": schedule_id }),
+    )
+    .await;
+    assert_eq!(paused["result"]["phase"], json!("paused"), "{paused:#?}");
+    let before = sender_phase_and_revision(&fixture, &inner, &schedule_id).await?;
+    assert_eq!(
+        (before.0.as_deref(), before.1),
+        (Some(ERIN), meerkat::SchedulePhase::Paused),
+        "before the resume the schedule is paused and sends as its creator"
+    );
+    overtaking.arm_for(&id, Meanwhile::Renamed, overtakes);
+    let answer = call(
+        &fixture,
+        Caller::human(FRANK),
+        "meta/schedule/resume",
+        json!({
+            "identity": "alpha",
+            "schedule_id": schedule_id,
+            "take_over_sender": true,
+        }),
+    )
+    .await;
+    let after = sender_phase_and_revision(&fixture, &inner, &schedule_id).await?;
+    let others_commits = overtaking.others_commits();
+    if answer["error"].is_null() {
+        assert_eq!(answer["result"]["phase"], json!("active"), "{answer:#?}");
+        assert_eq!(
+            (after.0.as_deref(), after.1),
+            (Some(FRANK), meerkat::SchedulePhase::Active),
+            "a resume that answers a result made its caller the sender and resumed the schedule \
+             (the other writer committed {others_commits} times): {answer:#?}"
+        );
+    } else {
+        assert_eq!(
+            after, before,
+            "a resume that answers an error wrote nothing: the sender, the phase and the \
+             revision are as before the call (the other writer committed {others_commits} \
+             times): {answer:#?}"
+        );
+    }
+    assert_eq!(
+        others_commits, others_commits_expected,
+        "the other writer's commits of the schedule during the resume: {answer:#?}"
+    );
+    fixture.stop().await;
+    Ok(())
+}
+
+/// The other writer lets the schedule's next commit pass and overtakes
+/// every later one the resume makes. A resume makes one, so this writer
+/// commits nothing.
+const EVERY_COMMIT_AFTER_THE_FIRST: Overtakes = Overtakes {
+    after: 1,
+    every: true,
+};
+
 #[tokio::test]
-async fn memory_a_resume_overtaken_at_every_attempt_of_its_second_write_answers_the_stores_refusal()
--> TestResult {
+async fn memory_a_takeover_resume_overtaken_after_its_first_commit_is_whole() -> TestResult {
     let (store, _dir) = memory_store();
-    an_operation_overtaken_at_every_attempt_answers_the_refusal(
-        "console-schedules-overtaken-resume-7",
+    a_takeover_resume_is_whole(
+        "console-schedules-overtaken-resume-9",
         store,
-        AsItIs::Resume,
+        EVERY_COMMIT_AFTER_THE_FIRST,
+        0,
     )
     .await
 }
 
 #[tokio::test]
-async fn sqlite_a_resume_overtaken_at_every_attempt_of_its_second_write_answers_the_stores_refusal()
--> TestResult {
+async fn sqlite_a_takeover_resume_overtaken_after_its_first_commit_is_whole() -> TestResult {
     let (store, _dir) = sqlite_store();
-    an_operation_overtaken_at_every_attempt_answers_the_refusal(
-        "console-schedules-overtaken-resume-8",
+    a_takeover_resume_is_whole(
+        "console-schedules-overtaken-resume-10",
         store,
-        AsItIs::Resume,
+        EVERY_COMMIT_AFTER_THE_FIRST,
+        0,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn memory_a_takeover_resume_overtaken_at_every_commit_is_whole() -> TestResult {
+    let (store, _dir) = memory_store();
+    a_takeover_resume_is_whole(
+        "console-schedules-overtaken-resume-11",
+        store,
+        Overtakes::EVERY_COMMIT,
+        AS_IT_IS_ATTEMPTS,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_a_takeover_resume_overtaken_at_every_commit_is_whole() -> TestResult {
+    let (store, _dir) = sqlite_store();
+    a_takeover_resume_is_whole(
+        "console-schedules-overtaken-resume-12",
+        store,
+        Overtakes::EVERY_COMMIT,
+        AS_IT_IS_ATTEMPTS,
     )
     .await
 }
@@ -4036,12 +4158,14 @@ async fn refused_resume_takeover_writes_nothing() -> TestResult {
     Ok(())
 }
 
-/// A resume answers the schedule as Core resumed it: when another change
-/// replaced the sender and the message between the resume's own write and
-/// the resume, the answer names that sender and message and the revision
-/// the schedule is at, never the resume's earlier view of it.
+/// A resume another caller revised under is a conflict and resumes nothing.
+/// The resume records its sender and resumes the schedule in one write, at
+/// the revision it read: when another caller replaced the message after
+/// that read and before the write, the resume is refused, and the schedule
+/// is as that caller left it, still paused, with that caller's sender and
+/// message and at that caller's revision.
 #[tokio::test]
-async fn resume_answers_the_schedule_as_it_resumed() -> TestResult {
+async fn a_resume_another_caller_revised_under_is_a_conflict_and_resumes_nothing() -> TestResult {
     let fixture = fixture(
         "console-schedules-resume-answer",
         Some(ScheduleFiringHostBinding::external_driver()),
@@ -4063,7 +4187,7 @@ async fn resume_answers_the_schedule_as_it_resumed() -> TestResult {
         .console_schedules()
         .attached()
         .ok_or("the schedules are attached")?
-        .hold_resumes(hold.clone());
+        .hold_writes(hold.clone());
     let resume = call(
         &fixture,
         Caller::human(FRANK),
@@ -4079,7 +4203,7 @@ async fn resume_answers_the_schedule_as_it_resumed() -> TestResult {
         tokio::time::timeout(Duration::from_secs(30), hold.reached())
             .await
             .map_err(|_| "the resume reached its hold")?;
-        let taken_back = call(
+        let revised = call(
             &fixture,
             Caller::human(ERIN),
             "meta/schedule/update",
@@ -4087,32 +4211,74 @@ async fn resume_answers_the_schedule_as_it_resumed() -> TestResult {
                 "identity": "alpha",
                 "schedule_id": schedule_id,
                 "content": "Changed meanwhile.",
-                "take_over_sender": true,
             }),
         )
         .await;
         hold.release();
-        Ok::<Value, Box<dyn std::error::Error + Send + Sync>>(taken_back)
+        Ok::<Value, Box<dyn std::error::Error + Send + Sync>>(revised)
     };
-    let (resumed, taken_back) = tokio::join!(resume, meanwhile);
-    let taken_back = taken_back?;
-    assert!(taken_back["error"].is_null(), "{taken_back:#?}");
-    assert!(resumed["error"].is_null(), "{resumed:#?}");
-    assert_eq!(resumed["result"]["phase"], json!("active"), "{resumed:#?}");
-    assert_eq!(
-        resumed["result"]["sender"],
-        json!(ERIN),
-        "the answer names who the schedule sends as: {resumed:#?}"
+    let (resumed, revised) = tokio::join!(resume, meanwhile);
+    let revised = revised?;
+    assert!(revised["error"].is_null(), "{revised:#?}");
+    let left = revised["result"]["revision"].clone();
+    assert_ne!(
+        left,
+        json!(seen),
+        "the other caller's change is a new revision"
     );
     assert_eq!(
-        resumed["result"]["content"],
+        error_of(&resumed),
+        (json!(-32009), json!("schedule_revision_conflict")),
+        "{resumed:#?}"
+    );
+    assert_eq!(
+        resumed["error"]["data"]["expected_revision"],
+        json!(seen),
+        "{resumed:#?}"
+    );
+    assert_eq!(
+        resumed["error"]["data"]["actual_revision"], left,
+        "{resumed:#?}"
+    );
+    let stored = fixture
+        .service
+        .get(&ScheduleId::parse(&schedule_id)?)
+        .await?;
+    assert_eq!(
+        stored.phase,
+        meerkat::SchedulePhase::Paused,
+        "the refused resume resumed nothing"
+    );
+    assert_eq!(
+        json!(stored.revision.0),
+        left,
+        "the refused resume wrote nothing"
+    );
+    let kept = stored_send(&fixture, &schedule_id).await?;
+    assert_eq!(kept.sender.principal(), Some(ERIN));
+    assert!(kept.sender_history.is_empty(), "{kept:#?}");
+    assert_eq!(kept.content, "Changed meanwhile.", "{kept:#?}");
+    // Read again and resumed from the revision the other caller left, the
+    // resume goes through.
+    let again = call(
+        &fixture,
+        Caller::human(FRANK),
+        "meta/schedule/resume",
+        json!({
+            "identity": "alpha",
+            "schedule_id": schedule_id,
+            "expected_revision": left,
+            "take_over_sender": true,
+        }),
+    )
+    .await;
+    assert!(again["error"].is_null(), "{again:#?}");
+    assert_eq!(again["result"]["phase"], json!("active"), "{again:#?}");
+    assert_eq!(again["result"]["sender"], json!(FRANK), "{again:#?}");
+    assert_eq!(
+        again["result"]["content"],
         json!("Changed meanwhile."),
-        "{resumed:#?}"
-    );
-    assert_eq!(
-        resumed["result"]["revision"],
-        json!(revision_of(&fixture, &schedule_id).await?),
-        "{resumed:#?}"
+        "{again:#?}"
     );
     fixture.stop().await;
     Ok(())

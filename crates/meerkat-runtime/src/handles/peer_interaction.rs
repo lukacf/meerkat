@@ -499,10 +499,10 @@ impl PeerInteractionHandle for RuntimePeerInteractionHandle {
         // (`dsl_peer_id`). A value that does not parse back is a broken
         // invariant: nothing is answered to a peer that cannot be named.
         match meerkat_core::comms::PeerId::parse(&owed.0) {
-            Ok(addressee) => Some(meerkat_core::OwedPeerEndAnswer {
+            Ok(addressee) => Some(meerkat_core::OwedPeerEndAnswer::new(
                 addressee,
-                outcome: outcome.into(),
-            }),
+                outcome.into(),
+            )),
             Err(error) => {
                 tracing::error!(
                     corr_id = %corr_id,

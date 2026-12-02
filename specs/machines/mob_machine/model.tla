@@ -28461,6 +28461,13 @@ RecoverIdentityLifeResetsDestroyed(resets) ==
     /\ UnchangedFrame_da14c09e6d6e9cc0
 
 
+ResolvePeerWakeAdmissionRunning(agent_identity, signer_peer_id) ==
+    /\ phase = "Running"
+    /\ phase' = "Running"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_bab7e3b427182a46
+
+
 BeginMemberReleaseCloseRunning(agent_identity, agent_runtime_id, fence_token) ==
     /\ phase = "Running"
     /\ ((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) = Some(agent_runtime_id))
@@ -30649,6 +30656,7 @@ Next ==
     \/ (phase = "Stopped") /\ \E resets \in 0..2 : RecoverIdentityLifeResetsStopped(resets)
     \/ (phase = "Completed") /\ \E resets \in 0..2 : RecoverIdentityLifeResetsCompleted(resets)
     \/ (phase = "Destroyed") /\ \E resets \in 0..2 : RecoverIdentityLifeResetsDestroyed(resets)
+    \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E signer_peer_id \in PeerIdValues : ResolvePeerWakeAdmissionRunning(agent_identity, signer_peer_id)
     \/ (phase = "Running") /\ \E agent_identity \in AgentIdentityValues : \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : BeginMemberReleaseCloseRunning(agent_identity, agent_runtime_id, fence_token)
     \/ (phase = "Stopped") /\ \E agent_identity \in AgentIdentityValues : \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : BeginMemberReleaseCloseStopped(agent_identity, agent_runtime_id, fence_token)
     \/ (phase = "Completed") /\ \E agent_identity \in AgentIdentityValues : \E agent_runtime_id \in AgentRuntimeIdValues : \E fence_token \in FenceTokenValues : BeginMemberReleaseCloseCompleted(agent_identity, agent_runtime_id, fence_token)

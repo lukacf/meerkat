@@ -59409,6 +59409,26 @@ control_mob_RecoverIdentityLifeResetsDestroyed(arg_resets) ==
        /\ model_step_count' = model_step_count + 1
 
 
+control_mob_ResolvePeerWakeAdmissionRunning(arg_agent_identity, arg_signer_peer_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "control_mob"
+       /\ packet.variant = "ResolvePeerWakeAdmission"
+       /\ packet.payload.agent_identity = arg_agent_identity
+       /\ packet.payload.signer_peer_id = arg_signer_peer_id
+       /\ ~HigherPriorityReady("control_mob_authority")
+       /\ control_mob_phase = "Running"
+       /\ control_mob_phase' = "Running"
+       /\ UnchangedFrame_b49ba19a62b60eea
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "control_mob", variant |-> "PeerWakeAdmissionResolved", payload |-> [agent_identity |-> packet.payload.agent_identity, linked |-> (\E edge \in control_mob_external_peer_edges : ((control_mob__mob_machine_external_peer_edge_local(edge) = packet.payload.agent_identity) /\ (control_mob__mob_machine_external_peer_edge_peer_id(edge) = packet.payload.signer_peer_id))), signer_peer_id |-> packet.payload.signer_peer_id], effect_id |-> (model_step_count + 1), source_transition |-> "ResolvePeerWakeAdmissionRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "control_mob", transition |-> "ResolvePeerWakeAdmissionRunning", actor |-> "control_mob_authority", step |-> (model_step_count + 1), from_phase |-> control_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
 control_mob_BeginMemberReleaseCloseRunning(arg_agent_identity, arg_agent_runtime_id, arg_fence_token) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "control_mob"
@@ -117626,6 +117646,26 @@ layer_mob_RecoverIdentityLifeResetsDestroyed(arg_resets) ==
        /\ model_step_count' = model_step_count + 1
 
 
+layer_mob_ResolvePeerWakeAdmissionRunning(arg_agent_identity, arg_signer_peer_id) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "layer_mob"
+       /\ packet.variant = "ResolvePeerWakeAdmission"
+       /\ packet.payload.agent_identity = arg_agent_identity
+       /\ packet.payload.signer_peer_id = arg_signer_peer_id
+       /\ ~HigherPriorityReady("layer_mob_authority")
+       /\ layer_mob_phase = "Running"
+       /\ layer_mob_phase' = "Running"
+       /\ UnchangedFrame_74c363b86de5d630
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "layer_mob", variant |-> "PeerWakeAdmissionResolved", payload |-> [agent_identity |-> packet.payload.agent_identity, linked |-> (\E edge \in layer_mob_external_peer_edges : ((layer_mob__mob_machine_external_peer_edge_local(edge) = packet.payload.agent_identity) /\ (layer_mob__mob_machine_external_peer_edge_peer_id(edge) = packet.payload.signer_peer_id))), signer_peer_id |-> packet.payload.signer_peer_id], effect_id |-> (model_step_count + 1), source_transition |-> "ResolvePeerWakeAdmissionRunning"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "layer_mob", transition |-> "ResolvePeerWakeAdmissionRunning", actor |-> "layer_mob_authority", step |-> (model_step_count + 1), from_phase |-> layer_mob_phase, to_phase |-> "Running"]}
+       /\ UnchangedFrame_392beb16b2281db2
+       /\ model_step_count' = model_step_count + 1
+
+
 layer_mob_BeginMemberReleaseCloseRunning(arg_agent_identity, arg_agent_runtime_id, arg_fence_token) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "layer_mob"
@@ -120518,6 +120558,7 @@ EntryPacketAdmissible_control_mob(packet) ==
     \/ /\ (packet.variant = "RecoverIdentityLifeResets") /\ (control_mob_phase = "Stopped") /\ ((control_mob_identity_generation_highwater_sealed = FALSE))
     \/ /\ (packet.variant = "RecoverIdentityLifeResets") /\ (control_mob_phase = "Completed") /\ ((control_mob_identity_generation_highwater_sealed = FALSE))
     \/ /\ (packet.variant = "RecoverIdentityLifeResets") /\ (control_mob_phase = "Destroyed") /\ ((control_mob_identity_generation_highwater_sealed = FALSE))
+    \/ /\ (packet.variant = "ResolvePeerWakeAdmission") /\ (control_mob_phase = "Running")
     \/ /\ (packet.variant = "BeginMemberReleaseClose") /\ (control_mob_phase = "Running") /\ (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.agent_runtime_id))) /\ (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.fence_token))) /\ (((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some("Live"))) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_member_release_closing) = FALSE))
     \/ /\ (packet.variant = "BeginMemberReleaseClose") /\ (control_mob_phase = "Stopped") /\ (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.agent_runtime_id))) /\ (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.fence_token))) /\ (((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some("Live"))) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_member_release_closing) = FALSE))
     \/ /\ (packet.variant = "BeginMemberReleaseClose") /\ (control_mob_phase = "Completed") /\ (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_to_runtime THEN control_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.agent_runtime_id))) /\ (((IF (packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_identity_runtime_fence_tokens THEN control_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.fence_token))) /\ (((IF (packet.payload.agent_identity \in DOMAIN control_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN control_mob_member_materialization THEN control_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some("Live"))) /\ (((packet.payload.agent_identity \in DOMAIN control_mob_member_release_closing) = FALSE))
@@ -122983,6 +123024,7 @@ EntryPacketAdmissible_layer_mob(packet) ==
     \/ /\ (packet.variant = "RecoverIdentityLifeResets") /\ (layer_mob_phase = "Stopped") /\ ((layer_mob_identity_generation_highwater_sealed = FALSE))
     \/ /\ (packet.variant = "RecoverIdentityLifeResets") /\ (layer_mob_phase = "Completed") /\ ((layer_mob_identity_generation_highwater_sealed = FALSE))
     \/ /\ (packet.variant = "RecoverIdentityLifeResets") /\ (layer_mob_phase = "Destroyed") /\ ((layer_mob_identity_generation_highwater_sealed = FALSE))
+    \/ /\ (packet.variant = "ResolvePeerWakeAdmission") /\ (layer_mob_phase = "Running")
     \/ /\ (packet.variant = "BeginMemberReleaseClose") /\ (layer_mob_phase = "Running") /\ (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.agent_runtime_id))) /\ (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.fence_token))) /\ (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some("Live"))) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_member_release_closing) = FALSE))
     \/ /\ (packet.variant = "BeginMemberReleaseClose") /\ (layer_mob_phase = "Stopped") /\ (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.agent_runtime_id))) /\ (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.fence_token))) /\ (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some("Live"))) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_member_release_closing) = FALSE))
     \/ /\ (packet.variant = "BeginMemberReleaseClose") /\ (layer_mob_phase = "Completed") /\ (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_to_runtime THEN layer_mob_identity_to_runtime[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.agent_runtime_id))) /\ (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_identity_runtime_fence_tokens THEN layer_mob_identity_runtime_fence_tokens[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some(packet.payload.fence_token))) /\ (((IF (packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization) THEN Some((IF packet.payload.agent_identity \in DOMAIN layer_mob_member_materialization THEN layer_mob_member_materialization[packet.payload.agent_identity] ELSE "None")) ELSE None) = Some("Live"))) /\ (((packet.payload.agent_identity \in DOMAIN layer_mob_member_release_closing) = FALSE))
@@ -125109,6 +125151,7 @@ CoreNext ==
     \/ \E arg_resets \in 0..2 : control_mob_RecoverIdentityLifeResetsStopped(arg_resets)
     \/ \E arg_resets \in 0..2 : control_mob_RecoverIdentityLifeResetsCompleted(arg_resets)
     \/ \E arg_resets \in 0..2 : control_mob_RecoverIdentityLifeResetsDestroyed(arg_resets)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_signer_peer_id \in PeerIdValues : control_mob_ResolvePeerWakeAdmissionRunning(arg_agent_identity, arg_signer_peer_id)
     \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : control_mob_BeginMemberReleaseCloseRunning(arg_agent_identity, arg_agent_runtime_id, arg_fence_token)
     \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : control_mob_BeginMemberReleaseCloseStopped(arg_agent_identity, arg_agent_runtime_id, arg_fence_token)
     \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : control_mob_BeginMemberReleaseCloseCompleted(arg_agent_identity, arg_agent_runtime_id, arg_fence_token)
@@ -127165,6 +127208,7 @@ CoreNext ==
     \/ \E arg_resets \in 0..2 : layer_mob_RecoverIdentityLifeResetsStopped(arg_resets)
     \/ \E arg_resets \in 0..2 : layer_mob_RecoverIdentityLifeResetsCompleted(arg_resets)
     \/ \E arg_resets \in 0..2 : layer_mob_RecoverIdentityLifeResetsDestroyed(arg_resets)
+    \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_signer_peer_id \in PeerIdValues : layer_mob_ResolvePeerWakeAdmissionRunning(arg_agent_identity, arg_signer_peer_id)
     \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : layer_mob_BeginMemberReleaseCloseRunning(arg_agent_identity, arg_agent_runtime_id, arg_fence_token)
     \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : layer_mob_BeginMemberReleaseCloseStopped(arg_agent_identity, arg_agent_runtime_id, arg_fence_token)
     \/ \E arg_agent_identity \in AgentIdentityValues : \E arg_agent_runtime_id \in AgentRuntimeIdValues : \E arg_fence_token \in FenceTokenValues : layer_mob_BeginMemberReleaseCloseCompleted(arg_agent_identity, arg_agent_runtime_id, arg_fence_token)

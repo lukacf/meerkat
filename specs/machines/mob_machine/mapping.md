@@ -6169,6 +6169,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RecoverIdentityLifeResetsDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ResolvePeerWakeAdmissionRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `BeginMemberReleaseCloseRunning`
   - anchors: `mob_member_release_close_authority`
   - scenarios: (unclaimed)
@@ -6829,6 +6832,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ExternalPeerReciprocalTrustRemovalRequested`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `PeerWakeAdmissionResolved`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 

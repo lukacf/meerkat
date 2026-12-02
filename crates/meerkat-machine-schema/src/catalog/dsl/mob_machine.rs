@@ -2474,12 +2474,19 @@ macro_rules! mob_catalog_machine_dsl {
             // follow this list's order, so a new input goes at the end and
             // no published variant's implicit discriminant moves.
             AuthorizeExternalPeerReciprocalTrustRemoval { key: ExternalPeerKey, agent_identity: AgentIdentity },
+            // A sender in another process asked the mob to make a member
+            // ready for an envelope (a peer wake ask): signer_peer_id is the
+            // id of the ask's verified signing key, never a value read from
+            // the ask's text. Read-only: the verdict says whether the mob
+            // holds an external peer edge of this member for that signer.
+            // Declared last, as every input since 0.9.17.
+            ResolvePeerWakeAdmission { agent_identity: AgentIdentity, signer_peer_id: PeerId },
             // A member's release closes its registration: the incarnation
             // agent_runtime_id of agent_identity, Live and current, is marked
             // as closing in the actor step that starts the close. A member
             // already marked is refused: one close of a member's
-            // registration runs at a time. Declared last, as the list's
-            // order requires.
+            // registration runs at a time. Declared after every input
+            // 0.9.19 published, as the list's order requires.
             BeginMemberReleaseClose { agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken },
             // The close of a member's release closed that incarnation's
             // registration: the member is Dormant, whatever a release of
@@ -3239,6 +3246,12 @@ macro_rules! mob_catalog_machine_dsl {
             // effect goes at the end and no published variant's implicit
             // discriminant moves.
             ExternalPeerReciprocalTrustRemovalRequested { key: ExternalPeerKey, edge: ExternalPeerEdge, peer_id: PeerId, epoch: u64 },
+            // The verdict on a peer wake ask (`ResolvePeerWakeAdmission`):
+            // linked is true only when an external peer edge of the member
+            // names the signer. A linked ask is then woken through
+            // `WakeMember` with cause PeerDelivery, whose own verdict stands.
+            // Declared last, as every effect since 0.9.17.
+            PeerWakeAdmissionResolved { agent_identity: AgentIdentity, signer_peer_id: PeerId, linked: bool },
         }
 
         // One total, pure classifier over desired authority, lease ownership,
@@ -5156,6 +5169,9 @@ macro_rules! mob_catalog_machine_dsl {
         // that asked, which asks the host, builds with or without the
         // admission, or refuses.
         disposition MemberDispatchAdmissionResolved => local seam SurfaceResultAlignment,
+        // A peer wake ask's verdict answers the responder that asked, which
+        // wakes the member or stays silent.
+        disposition PeerWakeAdmissionResolved => local seam SurfaceResultAlignment,
 
         // =====================================================================
         // Invariants
@@ -38992,6 +39008,25 @@ macro_rules! mob_catalog_machine_dsl {
                 self.identity_life_resets = resets;
             }
             to Running
+        }
+
+        // A peer wake ask: whether the mob holds an external peer edge of
+        // the member for the ask's verified signer. Read-only, and one arm:
+        // the verdict is the emitted fact. A mob that is not running wakes
+        // nobody, so the ask has no arm in any other phase and is refused
+        // there by the machine.
+        transition ResolvePeerWakeAdmission {
+            per_phase [Running]
+            on input ResolvePeerWakeAdmission { agent_identity, signer_peer_id }
+            update {}
+            to Running
+            emit PeerWakeAdmissionResolved {
+                agent_identity: agent_identity,
+                signer_peer_id: signer_peer_id,
+                linked: exists(edge in self.external_peer_edges,
+                    mob_machine_external_peer_edge_local(edge) == agent_identity
+                    && mob_machine_external_peer_edge_peer_id(edge) == signer_peer_id)
+            }
         }
 
         // A member's release closes its registration: the actor marks the

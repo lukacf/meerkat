@@ -12898,6 +12898,11 @@ pub mod inputs {
         pub agent_identity: AgentIdentity,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolvePeerWakeAdmission {
+        pub agent_identity: AgentIdentity,
+        pub signer_peer_id: PeerId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct BeginMemberReleaseClose {
         pub agent_identity: AgentIdentity,
         pub agent_runtime_id: AgentRuntimeId,
@@ -13187,6 +13192,7 @@ pub enum Input {
     AuthorizeExternalPeerReciprocalTrustRemoval(
         inputs::AuthorizeExternalPeerReciprocalTrustRemoval,
     ),
+    ResolvePeerWakeAdmission(inputs::ResolvePeerWakeAdmission),
     BeginMemberReleaseClose(inputs::BeginMemberReleaseClose),
     ResolveMemberReleaseClosed(inputs::ResolveMemberReleaseClosed),
     EndMemberReleaseClose(inputs::EndMemberReleaseClose),
@@ -13542,6 +13548,7 @@ impl Input {
             Self::AuthorizeExternalPeerReciprocalTrustRemoval(_) => {
                 InputKind::AuthorizeExternalPeerReciprocalTrustRemoval
             }
+            Self::ResolvePeerWakeAdmission(_) => InputKind::ResolvePeerWakeAdmission,
             Self::BeginMemberReleaseClose(_) => InputKind::BeginMemberReleaseClose,
             Self::ResolveMemberReleaseClosed(_) => InputKind::ResolveMemberReleaseClosed,
             Self::EndMemberReleaseClose(_) => InputKind::EndMemberReleaseClose,
@@ -13810,6 +13817,7 @@ pub enum InputKind {
     RecordMemberDispatchAdmissionLineage,
     RecordMemberInstructionLineage,
     AuthorizeExternalPeerReciprocalTrustRemoval,
+    ResolvePeerWakeAdmission,
     BeginMemberReleaseClose,
     ResolveMemberReleaseClosed,
     EndMemberReleaseClose,
@@ -15939,6 +15947,12 @@ pub mod effects {
         pub peer_id: PeerId,
         pub epoch: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerWakeAdmissionResolved {
+        pub agent_identity: AgentIdentity,
+        pub signer_peer_id: PeerId,
+        pub linked: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -16155,6 +16169,7 @@ pub enum Effect {
     ExternalPeerReciprocalTrustRemovalRequested(
         effects::ExternalPeerReciprocalTrustRemovalRequested,
     ),
+    PeerWakeAdmissionResolved(effects::PeerWakeAdmissionResolved),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -16364,6 +16379,7 @@ pub enum EffectKind {
     DeclaredRosterSealRefused,
     MemberDispatchAdmissionResolved,
     ExternalPeerReciprocalTrustRemovalRequested,
+    PeerWakeAdmissionResolved,
 }
 
 pub mod command_capabilities {
@@ -18545,6 +18561,7 @@ pub enum TransitionId {
     RecordMemberInstructionLineageStopped,
     AuthorizeExternalPeerReciprocalTrustRemovalRunning,
     AuthorizeExternalPeerReciprocalTrustRemovalStopped,
+    ResolvePeerWakeAdmissionRunning,
     BeginMemberReleaseCloseRunning,
     BeginMemberReleaseCloseStopped,
     BeginMemberReleaseCloseCompleted,

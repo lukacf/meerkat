@@ -543,6 +543,17 @@ retries = 2
 filter = 'package(meerkat-meta) & test(converged_idle_gateway_consumes_near_zero_cpu)'
 threads-required = "num-cpus"
 
+# Meta's SDK productization row waits on no runtime: it builds and tests the
+# TypeScript SDK, makes a venv, installs the Python SDK and runs four scripts
+# against a gateway. Its time is measured nowhere yet, and the 300-second
+# kill of Meta's tests below could end it while it installs packages: thirty
+# one-minute periods (the TypeScript SDK's own job has twenty minutes for its
+# install and validate). It stands before Meta's general override because
+# nextest takes the first override that matches and sets the value.
+[[profile.default.overrides]]
+filter = 'package(meerkat-meta) & binary(sdk_productization)'
+slow-timeout = { period = "60s", terminate-after = 30 }
+
 # Meta's tests size their own waits against a 300-second kill (one-minute
 # periods, five of them); a shorter profile bound would replace their
 # self-describing failures with a timeout that names nothing.

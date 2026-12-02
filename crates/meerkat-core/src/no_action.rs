@@ -386,6 +386,52 @@ mod tests {
         assert_eq!(KnownNoActionReason::from_word("did_nothing"), None);
     }
 
+    /// `ALL` is typed by hand, and the tool's offer and the runtime's row
+    /// over every reason both read from it. This row walks the variants
+    /// from the first: the match has no wildcard arm, so inside this crate
+    /// a new variant does not compile until it is given its place in `ALL`
+    /// and the reason that follows it, and `ALL` must hold every walked
+    /// variant at its place and nothing else.
+    ///
+    /// The limit: the compiler asks for the new variant's arm, not for
+    /// another arm to name it as what follows. A variant that no arm names
+    /// is not walked, and this row does not see it missing from `ALL`.
+    #[test]
+    fn all_holds_every_variant_once_at_its_place() {
+        use super::KnownNoActionReason::{
+            AlreadyDone, NotAddressedToMe, NothingToDo, Superseded, WaitingOnAnother,
+        };
+        const fn place_and_next(
+            reason: KnownNoActionReason,
+        ) -> (usize, Option<KnownNoActionReason>) {
+            match reason {
+                NothingToDo => (0, Some(AlreadyDone)),
+                AlreadyDone => (1, Some(NotAddressedToMe)),
+                NotAddressedToMe => (2, Some(WaitingOnAnother)),
+                WaitingOnAnother => (3, Some(Superseded)),
+                Superseded => (4, None),
+            }
+        }
+        let mut walked = 0;
+        let mut at = Some(NothingToDo);
+        while let Some(reason) = at {
+            let (place, next) = place_and_next(reason);
+            assert_eq!(place, walked, "{reason} is walked at its place");
+            assert_eq!(
+                KnownNoActionReason::ALL.get(place),
+                Some(&reason),
+                "`ALL` holds {reason} at its place"
+            );
+            walked += 1;
+            at = next;
+        }
+        assert_eq!(
+            walked,
+            KnownNoActionReason::ALL.len(),
+            "`ALL` holds nothing but the variants"
+        );
+    }
+
     /// A word another build wrote is kept as it was written and written back
     /// the same: never a decode failure, never one of the known words.
     #[test]

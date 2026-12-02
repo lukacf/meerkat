@@ -2150,6 +2150,17 @@ impl meerkat_mob::MobSessionService for RpcMobSessionService {
             .await
     }
 
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        meerkat_mob::MobSessionService::archived_session_background_work_not_ended(
+            self.service.as_ref(),
+            session_id,
+        )
+        .await
+    }
+
     async fn load_retained_session_metadata(
         &self,
         session_id: &SessionId,

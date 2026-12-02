@@ -20,7 +20,10 @@
 //!
 //! Routes that keep their own way, each with a row here: a failure that
 //! requires the runtime's teardown (the executor stops and the tail stays
-//! for the next start), a cancellation (settled as cancelled), and an
+//! for the next start; when the executor's answer is that the session is
+//! unavailable, the run and its input are kept for that start as a graceful
+//! stop that requeues keeps them, and for an archived session the input
+//! ends as stopped), a cancellation (settled as cancelled), and an
 //! ordinary run (replayed). The session service answers a stop itself for a
 //! failure inside its own apply; no row here goes through it. These rows are
 //! about the failures that reach the runtime loop as ordinary apply
@@ -465,6 +468,12 @@ enum ResumedDispatchAnswer {
     /// The session is unavailable: a failure that requires the runtime's
     /// teardown.
     SessionUnavailable,
+    /// The session is archived: a failure that requires the runtime's
+    /// teardown, of a session that never runs again.
+    ArchivedSession,
+    /// The session's durable projection authority is unknown: a failure
+    /// that requires the runtime's teardown.
+    DurableProjectionAuthorityUnknown,
 }
 
 /// A refused reasoning effort level, the typed reason of a request refused
@@ -479,11 +488,22 @@ fn refused_reasoning_effort() -> meerkat_core::ReasoningEffortRefusal {
     .expect("a reasoning effort refusal")
 }
 
+/// A gate on [`AnsweringExecutor`]'s answer to a resumed dispatch: the
+/// executor signals `entered` when the dispatch reached it and answers only
+/// once `release` is signalled.
+#[derive(Clone)]
+struct ResumedDispatchHold {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
 /// Answers every dispatch stamped `ResumeRun` with `answer` before it runs
 /// anything, and completes any other run, so an input dispatched again as an
-/// ordinary run would be seen applied.
+/// ordinary run would be seen applied. With `hold`, the answer to a resumed
+/// dispatch waits for the hold's release.
 struct AnsweringExecutor {
     answer: ResumedDispatchAnswer,
+    hold: Option<ResumedDispatchHold>,
     dispatches: Arc<std::sync::Mutex<Vec<Dispatch>>>,
     stopped: Arc<Notify>,
     /// The reason of each stop the runtime asked of this executor.
@@ -506,6 +526,10 @@ impl CoreExecutor for AnsweringExecutor {
             .unwrap()
             .push((run_id.clone(), kind, inputs.clone()));
         if kind == Some(RuntimeExecutionKind::ResumeRun) {
+            if let Some(hold) = self.hold.as_ref() {
+                hold.entered.notify_one();
+                hold.release.notified().await;
+            }
             return Err(match self.answer {
                 ResumedDispatchAnswer::RefusedBeforeItRan => {
                     CoreExecutorError::apply_failed_primitive_rejected(
@@ -528,6 +552,16 @@ impl CoreExecutor for AnsweringExecutor {
                 ResumedDispatchAnswer::SessionUnavailable => {
                     CoreExecutorError::session_unavailable_requires_teardown(
                         "the session is unavailable to the resumed dispatch",
+                    )
+                }
+                ResumedDispatchAnswer::ArchivedSession => {
+                    CoreExecutorError::archived_session_requires_teardown(
+                        "the session of the resumed dispatch is archived",
+                    )
+                }
+                ResumedDispatchAnswer::DurableProjectionAuthorityUnknown => {
+                    CoreExecutorError::durable_projection_authority_unknown_requires_teardown(
+                        "the durable projection authority of the resumed dispatch is unknown",
                     )
                 }
             });
@@ -585,6 +619,22 @@ async fn restart_answering_the_resumed_dispatch(
         crashed_run,
         ..
     } = abandon_with_waiting_steers(&store, &[], true).await;
+    register_answering_the_resumed_dispatch(store, session_id, batch, crashed_run, answer, None)
+        .await
+}
+
+/// A fresh runtime registers `session_id` over `store`, whose tail of
+/// `crashed_run` stands, and its executor answers the resumed dispatch with
+/// `answer`, held by `hold` when one is given. A start of its own: a row
+/// calls it again over the same store for the session's next start.
+async fn register_answering_the_resumed_dispatch(
+    store: Arc<dyn crate::store::RuntimeStore>,
+    session_id: SessionId,
+    batch: InputId,
+    crashed_run: RunId,
+    answer: ResumedDispatchAnswer,
+    hold: Option<ResumedDispatchHold>,
+) -> AnsweredRestart {
     let kept_rows = standing_tail_rows(&store, &session_id).await;
     let machine = Arc::new(
         MeerkatMachine::persistent_without_blobs(Arc::clone(&store)).expect("persistent machine"),
@@ -601,6 +651,7 @@ async fn restart_answering_the_resumed_dispatch(
             session_id.clone(),
             Box::new(AnsweringExecutor {
                 answer,
+                hold,
                 dispatches: Arc::clone(&dispatches),
                 stopped: Arc::clone(&stopped),
                 stop_reasons: Arc::clone(&stop_reasons),
@@ -1095,17 +1146,137 @@ async fn an_input_of_another_run_beside_a_failed_resumed_run_keeps_the_tail_held
 // Routes that keep their own way
 // ---------------------------------------------------------------------------
 
-/// PIN, green before and after: a resumed dispatch that fails with a
-/// teardown-required failure (the session is unavailable) is not settled in
-/// the process. The executor is stopped, the run's input ends as stopped,
-/// nothing is dispatched again, and the tail still stands once that has
-/// committed, for the next start. The row reads that end state; it does not
-/// read how the teardown's route realized the run before its stop.
+/// What the store holds of an input that is kept bound to its run: its
+/// phase, the run it names, its terminal, and whether it carries a stop's
+/// requeue mark.
+type StoredBinding = (
+    InputLifecycleState,
+    Option<RunId>,
+    Option<crate::input_state::InputTerminalOutcome>,
+    bool,
+);
+
+/// The stored binding of `input_id`, read from the store itself.
+async fn stored_binding(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    session_id: &SessionId,
+    input_id: &InputId,
+) -> StoredBinding {
+    let stored = store
+        .load_input_state(&MeerkatMachine::logical_runtime_id(session_id), input_id)
+        .await
+        .expect("the input's stored row reads")
+        .expect("the input keeps a stored row");
+    (
+        stored.seed.phase,
+        stored.seed.last_run_id,
+        stored.seed.terminal_outcome,
+        stored.state.stop_requeue.is_some(),
+    )
+}
+
+/// Wait, bounded, until `machine` no longer holds a registration of the
+/// session. `false` when one still stands at the bound.
+async fn registration_ended(machine: &Arc<MeerkatMachine>, session_id: &SessionId) -> bool {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while machine.contains_session(session_id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// A resumed dispatch whose executor answers that the session is unavailable
+/// (a failure that requires the runtime's teardown) is kept for the next
+/// start, as a graceful stop that requeues keeps a run it interrupts. The
+/// executor is stopped and the registration ends; the run's input stays
+/// staged for its run, with the stop's requeue mark and no terminal; nothing
+/// is dispatched again by that registration; and the run's tail stands. The
+/// next start over the same store resumes the SAME run with its own input,
+/// and the input is consumed once.
+///
+/// RED without the cure, at the stored row: the teardown's stop ended the
+/// run's input as stopped, so the next start had no run to resume and closed
+/// the tail as an interrupted run.
 #[tokio::test]
-async fn a_resumed_dispatch_that_requires_teardown_is_not_dispatched_again() {
+async fn a_resumed_dispatch_answered_session_unavailable_is_kept_for_the_next_start() {
     let restart = restart_answering_the_resumed_dispatch(
         Arc::new(crate::store::InMemoryRuntimeStore::new()),
         ResumedDispatchAnswer::SessionUnavailable,
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(10), restart.stopped.notified())
+        .await
+        .expect("the teardown stops the executor");
+    assert!(
+        registration_ended(&restart.machine, &restart.session_id).await,
+        "the teardown ends the registration"
+    );
+    assert_eq!(
+        stored_binding(&restart.store, &restart.session_id, &restart.batch).await,
+        (
+            InputLifecycleState::Staged,
+            Some(restart.crashed_run.clone()),
+            None,
+            true,
+        ),
+        "the run's input stays staged for its run, marked by the stop, with no terminal"
+    );
+    assert_eq!(
+        restart.dispatches.lock().unwrap().clone(),
+        vec![(
+            restart.crashed_run.clone(),
+            Some(RuntimeExecutionKind::ResumeRun),
+            vec![restart.batch.clone()],
+        )],
+        "the resumed run is dispatched once, and its input is never dispatched as another run"
+    );
+    assert_eq!(
+        standing_tail_run(&restart.store, &restart.session_id).await,
+        Some(restart.crashed_run.clone()),
+        "the teardown leaves the run's tail in the store"
+    );
+
+    // The next start: a runtime whose executor serves the session. Its
+    // registration resumes the same run with its own input (`restart_over`
+    // asserts both).
+    let next = restart_over(
+        Arc::clone(&restart.store),
+        Abandoned {
+            session_id: restart.session_id.clone(),
+            batch: restart.batch.clone(),
+            crashed_run: restart.crashed_run.clone(),
+            waiting: Vec::new(),
+            run_resumes: true,
+        },
+    )
+    .await;
+    discard_the_stood_tail_of(&next.store, &next.rig.session_id).await;
+    next.rig.script.step(RunnerStep::Finish);
+    next.rig
+        .wait_for_phase(&next.batch, InputLifecycleState::Consumed)
+        .await;
+    assert_eq!(
+        kinds_and_inputs(&scripted_dispatches(&next.rig)),
+        vec![(
+            Some(RuntimeExecutionKind::ResumeRun),
+            vec![next.batch.clone()],
+        )],
+        "the next start dispatches the kept run once, as a resumed run, and nothing else"
+    );
+}
+
+/// CONTROL, green before and after: a resumed dispatch whose executor
+/// answers a teardown for another reason than an unavailable session keeps
+/// nothing. The teardown ends the run's input as stopped, as every teardown
+/// did; nothing is dispatched again, and the tail stands for the next
+/// recovery.
+async fn a_resumed_dispatch_whose_teardown_keeps_nothing(answer: ResumedDispatchAnswer) {
+    let restart = restart_answering_the_resumed_dispatch(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        answer,
     )
     .await;
 
@@ -1129,6 +1300,299 @@ async fn a_resumed_dispatch_that_requires_teardown_is_not_dispatched_again() {
     assert_eq!(
         standing_tail_run(&restart.store, &restart.session_id).await,
         Some(restart.crashed_run.clone()),
+        "the teardown leaves the run's tail in the store"
+    );
+}
+
+/// An archived session never runs again: its teardown keeps nothing.
+#[tokio::test]
+async fn a_resumed_dispatch_answered_archived_ends_its_input_as_stopped() {
+    a_resumed_dispatch_whose_teardown_keeps_nothing(ResumedDispatchAnswer::ArchivedSession).await;
+}
+
+/// A teardown for an unknown durable projection authority keeps nothing
+/// either: only the answer that the session is unavailable keeps a run.
+#[tokio::test]
+async fn a_resumed_dispatch_answered_projection_authority_unknown_ends_its_input_as_stopped() {
+    a_resumed_dispatch_whose_teardown_keeps_nothing(
+        ResumedDispatchAnswer::DurableProjectionAuthorityUnknown,
+    )
+    .await;
+}
+
+/// The stop's requeue mark that the stored row of `input_id` carries.
+async fn stored_mark(
+    store: &Arc<dyn crate::store::RuntimeStore>,
+    session_id: &SessionId,
+    input_id: &InputId,
+) -> crate::input_state::StopRequeueMark {
+    store
+        .load_input_state(&MeerkatMachine::logical_runtime_id(session_id), input_id)
+        .await
+        .expect("the input's stored row reads")
+        .expect("the input keeps a stored row")
+        .state
+        .stop_requeue
+        .expect("the kept input carries a stop's requeue mark")
+}
+
+/// A kept run is kept again by a second start that cannot serve it, and the
+/// stop's max age then bounds it. The first teardown stamps the run's input
+/// with the max age a graceful shutdown uses when its host names none. A
+/// second start whose executor gives the same answer dispatches the resumed
+/// run once and keeps it again, with a mark of its own: the age counts from
+/// the last stop. Once that mark is older than its max age, the next start
+/// ends the input as expired before anything is dispatched.
+#[tokio::test]
+async fn a_resumed_run_kept_twice_ends_as_expired_once_its_last_stop_is_older_than_the_max_age() {
+    let first = restart_answering_the_resumed_dispatch(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        ResumedDispatchAnswer::SessionUnavailable,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), first.stopped.notified())
+        .await
+        .expect("the first teardown stops the executor");
+    assert!(
+        registration_ended(&first.machine, &first.session_id).await,
+        "the first teardown ends the registration"
+    );
+    let first_mark = stored_mark(&first.store, &first.session_id, &first.batch).await;
+    assert_eq!(
+        u128::from(first_mark.max_age_ms),
+        crate::UnregisterQueuedInputs::DEFAULT_MAX_AGE.as_millis(),
+        "the teardown's stop carries a graceful shutdown's default max age"
+    );
+
+    let second = register_answering_the_resumed_dispatch(
+        Arc::clone(&first.store),
+        first.session_id.clone(),
+        first.batch.clone(),
+        first.crashed_run.clone(),
+        ResumedDispatchAnswer::SessionUnavailable,
+        None,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), second.stopped.notified())
+        .await
+        .expect("the second teardown stops the executor");
+    assert!(
+        registration_ended(&second.machine, &second.session_id).await,
+        "the second teardown ends the registration"
+    );
+    assert_eq!(
+        second.dispatches.lock().unwrap().clone(),
+        vec![(
+            second.crashed_run.clone(),
+            Some(RuntimeExecutionKind::ResumeRun),
+            vec![second.batch.clone()],
+        )],
+        "the second start dispatches the kept run once, as a resumed run"
+    );
+    assert_eq!(
+        stored_binding(&second.store, &second.session_id, &second.batch).await,
+        (
+            InputLifecycleState::Staged,
+            Some(second.crashed_run.clone()),
+            None,
+            true,
+        ),
+        "the run's input is kept again, staged for its run"
+    );
+    let second_mark = stored_mark(&second.store, &second.session_id, &second.batch).await;
+    assert!(
+        second_mark.stopped_at > first_mark.stopped_at,
+        "the second stop stamps its own mark: {second_mark:?} after {first_mark:?}"
+    );
+
+    // The last stop is now older than its max age.
+    let runtime_id = MeerkatMachine::logical_runtime_id(&second.session_id);
+    let mut row = second
+        .store
+        .load_input_state(&runtime_id, &second.batch)
+        .await
+        .expect("load the kept input's row")
+        .expect("the kept input's row is stored");
+    row.state.stop_requeue = Some(crate::input_state::StopRequeueMark {
+        stopped_at: chrono::Utc::now() - chrono::Duration::hours(1),
+        max_age_ms: second_mark.max_age_ms,
+    });
+    second
+        .store
+        .persist_input_state(
+            &runtime_id,
+            &crate::input_state::InputStatePersistenceRecord::from_machine_snapshot(row)
+                .expect("a staged row with an older mark"),
+        )
+        .await
+        .expect("stand the kept input's mark an hour back");
+
+    let third = register_answering_the_resumed_dispatch(
+        Arc::clone(&second.store),
+        second.session_id.clone(),
+        second.batch.clone(),
+        second.crashed_run.clone(),
+        ResumedDispatchAnswer::SessionUnavailable,
+        None,
+    )
+    .await;
+    assert_eq!(
+        settled_row(&third.store, &third.session_id, &third.batch).await,
+        (
+            InputLifecycleState::Abandoned,
+            Some(crate::input_state::InputTerminalOutcome::Abandoned {
+                reason: crate::input_state::InputAbandonReason::RequeueExpired,
+            }),
+        ),
+        "a start after the stop's max age ends the kept input as expired"
+    );
+    assert_eq!(
+        third.dispatches.lock().unwrap().clone(),
+        Vec::new(),
+        "the expired run is dispatched by no executor again"
+    );
+}
+
+/// A plain unregister that is already in progress keeps its own
+/// disposition. The resumed dispatch is held in the executor while a plain
+/// unregister of the registration begins; the executor then answers that
+/// the session is unavailable. The teardown joins the unregister that
+/// stops, the machine refuses to keep the run under it, and the run's input
+/// ends as stopped with that unregister, as before.
+#[tokio::test]
+async fn a_resumed_dispatch_answered_session_unavailable_under_a_plain_unregister_ends_as_stopped()
+{
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let Abandoned {
+        session_id,
+        batch,
+        crashed_run,
+        ..
+    } = abandon_with_waiting_steers(&store, &[], true).await;
+    let hold = ResumedDispatchHold {
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
+    let restart = register_answering_the_resumed_dispatch(
+        Arc::clone(&store),
+        session_id,
+        batch,
+        crashed_run,
+        ResumedDispatchAnswer::SessionUnavailable,
+        Some(hold.clone()),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), hold.entered.notified())
+        .await
+        .expect("the resumed dispatch reaches the executor");
+
+    let registration = restart
+        .machine
+        .current_session_registration_witness(&restart.session_id)
+        .await
+        .expect("the session is registered");
+    restart
+        .machine
+        .observe_unregister_session_registration_with_queued_inputs_if_current(
+            &registration,
+            crate::UnregisterQueuedInputs::Stop,
+        )
+        .await
+        .expect("the plain unregister begins");
+    hold.release.notify_one();
+
+    assert!(
+        registration_ended(&restart.machine, &restart.session_id).await,
+        "the unregister ends the registration"
+    );
+    assert_eq!(
+        settled_row(&restart.store, &restart.session_id, &restart.batch).await,
+        stopped_row(),
+        "the run's input ends with the unregister that stops"
+    );
+    assert_eq!(
+        restart.dispatches.lock().unwrap().clone(),
+        vec![(
+            restart.crashed_run.clone(),
+            Some(RuntimeExecutionKind::ResumeRun),
+            vec![restart.batch.clone()],
+        )],
+        "the resumed run is dispatched once, and its input is never dispatched as another run"
+    );
+}
+
+/// A resumed run that a durable steer joined after its last round commit is
+/// answered that the session is unavailable while that join is still
+/// published. The machine refuses to keep the run for the join, and the
+/// teardown's unregister, which requeues, already stands. The run's input
+/// then ends with the run, with the reason `resumed_run_failed`, and is not
+/// handed back to its lane: under a stop that keeps queued prompts, an input
+/// handed back would be kept without its run, and the next start would run
+/// it from its beginning over the rounds the run committed. Nothing is
+/// dispatched again, the executor is stopped, the registration ends, and the
+/// run's tail stands for the next start's recovery.
+///
+/// RED before, at the stored row: the input was handed back to its lane and
+/// the stop ended it as stopped. It reads stopped and not a kept prompt
+/// because the machine holds no prompt fact for an input a restart recovered
+/// as bound to a run, so the stop's keep of queued prompts does not apply to
+/// it.
+///
+/// What this row does not show: an input admitted in the registration that
+/// resumed its run (a run a store fence gap suspended), which holds every
+/// fact the stop's keep reads. The suspended-run rows of the peer input
+/// module hold that form at the machine's own steps
+/// (`a_prompt_of_a_failed_resumed_run_handed_back_under_a_requeueing_stop_is_kept_without_its_run`).
+#[tokio::test]
+async fn a_resumed_run_a_steer_joined_answered_session_unavailable_ends_its_input_with_the_run() {
+    let restarted = restart_with_waiting_steers(
+        Arc::new(crate::store::InMemoryRuntimeStore::new()),
+        &["admitted before the restart F"],
+        true,
+    )
+    .await;
+    let steer = restarted.waiting[0].clone();
+    let rig = &restarted.rig;
+    settle_live_boundary_work(rig).await;
+    rig.script
+        .step_and_wait(RunnerStep::BoundaryThenToolCalls)
+        .await;
+    rig.wait_for_applied_durable(1).await;
+    assert_eq!(
+        rig.script.applied_durable(),
+        vec![steer.clone()],
+        "the steer joined the resumed run at one boundary"
+    );
+    rig.script.step(RunnerStep::FailSessionUnavailable);
+
+    assert!(
+        registration_ended(&rig.adapter, &rig.session_id).await,
+        "the teardown ends the registration"
+    );
+    assert_eq!(
+        settled_row(&restarted.store, &rig.session_id, &restarted.batch).await,
+        ended_with_the_run_row(),
+        "the run's input ends with the run and is not handed back to its lane"
+    );
+    let whole = stored_binding(&restarted.store, &rig.session_id, &restarted.batch).await;
+    assert!(
+        whole.0 == InputLifecycleState::Abandoned && whole.2.is_some() && !whole.3,
+        "the whole stored row: ended, with its terminal and no stop's mark, so nothing of the \
+         run is kept queued for the next start: {whole:?}"
+    );
+    assert_eq!(
+        rig.script.primitives(),
+        vec![vec![restarted.batch.clone()]],
+        "the resumed run is dispatched once, and its input is never dispatched as another run"
+    );
+    assert!(
+        rig_executor_stopped(rig).await,
+        "the teardown stops the executor"
+    );
+    assert_eq!(
+        standing_tail_run(&restarted.store, &rig.session_id).await,
+        Some(restarted.crashed_run.clone()),
         "the teardown leaves the run's tail in the store"
     );
 }
@@ -1284,6 +1748,7 @@ async fn the_next_start_after_the_close_finds_nothing_to_close(
         session_id.clone(),
         Box::new(AnsweringExecutor {
             answer: ResumedDispatchAnswer::RefusedBeforeItRan,
+            hold: None,
             dispatches: Arc::clone(&dispatches),
             stopped: Arc::new(Notify::new()),
             stop_reasons: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1460,6 +1925,7 @@ async fn a_restart_at_the_settlement_boundary_closes_the_run_once(
         session_id.clone(),
         Box::new(AnsweringExecutor {
             answer: ResumedDispatchAnswer::RefusedBeforeItRan,
+            hold: None,
             dispatches: Arc::clone(&dispatches),
             stopped: Arc::new(Notify::new()),
             stop_reasons: Arc::new(std::sync::Mutex::new(Vec::new())),

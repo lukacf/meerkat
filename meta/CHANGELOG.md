@@ -323,14 +323,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     a customizer always did. It lasts only while the entry is not `active`.
 
   No field, state name or wire shape changes. Shown by tests: over a real
-  Core mob, a created agent whose preparation its host settles reads
-  `active` with no further pass and no message to it; on the runtime with
-  a Core double, the seat Core owed, the pass that crosses a seat, and the
-  cases that must not raise (a member Core holds Broken, a seat from before
-  the pass, a pending pass, a pass that failed before its reads, a head or
-  an entry that does not read, another journal). Not shown by a test: a
-  seat of a member with no session of its own, and a `warming` entry at a
-  seat. No gateway and no SDK was run.
+  Core mob, a created agent whose preparation its host settles, and one
+  whose first message did not start and whose owed seat Core makes later,
+  each read `active` with no further pass and no use of the agent by its
+  host; on the runtime with a Core double, the seat Core owed, a seat of a
+  member with no session of its own, the pass that crosses a seat, a seat
+  beside a running materialization (the entry stays `warming`, and reads
+  `active` when that materialization then ends refused for a cause that
+  clears on its own), and the cases that must not raise (a member Core
+  holds Broken, a seat from before the pass, a pending pass, a pass that
+  failed before its reads, a head or an entry that does not read, another
+  journal). No gateway and no SDK was run.
 - Identity calls (`meta/identity/*`, and an agent's identity tools) no
   longer treat the members of a mob the host loaded a moment ago as private
   to a person until the host has read who they are private to. The host

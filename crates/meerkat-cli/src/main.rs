@@ -20196,6 +20196,17 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
         .await
     }
 
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<Vec<String>>, meerkat_core::service::SessionError> {
+        <meerkat::PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::archived_session_background_work_not_ended(
+            &self.inner,
+            session_id,
+        )
+        .await
+    }
+
     async fn load_revivable_retired_session(
         &self,
         session_id: &SessionId,

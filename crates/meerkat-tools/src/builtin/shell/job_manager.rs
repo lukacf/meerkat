@@ -1201,13 +1201,23 @@ impl JobManager {
                 Ok(hydrated) => hydrated.status,
                 Err(error) => terminal_projection_status(terminal_result, error.to_string()),
             };
-            project_legacy_operation(
-                &*self.ops_registry,
-                &operation_id,
-                &status,
-                StarterJobEndApplier::RecoveryPass,
-            )
-            .map_err(shell_ops_error)?;
+            // The stored end was read into a status with the admission lock
+            // let go, and another party may have applied the same end
+            // meanwhile: the job's own worker, a shell cancel, the queue's
+            // pass, a pass of the session's other manager. The operation is
+            // therefore read again here, after the last thing this pass
+            // awaits for the job, and the end is applied only to an
+            // operation that is not over.
+            {
+                let _admission = self.admission_lock.lock().await;
+                apply_end_unless_over(
+                    &*self.ops_registry,
+                    &operation_id,
+                    &status,
+                    StarterJobEndApplier::RecoveryPass,
+                )
+                .map_err(shell_ops_error)?;
+            }
             durable
                 .delivery_projector
                 .acknowledge_applied(public_job_id.as_ref())
@@ -2828,8 +2838,11 @@ impl JobManager {
             .map_err(|error| shell_io(format!("job delivery failed: {error}")))?;
         let operation_id = self.register_operation_within(job_id, None)?;
         // No attempt ran this job, so no attempt observed its end: it is
-        // applied as a recovery pass applies an end it finds in the store.
-        project_legacy_operation(
+        // applied as a recovery pass applies an end it finds in the store,
+        // and like that pass only to an operation that is not over (the
+        // session's other manager has a lock of its own and may have
+        // applied the end while this pass delivered it).
+        apply_end_unless_over(
             &*self.ops_registry,
             &operation_id,
             status,
@@ -3463,42 +3476,28 @@ impl JobManager {
             // The job is over and runs nothing: its operation is registered
             // without a capacity check, so a job that waited because the
             // session was full can be cancelled.
-            let operation_id = {
-                let _admission = self.admission_lock.lock().await;
-                self.register_operation_within(job_id, None)?
-            };
-            // The queue's pass may have closed this job first: the write of
-            // this cancel is what wakes it, and it closes a waiting job it
-            // finds ended in the store (`waiting_jobs_pass`), under the
-            // admission lock this cancel has just been through. The job's
-            // operation is then over and its end applied, by the same rule
-            // (an end no attempt observed wakes nobody). Nothing is applied
-            // a second time: only the delivery is acknowledged, as the
-            // recovery pass does for an operation it finds ended.
-            if self
-                .ops_registry
-                .snapshot(&operation_id)
-                .map_err(shell_ops_error)?
-                .is_some_and(|snapshot| snapshot.terminal)
+            //
+            // Another party may have applied this end already. The write of
+            // this cancel is what wakes the queue's pass, which closes a
+            // waiting job it finds ended in the store (`waiting_jobs_pass`),
+            // and a recovery pass of the session finds the ended job too.
+            // Whoever applies it, the rule is the same (an end no attempt
+            // observed wakes nobody). So the registration, the read of the
+            // operation and the apply are made under the admission lock,
+            // with nothing awaited between them, and an operation that is
+            // over is left as it is: only the delivery is acknowledged, as
+            // the recovery pass does for an operation it finds ended.
             {
-                durable
-                    .delivery_projector
-                    .acknowledge_applied(job_id.as_ref())
-                    .await
-                    .map_err(|error| {
-                        shell_io(format!(
-                            "runtime delivery acknowledgement failed for {job_id}: {error}"
-                        ))
-                    })?;
-                return Ok(CancelJobDisposition::Cancelled);
+                let _admission = self.admission_lock.lock().await;
+                let operation_id = self.register_operation_within(job_id, None)?;
+                apply_end_unless_over(
+                    &*self.ops_registry,
+                    &operation_id,
+                    &JobStatus::Cancelled { duration_secs: 0.0 },
+                    StarterJobEndApplier::CancelEntry,
+                )
+                .map_err(shell_ops_error)?;
             }
-            project_legacy_operation(
-                &*self.ops_registry,
-                &operation_id,
-                &JobStatus::Cancelled { duration_secs: 0.0 },
-                StarterJobEndApplier::CancelEntry,
-            )
-            .map_err(shell_ops_error)?;
             durable
                 .delivery_projector
                 .acknowledge_applied(job_id.as_ref())
@@ -4980,6 +4979,60 @@ fn project_legacy_operation(
             registry.cancel_operation(operation_id, Some("cancelled by caller".into()))
         }
         JobStatus::Queued | JobStatus::Running { .. } => Ok(()),
+    }
+}
+
+/// Whether the registry holds `operation_id` as over.
+fn operation_is_over(
+    registry: &dyn OpsLifecycleRegistry,
+    operation_id: &OperationId,
+) -> Result<bool, OpsLifecycleError> {
+    Ok(registry
+        .snapshot(operation_id)?
+        .is_some_and(|snapshot| snapshot.terminal))
+}
+
+/// Apply a job's end to its operation unless the operation is over, and say
+/// whether this call applied it.
+///
+/// One stored end can be found by several parties: the job's own worker, a
+/// shell cancel of a job that never ran, the queue's pass, and a recovery
+/// pass of each manager of the session. The registry takes one end for an
+/// operation and refuses a second. So the operation is read first, and an
+/// operation that is over is left as it is. The parties do not all share a
+/// lock (the worker holds none, and each manager of a session has its own),
+/// so one of them can still end the operation between that read and the
+/// apply: see [`over_after_refusal`].
+fn apply_end_unless_over(
+    registry: &dyn OpsLifecycleRegistry,
+    operation_id: &OperationId,
+    status: &JobStatus,
+    applied_by: StarterJobEndApplier,
+) -> Result<bool, OpsLifecycleError> {
+    if operation_is_over(registry, operation_id)? {
+        return Ok(false);
+    }
+    match project_legacy_operation(registry, operation_id, status, applied_by) {
+        Ok(()) => Ok(true),
+        Err(refusal) => over_after_refusal(registry, operation_id, refusal).map(|()| false),
+    }
+}
+
+/// What a refused apply of a job's end means. The operation is read again:
+/// one that reads over was ended by another party after this one read it,
+/// which is the state this party was about to make, and is no error. One
+/// that does not read over was refused for another reason, and the refusal
+/// stands. The registry's typed state decides; the refusal's text is not
+/// read.
+fn over_after_refusal(
+    registry: &dyn OpsLifecycleRegistry,
+    operation_id: &OperationId,
+    refusal: OpsLifecycleError,
+) -> Result<(), OpsLifecycleError> {
+    if operation_is_over(registry, operation_id)? {
+        Ok(())
+    } else {
+        Err(refusal)
     }
 }
 
@@ -11178,6 +11231,84 @@ mod durable_tests {
                 .expect("read again")
                 .is_empty(),
             "once its end is recorded the job is named no more"
+        );
+    }
+
+    /// A job's end that the registry refuses, for an operation that then
+    /// reads over, is no error: another party ended the operation after this
+    /// one read it. A refusal for an operation that does not read over
+    /// stands. And a party that reads the operation first applies nothing to
+    /// one that is over.
+    #[test]
+    fn a_refused_end_of_an_operation_that_reads_over_is_no_error() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let ended = OperationId::new();
+        registry
+            .register_operation_with_admission_limit(
+                OperationSpec {
+                    id: ended.clone(),
+                    kind: OperationKind::BackgroundToolOp,
+                    owner_session_id: SessionId::new(),
+                    display_name: "shell background job of this row".to_string(),
+                    source_label: JOB_OPERATION_SOURCE.to_string(),
+                    operation_source: None,
+                    child_session_id: None,
+                    expect_peer_channel: false,
+                },
+                None,
+            )
+            .expect("register the operation");
+        registry
+            .provisioning_succeeded(&ended)
+            .expect("start the operation");
+        let cancelled = JobStatus::Cancelled { duration_secs: 0.0 };
+
+        // The first party applies the end.
+        assert!(
+            apply_end_unless_over(
+                &registry,
+                &ended,
+                &cancelled,
+                StarterJobEndApplier::CancelEntry
+            )
+            .expect("the first apply"),
+            "the first party applied the end"
+        );
+        // A party that read the operation before that end applies it too:
+        // the registry takes one end for an operation.
+        let refusal = project_legacy_operation(
+            &registry,
+            &ended,
+            &cancelled,
+            StarterJobEndApplier::RecoveryPass,
+        )
+        .expect_err("the registry refuses a second end");
+        over_after_refusal(&registry, &ended, refusal)
+            .expect("the operation reads over, so the refusal is no error");
+        // A party that reads first applies nothing.
+        assert!(
+            !apply_end_unless_over(
+                &registry,
+                &ended,
+                &cancelled,
+                StarterJobEndApplier::RecoveryPass
+            )
+            .expect("the later apply"),
+            "nothing is applied to an operation that is over"
+        );
+
+        // A refusal for an operation that is not over stands.
+        let unknown = OperationId::new();
+        let refusal = project_legacy_operation(
+            &registry,
+            &unknown,
+            &cancelled,
+            StarterJobEndApplier::RecoveryPass,
+        )
+        .expect_err("an operation the registry does not hold is refused");
+        assert!(
+            over_after_refusal(&registry, &unknown, refusal).is_err(),
+            "a refusal for an operation that does not read over stands"
         );
     }
 }

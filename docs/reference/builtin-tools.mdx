@@ -93,6 +93,8 @@ may apply explicit presets of their own.
 | `workgraph_add_evidence` | WorkGraph | No | `work_graph` | Add evidence |
 | `workgraph_attention_reassign` | WorkGraph | No | `work_graph` | Reassign a WorkGraph attention binding |
 | `workgraph_policy_escalate` | WorkGraph | No | `work_graph` | Monotonically tighten a WorkGraph completion policy |
+| `workgraph_wait` | WorkGraph | Conditional | `work_graph` + a schedule host that serves the store's waits | Wait for an item to close, until a deadline; listed only while such a host runs |
+| `workgraph_wait_status` | WorkGraph | Conditional | `work_graph` + a store that keeps waits a host can serve | Read how the caller's waits and their wakes stand; listed with or without a host running |
 
 ## Enabling and disabling tools
 
@@ -1104,6 +1106,8 @@ attention controls.
 | `workgraph_add_evidence` | Add an evidence reference |
 | `workgraph_attention_reassign` | Reassign an attention binding with a current authority projection |
 | `workgraph_policy_escalate` | Monotonically tighten an item's completion policy |
+| `workgraph_wait` | Wait for an item to close, until a deadline; offered only while a schedule host serves the store's waits (see [below](#workgraph_wait-wait-for-an-item-with-a-deadline)) |
+| `workgraph_wait_status` | Read how the caller's own waits and their wakes stand (see [below](#workgraph_wait_status-how-waits-and-their-wakes-stand)) |
 
 For operating guidance, load the `workgraph-workflow` companion skill when it
 is available. For the data model and host observability surfaces, see
@@ -1135,6 +1139,169 @@ own tool call and the whole items from a host's direct call through the MCP
 server. `workgraph_snapshot` answers whole items as before. See
 [Summary rows](/reference/workgraph-reference#summary-rows).
 </Accordion>
+
+### `workgraph_wait`: wait for an item with a deadline
+
+`workgraph_wait` records that the caller wants to be told when a work item
+closes, and until when it is willing to wait. It answers at once and never
+blocks the turn. When the item closes first, the waiter is woken once. When
+`deadline_at` passes first, the waiter is woken once and, if an owner holds
+the item then, that owner is woken once too.
+
+The tool is listed only while a schedule host serves the waits of the
+WorkGraph store behind the tools: such a host lends the store the timer that
+fires deadlines. Where no host does, the tool is absent from the tool list.
+A call that reaches it anyway (a list read before the host stopped) opens
+nothing: an agent's tool surface answers that the tool is not currently
+callable, and the raw handler answers `capability_unavailable`. Four schedule
+hosts serve the waits of their WorkGraph store: those of `rkat-rpc`,
+`rkat-rest` and `rkat-mcp`, and the one an `rkat` run with the mob tools
+starts. Of `rkat`'s commands only such a run hosts waits, and its host ends
+with the run; `rkat mob host` does not. A host that would refuse to fire
+a schedule its own schedule service creates lends no timer, so the tool is
+absent there too: `rkat-rpc` over a stock-governed realm is such a host,
+and a call that names the tool there is answered as above, with no wait
+stored and no schedule created. A caller of the public MCP server
+cannot open a wait: `workgraph_wait` is not on the server's tool list, and a
+call that names it is answered as an unknown tool.
+
+| Argument | Type | Required | Meaning |
+|----------|------|----------|---------|
+| `id` | string | yes | The work item to wait for |
+| `until` | `"closed"` | yes | The condition: the item reaches a terminal status |
+| `deadline_at` | RFC 3339 timestamp | yes | When the wait gives up; must be after the store's current time |
+| `realm_id`, `namespace` | string | no | As for the other WorkGraph tools |
+
+The waiter is not an argument for an agent. The tools an agent is given bind
+it to the caller: the calling session, or the calling mob member, recorded by
+the member's owner key and not by a session id, so a member whose session is
+replaced is still the waiter. A call that names `waiter` is refused as
+invalid arguments. Only a host that calls the raw tool definition, outside
+any session, passes `waiter` itself.
+
+The result is a receipt:
+
+```json
+{
+  "wait": {
+    "wait_id": "wait_0193a1c4-5d2e-7000-8000-000000000001",
+    "realm_id": "ops",
+    "namespace": "default",
+    "item_id": "work_prepare_visit_reminder",
+    "waiter": { "kind": "session", "session_id": "01936f8a-7b2c-7000-8000-000000000001" },
+    "until": "closed",
+    "deadline_at": "2026-12-02T09:00:00Z",
+    "status": { "state": "waiting" },
+    "created_at": "2026-12-01T09:00:00Z",
+    "machine_state": { "lifecycle_phase": "waiting", "revision": 1 }
+  },
+  "timer_schedule_id": "0193a1c4-5d2f-7000-8000-000000000002",
+  "waiter_wake": "delivered",
+  "delivered_recipient_kinds": ["session", "mob_agent_owner"]
+}
+```
+
+`machine_state` is shown shortened; the
+[WorkGraph reference](/reference/workgraph-reference#waits) lists the wait's
+fields. `timer_schedule_id` is the schedule that fires the deadline, visible
+in the caller's schedule list as `workgraph wait <wait id>`.
+`waiter_wake` is `delivered` when the arming host delivers a wake to this
+kind of waiter and `owed_only` when it does not (the wake is then recorded
+and stays owed until a host that can reach the waiter serves the store).
+`delivered_recipient_kinds` lists the kinds of recipient the arming host
+wakes: `session`, `mob_agent_owner`, `other_owner`.
+
+| Error code | When |
+|------------|------|
+| `invalid_arguments` | An argument does not parse; `deadline_at` is not after the store's current time; an agent's call names `waiter` |
+| `not_found` | The scope holds no such item |
+| `invalid_transition` | The item is already closed: there is nothing to wait for |
+| `capability_unavailable` | No host arms wait deadlines for this store (the raw handler's answer; an agent's tool surface answers that the tool is not currently callable), or the host did not arm this one; no wait was opened |
+| `store_error` | The store could not record the wait |
+
+Pausing or deleting the timer schedule does not cancel the wait, and there
+is no cancel: a wait ends when its item closes or its deadline is observed.
+What the woken turn receives, how a wake ends and the stated limits are in
+the [WorkGraph reference](/reference/workgraph-reference#waits).
+
+**Source:** `crates/meerkat-workgraph/src/tools.rs` (the tool and its
+schema), `crates/meerkat-workgraph/src/current_session.rs` (the bound
+waiter)
+
+### `workgraph_wait_status`: how waits and their wakes stand
+
+`workgraph_wait_status` reads the caller's own waits: which still wait, which
+ended, and whether the wake a wait owes has been delivered. A wait that ended
+owes its waiter a wake (and, on a timeout, the owner the item had then), and a
+host delivers it; until then the wake reads as `owed`. The tool opens nothing
+and fires nothing.
+
+The tool is listed wherever the WorkGraph store behind the tools keeps waits
+a host can serve, with or without a host running: it is there while
+`workgraph_wait` is absent. A caller of the public MCP server cannot call it:
+it is not on the server's tool list, and a call that names it is answered as
+an unknown tool.
+
+| Argument | Type | Required | Meaning |
+|----------|------|----------|---------|
+| `wait_id` | string | no | Read this one wait. A wait that ended and owes nothing is read only this way |
+| `id` | string | no | Only the waits on this work item |
+| `owed_only` | boolean | no | Only the waits that owe a wake (default `false`) |
+| `limit` | integer | no | At most this many waits (default 50, at most 200) |
+| `realm_id`, `namespace` | string | no | As for the other WorkGraph tools |
+
+An agent does not name the waiter: the session adapter binds it to the
+calling session, or to the calling mob member's owner key, removes `waiter`
+from the schema the agent sees and refuses a call that names one. The raw
+handler (an embedder's own call) takes `waiter` as a required argument, as
+the raw `workgraph_wait` does.
+
+With no `wait_id` the answer lists, newest first, the caller's waits that are
+still waiting and the caller's waits that owe a wake. A wait of another
+waiter is never listed, and asked for by its id it is answered exactly as a
+wait that does not exist.
+
+```json
+{
+  "waits": [
+    {
+      "wait_id": "wait_01936f8b-...",
+      "item_id": "work_prepare_visit_reminder",
+      "until": "closed",
+      "deadline_at": "2026-12-02T09:00:00Z",
+      "created_at": "2026-12-01T09:00:00Z",
+      "state": "timed_out",
+      "ended_at": "2026-12-02T09:00:00Z",
+      "waiter_wake": "owed",
+      "owner_wake": "not_owed"
+    }
+  ],
+  "truncated": false
+}
+```
+
+A row holds the wait's own facts and nothing else: no waiter, no owner and no
+text of the item. `state` is `waiting`, `satisfied` or `timed_out`; `ended_at`
+is absent while the wait is waiting. `waiter_wake` and `owner_wake` are each
+`not_owed`, `owed`, `delivered`, `undeliverable` (the recipient is durably
+gone, so the wake ended) or `owner_not_found` (no host found the owner for
+the whole age a wake is kept). `truncated` is `true` when there are more
+waits than `limit`, or more waits in the scope than one read looks at (2000
+in each of its two lists).
+
+| Error code | When |
+|------------|------|
+| `invalid_arguments` | An argument does not parse; `wait_id` names no wait of the caller; an agent's call names `waiter` |
+| `capability_unavailable` | The store behind the tools keeps no waits a host can serve (a store written against the earlier store trait; the memory and SQLite stores keep them). The tool is not listed there, and this is the raw handler's answer to a call that names it |
+| `store_error` | The store could not be read |
+
+The same rows are read by a host's client with the JSON-RPC method
+[`workgraph/waits`](/api/rpc#workgraph/waits) and by an operator with
+`rkat workgraph waits`, for every waiter of the scope. There is no REST route.
+
+**Source:** `crates/meerkat-workgraph/src/wait_status.rs` (the rows),
+`crates/meerkat-workgraph/src/tools.rs` (the tool and its schema),
+`crates/meerkat-workgraph/src/current_session.rs` (the bound waiter)
 
 ## Task tools
 

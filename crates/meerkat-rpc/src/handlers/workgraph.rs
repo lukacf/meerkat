@@ -5,6 +5,7 @@ use std::sync::Arc;
 use meerkat::{
     AttentionListRequest, GoalStatusRequest, ReadyWorkFilter, WorkGraphError, WorkGraphEventFilter,
     WorkGraphIdParams, WorkGraphPublicErrorClass, WorkGraphSnapshotFilter, WorkItemFilter,
+    WorkWaitStatusRequest,
 };
 use serde_json::value::RawValue;
 
@@ -298,6 +299,39 @@ pub async fn handle_events(
         .events_page_in_feed(filter, &meerkat::WorkGraphFeedFilter::default())
         .await
     {
+        Ok(page) => RpcResponse::success(id, page),
+        Err(error) => map_workgraph_error(id, error),
+    }
+}
+
+/// `workgraph/waits`: how the waits of the realm and their wakes stand, the
+/// rows the tool `workgraph_wait_status` shows. The caller is the realm's
+/// own client, so `waiter` is a filter it may name or leave out; a wait
+/// asked for by an id under another waiter is refused as a wait that does
+/// not exist.
+pub async fn handle_waits(
+    id: Option<RpcId>,
+    params: Option<&RawValue>,
+    runtime: Arc<SessionRuntime>,
+) -> RpcResponse {
+    let request: WorkWaitStatusRequest = match params {
+        Some(raw) => match serde_json::from_str(raw.get()) {
+            Ok(request) => request,
+            Err(error) => {
+                return RpcResponse::error(
+                    id,
+                    error::INVALID_PARAMS,
+                    format!("invalid params: {error}"),
+                );
+            }
+        },
+        None => WorkWaitStatusRequest::default(),
+    };
+    let service = match workgraph_service_or_error(&id, &runtime) {
+        Ok(service) => service,
+        Err(response) => return response,
+    };
+    match service.wait_status(request).await {
         Ok(page) => RpcResponse::success(id, page),
         Err(error) => map_workgraph_error(id, error),
     }

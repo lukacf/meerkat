@@ -704,6 +704,9 @@ WORKGRAPH_RPC_CONTRACT_TYPES = [
     # A work item answered with its targets beside its released members: the
     # released WorkItem above keeps the members it was released with.
     "WorkItemView",
+    "WorkWaitStatusPage",
+    "WorkWaitStatusRequest",
+    "WorkWaitStatusRow",
 ]
 
 WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
@@ -718,6 +721,20 @@ WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
     "WorkGraphEventKind",
     "WorkOwnerKind",
     "WorkStatus",
+    "WorkWaitCondition",
+    "WorkWaitState",
+    "WorkWaitWakeState",
+]
+
+# Status words of a read whose vocabularies may grow (their Rust enums are
+# non-exhaustive): the SDK parsers keep a word they do not know, so one new
+# word never fails a whole list call, and the generated type holds the known
+# words beside any other string. Only these three; every other WorkGraph
+# alias stays closed.
+WORKGRAPH_TOLERANT_STATUS_WORD_TYPES = [
+    "WorkWaitCondition",
+    "WorkWaitState",
+    "WorkWaitWakeState",
 ]
 
 WORKGRAPH_RPC_CONTRACT_HELPER_TYPES = [
@@ -1997,6 +2014,7 @@ WORKGRAPH_PARSER_ROOT_TYPES = [
     "WorkEventsResult",
     "GoalStatusResult",
     "AttentionListResult",
+    "WorkWaitStatusPage",
 ]
 
 
@@ -2283,6 +2301,14 @@ def _python_alias_parsers(
         local_defs = set(schema.get("$defs", {}).keys())
         schema_root = _schema_root_with_local_defs(root, schema)
         fn = _py_parser_fn_name(name)
+        if kind == "enum" and name in WORKGRAPH_TOLERANT_STATUS_WORD_TYPES:
+            blocks.append(
+                f'def {fn}(value: Any) -> "{name}":\n'
+                f'    """Wire parser for {name}, a status word: a word this version does\n'
+                f'    not know is kept as it is; a value that is no string is refused."""\n'
+                f"    return _expect_wire_str(value, {name!r})\n"
+            )
+            continue
         if kind == "enum":
             values = _flat_string_enum_values(schema) or []
             joined = ", ".join(repr(v) for v in values)
@@ -2549,6 +2575,13 @@ def _typescript_alias_parser(
     closure: dict[str, str],
 ) -> str:
     fn = _ts_parser_fn_name(name)
+    if kind == "enum" and name in WORKGRAPH_TOLERANT_STATUS_WORD_TYPES:
+        return (
+            f"/** Wire parser for {name}, a status word: a word this version does not know is kept as it is; a value that is no string throws MeerkatError(INVALID_RESPONSE). */\n"
+            f"export function {fn}(value: unknown): {name} {{\n"
+            f"  return expectWireString(value, {json.dumps(name)});\n"
+            "}\n"
+        )
     if kind == "enum":
         values = _flat_string_enum_values(schema) or []
         joined = ", ".join(json.dumps(v) for v in values)
@@ -4513,7 +4546,36 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
     append_python_alias("WireContentInput", wire_schema, "Wire-safe content input.")
     for name in MOB_RPC_CONTRACT_ALIAS_TYPES:
         append_python_alias(name, wire_schema, f"Mob RPC helper wire type for {name}.")
+
+    def append_python_tolerant_status_word(name: str) -> None:
+        """A status word whose vocabulary may grow: the known words beside
+        any other string (see WORKGRAPH_TOLERANT_STATUS_WORD_TYPES)."""
+        nonlocal types_content
+        if name in emitted_python_named_types:
+            return
+        schema = _lookup_named_schema(wire_schema, name)
+        values = _flat_string_enum_values(schema)
+        if values is None:
+            raise KeyError(f"{name} is no flat string vocabulary: it cannot be a tolerant status word")
+        emitted_python_alias_schemas[name] = _canonical_schema_key(
+            _schema_root_with_local_defs(wire_schema, schema), schema
+        )
+        doc = schema.get("description", f"WorkGraph RPC helper wire type for {name}.")
+        doc_lines = str(doc).splitlines() or [""]
+        doc_block = "\n".join(f"# {line}" if line else "#" for line in doc_lines)
+        known = ", ".join(repr(v) for v in values)
+        types_content += (
+            f"\n{doc_block}\n"
+            "# A status word: the values listed are the ones this version knows, and a\n"
+            "# reader keeps any other word as it is.\n"
+            f"{name} = Literal[{known}] | str\n"
+        )
+        emitted_python_named_types.add(name)
+
     for name in WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES:
+        if name in WORKGRAPH_TOLERANT_STATUS_WORD_TYPES:
+            append_python_tolerant_status_word(name)
+            continue
         append_python_alias(name, wire_schema, f"WorkGraph RPC helper wire type for {name}.")
     # Row #256: emit the WorkGraph status/priority closed unions as named
     # generated Literal aliases derived from the WorkItem schema's closed enums.
@@ -5075,7 +5137,31 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
     append_typescript_alias("WireContentInput", wire_schema)
     for name in MOB_RPC_CONTRACT_ALIAS_TYPES:
         append_typescript_alias(name, wire_schema)
+
+    def append_typescript_tolerant_status_word(name: str) -> None:
+        """A status word whose vocabulary may grow: the known words beside
+        any other string (see WORKGRAPH_TOLERANT_STATUS_WORD_TYPES)."""
+        nonlocal types_content
+        if name in emitted_typescript_named_types:
+            return
+        schema = _lookup_named_schema(wire_schema, name)
+        values = _flat_string_enum_values(schema)
+        if values is None:
+            raise KeyError(f"{name} is no flat string vocabulary: it cannot be a tolerant status word")
+        emitted_typescript_alias_schemas[name] = _canonical_schema_key(
+            _schema_root_with_local_defs(wire_schema, schema), schema
+        )
+        known = " | ".join(json.dumps(v) for v in values)
+        types_content += (
+            "\n/** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */\n"
+            f"export type {name} = {known} | (string & {{}});\n"
+        )
+        emitted_typescript_named_types.add(name)
+
     for name in WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES:
+        if name in WORKGRAPH_TOLERANT_STATUS_WORD_TYPES:
+            append_typescript_tolerant_status_word(name)
+            continue
         append_typescript_alias(name, wire_schema)
     # Row #256: emit the WorkGraph status/priority closed unions as named
     # generated types so the hand-authored sdks/typescript/src/types.ts stops

@@ -6604,6 +6604,20 @@ fn schedule_request_rejection(rejection: axum::extract::rejection::JsonRejection
     rejection.into_response()
 }
 
+/// Refuse a target on a host runnable the host reserved for itself (the
+/// wait runnable of a host that serves WorkGraph waits). The typed routes
+/// are a caller's doors, as the schedule tools are: the service's own
+/// create and update are the host's writes and ask nothing.
+fn refuse_reserved_host_runnable(
+    state: &AppState,
+    target: &meerkat::TargetBinding,
+) -> Result<(), ApiError> {
+    state
+        .schedule_service
+        .refuse_reserved_host_runnable(target)
+        .map_err(|refusal| ApiError::BadRequest(refusal.to_string()))
+}
+
 async fn create_schedule(
     State(state): State<AppState>,
     ScheduleRequestJson(request): ScheduleRequestJson<meerkat::CreateScheduleRequest>,
@@ -6612,6 +6626,7 @@ async fn create_schedule(
         .ensure_schedule_host_started()
         .await
         .map_err(schedule_error_to_api)?;
+    refuse_reserved_host_runnable(&state, &request.target)?;
     state
         .schedule_service
         .create(request)
@@ -6739,6 +6754,11 @@ async fn list_schedules(
         .schedule_service
         .list()
         .await
+        .map(|mut schedules| {
+            // The host's own schedules are never a caller's to list.
+            schedules.retain(|schedule| !state.schedule_service.is_host_owned(schedule));
+            schedules
+        })
         .map(meerkat_contracts::wire::ScheduleListResult::from_domain)
         .map(Json)
         .map_err(schedule_error_to_api)
@@ -6749,9 +6769,11 @@ async fn get_schedule(
     Path(id): Path<String>,
 ) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
+    // A caller's door: the host's own schedule reads as an id that names
+    // nothing.
     state
         .schedule_service
-        .get(&schedule_id)
+        .get_at_callers_door(&schedule_id)
         .await
         .map(meerkat_contracts::wire::Schedule::from)
         .map(Json)
@@ -6768,9 +6790,12 @@ async fn update_schedule(
         .ensure_schedule_host_started()
         .await
         .map_err(schedule_error_to_api)?;
+    if let Some(target) = &request.target {
+        refuse_reserved_host_runnable(&state, target)?;
+    }
     state
         .schedule_service
-        .update(&schedule_id, request)
+        .update_at_callers_door(&schedule_id, request)
         .await
         .map(meerkat_contracts::wire::Schedule::from)
         .map(Json)
@@ -6784,6 +6809,13 @@ async fn pause_schedule(
     let schedule_id = resolve_schedule_id(&id)?;
     state
         .ensure_schedule_host_started()
+        .await
+        .map_err(schedule_error_to_api)?;
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    state
+        .schedule_service
+        .get_at_callers_door(&schedule_id)
         .await
         .map_err(schedule_error_to_api)?;
     state
@@ -6804,6 +6836,13 @@ async fn resume_schedule(
         .ensure_schedule_host_started()
         .await
         .map_err(schedule_error_to_api)?;
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    state
+        .schedule_service
+        .get_at_callers_door(&schedule_id)
+        .await
+        .map_err(schedule_error_to_api)?;
     state
         .schedule_service
         .resume(&schedule_id)
@@ -6818,6 +6857,13 @@ async fn delete_schedule(
     Path(id): Path<String>,
 ) -> Result<Json<meerkat_contracts::wire::Schedule>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    state
+        .schedule_service
+        .get_at_callers_door(&schedule_id)
+        .await
+        .map_err(schedule_error_to_api)?;
     state
         .schedule_service
         .delete(&schedule_id)
@@ -6832,6 +6878,14 @@ async fn list_schedule_occurrences(
     Path(id): Path<String>,
 ) -> Result<Json<ScheduleOccurrencesResponse>, ApiError> {
     let schedule_id = resolve_schedule_id(&id)?;
+    // Of the host's own schedule a caller reads what it reads of an id that
+    // names nothing: no occurrence.
+    if !state.schedule_service.host_owned_runnables().is_empty()
+        && let Ok(schedule) = state.schedule_service.get(&schedule_id).await
+        && state.schedule_service.is_host_owned(&schedule)
+    {
+        return Ok(Json(ScheduleOccurrencesResponse::from_domain(Vec::new())));
+    }
     state
         .schedule_service
         .list_occurrences(&schedule_id)

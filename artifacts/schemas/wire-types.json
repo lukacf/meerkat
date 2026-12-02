@@ -236453,5 +236453,465 @@
     ],
     "title": "WorkItemsResult",
     "type": "object"
+  },
+  "WorkWaitCondition": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "What a wait is waiting for.",
+    "oneOf": [
+      {
+        "const": "closed",
+        "description": "The item reaches a terminal status.",
+        "type": "string"
+      }
+    ],
+    "title": "WorkWaitCondition"
+  },
+  "WorkWaitState": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "How a wait stands, as one word.",
+    "oneOf": [
+      {
+        "const": "waiting",
+        "description": "The wait goes on.",
+        "type": "string"
+      },
+      {
+        "const": "satisfied",
+        "description": "The condition came before the deadline.",
+        "type": "string"
+      },
+      {
+        "const": "timed_out",
+        "description": "The deadline passed with the condition still open.",
+        "type": "string"
+      }
+    ],
+    "title": "WorkWaitState"
+  },
+  "WorkWaitStatusPage": {
+    "$defs": {
+      "WorkWaitCondition": {
+        "description": "What a wait is waiting for.",
+        "oneOf": [
+          {
+            "const": "closed",
+            "description": "The item reaches a terminal status.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkWaitId": {
+        "description": "Identity of one wait. Stable for the wait's whole life; the host's timer\nand its wake deliveries name the wait by it.",
+        "type": "string"
+      },
+      "WorkWaitState": {
+        "description": "How a wait stands, as one word.",
+        "oneOf": [
+          {
+            "const": "waiting",
+            "description": "The wait goes on.",
+            "type": "string"
+          },
+          {
+            "const": "satisfied",
+            "description": "The condition came before the deadline.",
+            "type": "string"
+          },
+          {
+            "const": "timed_out",
+            "description": "The deadline passed with the condition still open.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkWaitStatusRow": {
+        "description": "One wait as the status read shows it: what it waits for and until when,\nhow it stands, and how each of its two possible wakes stands\n([`WorkWaitWakeState`]: `not_owed`, `owed`, `delivered`, `undeliverable`,\n`owner_not_found`).",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "deadline_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "ended_at": {
+            "description": "When the wait ended; absent while it is waiting.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "owner_wake": {
+            "$ref": "#/$defs/WorkWaitWakeState",
+            "description": "The wake of the owner the item had when the wait timed out."
+          },
+          "state": {
+            "$ref": "#/$defs/WorkWaitState"
+          },
+          "until": {
+            "$ref": "#/$defs/WorkWaitCondition"
+          },
+          "wait_id": {
+            "$ref": "#/$defs/WorkWaitId"
+          },
+          "waiter_wake": {
+            "$ref": "#/$defs/WorkWaitWakeState",
+            "description": "The wake of whoever asked to wait."
+          }
+        },
+        "required": [
+          "wait_id",
+          "item_id",
+          "until",
+          "deadline_at",
+          "created_at",
+          "state",
+          "waiter_wake",
+          "owner_wake"
+        ],
+        "type": "object"
+      },
+      "WorkWaitWakeState": {
+        "description": "How one of a wait's two possible wakes stands.",
+        "oneOf": [
+          {
+            "const": "not_owed",
+            "description": "The wait owes this recipient no wake.",
+            "type": "string"
+          },
+          {
+            "const": "owed",
+            "description": "The wake is owed and a host has yet to deliver it.",
+            "type": "string"
+          },
+          {
+            "const": "delivered",
+            "description": "A host delivered the wake.",
+            "type": "string"
+          },
+          {
+            "const": "undeliverable",
+            "description": "The wake ended without a delivery: its recipient can never be woken.",
+            "type": "string"
+          },
+          {
+            "const": "owner_not_found",
+            "description": "The wake ended without a delivery: no host could find its owner\nuntil the wait's deadline plus [`WORK_WAIT_OWNER_NOT_FOUND_AGE`] had\npassed. Nothing says the owner ended.",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "The answer of a status read: the waits, newest first.\n\nWithout a `wait_id` the read lists the waits that are still waiting and\nthe waits that owe a wake. A wait that ended and owes nothing (its wakes\nwere delivered or ended) is not in that list; it is read by its id.",
+    "properties": {
+      "truncated": {
+        "default": false,
+        "description": "There are more waits than this answer holds: more asked-for waits\nthan the limit, or more waits in the scope than one read looks at.",
+        "type": "boolean"
+      },
+      "waits": {
+        "items": {
+          "$ref": "#/$defs/WorkWaitStatusRow"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "waits"
+    ],
+    "title": "WorkWaitStatusPage",
+    "type": "object"
+  },
+  "WorkWaitStatusRequest": {
+    "$defs": {
+      "GoalAttentionTarget": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "session",
+                "type": "string"
+              },
+              "session_id": {
+                "$ref": "#/$defs/SessionId"
+              }
+            },
+            "required": [
+              "kind",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "owner",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SessionId": {
+        "description": "Unique identifier for a session (UUID v7 for time-ordering)",
+        "type": "string"
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      },
+      "WorkWaitId": {
+        "description": "Identity of one wait. Stable for the wait's whole life; the host's timer\nand its wake deliveries name the wait by it.",
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Which waits a status read answers.\n\n`waiter` names whose waits are read. A host that serves the read to an\nagent binds it to the calling session (or the calling member's owner\nkey) and never takes it from the agent; a host or an operator reading a\nwhole scope leaves it out.",
+    "properties": {
+      "item_id": {
+        "description": "Only the waits on this item.",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "limit": {
+        "description": "At most this many waits ([`WORK_WAIT_STATUS_DEFAULT_LIMIT`] when\nabsent, never more than [`WORK_WAIT_STATUS_MAX_LIMIT`]).",
+        "format": "uint",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "namespace": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "owed_only": {
+        "default": false,
+        "description": "Only the waits that owe a wake.",
+        "type": "boolean"
+      },
+      "realm_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "wait_id": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkWaitId"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Only this wait. A wait of another waiter is answered exactly as a\nwait that does not exist."
+      },
+      "waiter": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/GoalAttentionTarget"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Only the waits of this waiter."
+      }
+    },
+    "title": "WorkWaitStatusRequest",
+    "type": "object"
+  },
+  "WorkWaitStatusRow": {
+    "$defs": {
+      "WorkWaitCondition": {
+        "description": "What a wait is waiting for.",
+        "oneOf": [
+          {
+            "const": "closed",
+            "description": "The item reaches a terminal status.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkWaitId": {
+        "description": "Identity of one wait. Stable for the wait's whole life; the host's timer\nand its wake deliveries name the wait by it.",
+        "type": "string"
+      },
+      "WorkWaitState": {
+        "description": "How a wait stands, as one word.",
+        "oneOf": [
+          {
+            "const": "waiting",
+            "description": "The wait goes on.",
+            "type": "string"
+          },
+          {
+            "const": "satisfied",
+            "description": "The condition came before the deadline.",
+            "type": "string"
+          },
+          {
+            "const": "timed_out",
+            "description": "The deadline passed with the condition still open.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkWaitWakeState": {
+        "description": "How one of a wait's two possible wakes stands.",
+        "oneOf": [
+          {
+            "const": "not_owed",
+            "description": "The wait owes this recipient no wake.",
+            "type": "string"
+          },
+          {
+            "const": "owed",
+            "description": "The wake is owed and a host has yet to deliver it.",
+            "type": "string"
+          },
+          {
+            "const": "delivered",
+            "description": "A host delivered the wake.",
+            "type": "string"
+          },
+          {
+            "const": "undeliverable",
+            "description": "The wake ended without a delivery: its recipient can never be woken.",
+            "type": "string"
+          },
+          {
+            "const": "owner_not_found",
+            "description": "The wake ended without a delivery: no host could find its owner\nuntil the wait's deadline plus [`WORK_WAIT_OWNER_NOT_FOUND_AGE`] had\npassed. Nothing says the owner ended.",
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "One wait as the status read shows it: what it waits for and until when,\nhow it stands, and how each of its two possible wakes stands\n([`WorkWaitWakeState`]: `not_owed`, `owed`, `delivered`, `undeliverable`,\n`owner_not_found`).",
+    "properties": {
+      "created_at": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "deadline_at": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "ended_at": {
+        "description": "When the wait ended; absent while it is waiting.",
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "item_id": {
+        "type": "string"
+      },
+      "owner_wake": {
+        "$ref": "#/$defs/WorkWaitWakeState",
+        "description": "The wake of the owner the item had when the wait timed out."
+      },
+      "state": {
+        "$ref": "#/$defs/WorkWaitState"
+      },
+      "until": {
+        "$ref": "#/$defs/WorkWaitCondition"
+      },
+      "wait_id": {
+        "$ref": "#/$defs/WorkWaitId"
+      },
+      "waiter_wake": {
+        "$ref": "#/$defs/WorkWaitWakeState",
+        "description": "The wake of whoever asked to wait."
+      }
+    },
+    "required": [
+      "wait_id",
+      "item_id",
+      "until",
+      "deadline_at",
+      "created_at",
+      "state",
+      "waiter_wake",
+      "owner_wake"
+    ],
+    "title": "WorkWaitStatusRow",
+    "type": "object"
+  },
+  "WorkWaitWakeState": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "How one of a wait's two possible wakes stands.",
+    "oneOf": [
+      {
+        "const": "not_owed",
+        "description": "The wait owes this recipient no wake.",
+        "type": "string"
+      },
+      {
+        "const": "owed",
+        "description": "The wake is owed and a host has yet to deliver it.",
+        "type": "string"
+      },
+      {
+        "const": "delivered",
+        "description": "A host delivered the wake.",
+        "type": "string"
+      },
+      {
+        "const": "undeliverable",
+        "description": "The wake ended without a delivery: its recipient can never be woken.",
+        "type": "string"
+      },
+      {
+        "const": "owner_not_found",
+        "description": "The wake ended without a delivery: no host could find its owner\nuntil the wait's deadline plus [`WORK_WAIT_OWNER_NOT_FOUND_AGE`] had\npassed. Nothing says the owner ended.",
+        "type": "string"
+      }
+    ],
+    "title": "WorkWaitWakeState"
   }
 }

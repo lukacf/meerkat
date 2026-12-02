@@ -1104,6 +1104,32 @@ audit log is asynchronous derived state, not a guaranteed complete replay.
 Reconnect and reconcile from session history/status, or use the JSON-RPC
 `events/*` methods when that optional replay surface is installed and healthy.
 
+### The `/schedules` routes and a host's own schedules
+
+The two host runnables of WorkGraph
+[waits](/reference/workgraph-reference#the-schedules-a-wait-uses) are kept
+for the host by every server, whether or not it serves waits, and the
+`/schedules` routes treat a caller as the schedule tools do:
+
+- `POST /schedules` on `meerkat.workgraph.wait.v1` or
+  `meerkat.workgraph.wait.carrier.v1`, and a `PATCH /schedules/{id}` that
+  retargets a schedule to one of them, is `400` with `host runnable '<name>'
+  is reserved by the host: a caller cannot create a schedule on it or retarget
+  one to it`;
+- a wait's timer is an ordinary schedule: it is listed and readable, and may
+  be paused or deleted;
+- a wait's carrier is a schedule of the host's own. `GET /schedules` leaves it
+  out. Its id reads as an id that names nothing: `GET`, `PATCH` and `DELETE
+  /schedules/{id}` and the `pause` and `resume` routes answer the `404` and
+  the body they answer for such an id, and change nothing; `GET
+  /schedules/{id}/occurrences` answers the empty list it answers for such an
+  id. What the server logs for such a request names no more than its answer
+  does.
+
+How waits and their wakes stand has no REST route. It is read with the agent
+tool `workgraph_wait_status`, with the JSON-RPC method `workgraph/waits` and
+with `rkat workgraph waits`.
+
 ### GET /skills
 
 List all skills with provenance information. Returns active and shadowed entries.

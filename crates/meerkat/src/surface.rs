@@ -43,6 +43,7 @@ mod runtime_schedule_host;
 mod schedule_host;
 #[cfg(not(target_arch = "wasm32"))]
 mod stdio_json;
+mod wake_delivery;
 
 #[cfg(all(
     feature = "session-store",
@@ -156,10 +157,11 @@ pub use runtime_schedule_host::{
     spawn_runtime_backed_schedule_host, spawn_runtime_backed_schedule_host_with_mobs,
 };
 pub use schedule_host::{
-    AcceptedScheduledInput, MobMemberCurrentSessionScheduleResolver, NoopScheduleMobHost,
-    ScheduleAdmissionFence, ScheduleAdmissionOutcome, ScheduleHostHandle, ScheduledEventDispatch,
-    ScheduledPromptDispatch, ScheduledSessionAgentBinding, SharedScheduleTargetAdapter,
-    SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
+    AcceptedScheduledInput, MobIdentityHolding, MobMemberCurrentSessionScheduleResolver,
+    NoopScheduleMobHost, ScheduleAdmissionFence, ScheduleAdmissionOutcome, ScheduleHostHandle,
+    ScheduledEventDispatch, ScheduledPromptDispatch, ScheduledSessionAgentBinding,
+    SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
+    WakePromptDelivery, WakeSessionStanding,
     accept_fenced_schedule_runtime_input_with_reconciliation,
     accept_schedule_runtime_input_with_reconciliation, async_completion_dispatch,
     async_completion_dispatch_with_admission_outcome, build_dispatch_from_accepted,
@@ -167,10 +169,17 @@ pub use schedule_host::{
     immediate_delivery_failure, mob_member_schedule_identity, parse_mob_member_schedule_identity,
     recover_mob_member_identity_from_session_target, runtime_delivery_dispatch_from_admission,
     schedule_delivery_idempotency_key, schedule_host_supported, schedule_runtime_correlation_id,
-    schedule_runtime_delivery_idempotency_key, spawn_schedule_host,
+    schedule_runtime_delivery_idempotency_key, scheduled_turn_context, spawn_schedule_host,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use schedule_host::{
+    WORKGRAPH_WAIT_CARRIER_RUNNABLE, WORKGRAPH_WAIT_RUNNABLE, WorkGraphWaitClock,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use stdio_json::{StdioJsonWriter, spawn_stdio_json_writer};
+#[cfg(feature = "session-store")]
+pub use wake_delivery::observed_wake_session_standing;
+pub use wake_delivery::{admit_wake_prompt, wake_prompt_runtime_input};
 
 use meerkat_contracts::{
     CapabilitiesResponse, CapabilityEntry, ContractVersion, RuntimeHostCapabilities,

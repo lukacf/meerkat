@@ -3675,6 +3675,32 @@ enum WorkGraphCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Show how waits and their wakes stand
+    Waits {
+        /// WorkGraph namespace. Defaults to `default`, the only namespace the
+        /// CLI is granted
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Only the waits of this session
+        #[arg(long = "session")]
+        session_id: Option<String>,
+        /// Only this wait. A wait that ended and owes no wake is not listed;
+        /// it is read by its ID
+        #[arg(long = "wait")]
+        wait_id: Option<String>,
+        /// Only the waits on this item
+        #[arg(long = "item")]
+        item_id: Option<String>,
+        /// Only the waits that owe a wake
+        #[arg(long)]
+        owed: bool,
+        /// Maximum number of waits (default 50, at most 200)
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// CLI transport type selection
@@ -11682,6 +11708,30 @@ async fn handle_workgraph_command(
                 .await?;
             print_workgraph_attention(vec![result.attention], json)
         }
+        WorkGraphCommands::Waits {
+            namespace,
+            session_id,
+            wait_id,
+            item_id,
+            owed,
+            limit,
+            json,
+        } => {
+            let mut request = meerkat::WorkWaitStatusRequest::default();
+            request.namespace = parse_work_namespace(namespace)?;
+            request.waiter = session_id
+                .map(|session_id| {
+                    resolve_scoped_session_id(&session_id, scope)
+                        .map(|session_id| meerkat::GoalAttentionTarget::Session { session_id })
+                })
+                .transpose()?;
+            request.wait_id = wait_id.map(meerkat::WorkWaitId::new).transpose()?;
+            request.item_id = item_id.map(meerkat::WorkItemId::new).transpose()?;
+            request.owed_only = owed;
+            request.limit = limit;
+            let page = service.wait_status(request).await?;
+            print_workgraph_waits(&page, json)
+        }
     }
 }
 
@@ -11960,6 +12010,52 @@ fn print_workgraph_attention(
         );
     }
     Ok(())
+}
+
+/// `--json` prints the page as the service returns it: the rows and
+/// `truncated`. The text is one line per wait, with the wait's own facts
+/// and nothing else: its id, how it stands, its deadline, how its waiter's
+/// wake and its owner's wake stand, and its item.
+fn print_workgraph_waits(page: &meerkat::WorkWaitStatusPage, json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(page)?);
+        return Ok(());
+    }
+    if page.waits.is_empty() {
+        println!("No WorkGraph waits that still wait or owe a wake.");
+        return Ok(());
+    }
+    println!(
+        "{:<44} {:<10} {:<17} {:<16} {:<16} ITEM",
+        "WAIT", "STATE", "DEADLINE", "WAITER_WAKE", "OWNER_WAKE"
+    );
+    println!("{}", "-".repeat(130));
+    for row in &page.waits {
+        println!(
+            "{:<44} {:<10} {:<17} {:<16} {:<16} {}",
+            row.wait_id,
+            wire_word(&row.state)?,
+            row.deadline_at.format("%Y-%m-%d %H:%M"),
+            wire_word(&row.waiter_wake)?,
+            wire_word(&row.owner_wake)?,
+            row.item_id
+        );
+    }
+    if page.truncated {
+        println!(
+            "{} waits; there are more: narrow the read (--owed, --session, --item) or raise --limit",
+            page.waits.len()
+        );
+    }
+    Ok(())
+}
+
+/// The word a closed wire value serializes as.
+fn wire_word<T: serde::Serialize>(value: &T) -> anyhow::Result<String> {
+    match serde_json::to_value(value)? {
+        serde_json::Value::String(word) => Ok(word),
+        other => Ok(other.to_string()),
+    }
 }
 
 fn print_workgraph_events(events: &[meerkat::WorkGraphEvent]) {
@@ -17195,6 +17291,7 @@ async fn resume_session_with_llm_override(
                 mcp_auth,
                 llm_override,
             },
+            None,
             &log_stage,
         )
         .await?;
@@ -17555,6 +17652,15 @@ struct CliResumedSessionParts {
 /// schedule host that makes a stored session live for a due delivery
 /// composes with none, so the session is bound and served as the same
 /// session resumed by hand.
+///
+/// `host_workgraph` is the WorkGraph service of the schedule host that
+/// makes the session live. `persistence` is a bundle of the session's own,
+/// and its WorkGraph store is a second opening of the realm's: the timer a
+/// schedule host lends is on the store the host opened. With the host's
+/// service the session's WorkGraph tools stand on that store, so a turn of
+/// a session made live is offered `workgraph_wait` as a session the host
+/// built is. `rkat resume` passes `None`: it runs no schedule host, and its
+/// tools stand on its own bundle's store.
 #[cfg(feature = "session-store")]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn compose_cli_resumed_session(
@@ -17566,6 +17672,7 @@ async fn compose_cli_resumed_session(
     manifest: &meerkat_store::RealmManifest,
     persistence: &PersistenceBundle,
     overrides: CliResumeOverrides,
+    host_workgraph: Option<&meerkat::WorkGraphService>,
     log_stage: &(dyn Fn(&str) + Sync),
 ) -> anyhow::Result<CliResumedSessionParts> {
     let CliResumeOverrides {
@@ -17711,8 +17818,11 @@ async fn compose_cli_resumed_session(
     let default_schedule_tools = Some(
         Arc::new(ScheduleToolDispatcher::new(schedule_service)) as Arc<dyn AgentToolDispatcher>
     );
+    let workgraph_service = host_workgraph
+        .cloned()
+        .unwrap_or_else(|| scoped_workgraph_service(scope, persistence));
     let default_workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
-        scoped_workgraph_service(scope, persistence),
+        workgraph_service,
     )) as Arc<dyn AgentToolDispatcher>);
     let (service, resume_adapter) = build_cli_runtime_backed_service_waiting_for_mcp(
         factory,
@@ -18101,6 +18211,12 @@ async fn get_or_create_cli_persistent_surface_from_bundle_with_resume_seams(
         schedule_service.clone(),
     )) as Arc<dyn AgentToolDispatcher>);
     let workgraph_service = scoped_workgraph_service(scope, &persistence);
+    // The store this host's agents' WorkGraph tools write to: while the
+    // schedule host runs, it lends that store its timer.
+    let workgraph_store = persistence.workgraph_store();
+    // The realm's stored session records, as the schedule host reads them
+    // to say how a session a wake is owed to stands.
+    let stored_sessions = persistence.session_store();
     let default_workgraph_tools = Some(Arc::new(meerkat::WorkGraphToolSurface::new(
         workgraph_service.clone(),
     )) as Arc<dyn AgentToolDispatcher>);
@@ -18122,6 +18238,8 @@ async fn get_or_create_cli_persistent_surface_from_bundle_with_resume_seams(
     });
     let run_sessions = Arc::new(CliRunSessions::default());
     let resumed_sessions = Arc::new(CliHostResumedSessions::default());
+    #[cfg(test)]
+    let mut schedule_session_host: Option<Arc<dyn SurfaceScheduleSessionHost>> = None;
     let schedule_host = if schedule_host_supported(schedule_service.store().kind()) {
         #[cfg(all(feature = "mob", feature = "session-store"))]
         let mob_host = build_cli_schedule_mob_host(
@@ -18141,6 +18259,7 @@ async fn get_or_create_cli_persistent_surface_from_bundle_with_resume_seams(
             service: Arc::clone(&service),
             runtime_adapter: Arc::clone(&runtime_adapter),
             workgraph_service,
+            stored_sessions,
             run_sessions: Arc::clone(&run_sessions),
             resume: CliScheduledResume {
                 scope: scope.clone(),
@@ -18148,11 +18267,17 @@ async fn get_or_create_cli_persistent_surface_from_bundle_with_resume_seams(
             },
             resumed: Arc::clone(&resumed_sessions),
         });
-        let shared_adapter = Arc::new(SharedScheduleTargetAdapter::new(
-            schedule_service.clone(),
-            session_host,
-            mob_host,
-        ));
+        #[cfg(test)]
+        {
+            schedule_session_host = Some(Arc::clone(&session_host));
+        }
+        // The host serves the waits of that store: a wait an agent opens
+        // ends at its deadline, and its wake is delivered through this
+        // host's session and mob hosts.
+        let shared_adapter = Arc::new(
+            SharedScheduleTargetAdapter::new(schedule_service.clone(), session_host, mob_host)
+                .with_workgraph_waits(workgraph_store),
+        );
         Some(spawn_schedule_host(
             schedule_service,
             shared_adapter,
@@ -18172,6 +18297,8 @@ async fn get_or_create_cli_persistent_surface_from_bundle_with_resume_seams(
             run_sessions,
             #[cfg(test)]
             resumed_sessions,
+            #[cfg(test)]
+            schedule_session_host,
             _schedule_host: schedule_host,
         }),
     )
@@ -18223,6 +18350,10 @@ struct CliPersistentSurfaceState {
     /// schedule host holds them; this handle is the tests' read of them.
     #[cfg(test)]
     resumed_sessions: Arc<CliHostResumedSessions>,
+    /// The session host of the schedule host, where one runs: the tests'
+    /// way to ask it what it states about a session.
+    #[cfg(test)]
+    schedule_session_host: Option<Arc<dyn SurfaceScheduleSessionHost>>,
     _schedule_host: Option<meerkat::surface::ScheduleHostHandle>,
 }
 
@@ -18539,6 +18670,10 @@ struct CliScheduleSessionHost {
     service: Arc<CliPersistentService>,
     runtime_adapter: Arc<meerkat_runtime::MeerkatMachine>,
     workgraph_service: meerkat::WorkGraphService,
+    /// The realm's stored session records. A stored session is read here,
+    /// and nothing is built, to say whether this host will ever make it
+    /// live.
+    stored_sessions: Arc<dyn meerkat::SessionStore>,
     /// The sessions a run of this process holds live.
     run_sessions: Arc<CliRunSessions>,
     /// What a stored session is made live with when a delivery is due for it.
@@ -18706,6 +18841,54 @@ impl CliScheduledSessionUnready {
             None,
         ))
     }
+
+    /// What a wake no occurrence fired is left as when its session cannot be
+    /// readied: owed, with the reason in words. A stored session this host
+    /// does not make live (it cannot, or the realm's store cannot say
+    /// whether another process serves it) is one it delivers no wake to;
+    /// every other reason may pass, and the same wake is delivered again.
+    /// Whether the session is durably gone is not judged here: the host
+    /// states that in `wake_session_standing`.
+    fn into_wake_refusal(self, session_id: &SessionId) -> meerkat::ScheduleDomainError {
+        match self {
+            Self::NotStored => meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                detail: format!("session not found: {session_id}"),
+            },
+            Self::NotResumable { detail } => meerkat::ScheduleDomainError::InvalidSchedule(detail),
+            Self::ServedElsewhere => meerkat::ScheduleDomainError::DeliveryRepairDeferred {
+                detail: format!(
+                    "session {session_id} is served by another runtime owner on this realm: this host makes no second live copy of it for a wake"
+                ),
+            },
+            Self::NoHostingClaims => meerkat::ScheduleDomainError::InvalidSchedule(
+                Self::no_hosting_claims_for_a_wake(session_id),
+            ),
+            Self::NotNow { detail } => {
+                meerkat::ScheduleDomainError::DeliveryRepairDeferred { detail }
+            }
+            Self::Failed(error) => error,
+        }
+    }
+
+    fn no_hosting_claims_for_a_wake(session_id: &SessionId) -> String {
+        format!(
+            "the realm's store has no session hosting claims, so this host cannot tell whether another process serves session {session_id}: it is not made live for a wake"
+        )
+    }
+
+    /// The reason in words when this is a typed fact, held before anything
+    /// is built, by which this host never makes the stored session live: a
+    /// record it does not resume, or a store without hosting claims. `None`
+    /// for a reason that may pass. Asked only of what the hosting capability
+    /// and the record's load answer: a session found unbuildable at the
+    /// build is not such a fact.
+    fn never_made_live_here(self, session_id: &SessionId) -> Option<String> {
+        match self {
+            Self::NotResumable { detail } => Some(detail),
+            Self::NoHostingClaims => Some(Self::no_hosting_claims_for_a_wake(session_id)),
+            Self::NotStored | Self::ServedElsewhere | Self::NotNow { .. } | Self::Failed(_) => None,
+        }
+    }
 }
 
 #[cfg(feature = "session-store")]
@@ -18798,14 +18981,17 @@ impl CliResumeOverrides {
 /// flag, by the same two functions, over a persistence bundle of its own:
 /// its stored tool flags, the realm's governed MCP servers, its stock agent
 /// binding, its MCP and mob tools, and the build recovered from its own
-/// facts. It is created with its first turn deferred and an empty prompt
-/// that is discarded. This authors nothing: no prompt and no build section.
-/// The due delivery's input is admitted afterwards by the caller, and is the
-/// only thing that is.
+/// facts. One part is not the bundle's: its WorkGraph tools stand on
+/// `host_workgraph`, this host's own service, whose store holds the timer
+/// the host lent. It is created with its first turn deferred and an empty
+/// prompt that is discarded. This authors nothing: no prompt and no build
+/// section. The due delivery's input is admitted afterwards by the caller,
+/// and is the only thing that is.
 #[cfg(feature = "session-store")]
 async fn resume_stored_cli_session(
     resume: &CliScheduledResume,
     session_id: &SessionId,
+    host_workgraph: &meerkat::WorkGraphService,
 ) -> Result<CliHostResumedSession, CliScheduledSessionUnready> {
     use meerkat_core::session_hosting::{HostingCapability, HostingRefused};
 
@@ -18886,6 +19072,7 @@ async fn resume_stored_cli_session(
         &manifest,
         &persistence,
         CliResumeOverrides::none(runtime_preload_skills, resume.seams.llm_override.clone()),
+        Some(host_workgraph),
         &|_stage: &str| {},
     )
     .await
@@ -18967,6 +19154,32 @@ impl CliScheduleSessionHost {
             .or_else(|| self.resumed.serving(session_id))
     }
 
+    /// The typed fact, where this host holds one, by which it will never
+    /// make the stored session `session_id` live for a wake: the realm's
+    /// store has no hosting claims, or the session's record is one this
+    /// host does not resume (a help session, a record with no session
+    /// metadata, a mob member's session, a record the store says it cannot
+    /// read). The record is read as a resume reads it first, and nothing is
+    /// built. A store that does not answer the read, and a record it does
+    /// not hold, are no such fact: `None`.
+    async fn never_delivers_a_wake_to(&self, session_id: &SessionId) -> Option<String> {
+        use meerkat_core::session_hosting::HostingCapability;
+
+        if matches!(
+            self.runtime_adapter.hosting_authority().capability(),
+            HostingCapability::None
+        ) {
+            return CliScheduledSessionUnready::NoHostingClaims.never_made_live_here(session_id);
+        }
+        let loaded = match &self.resume.seams.load {
+            Some(load) => load(self.stored_sessions.as_ref(), session_id).await,
+            None => load_cli_resumable_session(self.stored_sessions.as_ref(), session_id).await,
+        };
+        let refusal = loaded.err()?;
+        CliScheduledSessionUnready::from_load_refusal(refusal, session_id)
+            .never_made_live_here(session_id)
+    }
+
     /// The runtime a delivery for `session_id` is admitted into, with the
     /// session ready there. A session a run of this process holds live is
     /// served by that run's runtime, where it and its executor already
@@ -18994,7 +19207,8 @@ impl CliScheduleSessionHost {
         if let Some(serving) = self.serving_elsewhere(session_id) {
             return Ok(serving.runtime_adapter);
         }
-        let session = resume_stored_cli_session(&self.resume, session_id).await?;
+        let session =
+            resume_stored_cli_session(&self.resume, session_id, &self.workgraph_service).await?;
         let runtime_adapter = Arc::clone(&session.serving.runtime_adapter);
         self.resumed.keep(session_id, session);
         Ok(runtime_adapter)
@@ -19370,6 +19584,8 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
             handling_mode: meerkat_core::types::HandlingMode::Queue,
             render_metadata: dispatch.render_metadata,
         });
+        // The wake's typed facts, as a scheduled prompt's turn gets them.
+        let turn_context = meerkat::surface::scheduled_turn_context(occurrence)?;
         accept_schedule_runtime_input_with_reconciliation(
             runtime_adapter.as_ref(),
             session_id,
@@ -19377,9 +19593,74 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
             identity,
             input,
             dispatch.materialized_session_id,
-            |input| runtime_adapter.accept_input_with_completion(session_id, input),
+            |input| {
+                runtime_adapter.accept_queued_external_event_with_turn_context(
+                    session_id,
+                    input,
+                    turn_context.clone(),
+                )
+            },
         )
         .await
+    }
+
+    /// The session service's own observation of the session's durable
+    /// source: a committed archive says the session is durably gone, so its
+    /// wake ends; any other session with no committed record gets no such
+    /// fact and is probed. A committed session is present, unless it is
+    /// only stored and this host holds a typed fact by which it will never
+    /// make it live ([`Self::never_delivers_a_wake_to`]): then it states
+    /// that, and no delivery is asked of it. A session that is live in this
+    /// process (a run's, one this host made live, the surface's own) is
+    /// present and is not asked about.
+    async fn wake_session_standing(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<meerkat::surface::WakeSessionStanding, meerkat::ScheduleDomainError> {
+        use meerkat::surface::WakeSessionStanding;
+        let observed =
+            meerkat::surface::observed_wake_session_standing(self.service.as_ref(), session_id)
+                .await?;
+        if !matches!(observed, WakeSessionStanding::Present) {
+            return Ok(observed);
+        }
+        if self.serving_elsewhere(session_id).is_some()
+            || self
+                .service
+                .live_session_actor_witness(session_id)
+                .await
+                .is_some()
+        {
+            return Ok(observed);
+        }
+        Ok(match self.never_delivers_a_wake_to(session_id).await {
+            Some(detail) => WakeSessionStanding::NeverDeliveredHere { detail },
+            None => observed,
+        })
+    }
+
+    /// The session delivery of a scheduled prompt, for a wake no occurrence
+    /// fired (the wake a WorkGraph wait owes): the session is readied as for
+    /// a scheduled delivery, a stored session being made live once in a
+    /// stack of its own, and the wake is admitted under its own key into
+    /// the runtime that serves the session. A wake delivered again under
+    /// that key finds the first admission and admits nothing. A session
+    /// that cannot be readied leaves the wake owed.
+    async fn deliver_wake_prompt(
+        &self,
+        session_id: &SessionId,
+        identity: &meerkat::ScheduleDeliveryIdentity,
+        dispatch: ScheduledPromptDispatch,
+    ) -> Result<meerkat::surface::WakePromptDelivery, meerkat::ScheduleDomainError> {
+        let runtime_adapter = self
+            .ready_session_for_delivery(session_id)
+            .await
+            .map_err(|unready| unready.into_wake_refusal(session_id))?;
+        meerkat::surface::admit_wake_prompt(identity, dispatch, |input| {
+            runtime_adapter.accept_input_with_completion(session_id, input)
+        })
+        .await
+        .map(meerkat::surface::WakePromptDelivery::admitted)
     }
 }
 
@@ -26669,6 +26950,8 @@ mod tests {
     mod committed_reads_tests;
     #[cfg(feature = "session-store")]
     mod schedule_into_unbuilt_session_rows;
+    #[cfg(feature = "session-store")]
+    mod workgraph_wait_rows;
 
     /// Only a revocation is reported as one; every other attempt says what
     /// it did, never that the grant is live.

@@ -4298,6 +4298,33 @@ export interface WorkItemView {
   updated_at: string;
 }
 
+export interface WorkWaitStatusPage {
+  truncated?: boolean;
+  waits: WorkWaitStatusRow[];
+}
+
+export interface WorkWaitStatusRequest {
+  item_id?: string | null;
+  limit?: number | null;
+  namespace?: string | null;
+  owed_only?: boolean;
+  realm_id?: string | null;
+  wait_id?: string | null;
+  waiter?: GoalAttentionTarget | null;
+}
+
+export interface WorkWaitStatusRow {
+  created_at: string;
+  deadline_at: string;
+  ended_at?: string | null;
+  item_id: string;
+  owner_wake: WorkWaitWakeState;
+  state: WorkWaitState;
+  until: WorkWaitCondition;
+  wait_id: string;
+  waiter_wake: WorkWaitWakeState;
+}
+
 export interface WorkEdge {
   created_at: string;
   from_id: string;
@@ -5790,6 +5817,15 @@ export type WorkGraphEventKind = "created" | "updated" | "readiness_observed" | 
 export type WorkOwnerKind = "principal" | "agent" | "session" | "mob" | "label";
 
 export type WorkStatus = "open" | "in_progress" | "blocked" | "completed" | "cancelled" | "failed";
+
+/** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
+export type WorkWaitCondition = "closed" | (string & {});
+
+/** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
+export type WorkWaitState = "waiting" | "satisfied" | "timed_out" | (string & {});
+
+/** A status word: the values listed are the ones this version knows, and a reader keeps any other word as it is. */
+export type WorkWaitWakeState = "not_owed" | "owed" | "delivered" | "undeliverable" | "owner_not_found" | (string & {});
 
 export const WORK_GRAPH_STATUSES = ["open", "in_progress", "blocked", "completed", "cancelled", "failed"] as const;
 export type WorkGraphStatus = typeof WORK_GRAPH_STATUSES[number];
@@ -9107,6 +9143,15 @@ export function parseAttentionListResult(value: unknown): AttentionListResult {
   };
 }
 
+/** Fail-closed wire parser for WorkWaitStatusPage (K21): throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkWaitStatusPage(value: unknown): WorkWaitStatusPage {
+  const data = expectWireObject(value, "WorkWaitStatusPage");
+  return {
+    ...(data["truncated"] === undefined || data["truncated"] === null ? {} : { truncated: expectWireBoolean(data["truncated"], "WorkWaitStatusPage.truncated") }),
+    waits: expectWireArray(requireWireField(data, "waits", "WorkWaitStatusPage"), "WorkWaitStatusPage.waits").map((entry) => parseWorkWaitStatusRow(entry)),
+  };
+}
+
 /** Fail-closed wire parser for WorkItemClaim (K21): throws MeerkatError(INVALID_RESPONSE). */
 export function parseWorkItemClaim(value: unknown): WorkItemClaim {
   const data = expectWireObject(value, "WorkItemClaim");
@@ -9228,6 +9273,22 @@ export function parseWorkAttentionBinding(value: unknown): WorkAttentionBinding 
   };
 }
 
+/** Fail-closed wire parser for WorkWaitStatusRow (K21): throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkWaitStatusRow(value: unknown): WorkWaitStatusRow {
+  const data = expectWireObject(value, "WorkWaitStatusRow");
+  return {
+    created_at: expectWireString(requireWireField(data, "created_at", "WorkWaitStatusRow"), "WorkWaitStatusRow.created_at"),
+    deadline_at: expectWireString(requireWireField(data, "deadline_at", "WorkWaitStatusRow"), "WorkWaitStatusRow.deadline_at"),
+    ...(data["ended_at"] === undefined || data["ended_at"] === null ? {} : { ended_at: expectWireString(data["ended_at"], "WorkWaitStatusRow.ended_at") }),
+    item_id: expectWireString(requireWireField(data, "item_id", "WorkWaitStatusRow"), "WorkWaitStatusRow.item_id"),
+    owner_wake: parseWorkWaitWakeState(requireWireField(data, "owner_wake", "WorkWaitStatusRow")),
+    state: parseWorkWaitState(requireWireField(data, "state", "WorkWaitStatusRow")),
+    until: parseWorkWaitCondition(requireWireField(data, "until", "WorkWaitStatusRow")),
+    wait_id: expectWireString(requireWireField(data, "wait_id", "WorkWaitStatusRow"), "WorkWaitStatusRow.wait_id"),
+    waiter_wake: parseWorkWaitWakeState(requireWireField(data, "waiter_wake", "WorkWaitStatusRow")),
+  };
+}
+
 /** Fail-closed wire parser for WorkOwnerKey (K21): throws MeerkatError(INVALID_RESPONSE). */
 export function parseWorkOwnerKey(value: unknown): WorkOwnerKey {
   const data = expectWireObject(value, "WorkOwnerKey");
@@ -9316,6 +9377,21 @@ export function parseWorkItemRef(value: unknown): WorkItemRef {
     namespace: expectWireString(requireWireField(data, "namespace", "WorkItemRef"), "WorkItemRef.namespace"),
     realm_id: expectWireString(requireWireField(data, "realm_id", "WorkItemRef"), "WorkItemRef.realm_id"),
   };
+}
+
+/** Wire parser for WorkWaitWakeState, a status word: a word this version does not know is kept as it is; a value that is no string throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkWaitWakeState(value: unknown): WorkWaitWakeState {
+  return expectWireString(value, "WorkWaitWakeState");
+}
+
+/** Wire parser for WorkWaitState, a status word: a word this version does not know is kept as it is; a value that is no string throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkWaitState(value: unknown): WorkWaitState {
+  return expectWireString(value, "WorkWaitState");
+}
+
+/** Wire parser for WorkWaitCondition, a status word: a word this version does not know is kept as it is; a value that is no string throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkWaitCondition(value: unknown): WorkWaitCondition {
+  return expectWireString(value, "WorkWaitCondition");
 }
 
 /** Fail-closed wire parser for WorkOwnerKind (K21): throws MeerkatError(INVALID_RESPONSE). */

@@ -352,6 +352,388 @@ Snapshots are single-namespace atomic observations containing captured store
 time, event high-water mark, bounded items, included edges/attention bindings,
 and machine-derived `ready_item_ids`.
 
+## Waits
+
+A wait records that somebody wants to be told when an item closes, and until
+when they are willing to wait. An agent opens one with
+[`workgraph_wait`](/reference/builtin-tools#workgraph_wait-wait-for-an-item-with-a-deadline).
+WorkGraph owns the wait: its record, its lifecycle machine
+(`WorkWaitLifecycleMachine`) and which wakes its ending owes. It still owns
+no timer and delivers nothing. A schedule host that serves the store fires
+each deadline and delivers each owed wake; where no such host runs, the tool
+is not offered and no wait can be opened through it. A caller of the public
+MCP server cannot open a wait: `workgraph_wait` is not on the server's tool
+list, and a call that names it is answered as an unknown tool.
+
+A wait is never a way around a host's schedule mandate gate. A host that
+would refuse to fire a schedule its own schedule service creates lends no
+timer, because a wait's deadline is such a schedule and could not fire.
+`rkat-rpc` over a stock-governed realm is such a host: each of its scheduled
+fires fails as `schedule_mandate_unavailable`, so `workgraph_wait` is absent
+from the tool list there, a call that names it opens nothing, and no wait
+and no schedule exist afterwards.
+
+### The wait record
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `wait_id` | `WorkWaitId` | Stable identity, `wait_<uuid>` for a wait the tool opens |
+| `realm_id`, `namespace` | string | The scope of the item |
+| `item_id` | `WorkItemId` | The item waited for |
+| `waiter` | `GoalAttentionTarget` | Who is told: `{"kind":"session","session_id":...}` or `{"kind":"owner","owner_key":...}` (a mob member's owner key) |
+| `until` | `closed` | The condition: the item reaches a terminal status |
+| `deadline_at` | RFC3339 timestamp | Fixed when the wait is opened; never moved |
+| `status` | object | Projection of the lifecycle: `{"state":"waiting"}`, `{"state":"satisfied","at":...}` or `{"state":"timed_out","at":...,"owner":...}` |
+| `created_at` | RFC3339 timestamp | Store time when the wait was opened |
+| `machine_state` | object | Generated lifecycle authority: the phase, the revision, the deadline and end time in milliseconds, and for each of the two wakes its cause and how it ended |
+| `wake_carrier_schedule_id` | string? | The id of a schedule the host armed to carry this wait's wakes, while it holds one; absent otherwise. An address of a host object, not a lifecycle fact |
+
+A wait leaves `waiting` once. It is `satisfied` when the item closes before
+the deadline, and `timed_out` when a host observes the deadline first. In
+`timed_out`, `owner` is the owner who held the item then, or `null` when
+nobody held it. There is no cancel: pausing or deleting the timer schedule
+does not end a wait.
+
+### Which wakes a wait owes
+
+| The wait ends as | Waiter | Item's owner |
+|------------------|--------|--------------|
+| `satisfied` (the item closed) | one wake, reason `condition_met` | none |
+| `timed_out` while an owner holds the item | one wake, reason `deadline_passed` | one wake, reason `deadline_passed` |
+| `timed_out` while nobody holds the item | one wake, reason `deadline_passed` | none |
+
+The two wakes are separate, each under its own key
+(`workgraph-wait:<wait id>:waiter` and `workgraph-wait:<wait id>:owner`).
+A waiter that also holds the item at the deadline is owed both.
+
+### What a woken turn receives
+
+A wake is a prompt: `Your wait on work item <id> ended: the item closed.`,
+`Your wait on work item <id> ended: its deadline passed and the item is
+still open.`, or for the owner `A wait on work item <id>, which you hold,
+ended: <the same ending>.` Beside it the wake carries one line of typed
+facts, the label `Work wait wake: ` and one JSON object:
+
+```json
+{"wait_id":"wait_0193a1c4-5d2e-7000-8000-000000000001","item_id":"work_prepare_visit_reminder","realm_id":"ops","namespace":"default","reason":"deadline_passed","recipient":"waiter","deadline_at":"2026-12-02T09:00:00Z","ended_at":"2026-12-02T09:00:00.412Z"}
+```
+
+- **A session** gets the prompt as an ordinary turn and the facts line as
+  request-only context: the model of that turn reads it, and it is not
+  written into the session's history.
+- **A mob member** gets the prompt and the facts line as one prompt text,
+  the facts as its last line, so the line is in the member's history. The
+  member's mob host delivers it to the member's current session, whichever
+  session that is when the wake is delivered.
+
+The facts line is for the model to read. Nothing parses it back, and no
+decision is taken from it.
+
+### How a wake ends
+
+A wake that is owed ends in one of three ways, each recorded in the wait's
+`machine_state`, and a wake that ended one way is never relabelled.
+
+| End | When |
+|-----|------|
+| Delivered | A host admitted the wake to its recipient and recorded it |
+| Undeliverable | One of two ways. A host positively states that the recipient is gone: an archived session, a retired member, a mob the host's own record says was destroyed. Ends once, at once; nobody is woken. Or the session host that holds a session states that it will never deliver a wake to it: the wake then waits, owed, for another host that serves the store, and ends at the stating host's first pass at or after the wait's deadline plus seven days |
+| Owner not found | No host could find the owner at all (a session the session host has no record of; a member of a mob no mob host of the surface holds). Ends at the first pass, at or after the wait's deadline plus seven days, in which a host still does not find the owner. Nothing says the owner ended, so this is not undeliverable |
+
+Otherwise the wake stays owed and the host delivers it again, under the same
+key, after a pause that starts at one second and doubles up to fifteen
+minutes. A stopped mob, a member that is retiring or broken, and a member
+between the retirement and the spawn of a respawn are owners a host holds:
+their wakes stay owed, however old, and are delivered when the owner can
+take them. A wake for a recipient of a kind the host delivers no wake to (an
+owner key that is neither a session's nor a mob member's) stays owed too;
+the receipt of `workgraph_wait` says so with `waiter_wake: "owed_only"`.
+
+The second way into the undeliverable end is a statement about one host. A
+session host can state, before any delivery is asked, that a session is
+stored and that this host will never deliver a wake to it, by a typed fact
+it holds about the session's record. No delivery is asked then. The wake
+stays owed, so another host that serves the same store may still deliver it,
+and every pass of the stating host tells the wait, with the time the pass
+observes. The first pass that observes a time at or after the wait's
+deadline plus seven days ends the wake as undeliverable. The wait's own
+machine keeps that time, as it does for an owner no host finds, and for
+either wake the host arms the wait's carrier for it. The carrier's own
+occurrence is such a pass, so on a host that still runs, and whose carrier
+is not paused, the end waits for no other pass; where the host stopped
+first, the wake ends at the first such pass of a later host. Such a wake
+does not end as owner not found, because the owner was
+found: the session is stored, and the host states that it will not wake it.
+Nothing in the statement says that the session ended. A host whose schedule
+mandate gate refuses the wake does none of that: there the wake stays owed
+for the refusal, the wait is told nothing and the wake does not age.
+
+Which hosts state it, and for what: `rkat-rpc`, `rkat-rest` and `rkat-mcp`
+state it for a help session that is stored and not live in the process,
+because a help session's tools exist only in the live process that made it.
+The host of an `rkat` run states it for the typed facts it reads before it
+builds a session: a help session, a store without hosting claims, a record
+with no metadata, a mob member's session (a member is delivered to through
+its mob) and a record the store cannot read. Where the stating host's
+schedule mandate gate passes the wake, a status read of the wait shows such
+a wake as owed until that host's first pass at or after seven days after the
+wait's deadline, and as undeliverable from that pass on, unless another host
+that serves the store delivered it first: the read then shows it as
+delivered.
+
+A wake is delivered only where a scheduled prompt would be. For a session's
+wake the host first reads what its session host states about the session,
+then asks its schedule mandate gate, and acts on what it read only where the
+gate passes the wake. The gate judges the wake as the wait's own timer
+schedule, the schedule the wait was opened under, exactly as it judges an
+occurrence of that schedule. Where the gate refuses, no delivery is asked,
+so no session is readied and no turn starts; the wake stays owed in the
+store with the mandate's reason, the host's log names the reason once, the
+wait is told nothing, no carrier is armed for the wake, and the wake does
+not age. That holds also for a session that host has no record of and for
+one its session host states it will never deliver a wake to. The gate judges
+the wake too where the read of the session's standing, or the host's probe
+of the session, fails: on a host whose gate refuses the wake it stays owed
+with the mandate's reason and is not asked for again after a pause; where
+the gate passes it, the wake stays owed as one that cannot be woken right
+now and is asked for again. Only a host
+whose gate passes the wake tells the wait, and there the wake of a session
+the host has no record of ends as owner not found, and the wake of one it
+will never deliver to ends as undeliverable, at that host's first pass at or
+after the wait's deadline plus seven days. A session a host states has ended
+is different: that
+is a fact about the session, not about the host, so its wake ends as
+undeliverable at once on any host, whatever that host's gate says. A host
+that may fire that schedule delivers the wake when it serves the store. A
+mob member's wake on a host that fires no schedule of its own is left owed
+the same way, and no carrier is armed for it.
+
+On a host that binds an agent the gate judges a mob member's wake by the
+timers of its wait, as it judges a session's wake. For a wake the gate
+refuses no carrier is armed and, inside a fired occurrence, the member is
+not asked for: the wake stays owed with the mandate's reason, the host's log
+names the reason once, the mob host is asked nothing, and the wake does not
+age. A host that binds no agent gives its one answer for every schedule. No
+stock host binds an agent, so no stock host reaches this case or the
+deleted-timer limit under Stated limits; an embedder's host that binds one
+does.
+
+Before a host asks a member's mob host to deliver a wake, it asks that mob
+host whether it holds the member's mob. The answer decides how the wake
+stands:
+
+- **The host holds the mob.** The delivery is asked, and what became of the
+  member is the delivery's to say. A mob that is stored and not loaded is
+  held, and so is a mob the host's own record says it destroyed.
+- **The host does not hold the mob here.** The delivery is not asked. The
+  wake stays owed, and this answer only starts its aging: the wake ends as
+  owner not found at the first pass, at or after the wait's deadline plus
+  seven days, in which the host answers so again. It never ends a wake as
+  undeliverable.
+- **The host cannot say.** A host that wraps a mob host and does not pass
+  the question on cannot say, and neither can a host that has not read its
+  stores yet. The delivery is asked. A wake that such a host leaves owed
+  does not age while the host still cannot say.
+
+A host that can say only after a delivery was asked is asked once more in
+the same occurrence, after a delivery that took nothing: when it then
+answers that it does not hold the mob, the wake ages from that occurrence
+on. The stock mob host takes another course for a mob no record names:
+while it has not read its stores it cannot say, so the delivery is asked and
+is deferred with nothing recorded, and the carrier's next occurrence asks
+first, is answered that the host does not hold the mob, and the wake ages
+from that occurrence on.
+
+The seven days are WorkGraph's: the fixed age the wait's machine compares,
+readable as the public constant
+`meerkat_workgraph::WORK_WAIT_OWNER_NOT_FOUND_AGE`. The pause lengths (one
+second to fifteen minutes) are private to the host. Neither length is
+promised to stay the same in a later release.
+
+### The schedules a wait uses
+
+| Schedule | Name | Host runnable | A caller's schedule tools |
+|----------|------|---------------|---------------------------|
+| The timer: one per wait, a one-off due at the deadline | `workgraph wait <wait id>` | `meerkat.workgraph.wait.v1` | Listed and readable; may be paused or deleted |
+| The carrier: at most one per wait, armed only when needed | `workgraph wait wake <wait id>` | `meerkat.workgraph.wait.carrier.v1` | Not listed; its id reads as an id that names nothing; cannot be updated, paused, resumed or deleted |
+
+The timer is an ordinary schedule. Pausing or deleting it does not end the
+wait and loses no wake: the host observes every due wait of the store once
+when it starts and at every run of any wait schedule, so a wait whose timer
+was lost is timed out then, later than its deadline.
+
+A wait's timer has one run. If a run of a wait schedule could not read the
+list of due waits, or its observation of a due wait failed, the host's own
+task observes the due waits again, at once and then after its pause, until a
+pass reads the list and observes without such a failure. A wait whose stored
+row cannot be read is left as it is and asks for no further pass: that is a
+row that does not decode, or one that decodes and is not a valid wait under
+the key of its row. The host's log names such a wait by its key only, and
+nothing the row holds.
+
+A mob member's wake is delivered through the member's mob host, which
+delivers inside a fired schedule occurrence. When no occurrence is in hand
+(the item closed early, or an earlier delivery could not be made), the host
+arms the wait's carrier, a schedule of its own, and the carrier's occurrence
+delivers. The host arms the same carrier again for a redelivery and deletes
+it when every wake of the wait has ended. The host also arms the carrier, in
+place, for a wake that waits out the seven days of an owner no host finds:
+it is due when that wake may end, and its occurrence asks for the owner once
+more and ends the wake then. It arms the carrier the same way for a
+session's wake whose host states it will never deliver it. No carrier is
+armed for a wake the host's schedule mandate gate refuses. A carrier is the
+host's object, not the caller's: a caller's schedule tools do not show it.
+
+Both runnable names are kept by every schedule service, from its
+construction: the timer's name is reserved and the carrier's is the host's
+own, in every process that opens the store, whether or not it serves waits.
+Creating a schedule on either name, or retargeting a schedule to one, is
+refused at a caller's door with
+`host runnable '<name>' is reserved by the host: a caller cannot create a
+schedule on it or retarget one to it`.
+
+### Stated limits
+
+- **A wake can be delivered twice across a host stop, in two cases.** A
+  host that stops after it delivered a wake and before it recorded the
+  delivery in the wait delivers again when it is back. Every delivery of one
+  wake carries the wake's key, also when a later occurrence of the carrier
+  makes it, and the recipient's record of that key decides what the second
+  delivery does. A session's runtime keeps the key with the input it
+  admitted, in the realm's runtime store: where that store is on disk, the
+  second delivery is answered as a duplicate and nothing is admitted. A mob
+  keeps one delivery record per key in the mob's store: where the mob is on
+  a SQLite store, the second delivery is answered from that record, and a
+  delivery the record shows begun is finished as the same work. A second
+  prompt can therefore reach a recipient only where that record did not
+  outlive the stop and the wait did: a session of a host that keeps its
+  runtime's inputs in memory and still serves the session after the stop,
+  and a member of a mob kept in memory that is created again under the same
+  mob id and member identity.
+- **Passes are serialized.** One delivery pass runs at a time over the
+  store's owed wakes. A mob host that is slow to answer delays the wakes of
+  other waits behind it. It does not delay other schedules.
+- **A carrier's occurrence can read `superseded`.** Arming a carrier again
+  revises its trigger, which supersedes an occurrence planned under the
+  earlier trigger. The wake is not lost: it is carried by the next
+  occurrence.
+- **A paused carrier holds its wake.** Only the host can pause a carrier.
+  While it is paused the host arms nothing for that wait, the member's wake
+  stays owed, and the host's log names the reason; it is delivered once the
+  carrier is resumed.
+- **A finished carrier can outlive its host's stop.** A carrier whose run
+  completed and whose host stopped before the pass that deletes it keeps its
+  schedule row. No host lists the schedules when it starts: the row is
+  deleted by the first pass of a later host that looks among the schedules
+  for the carrier of a wait whose record names none, and a host that never
+  makes that look keeps the row. It runs nothing and delivers nothing, and
+  no wake depends on it. The schedule tools do not show the row, and the
+  typed schedule methods of `rkat-rpc` and the `/schedules` routes of
+  `rkat-rest` hide it as the schedule tools do, in every process that opens
+  the store: the row is absent from a list, and a read, a change or an
+  occurrence read that names it by id is answered exactly as an id that
+  names nothing. The schedule service's own list holds the row, so a host
+  of another kind that lists the service's schedules itself shows it unless
+  it leaves out the host's own schedules as those two do.
+- **A member of a mob no host holds.** A member's wake whose mob no host of
+  the surface holds stays owed and ends, as owner not found, at the first
+  pass that asks for the mob at or after the wait's deadline plus seven
+  days; it never ends as undeliverable. Where the host
+  cannot say whether it holds the mob (a host that wraps the mob host and
+  does not pass the question on), such a wake does not age: it stays owed
+  until a host that can answer serves the store. A mob that is stored and
+  not loaded is held.
+- **A host's statement that it will never deliver a wake is about that host
+  alone.** A help session that is live in another process on the same store
+  is stated as never delivered by a host where it is not live, and the wake
+  ends at that host's first pass at or after the wait's deadline plus seven
+  days unless that other process's host delivers it first.
+- **What a session host cannot tell from "not now" stays owed and is asked
+  again, as before.** That is every readiness refusal of `rkat-rpc`,
+  `rkat-rest`, `rkat-mcp` and an embedder's runtime host that the host does
+  not state as a session it will never deliver a wake to, asked again after
+  a pause that doubles from one second up to fifteen minutes. A session
+  record the host of an `rkat` run cannot build from is refused for good by
+  that host: the wake stays owed there and that host does not ask for it
+  again by itself.
+- **A store without hosting claims.** It stops none of `rkat-rpc`,
+  `rkat-rest` and `rkat-mcp`: they deliver there; only the host of an `rkat`
+  run refuses such a store, and states it.
+- **A deleted timer on a host that binds an agent.** A host whose session
+  host binds an agent onto its scheduled sessions judges a session's wake by
+  the wait's timer schedule; a wait whose timer was deleted has no schedule
+  left to be judged by, so its session wake stays owed and that host does
+  not deliver it. The gate refuses such a wait's wake, so the wake stays
+  owed there with no end by itself, also when the session is one that host
+  cannot find or states it will never deliver a wake to. The wake of a
+  session a host states has ended still ends as undeliverable. A wait whose
+  timer is gone has no mandate left on such a host, and the gate refuses its
+  wakes for good: a session's wake, also one whose session the host could
+  not read, and a mob member's wake stay owed with the mandate's reason, get
+  no carrier, do not age and have no end by themselves.
+- **An observation that fails every time is asked again with no end.** A due
+  wait whose observation fails is observed again after every pause, and the
+  host does not tell an observation that will keep failing from one that
+  will succeed. While that lasts the host's pause grows to its longest and
+  stays there, so a wake that could not be delivered is tried again at that
+  pace; a newly owed wake still gets its pass at once.
+- **`rkat-rpc` over a stock-governed realm looks at waits only when it
+  starts.** It lends no timer, so nothing tells it of a wait that ends
+  later; a wake the store already owes is judged, refused and reported once
+  at that start.
+- **A wait is as durable as its WorkGraph store:** a wait in a store kept in
+  memory is lost with its process: it does not time out, and nobody is told.
+- **An earlier release does not serve waits.** See
+  [Upgrading](/guides/upgrading) for what a host of 0.9.19 does with a store
+  that holds waits.
+
+### Reading how waits stand
+
+Whether a wake is still owed is a fact of the wait's record, and it can be
+read without a host:
+
+| Reader | Door | Whose waits |
+|--------|------|-------------|
+| An agent | [`workgraph_wait_status`](/reference/builtin-tools#workgraph_wait_status-how-waits-and-their-wakes-stand) | Its own: the calling session's, or the calling mob member's |
+| A client of `rkat-rpc` | [`workgraph/waits`](/api/rpc#workgraph/waits) | Every waiter of the granted namespace; `waiter` narrows it |
+| An operator | `rkat workgraph waits` | Every waiter of the granted namespace; `--session` narrows it |
+
+There is no REST route, and the public MCP server's callers cannot call the
+tool.
+
+Each door answers the same rows (`WorkWaitStatusRow`), one per wait:
+
+| Member | Meaning |
+|--------|---------|
+| `wait_id`, `item_id` | The wait and the item it waits on |
+| `until` | What it waits for: `closed` |
+| `deadline_at`, `created_at` | When it gives up, and when it was opened |
+| `state` | `waiting`, `satisfied` (the item closed first) or `timed_out` (the deadline passed first) |
+| `ended_at` | When it ended; absent while it is waiting |
+| `waiter_wake` | How the waiter's wake stands |
+| `owner_wake` | How the wake of the owner the item had at the timeout stands |
+
+A wake word is `not_owed` (the wait owes no such wake), `owed` (the wait ended
+and no host has delivered the wake yet), `delivered`, `undeliverable` (the
+recipient is durably gone, so the wake ended) or `owner_not_found` (no host
+found the owner for the whole age a wake is kept). A row holds nothing else:
+no waiter, no owner, no realm and no text of the item.
+
+`until`, `state` and the two wake words are status words whose vocabularies
+may grow. A reader keeps a word it does not know and does not fail the read
+for it; the Python and TypeScript SDKs do so.
+
+With no `wait_id` a read lists, newest first, the waits that are still
+waiting and the waits that owe a wake. A wait that ended and owes nothing is
+not in that list; it is read by its `wait_id`. A read looks at no more than
+2000 waits of the scope in each of those two lists and answers
+`truncated: true` beyond that, or beyond its `limit` (50 by default, at most
+200).
+
+A wait of another waiter is never listed for a caller the read is bound to,
+and asked for by its id it is answered exactly as a wait that does not exist:
+one read of the store in both cases and the same refusal.
+
 ## Goal Attention Bindings
 
 An attention binding targets a session or a lowered owner. Its mode is one of
@@ -490,9 +872,14 @@ launched under an older binding digest.
 | `workgraph_add_evidence` | Add an evidence reference |
 | `workgraph_attention_reassign` | Reassign the active attention binding under its exact authority projection |
 | `workgraph_policy_escalate` | Monotonically tighten completion policy under active attention authority |
+| `workgraph_wait` | Wait for an item to close, until a deadline; see [Waits](#waits) |
+| `workgraph_wait_status` | Read how the caller's own waits and their wakes stand; see [Reading how waits stand](#reading-how-waits-stand) |
 
-The last two tools are injected only when a turn carries a matching active
-attention projection. Their arguments cannot manufacture delegated authority.
+The two tools before the last two are injected only when a turn carries a
+matching active attention projection. Their arguments cannot manufacture
+delegated authority. `workgraph_wait` is listed only while a schedule host
+serves the store's waits. `workgraph_wait_status` is listed wherever the
+store keeps waits a host can serve, with or without a host running.
 
 `workgraph_get` returns the unchanged full item when both `evidence_limit` and
 `evidence_cursor` are omitted. An explicit `evidence_limit` replaces
@@ -679,6 +1066,7 @@ same in both answers, and a cursor continues either.
 | `workgraph/events` | Read event history |
 | `workgraph/goal/status` | Read goal and attention status |
 | `workgraph/attention/list` | List attention bindings |
+| `workgraph/waits` | Read how waits and their wakes stand |
 
 General WorkGraph item mutation remains tool-owned. Attention reassignment and
 policy escalation are authority-bearing WorkGraph tool operations injected into
@@ -701,6 +1089,9 @@ The `GET` routes use query parameters such as `realm_id`, `namespace`,
 for items, ready and snapshot, and `after_seq` for events. The
 `POST /workgraph/goal/status` and `POST /workgraph/attention/list` routes
 accept JSON request bodies.
+
+How waits and their wakes stand has no REST route: it is read with the tool,
+the RPC method and the CLI ([Reading how waits stand](#reading-how-waits-stand)).
 
 `all_namespaces` remains present in generic filter wire shapes and CLI syntax,
 but the standard public services hold one namespace grant and reject it. A
@@ -800,6 +1191,7 @@ rkat workgraph goal-close <BINDING_ID> --expected-revision <N> [--status complet
 rkat workgraph attention-list [--namespace <NS>] [--status <STATUS>] [--json]
 rkat workgraph attention-pause <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
 rkat workgraph attention-resume <BINDING_ID> --expected-revision <N> [--namespace <NS>] [--json]
+rkat workgraph waits [--namespace <NS>] [--session <SESSION_ID>] [--wait <WAIT_ID>] [--item <ID>] [--owed] [--limit <N>] [--json]
 ```
 
 CLI commands use the same realm flags as other `rkat` commands.

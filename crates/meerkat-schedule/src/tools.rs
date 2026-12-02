@@ -504,7 +504,9 @@ fn writer_is_unrestricted(context: &meerkat_core::ToolDispatchContext) -> bool {
 /// no target and is judged on the schedule's own, and arguments the tools
 /// would refuse (a `target` that does not read among them) are refused here
 /// with the tools' own answer, never passed on unjudged. An update of an id
-/// no schedule holds is the tools' own refusal too. An update of a deleted
+/// no schedule holds is the tools' own refusal too, and so is one of a
+/// schedule the host keeps as its own
+/// ([`ScheduleService::is_host_owned`]). An update of a deleted
 /// schedule is not judged: nothing fires from it, and what the tools answer
 /// about its record stays theirs.
 pub(crate) async fn refuse_write_out_of_reach(
@@ -536,7 +538,9 @@ pub(crate) async fn refuse_write_out_of_reach(
             (args.schedule_id, args.update.target)
         };
         let schedule_id = parse_schedule_id(&schedule_id).map_err(tools_own_refusal)?;
-        let stored = match service.get(&schedule_id).await {
+        // The host's own schedule reads here as an id that names nothing:
+        // it is not judged, and the tools answer as they do for such an id.
+        let stored = match service.get_at_callers_door(&schedule_id).await {
             Ok(schedule) if schedule.phase == SchedulePhase::Deleted => return Ok(()),
             Ok(schedule) => schedule.target,
             Err(ScheduleDomainError::Store(ScheduleStoreError::ScheduleNotFound { .. })) => {
@@ -1205,6 +1209,14 @@ impl ScheduleToolFailure {
 /// names none: the surface's own, a receipt on an agent's tool dispatch and
 /// the whole schedule on a host's direct call. A call's `answer` argument
 /// names the other.
+///
+/// The schedule tools' door. A schedule the host keeps as its own
+/// ([`ScheduleService::is_host_owned`]) is not a caller's to see or write
+/// here: the list leaves it out, a get and a read of its occurrences answer
+/// as for an id that names nothing, and so do an update, a pause, a resume
+/// and a delete. A create on a name the host reserved or keeps as its own,
+/// and an update that retargets a schedule to one, are refused as the
+/// call's arguments.
 pub(crate) async fn run_schedule_tools_call(
     service: &ScheduleService,
     name: &str,
@@ -1215,13 +1227,14 @@ pub(crate) async fn run_schedule_tools_call(
         "meerkat_schedule_create" => {
             let answer = MutationAnswer::of(name, arguments, unnamed)?;
             let request: CreateScheduleRequest = parse_args(name, arguments)?;
+            refuse_reserved_host_runnable(service, &request.target)?;
             let schedule = service.create(request).await?;
             mutation_answer(name, answer, &schedule, ScheduleChange::Created)
         }
         "meerkat_schedule_get" => {
             let args: ScheduleIdArgs = parse_args(name, arguments)?;
             let schedule_id = parse_schedule_id(&args.schedule_id)?;
-            let schedule = service.get(&schedule_id).await?;
+            let schedule = service.get_at_callers_door(&schedule_id).await?;
             Ok(encode(name, ScheduleDetail::of(&schedule))?)
         }
         "meerkat_schedule_list" => {
@@ -1233,13 +1246,19 @@ pub(crate) async fn run_schedule_tools_call(
             let args: UpdateScheduleArgs = parse_args(name, arguments)?;
             let schedule_id = parse_schedule_id(&args.schedule_id)?;
             let changed = ScheduleChange::updated(&args.update);
-            let schedule = service.update(&schedule_id, args.update).await?;
+            if let Some(target) = &args.update.target {
+                refuse_reserved_host_runnable(service, target)?;
+            }
+            let schedule = service
+                .update_at_callers_door(&schedule_id, args.update)
+                .await?;
             mutation_answer(name, answer, &schedule, changed)
         }
         "meerkat_schedule_pause" => {
             let answer = MutationAnswer::of(name, arguments, unnamed)?;
             let args: ScheduleIdArgs = parse_args(name, arguments)?;
             let schedule_id = parse_schedule_id(&args.schedule_id)?;
+            service.get_at_callers_door(&schedule_id).await?;
             let schedule = service.pause(&schedule_id).await?;
             mutation_answer(name, answer, &schedule, ScheduleChange::Paused)
         }
@@ -1247,6 +1266,7 @@ pub(crate) async fn run_schedule_tools_call(
             let answer = MutationAnswer::of(name, arguments, unnamed)?;
             let args: ScheduleIdArgs = parse_args(name, arguments)?;
             let schedule_id = parse_schedule_id(&args.schedule_id)?;
+            service.get_at_callers_door(&schedule_id).await?;
             let schedule = service.resume(&schedule_id).await?;
             mutation_answer(name, answer, &schedule, ScheduleChange::Resumed)
         }
@@ -1254,6 +1274,7 @@ pub(crate) async fn run_schedule_tools_call(
             let answer = MutationAnswer::of(name, arguments, unnamed)?;
             let args: ScheduleIdArgs = parse_args(name, arguments)?;
             let schedule_id = parse_schedule_id(&args.schedule_id)?;
+            service.get_at_callers_door(&schedule_id).await?;
             let schedule = service.delete(&schedule_id).await?;
             mutation_answer(name, answer, &schedule, ScheduleChange::Deleted)
         }
@@ -1267,6 +1288,21 @@ pub(crate) async fn run_schedule_tools_call(
         ))
         .into()),
     }
+}
+
+/// The tools' refusal of a target on a host runnable the host keeps for
+/// itself ([`ScheduleService::reserve_host_runnable`]): the call's
+/// arguments are refused, naming the runnable. Asked about the target a
+/// create writes and the target an update writes, before anything is
+/// written. The service's own `create` and `update` are a host's writes
+/// and do not ask.
+fn refuse_reserved_host_runnable(
+    service: &ScheduleService,
+    target: &TargetBinding,
+) -> Result<(), ScheduleToolError> {
+    service
+        .refuse_reserved_host_runnable(target)
+        .map_err(|refusal| ScheduleToolError::invalid_arguments(refusal.to_string()))
 }
 
 fn parse_args<T>(name: &str, arguments: &Value) -> Result<T, ScheduleToolError>
@@ -1641,7 +1677,9 @@ async fn list_schedule_summaries(
         other => other,
     };
     let mut schedules = service.list().await?;
-    schedules.retain(|schedule| keep(schedule));
+    // The host's own schedules are never a caller's to list, whatever a
+    // host's filter admits.
+    schedules.retain(|schedule| !service.is_host_owned(schedule) && keep(schedule));
     if let Some(phase) = args.phase {
         schedules.retain(|schedule| schedule.phase == phase);
     }
@@ -1800,6 +1838,25 @@ fn bounded_head(text: &str, limit: usize) -> String {
     }
 }
 
+/// Whether `schedule_id` names a schedule the host keeps as its own
+/// ([`ScheduleService::is_host_owned`]). The occurrence reads ask it, after
+/// they checked their arguments: of the host's own schedule a caller reads
+/// what it reads of an id that names nothing, which is no occurrence. A
+/// service that keeps no runnable as the host's own is not read.
+async fn names_a_hosts_own_schedule(
+    service: &ScheduleService,
+    schedule_id: &ScheduleId,
+) -> Result<bool, ScheduleDomainError> {
+    if !service.keeps_host_owned_runnables() {
+        return Ok(false);
+    }
+    match service.get(schedule_id).await {
+        Ok(schedule) => Ok(service.is_host_owned(&schedule)),
+        Err(ScheduleDomainError::Store(ScheduleStoreError::ScheduleNotFound { .. })) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// `meerkat_schedule_occurrences`. Phase and due bounds go to the store as an
 /// [`OccurrenceFilter`], which applies them in its query; the cursor and page
 /// cut are applied here on the store's
@@ -1826,10 +1883,14 @@ async fn bounded_occurrences(
         let occurrence_id = OccurrenceId::parse(raw).map_err(|error| {
             ScheduleToolError::invalid_arguments(format!("invalid occurrence_id: {error}"))
         })?;
-        let Some(occurrence) = service
-            .get_schedule_occurrence(schedule_id, &occurrence_id)
-            .await?
-        else {
+        let occurrence = if names_a_hosts_own_schedule(service, schedule_id).await? {
+            None
+        } else {
+            service
+                .get_schedule_occurrence(schedule_id, &occurrence_id)
+                .await?
+        };
+        let Some(occurrence) = occurrence else {
             return Err(ScheduleToolError {
                 code: NOT_FOUND,
                 message: "occurrence not found for this schedule".into(),
@@ -1881,20 +1942,25 @@ async fn bounded_occurrences(
         (after, cursor) => after.or(cursor),
     };
     let mut fetch = limit + if after_key.is_some() { 2 } else { 1 };
+    let hosts_own = names_a_hosts_own_schedule(service, schedule_id).await?;
     let mut rows = loop {
-        let mut rows = service
-            .list_occurrences_matching(
-                schedule_id,
-                OccurrenceFilter {
-                    schedule_id: None,
-                    phase: args.phase,
-                    include_terminal: true,
-                    due_after_utc: store_due_after,
-                    due_before_utc: due_before,
-                    limit: Some(fetch),
-                },
-            )
-            .await?;
+        let mut rows = if hosts_own {
+            Vec::new()
+        } else {
+            service
+                .list_occurrences_matching(
+                    schedule_id,
+                    OccurrenceFilter {
+                        schedule_id: None,
+                        phase: args.phase,
+                        include_terminal: true,
+                        due_after_utc: store_due_after,
+                        due_before_utc: due_before,
+                        limit: Some(fetch),
+                    },
+                )
+                .await?
+        };
         let exhausted = rows.len() < fetch;
         rows.sort_by_key(OccurrencePageKey::of);
         if let Some(after) = &after_key {
@@ -3425,6 +3491,121 @@ mod tests {
             .await
             .expect("list");
         assert_eq!(listed["schedules"], json!([]));
+    }
+
+    /// A host runnable the host reserved for itself is refused at the
+    /// tools' door: a create on it stores nothing, and an update that
+    /// retargets a schedule to it leaves the stored target as it was. The
+    /// refusal is the tools' invalid-arguments answer and names the
+    /// runnable. The list is exactly what the host handed in: the same name
+    /// is accepted over a service that reserved nothing, another runnable
+    /// still round-trips over the reserving service, and the host's own
+    /// write through the service is never refused.
+    #[tokio::test]
+    async fn a_host_runnable_the_host_reserved_is_refused_at_the_tools_door() {
+        const RESERVED: &str = "host.reserved.v1";
+        let reserved = json!({"target_kind": "host_runnable", "runnable": RESERVED});
+        let other = json!({"target_kind": "host_runnable", "runnable": "published-report"});
+        let request_on = |target: &Value| {
+            let mut request = serde_json::to_value(schedule_request()).expect("valid request");
+            request["target"] = target.clone();
+            request
+        };
+
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        service.reserve_host_runnable(
+            crate::HostRunnableName::parse(RESERVED).expect("runnable name"),
+        );
+
+        // Create, through the wire form and through an agent's dispatch.
+        let refused =
+            handle_schedule_tools_call(&service, "meerkat_schedule_create", &request_on(&reserved))
+                .await
+                .expect_err("a create on a reserved runnable is refused");
+        assert_eq!(refused.code, INVALID_ARGUMENTS);
+        assert!(
+            refused.message.contains(RESERVED),
+            "the refusal names the runnable: {}",
+            refused.message
+        );
+        let dispatcher = ScheduleToolDispatcher::new(service.clone());
+        let raw = RawValue::from_string(request_on(&reserved).to_string()).expect("raw request");
+        let refused = dispatcher
+            .dispatch(tool_call(
+                "reserved-create",
+                "meerkat_schedule_create",
+                raw.as_ref(),
+            ))
+            .await
+            .expect_err("an agent's create on a reserved runnable is refused");
+        assert!(
+            matches!(refused, ToolError::InvalidArguments { .. }),
+            "{refused:?}"
+        );
+        let listed = handle_schedule_tools_call(&service, "meerkat_schedule_list", &json!({}))
+            .await
+            .expect("list");
+        assert_eq!(listed["schedules"], json!([]), "nothing was stored");
+
+        // Another runnable is created as before; retargeting it to the
+        // reserved one is refused and changes nothing.
+        let created =
+            handle_schedule_tools_call(&service, "meerkat_schedule_create", &request_on(&other))
+                .await
+                .expect("a runnable the host did not reserve");
+        let schedule_id = created["schedule_id"].as_str().expect("schedule id");
+        let refused = handle_schedule_tools_call(
+            &service,
+            "meerkat_schedule_update",
+            &json!({"schedule_id": schedule_id, "target": reserved}),
+        )
+        .await
+        .expect_err("an update that retargets to a reserved runnable is refused");
+        assert_eq!(refused.code, INVALID_ARGUMENTS);
+        assert!(refused.message.contains(RESERVED), "{}", refused.message);
+        let stored = handle_schedule_tools_call(
+            &service,
+            "meerkat_schedule_get",
+            &json!({"schedule_id": schedule_id}),
+        )
+        .await
+        .expect("get");
+        assert_eq!(stored["target"], other, "the stored target is unchanged");
+        assert_eq!(
+            stored["revision"], created["revision"],
+            "nothing was revised"
+        );
+
+        // An update that writes no target is not asked.
+        handle_schedule_tools_call(
+            &service,
+            "meerkat_schedule_update",
+            &json!({"schedule_id": schedule_id, "name": "renamed"}),
+        )
+        .await
+        .expect("an update that writes no target");
+
+        // The host's own write through the service is never refused.
+        let mut own = schedule_request();
+        own.target = TargetBinding::host_runnable(crate::HostRunnableTargetBinding {
+            runnable: crate::HostRunnableName::parse(RESERVED).expect("runnable name"),
+            params: None,
+        });
+        service
+            .create(own)
+            .await
+            .expect("the host schedules on its own reserved runnable");
+
+        // No name is reserved by its spelling: a service that reserved
+        // nothing takes the same call.
+        let unreserved = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        handle_schedule_tools_call(
+            &unreserved,
+            "meerkat_schedule_create",
+            &request_on(&reserved),
+        )
+        .await
+        .expect("no host reserved the name over this service");
     }
 
     /// The schedule tools refuse a `reasoning_effort` member written directly
@@ -8619,5 +8800,500 @@ mod tests {
             .map(|(writer, _)| writer)
             .collect::<Vec<_>>();
         assert_eq!(writers, vec![built_for, named]);
+    }
+
+    /// A runnable name the host keeps as its own in these tests.
+    const HOST_OWNED: &str = "host.owned.v1";
+    /// A runnable name the host reserves, and no more, in these tests.
+    const HOST_RESERVED: &str = "host.reserved.v1";
+
+    /// A service whose host reserved [`HOST_RESERVED`] and keeps the
+    /// schedules on [`HOST_OWNED`] as its own.
+    fn service_with_both_host_classes() -> ScheduleService {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        service.reserve_host_runnable(
+            crate::HostRunnableName::parse(HOST_RESERVED).expect("runnable name"),
+        );
+        service.reserve_host_owned_runnable(
+            crate::HostRunnableName::parse(HOST_OWNED).expect("runnable name"),
+        );
+        service
+    }
+
+    /// A schedule on the host runnable `runnable`, written as a host writes
+    /// its own: through the service, never through the tools.
+    async fn hosts_own_schedule(service: &ScheduleService, runnable: &str) -> Schedule {
+        let mut own = schedule_request();
+        own.target = TargetBinding::host_runnable(crate::HostRunnableTargetBinding {
+            runnable: crate::HostRunnableName::parse(runnable).expect("runnable name"),
+            params: None,
+        });
+        service.create(own).await.expect("the host's own schedule")
+    }
+
+    /// The bytes of a tool error on the wire.
+    fn wire(error: &ScheduleToolError) -> String {
+        serde_json::to_string(error).expect("a tool error as JSON")
+    }
+
+    /// The two names of the WorkGraph wait host are kept by every schedule
+    /// service from its construction, whoever made the service. A second
+    /// service over the same store, as another composition of the process
+    /// or another process on the realm holds one, keeps them as the host's
+    /// own service does: over it the host's carrier is not listed, a read
+    /// and every write of it answer byte for byte as for an id that names
+    /// nothing, and a caller's create on either name is refused. The wait's
+    /// timer stays a schedule a caller lists and reads. The host's own
+    /// calls, through any service, are never refused.
+    #[tokio::test]
+    async fn every_service_keeps_the_wait_hosts_names_from_its_construction() {
+        const TIMER: &str = "meerkat.workgraph.wait.v1";
+        const CARRIER: &str = "meerkat.workgraph.wait.carrier.v1";
+        let store: Arc<dyn crate::ScheduleStore> = Arc::new(MemoryScheduleStore::default());
+        let host = ScheduleService::new(Arc::clone(&store));
+        let other = ScheduleService::new(Arc::clone(&store));
+        let carrier = hosts_own_schedule(&host, CARRIER).await;
+        let timer = hosts_own_schedule(&host, TIMER).await;
+        assert!(
+            other.is_host_owned(&carrier),
+            "a service that was handed no name keeps the carrier's as the host's own"
+        );
+        assert!(
+            !other.is_host_owned(&timer),
+            "the timer's name is reserved, not hidden"
+        );
+        let carrier_id = carrier.schedule_id.to_string();
+        let timer_id = timer.schedule_id.to_string();
+        let unknown = ScheduleId::new().to_string();
+
+        let listed = handle_schedule_tools_call(&other, "meerkat_schedule_list", &json!({}))
+            .await
+            .expect("list");
+        assert_eq!(listed_ids(&listed), Ok(vec![timer_id.clone()]));
+        let read = handle_schedule_tools_call(
+            &other,
+            "meerkat_schedule_get",
+            &json!({ "schedule_id": timer_id }),
+        )
+        .await
+        .expect("the timer is read as an ordinary schedule");
+        assert_eq!(read["schedule_id"], json!(timer_id));
+
+        let calls = [
+            ("meerkat_schedule_get", json!({})),
+            ("meerkat_schedule_update", json!({"name": "renamed"})),
+            ("meerkat_schedule_pause", json!({})),
+            ("meerkat_schedule_resume", json!({})),
+            ("meerkat_schedule_delete", json!({})),
+        ];
+        for (tool, args) in &calls {
+            let of = |id: &str| {
+                let mut args = args.clone();
+                args["schedule_id"] = json!(id);
+                args
+            };
+            let nothing = handle_schedule_tools_call(&other, tool, &of(&unknown))
+                .await
+                .expect_err("an id that names nothing");
+            assert_eq!(nothing.code, NOT_FOUND, "{tool}");
+            let hidden = handle_schedule_tools_call(&other, tool, &of(&carrier_id))
+                .await
+                .expect_err("the host's carrier is not a caller's to read or write");
+            assert_eq!(wire(&hidden), wire(&nothing), "{tool}");
+        }
+        assert_eq!(
+            host.get(&carrier.schedule_id).await.expect("stored"),
+            carrier,
+            "the host's carrier is as it was"
+        );
+
+        for runnable in [TIMER, CARRIER] {
+            let mut request = serde_json::to_value(schedule_request()).expect("valid request");
+            request["target"] = json!({"target_kind": "host_runnable", "runnable": runnable});
+            let refused = handle_schedule_tools_call(&other, "meerkat_schedule_create", &request)
+                .await
+                .expect_err("a caller's create on a name of the wait host is refused");
+            assert_eq!(refused.code, INVALID_ARGUMENTS, "{runnable}");
+            assert!(refused.message.contains(runnable), "{}", refused.message);
+        }
+
+        other
+            .delete(&carrier.schedule_id)
+            .await
+            .expect("a host's own delete, through any service, is not refused");
+    }
+
+    /// A schedule on a runnable the host keeps as its own is not a caller's
+    /// to see. The list leaves it out, under a host's own filter too. A get
+    /// of it, a page of its occurrences and a read of one of its occurrences
+    /// answer byte for byte as the same call answers for an id that names
+    /// nothing, on the wire and through an agent's dispatch, while it is
+    /// live and after the host deleted it. A schedule on a name the host
+    /// only reserved is listed and read as before, and the two names sit in
+    /// their own classes.
+    #[tokio::test]
+    async fn a_host_owned_schedule_is_not_listed_and_reads_as_an_id_that_names_nothing() {
+        let service = service_with_both_host_classes();
+        let names = |listed: Vec<crate::HostRunnableName>| {
+            listed
+                .iter()
+                .map(|name| name.as_str().to_string())
+                .collect::<Vec<_>>()
+        };
+        // Each class holds the name handed in beside the wait host's name
+        // every service keeps from its construction.
+        assert_eq!(
+            names(service.host_owned_runnables()),
+            vec![HOST_OWNED, crate::WORKGRAPH_WAIT_CARRIER_RUNNABLE]
+        );
+        assert_eq!(
+            names(service.reserved_host_runnables()),
+            vec![HOST_RESERVED, crate::WORKGRAPH_WAIT_RUNNABLE]
+        );
+        let owned = hosts_own_schedule(&service, HOST_OWNED).await;
+        let reserved = hosts_own_schedule(&service, HOST_RESERVED).await;
+        assert!(service.is_host_owned(&owned));
+        assert!(!service.is_host_owned(&reserved));
+        let owned_id = owned.schedule_id.to_string();
+        let reserved_id = reserved.schedule_id.to_string();
+        let unknown = ScheduleId::new().to_string();
+        let dispatcher = ScheduleToolDispatcher::new(service.clone());
+        let dispatched = |name: &'static str, args: Value| {
+            let dispatcher = &dispatcher;
+            async move {
+                let raw = RawValue::from_string(args.to_string()).expect("raw arguments");
+                dispatcher
+                    .dispatch(tool_call("host-owned", name, raw.as_ref()))
+                    .await
+                    .map(|outcome| outcome.result.text_content())
+                    .map_err(|error| format!("{error:?}"))
+            }
+        };
+
+        // The list, and the list under a host's filter that admits all.
+        let listed = handle_schedule_tools_call(&service, "meerkat_schedule_list", &json!({}))
+            .await
+            .expect("list");
+        assert_eq!(listed_ids(&listed), Ok(vec![reserved_id.clone()]));
+        assert_eq!(listed["page"]["returned"], json!(1));
+        let raw = RawValue::from_string("{}".to_string()).expect("raw arguments");
+        let filtered = dispatch_schedule_list_where(
+            &service,
+            tool_call("host-owned", "meerkat_schedule_list", raw.as_ref()),
+            &|_| true,
+        )
+        .await
+        .expect("list under a host's filter");
+        let filtered: Value =
+            serde_json::from_str(&filtered.result.text_content()).expect("the list reply");
+        assert_eq!(listed_ids(&filtered), Ok(vec![reserved_id.clone()]));
+
+        // A get.
+        let get = |id: &str| {
+            let args = json!({ "schedule_id": id });
+            let service = &service;
+            async move { handle_schedule_tools_call(service, "meerkat_schedule_get", &args).await }
+        };
+        let nothing = get(&unknown).await.expect_err("an id that names nothing");
+        assert_eq!(nothing.code, NOT_FOUND);
+        let hidden = get(&owned_id)
+            .await
+            .expect_err("the host's own schedule is not a caller's to read");
+        assert_eq!(wire(&hidden), wire(&nothing));
+        assert_eq!(
+            dispatched("meerkat_schedule_get", json!({ "schedule_id": owned_id })).await,
+            dispatched("meerkat_schedule_get", json!({ "schedule_id": unknown })).await,
+        );
+        let read = get(&reserved_id)
+            .await
+            .expect("a schedule on a reserved name is read as before");
+        assert_eq!(read["schedule_id"], json!(reserved_id));
+
+        // A page of its occurrences, and one occurrence of it by id.
+        let occurrences = service
+            .list_occurrences(&owned.schedule_id)
+            .await
+            .expect("the occurrences of the host's schedule");
+        assert!(
+            !occurrences.is_empty(),
+            "the host's schedule has planned occurrences"
+        );
+        let page = |id: &str| {
+            let args = json!({ "schedule_id": id });
+            let service = &service;
+            async move {
+                handle_schedule_tools_call(service, "meerkat_schedule_occurrences", &args).await
+            }
+        };
+        assert_eq!(
+            page(&owned_id)
+                .await
+                .expect("a page of occurrences")
+                .to_string(),
+            page(&unknown)
+                .await
+                .expect("a page of occurrences")
+                .to_string(),
+        );
+        assert_eq!(
+            dispatched(
+                "meerkat_schedule_occurrences",
+                json!({ "schedule_id": owned_id })
+            )
+            .await,
+            dispatched(
+                "meerkat_schedule_occurrences",
+                json!({ "schedule_id": unknown })
+            )
+            .await,
+        );
+        let shown = page(&reserved_id).await.expect("a page of occurrences");
+        assert!(
+            !shown["occurrences"]
+                .as_array()
+                .expect("occurrences")
+                .is_empty(),
+            "the occurrences of a schedule on a reserved name are read as before"
+        );
+        let occurrence_id = occurrences[0].occurrence_id.to_string();
+        let one = |id: &str| {
+            let args = json!({ "schedule_id": id, "occurrence_id": occurrence_id });
+            let service = &service;
+            async move {
+                handle_schedule_tools_call(service, "meerkat_schedule_occurrences", &args).await
+            }
+        };
+        let nothing_of_it = one(&unknown)
+            .await
+            .expect_err("an occurrence of another schedule");
+        assert_eq!(nothing_of_it.code, NOT_FOUND);
+        let hidden_occurrence = one(&owned_id)
+            .await
+            .expect_err("an occurrence of the host's own schedule is not a caller's to read");
+        assert_eq!(wire(&hidden_occurrence), wire(&nothing_of_it));
+
+        // The host deletes its own schedule through the service; what is
+        // left of it is not a caller's to read either.
+        let deleted = service
+            .delete(&owned.schedule_id)
+            .await
+            .expect("the host deletes its own schedule");
+        assert_eq!(deleted.phase, SchedulePhase::Deleted);
+        let hidden = get(&owned_id)
+            .await
+            .expect_err("a deleted schedule of the host's is not a caller's to read");
+        assert_eq!(wire(&hidden), wire(&nothing));
+    }
+
+    /// A caller cannot write to a schedule the host keeps as its own, nor
+    /// make one. A create on the host-owned name and an update that
+    /// retargets a schedule to it are refused as on a reserved name: the
+    /// call's arguments, naming the runnable. Any other update, a pause, a
+    /// resume and a delete of the host's schedule answer byte for byte as
+    /// the same call answers for an id that names nothing, the host's
+    /// schedule stays as it was, and the host's judge is not asked about
+    /// it. The service's own calls are the host's and are never refused.
+    #[tokio::test]
+    async fn a_callers_write_to_a_host_owned_schedule_is_refused_as_one_that_does_not_exist() {
+        let service = service_with_both_host_classes();
+        let owned = hosts_own_schedule(&service, HOST_OWNED).await;
+        let owned_id = owned.schedule_id.to_string();
+        let unknown = ScheduleId::new().to_string();
+        let onto_owned = json!({"target_kind": "host_runnable", "runnable": HOST_OWNED});
+
+        // A create on the name, and a retarget to it.
+        let mut request = serde_json::to_value(schedule_request()).expect("valid request");
+        request["target"] = onto_owned.clone();
+        let refused = handle_schedule_tools_call(&service, "meerkat_schedule_create", &request)
+            .await
+            .expect_err("a caller's create on a host-owned runnable is refused");
+        assert_eq!(refused.code, INVALID_ARGUMENTS);
+        assert!(refused.message.contains(HOST_OWNED), "{}", refused.message);
+        let ordinary = service
+            .create(schedule_request())
+            .await
+            .expect("an ordinary schedule");
+        let refused = handle_schedule_tools_call(
+            &service,
+            "meerkat_schedule_update",
+            &json!({"schedule_id": ordinary.schedule_id, "target": onto_owned}),
+        )
+        .await
+        .expect_err("an update that retargets to a host-owned runnable is refused");
+        assert_eq!(refused.code, INVALID_ARGUMENTS);
+        assert!(refused.message.contains(HOST_OWNED), "{}", refused.message);
+        assert_eq!(
+            service.get(&ordinary.schedule_id).await.expect("stored"),
+            ordinary,
+            "nothing was written"
+        );
+
+        // Every other write, on the wire.
+        let writes = [
+            ("meerkat_schedule_update", json!({"name": "renamed"})),
+            ("meerkat_schedule_pause", json!({})),
+            ("meerkat_schedule_resume", json!({})),
+            ("meerkat_schedule_delete", json!({})),
+        ];
+        let call = |args: &Value, id: &str| {
+            let mut args = args.clone();
+            args["schedule_id"] = json!(id);
+            args
+        };
+        for (tool, args) in &writes {
+            let nothing = handle_schedule_tools_call(&service, tool, &call(args, &unknown))
+                .await
+                .expect_err("an id that names nothing");
+            assert_eq!(nothing.code, NOT_FOUND, "{tool}");
+            let hidden = handle_schedule_tools_call(&service, tool, &call(args, &owned_id))
+                .await
+                .expect_err("the host's own schedule is not a caller's to write");
+            assert_eq!(wire(&hidden), wire(&nothing), "{tool}");
+        }
+        assert_eq!(
+            service.get(&owned.schedule_id).await.expect("stored"),
+            owned,
+            "the host's schedule is as it was"
+        );
+
+        // An update whose target the service refuses before it reads the
+        // schedule (the host that judged identity targets stopped) answers
+        // alike for both.
+        struct VouchingProbe;
+        #[async_trait]
+        impl crate::ScheduleIdentityTargetProbe for VouchingProbe {
+            async fn probe_identity_target(
+                &self,
+                _binding: &IdentityTargetBinding,
+            ) -> Result<crate::IdentityTargetDeliverability, ScheduleDomainError> {
+                Ok(crate::IdentityTargetDeliverability::Deliverable)
+            }
+        }
+        let stopped = service_with_both_host_classes();
+        let owned_there = hosts_own_schedule(&stopped, HOST_OWNED).await;
+        let probe: Arc<dyn crate::ScheduleIdentityTargetProbe> = Arc::new(VouchingProbe);
+        stopped.attach_identity_target_probe(&probe);
+        drop(probe);
+        let to_an_identity =
+            serde_json::to_value(TargetBinding::identity(IdentityTargetBinding::resumable(
+                "domain:ops",
+                ScheduledSessionAction::Prompt {
+                    prompt: ContentInput::from("tool surface"),
+                    system_prompt: None,
+                    render_metadata: None,
+                    skill_refs: Vec::new(),
+                    additional_instructions: Vec::new(),
+                },
+            )))
+            .expect("an identity target");
+        let retarget = |id: String| {
+            let args = json!({"schedule_id": id, "target": to_an_identity});
+            let stopped = &stopped;
+            async move {
+                handle_schedule_tools_call(stopped, "meerkat_schedule_update", &args)
+                    .await
+                    .expect_err("no host judges identity targets")
+            }
+        };
+        let nothing = retarget(unknown.clone()).await;
+        assert_eq!(nothing.code, CAPABILITY_UNAVAILABLE);
+        assert_eq!(
+            wire(&retarget(owned_there.schedule_id.to_string()).await),
+            wire(&nothing)
+        );
+
+        // Through an agent's dispatch, in a session's turn, over a host
+        // whose judge finds every target out of reach: the judge is not
+        // asked about the host's schedule, and the answer is the one for an
+        // id that names nothing.
+        let (judged, judge, tools) = judged_tools(crate::ScheduleWriteVerdict::OutOfReach);
+        judged.reserve_host_owned_runnable(
+            crate::HostRunnableName::parse(HOST_OWNED).expect("runnable name"),
+        );
+        let owned_here = hosts_own_schedule(&judged, HOST_OWNED).await;
+        let writer = SessionId::new();
+        for (tool, args) in &writes {
+            let nothing = judged_call(&tools, &turn_of(&writer), tool, call(args, &unknown))
+                .await
+                .expect_err("an id that names nothing");
+            let hidden = judged_call(
+                &tools,
+                &turn_of(&writer),
+                tool,
+                call(args, &owned_here.schedule_id.to_string()),
+            )
+            .await
+            .expect_err("the host's own schedule is not a caller's to write");
+            assert_eq!(format!("{hidden:?}"), format!("{nothing:?}"), "{tool}");
+        }
+        assert!(
+            judge.asked().is_empty(),
+            "the judge is not asked about the host's own schedule: {:?}",
+            judge.asked()
+        );
+        assert_eq!(
+            judged.get(&owned_here.schedule_id).await.expect("stored"),
+            owned_here,
+            "the host's schedule is as it was"
+        );
+
+        // The host's own calls go through the service and are never
+        // refused: it revises, pauses, resumes and deletes its schedule.
+        let revised = service
+            .update(
+                &owned.schedule_id,
+                UpdateScheduleRequest {
+                    trigger: Some(TriggerSpec::Once {
+                        due_at_utc: Utc::now() + Duration::hours(1),
+                    }),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("the host revises its own schedule");
+        assert!(revised.revision > owned.revision);
+        service
+            .pause(&owned.schedule_id)
+            .await
+            .expect("the host pauses its own schedule");
+        service
+            .resume(&owned.schedule_id)
+            .await
+            .expect("the host resumes its own schedule");
+        let deleted = service
+            .delete(&owned.schedule_id)
+            .await
+            .expect("the host deletes its own schedule");
+        assert_eq!(deleted.phase, SchedulePhase::Deleted);
+    }
+
+    /// A schedule on a name the host only reserved stays a caller's: the
+    /// tools read it, update it without a new target, pause it, resume it
+    /// and delete it, as they do any schedule.
+    #[tokio::test]
+    async fn a_schedule_on_a_reserved_runnable_stays_a_callers_to_pause_and_delete() {
+        let service = service_with_both_host_classes();
+        let reserved = hosts_own_schedule(&service, HOST_RESERVED).await;
+        let id = json!({ "schedule_id": reserved.schedule_id });
+        let renamed = handle_schedule_tools_call(
+            &service,
+            "meerkat_schedule_update",
+            &json!({"schedule_id": reserved.schedule_id, "name": "renamed"}),
+        )
+        .await
+        .expect("an update that writes no target");
+        assert_eq!(renamed["name"], json!("renamed"));
+        let paused = handle_schedule_tools_call(&service, "meerkat_schedule_pause", &id)
+            .await
+            .expect("pause");
+        assert_eq!(paused["phase"], json!("paused"));
+        let resumed = handle_schedule_tools_call(&service, "meerkat_schedule_resume", &id)
+            .await
+            .expect("resume");
+        assert_eq!(resumed["phase"], json!("active"));
+        let deleted = handle_schedule_tools_call(&service, "meerkat_schedule_delete", &id)
+            .await
+            .expect("delete");
+        assert_eq!(deleted["phase"], json!("deleted"));
     }
 }

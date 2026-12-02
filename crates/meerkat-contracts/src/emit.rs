@@ -423,6 +423,14 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WorkCompletionPolicy": schema_for!(meerkat_workgraph::WorkCompletionPolicy),
         "WorkItem": schema_for!(meerkat_workgraph::WorkItem),
         "WorkItemRef": schema_for!(meerkat_workgraph::WorkItemRef),
+        // The typed read of waits (`workgraph/waits`): its request, its
+        // answer, one row of it, and the three closed words a row holds.
+        "WorkWaitCondition": schema_for!(meerkat_workgraph::WorkWaitCondition),
+        "WorkWaitState": schema_for!(meerkat_workgraph::WorkWaitState),
+        "WorkWaitStatusPage": schema_for!(meerkat_workgraph::WorkWaitStatusPage),
+        "WorkWaitStatusRequest": schema_for!(meerkat_workgraph::WorkWaitStatusRequest),
+        "WorkWaitStatusRow": schema_for!(meerkat_workgraph::WorkWaitStatusRow),
+        "WorkWaitWakeState": schema_for!(meerkat_workgraph::WorkWaitWakeState),
         "WorkGraphSnapshot": schema_for!(meerkat_workgraph::WorkGraphSnapshot),
         "WorkGraphItemsResponse": schema_for!(meerkat_workgraph::WorkGraphItemsResponse),
         "WorkGraphEventsResponse": schema_for!(meerkat_workgraph::WorkGraphEventsResponse),

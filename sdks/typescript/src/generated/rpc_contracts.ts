@@ -331,6 +331,8 @@ import type {
   WorkItem,
   WorkItemFilter,
   WorkItemsResult,
+  WorkWaitStatusPage,
+  WorkWaitStatusRequest,
 } from "./types.js";
 
 export interface RpcMethodContracts {
@@ -1137,6 +1139,10 @@ export interface RpcMethodContracts {
   "mob/member_job": {
     params: MobMemberJobParams;
     result: (JobsGetResult) & Record<string, unknown>;
+  };
+  "workgraph/waits": {
+    params: WorkWaitStatusRequest;
+    result: (WorkWaitStatusPage) & Record<string, unknown>;
   };
 }
 

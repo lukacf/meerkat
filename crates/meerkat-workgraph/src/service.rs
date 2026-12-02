@@ -1890,6 +1890,294 @@ impl WorkGraphService {
         })
     }
 
+    /// Open a wait on one item: `waiter` is told when the item reaches the
+    /// condition, or when `deadline_at` passes first. WorkGraph records the
+    /// wait and starts no timer; a host that offers this arms the deadline
+    /// and reports it through [`Self::observe_wait_deadline`].
+    pub async fn open_wait(
+        &self,
+        request: crate::wait::OpenWorkWaitRequest,
+    ) -> Result<crate::wait::WorkWait, WorkGraphError> {
+        let (realm_id, namespace) =
+            self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        let now = self.store.get_store_time_utc().await?;
+        if request.deadline_at <= now {
+            return Err(WorkGraphError::InvalidInput(
+                "a wait's deadline_at must be after the current time".to_string(),
+            ));
+        }
+        let wait = crate::WorkWaitMachine::open(crate::WorkWaitDescriptor {
+            wait_id: crate::wait::WorkWaitId::generated(),
+            realm_id,
+            namespace,
+            item_id: request.id,
+            waiter: request.waiter,
+            until: request.until,
+            deadline_at: request.deadline_at,
+            created_at: now,
+        })?;
+        self.store.insert_wait(wait).await
+    }
+
+    /// Where the store behind this service keeps the timer a host lends to
+    /// its waits; `None` for a store that can hold none.
+    pub fn wait_timer_slot(&self) -> Option<&crate::wait_host::WorkWaitTimerSlot> {
+        self.store.wait_timer_slot()
+    }
+
+    /// The timer a host has installed for the waits of this service's store,
+    /// if any. `workgraph_wait` is offered and served only while there is
+    /// one.
+    pub fn wait_timer(&self) -> Option<Arc<dyn crate::wait_host::WorkWaitTimer>> {
+        self.store
+            .wait_timer_slot()
+            .and_then(crate::wait_host::WorkWaitTimerSlot::installed)
+    }
+
+    /// Open a wait whose deadline the host's installed timer fires.
+    ///
+    /// The wait is refused as [`Self::open_wait`] refuses it (an unknown or
+    /// closed item, a deadline that has passed), then the timer arms the
+    /// deadline under the id the wait will have, and only then is the wait
+    /// recorded. A store without a timer, and a timer that does not arm,
+    /// open no wait. [`Self::open_wait`] stays for an embedder that observes
+    /// deadlines by itself.
+    pub async fn open_wait_with_timer(
+        &self,
+        request: crate::wait::OpenWorkWaitRequest,
+    ) -> Result<crate::wait_host::WorkWaitReceipt, crate::wait_host::WorkWaitOpenError> {
+        let Some(timer) = self.wait_timer() else {
+            return Err(crate::wait_host::WorkWaitOpenError::TimerNotInstalled);
+        };
+        let (realm_id, namespace) =
+            self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        let now = self.store.get_store_time_utc().await?;
+        if request.deadline_at <= now {
+            return Err(WorkGraphError::InvalidInput(
+                "a wait's deadline_at must be after the current time".to_string(),
+            )
+            .into());
+        }
+        // The store judges the item again in the commit that records the
+        // wait; this read keeps a wait that would be refused there from
+        // arming a timer first.
+        let item = self
+            .store
+            .get_item(&realm_id, &namespace, &request.id)
+            .await?
+            .ok_or_else(|| {
+                WorkGraphError::not_found(realm_id.clone(), namespace.clone(), request.id.clone())
+            })?;
+        crate::store::refuse_wait_on_terminal_item(&item)?;
+        let wait = crate::WorkWaitMachine::open(crate::WorkWaitDescriptor {
+            wait_id: crate::wait::WorkWaitId::generated(),
+            realm_id,
+            namespace,
+            item_id: request.id,
+            waiter: request.waiter,
+            until: request.until,
+            deadline_at: request.deadline_at,
+            created_at: now,
+        })?;
+        let armed = timer
+            .arm(&crate::wait_host::WorkWaitTimerRequest {
+                wait_id: wait.wait_id.clone(),
+                realm_id: wait.realm_id.clone(),
+                namespace: wait.namespace.clone(),
+                item_id: wait.item_id.clone(),
+                deadline_at: wait.deadline_at,
+                waiter: wait.waiter.clone(),
+            })
+            .await?;
+        // If this write fails (the item closed in between, the store is
+        // unavailable), the timer armed above has no wait: an orphan. It
+        // fires once, finds no wait under its id, and the host completes it
+        // quietly; nothing is owed for it.
+        let wait = self.store.insert_wait(wait).await?;
+        Ok(crate::wait_host::WorkWaitReceipt {
+            wait,
+            timer_schedule_id: armed.timer_schedule_id,
+            waiter_wake: armed.waiter_wake,
+            delivered_recipient_kinds: armed.delivered_recipient_kinds,
+        })
+    }
+
+    /// Trusted host seam for a Schedule-owned wait deadline. No timer is
+    /// started here; the caller names the wait and supplies the observation
+    /// time, and WorkGraph judges the deadline from its own durable wait and
+    /// the item as it stands, in one commit. The answer lists the wakes this
+    /// observation made due; they stay owed on the wait until the host
+    /// reports each delivered.
+    pub async fn observe_wait_deadline(
+        &self,
+        request: crate::wait::ObserveWaitDeadlineRequest,
+    ) -> Result<crate::wait::WorkWaitDeadlineObservation, WorkGraphError> {
+        let (realm_id, namespace) =
+            self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        self.store
+            .observe_wait_deadline_atomically(
+                &realm_id,
+                &namespace,
+                &request.wait_id,
+                request.observed_at,
+            )
+            .await?
+            .ok_or_else(|| unknown_wait(&request.wait_id, &realm_id, &namespace))
+    }
+
+    /// Trusted host seam: the wakes of this service's namespace that are
+    /// owed and not yet recorded as delivered, oldest wait first. A host
+    /// delivers from this list, under each wake's `wake_key`, and reports
+    /// each delivery with [`Self::record_wait_wake_delivered`]; a wake it
+    /// could not report (a crash between the two) is listed again and
+    /// delivered under the same key.
+    pub async fn undelivered_wait_wakes(
+        &self,
+        realm_id: Option<String>,
+        namespace: Option<WorkNamespace>,
+        limit: usize,
+    ) -> Result<Vec<crate::wait::WorkWaitWake>, WorkGraphError> {
+        let (realm_id, namespace) = self.scope(realm_id, namespace)?;
+        Ok(self
+            .store
+            .list_waits_with_undelivered_wakes(&realm_id, &namespace, limit)
+            .await?
+            .iter()
+            .flat_map(crate::wait::WorkWait::undelivered_wakes)
+            .collect())
+    }
+
+    /// Trusted host seam for a host that starts: every wait of this
+    /// service's namespace that is still waiting (oldest first, at most
+    /// `limit`) is observed once at `observed_at`, each through the same
+    /// commit as [`Self::observe_wait_deadline`]. A wait whose deadline has
+    /// passed times out, a wait whose item is already terminal is satisfied,
+    /// and a wait that is neither stays as it is. The answer holds only the
+    /// observations that ended a wait; their wakes stay owed on the wait
+    /// until the host reports each delivered.
+    pub async fn observe_waiting_waits(
+        &self,
+        realm_id: Option<String>,
+        namespace: Option<WorkNamespace>,
+        observed_at: chrono::DateTime<chrono::Utc>,
+        limit: usize,
+    ) -> Result<Vec<crate::wait::WorkWaitDeadlineObservation>, WorkGraphError> {
+        let (realm_id, namespace) = self.scope(realm_id, namespace)?;
+        let waiting = self
+            .store
+            .list_waiting_waits(&realm_id, &namespace, limit)
+            .await?;
+        let mut ended = Vec::new();
+        for wait in waiting {
+            // The list only names candidates; each wait is judged again, with
+            // its item, in the observation's own commit. A wait that another
+            // host ended in between answers that it had already ended, and
+            // is not this observation's to report.
+            let Some(observation) = self
+                .store
+                .observe_wait_deadline_atomically(&realm_id, &namespace, &wait.wait_id, observed_at)
+                .await?
+            else {
+                continue;
+            };
+            if observation.outcome.ended_the_wait() {
+                ended.push(observation);
+            }
+        }
+        Ok(ended)
+    }
+
+    /// How waits stand and how their wakes stand: a read of facts each wait
+    /// already holds, in this service's scope.
+    ///
+    /// A request that names a `wait_id` is answered that one wait. A wait of
+    /// another waiter than the request's is answered exactly as a wait that
+    /// does not exist: one read of the store in both cases, and the same
+    /// refusal. Without a `wait_id` the answer lists, newest first, the
+    /// waits that are still waiting and the waits that owe a wake; a wait
+    /// that ended and owes nothing is read by its id.
+    pub async fn wait_status(
+        &self,
+        request: crate::wait_status::WorkWaitStatusRequest,
+    ) -> Result<crate::wait_status::WorkWaitStatusPage, WorkGraphError> {
+        use crate::wait_status::{
+            WORK_WAIT_STATUS_SCAN_LIMIT, WorkWaitStatusPage, WorkWaitStatusRow,
+        };
+        let (realm_id, namespace) =
+            self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        if let Some(wait_id) = &request.wait_id {
+            let wait = self
+                .store
+                .get_wait(&realm_id, &namespace, wait_id)
+                .await?
+                .filter(|wait| {
+                    request
+                        .waiter
+                        .as_ref()
+                        .is_none_or(|waiter| &wait.waiter == waiter)
+                })
+                .ok_or_else(|| unknown_wait(wait_id, &realm_id, &namespace))?;
+            let waits = if request.asks_for(&wait) {
+                vec![WorkWaitStatusRow::of(&wait)]
+            } else {
+                Vec::new()
+            };
+            return Ok(WorkWaitStatusPage {
+                waits,
+                truncated: false,
+            });
+        }
+        let waiting = self
+            .store
+            .list_waiting_waits(&realm_id, &namespace, WORK_WAIT_STATUS_SCAN_LIMIT)
+            .await?;
+        let owing = self
+            .store
+            .list_waits_with_undelivered_wakes(&realm_id, &namespace, WORK_WAIT_STATUS_SCAN_LIMIT)
+            .await?;
+        let looked_at_every_wait = waiting.len() < WORK_WAIT_STATUS_SCAN_LIMIT
+            && owing.len() < WORK_WAIT_STATUS_SCAN_LIMIT;
+        let mut asked_for = BTreeMap::new();
+        for wait in waiting.into_iter().chain(owing) {
+            if request.asks_for(&wait) {
+                asked_for.insert(wait.wait_id.clone(), wait);
+            }
+        }
+        let mut waits: Vec<crate::wait::WorkWait> = asked_for.into_values().collect();
+        waits.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.wait_id.cmp(&a.wait_id))
+        });
+        let limit = request.effective_limit();
+        let truncated = !looked_at_every_wait || waits.len() > limit;
+        waits.truncate(limit);
+        Ok(WorkWaitStatusPage {
+            waits: waits.iter().map(WorkWaitStatusRow::of).collect(),
+            truncated,
+        })
+    }
+
+    /// Trusted host seam: one owed wake was delivered.
+    pub async fn record_wait_wake_delivered(
+        &self,
+        request: crate::wait::RecordWaitWakeDeliveredRequest,
+    ) -> Result<crate::wait::WorkWaitWakeDeliveryOutcome, WorkGraphError> {
+        let (realm_id, namespace) =
+            self.scope(request.realm_id.clone(), request.namespace.clone())?;
+        let (_, outcome) = self
+            .store
+            .record_wait_wake_delivered_atomically(
+                &realm_id,
+                &namespace,
+                &request.wait_id,
+                request.recipient,
+            )
+            .await?
+            .ok_or_else(|| unknown_wait(&request.wait_id, &realm_id, &namespace))?;
+        Ok(outcome)
+    }
+
     pub async fn update(&self, request: UpdateWorkItemRequest) -> Result<WorkItem, WorkGraphError> {
         let now = self.store.get_store_time_utc().await?;
         let item = self
@@ -3173,6 +3461,16 @@ impl WorkGraphService {
         }
         Ok(())
     }
+}
+
+fn unknown_wait(
+    wait_id: &crate::wait::WorkWaitId,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+) -> WorkGraphError {
+    WorkGraphError::InvalidInput(format!(
+        "work wait {wait_id} is not known in realm '{realm_id}' namespace '{namespace}'"
+    ))
 }
 
 fn validate_completion_policy(policy: &WorkCompletionPolicy) -> Result<(), WorkGraphError> {

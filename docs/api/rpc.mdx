@@ -293,6 +293,7 @@ of this full catalog.
 | `workgraph/events` | WorkGraph | `WorkGraphEventFilter` | `WorkEventsResult` | Read WorkGraph event history (workgraph feature) |
 | `workgraph/goal/status` | WorkGraph | `GoalStatusRequest` | `GoalStatusResult` | Read goal and attention status (workgraph feature) |
 | `workgraph/attention/list` | WorkGraph | `AttentionListRequest` | `AttentionListResult` | List attention bindings, optionally filtered by status (workgraph feature) |
+| `workgraph/waits` | WorkGraph | `WorkWaitStatusRequest` | `WorkWaitStatusPage` | Read how waits and their wakes stand (workgraph feature) |
 | `comms/send` | Comms | `CommsSendParams` | `CommsSendResult` | Dispatch a comms command to a session |
 | `comms/peers` | Comms | `CommsPeersParams` | `CommsPeersResult` | List discoverable peers (comms feature) |
 | `skills/list` | Skills | — | `SkillListResponse` | List skills with provenance |
@@ -3315,8 +3316,27 @@ The schedule family provides CRUD, pause/resume, occurrence listing, tool
 schema discovery, and direct typed tool calls. Schedule and WorkGraph state are
 realm-scoped durable domains when the owning feature and store are available.
 
+The two host runnables of WorkGraph [waits](/reference/workgraph-reference#the-schedules-a-wait-uses)
+are kept for the host by every server, whether or not it serves waits, and
+the `schedule/*` methods treat a caller as the schedule tools do:
+
+- `schedule/create` on `meerkat.workgraph.wait.v1` or
+  `meerkat.workgraph.wait.carrier.v1`, and a `schedule/update` that retargets
+  a schedule to one of them, is `INVALID_PARAMS` with `host runnable '<name>'
+  is reserved by the host: a caller cannot create a schedule on it or retarget
+  one to it`;
+- a wait's timer is an ordinary schedule: it is listed and readable, and may
+  be paused or deleted;
+- a wait's carrier is a schedule of the host's own. `schedule/list` leaves it
+  out. Its id reads as an id that names nothing: `schedule/get`,
+  `schedule/update`, `schedule/pause`, `schedule/resume` and
+  `schedule/delete` answer exactly what they answer for such an id, and
+  change nothing; `schedule/occurrences` answers the empty list it answers
+  for such an id. What the server logs for such a request names no more than
+  its answer does.
+
 Public WorkGraph RPC is intentionally observational: item get/list, ready work,
-snapshot, event history, goal status, and attention-list reads. Agents mutate
+snapshot, event history, goal status, attention-list and wait reads. Agents mutate
 WorkGraph through the `workgraph_*` tool family; trusted in-process hosts own
 goal and attention mutation authority.
 
@@ -3842,6 +3862,91 @@ The result is `{"attention": [WorkAttentionBinding, ...]}`. Attention
 reassignment and policy escalation are not RPC methods; they are
 authority-bearing tools injected into turns that carry an active attention
 projection.
+
+### workgraph/waits
+
+Read how the waits of the granted namespace and their wakes stand. A wait is
+opened by an agent with the `workgraph_wait` tool; when it ends, it owes its
+waiter a wake (and, on a timeout, the item's owner), and a host delivers it.
+This method shows whether a wake is still owed. It reads the same rows as the
+tool `workgraph_wait_status`, for every waiter of the namespace. Params are a
+`WorkWaitStatusRequest`; an empty object, or no params, lists the waits that
+are still waiting and the waits that owe a wake, newest first.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 37,
+  "method": "workgraph/waits",
+  "params": {
+    "namespace": "default",
+    "waiter": {"kind": "session", "session_id": "01936f8a-..."},
+    "owed_only": true
+  }
+}
+```
+
+<ParamField body="realm_id" type="string">
+  Defaults to the runtime's realm; must equal the granted realm.
+</ParamField>
+
+<ParamField body="namespace" type="string">
+  Defaults to the granted namespace; must equal it.
+</ParamField>
+
+<ParamField body="waiter" type="GoalAttentionTarget">
+  Only the waits of this waiter: `{"kind": "session", "session_id": ...}` or `{"kind": "owner", "owner_key": {...}}`.
+</ParamField>
+
+<ParamField body="wait_id" type="string">
+  Only this wait. A wait that ended and owes nothing is not in the list; it is read by its id.
+</ParamField>
+
+<ParamField body="item_id" type="string">
+  Only the waits on this item.
+</ParamField>
+
+<ParamField body="owed_only" type="boolean" default="false">
+  Only the waits that owe a wake.
+</ParamField>
+
+<ParamField body="limit" type="integer" default="50">
+  At most this many waits; never more than 200.
+</ParamField>
+
+```json
+{
+  "waits": [
+    {
+      "wait_id": "wait_01936f8b-...",
+      "item_id": "work_release_notes",
+      "until": "closed",
+      "deadline_at": "2026-12-01T12:00:00Z",
+      "created_at": "2026-12-01T11:00:00Z",
+      "state": "timed_out",
+      "ended_at": "2026-12-01T12:00:00Z",
+      "waiter_wake": "owed",
+      "owner_wake": "not_owed"
+    }
+  ],
+  "truncated": false
+}
+```
+
+A row holds the wait's own facts and nothing else: no waiter, no owner and no
+text of the item. `state` is `waiting`, `satisfied` or `timed_out`; `ended_at`
+is absent while the wait is waiting. `waiter_wake` and `owner_wake` are each
+`not_owed`, `owed`, `delivered`, `undeliverable` or `owner_not_found`.
+These three vocabularies, and `until`, may grow: a client keeps a word it
+does not know and does not fail the read for it.
+`truncated` is `true` when there are more waits than the limit, or more waits
+in the namespace than one read looks at (2000 in each of its two lists).
+
+A `wait_id` that names no wait is `INVALID_PARAMS`. So, in the same words, is
+a `wait_id` asked for together with a `waiter` that is not the wait's own.
+
+The read is on this method, on the tool `workgraph_wait_status` and on the
+CLI. It has no REST route.
 
 ## Live channel methods
 

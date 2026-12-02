@@ -694,6 +694,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   TypeScript as `targetsNotRead`. A caller that does not know the member
   reads the item as before. Limits: the member says that the read failed,
   not why, and nothing is read again for the caller.
+- Members' schedule tools: the whole answer of a schedule write
+  (`meerkat_schedule_create` or `meerkat_schedule_update` with
+  `answer: "full"`) is the calling member's own read of the written
+  schedule, asked right after the write through the same schedule tools;
+  where that read is not answered, the answer is the write's receipt
+  without `target`. A successful answer of either tool that is no JSON
+  object is refused and not passed on: the write may have been made, so
+  read the schedules before writing again. (Shown by tests over a stand-in
+  for the schedule tools.)
 
 ### Security
 

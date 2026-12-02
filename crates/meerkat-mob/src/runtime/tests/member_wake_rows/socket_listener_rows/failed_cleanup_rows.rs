@@ -18,8 +18,14 @@
 //! the attachment is pending, and an explicit Resume, whose worker retries
 //! a retirement that did not settle.
 //!
-//! Every row needs a fault: no cleanup fails in an ordinary run. The rows
-//! inject one with a test seam and judge the outcome at the member's socket.
+//! One more row holds the neighbouring case of a rebuild's own step that
+//! ends without its result: a registration reload's construction step, whose
+//! declared commit for that end releases the listeners of the session the
+//! step built.
+//!
+//! Every row needs a fault: no cleanup fails, and no step ends without its
+//! result, in an ordinary run. The rows inject one with a test seam and
+//! judge the outcome at the member's socket.
 
 use super::*;
 use crate::runtime::provisioner::provision_finish_test_hooks;
@@ -611,6 +617,93 @@ async fn a_cancelled_respawn_whose_cleanup_does_not_settle_releases_the_listener
         .expect("the Stop that is asked again answers")
         .expect("the Stop that is asked again cleans the pending spawn up");
     refusal(&member_socket(sockets.path())).await;
+    fixture.finish().await;
+}
+
+/// A registration reload whose construction step ends without its result
+/// leaves the session that step built standing, and releases its listeners.
+/// The step's provision builds the member's session with the accept of its
+/// listeners held and returns; the step then ends before it reports that
+/// build (the test seam panics there), so the reload's work never took the
+/// listeners and no later step of the reload runs. The step's declared
+/// commit for that end releases the listeners of the member's session,
+/// found by the member's ref, before the mob fail-stops. The connection a
+/// wired peer made meanwhile is served: the member, which trusts nobody,
+/// closes it with nothing written. The member's socket stays bound.
+///
+/// RED: let that commit end the reload without the release. The listener
+/// stays bound with its accept held and the connection that waited is never
+/// closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_whose_construction_step_ends_without_its_result_releases_the_listeners_of_the_session_it_built()
+ {
+    let mut degraded = degraded_socket_member("reload-step-unsettled", "socket-step-member").await;
+    let session = degraded.session.clone();
+    let mut hold = provision_finish_test_hooks::hold_before_bind(&session);
+    crate::runtime::actor::reload_revival::end_construction_without_result_for_test(
+        session.clone(),
+    );
+    let reload = {
+        let handle = degraded.fixture.handle.clone();
+        let reloaded = degraded.member.clone();
+        tokio::spawn(async move { handle.reload_member_registration(&reloaded).await })
+    };
+    tokio::time::timeout(WAIT, hold.entered.wait_for(|entered| *entered))
+        .await
+        .expect("the reload's rebuild reaches its bind")
+        .expect("the bind hold stays armed");
+
+    // The peer's message is handed whole to the member's socket in the hold.
+    let body = token("socket-step");
+    let sent = degraded.peer.send(&body);
+    degraded.peer.envelope_handed().await;
+
+    hold.release.send_replace(true);
+    // The reload answers for the registration it discarded, whatever became
+    // of the rebuild; the row judges the rebuild by its seam and at the
+    // socket.
+    let _reloaded = tokio::time::timeout(WAIT, reload)
+        .await
+        .expect("the reload answers")
+        .expect("the reload task joins");
+    tokio::time::timeout(WAIT, async {
+        while crate::runtime::actor::reload_revival::construction_without_result_armed_for_test(
+            &session,
+        ) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the reload's construction step built the session and ended without its result");
+    let DegradedMember {
+        fixture,
+        sockets,
+        mut peer,
+        ..
+    } = degraded;
+
+    // The connection that waited on the held listener is served.
+    let written = peer.member_answer().await;
+    assert!(
+        written.is_empty(),
+        "the member, which trusts nobody, wrote nothing back: {written:?}"
+    );
+    let unanswered = answer(sent).await;
+    assert!(
+        unanswered.is_err(),
+        "a message to a rebuild that did not finish is not acknowledged: {unanswered:?}"
+    );
+    assert!(
+        !fixture.transcript(&session).await.contains(&body),
+        "the message is in no transcript"
+    );
+    // The session stands, and so does its listener.
+    assert!(
+        tokio::net::UnixStream::connect(member_socket(sockets.path()))
+            .await
+            .is_ok(),
+        "the session the step left still listens on the member's socket"
+    );
     fixture.finish().await;
 }
 

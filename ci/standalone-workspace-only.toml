@@ -852,6 +852,7 @@ tests = [
     "router::tests::inproc_send_does_not_cross_namespace",
     "router::tests::send_with_id_stamps_outbound_content_taint_declaration",
     "runtime::comms_runtime::tests::a_plain_message_send_records_its_addressee_under_its_envelope_id",
+    "runtime::comms_runtime::tests::a_sender_given_back_is_found_only_while_its_stream_stands",
     "runtime::comms_runtime::tests::a_tcp_response_from_a_peer_the_request_was_not_sent_to_is_never_queued",
     "runtime::comms_runtime::tests::attached_stream_observes_typed_terminal_delivery_abandonment",
     "runtime::comms_runtime::tests::classified_snapshot_carries_a_messages_signed_in_reply_to",

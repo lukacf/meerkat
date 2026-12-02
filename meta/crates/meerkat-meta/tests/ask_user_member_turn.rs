@@ -567,8 +567,9 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
         tools.iter().any(|tool| tool == "ask_user"),
         "the member's model is offered the tool: {tools:?}"
     );
-    // A plain member's first turn: the tools its profile gives it (comms)
-    // and `ask_user`, nothing else. Mounting the tool composes no catalog
+    // A plain member's first turn: the tools its profile gives it (comms),
+    // the handover tool every member that can be compacted has, and
+    // `ask_user`, nothing else. Mounting the tool composes no catalog
     // control tools and moves nothing behind the tool catalog.
     let mut offered = tools.clone();
     offered.sort();
@@ -576,6 +577,7 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
         offered,
         vec![
             "ask_user",
+            meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
             "peers",
             "reply_to_peer",
             "send_message",

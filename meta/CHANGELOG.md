@@ -612,6 +612,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   door's read and its write; not run with two gateway processes on one
   store.
 
+- Governed sends: a door's wait budget is read when the send's first bind
+  answered "not now", not at the send's start.
+  `GovernedInputBinder::wait_budget` was read once, before the send
+  registered, seated and woke its target and ran its first bind. A door
+  that answers what is left of a deadline of its own (a host's preparation
+  with one deadline, for one) was then waited for by the time left at the
+  send's start, counted from the first "not now": the send could wait, and
+  bind again, past the door's deadline by the time it had spent before its
+  first bind answered. The budget is now read once, at the first "not now",
+  in the step that arms the wait; a send whose first bind binds or refuses
+  never reads it. A door with a fixed budget, or with none, waits as
+  before, and the default is unchanged. A held send answers the same
+  `governed_input_held` with the same fields; its `waited_ms` can only be
+  smaller. Shown with a binder whose first bind is slow (the budget is read
+  after that bind, and the reported wait stays within what it left), and
+  in Meerkat Connect's helper preparation, which is refused at its
+  deadline where it bound again after the hold on its source ended. Not
+  shown: a limit on the wall clock at which a hold is answered.
+
 ### Security
 
 - The dependency audit of Meta's feature sets passes again. `meta/deny.toml`

@@ -276,6 +276,84 @@ async fn a_stop_during_a_spawn_activation_waits_for_the_activation() {
     );
 }
 
+/// A respawn of a member waits for that member's own spawn activation: while
+/// the activation holds custody the respawn is not answered; once the
+/// activation has settled the respawn is admitted. The spawn it waited for
+/// answers its member, not a decline.
+///
+/// This wait is what keeps a stage of an activation from returning to a
+/// successor of its own identity: a respawn never re-seats a member while
+/// one of its activation stages is in flight. The actor makes it twice for
+/// a respawn and for a retire, in the retirement lane's check and in the
+/// member control check (which holds a registration reload and a release
+/// too). With the member control check alone gone this row stays green (it
+/// was run so); by read the same holds with the retirement lane's check
+/// alone gone. Two later rows of this file inject a late completion for an
+/// incarnation no activation owns; no ordinary sequence produces one for an
+/// activation that is still pending.
+///
+/// RED: admit a respawn while its member's activation holds custody (both
+/// checks gone). The respawn is answered while the census still names the
+/// member, and the row stops there. What such a respawn then does to the
+/// member under its activation this row does not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_respawn_during_its_members_spawn_activation_waits_for_the_activation() {
+    let mob = create_activation_mob(turn_driven_activation_definition()).await;
+    let identity = AgentIdentity::from("w-0");
+    // Every comms-runtime read in the member's activation parks, so its
+    // activation is in flight for at least one park.
+    mob.service.set_comms_runtime_delay_for_next_calls(3, 1_200);
+
+    let spawning = {
+        let handle = mob.handle.clone();
+        let identity = identity.clone();
+        tokio::spawn(async move {
+            handle
+                .spawn(ProfileName::from("worker"), identity, None)
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !mob.custody().await.members.contains(&identity) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the spawn's activation takes custody of its member");
+
+    let respawning = {
+        let handle = mob.handle.clone();
+        let identity = identity.clone();
+        tokio::spawn(async move { handle.respawn(identity, None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let census = mob.custody().await;
+    assert!(
+        census.members.contains(&identity),
+        "the activation was no longer in flight when the respawn was checked; the row proves \
+         nothing"
+    );
+    assert!(
+        !respawning.is_finished(),
+        "a respawn must wait while its member's spawn activation holds custody"
+    );
+
+    let receipt = tokio::time::timeout(Duration::from_secs(30), spawning)
+        .await
+        .expect("the activation settles")
+        .expect("spawn task joins");
+    receipt.expect("the respawn that waited did not take the member from under its activation");
+    tokio::time::timeout(Duration::from_secs(30), respawning)
+        .await
+        .expect("the respawn is admitted once the activation settled")
+        .expect("respawn task joins")
+        .expect("the respawn succeeds");
+    assert!(
+        mob.member_exists("w-0").await,
+        "the respawned member is seated"
+    );
+}
+
 /// A failed activation stage compensates EXACTLY: the spawn error reaches the
 /// caller and the identity is respawnable, so nothing is left half-committed
 /// (no dropped provision, no wedged spawn-exec phase).

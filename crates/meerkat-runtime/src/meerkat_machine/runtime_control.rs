@@ -18258,11 +18258,13 @@ impl MeerkatMachine {
             ),
             Err(error) => return super::PeerIngressAcceptFinalization::MechanismError(error),
         };
+        let admission_stands = !matches!(terminal, Terminal::RuntimeRejected { .. });
         super::PeerIngressAcceptFinalization::Finalized {
             receipt: Arc::new(super::DurablePeerIngressAdmissionReceipt::new(
                 facts, terminal,
             )),
             completion,
+            admission_stands,
         }
     }
 

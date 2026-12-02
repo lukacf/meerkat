@@ -93,6 +93,10 @@ pub(crate) enum PeerIngressAcceptFinalization {
     Finalized {
         receipt: Arc<dyn std::any::Any + Send + Sync>,
         completion: Option<crate::completion::CompletionHandle>,
+        /// Whether an admission of the delivery stands: the machine
+        /// accepted it, or answered it as a duplicate of an input it holds.
+        /// False where the machine rejected the delivery.
+        admission_stands: bool,
     },
     MechanismError(RuntimeDriverError),
 }

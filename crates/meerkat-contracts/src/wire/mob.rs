@@ -3685,6 +3685,7 @@ pub struct MobSnapshotResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct MobMemberInboxParams {
     pub mob_id: String,
     pub agent_identity: String,
@@ -3774,6 +3775,7 @@ pub enum WireMemberInboxSender {
 /// runtime.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct WireMemberInboxQueuedRow {
     pub from: WireMemberInboxSender,
     pub kind: WireMemberInboxItemKind,
@@ -3791,6 +3793,7 @@ pub struct WireMemberInboxQueuedRow {
 /// grow: a reader keeps an `outcome_type` it does not know.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct WireMemberInboxInputOutcome {
     pub outcome_type: String,
     #[serde(flatten)]
@@ -3800,6 +3803,7 @@ pub struct WireMemberInboxInputOutcome {
 /// One admitted input of the member, as its runtime's ledger holds it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct WireMemberInboxInputRow {
     pub input_id: String,
     pub from: WireMemberInboxSender,
@@ -3844,6 +3848,7 @@ pub enum WireMemberInboxDeliveredOutcome {
 /// of its sender.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct WireMemberInboxDeliveredRow {
     pub from: WireMemberInboxSender,
     pub kind: WireMemberInboxItemKind,
@@ -3869,13 +3874,16 @@ pub struct WireMemberInboxDeliveredRow {
 /// caller. Neither of the last two says anything about the value: a part
 /// that is not observed is never an empty list and never a zero. A reader
 /// that does not know a part's `state` refuses the part; it never reads it
-/// as observed.
+/// as observed. The enum is non-exhaustive: a Rust match on it outside this
+/// crate takes a wildcard arm, and that arm never reads the part as
+/// observed either.
 macro_rules! member_inbox_part {
     ($(#[$meta:meta])* $name:ident, $value:ty) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
         #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
         #[serde(tag = "state", rename_all = "snake_case")]
+        #[non_exhaustive]
         pub enum $name {
             /// The part was read, and this is its value.
             Observed { value: $value },
@@ -3927,6 +3935,7 @@ member_inbox_part! {
 /// is `not_observed` with that part's cause, never a zero.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct WireMemberInboxSenderCounts {
     pub from: WireMemberInboxSender,
     /// Items of this sender the comms queue holds now.
@@ -3945,6 +3954,7 @@ pub struct WireMemberInboxSenderCounts {
 /// no total and no count of what it leaves out.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct MobMemberInboxResult {
     pub mob_id: String,
     pub agent_identity: String,
@@ -3969,6 +3979,157 @@ pub struct MobMemberInboxResult {
     pub senders: Option<Vec<WireMemberInboxSenderCounts>>,
 }
 
+impl MobMemberInboxParams {
+    /// A request for the inbox of `agent_identity` in mob `mob_id`. With
+    /// `ended_tail` left out the read gives its default number of ended
+    /// inputs. The struct may gain members: outside this crate it is built
+    /// here, never by a literal.
+    #[must_use]
+    pub fn new(mob_id: String, agent_identity: String, ended_tail: Option<u32>) -> Self {
+        Self {
+            mob_id,
+            agent_identity,
+            ended_tail,
+        }
+    }
+}
+
+impl WireMemberInboxQueuedRow {
+    /// A queued item, member by member. The struct may gain members: outside
+    /// this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        from: WireMemberInboxSender,
+        kind: WireMemberInboxItemKind,
+        interaction_id: Option<String>,
+        queued_at: Option<String>,
+    ) -> Self {
+        Self {
+            from,
+            kind,
+            interaction_id,
+            queued_at,
+        }
+    }
+}
+
+impl WireMemberInboxInputOutcome {
+    /// How an input ended: the outcome's name and the outcome's own members.
+    /// The struct may gain members: outside this crate it is built here,
+    /// never by a literal.
+    #[must_use]
+    pub fn new(
+        outcome_type: String,
+        detail: std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Self {
+        Self {
+            outcome_type,
+            detail,
+        }
+    }
+}
+
+impl WireMemberInboxInputRow {
+    /// An admitted input, member by member. The struct may gain members:
+    /// outside this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        input_id: String,
+        from: WireMemberInboxSender,
+        phase: String,
+        admitted_at: String,
+        updated_at: String,
+        admission_sequence: Option<u64>,
+        outcome: Option<WireMemberInboxInputOutcome>,
+    ) -> Self {
+        Self {
+            input_id,
+            from,
+            phase,
+            admitted_at,
+            updated_at,
+            admission_sequence,
+            outcome,
+        }
+    }
+}
+
+impl WireMemberInboxDeliveredRow {
+    /// A hand-off the queue keeps, member by member. The struct may gain
+    /// members: outside this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        from: WireMemberInboxSender,
+        kind: WireMemberInboxItemKind,
+        interaction_id: Option<String>,
+        queued_at: Option<String>,
+        delivered_at: Option<String>,
+        outcome: WireMemberInboxDeliveredOutcome,
+        input_id: Option<String>,
+    ) -> Self {
+        Self {
+            from,
+            kind,
+            interaction_id,
+            queued_at,
+            delivered_at,
+            outcome,
+            input_id,
+        }
+    }
+}
+
+impl WireMemberInboxSenderCounts {
+    /// One sender's counts, member by member. The struct may gain members:
+    /// outside this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(
+        from: WireMemberInboxSender,
+        queued: WireMemberInboxCountPart,
+        waiting: WireMemberInboxCountPart,
+        running: WireMemberInboxCountPart,
+        delivered_kept: WireMemberInboxCountPart,
+    ) -> Self {
+        Self {
+            from,
+            queued,
+            waiting,
+            running,
+            delivered_kept,
+        }
+    }
+}
+
+impl MobMemberInboxResult {
+    /// The answer, member by member. The struct may gain members: outside
+    /// this crate it is built here, never by a literal.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        mob_id: String,
+        agent_identity: String,
+        completeness: WireMemberInboxCompleteness,
+        queued: WireMemberInboxQueuedPart,
+        waiting: WireMemberInboxInputsPart,
+        running: WireMemberInboxInputsPart,
+        delivered: WireMemberInboxDeliveredPart,
+        ended: WireMemberInboxInputsPart,
+        senders: Option<Vec<WireMemberInboxSenderCounts>>,
+    ) -> Self {
+        Self {
+            mob_id,
+            agent_identity,
+            completeness,
+            queued,
+            waiting,
+            running,
+            delivered,
+            ended,
+            senders,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod member_inbox_wire_tests {
@@ -3979,6 +4140,157 @@ mod member_inbox_wire_tests {
         WireMemberInboxSender::Member {
             agent_identity: name.to_owned(),
         }
+    }
+
+    /// Each constructor puts every argument into the member of its own name:
+    /// a value built by `new` equals the one written member by member. The
+    /// arguments of one type differ in value, so two that changed places
+    /// would show.
+    #[test]
+    fn a_constructor_puts_every_argument_into_its_own_member() {
+        let clock = |millis: u32| format!("2026-01-02T03:04:05.{millis:03}Z");
+
+        let params = MobMemberInboxParams::new("mob-1".to_owned(), "desk".to_owned(), Some(4));
+        assert_eq!(
+            params,
+            MobMemberInboxParams {
+                mob_id: "mob-1".to_owned(),
+                agent_identity: "desk".to_owned(),
+                ended_tail: Some(4),
+            }
+        );
+
+        let queued_row = WireMemberInboxQueuedRow::new(
+            member("scout"),
+            WireMemberInboxItemKind::Request,
+            Some("i-1".to_owned()),
+            Some(clock(1)),
+        );
+        assert_eq!(
+            queued_row,
+            WireMemberInboxQueuedRow {
+                from: member("scout"),
+                kind: WireMemberInboxItemKind::Request,
+                interaction_id: Some("i-1".to_owned()),
+                queued_at: Some(clock(1)),
+            }
+        );
+
+        let detail =
+            std::collections::BTreeMap::from([("superseded_by".to_owned(), json!("in-2"))]);
+        let outcome = WireMemberInboxInputOutcome::new("superseded".to_owned(), detail.clone());
+        assert_eq!(
+            outcome,
+            WireMemberInboxInputOutcome {
+                outcome_type: "superseded".to_owned(),
+                detail,
+            }
+        );
+
+        let input_row = WireMemberInboxInputRow::new(
+            "in-1".to_owned(),
+            member("scout"),
+            "queued".to_owned(),
+            clock(6),
+            clock(7),
+            Some(9),
+            Some(outcome.clone()),
+        );
+        assert_eq!(
+            input_row,
+            WireMemberInboxInputRow {
+                input_id: "in-1".to_owned(),
+                from: member("scout"),
+                phase: "queued".to_owned(),
+                admitted_at: clock(6),
+                updated_at: clock(7),
+                admission_sequence: Some(9),
+                outcome: Some(outcome),
+            }
+        );
+
+        let delivered_row = WireMemberInboxDeliveredRow::new(
+            member("scout"),
+            WireMemberInboxItemKind::Message,
+            Some("i-2".to_owned()),
+            Some(clock(2)),
+            Some(clock(3)),
+            WireMemberInboxDeliveredOutcome::Control,
+            Some("in-3".to_owned()),
+        );
+        assert_eq!(
+            delivered_row,
+            WireMemberInboxDeliveredRow {
+                from: member("scout"),
+                kind: WireMemberInboxItemKind::Message,
+                interaction_id: Some("i-2".to_owned()),
+                queued_at: Some(clock(2)),
+                delivered_at: Some(clock(3)),
+                outcome: WireMemberInboxDeliveredOutcome::Control,
+                input_id: Some("in-3".to_owned()),
+            }
+        );
+
+        let count = |value: u64| WireMemberInboxCountPart::Observed { value };
+        let counts = WireMemberInboxSenderCounts::new(
+            member("scout"),
+            count(1),
+            count(2),
+            count(3),
+            count(4),
+        );
+        assert_eq!(
+            counts,
+            WireMemberInboxSenderCounts {
+                from: member("scout"),
+                queued: count(1),
+                waiting: count(2),
+                running: count(3),
+                delivered_kept: count(4),
+            }
+        );
+
+        let result = MobMemberInboxResult::new(
+            "mob-1".to_owned(),
+            "desk".to_owned(),
+            WireMemberInboxCompleteness::MayBeIncomplete,
+            WireMemberInboxQueuedPart::Observed {
+                value: vec![queued_row.clone()],
+            },
+            WireMemberInboxInputsPart::Observed {
+                value: vec![input_row.clone()],
+            },
+            WireMemberInboxInputsPart::NotObserved {
+                cause: WireMemberInboxUnreadCause::NoRuntimeAdapter,
+            },
+            WireMemberInboxDeliveredPart::Observed {
+                value: vec![delivered_row.clone()],
+            },
+            WireMemberInboxInputsPart::Hidden,
+            Some(vec![counts.clone()]),
+        );
+        assert_eq!(
+            result,
+            MobMemberInboxResult {
+                mob_id: "mob-1".to_owned(),
+                agent_identity: "desk".to_owned(),
+                completeness: WireMemberInboxCompleteness::MayBeIncomplete,
+                queued: WireMemberInboxQueuedPart::Observed {
+                    value: vec![queued_row],
+                },
+                waiting: WireMemberInboxInputsPart::Observed {
+                    value: vec![input_row],
+                },
+                running: WireMemberInboxInputsPart::NotObserved {
+                    cause: WireMemberInboxUnreadCause::NoRuntimeAdapter,
+                },
+                delivered: WireMemberInboxDeliveredPart::Observed {
+                    value: vec![delivered_row],
+                },
+                ended: WireMemberInboxInputsPart::Hidden,
+                senders: Some(vec![counts]),
+            }
+        );
     }
 
     /// The answer's spelling, member by member: the three states of a part,

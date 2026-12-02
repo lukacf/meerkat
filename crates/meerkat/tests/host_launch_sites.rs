@@ -1688,8 +1688,8 @@ const NO_ARCHIVED_WORK_READ: &[(&str, &str, &str)] = &[
     (
         "crates/meerkat-cli/src/main.rs",
         "RunMobSessionService",
-        "wraps the in-memory service of one `rkat run`, which has no stored session a builder \
-         could list jobs for",
+        "wraps the in-memory service, which has no stored session a builder could list jobs \
+         for; constructed in the CLI's tests only, no production path builds a mob on it",
     ),
 ];
 

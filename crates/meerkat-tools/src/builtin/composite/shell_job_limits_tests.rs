@@ -2856,3 +2856,74 @@ async fn a_worker_whose_end_a_pass_applied_first_warns_of_nothing() {
         "the job's end is on the session's feed once"
     );
 }
+
+/// The other order in which a worker finds its job's operation over: the
+/// registration that started the job is torn down while the job still runs,
+/// and the teardown ends the operation. No party has applied the job's end.
+/// When the job ends, its worker must not take that for an applied end: its
+/// apply is refused and reported, as it always was, and it acknowledges
+/// nothing, so the delivery of the job's end stays pending for the
+/// session's next build.
+#[tokio::test]
+async fn a_worker_whose_registration_was_torn_down_acknowledges_nothing() {
+    let host = Host::new();
+    let session = SessionId::new();
+    let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let acknowledged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dispatcher = tools_over(
+        &host,
+        &session,
+        registry.clone(),
+        host.blobs.clone(),
+        Arc::new(CountedDelivery {
+            held: Held::new(),
+            acknowledged: acknowledged.clone(),
+        }),
+    );
+
+    let job = background_job(&dispatcher, "call-1", HOLDS_A_SLOT).await;
+    status_once(&dispatcher, &job, " running (").await;
+
+    // The registration is torn down with the job live: the job's operation
+    // is over, ended by the teardown.
+    registry
+        .terminate_owner("the session's registration is torn down".to_string())
+        .expect("tear the registration down");
+    let operation = ended_operation(&registry, &job).await;
+    assert_eq!(
+        registry
+            .snapshot(&operation)
+            .expect("read the operation")
+            .map(|snapshot| snapshot.status),
+        Some(meerkat_core::ops_lifecycle::OperationStatus::Terminated),
+        "staging: the teardown ended the operation"
+    );
+
+    // The job ends; its worker comes to apply the end.
+    let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _collecting = tracing::subscriber::set_default(Warnings(warnings.clone()));
+    host.release("release");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if acknowledged.load(std::sync::atomic::Ordering::SeqCst) >= 1
+                || !warnings.lock().unwrap().is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the worker comes to the end of its settlement");
+
+    assert_eq!(
+        *warnings.lock().unwrap(),
+        vec!["runtime delivery committed but completion projection remains pending".to_string()],
+        "the worker reports the end it could not apply"
+    );
+    assert_eq!(
+        acknowledged.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the worker acknowledged a delivery whose end no party applied"
+    );
+}

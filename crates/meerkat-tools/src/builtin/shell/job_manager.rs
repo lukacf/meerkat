@@ -4575,19 +4575,14 @@ async fn finalize_attempt_projection(
                 .await
             {
                 Ok(()) => {
-                    // A recovery pass may have applied this end already: it
-                    // finds the ended job in the store as soon as the
-                    // attempt has settled it. The operation is then over
-                    // and the end applied and acknowledged, which is no
-                    // failure of this worker and nothing to warn of. The
-                    // worker reads the operation as every other party does
-                    // and acknowledges the delivery either way.
-                    if let Err(error) = apply_end_unless_over(
-                        ops_registry,
-                        operation_id,
-                        &view_status,
-                        StarterJobEndApplier::LiveAttempt,
-                    ) {
+                    // A recovery pass may have applied this job's end
+                    // already, which is no failure of this worker and
+                    // nothing to warn of: see
+                    // `apply_end_its_worker_observed`. The delivery is
+                    // acknowledged whichever party applied the end.
+                    if let Err(error) =
+                        apply_end_its_worker_observed(ops_registry, operation_id, &view_status)
+                    {
                         warn!(
                             job_id = %public_job_id,
                             %error,
@@ -5026,21 +5021,66 @@ fn apply_end_unless_over(
 }
 
 /// What a refused apply of a job's end means. The operation is read again:
-/// one that reads over was ended by another party after this one read it,
-/// which is the state this party was about to make, and is no error. One
-/// that does not read over was refused for another reason, and the refusal
-/// stands. The registry's typed state decides; the refusal's text is not
-/// read.
+/// one that then holds a job's end was ended by another party after this
+/// one read it, which is the state this party was about to make, and is no
+/// error. One that does not was refused for another reason, and the refusal
+/// stands: an operation that its registration's teardown ended is over and
+/// holds no job's end, so nothing was applied for the job. The registry's
+/// typed state decides; the refusal's text is not read.
 fn over_after_refusal(
     registry: &dyn OpsLifecycleRegistry,
     operation_id: &OperationId,
     refusal: OpsLifecycleError,
 ) -> Result<(), OpsLifecycleError> {
-    if operation_is_over(registry, operation_id)? {
+    if operation_holds_a_job_end(registry, operation_id)? {
         Ok(())
     } else {
         Err(refusal)
     }
+}
+
+/// Whether the registry holds `operation_id` as ended by a job's end:
+/// completed, failed or cancelled, the three ends a party applies for a
+/// job. An operation that its registration's teardown ended (terminated,
+/// retired, aborted) is over too, and holds no job's end.
+fn operation_holds_a_job_end(
+    registry: &dyn OpsLifecycleRegistry,
+    operation_id: &OperationId,
+) -> Result<bool, OpsLifecycleError> {
+    Ok(registry.snapshot(operation_id)?.is_some_and(|snapshot| {
+        matches!(
+            snapshot.status,
+            OperationStatus::Completed | OperationStatus::Failed | OperationStatus::Cancelled
+        )
+    }))
+}
+
+/// Apply the end a job's own worker observed, unless a party has applied
+/// the job's end already.
+///
+/// A recovery pass finds the ended job in the store as soon as the attempt
+/// has settled it, and may apply and acknowledge the end before the worker
+/// comes to it. The operation then holds the job's end: the worker applies
+/// nothing and has nothing to report. An operation that is over for another
+/// reason (the registration that started the job was torn down while the
+/// job ran) holds no job's end: the worker's apply is refused, as before,
+/// and the caller reports it and acknowledges nothing, so the delivery
+/// stays pending for the session's next build.
+fn apply_end_its_worker_observed(
+    registry: &dyn OpsLifecycleRegistry,
+    operation_id: &OperationId,
+    status: &JobStatus,
+) -> Result<(), OpsLifecycleError> {
+    if operation_holds_a_job_end(registry, operation_id)? {
+        return Ok(());
+    }
+    project_legacy_operation(
+        registry,
+        operation_id,
+        status,
+        StarterJobEndApplier::LiveAttempt,
+    )
+    .or_else(|refusal| over_after_refusal(registry, operation_id, refusal))
 }
 
 /// Whether a stored cancelled end is the write of the job's own attempt.
@@ -11281,12 +11321,13 @@ mod durable_tests {
     }
 
     /// A job's end that the registry refuses, for an operation that then
-    /// reads over, is no error: another party ended the operation after this
-    /// one read it. A refusal for an operation that does not read over
-    /// stands. And a party that reads the operation first applies nothing to
-    /// one that is over.
+    /// holds a job's end, is no error: another party applied that end after
+    /// this one read the operation. A refusal for an operation that holds no
+    /// job's end stands, whether the registry does not hold the operation or
+    /// its registration's teardown ended it. And a party that reads the
+    /// operation first applies nothing to one that is over.
     #[test]
-    fn a_refused_end_of_an_operation_that_reads_over_is_no_error() {
+    fn a_refused_end_of_an_operation_that_holds_a_job_end_is_no_error() {
         let registry = RuntimeOpsLifecycleRegistry::new();
         let ended = OperationId::new();
         registry
@@ -11356,6 +11397,56 @@ mod durable_tests {
             over_after_refusal(&registry, &unknown, refusal).is_err(),
             "a refusal for an operation that does not read over stands"
         );
+
+        // An operation that its registration's teardown ended is over and
+        // holds no job's end: nothing was applied for the job, so the
+        // refusal stands there too, and the worker applies to it as before.
+        let torn_down = RuntimeOpsLifecycleRegistry::new();
+        let live = OperationId::new();
+        torn_down
+            .register_operation_with_admission_limit(
+                OperationSpec {
+                    id: live.clone(),
+                    kind: OperationKind::BackgroundToolOp,
+                    owner_session_id: SessionId::new(),
+                    display_name: "shell background job of a torn down registration".to_string(),
+                    source_label: JOB_OPERATION_SOURCE.to_string(),
+                    operation_source: None,
+                    child_session_id: None,
+                    expect_peer_channel: false,
+                },
+                None,
+            )
+            .expect("register the operation");
+        torn_down
+            .provisioning_succeeded(&live)
+            .expect("start the operation");
+        torn_down
+            .terminate_owner("the registration is torn down".to_string())
+            .expect("tear the registration down");
+        assert!(operation_is_over(&torn_down, &live).expect("read the operation"));
+        assert!(
+            !operation_holds_a_job_end(&torn_down, &live).expect("read the operation"),
+            "a teardown is not a job's end"
+        );
+        let refusal = project_legacy_operation(
+            &torn_down,
+            &live,
+            &cancelled,
+            StarterJobEndApplier::RecoveryPass,
+        )
+        .expect_err("an operation the teardown ended takes no end");
+        assert!(
+            over_after_refusal(&torn_down, &live, refusal).is_err(),
+            "a refusal for an operation the teardown ended stands"
+        );
+        assert!(
+            apply_end_its_worker_observed(&torn_down, &live, &cancelled).is_err(),
+            "the worker's apply to an operation the teardown ended is refused"
+        );
+        // And the worker leaves an operation alone that holds a job's end.
+        apply_end_its_worker_observed(&registry, &ended, &cancelled)
+            .expect("the worker applies nothing to an operation that holds a job's end");
     }
 
     /// The store and service of the rows that pin which stored cancelled

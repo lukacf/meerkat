@@ -292,6 +292,8 @@ from .types import (
     SessionInstructionStatusParams,
     SessionInstructionStatusResult,
     SessionInstructionWriteResult,
+    SessionNoActionRecordParams,
+    SessionNoActionRecordResult,
     SessionPeerResponseTerminalParams,
     SessionStreamCloseParams,
     SessionStreamCloseResult,
@@ -1931,3 +1933,11 @@ class RpcRequest(Protocol):
         params: MobMemberInboxParams,
         /,
     ) -> Awaitable[MobMemberInboxResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["session/no_action_record"],
+        params: SessionNoActionRecordParams,
+        /,
+    ) -> Awaitable[SessionNoActionRecordResult]: ...

@@ -1408,6 +1408,7 @@ async fn a_members_tools_answer_alike_for_every_name_of_another_mob() {
     // a goal in the same state.
     let mut reassigned = Vec::new();
     let mut escalated = Vec::new();
+    let mut escalated_at = Vec::new();
     for (coord, name) in [
         ("coord-a", "private-there"),
         ("coord-b", "shared-there"),
@@ -1453,8 +1454,28 @@ async fn a_members_tools_answer_alike_for_every_name_of_another_mob() {
             }),
         )
         .await;
-        escalated.push((raised.is_error, without_own_words(&raised.content, &own)));
+        // The escalation is taken and answers its receipt, which names the
+        // sequence of the event the write appended. That is the realm's own
+        // count of events: it grows with every write of every member, so two
+        // calls answer two values whatever name each gave, and it tells a
+        // caller nothing about another mob's names. It is taken out of the
+        // answer before the comparison, which holds every other member
+        // whole, and is checked below to be that growing count.
+        let mut answer = without_own_words(&raised.content, &own);
+        let seq = answer
+            .get_mut("receipt")
+            .and_then(Value::as_object_mut)
+            .and_then(|receipt| receipt.remove("seq"))
+            .and_then(|seq| seq.as_u64());
+        let seq = seq.expect("an escalation's receipt names the sequence of the event it appended");
+        escalated_at.push(seq);
+        escalated.push((raised.is_error, answer));
     }
+    assert!(
+        escalated_at.windows(2).all(|pair| pair[0] < pair[1]),
+        "a receipt's sequence is the realm's count of events and grows from call to call: \
+         {escalated_at:?}"
+    );
 
     for (call, answers) in [("reassign", &reassigned), ("escalation", &escalated)] {
         for other_answer in &answers[1..] {

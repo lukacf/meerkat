@@ -752,6 +752,10 @@ pub fn detached_job_schema_metadata() -> MachineSchemaMetadata {
                     "NeedsAttention",
                 ],
             ),
+            NamedTypeBinding::string_enum(
+                "DetachedJobCapacityWait",
+                &["NotWaiting", "Session", "Mob", "Realm"],
+            ),
         ],
         vec![],
     )
@@ -2185,6 +2189,10 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
             NamedTypeBinding::string_enum("LiveRefreshPublicStatus", &["Queued"]),
             NamedTypeBinding::string_enum("LiveClosePublicStatus", &["Closed"]),
             NamedTypeBinding::string_enum(
+                "LiveCloseReplayOutcome",
+                &["Clean", "RowsUnrecorded", "Interrupted"],
+            ),
+            NamedTypeBinding::string_enum(
                 "LiveCommandPublicKind",
                 &[
                     "SendInput",
@@ -3335,6 +3343,8 @@ runtime_internal_inputs!(
         RecordLiveCloseClosed,
         DeferLiveCloseSettlement,
         ResolveLiveCloseSettlement,
+        BeginLiveCloseReplay,
+        EndLiveCloseReplay,
         RecordLiveCommandAccepted,
         RecordLiveCommandRejected,
         RecordLiveRefreshQueued,

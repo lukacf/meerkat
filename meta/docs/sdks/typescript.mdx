@@ -1024,7 +1024,7 @@ const members = await research.listMembers();    // every call carries mob_id
 await research.send(members[0].agentIdentity, "Review PR #42");
 ```
 
-**The hosting calls.** `rt.mobs` has six calls, and each asks the gateway
+**The hosting calls.** `rt.mobs` has seven calls, and each asks the gateway
 every time: the SDK keeps no list of mobs and no state of one.
 
 | Call | Wire method | Resolves |
@@ -1032,6 +1032,7 @@ every time: the SDK keeps no list of mobs and no state of one.
 | `mobs.create(mobConfig)` | `meta/mobs/create` | the new mob's `HostedMob`; `mobConfig` is the mob definition as TOML text, and the mob's id is the definition's `[mob] id` |
 | `mobs.list()` | `meta/mobs/list` | `HostedMob[]`, the launch's own mob first; loads no mob |
 | `mobs.get(mobId)` | `meta/mobs/get` | one `HostedMob`; loads the mob when the host created it and it is not loaded |
+| `mobs.standing(mobId)` | `meta/mobs/standing` | `MobStanding`: whether the mob is idle, busy or not known to be either; loads no mob |
 | `mobs.lifecycle(mobId, action)` | `meta/mobs/lifecycle` | `MobLifecycleResult`: the mob's entry (`mob`) and, for a stop, its stop report (`stopReport`); `action` is `"stop"` or `"resume"` |
 | `mobs.redefine(mobId, mobConfig, expectedRevision)` | `meta/mobs/redefine` | `MobRedefineResult`: the mob's entry and the update's `receipt` (`MobRedefineReceipt`: `previousRevision`, `committedRevision`, `projectionRevision`, `eventCursor`, `declaredFields`); `expectedRevision` is the mob's `revision` (below) |
 | `mobs.destroy(mobId)` | `meta/mobs/destroy` | `MobDestroyResult`: `mobId` and the `destroyReport`; removes the mob's storage |
@@ -1082,6 +1083,60 @@ if (entry.revision !== null) {
 Read `(await mobs.get(mobId)).revision` before a `redefine` and pass it as
 `expectedRevision`: the `get` loads a mob the host created, so its entry
 carries the revision. A `quarantined` or `held` mob has none.
+
+**Is a mob idle.** `mobs.standing(mobId)` resolves Meerkat's own standing of
+the mob as a `MobStanding`: `mobId`, `standing`, `isIdle`, `knownStanding`,
+`reason` (or `null`), `causes`, `counts` (`MobStandingCounts`, or `null`
+for a mob that has no actor to ask) and `composed` (`MobStandingComposed`,
+or `null`).
+
+```typescript
+const stood = await rt.mobs.standing("research");
+if (stood.isIdle) {
+  await rt.mobs.lifecycle("research", "stop");
+} else if (stood.standing === "unknown") {
+  console.log("not known to be idle:", stood.causes.join(", "));
+}
+```
+
+`isIdle` is true for the word `idle` and for no other: nothing is in flight
+in the mob and every piece of evidence of that was read. `busy` is a mob with
+work in flight or owed (`counts.runs` counts member turns and flow runs).
+`unknown` is a mob with nothing counted in flight whose evidence was not all
+read: `causes` names each missing piece and is never empty for it. A mob
+whose member created or owns another mob with members says `unknown` with
+`owned_mob_members_unread` by itself: its own read does not read the members
+of a mob its members own. A mob that a member created stays below this mob
+after that member was retired, for as long as it exists. The host serves
+those mobs too and reads them
+together: when it could read them all, it answers `idle` when all are quiet
+or `busy` when one of them is working, and the answer carries `composed`
+with what the mob's own observation said (`ownStanding`, which is `unknown`
+or `idle`, and `ownCauses`); `counts` stay the asked mob's own. When it
+could not read them all, the answer is `unknown` with
+`owned_mob_members_unread` and `composed` is `null`. Read the causes of an
+answer from `causes` alone: `composed.ownCauses`
+are not causes of the answer. A mob that is not
+loaded reads `dormant`, or `stopped` when the host's records keep its stop,
+without counts, and nothing is loaded for the call. `standing`, `reason` and
+`causes` are open lists (`MOB_STANDINGS`, `MOB_STANDING_REASONS`,
+`MOB_UNKNOWN_CAUSES`, each with its `..._TOKENS` tuple and the types
+`MobStandingWord`, `MobStandingReason` and `MobUnknownCause`): a word newer
+than this SDK is kept as its text, `knownStanding` is false for such a
+standing, and it never reads as idle. The call asks a loaded mob's actor
+once (a mob whose members own mobs is read together with the loaded mobs
+they own, each asked once or twice), and the gateway bounds the wait for one
+answer at five seconds. The stdio gateway
+answers its host Meerkat's verdict. A Console answers that verdict to an
+administrator of the access configuration; every other caller reads, for a
+loaded mob, `unknown` with the one cause `members_not_visible` and no
+counts, whatever the mob holds and whatever its members are doing or own.
+The
+call needs the gateway's
+`mob_standing` feature capability (`supportsMobStanding`) beside
+`hosted_mobs`; an earlier gateway has neither the capability nor the
+method, and the call rejects with `CapabilityUnavailableError` without
+sending anything.
 
 The calls need the gateway's `hosted_mobs` feature capability
 (`supportsHostedMobs`). Their own refusals reject with

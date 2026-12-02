@@ -1329,6 +1329,119 @@ fn meerkat_defer_sweep_staged_rollback_arms_follow_every_published_variant() {
     );
 }
 
+/// MeerkatMachine's replay of a live channel's close appends and moves
+/// nothing published. `AbandonQueuedInput` and `QueuedInputAbandonResolved`,
+/// the last input and effect 0.9.19 published, keep their indexes (427 and
+/// 266), and the replay's two inputs and two effects come after them, next
+/// to each other and in their declared order, in `Input`, `InputKind`,
+/// `Effect` and `EffectKind` alike. Its fifteen arms are on the late tail:
+/// `RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning`, the last
+/// `TransitionId` variant 0.9.19 published, keeps index 2890, the last of
+/// the defer sweep's five arms sits five places after it (the sweep's own
+/// row pins those arms), and the replay's arms come after that arm, next
+/// to each other and in their declared order. Which unpublished members sit
+/// before or after the replay's is not pinned here: a member that landed
+/// earlier sits before them and one that lands later is appended after
+/// them. An input or effect declared among the published members, or an arm
+/// left off the late tail, moves one of these pins.
+#[test]
+fn meerkat_live_close_replay_members_follow_every_published_variant() {
+    let rendered = render_machine_kernel_module(&meerkat_machine());
+    let input = (
+        "AbandonQueuedInput",
+        427,
+        ["BeginLiveCloseReplay", "EndLiveCloseReplay"],
+    );
+    let effect = (
+        "QueuedInputAbandonResolved",
+        266,
+        ["LiveCloseReplayBegun", "LiveCloseReplayEnded"],
+    );
+    for (name, (published_last, published_index, appended)) in [
+        ("Input", input),
+        ("InputKind", input),
+        ("Effect", effect),
+        ("EffectKind", effect),
+    ] {
+        let variants = enum_variant_names(&rendered, name);
+        assert_eq!(
+            variants
+                .iter()
+                .position(|variant| variant == published_last),
+            Some(published_index),
+            "`{name}::{published_last}`, the last variant 0.9.19 published, keeps its index"
+        );
+        let first = variants
+            .iter()
+            .position(|variant| variant == appended[0])
+            .expect("the replay's first member is a rendered variant");
+        assert!(
+            first > published_index,
+            "the replay's `{name}` members come after the last variant 0.9.19 published"
+        );
+        assert_eq!(
+            variants
+                .iter()
+                .skip(first)
+                .take(appended.len())
+                .cloned()
+                .collect::<Vec<_>>(),
+            appended.map(str::to_owned).to_vec(),
+            "the replay's `{name}` members sit next to each other in their declared order"
+        );
+    }
+
+    let variants = transition_id_variants(&rendered);
+    let published_last = variants
+        .iter()
+        .position(|variant| variant == "RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning")
+        .expect("the named variant is a rendered TransitionId variant");
+    assert_eq!(published_last, 2890);
+    // The last of the defer sweep's five arms sits five places after the
+    // last published one.
+    let sweep_last = variants
+        .iter()
+        .position(|variant| variant == "DeferInputBehindBacklogEndedByStagedRollbackStopped")
+        .expect("the named variant is a rendered TransitionId variant");
+    assert_eq!(sweep_last, published_last + 5);
+    let arms = [
+        "BeginLiveCloseReplayIdle",
+        "BeginLiveCloseReplayAttached",
+        "BeginLiveCloseReplayRunning",
+        "BeginLiveCloseReplayRetired",
+        "BeginLiveCloseReplayStopped",
+        "EndLiveCloseReplayChannelGoneIdle",
+        "EndLiveCloseReplayChannelGoneAttached",
+        "EndLiveCloseReplayChannelGoneRunning",
+        "EndLiveCloseReplayChannelGoneRetired",
+        "EndLiveCloseReplayChannelGoneStopped",
+        "EndLiveCloseReplayChannelStillBoundIdle",
+        "EndLiveCloseReplayChannelStillBoundAttached",
+        "EndLiveCloseReplayChannelStillBoundRunning",
+        "EndLiveCloseReplayChannelStillBoundRetired",
+        "EndLiveCloseReplayChannelStillBoundStopped",
+    ]
+    .map(str::to_owned);
+    let first = variants
+        .iter()
+        .position(|variant| *variant == arms[0])
+        .expect("the replay's first arm is a rendered TransitionId variant");
+    assert!(
+        first > sweep_last,
+        "the replay's arms come after the defer sweep's, on the late tail"
+    );
+    assert_eq!(
+        variants
+            .iter()
+            .skip(first)
+            .take(arms.len())
+            .cloned()
+            .collect::<Vec<_>>(),
+        arms.to_vec(),
+        "the replay's arms sit next to each other in their declared order"
+    );
+}
+
 /// The evidence a switch request carries about its target and the reasoning
 /// effort level the session holds has exactly these five values, in this
 /// order: `Refused` denies, the other four admit. The switch arms name the

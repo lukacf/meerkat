@@ -23171,6 +23171,7 @@ async fn exact_hard_interrupt_reaches_retiring_draining_run_only() {
             .expect("draining attachment should remain registered");
         MeerkatMachine::stage_dsl_transition_on_authority(
             &entry.dsl_authority,
+            &entry.quiescence,
             mm_dsl::MeerkatMachineInput::Retire {
                 session_id: mm_dsl::SessionId::from_domain(&session_id),
             },
@@ -28496,6 +28497,7 @@ async fn exact_run_boundary_cancel_remains_admitted_after_unregister_drain_begin
             .expect("draining attachment should remain registered");
         MeerkatMachine::stage_dsl_transition_on_authority(
             &entry.dsl_authority,
+            &entry.quiescence,
             mm_dsl::MeerkatMachineInput::Retire {
                 session_id: mm_dsl::SessionId::from_domain(&race.session_id),
             },

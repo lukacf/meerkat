@@ -3,8 +3,8 @@
 //! A host has the mobs of its mob set (`meerkat_mob_mcp::MobMcpState`): the
 //! mob its launch names (the launch mob), the mobs the host created beside
 //! it, and the mobs its members created. These methods list and read the
-//! mobs of the host, create one, stop and resume one, replace the definition
-//! of a stopped one, and destroy one. Each
+//! mobs of the host, say whether one is idle, create one, stop and resume
+//! one, replace the definition of a stopped one, and destroy one. Each
 //! lowers to the mob set, which owns which mobs the host has, their ids and
 //! where each stands. Nothing here keeps a list, a phase or an id of its
 //! own, and nothing here composes a mob: a mob the host creates is built by
@@ -13,7 +13,16 @@
 //!
 //! `list` and `get` read what the mob set's records keep. They open no mob
 //! store, load no mob and build nothing, so a mob that is known and not
-//! loaded is answered as such. `lifecycle`, `redefine` and `destroy` act on
+//! loaded is answered as such. `standing` is the mob set's own answer to
+//! whether a mob is idle, busy or not known to be either
+//! (`MobMcpState::mob_standing`, the answer of Meerkat's `mob/standing`),
+//! handed on as the set gave it: a loaded mob's actor is asked once, within
+//! the set's bound, and nothing is loaded for a mob that is not loaded. On a
+//! door that has callers the answer follows what the caller is entitled to:
+//! an administrator reads it as the host does, and every other caller reads
+//! `unknown` with the one cause `members_not_visible` in its place for a
+//! loaded mob ([`StandingCaller`]).
+//! `lifecycle`, `redefine` and `destroy` act on
 //! a mob and so load one that is not loaded. They act on the mobs the host
 //! created beside its launch mob: the launch mob is listed and read, and a
 //! request to stop, resume, redefine or destroy it is refused
@@ -63,6 +72,8 @@ pub(crate) const MOBS_LIFECYCLE: &str = "meta/mobs/lifecycle";
 pub(crate) const MOBS_LIST: &str = "meta/mobs/list";
 /// Replace the definition of a stopped mob the host created.
 pub(crate) const MOBS_REDEFINE: &str = "meta/mobs/redefine";
+/// Whether one mob of the host is idle, busy or not known to be either.
+pub(crate) const MOBS_STANDING: &str = "meta/mobs/standing";
 
 /// The methods of this family, sorted.
 pub(crate) const MOB_HOSTING_METHODS: &[&str] = &[
@@ -72,6 +83,7 @@ pub(crate) const MOB_HOSTING_METHODS: &[&str] = &[
     MOBS_LIFECYCLE,
     MOBS_LIST,
     MOBS_REDEFINE,
+    MOBS_STANDING,
 ];
 
 /// The methods of this family whose own, required parameter `mob_id` is:
@@ -80,8 +92,13 @@ pub(crate) const MOB_HOSTING_METHODS: &[&str] = &[
 /// mob the mob set knows (one that is quarantined or held, one a member
 /// created), where the addressing seam answers only for the mobs requests
 /// are served for.
-pub(crate) const MOB_HOSTING_METHODS_NAMING_A_MOB: &[&str] =
-    &[MOBS_DESTROY, MOBS_GET, MOBS_LIFECYCLE, MOBS_REDEFINE];
+pub(crate) const MOB_HOSTING_METHODS_NAMING_A_MOB: &[&str] = &[
+    MOBS_DESTROY,
+    MOBS_GET,
+    MOBS_LIFECYCLE,
+    MOBS_REDEFINE,
+    MOBS_STANDING,
+];
 
 /// Whether `method` is one of this family's.
 pub(crate) fn is_mob_hosting_method(method: &str) -> bool {
@@ -105,6 +122,92 @@ pub(crate) const MOB_HOSTING_REFUSED_CODE: i64 = -32059;
 /// the family: a gateway without it answers such a method as one it does
 /// not know.
 pub(crate) const HOSTED_MOBS_FEATURE: &str = "hosted_mobs";
+
+/// The name, in `meta/capabilities.feature_capabilities`, of a gateway whose
+/// family has `meta/mobs/standing`. It is named wherever
+/// [`HOSTED_MOBS_FEATURE`] is. A client checks for it before it asks a mob's
+/// standing: a gateway that serves the family without it answers the method
+/// as one it does not know.
+pub(crate) const MOB_STANDING_FEATURE: &str = "mob_standing";
+
+/// What a door with callers knows of the caller of one `meta/mobs/standing`
+/// request: two facts of what the caller is entitled to, and nothing of the
+/// mob. The family decides what that caller reads from these alone
+/// ([`HostOfMobs::standing_for_a_caller`]): what the mob's roster holds, what
+/// a member list would leave out for the caller and what the mob's members
+/// own change nothing of it. The door gives the caller no right it did not
+/// have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StandingCaller {
+    /// Whether the caller is an administrator of the door's access
+    /// configuration: a caller no member of any mob is kept from.
+    pub(crate) administrator: bool,
+    /// Whether `meta/mobs/get` answers this caller the mob's entry, and so
+    /// its `state`: the caller holds what the family's other methods need.
+    pub(crate) told_the_mobs_state: bool,
+}
+
+/// Who reads a mob's standing.
+pub(crate) enum StandingReader {
+    /// The host itself (the stdio dispatch): every member is in its view.
+    Host,
+    /// A caller of a door that has callers.
+    Caller(StandingCaller),
+}
+
+/// The answer of `meta/mobs/standing` to a caller who is not entitled to
+/// every member the mob's standing is read from: `unknown` with the one
+/// cause `members_not_visible`, no reason and no counts. It is built from
+/// the mob's id alone, so it is the same answer whatever the mob's roster
+/// holds, whatever its members are doing and whatever they own, and it
+/// names none of them.
+fn standing_withheld(mob_id: &MobId) -> meerkat_contracts::MobStandingResult {
+    meerkat_contracts::MobStandingResult {
+        mob_id: mob_id.to_string(),
+        standing: meerkat_contracts::WireMobStanding::Unknown,
+        reason: None,
+        causes: vec![meerkat_contracts::WireMobUnknownCause::MembersNotVisible],
+        counts: None,
+        composed: None,
+    }
+}
+
+/// The word of the mob set's records for a mob that has no actor to ask,
+/// from the set's typed read of the mob (`MobMcpState::mob_idle_observation`)
+/// and in the words the set itself renders it in
+/// (`MobStandingView::of`): `dormant`, `stopped`, `loading`, `unloading`,
+/// `held`, `quarantined`, `changed` or `set_incomplete`, with no counts.
+/// `None` for everything else: what a mob's actor observed, a mob that is
+/// gone by now, and a variant this build does not know.
+fn word_of_the_records(
+    mob_id: &MobId,
+    observed: &meerkat_mob_mcp::HostedMobIdle,
+) -> Option<meerkat_contracts::MobStandingResult> {
+    use meerkat_mob_mcp::HostedMobIdle as Read;
+    match observed {
+        Read::Unloading
+        | Read::Held
+        | Read::Quarantined
+        | Read::Dormant
+        | Read::DormantStopped
+        | Read::Loading
+        | Read::Changed
+        | Read::SetIncomplete => {
+            let rendered = meerkat_mob_mcp::MobStandingView::of(observed);
+            Some(meerkat_contracts::MobStandingResult {
+                mob_id: mob_id.to_string(),
+                standing: rendered.standing,
+                reason: rendered.reason,
+                causes: rendered.causes,
+                counts: rendered.counts,
+                composed: rendered.composed,
+            })
+        }
+        // An actor's observation, a destroyed or absent mob, and whatever
+        // a later build of the set adds: no word of the records.
+        _ => None,
+    }
+}
 
 /// Whether the host whose mob `mob` is serves this family. Two things must
 /// hold. Its launch declared its mob to its mob set, so the mobs of that
@@ -651,6 +754,148 @@ impl HostOfMobs {
             .await?
             .ok_or_else(|| self.not_a_mob_of_the_host(&mob_id))?;
         Ok(json!({ "mob": mob }))
+    }
+
+    /// `meta/mobs/standing`: where the mob the request names stands, as the
+    /// mob set answers it (`MobMcpState::mob_standing`): the answer of
+    /// Meerkat's `mob/standing`, member for member. This method chooses no
+    /// word of it and adds none: `idle` is said where the set says it, and an
+    /// `unknown` carries the causes the set gave. The one answer this method
+    /// gives of its own is the withheld one ([`standing_withheld`]), to a
+    /// caller of a door who is not entitled to every member the standing is
+    /// read from ([`Self::standing_for_a_caller`]); the host reads the set's
+    /// answer always.
+    ///
+    /// The order is `get`'s: the mob set's records (is it a mob of the
+    /// host), then the request's own parameters, then who reads and the
+    /// one ask. An id
+    /// the host does not have answers this door's refusal of such an id, as
+    /// on `get`, and never the set's word for an id no mob has: a door with
+    /// callers answers a mob its caller may not address in the same way, and
+    /// the two are not told apart here.
+    ///
+    /// It loads nothing: a mob that is not loaded is answered from the
+    /// set's records with the word for that (`dormant`, `stopped`,
+    /// `quarantined`, `held`, `loading`, `unloading`, `changed`,
+    /// `set_incomplete`), without counts. A
+    /// loaded mob's actor is asked on its own loop: once, when the mob's
+    /// members own no mob with members; otherwise the set also asks the
+    /// loaded mobs they own, each once or twice, as it does the mob itself.
+    /// The set bounds the wait for the whole answer: an answer that does
+    /// not come in time reads `unknown` with that cause.
+    async fn standing(
+        &self,
+        params: &Value,
+        reader: StandingReader,
+    ) -> Result<Value, JsonRpcError> {
+        let mob_id = named_mob(params)?;
+        let Some(placed) = standing_of(&self.inventory().await?, &mob_id) else {
+            return Err(self.not_a_mob_of_the_host(&mob_id));
+        };
+        let _: NamesAMob = typed(params)?;
+        #[cfg(test)]
+        destroy_seam::park("standing", mob_id.as_str()).await;
+        let answered = match reader {
+            StandingReader::Host => self.asked_standing(&mob_id).await?,
+            StandingReader::Caller(caller) => {
+                self.standing_for_a_caller(&mob_id, &placed, caller).await?
+            }
+        };
+        serde_json::to_value(answered).map_err(|error| {
+            JsonRpcError::new(
+                -32603,
+                format!("the standing of the mob '{mob_id}' did not serialize: {error}"),
+            )
+        })
+    }
+
+    /// The mob set's answer for the mob `mob_id`, asked once
+    /// (`MobMcpState::mob_standing`): the set reads a mob whose members own
+    /// mobs together with those mobs, and its answer is then composed over
+    /// them. The host and an administrator read it.
+    async fn asked_standing(
+        &self,
+        mob_id: &MobId,
+    ) -> Result<meerkat_contracts::MobStandingResult, JsonRpcError> {
+        self.set
+            .mob_standing(mob_id)
+            .await
+            .map_err(|error| mob_error(&error))
+    }
+
+    /// The mob set's typed read of the mob `mob_id`
+    /// (`MobMcpState::mob_idle_observation`), held to the bound of a
+    /// standing's answer: what the set's records say of a mob that has no
+    /// actor to ask, or what the mob's actor observed. It is taken for a
+    /// caller who is no administrator and only for a mob the records had as
+    /// not loaded: that caller is handed a word of the records and nothing
+    /// an actor observed ([`Self::standing_for_a_caller`]). `None` when the
+    /// read was refused or did not answer within the bound.
+    async fn observed_within_the_bound(
+        &self,
+        mob_id: &MobId,
+    ) -> Option<meerkat_mob_mcp::HostedMobIdle> {
+        tokio::time::timeout(
+            meerkat_mob_mcp::MOB_STANDING_ANSWER_BOUND,
+            self.set.mob_idle_observation(mob_id),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+    }
+
+    /// The standing of the mob `mob_id`, which the records had at `placed`,
+    /// for a caller of a door that has callers. What the caller reads
+    /// follows from what the caller is entitled to and from nothing else:
+    /// not from the mob's roster, not from what a member list would leave
+    /// out for the caller, and not from what the mob's members own.
+    ///
+    /// An administrator of the door's access configuration is kept from no
+    /// member of any mob and reads the mob set's answer, as the host does:
+    /// composed over the mobs the mob's members own where the set composes
+    /// one.
+    ///
+    /// Every other caller reads the withheld answer ([`standing_withheld`])
+    /// for a loaded mob, and the set is not asked: the caller may be kept
+    /// from a member of the mob or of a mob below it, and an answer that
+    /// was given only where none is kept would tell the caller that one
+    /// exists.
+    ///
+    /// A mob that is not loaded has no roster and no actor to ask: the set
+    /// answers a word of its own records. That word is what the `state` of
+    /// the mob's entry says, so it is handed on to a caller `meta/mobs/get`
+    /// answers that entry, and to no other. The records were read before
+    /// the set is asked, so the set's typed read decides what is handed on
+    /// ([`word_of_the_records`]): a record's word as the set renders it;
+    /// the door's refusal of an id the host does not have for a mob that
+    /// is gone by then; and the withheld answer for everything else, which
+    /// is what the actor of a mob loaded in between observed, a read that
+    /// was refused, and one that did not answer within the bound.
+    async fn standing_for_a_caller(
+        &self,
+        mob_id: &MobId,
+        placed: &Standing,
+        caller: StandingCaller,
+    ) -> Result<meerkat_contracts::MobStandingResult, JsonRpcError> {
+        if !matches!(placed, Standing::Loaded(_)) && !caller.told_the_mobs_state {
+            return Ok(standing_withheld(mob_id));
+        }
+        if caller.administrator {
+            return self.asked_standing(mob_id).await;
+        }
+        if matches!(placed, Standing::Loaded(_)) {
+            return Ok(standing_withheld(mob_id));
+        }
+        let Some(observed) = self.observed_within_the_bound(mob_id).await else {
+            return Ok(standing_withheld(mob_id));
+        };
+        if matches!(
+            observed,
+            meerkat_mob_mcp::HostedMobIdle::Destroyed | meerkat_mob_mcp::HostedMobIdle::Absent
+        ) {
+            return Err(self.not_a_mob_of_the_host(mob_id));
+        }
+        Ok(word_of_the_records(mob_id, &observed).unwrap_or_else(|| standing_withheld(mob_id)))
     }
 
     /// Load the mob `mob_id` for a read that names it, when the host
@@ -1408,7 +1653,9 @@ pub(crate) fn mob_a_request_names(method: &str, params: &Value) -> Option<Reques
                 .and_then(|Creates { mob_config }| definition_of(&mob_config))
                 .map(|definition| definition.id),
         )),
-        MOBS_GET | MOBS_LIFECYCLE | MOBS_REDEFINE | MOBS_DESTROY => Some(named(named_mob(params))),
+        MOBS_GET | MOBS_LIFECYCLE | MOBS_REDEFINE | MOBS_DESTROY | MOBS_STANDING => {
+            Some(named(named_mob(params)))
+        }
         _ => None,
     }
 }
@@ -1428,6 +1675,7 @@ pub(crate) async fn handle_mob_hosting_method_listing(
     match method {
         MOBS_LIST => host.list(lists).await,
         MOBS_GET => host.get(params).await,
+        MOBS_STANDING => host.standing(params, StandingReader::Host).await,
         MOBS_CREATE => host.create(params).await,
         MOBS_LIFECYCLE => host.lifecycle(params).await,
         MOBS_DESTROY => host.destroy(params).await,
@@ -1436,9 +1684,28 @@ pub(crate) async fn handle_mob_hosting_method_listing(
     }
 }
 
+/// `meta/mobs/standing` on a door that has callers: the request of
+/// `caller`, on the door `door`. The mob the request names is the door's to
+/// judge before it calls this ([`mob_a_request_names`]); what the caller
+/// then reads of the mob's standing is the family's to decide from what the
+/// caller is entitled to
+/// ([`HostOfMobs::standing_for_a_caller`]). Such a door hands this method to
+/// no other entry of the family: [`handle_mob_hosting_method_listing`]
+/// answers it as the host reads it.
+pub(crate) async fn handle_mob_standing_for_a_caller(
+    resolver: &MobResolver,
+    door: MobRefusalDoor,
+    params: &Value,
+    caller: StandingCaller,
+) -> Result<Value, JsonRpcError> {
+    let host = HostOfMobs::of(resolver, door).await?;
+    host.standing(params, StandingReader::Caller(caller)).await
+}
+
 /// Test seam: a row parks the next `destroy`, `redefine` or `lifecycle` of
 /// a mob between the handler's judgment of the mob and the change it asks
-/// for.
+/// for, or the next `standing` of a mob between its read of the records and
+/// its ask of the mob set.
 #[cfg(test)]
 pub(crate) mod destroy_seam {
     use std::collections::HashMap;
@@ -1492,6 +1759,60 @@ pub(crate) mod destroy_seam {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The withheld answer is the word `unknown`, the one cause
+    /// `members_not_visible` and the mob's id, and nothing else on the
+    /// wire: no reason and no counts.
+    #[test]
+    fn the_withheld_standing_is_unknown_with_the_one_cause_and_nothing_else() {
+        let mob_id = MobId::from("desk");
+        assert_eq!(
+            serde_json::to_value(standing_withheld(&mob_id)).ok(),
+            Some(json!({
+                "mob_id": "desk",
+                "standing": "unknown",
+                "causes": ["members_not_visible"],
+            }))
+        );
+    }
+
+    /// A word of the records is what the mob set's typed read says of a mob
+    /// that has no actor to ask, rendered as the set renders it: the word
+    /// and the mob's id, and nothing else on the wire. A mob that is gone
+    /// (destroyed here, or absent) has no word of the records.
+    ///
+    /// The row does not build an actor's observation: that a mob loaded
+    /// between the records' read and the ask is not answered so is a row of
+    /// the family, on a real mob.
+    #[test]
+    fn a_word_of_the_records_is_rendered_from_the_sets_typed_read() {
+        use meerkat_mob_mcp::HostedMobIdle as Read;
+        let mob_id = MobId::from("desk");
+        for (read, word) in [
+            (Read::Unloading, "unloading"),
+            (Read::Held, "held"),
+            (Read::Quarantined, "quarantined"),
+            (Read::Dormant, "dormant"),
+            (Read::DormantStopped, "stopped"),
+            (Read::Loading, "loading"),
+            (Read::Changed, "changed"),
+            (Read::SetIncomplete, "set_incomplete"),
+        ] {
+            assert_eq!(
+                word_of_the_records(&mob_id, &read)
+                    .and_then(|answer| serde_json::to_value(answer).ok()),
+                Some(json!({"mob_id": "desk", "standing": word})),
+                "{read:?}"
+            );
+        }
+        for gone in [Read::Destroyed, Read::Absent] {
+            assert_eq!(
+                word_of_the_records(&mob_id, &gone),
+                None,
+                "{gone:?} is no word of the records"
+            );
+        }
+    }
 
     /// The family refuses under one code with a closed set of five kinds,
     /// each with the mob id, whether the same request can succeed later and
@@ -1727,7 +2048,7 @@ mod tests {
             "a create names the id of its definition"
         );
         assert_eq!(
-            mob_a_request_names("meta/mobs/a-seventh", &json!({"mob_id": "second"})),
+            mob_a_request_names("meta/mobs/an-eighth", &json!({"mob_id": "second"})),
             None,
             "a method the family does not have is not classified"
         );

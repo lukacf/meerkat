@@ -423,6 +423,17 @@ pub use meerkat_workgraph::{
 pub use meerkat_workgraph::{
     WorkGraphAttributedStore, WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage,
 };
+// The attention weighing read's view types, in a statement of their own:
+// the list above is rewritten by several lines of this release, and stays
+// as they write it.
+pub use meerkat_workgraph::{
+    AttentionContinuityVerdict, AttentionContinuityView, AttentionIncompleteEndRecordView,
+    AttentionIncompleteEndsView, AttentionLedgerEvidence, AttentionMarkedByView,
+    AttentionReconciliationView, AttentionStartPass, AttentionStartPassDecision,
+    AttentionStartPassNotRunReason, AttentionStartPassSource, AttentionTurnStarts,
+    AttentionWeighingReading, AttentionWeighingRecordValue, AttentionWeighingVerdictValue,
+    AttentionWeighingView, AttentionWitnessView, GoalAttentionStatus,
+};
 
 // AgentFactory and build_agent types
 #[cfg(not(target_arch = "wasm32"))]
@@ -769,6 +780,12 @@ pub use meerkat_tools::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use meerkat_tools::{FileTaskStore, ensure_rkat_dir, find_project_root};
+// The limits a host sets on its sessions' shell processes, for
+// `AgentFactory::with_shell_limits`.
+#[cfg(not(target_arch = "wasm32"))]
+pub use meerkat_tools::builtin::shell::{
+    ShellHostLimits, ShellJobLimits, ShellLimitVariableRefusal, ShellLimitVariableRefusalReason,
+};
 
 // Re-export MCP client
 #[cfg(feature = "mcp")]

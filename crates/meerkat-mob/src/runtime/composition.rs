@@ -323,6 +323,7 @@ pub fn wired_binding_from_runtime_adapter(
 pub(super) fn binding_for_actor(
     runtime_adapter: &super::RuntimeAdapterOption,
     command_tx: mpsc::Sender<super::scope_gate::RoutedMobCommand>,
+    work_guards: super::work_guard::WorkGuardCounter,
 ) -> (
     MobCompositionBinding,
     Option<meerkat_runtime::meerkat_machine::MeerkatCompositionSignalDispatcher>,
@@ -333,7 +334,7 @@ pub(super) fn binding_for_actor(
     let schema = meerkat_machine_schema::catalog::meerkat_mob_seam_composition();
     let table = RouteTable::from_schema(&schema)
         .expect("meerkat_mob_seam schema is well-formed by construction");
-    let consumer = Arc::new(MobSignalConsumerSurface::new(command_tx));
+    let consumer = Arc::new(MobSignalConsumerSurface::new(command_tx, work_guards));
     let dispatcher: CatalogCompositionSignalDispatcher<
         meerkat_runtime::meerkat_machine::composition::MeerkatSeamSignal,
     > = CatalogCompositionSignalDispatcher::new(schema.name.clone(), table).with_consumer(consumer);
@@ -349,14 +350,21 @@ pub(super) fn binding_for_actor(
 struct MobSignalConsumerSurface {
     command_tx: mpsc::Sender<super::scope_gate::RoutedMobCommand>,
     instance_id: MachineInstanceId,
+    /// The mob actor's shared work guard: a signal this surface holds in a
+    /// task of its own, not yet in the actor's queue, holds a guard.
+    work_guards: super::work_guard::WorkGuardCounter,
 }
 
 #[cfg(feature = "runtime-adapter")]
 impl MobSignalConsumerSurface {
-    fn new(command_tx: mpsc::Sender<super::scope_gate::RoutedMobCommand>) -> Self {
+    fn new(
+        command_tx: mpsc::Sender<super::scope_gate::RoutedMobCommand>,
+        work_guards: super::work_guard::WorkGuardCounter,
+    ) -> Self {
         Self {
             command_tx,
             instance_id: mob_producer_instance_id(),
+            work_guards,
         }
     }
 }
@@ -528,14 +536,17 @@ impl SignalConsumerSurface for MobSignalConsumerSurface {
         #[cfg(test)]
         if let Some(mut released) = held {
             let command_tx = self.command_tx.clone();
-            tokio::spawn(async move {
+            // The held signal is a command not yet in the actor's queue,
+            // like the deferred one below: it holds a work guard.
+            let work_guard = self.work_guards.take("held_machine_signal");
+            tokio::spawn(work_guard.settled_after(async move {
                 let _ = released.wait_for(|released| *released).await;
                 let _ = command_tx
                     .send(super::scope_gate::RoutedMobCommand::internal(
                         super::state::MobCommand::ProjectMachineSignal { signal },
                     ))
                     .await;
-            });
+            }));
             return Ok(());
         }
         // Machine-internal lifecycle signal projection: the internal
@@ -547,14 +558,18 @@ impl SignalConsumerSurface for MobSignalConsumerSurface {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(command)) => {
                 let command_tx = self.command_tx.clone();
-                tokio::spawn(async move {
+                // This bare task holds one command that is not in the
+                // actor's queue yet: it holds a work guard until the
+                // command is in the queue, or the queue is gone.
+                let work_guard = self.work_guards.take("deferred_machine_signal");
+                tokio::spawn(work_guard.settled_after(async move {
                     if let Err(error) = command_tx.send(command).await {
                         tracing::warn!(
                             error = %error,
                             "mob actor signal queue closed before deferred lifecycle signal delivery"
                         );
                     }
-                });
+                }));
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Closed(_command)) => {
@@ -1380,7 +1395,8 @@ mod tests {
             ))
             .expect("test precondition: bounded actor queue is full");
 
-        let consumer = MobSignalConsumerSurface::new(command_tx);
+        let work_guards = crate::runtime::work_guard::WorkGuardCounter::new();
+        let consumer = MobSignalConsumerSurface::new(command_tx, work_guards.clone());
         tokio::time::timeout(
             Duration::from_millis(50),
             consumer.receive_signal(
@@ -1401,6 +1417,10 @@ mod tests {
         .await
         .expect("full actor queue must not block routed lifecycle signal dispatch")
         .expect("deferred signal delivery should be accepted");
+        // The deferred signal is held by a bare task and is not in the queue
+        // yet: it counts from the hand-over, before that task was polled.
+        assert_eq!(work_guards.open(), 1);
+        assert_eq!(work_guards.total(), 1);
 
         match command_rx.recv().await.expect("first queued command").cmd {
             MobCommand::ProjectMachineSignal { signal } => assert!(matches!(
@@ -1430,6 +1450,16 @@ mod tests {
             )),
             _ => panic!("unexpected command in test queue"),
         }
+        // The command is in the queue: the task settles its guard.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while work_guards.open() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the deferred signal settles its guard once its command is queued");
+        assert_eq!(work_guards.lost(), 0);
+        assert_eq!(work_guards.total(), 1);
     }
 
     /// The bound registration's epoch reaches MobMachine with the readiness

@@ -47,9 +47,9 @@ pub use ephemeral::{
     EphemeralSessionService, LiveActorEventSubscription, LiveBridgePreparedSessionOperation,
     LiveBridgeSessionOperationRequest, LiveBridgeSessionOperationTerminalReceiver,
     LiveChannelClosedNotPublished, LiveSessionActorRegistry, LiveSessionActorWitness,
-    LiveSessionActorWitnessSlot, McpAttemptGuardSource, RuntimeContextAdmissionGuard,
-    SessionActivityWatch, SessionAgent, SessionAgentBuilder, SessionSnapshot,
-    StagedPromptLiveOpenDelivery, TryPinControllerError, TurnBoundaryHeld,
+    LiveSessionActorWitnessSlot, McpAttemptGuardSource, RemovedActorExitsRead,
+    RuntimeContextAdmissionGuard, SessionActivityWatch, SessionAgent, SessionAgentBuilder,
+    SessionSnapshot, StagedPromptLiveOpenDelivery, TryPinControllerError, TurnBoundaryHeld,
 };
 pub use live_durable_source::LiveDurableSourceObservation;
 pub use live_transcript_authority::LiveAssistantPlaybackObservationResult;

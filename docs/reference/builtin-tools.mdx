@@ -60,7 +60,7 @@ may apply explicit presets of their own.
 | `mob_retire_member` | Mob | Yes | `mob` + mob scope, or ownership of the member | Retire a member and archive its session |
 | `mob_check_member` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read member execution status and output; `standing` says where the member stands in one word (`finished`, `running`, `retiring`, `broken`, `no_run_open`, `run_state_unread`, `unknown`), never idle |
 | `mob_member_inbox` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read what a member was sent that is queued, waiting for a run or taken by one, with each row's sender and clocks and the counts per sender; no row holds content. See [What a member was sent](#what-a-member-was-sent) |
-| `mob_list_members` | Mob | Yes | `mob` + mob scope; without it, only the members the caller owns | List a mob's members; with mob scope and `include_standing: true` the result also carries the mob's own `standing` (`busy`, `finished`, `closed`, `stopped`, `unknown` with `causes`), never idle |
+| `mob_list_members` | Mob | Yes | `mob` + mob scope; without it, only the members the caller owns | List a mob's members; with mob scope and `include_standing: true` the result also carries the mob's `standing` (`busy`, `idle`, `finished`, `closed`, `stopped`, or `unknown` with `causes`). For a mob whose members own or created mobs it is the answer `mob/standing` composes over those mobs, with `composed` holding the mob's own answer, as far as the caller's own view goes: a mob below that the caller does not manage, whose host keeps a member from the caller's member tools, or that is not loaded, is left out as if it were absent. Every `standing` carries `covers`, which says so in the same words whatever was read |
 | `mob_list` | Mob | Yes | `mob` + generated authority | List the managed mobs the caller may manage |
 | `mob_wire` | Mob | Yes | `mob` + mob scope | Wire a member to a local or external peer |
 | `mob_unwire` | Mob | Yes | `mob` + mob scope | Remove a member wiring relationship |
@@ -1378,7 +1378,10 @@ tools while it waits for its MCP servers, before the agent exists; that poll
 leaves the job as running, and the session's first model call finds it.
 
 A model call runs no recorded monitor again and ends none; that stays with
-the session's next shell job call (see the `monitor_start` entry below).
+the session's next shell job call (see the `monitor_start` entry below). It
+also starts no background command that waits for a slot, and it ends one
+that an earlier host process left waiting (see "Limits on running shell
+processes" below).
 
 ### Timeout hierarchy
 
@@ -1417,12 +1420,209 @@ Shell behavior is controlled by `ShellConfig`:
 | `project_root` | `PathBuf` | CWD | Project root for path restriction |
 | `max_completed_jobs` | `usize` | `100` | Accepted legacy compatibility field; the durable job runtime does not currently use it as retention authority. |
 | `completed_job_ttl_secs` | `u64` | `300` | Accepted legacy compatibility field; the durable job runtime does not currently expire records from this value. |
-| `max_concurrent_processes` | `usize` | `10` | Maximum concurrent background processes |
+| `max_concurrent_processes` | `usize` | `10` | The most operations of one session that run at once: its shell commands (foreground and background) and monitors, and its other background operations. `0` is no limit. No `[shell]` key sets it: a host does, see "Limits on running shell processes". |
 | `security_mode` | `SecurityMode` | `Unrestricted` | Command security policy |
 | `security_patterns` | `Vec<String>` | `[]` | Glob patterns for allow/deny lists |
 | `max_output_chars` | `usize` | `40000` | Cap, in characters, on stdout returned to the model by foreground calls and background jobs (stderr gets half). Longer output keeps its head and tail. Set with `[shell] max_output_chars`. |
 
+Three limits on background jobs are not members of `ShellConfig`. They act
+only where a durable job runtime is bound, so they are set on that runtime,
+`DurableShellJobRuntime::with_job_limits(ShellJobLimits)`. A runtime that is
+given none holds the defaults. A host that builds its sessions through
+`AgentFactory` sets all four limits at once, `AgentFactory::with_shell_limits`
+(see "Limits on running shell processes").
+
+| `ShellJobLimits` field | Type | Default | Description |
+|-------------|------|---------|-------------|
+| `max_queued_jobs` | `usize` | `100` | The most background commands of one session that wait for a slot. `0`: nothing waits. |
+| `max_concurrent_processes_per_mob` | `usize` | `0` | The most background commands and monitors of one mob's members that run at once; a monitor is counted and never held back by it. `0` is no limit. |
+| `max_concurrent_processes_per_realm` | `usize` | `0` | The most background commands and monitors of the realm that run at once; a monitor is counted and never held back by it. `0` is no limit. |
+
 **Source:** `crates/meerkat-tools/src/builtin/shell/config.rs`
+</Accordion>
+
+<Accordion title="Limits on running shell processes">
+Three limits bound what runs at once, and a fourth bounds what waits. A host
+process sets them when it starts; no tool argument and no configuration
+document changes them.
+
+| Limit | Default | What it counts |
+|-------|---------|----------------|
+| `max_concurrent_processes` | `10` | One session: its running shell commands (foreground and background), its monitors, and its other running background operations, such as a mob member it spawned or a wait on a job. |
+| `max_concurrent_processes_per_mob` | `0` (none) | The background commands and monitors of the members of one mob, by the member address the host recorded on each job when it was submitted. A job of a session that is no mob's member is held to no mob limit. A mob created again under the same id counts separately. A monitor takes a place under this limit and is never held back by it: only a background command waits for it. |
+| `max_concurrent_processes_per_realm` | `0` (none) | The background commands and monitors of the realm: of its own sessions and of the members of its mobs, across the host processes that share its job store. It is counted over the whole job store the host binds; a mob's members submit their jobs there under the mob's own realm id, and count. A monitor takes a place under this limit and is never held back by it: only a background command waits for it. |
+
+**Who sets the limits.** They are facts of one host process, not of a realm's
+configuration document. A stock host (`rkat`, `rkat-rpc`, `rkat-rest`,
+`rkat-mcp` and Meta's gateways) reads four operational variables once, when
+it starts:
+
+| Variable | Limit | Unset |
+|----------|-------|-------|
+| `RKAT_SHELL_MAX_CONCURRENT_PROCESSES` | `max_concurrent_processes` | `10` |
+| `RKAT_SHELL_MAX_QUEUED_JOBS` | `max_queued_jobs` | `100` |
+| `RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_MOB` | `max_concurrent_processes_per_mob` | `0` (none) |
+| `RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_REALM` | `max_concurrent_processes_per_realm` | `0` (none) |
+
+Each takes a whole number from 0 to 1000000. A variable that is set to
+anything else (empty, with a minus sign, with a unit or a space, above the
+most) is refused by name and the host does not start; it is never ignored
+and never replaced by the default. A change takes effect at the host's next
+start.
+
+A Rust host gives the limits to its agent factory,
+`AgentFactory::with_shell_limits(ShellHostLimits)`; a factory that is given
+none builds with the defaults. `ShellHostLimits::from_host_environment()` is
+the stock hosts' read of the four variables.
+
+What follows from that:
+
+- **Per host process, not per realm document.** Every session the process
+  serves gets the same four numbers, whatever its realm's documents say.
+- **Not inherited.** A child realm inherits nothing here: there is no key to
+  inherit.
+- **Not shown by a configuration read.** A configuration read (the RPC
+  host's `config/get` and its equivalents) and the configuration schema show
+  none of them. A host states the limits in force in one line when it
+  starts: `rkat-rpc`, `rkat-mcp` and Meta's gateways on stderr and
+  `rkat-rest` on stdout, each in its default log; `rkat` on stderr when a
+  variable changed a limit, and in its log (`-v` or `RUST_LOG`) otherwise.
+- **Two hosts on one job store must be given the same values.** A mob's and
+  the realm's limit are counted over the store, but each host process judges
+  a new or waiting job by its own number. If two hosts that share a store
+  are given different values, each enforces its own: the host with the
+  higher limit starts jobs while the count is already at or above the
+  other's limit, and the other host's jobs wait until the count falls below
+  its own. Nothing detects the difference.
+
+The line a host writes:
+
+```text
+shell limits in force for this host process: RKAT_SHELL_MAX_CONCURRENT_PROCESSES=10 RKAT_SHELL_MAX_QUEUED_JOBS=100 RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_MOB=0 RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_REALM=0 (0: no limit; for the queue, nothing waits)
+```
+
+**A background command over a limit waits.** A `background` `shell` call is
+admitted and answers its job id as usual. If a limit has no room, the job is
+`queued` and has not started; it starts when a slot is free. It never ends as
+failed for want of a slot. While it waits, its receipt, `shell_job_status` and
+`shell_jobs` carry a `queue` member:
+
+```json
+"queue": { "scope": "session", "limit": 10, "position": 2 }
+```
+
+`scope` is the limit that had no room when the job was last judged
+(`session`, `mob` or `realm`) and `limit` is that limit. `position` is the
+job's place among its own session's waiting jobs, from 1. It is an upper
+bound: a job ahead that is cancelled does not start first. Under a mob's or
+the realm's limit, jobs of other sessions wait for the same slots; they are
+not counted, and a session never reads another session's jobs. The jobs of
+one session start in the order they were submitted, and a job does not
+overtake one of its session that is still held. No order holds between
+sessions.
+
+A waiting job is cancelled like any job (`shell_job_cancel`); it then never
+runs. A waiting job whose stored specification cannot be read when its turn
+comes cannot be started: it ends as `needs_attention` with the code
+`shell_runner_specification_unreadable`, and the jobs behind it are judged.
+
+**When a waiting job starts.** The session's shell tools judge the limits
+again, and start what has room,
+
+- when a background job of the same host process ends;
+- when another host process may have written the shared store: a host whose
+  store several processes share runs a delivery owner that watches it, and
+  that watch tells the session's queue when the store's delivery generation
+  moved or its sweep passed (every 5 seconds by default), so a job that
+  ended in another process is noticed within a sweep;
+- when another operation of the session ends, or a foreground call of the
+  session returns;
+- when the attempt lease of a job counted against a mob's or the realm's
+  limit runs out (see below);
+- at every shell job call of the session (a `background` `shell` command,
+  `shell_jobs`, `shell_job_status`, `shell_job_cancel` or `monitor_start`).
+
+A model call alone starts none: the read a model call makes to find a job
+the host lost (see above) leaves the waiting jobs of its host process as
+they are. A job the queue has started is found by that read like any other.
+
+**A waiting job does not outlive the host process that held it**, as a
+running one does not. After a host restart, a job that was waiting for a slot
+is not started: it would run a command long after the call that asked for
+it. It ends as `needs_attention` with the code
+`shell_job_left_waiting_at_host_restart`, without having run, and the session
+is told once (`the host process that held this shell job in its queue no
+longer serves this session; the job was not started`), like the end of any
+background job. The session's own
+shell tools end it where they first meet it in the new process: at its first
+shell job call, or at its first model call, which carries the notice. Until
+then the job reads `queued`. Nothing at host level ends it for a session
+that stays idle: a session that makes no model call and no shell job call
+after the restart is told of neither this job nor a running one the host
+lost, until it makes one. Submit the command again if it is still wanted. A
+session whose tools the same host process builds again keeps its waiting
+jobs; they start at its next shell job call. A session is served by one host
+process at a time: where several host processes share a store, the session's
+hosting claim refuses a second process before it builds the session's tools,
+so a job is ended this way only by a process that serves the session after
+the one that held the job. After a restart that is the new process. It is
+also another live process that takes the session over once the process that
+held the job has given the session up: the process that ends the job knows
+only that it does not hold it, so the sentence the session is told names no
+restart, and the code keeps its name.
+
+Only the session's own shell tools judge its queue. A host route that serves
+the session from outside its tools, such as `monitors/start`, lets nothing
+wait and starts no waiting job; a monitor it starts still takes its place
+under the realm's limit, because the job store counts what it holds.
+
+**What is refused instead.** A foreground call holds its turn, and a monitor
+is a standing watch; neither waits. Over the session's limit they are refused
+before anything is stored:
+
+```text
+shell process limit reached: 10 of 10 running in this session, and this call does not wait for a slot.
+```
+
+A background command is refused only where it cannot wait:
+
+- The session's queue is full. `max_queued_jobs` (default 100) bounds the
+  waiting jobs of one session, and a call beyond it is refused with nothing
+  stored. A waiting job keeps its specification, up to 1 MiB of `stdin` text,
+  so 100 bounds a session's waiting specifications at about 100 MiB; it holds
+  a fan-out of some dozens of commands, and a refusal at 100 waiting jobs
+  names a loop that submits without end. A mob and the realm have no bound of
+  their own.
+- The queue's bound is 0 (`RKAT_SHELL_MAX_QUEUED_JOBS=0`): nothing waits. A background command over the
+  session's limit is refused with nothing stored. One that a mob's or the
+  realm's limit holds back is refused too; such a limit is judged by the job
+  store at the claim of the stored job (a mob's limit by the member the host
+  recorded on it), so the job is stored first and is recorded as cancelled
+  without having run.
+- The host's job store judges no limits. The SQLite and in-memory stores do. A
+  Rust host with a `DetachedJobStore` of its own that does not implement
+  `compare_and_swap_within_capacity` gets no queue: a background command over
+  the session's limit is refused with nothing stored, and while a mob's or
+  the realm's limit is configured every background command is refused, since
+  that store cannot hold such a limit.
+
+A Rust caller reads the refusal as a typed value,
+`ShellCapacityRefusal::of(&error)`: its cause (`NoRoom`, `QueueFull` or
+`StoreJudgesNoLimit`), the scope, its limit, what was counted, and the
+session's waiting jobs against the bound. `ShellError` and
+`BuiltinToolError` keep their variants. The queue facts of a waiting job are
+read beside its value: `JobManager::job_queue(&job_id)`.
+
+**A worker that died.** A job holds its place under a mob's or the realm's
+limit while an attempt holds it and the attempt's lease has not run out, by
+the job store's own clock. A place is free again when the attempt lease runs
+out. A running job's worker renews the lease every 10 seconds, to the job's
+timeout plus one minute. A host process that dies ends nothing, so its jobs
+keep their places until their leases run out, at most that long after the
+death; the jobs waiting for those places are judged again then.
+
+**Source:** `crates/meerkat-tools/src/builtin/shell/job_manager.rs`,
+`crates/meerkat-jobs/src/store.rs`
 </Accordion>
 
 <Accordion title="Shell security modes">
@@ -1491,7 +1691,9 @@ Execute a shell command. Uses POSIX-style parsing for policy checks; runs via Nu
   If `true`, durably submit a non-resumable shell job and return its stable job
   ID. Requires persistent realm job and blob stores, and is advertised to the
   model only when they are bound. Job truth survives restart; a lost subprocess
-  is classified as `worker_lost`, not replayed.
+  is classified as `worker_lost`, not replayed. Over a limit on running
+  processes the job waits `queued` and its receipt says so; see "Limits on
+  running shell processes".
 </ParamField>
 
 A foreground result reaches the model as compact text: one status line, then
@@ -1531,6 +1733,17 @@ exit code 0 (1.2s)
   "restart_class": "non_resumable",
   "awaitable": true,
   "message": "Durable shell job submitted with ID: job_<uuid-v7>"
+}
+```
+
+```json Returns (background, waiting for a slot)
+{
+  "job_id": "job_<uuid-v7>",
+  "status": "queued",
+  "restart_class": "non_resumable",
+  "awaitable": true,
+  "queue": { "scope": "session", "limit": 10, "position": 1 },
+  "message": "Durable shell job submitted with ID: job_<uuid-v7>. It has not started: position 1 in this session's queue, waiting for a slot (limit 10 per session)"
 }
 ```
 </CodeGroup>
@@ -1608,8 +1821,11 @@ must implement the corresponding idempotency/checkpoint behavior.
   again and does not end it. A background `shell` command is never run again;
   it ends as `worker_lost`, which the session's next model call finds (see
   above).
-- It counts against the shell family's limit of concurrent processes, and
-  its lifetime is its `timeout_secs`.
+- It counts against the session's limit of running shell processes
+  (`max_concurrent_processes`, which the host sets) and never waits: over the
+  limit the call is refused and no job is stored. It also counts toward a
+  mob's and the realm's limit, which hold background commands back and never
+  a monitor. Its lifetime is its `timeout_secs`.
 
 **Narrowing it**
 
@@ -1705,7 +1921,9 @@ List all background shell jobs.
 
 The summary `status` field is one of: `"queued"`, `"running"`,
 `"completed"`, `"failed"`, `"cancelled"`, `"worker_lost"`, or
-`"needs_attention"`.
+`"needs_attention"`. A job that waits for a slot under a limit on running
+processes also carries `"queue": { "scope", "limit", "position" }`; every
+other job has no `queue` member.
 
 **Source:** `crates/meerkat-tools/src/builtin/shell/jobs_list_tool.rs`
 </Accordion>
@@ -1728,6 +1946,10 @@ exit status and output.
 ```text Returns (to the model)
 job job_<uuid-v7> completed: exit code 0 (0.0s)
 test
+```
+
+```text Returns (a job waiting for a slot)
+job job_<uuid-v7> queued: position 1 in this session's queue, waiting for a slot (limit 10 per session)
 ```
 
 ```json Typed value (Rust callers)
@@ -1759,7 +1981,8 @@ success returns `cancellation_requested`; this is not a terminal acknowledgement
 Poll `shell_job_status` until it reports `cancelled`. Meerkat publishes terminal
 cancelled status only after the worker proves the complete process group has
 been contained. Synthetic jobs with no live process may return `cancelled`
-immediately because there is nothing to contain.
+immediately because there is nothing to contain. A job that still waits for a
+slot has no process either: it returns `cancelled` at once and never runs.
 
 **Default enabled:** No (requires shell to be enabled)
 

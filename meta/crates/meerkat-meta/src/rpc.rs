@@ -3447,15 +3447,20 @@ async fn handle_unified_rpc_json_inner(
                 runtime.mob_resolver().resolves_host_mobs(),
             ) {
                 methods.extend_from_slice(mob_hosting::MOB_HOSTING_METHODS);
-                match crate::live_contracts::FeatureCapability::new(
+                // The family, and that it has `meta/mobs/standing`: a
+                // client checks for the second before it asks a mob's
+                // standing, as a gateway that serves the family without it
+                // does not know the method.
+                for name in [
                     mob_hosting::HOSTED_MOBS_FEATURE,
-                ) {
-                    Ok(capability) => feature_capabilities.push(capability),
-                    Err(error) => tracing::error!(
-                        error,
-                        name = mob_hosting::HOSTED_MOBS_FEATURE,
-                        "hosted mobs feature capability refused"
-                    ),
+                    mob_hosting::MOB_STANDING_FEATURE,
+                ] {
+                    match crate::live_contracts::FeatureCapability::new(name) {
+                        Ok(capability) => feature_capabilities.push(capability),
+                        Err(error) => {
+                            tracing::error!(error, name, "hosted mobs feature capability refused");
+                        }
+                    }
                 }
             }
             let announcement_capabilities = crate::mob_announcements::rpc::capabilities_projection(

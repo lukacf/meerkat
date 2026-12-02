@@ -247,7 +247,7 @@ of this full catalog.
 | `mob/destroy` | Mob | `MobIdParams` | `MobDestroyResult` | Destroy a mob and surface the structured MobDestroyReport (mob feature) |
 | `mob/rotate_supervisor` | Mob | `MobIdParams` | `MobRotateSupervisorResult` | Rotate the supervisor bridge for all members of a mob (mob feature) |
 | `mob/restore_retry` | Mob | `MobIdParams` | `MobRestoreRetryResult` | Re-attempt the restore of a quarantined persisted mob, for example after a repair (mob feature) |
-| `mob/standing` | Mob | `MobIdParams` | `MobStandingResult` | Where a mob stands: busy, finished, closed, stopped or unknown, or why it is not served; reads without loading the mob and never answers idle (mob feature) |
+| `mob/standing` | Mob | `MobIdParams` | `MobStandingResult` | Where a mob stands: busy, idle, finished, closed, stopped or unknown with its causes, or why it is not served; for a mob whose members own mobs on the same host the answer can be composed over those mobs and then carries `composed`; reads without loading a mob (mob feature) |
 | `mob/claim_callback_route` | Mob | `MobClaimCallbackRouteParams` | `MobClaimCallbackRouteResult` | Bind a mob's member callback route to this connection with the mob's claim token (mob feature) |
 | `mob/submit_work` | Mob | `MobSubmitWorkParams` | `MobSubmitWorkResult` | Submit a unit of work to a mob member through the work lane (mob feature) |
 | `mob/conclude_objective` | Mob | `MobConcludeObjectiveParams` | `MobConcludeObjectiveResult` | Explicitly conclude a durable kickoff objective (mob feature) |
@@ -3800,8 +3800,181 @@ Read one goal: the work item plus its attention binding. Params are a
   Defaults to the granted namespace; must equal it.
 </ParamField>
 
-The result is `{"item": WorkItem, "attention": WorkAttentionBinding}`. An
-unknown binding is `INVALID_PARAMS` with the typed not-found message.
+The result is `{"item": WorkItem, "attention": WorkAttentionBinding,
+"attention_weighing": AttentionWeighingView, "attention_turn_starts":
+AttentionTurnStarts, "attention_continuity": AttentionContinuityView,
+"attention_start_pass": AttentionStartPass}`. An unknown binding is
+`INVALID_PARAMS` with the typed not-found message.
+
+The four attention members are read after the binding and the item were, so
+a caller the read refuses is told nothing of them. Reading them writes
+nothing and never fails the goal status: a ledger that cannot be read is an
+answer inside it.
+
+`attention_start_pass` says where the host's newest start-time recovery pass
+stands for the binding. A host may run such a pass when it starts: it asks,
+for each binding it finds eligible, whether an owed attention turn may
+start. Its `pass` member says which answer it is:
+
+| `pass` | Meaning |
+|--------|---------|
+| `not_run` | The host reports its passes, and none has run for the binding's realm and namespace. `reason` says why: `no_pass_began`, or `host_does_not_act` (the host stated when it attached that it does not act for this mob, so no pass runs in this process). |
+| `in_progress` | A pass began (`pass_id`, `started_at`) and has not completed: it is still running, or it ended before it had asked for every binding. It names no decision. |
+| `complete` | The pass asked for every eligible binding and ended (`pass_id`, `started_at`, `ended_at`). `decision` is what that pass decided for this binding. |
+| `unanswered` | The host reports no passes on this service. Nothing is known of a pass; it is not `not_run`. |
+
+A `decision` is the answer the pass's turn-start entry gave for the binding,
+as it was given, tagged by `kind`:
+
+| `kind` | Meaning |
+|--------|---------|
+| `not_asked` | This binding was not among the bindings the pass found eligible. |
+| `opted_out` | The pass asked, and the lifecycle machine answered that the host has not opted in. Nothing was handed over and nothing was written. |
+| `handed_over` | The start was committed and the turn handed over. `starts` is the attempt's count. |
+| `hand_over_refused` | The start was committed and the member's session refused the turn in the same call. `starts` is the attempt's count; `withdrawn` says whether the withdrawal of that start was accepted (the turn is owed again) or not (the record is still started). |
+| `hand_over_failed` | The start was committed and handing the turn over failed with no word that the turn did not run: the record stays started. `starts` is the attempt's count. |
+| `up_to_date` | No turn is owed. |
+| `already_started` | A start is outstanding. `starts` is its count, when the row gives it. |
+| `claim_lost`, `not_active`, `no_record`, `untrusted`, `unresolved` | The lifecycle machine's verdict of that name: nothing starts. |
+| `ended_incomplete` | The record's latest start ended incomplete, with effects unknown, and no write by another than a pursuer is marked past it: nothing starts. The item waits for such a write or for an operator. |
+| `offer_refused` | A turn is owed and the machine refused this offer of a start. |
+| `continuity_not_carried` | The host's continuity witness does not carry the ledger: nothing starts in the store until a declared restore. |
+| `continuity_witness_failed` | The host's continuity witness could not make the start's intent durable or could not be told of the commit. Nothing was handed over. |
+| `witness_not_held` | The store handle holds no witness for a ledger that has one enrolled; the act is the witness holder's. |
+| `commit_not_known` | The start's commit call failed, and whether the start is recorded is not known. The `attention_weighing` row of the same answer says what the ledger holds now. |
+| `no_ledger`, `unknown_ledger_version` (with `version`), `unreadable_row`, `stale_row`, `store_error` | The store's refusal of that name. |
+
+The decision and the pass identity are of one pass and one binding: the
+binding that was read.
+
+`attention_turn_starts` is the lifecycle machine's answer to the host's
+switch for the binding. Starting attention turns is opt-in, and this member
+says what the machine made of the host's statement, whether or not the store
+has a ledger:
+
+| `attention_turn_starts` | Meaning |
+|-------------------------|---------|
+| `opted_out` | The host has not opted in. No attention turn starts for this binding, whatever its record says. |
+| `opted_in` | The host has opted in: the machine went past the switch and judged the binding's record. |
+| `not_active` | The binding is not active: the machine answered that before it looked at the switch. |
+| `unanswered` | The store gave no answer. Nothing is known of the switch. |
+
+`attention_continuity` says whether a turn can start in the store at all. A
+host keeps a continuity witness outside the state the ledger lives in, so
+that a copy of that state put back is told from an ordinary restart; a turn
+starts only while the witness carries the ledger. Its `continuity` member
+says which answer it is:
+
+| `continuity` | Meaning |
+|--------------|---------|
+| `no_head` | No ledger head was read: the store has no ledger, or one this server cannot read. `attention_weighing` says which. |
+| `read` | The ledger's head and the witness, with the members below. |
+| `unanswered` | The store gave no answer. |
+
+A `read` answer carries `ledger_epoch`, `ledger_starts` and
+`ledger_resolutions` (the ledger's epoch and its store-wide counts of
+committed turn starts and of committed completions, withdrawals and
+reconciliations), `enrolled` (whether a witness was enrolled for the
+ledger), `witness` and `verdict`. `witness` is `{"witness": "not_held"}`
+when the store handle behind the service holds no witness, or
+`{"witness": "held", "names_ledger", "epoch", "starts", "resolutions"}` with
+the witness's values as they are stored (while the witness names nothing,
+`names_ledger` is `false` and the counts read `0`: they are not its stored
+counts; where it was told of a resolution it has not counted, `epoch` is still its own); the read settles none of the
+witness's pending intents. `verdict` is the lifecycle machine's verdict over
+the two: `carried` or `not_carried` (no attention turn starts and none is
+resolved in the store until a declared restore). A third value is the
+witness's own word and not the machine's: `announcement_outstanding`, not
+settled yet, ask again. The witness was told of a resolution it has not
+counted (the process stopped between the ledger's commit and the witness's
+count), so for that moment it names nothing (`names_ledger` is `false`). It
+is not `not_carried`: nothing is closed and no restore is owed. What to do on
+it: read again. The store's next attention decision (the host's next start
+pass, or the next offered turn start) counts the resolution or finds a
+mismatch, and the read then says `carried` or `not_carried`. It is never
+read from the counts, and it is given only while the witness is seated at
+the ledger's own epoch: a witness of another epoch reads `not_carried`. It
+is the store's answer: every binding of the store reads the same one.
+
+`attention_weighing` is what the attention weighing ledger holds for the
+binding. Its `ledger` member says which answer it is:
+
+| `ledger` | Meaning |
+|----------|---------|
+| `no_ledger` | The store has no weighing ledger. Nothing is recorded for any binding. |
+| `unknown_ledger_version` | The store has a weighing ledger of a `version` this server does not know, and neither reads nor writes it. It is not `no_ledger`. |
+| `earlier_ledger_version` | The store has a weighing ledger of an earlier `version`, which a host's start migrates. Until one has, this binary neither reads nor writes it: it is not `no_ledger`, and nothing starts. |
+| `unreadable_ledger` | The store has a weighing ledger whose head cannot be read. |
+| `no_row` | The store has the ledger and this binding has no row in it. This is not evidence that no turn start was attempted. |
+| `unreadable_row` | The binding has a row this server cannot read as a record. It is never shown as `no_row`. |
+| `row` | The binding's row, with the members below. |
+| `unanswered` | The store gave no answer: it does not offer this read, or the read failed. Nothing is known of a ledger. |
+
+A `row` answer carries:
+
+| Member | Meaning |
+|--------|---------|
+| `record` | The record's value: `baselined` (it began with the binding, no turn started yet), `never_weighed`, `started` (a turn start is committed and its completion is not recorded: attempted, not known to have run), `weighed` (a started turn completed), `unresolved` (the binding was created beside a start of its item nobody could account for), `ended_incomplete` (a started turn's run ended without completing after a model request was staged: what the run did is not known, its request is never sent again, and the start's count, revision and claim are kept), `no_record`. |
+| `starts` | The turn starts committed for the binding. |
+| `item_revision` | The item revision the record was baselined, weighed or started at; `0` while it carries none. For an `ended_incomplete` record it is the revision the ended start was decided at: `item.revision` of the same answer is the item's revision now, so the two say whether the item moved since. |
+| `started_claimed_at_utc_ms` | The `claimed_at` time, in milliseconds, of the claim the latest start was made under (the item's `machine_state.claimed_at_utc_ms` of that moment); `0` with no start yet or for a start made with no claim. |
+| `incomplete_end_starts` | The marker of unknown effects: the count of the latest start whose run ended incomplete; `0` for none, or once an operator's act acknowledged it. It is kept through a later start, its completion and an ordinary reconciliation, so it can stand beside any `record` value. While it is not `0`, what that start's run did is not known. |
+| `marked_item_revision` | The item revision at which a write by another than a pursuer was last marked while a start was outstanding or after it ended incomplete; `0` for none. Beside an `ended_incomplete` record whose item moved past `item_revision`, `0` reads "moved since, writer not known": a write nobody observed (the host was down) is not marked, and nothing is inferred for it. |
+| `marked_by` | Who made the write `marked_item_revision` stands for, by name, tagged by `writer`: `{"writer": "member", "owner": {"kind", "id"}}` (a member, by the owner key its tools write under), `{"writer": "host_operator", "principal"}` (the host's operator), or `{"writer": "not_marked"}` exactly while `marked_item_revision` is `0`. A mark is recorded only for a write whose commit names its writer and whose writer is another than a pursuer of the item. A start made for the mark while the marker stands keeps the mark and its writer until that start completes or ends incomplete, so an outstanding start shows whose write it was made for. |
+| `started_over_record` | For a start made while an incomplete end stands unacknowledged: the record value that start was made over (`ended_incomplete`, `baselined` or `weighed`); `no_record` while no such start stands. A start that proves to have started nothing puts the record back there. |
+| `started_over_item_revision` | The item revision the record stood at when such a start was made; `0` while no such start stands. |
+| `row_revision` | The count of the row's writes. |
+| `evidence` | Whether the ledger's evidence carries the row: `carried`, `not_carried` (the row is of another ledger epoch, names another item or target, or stands ahead of its item; it is weighed by nothing), or `not_judged` (the binding is not active or the row holds no record, so the lifecycle machine judged nothing further). |
+| `verdict` | The lifecycle machine's verdict for the row at the read, asked with the host's switch on and as if the witness carried the ledger (the record's own reading): `owed`, `up_to_date`, `started`, `claim_lost`, `claim_changed`, `untrusted`, `unresolved`, `ended_incomplete`, `not_active`, `no_record`. It is what a turn start offered at that moment meets once the host has opted in; the read starts nothing. `ended_incomplete` is given for an ended record with no marked write by another past the started revision, whether or not the item has moved (the machine cannot tell another's write from the ended run's own); with such a mark the verdict is `owed`, for one turn under the next count. While the marker `incomplete_end_starts` stands, a `baselined` or `weighed` record whose item moved past it is answered the same way: `ended_incomplete` with no named write marked past the record, `owed` with one. `opted_out` and `continuity_not_carried` are part of the vocabulary and are never given here: `attention_turn_starts` and `attention_continuity` say them. |
+| `reconciliations` | The receipts of this binding's reconciliations, in the order they were made; empty when its record was never reconciled. A reconciliation is the attributed act that takes a record out of an attempt nobody can account for and leaves it baselined, or that acknowledges an incomplete end. Each receipt carries `item_revision` (the item revision the actor read and fenced the act by: an act that baselined the record left it there; an acknowledgment that kept a named mark left the record at the revision it stood at, and this is then the fence only), `starts` (the count of the attempt that was reconciled), `reconciled_from` (`started`, `unresolved` or `ended_incomplete` for an act that took the record out of that attempt; any other value for an act that only acknowledged an incomplete end on a record that had moved on), `acknowledged_incomplete_end_starts` (the count of the start whose incomplete end the act acknowledged, `0` for none), `kept_marked_item_revision` (the revision of the named writer's marked write that an acknowledgment kept owed, `0` when the act kept none; it reads the same after the owed turn started and the row's mark is spent), `principal`, `reason` and `at` (when the act was made: the store's clock reading for it, an RFC 3339 time in UTC). Acknowledged means seen by that principal: a receipt never says what the run did, or that its effects are known or safe. |
+
+A start that ended incomplete costs availability, by design. A host
+stopped or killed while a member's model request is in flight leaves that
+start's record `ended_incomplete` once the runtime's receipt of the input is
+read: the request is not sent again, and the goal waits. It moves again when
+a write by another than the pursuer is observed by a pursuit past the
+started revision (one turn, under the next count), or when an operator
+reconciles the named record. A
+write made while no pursuit observed it does not open the record. The
+marker `incomplete_end_starts` stays until an operator's act says that it
+acknowledges that end; the acknowledgment records who saw it and nothing
+about what the run did. While the marker stands no turn starts without a
+named write by another marked past the record, whatever the record's value;
+an acknowledgment is refused while a later start is outstanding.
+
+The vocabularies of the four attention members may grow, and the Python and
+TypeScript SDKs keep what a later host adds to them. The words are
+`attention_turn_starts`, `record`, `verdict`, `evidence`, `reconciled_from`,
+`started_over_record`, the continuity `verdict` and a not-run `reason`; the
+tags are `ledger`, `writer`, `continuity`, `witness`, `pass` and a pass
+decision's `kind`. A word an SDK does not know is kept as the string it
+was, and an object whose tag it does not know is kept as it came; neither
+fails the answer. A variant the SDK knows is still parsed strictly: a
+missing member or one of the wrong type is refused as an invalid response.
+The schema of each word vocabulary lists the known words and accepts any
+other string. In Rust the enums are non-exhaustive and closed on reading:
+a Rust reader of an earlier version refuses a value it does not know.
+
+A host that has not opted in, whose store has no weighing ledger and that
+reports no pass is answered `"attention_turn_starts": "opted_out"`,
+`"attention_weighing": {"ledger": "no_ledger"}`,
+`"attention_continuity": {"continuity": "no_head"}` and
+`"attention_start_pass": {"pass": "unanswered"}`: each of the four is
+present, and none is a number or an empty value. They are absent only
+in an answer from a server older than this read.
+
+What a host answers: no host puts an opt-in or a source of start-time
+passes on its service yet, and a mob's own copy of the host's service (the
+one a mob member's goals are read through) carries neither. So
+`attention_turn_starts` is `opted_out` (or `not_active`) and
+`attention_start_pass` is `unanswered` on every surface. A Rust host that
+puts both on a service reads them through
+`WorkGraphService::goal_attention_status` of that service. No wire
+method reads a mob realm's work graph: no Core host wire method does, so on
+a Core host this method and `POST /workgraph/goal/status` answer
+for the host realm's goals only, and Meta's mob-addressed
+`meta/workgraph/goal/status` answers the goal status without the four
+attention members.
 
 ### workgraph/attention/list
 

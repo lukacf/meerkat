@@ -569,6 +569,7 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
     ("meta/mobs/lifecycle", true, true, UnknownMob::FamilyAnswer),
     ("meta/mobs/list", true, true, UnknownMob::Foreign),
     ("meta/mobs/redefine", true, true, UnknownMob::FamilyAnswer),
+    ("meta/mobs/standing", true, true, UnknownMob::FamilyAnswer),
     ("meta/models/catalog", true, false, UnknownMob::Foreign),
     ("meta/peer_pubkey", true, true, UnknownMob::Foreign),
     (

@@ -827,12 +827,14 @@ async fn a_fire_into_a_stored_session_whose_record_is_refused_fails_with_its_rea
 
 /// A scripted model whose call says that it was entered and then waits until
 /// the row lets it go on. It records the tools each call was offered.
+#[cfg(feature = "mob")]
 struct HeldModel {
     entered: tokio::sync::watch::Sender<bool>,
     release: tokio::sync::watch::Receiver<bool>,
     tools: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
+#[cfg(feature = "mob")]
 #[async_trait]
 impl LlmClient for HeldModel {
     fn project_replay_messages(
@@ -890,12 +892,15 @@ impl LlmClient for HeldModel {
 /// run's realm holds exactly one registered run session, and once the run
 /// has returned it holds none. A fire for that session after the command
 /// returned is delivered the stored way, in the surface the command built.
+/// The run command builds that surface only with the mob feature, so the row
+/// is compiled only with it.
 ///
 /// What this row does not show: no schedule fires while the command runs.
 /// While the model call is held the session is busy, and a fire's probe
 /// would answer so. That a fire into a registered session is delivered into
 /// the run's own live session is shown by the rows above, whose rig
 /// registers by the same two steps the command takes.
+#[cfg(feature = "mob")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_run_command_registers_its_session_with_the_surface_it_builds() {
     let state_root = tempfile::tempdir().expect("tempdir");

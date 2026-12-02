@@ -12,6 +12,7 @@ use rusqlite::{
 };
 
 use crate::WorkGraphError;
+use crate::attention_weighing_view::{AttentionIncompleteEndsView, AttentionWeighingReading};
 use crate::feed::WorkGraphEventRecord;
 use crate::machines::work_item_admission::WorkItemAdmissionPhase;
 use crate::machines::workgraph_lifecycle::{WorkAdmissionDigestRef, WorkAdmissionKeyRef};
@@ -801,6 +802,40 @@ pub trait WorkGraphStore: Send + Sync {
         _filter: AttentionPruneRequest,
     ) -> Result<u64, WorkGraphError> {
         Err(unsupported(self.kind()))
+    }
+
+    /// One reading of a binding's attention weighing, for a reader: the
+    /// machine's answer to the host's switch (`turn_starts_enabled`, the
+    /// host's statement as the raw value the machine takes), and what the
+    /// ledger holds for the binding: its record, its counts, and whether
+    /// the ledger's evidence carries it. It writes nothing and creates no
+    /// ledger. A store without a ledger, a ledger this binary cannot read,
+    /// a binding without a row and a row that cannot be read are answers,
+    /// not errors. A store that does not offer the read answers
+    /// `unanswered`, which says nothing about a ledger or the switch.
+    async fn read_attention_weighing(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+        _binding_id: &WorkAttentionBindingId,
+        _turn_starts_enabled: bool,
+    ) -> Result<AttentionWeighingReading, WorkGraphError> {
+        Ok(AttentionWeighingReading::unanswered())
+    }
+
+    /// The records of one realm and namespace whose weighing record still
+    /// carries the marker of an incomplete end nobody acknowledged, read
+    /// in one snapshot. It writes nothing and creates no ledger. A store
+    /// without a ledger and a ledger this binary cannot read are answers,
+    /// not errors, and a row that cannot be read is named. A store that
+    /// does not offer the read answers `unanswered`, which says nothing
+    /// about any record.
+    async fn read_attention_incomplete_ends(
+        &self,
+        _realm_id: &str,
+        _namespace: &WorkNamespace,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        Ok(AttentionIncompleteEndsView::Unanswered)
     }
 
     async fn insert_edge(
@@ -3152,6 +3187,25 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             !(in_scope && binding.status.is_terminal() && !kept_for_its_record)
         });
         Ok((before - guard.attention.len()) as u64)
+    }
+
+    async fn read_attention_weighing(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        turn_starts_enabled: bool,
+    ) -> Result<AttentionWeighingReading, WorkGraphError> {
+        self.attention_weighing_reading(realm_id, namespace, binding_id, turn_starts_enabled)
+            .await
+    }
+
+    async fn read_attention_incomplete_ends(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        self.attention_incomplete_ends(realm_id, namespace).await
     }
 
     async fn insert_edge(
@@ -6027,6 +6081,30 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 .map_err(|err| WorkGraphError::Store(err.to_string()))?;
             Ok(pruned)
         })
+    }
+
+    async fn read_attention_weighing(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &WorkAttentionBindingId,
+        turn_starts_enabled: bool,
+    ) -> Result<AttentionWeighingReading, WorkGraphError> {
+        self.attention_weighing_reading_at(
+            realm_id,
+            namespace,
+            binding_id,
+            turn_starts_enabled,
+            Utc::now(),
+        )
+    }
+
+    async fn read_attention_incomplete_ends(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<AttentionIncompleteEndsView, WorkGraphError> {
+        self.attention_incomplete_ends(realm_id, namespace)
     }
 
     async fn insert_edge(

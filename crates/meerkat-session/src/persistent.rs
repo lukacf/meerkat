@@ -22263,6 +22263,17 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let _ = id;
     }
 
+    /// One read of the removed actors the wrapped service still retains
+    /// ([`EphemeralSessionService::removed_actor_exits_read`]).
+    ///
+    /// Provisional: an observation-only read for a host's idle observation.
+    /// Not a stable contract; it may change or be removed in any release.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn removed_actor_exits_read(&self) -> crate::RemovedActorExitsRead {
+        self.inner.removed_actor_exits_read()
+    }
+
     /// Wait until the exact removed actor incarnation named by `witness` has
     /// exited; a later actor for the same session is never waited on. The
     /// same calling constraints as [`Self::await_removed_actor_exit`] apply.

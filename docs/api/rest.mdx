@@ -145,6 +145,7 @@ This overview follows the generated OpenAPI artifact at
 | `GET` | `/sessions` | List sessions |
 | `GET` | `/sessions/{id}` | Fetch session metadata and usage |
 | `GET` | `/sessions/{id}/status` | Fetch current runtime state for a session |
+| `GET` | `/sessions/{id}/no_action_record` | Read the session's no-action record: the id and the reason of a run that ended by declaring no action (`record` is `null` when nothing is on record; with the query `run_id`, only that run's record is answered) |
 | `GET` | `/sessions/{id}/history` | Fetch committed session transcript messages |
 | `POST` | `/sessions/{id}/system_context` | Append one ordinary durable ordered System message |
 | `POST` | `/sessions/{id}/system_prompt` | Replace one durable versioned system-prompt key |
@@ -250,7 +251,16 @@ delivered says why:
   way, with the hold in its detail;
 - a hosting claim that cannot be taken now, or a runtime of the session that
   is still being torn down, is "not now", not a failure: the occurrence stays
-  owed and is driven again once its claim on it has lapsed.
+  owed and nothing is admitted. An owed occurrence follows the schedule's rule
+  for an occurrence whose dispatch was started and not admitted (see
+  [Executor Lease And Crash Recovery](/guides/scheduling#executor-lease-and-crash-recovery)).
+  It is reclaimed when its claim lease has lapsed. Inside the schedule's
+  misfire window the delivery is then tried again, and is made if the session
+  can be made live by then. Past the misfire deadline the occurrence ends
+  `misfired` and nothing is delivered late. With the default 60 second claim
+  lease and the default `skip` grace of 30 seconds the reclaim falls past the
+  deadline, so a schedule that is to deliver after such a wait sets
+  `catch_up_within` with a window longer than the lease.
 
 The check of the target before a fire reads the stored record only. It answers
 that a stored session is there even when the server then does not make it

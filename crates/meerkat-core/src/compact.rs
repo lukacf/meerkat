@@ -1120,17 +1120,20 @@ impl CompactionNearNotice {
     }
 
     /// The system notice that tells the model: a `Generic` notice whose body
-    /// is the sentence the model reads, holding one runtime-notice block of
+    /// is the text the model reads, holding one runtime-notice block of
     /// category [`COMPACTION_NEAR_NOTICE_CATEGORY`] whose payload is this
     /// value. The payload is stored with the notice and is never sent to
-    /// the model.
+    /// the model. The text ends by saying what a refused call leaves
+    /// (nothing): every notice says so, whatever the run, and it predicts
+    /// no permission.
     pub fn into_notice(self) -> Result<Message, serde_json::Error> {
         let payload = serde_json::to_value(&self)?;
         let body = format!(
             "Your context is close to being compacted: older turns will be replaced by a \
              summary written for you. What your next context must not lose, write down now \
              with `{}` (obligations, decisions, ids, next actions); it is carried over exactly \
-             as you write it.",
+             as you write it. A call that is refused (where the host has not permitted it, or \
+             its arguments are invalid) records nothing, and nothing of it is carried over.",
             self.handover_tool
         );
         Ok(Message::SystemNotice(
@@ -1473,6 +1476,29 @@ mod tests {
                 content: Vec::new(),
             }],
             "one runtime-notice block"
+        );
+    }
+
+    /// The notice the model is sent says what a refused handover call
+    /// leaves: nothing. Every notice says so, whatever the run, and it
+    /// predicts no permission.
+    #[test]
+    fn the_near_compaction_notice_says_a_refused_call_records_nothing() {
+        let message = CompactionNearNotice::new(COMPACTION_HANDOVER_TOOL_NAME, 7)
+            .into_notice()
+            .unwrap();
+        let row = match &message {
+            Message::SystemNotice(row) => Some(row),
+            _ => None,
+        }
+        .unwrap();
+        let sent = row.model_projection_text();
+        assert!(
+            sent.ends_with(
+                "A call that is refused (where the host has not permitted it, or its arguments \
+                 are invalid) records nothing, and nothing of it is carried over."
+            ),
+            "the notice does not say what a refused call leaves: {sent}"
         );
     }
 

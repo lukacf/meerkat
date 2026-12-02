@@ -2892,6 +2892,10 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/{id}/interrupt", post(interrupt_session))
         .route("/sessions/{id}/runs/{run_id}/stop", post(stop_session_run))
         .route("/sessions/{id}/status", get(get_runtime_status))
+        .route(
+            "/sessions/{id}/no_action_record",
+            get(get_session_no_action_record),
+        )
         .route("/sessions/{id}/system_context", post(append_system_context))
         .route("/sessions/{id}/system_prompt", post(update_system_prompt))
         .route("/sessions/{id}/messages", post(continue_session))
@@ -6926,6 +6930,45 @@ async fn get_session_history(
     let mut wire: meerkat_contracts::WireSessionHistory = history.into();
     wire.session_ref = Some(format_session_ref(&state.realm, &session_id));
     Ok(Json(wire))
+}
+
+/// Query of `GET /sessions/{id}/no_action_record`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct NoActionRecordQuery {
+    /// The run the caller asks about: the record is answered only if it is
+    /// that run's.
+    #[serde(default)]
+    run_id: Option<String>,
+}
+
+/// Get the session's no-action record: the id and the reason of a run that
+/// ended by declaring no action. `record` is `null` when nothing is on
+/// record; with `run_id`, only that run's record is answered.
+async fn get_session_no_action_record(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<NoActionRecordQuery>,
+) -> Result<Json<meerkat_contracts::SessionNoActionRecordResult>, ApiError> {
+    let session_id = resolve_session_id_for_state(&id, &state)?;
+    let asked_run = query
+        .run_id
+        .as_deref()
+        .map(uuid::Uuid::parse_str)
+        .transpose()
+        .map_err(|error| ApiError::BadRequest(format!("run_id is not a run id: {error}")))?
+        .map(meerkat_core::lifecycle::RunId);
+    let record = state
+        .session_service
+        .read_no_action_record(&session_id)
+        .await
+        .map_err(|e| match e {
+            SessionError::NotFound { .. } => ApiError::NotFound(format!("Session not found: {id}")),
+            _ => ApiError::Internal(format!("{e}")),
+        })?;
+
+    Ok(Json(
+        meerkat_contracts::SessionNoActionRecordResult::from_record_for(record, asked_run.as_ref()),
+    ))
 }
 
 /// Interrupt an in-flight turn on a session.
@@ -14919,6 +14962,98 @@ auth_profile = "openai_key"
             .await
             .expect("schedule/call should start the host and service due work");
         assert_eq!(occurrence.phase, OccurrencePhase::Misfired);
+    }
+
+    /// `POST /schedule/call` answers a write as released: a call that names
+    /// no `answer` gets the whole schedule, equal to the public wire
+    /// schedule. Asked with `answer: "receipt"` it answers the short
+    /// receipt of the write, whose shared members hold the schedule's
+    /// values.
+    #[tokio::test]
+    async fn schedule_call_answers_the_whole_schedule_unless_it_asks_for_the_receipt() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let whole = |schedule_id: ScheduleId| {
+            let state = state.clone();
+            async move {
+                let stored = state
+                    .schedule_service
+                    .get(&schedule_id)
+                    .await
+                    .expect("stored schedule");
+                serde_json::to_value(meerkat_contracts::wire::Schedule::from(&stored))
+                    .expect("public wire schedule")
+            }
+        };
+
+        let mut args = missing_target_schedule_tool_args();
+        args["trigger"] = json!({
+            "type": "once",
+            "due_at_utc": (Utc::now() + Duration::days(1)).to_rfc3339(),
+        });
+        let Json(created) = schedule_call(
+            State(state.clone()),
+            Json(meerkat_contracts::wire::ScheduleToolCallParams {
+                name: "meerkat_schedule_create".into(),
+                arguments: args,
+            }),
+        )
+        .await
+        .expect("schedule tool create should succeed");
+        let schedule_id = ScheduleId::parse(
+            created["schedule_id"]
+                .as_str()
+                .expect("the created schedule's id"),
+        )
+        .expect("valid schedule id");
+        assert_eq!(
+            created,
+            whole(schedule_id.clone()).await,
+            "a call that names no answer is answered the whole schedule, as released"
+        );
+
+        let Json(paused) = schedule_call(
+            State(state.clone()),
+            Json(meerkat_contracts::wire::ScheduleToolCallParams {
+                name: "meerkat_schedule_pause".into(),
+                arguments: json!({ "schedule_id": schedule_id.to_string(), "answer": "receipt" }),
+            }),
+        )
+        .await
+        .expect("schedule tool pause should succeed");
+        let mut members: Vec<&str> = paused
+            .as_object()
+            .expect("the receipt is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            [
+                "changed",
+                "next_occurrence_ordinal",
+                "phase",
+                "revision",
+                "schedule_id"
+            ],
+            "asked for the receipt, POST /schedule/call answers it: {paused}"
+        );
+        assert_eq!(paused["changed"]["kind"], "paused");
+        let schedule = whole(schedule_id).await;
+        for shared in [
+            "schedule_id",
+            "phase",
+            "revision",
+            "next_occurrence_ordinal",
+        ] {
+            assert_eq!(
+                paused[shared], schedule[shared],
+                "the receipt's {shared} is the schedule's"
+            );
+        }
     }
 
     /// `GET /schedules` is a host contract, not the model's tool reply: it

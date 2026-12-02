@@ -203,6 +203,7 @@ export type {
   WireCompactionRequestOutcome,
   RecallInputResult,
   WireQueuedInputRecall,
+  WireNoActionRecord,
   WireRunStopReceipt,
   WireRunStopContributor,
   MobLifecycleAction,
@@ -438,6 +439,11 @@ export {
   type MemberInboxPart,
   type MemberInboxPartState,
 } from "./member-inbox.js";
+export {
+  NO_ACTION_REASONS,
+  isKnownNoActionReason,
+  type KnownNoActionReason,
+} from "./no-action.js";
 export { BinaryIntegrityError } from "./binary-errors.js";
 export type { BinaryIntegrityFailure } from "./binary-errors.js";
 
@@ -512,6 +518,7 @@ export type {
   MobHostsResult,
   MobMemberHistoryParams,
   MobMemberHistoryResult,
+  MobMemberJobParams,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenParams,

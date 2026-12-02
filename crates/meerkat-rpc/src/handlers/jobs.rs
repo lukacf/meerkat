@@ -105,6 +105,147 @@ pub async fn handle_get(
     }
 }
 
+/// `mob/member_job`: one durable job of one mob member, read by member.
+///
+/// A member's background shell jobs are recorded under its mob's realm tag,
+/// which `jobs/get` (the host's own realm tag) does not read. This read
+/// takes the realm tag from the mob id, as the host derives it, never from
+/// the caller, and answers a job only when its origin session is one the
+/// mob's own records hold for that member.
+///
+/// Every miss is one answer, the answer `jobs/get` gives an unknown job id:
+/// a job that does not exist, a job of another member or of another mob, a
+/// member or a mob that does not exist, a caller the mob does not let read
+/// the member's history, and a fact that could not be read. None of them
+/// can be told from another by the answer.
+///
+/// The gate is the mob's own, as `mob/member_history` has it: the caller's
+/// `ReadHistory` scope (and the journal read's `SubscribeEvents`). This
+/// read knows no audience that hides a member from some of a host's people.
+/// A host that has one and gives this read a door of its own owes that
+/// check at its door, with the same single miss for a hidden member, and a
+/// row that compares a hidden member with an unknown one value for value.
+#[cfg(feature = "mob")]
+pub async fn handle_member_job(
+    id: Option<RpcId>,
+    params: Option<&RawValue>,
+    state: &Arc<meerkat_mob_mcp::MobMcpState>,
+    runtime: &Arc<SessionRuntime>,
+) -> RpcResponse {
+    let params: meerkat_contracts::MobMemberJobParams = match parse(id.clone(), params) {
+        Ok(params) => params,
+        Err(response) => return response,
+    };
+    let job_id = match job_id(&params.job_id) {
+        Ok(job_id) => job_id,
+        Err(error) => return response_error(id, error),
+    };
+    let jobs = runtime.detached_job_service();
+    match member_job(&params.member_ref, &job_id, state, &jobs).await {
+        Some(job) => RpcResponse::success(id, JobsGetResult { job }),
+        None => {
+            // One line for every miss, with no id and no reason: the answer
+            // keeps the cases apart from the caller, and a line that named
+            // the job beside the reason would tell a reader of the log what
+            // the answer withholds.
+            tracing::debug!("mob/member_job: not answered");
+            response_error(id, DetachedJobError::NotFound(job_id))
+        }
+    }
+}
+
+/// The job store reads the member job read makes, behind one seam so that a
+/// row can count them: none is made for a caller the mob's gate refuses.
+#[cfg(feature = "mob")]
+#[async_trait::async_trait]
+pub(crate) trait MemberJobReads: Send + Sync {
+    /// The job `job_id` when the realm tag `realm_id` holds it.
+    async fn describe_for_realm(
+        &self,
+        realm_id: &str,
+        job_id: &JobId,
+    ) -> Result<Option<meerkat::JobDescription>, DetachedJobError>;
+
+    /// Whether the session `session_id` started the job `reference` names.
+    async fn started_by(
+        &self,
+        reference: &meerkat::JobReference,
+        session_id: &meerkat_core::SessionId,
+    ) -> Result<bool, DetachedJobError>;
+}
+
+#[cfg(feature = "mob")]
+#[async_trait::async_trait]
+impl MemberJobReads for meerkat::DetachedJobService {
+    async fn describe_for_realm(
+        &self,
+        realm_id: &str,
+        job_id: &JobId,
+    ) -> Result<Option<meerkat::JobDescription>, DetachedJobError> {
+        meerkat::DetachedJobService::describe_for_realm(self, realm_id, job_id).await
+    }
+
+    async fn started_by(
+        &self,
+        reference: &meerkat::JobReference,
+        session_id: &meerkat_core::SessionId,
+    ) -> Result<bool, DetachedJobError> {
+        match self.get_authorized_for_session(reference, session_id).await {
+            Ok(_) => Ok(true),
+            Err(DetachedJobError::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The job `job_id` when it is a job of the member `member_ref` names, and
+/// nothing in every other case (see [`handle_member_job`]). It writes no
+/// log line that names the request: a store that could not be read is one
+/// constant warning.
+#[cfg(feature = "mob")]
+pub(crate) async fn member_job(
+    member_ref: &meerkat_contracts::WireMemberRef,
+    job_id: &JobId,
+    state: &Arc<meerkat_mob_mcp::MobMcpState>,
+    jobs: &dyn MemberJobReads,
+) -> Option<meerkat_contracts::JobSummary> {
+    let (mob_id, identity) = member_ref.decode().ok()?;
+    let realm_tag = meerkat_core::mob_realm_id(&mob_id).ok()?;
+    let mob_id = meerkat_mob::MobId::from(mob_id);
+    let identity = meerkat_mob::AgentIdentity::from(identity);
+    // The mob's gate first, for every scope the read needs, before any job
+    // is looked up: a mob that does not exist and a caller that lacks
+    // either scope end here, and no store was read for them.
+    let admitted = state.mob_admit_member_job_read(&mob_id).await.ok()?;
+    // Then the job: an id no job of this mob's realm tag holds costs no read
+    // of the mob's journal.
+    let description = match jobs.describe_for_realm(realm_tag.as_str(), job_id).await {
+        Ok(description) => description?,
+        Err(_) => {
+            tracing::warn!("mob/member_job: the job store could not be read");
+            return None;
+        }
+    };
+    // Then the mob's word on whose session started it, read on the handle
+    // the gate admitted.
+    let sessions =
+        meerkat_mob_mcp::MobMcpState::mob_member_recorded_sessions_on(&admitted, &identity)
+            .await
+            .ok()?;
+    let reference = meerkat::JobReference::new(realm_tag.as_str(), job_id.clone()).ok()?;
+    for session_id in &sessions {
+        match jobs.started_by(&reference, session_id).await {
+            Ok(true) => return Some(meerkat::project_job_description(description)),
+            Ok(false) => {}
+            Err(_) => {
+                tracing::warn!("mob/member_job: the job store could not be read");
+                return None;
+            }
+        }
+    }
+    None
+}
+
 pub async fn handle_list(
     id: Option<RpcId>,
     params: Option<&RawValue>,

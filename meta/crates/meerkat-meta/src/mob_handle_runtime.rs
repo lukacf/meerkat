@@ -5044,6 +5044,13 @@ macro_rules! delegate_mob_session_service {
     ($wrapper:ty) => {
         #[async_trait]
         impl meerkat_core::service::SessionService for $wrapper {
+            async fn read_no_action_record(
+                &self,
+                id: &meerkat_core::SessionId,
+            ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+                self.inner.read_no_action_record(id).await
+            }
+
             async fn read_tool_application_observations(
                 &self,
                 id: &meerkat_core::SessionId,
@@ -6701,6 +6708,13 @@ impl AfterCreateMobSessionService {
 
 #[async_trait]
 impl meerkat_core::service::SessionService for AfterCreateMobSessionService {
+    async fn read_no_action_record(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+        self.inner.read_no_action_record(id).await
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &meerkat_core::SessionId,
@@ -22693,6 +22707,14 @@ comms = true
             )
         }
 
+        async fn read_no_action_record(
+            &self,
+            _id: &meerkat_core::types::SessionId,
+        ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+            self.record("read_no_action_record");
+            Ok(None)
+        }
+
         async fn create_session(
             &self,
             req: CreateSessionRequest,
@@ -23952,6 +23974,35 @@ comms = true
                 probe.calls(),
                 vec!["load_persisted_session_tolerating_tail"],
                 "{shape}: the inner service reads once, never through the strict read"
+            );
+        }
+    }
+
+    /// Both production decorators, alone and stacked as the builder stacks
+    /// them, forward a session's no-action record read to the service
+    /// they wrap. Without the forward the trait default answers that the
+    /// read is unavailable, so a record read through a Meta-hosted session
+    /// service would fail where the record stands.
+    #[tokio::test]
+    async fn mob_session_wrappers_forward_the_no_action_record_read() {
+        let session_id = meerkat_core::types::SessionId::new();
+        let probe = Arc::new(ForwardingProbe::default());
+        for (shape, wrapper) in decorated_shapes(&probe) {
+            probe.calls.lock().expect("probe calls").clear();
+            let read = meerkat_core::service::SessionService::read_no_action_record(
+                wrapper.as_ref(),
+                &session_id,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{shape}: the wrapped service reads: {error}"));
+            assert!(
+                read.is_none(),
+                "{shape}: the inner service's answer comes back: {read:?}"
+            );
+            assert_eq!(
+                probe.calls(),
+                vec!["read_no_action_record"],
+                "{shape}: the inner service is asked once"
             );
         }
     }

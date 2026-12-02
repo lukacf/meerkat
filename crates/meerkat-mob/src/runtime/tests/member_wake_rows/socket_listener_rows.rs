@@ -21,6 +21,7 @@ use super::*;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod failed_cleanup_rows;
 mod rebuild_rows;
 
 /// The socket every member session of a row's fixture listens on. A row
@@ -761,12 +762,16 @@ async fn a_dropped_cold_resume_guard_releases_the_listeners_it_took() {
 /// whose caller restores the member's trust rows afterwards: a cold restore,
 /// the rebuild of an explicit Resume or a registration reload, and the
 /// successor of a respawn, whose release sites the row's second half holds.
+/// A cleanup that fails after a rebuild's own steps are gone releases too:
+/// a spawn's two cleanups through one helper, and a provision's own cleanup
+/// where it answers an error (the rows for a failed cleanup run them).
 #[test]
 fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_rows() {
     use super::super::fail_stop_cause::{function_body, shipped_code};
 
     const RELEASE: &str = ".release_held_listeners()";
     const REQUEST: &str = ".request_peer_listener_hold()";
+    const UNSETTLED: &str = "release_listeners_left_by_unsettled_cleanup(";
     let runtime = std::path::PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR")
             .expect("CARGO_MANIFEST_DIR is set for test processes"),
@@ -812,7 +817,8 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
         vec![
             ("actor/member_wake_turn.rs".to_string(), 1),
             ("builder.rs".to_string(), 1),
-            ("provision_guard.rs".to_string(), 1),
+            ("provision_guard.rs".to_string(), 2),
+            ("provisioner.rs".to_string(), 1),
         ],
         "the shipped calls of {RELEASE}"
     );
@@ -822,9 +828,30 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
     let rollback = function_body(&guard, "async fn attempt_rollback(")
         .expect("provision_guard.rs rolls a provision back");
     assert!(
-        guard[rollback].contains("if !self.rollback_attempted")
-            && guard.matches(RELEASE).count() == 1,
+        guard[rollback.clone()].contains("if !self.rollback_attempted")
+            && guard[rollback].matches(RELEASE).count() == 1,
         "a rollback that does not settle releases the listeners it leaves, at its first failure"
+    );
+    // A cleanup that fails after the rebuild's own steps are gone releases
+    // through one helper, which a spawn's two cleanups call and nothing
+    // else does.
+    let helper = function_body(
+        &guard,
+        "async fn release_listeners_left_by_unsettled_cleanup(",
+    )
+    .expect("provision_guard.rs releases for a cleanup that did not settle");
+    assert_eq!(
+        guard[helper].matches(RELEASE).count(),
+        1,
+        "the helper releases the listeners of the session it is given"
+    );
+    assert_eq!(
+        calls(UNSETTLED),
+        vec![
+            ("actor.rs".to_string(), 2),
+            ("provision_guard.rs".to_string(), 1),
+        ],
+        "the shipped uses of {UNSETTLED}: its definition and a spawn's two cleanups"
     );
     assert_eq!(
         calls(REQUEST),
@@ -952,6 +979,17 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
             ),
         "the hold is asked for a cold restore, a missing-live rebuild and a respawn's successor, \
          and for no other spawn"
+    );
+    // A provision's own cleanup releases where it answers an error, after
+    // it looked at its own outcome.
+    let owned = function_body(&provisioner, "async fn cleanup_owned_parts(")
+        .expect("provisioner.rs has the provision's own cleanup");
+    let unsettled = provisioner[owned.clone()]
+        .find("if outcome.is_err()")
+        .expect("the provision's own cleanup looks at its outcome");
+    assert!(
+        provisioner[owned][unsettled..].contains(RELEASE),
+        "a provision's own cleanup that did not settle releases the listeners of its session"
     );
     let body_in = |source: &str, file: &str, signature: &str| {
         let body = function_body(source, signature)

@@ -180,6 +180,8 @@ export interface FakeWorkItem {
   title: string;
   status: string;
   revision: number;
+  /** The item's text, which only a read of the whole item carries. */
+  description?: string;
 }
 
 export interface TwoRootGateway {

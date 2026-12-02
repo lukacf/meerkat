@@ -12,7 +12,7 @@ import pytest
 
 from meerkat import MeerkatClient
 from meerkat.errors import MeerkatError
-from meerkat.generated.types import WireProviderMeta
+from meerkat.generated.types import JobsGetParams, JobsGetResult, WireProviderMeta
 from meerkat.mob import Mob
 
 # Python 3.10's typing lacks Required, and its get_type_hints keeps the
@@ -49,6 +49,19 @@ CANNED: dict[str, dict[str, Any]] = {
         },
         "generation": 1,
         "provenance": "controlling_host_verified",
+    },
+    "mob/member_job": {
+        "job": {
+            "attempt_count": 1,
+            "cancel_requested": False,
+            "delivery_backlog": 0,
+            "job_id": "job-1",
+            "phase": "succeeded",
+            "restart_class": "non_resumable",
+            "runner": {"name": "shell", "version": "1"},
+            "subscription_count": 0,
+            "terminal_result": {"kind": "succeeded"},
+        }
     },
     "mob/hosts": {
         "hosts": [
@@ -140,6 +153,7 @@ def test_multi_host_client_surface_is_present() -> None:
         "revoke_mob_scopes",
         "list_mob_grants",
         "mob_member_history",
+        "mob_member_job",
         "mob_hosts",
         "mob_route_installs",
         "bind_mob_host",
@@ -208,6 +222,65 @@ async def test_member_history_issues_exact_literal_and_paging() -> None:
     assert result.generation == 1
     assert result.provenance == "controlling_host_verified"
     assert result.page.complete is True
+
+
+@pytest.mark.asyncio
+async def test_member_job_issues_exact_literal_and_parses_a_job() -> None:
+    client, calls = canned_client()
+    mob = Mob(client, "mob-1")
+    result = await mob.member_job("member-ref-1", "job-1")
+    assert calls == [
+        (
+            "mob/member_job",
+            {"member_ref": "member-ref-1", "job_id": "job-1"},
+        )
+    ]
+    assert isinstance(result, JobsGetResult)
+    assert result.job.job_id == "job-1"
+    assert result.job.phase == "succeeded"
+    assert result.job.runner.name == "shell"
+    assert result.job.terminal_result == {"kind": "succeeded"}
+    assert result == MeerkatClient._parse_job_get_result(
+        CANNED["mob/member_job"], "Invalid jobs/get response"
+    )
+
+
+@pytest.mark.asyncio
+async def test_member_job_rejects_a_malformed_job() -> None:
+    client = MeerkatClient()
+
+    async def fake_request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {"job": {"job_id": "job-1"}}
+
+    client._request = fake_request  # type: ignore[assignment]
+    with pytest.raises(MeerkatError) as exc_info:
+        await Mob(client, "mob-1").member_job("member-ref-1", "job-1")
+    assert exc_info.value.code == "INVALID_RESPONSE"
+    assert "mob/member_job" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_member_job_miss_surfaces_as_the_jobs_get_unknown_job_error() -> None:
+    client = MeerkatClient()
+    calls: list[str] = []
+
+    async def fake_request(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        calls.append(method)
+        raise MeerkatError(
+            "-32602", f"detached job {params['job_id']} was not found"
+        )
+
+    client._request = fake_request  # type: ignore[assignment]
+
+    with pytest.raises(MeerkatError) as by_member:
+        await Mob(client, "mob-1").member_job("member-ref-1", "job-missing")
+    with pytest.raises(MeerkatError) as by_id:
+        await client.jobs_get(JobsGetParams(job_id="job-missing"))
+
+    assert calls == ["mob/member_job", "jobs/get"]
+    assert type(by_member.value) is type(by_id.value)
+    assert by_member.value.code == by_id.value.code == "-32602"
+    assert str(by_member.value) == str(by_id.value)
 
 
 @pytest.mark.asyncio

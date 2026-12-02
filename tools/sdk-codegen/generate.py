@@ -246,6 +246,7 @@ MOB_RPC_CONTRACT_TYPES = [
     # Phase 7 (DEC-P7A-1/W-A8): the multi-host console verb contracts.
     "MobMemberHistoryParams",
     "MobMemberHistoryResult",
+    "MobMemberJobParams",
     "WireMemberHistoryPageBody",
     "MobHostsResult",
     "MobHostStatus",
@@ -519,6 +520,11 @@ PUBLIC_RPC_CATALOG_OBJECT_TYPES = [
     "MobInstructionStatusParams",
     "MobInstructionWriteResult",
     "MobInstructionStatusResult",
+    # The no-action record read (`session/no_action_record`). The record
+    # precedes the result that carries it.
+    "WireNoActionRecord",
+    "SessionNoActionRecordParams",
+    "SessionNoActionRecordResult",
     # Durable decisions (`decision/*`). The records precede the params and
     # results that carry them.
     "WireCanonicalPart",

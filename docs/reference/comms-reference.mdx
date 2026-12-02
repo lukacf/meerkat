@@ -237,13 +237,13 @@ and the envelope can still be taken when the listener begins to accept, so
 reconcile before retrying, as above. A restore that fails or is stopped ends
 the session it built and the listener with it: the waiting connection is
 closed with nothing written and nothing was taken. Where the mob cannot end
-that session (a rollback that does not settle, a start that fails after it
-restored the member, a step that ended without its own result on a session
-the mob already knows), it releases the listener, which then accepts as a
-listener that was never held does. One case is left: a restore cut off while
-the member's provision is still in flight can leave the session that
-provision was building, or had built and not yet reported, with its listener
-bound and not accepting until the
+that session (a rollback or a later cleanup that does not settle, a start
+that fails after it restored the member, a step that ended without its own
+result on a session the mob already knows), it releases the listener, which
+then accepts as a listener that was never held does. One case is left: a
+restore cut off while the member's provision is still in flight can leave the
+session that provision was building, or had built and not yet reported, with
+its listener bound and not accepting until the
 session ends, and a sender to it waits for its own `ack_timeout_secs`. A
 sender the member is not wired to gets the answer it always got, once its
 connection is served: the connection is closed without an acknowledgement.

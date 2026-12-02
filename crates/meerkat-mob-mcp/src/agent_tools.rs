@@ -4516,7 +4516,8 @@ fn build_tool_defs_with_profile_support(
             TOOL_MOB_CHECK_MEMBER,
             "Check a member's execution status, output preview, and token usage.\n\n\
              Returns the member's status (active, retiring, broken, completed or unknown), \
-             a preview of its latest output and cumulative token usage, and `standing`: one \
+             `output_preview`, the most recent assistant text in its session, and cumulative \
+             token usage, and `standing`: one \
              word that says where the member stands (finished, running, retiring, broken, \
              no_run_open, run_state_unread or unknown). `note` opens with that word's \
              sentence. finished means its retirement is recorded and it takes no more work; \
@@ -4538,7 +4539,13 @@ fn build_tool_defs_with_profile_support(
              This call is lightweight (reads from local state, no LLM calls). Safe to call \
              frequently, but unnecessary polling wastes your own turns. It never waits for \
              the member's running turn: while the member is mid-turn, progress.run_state is \
-             \"run_open\" and output_preview and tokens_used are from its last completed turn.",
+             \"run_open\" and output_preview and tokens_used are as of its last completed turn.\n\n\
+             WHAT THE PREVIEW IS:\n\
+             output_preview is the most recent assistant text in the member's session, not a \
+             report of how its last turn ended. A turn that declared no action without text \
+             writes none, so an earlier answer stays there. How a run ended is not part of \
+             this status: the session's read (session/no_action_record) answers the record \
+             of a run that ended by declaring no action, with that run's id and its reason.",
             typed_schema::<MemberArgs>(),
         ),
         tool_def(
@@ -5239,7 +5246,7 @@ impl SpawnParentWiring {
 }
 
 const MEMBER_TURN_RUNNING_NOTE: &str = "The member's turn is still running. output_preview \
-     and tokens_used are from its last completed turn.";
+     and tokens_used are as of its last completed turn.";
 
 /// Leads the preview note while the member's turn is open: the running note's
 /// second sentence would contradict a preview that was not observed.
@@ -14839,8 +14846,22 @@ mod tests {
             .expect("list_sources should succeed");
         let parsed: serde_json::Value =
             serde_json::from_str(&result.result.text_content()).unwrap();
-        let sources = parsed["sources"].as_array().unwrap();
-        assert_eq!(sources.len(), 2, "two provenance groups expected");
+        // The row's two provenance groups and, between them in the listing's
+        // order, the group of the handover tool the facade's factory mounts
+        // in the parent.
+        assert_eq!(
+            parsed["sources"],
+            json!([
+                {"kind": "builtin", "source_id": "core", "tool_names": ["tool_a"]},
+                {
+                    "kind": "memory",
+                    "source_id": "memory",
+                    "tool_names": [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME],
+                },
+                {"kind": "mob", "source_id": "mob", "tool_names": ["tool_b"]},
+            ]),
+            "three provenance groups expected"
+        );
     }
 
     // ─── Tool access policy spawn resolution tests ──────────────────────
@@ -15165,6 +15186,27 @@ mod tests {
         names
     }
 
+    /// The inherited names that no row gave its parent, in order: the tools
+    /// the facade's factory mounted in that parent by itself. A parent of
+    /// these rows is built by the factory, and a build that can be compacted
+    /// holds the agent's handover tool; a child inherits that name like any
+    /// other visible tool's, as a name that filters the child's own build.
+    /// The rows that count the inherited names compare this list too, so a
+    /// tool that a later change mounts in every build is named by the row
+    /// that fails.
+    fn inherited_names_the_factory_mounted(
+        names: &meerkat_core::types::ToolNameSet,
+    ) -> Vec<String> {
+        let given = tooling_test_tools();
+        let mut mounted = names
+            .iter()
+            .map(|name| name.as_str().to_string())
+            .filter(|name| !given.iter().any(|tool| tool.name.as_str() == name.as_str()))
+            .collect::<Vec<_>>();
+        mounted.sort_unstable();
+        mounted
+    }
+
     #[tokio::test]
     async fn test_resolve_spawn_tooling_inherit_parent_captures_all_visible() {
         let surface = surface_with_parent_tools().await;
@@ -15174,7 +15216,15 @@ mod tests {
         };
         let resolved = surface.resolve_spawn_tooling(&tooling).await.unwrap();
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 9, "should inherit all 9 parent tools");
+        assert_eq!(
+            inherited_names_the_factory_mounted(&names),
+            [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+        );
+        assert_eq!(
+            names.len(),
+            10,
+            "should inherit all 9 parent tools and the handover tool"
+        );
         assert!(names.contains("send"));
         assert!(names.contains("read_file"));
         assert!(names.contains("bash"));
@@ -15189,7 +15239,11 @@ mod tests {
         };
         let resolved = surface.resolve_spawn_tooling(&tooling).await.unwrap();
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 8, "hidden parent tools must not be inherited");
+        assert_eq!(
+            inherited_names_the_factory_mounted(&names),
+            [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+        );
+        assert_eq!(names.len(), 9, "hidden parent tools must not be inherited");
         assert!(names.contains("read_file"));
         assert!(!names.contains("bash"));
     }
@@ -15223,7 +15277,11 @@ mod tests {
         };
         let resolved = surface.resolve_spawn_tooling(&tooling).await.unwrap();
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 7);
+        assert_eq!(
+            inherited_names_the_factory_mounted(&names),
+            [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+        );
+        assert_eq!(names.len(), 8);
         assert!(!names.contains("bash"));
         assert!(!names.contains("write_file"));
         assert!(names.contains("read_file"));
@@ -15275,6 +15333,49 @@ mod tests {
         assert!(!names.contains("read_file"));
     }
 
+    /// What the Minimal list means for the handover tool: a Minimal child's
+    /// inherited names are the six comms names and no other, so they do not
+    /// hold the handover tool's name, although its parent sees that tool and
+    /// a child that inherits everything takes its name. A list of names is a
+    /// choice of what the child is offered; this row holds that choice, so
+    /// that a change of the list is made here as well.
+    #[tokio::test]
+    async fn test_resolve_spawn_tooling_minimal_does_not_name_the_handover_tool() {
+        let handover = meerkat_core::COMPACTION_HANDOVER_TOOL_NAME;
+        let surface = surface_with_parent_tools().await;
+        let everything = meerkat_mob::SpawnTooling::InheritParent {
+            allow_overlay: None,
+            deny_overlay: None,
+        };
+        let inherited =
+            inherited_allow_names(surface.resolve_spawn_tooling(&everything).await.unwrap());
+        assert!(
+            inherited.contains(handover),
+            "the parent of this row sees the handover tool"
+        );
+
+        let minimal = meerkat_mob::SpawnTooling::Minimal;
+        let names = inherited_allow_names(surface.resolve_spawn_tooling(&minimal).await.unwrap());
+        let mut sorted = names
+            .iter()
+            .map(|name| name.as_str().to_string())
+            .collect::<Vec<_>>();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            [
+                "peers",
+                "reply_to_peer",
+                "send",
+                "send_message",
+                "send_request",
+                "send_response"
+            ],
+            "a Minimal child's inherited names are the six comms names"
+        );
+        assert!(!names.contains(handover));
+    }
+
     #[tokio::test]
     async fn test_resolve_spawn_tooling_minimal_standalone_errors() {
         let surface = surface_standalone();
@@ -15317,7 +15418,15 @@ mod tests {
         // The profile still decides what the child mounts; the parent's
         // visible tools cap what it may dispatch.
         let names = inherited_allow_names(resolved);
-        assert_eq!(names.len(), 9, "capped at all 9 parent tools");
+        assert_eq!(
+            inherited_names_the_factory_mounted(&names),
+            [meerkat_core::COMPACTION_HANDOVER_TOOL_NAME]
+        );
+        assert_eq!(
+            names.len(),
+            10,
+            "capped at all 9 parent tools and the handover tool"
+        );
         assert!(names.contains("send"));
         assert!(names.contains("bash"));
     }

@@ -192,6 +192,7 @@ from .types import (
     MobMemberHistoryResult,
     MobMemberInboxParams,
     MobMemberInboxResult,
+    MobMemberJobParams,
     MobMemberLiveChannelParams,
     MobMemberLiveControlParams,
     MobMemberLiveOpenParams,
@@ -292,6 +293,8 @@ from .types import (
     SessionInstructionStatusParams,
     SessionInstructionStatusResult,
     SessionInstructionWriteResult,
+    SessionNoActionRecordParams,
+    SessionNoActionRecordResult,
     SessionPeerResponseTerminalParams,
     SessionStreamCloseParams,
     SessionStreamCloseResult,
@@ -1647,14 +1650,6 @@ class RpcRequest(Protocol):
     @overload
     def __call__(
         self,
-        method: Literal["mob/standing"],
-        params: MobIdParams,
-        /,
-    ) -> Awaitable[MobStandingResult]: ...
-
-    @overload
-    def __call__(
-        self,
         method: Literal["mob/claim_callback_route"],
         params: MobClaimCallbackRouteParams,
         /,
@@ -1931,3 +1926,27 @@ class RpcRequest(Protocol):
         params: MobMemberInboxParams,
         /,
     ) -> Awaitable[MobMemberInboxResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["session/no_action_record"],
+        params: SessionNoActionRecordParams,
+        /,
+    ) -> Awaitable[SessionNoActionRecordResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["mob/standing"],
+        params: MobIdParams,
+        /,
+    ) -> Awaitable[MobStandingResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["mob/member_job"],
+        params: MobMemberJobParams,
+        /,
+    ) -> Awaitable[JobsGetResult]: ...

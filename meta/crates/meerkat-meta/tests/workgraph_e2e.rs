@@ -1409,6 +1409,7 @@ async fn a_members_tools_answer_alike_for_every_name_of_another_mob() {
     let mut reassigned = Vec::new();
     let mut escalated = Vec::new();
     let mut escalated_at = Vec::new();
+    let mut appended = Vec::new();
     for (coord, name) in [
         ("coord-a", "private-there"),
         ("coord-b", "shared-there"),
@@ -1428,6 +1429,7 @@ async fn a_members_tools_answer_alike_for_every_name_of_another_mob() {
             (binding.as_str(), "BINDING"),
             (session.as_str(), "SESSION"),
         ];
+        let before_the_reassign = ledger_high_water(&runtime).await;
         let moved = member_calls(
             &runtime,
             &model,
@@ -1438,6 +1440,7 @@ async fn a_members_tools_answer_alike_for_every_name_of_another_mob() {
         )
         .await;
         reassigned.push((moved.is_error, without_own_words(&moved.content, &own)));
+        let before_the_escalation = ledger_high_water(&runtime).await;
         let raised = member_calls(
             &runtime,
             &model,
@@ -1458,9 +1461,9 @@ async fn a_members_tools_answer_alike_for_every_name_of_another_mob() {
         // sequence of the event the write appended. That is the realm's own
         // count of events: it grows with every write of every member, so two
         // calls answer two values whatever name each gave, and it tells a
-        // caller nothing about another mob's names. It is taken out of the
-        // answer before the comparison, which holds every other member
-        // whole, and is checked below to be that growing count.
+        // caller nothing about another mob's names by its value. It is taken
+        // out of the answer before the comparison, which holds every other
+        // member whole, and is checked below to be that growing count.
         let mut answer = without_own_words(&raised.content, &own);
         let seq = answer
             .get_mut("receipt")
@@ -1470,12 +1473,48 @@ async fn a_members_tools_answer_alike_for_every_name_of_another_mob() {
         let seq = seq.expect("an escalation's receipt names the sequence of the event it appended");
         escalated_at.push(seq);
         escalated.push((raised.is_error, answer));
+        // What each of the two calls appended: the events the refused
+        // reassign left in the ledger, and how far the escalation's receipt
+        // is past the ledger as it stood before that call.
+        let by_the_reassign = before_the_escalation
+            .checked_sub(before_the_reassign)
+            .expect("the ledger's highest sequence does not go back");
+        let by_the_escalation = seq
+            .checked_sub(before_the_escalation)
+            .expect("a receipt's sequence is not before the ledger read ahead of its call");
+        appended.push((by_the_reassign, by_the_escalation));
     }
     assert!(
         escalated_at.windows(2).all(|pair| pair[0] < pair[1]),
         "a receipt's sequence is the realm's count of events and grows from call to call: \
          {escalated_at:?}"
     );
+    // A sequence does tell its caller one thing: how many events were
+    // appended since the sequence it read before. That number must not
+    // differ by which name of another mob a call gave, or the count would
+    // tell a private member of that mob from a shared one and from a name
+    // no member holds. Two checks hold it. The passes of the loop are built
+    // alike, so from one escalation's sequence to the next the step is the
+    // same. A step covers a whole later pass and none covers the first, so
+    // each call is also measured by itself, for every name: the refused
+    // reassign and the escalation each append the same number of events
+    // whichever name they gave.
+    let steps: Vec<u64> = escalated_at
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .collect();
+    assert!(
+        steps.windows(2).all(|pair| pair[0] == pair[1]),
+        "the passes for two names of the other mob appended different numbers of events: \
+         sequences {escalated_at:?}, steps {steps:?}"
+    );
+    for other_name in &appended[1..] {
+        assert_eq!(
+            &appended[0], other_name,
+            "a call appended a different number of events for one name of the other mob than \
+             for another (by the reassign, by the escalation): {appended:?}"
+        );
+    }
 
     for (call, answers) in [("reassign", &reassigned), ("escalation", &escalated)] {
         for other_answer in &answers[1..] {
@@ -1514,6 +1553,16 @@ async fn a_members_tools_answer_alike_for_every_name_of_another_mob() {
     );
 
     teardown(runtime).await;
+}
+
+/// The highest sequence among the ledger's events, as the host reads them in
+/// the mob's own scope.
+async fn ledger_high_water(runtime: &UnifiedRuntime) -> u64 {
+    let read = rpc(runtime, "meta/workgraph/events", json!({})).await;
+    assert!(read["error"].is_null(), "{read:#?}");
+    read["result"]["event_high_water_mark"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("an events read names the ledger's highest sequence: {read:#?}"))
 }
 
 /// `answer` with each word of `own` (a value the call or its caller brought)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Bounded TLC audit of durable in-turn Steer delivery.
 #
-# usage: durable_in_turn_steer_audit.sh <max-steps> [--recovery-scene [--mutants]] [extra tlc args...]
+# usage: durable_in_turn_steer_audit.sh <max-steps> [--part safety|safety-a|safety-b|capacity|capacity-a|capacity-b | --recovery-scene [--mutants]] [extra tlc args...]
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's finite
@@ -10,26 +10,61 @@
 # regenerates ci.cfg and the audit follows it; an anchor this script expects
 # but cannot find fails the run instead of silently narrowing the check.
 #
-# The safety run admits the late Steer input as a Prompt. That stands for every
-# content input kind: the admission writes the kind only into input_is_prompt,
-# and nothing in the generated model that changes state reads that flag's
-# value, so every kind reaches the Prompt run's states up to the flag. (A
-# generated verdict classifier, an action that changes no state but the step
-# count, may read it: this audit takes none, and the script fails if it names
-# one.) This script checks both premises on the generated model before it
-# runs TLC and fails if either stops holding. DURABLE_STEER_AUDIT_ALL_KINDS=1
-# runs the safety run over every content kind instead (by hand; about twice
-# the cost).
+# The audit admits the late Steer input as every content input kind, and it
+# makes each whole-space run twice, once per group of kinds: group a admits
+# it as a Prompt, group b as each of the four other kinds (the safety runs
+# safety-a and safety-b, and under a contributor bound of one the runs
+# capacity-one-safety-a and capacity-one-safety-b). One run over the five
+# kinds does not fit a lane shard beside its other runs, and the two of a
+# pair together reach every state it reaches. That stands on four facts
+# this script checks on the generated model and on the audit module before
+# it runs TLC, and it fails if one stops holding:
+# 1. The late admission writes a variable from the kind only in four
+#    updates: the execution kind (the same for every content kind), the flag
+#    input_is_prompt, and the two members of a peer message's Supersede plan,
+#    which it writes only for an admission that offers an earlier input.
+# 2. The late admission's two guards on the kind are the ones this script
+#    names, which hold for every content kind alike.
+# 3. The audit's late admission offers no earlier input and is not silent.
+# 4. Nothing in the generated model that changes state reads the flag's
+#    value, and the audit module does not name the flag. (A generated verdict
+#    classifier, an action that changes no state but the step count, may read
+#    it: this audit takes none, and the script fails if it names one.)
+# So a state differs by the late input's kind only in the flag, which no
+# step reads, and an admission one kind may make every kind may make: a
+# behaviour that admits the late input again under another kind reaches,
+# apart from the flag, the states of a behaviour that admitted it under the
+# last kind every time, and each run of a pair holds every such state for
+# its value of the flag.
+# That is a claim about states, and it covers what these runs check: state
+# invariants. A step that admits the late input again under a kind of the
+# other group leaves one run's states for the other's, and neither run
+# takes it, so the pair would not cover an action property; the script
+# fails if the audit's config names a property.
+# DURABLE_STEER_AUDIT_ALL_KINDS=0 makes one safety run for a Prompt alone (by
+# hand), and only when the kind is written into the flag and the execution
+# kind alone: on today's model the plan's two updates read it too, so that
+# mode stops before it runs TLC.
 #
-# It then runs TLC once per content kind with the late input narrowed to that
-# kind and AuditLateNeverJoins as an extra invariant, and requires TLC to report
-# it violated: the admission lets every kind join within the bound, so the
-# exactly-once invariants are not vacuous for any of them.
+# After each safety run it runs TLC once per content kind of that run with
+# the late input narrowed to that kind and AuditLateNeverJoins as an extra
+# invariant, and requires TLC to report it violated: the admission lets
+# every kind join within the bound, so the exactly-once invariants are not
+# vacuous for any of them.
 #
 # Last, it substitutes a small run contributor bound for the generated 256:
 # under a bound of one the late input never joins (the run's batch input
-# fills it) and TLC must reach it waiting for that refused join; under two
-# it must join. Every such run keeps the audited run within the bound.
+# fills it; one whole-space run per group of kinds) and TLC must reach it
+# waiting for that refused join; under two it must join. Every such run
+# keeps the audited run within the bound.
+#
+# With --part safety-a or --part safety-b the script makes that safety run
+# and the join runs of its kinds and nothing else; with --part safety both.
+# With --part capacity-a it makes the bound-of-one run of group a and the
+# two goal runs (the refused join reached, the join under a bound of two);
+# with --part capacity-b the bound-of-one run of group b; with --part
+# capacity both. Without --part it makes all of them. The lane runs
+# safety-a, safety-b, capacity-a and capacity-b in shards of their own.
 #
 # With --recovery-scene the script runs the recovery scene instead
 # (AuditRecoverySpec in the audit module; the runs are in
@@ -44,11 +79,16 @@
 # each.
 set -euo pipefail
 
-usage="usage: durable_in_turn_steer_audit.sh <max-steps> [--recovery-scene [--mutants]] [extra tlc args...]"
+usage="usage: durable_in_turn_steer_audit.sh <max-steps> [--part safety|safety-a|safety-b|capacity|capacity-a|capacity-b | --recovery-scene [--mutants]] [extra tlc args...]"
 max_steps="${1:?${usage}}"
 shift
 recovery_scene=false
 run_mutants=false
+# The part of the audit to run: all of it, the two safety runs with the join
+# run of each content kind (or one of the two, with its kinds' join runs), or
+# the contributor bound runs (or one of their two parts). The parts share the
+# checks made before TLC and nothing else, so the lane can run them apart.
+part=all
 if [[ "${1:-}" == "--recovery-scene" ]]; then
   recovery_scene=true
   shift
@@ -56,6 +96,17 @@ if [[ "${1:-}" == "--recovery-scene" ]]; then
     run_mutants=true
     shift
   fi
+elif [[ "${1:-}" == "--part" ]]; then
+  part="${2:-}"
+  case "${part}" in
+    safety | safety-a | safety-b | capacity | capacity-a | capacity-b) ;;
+    *)
+      echo "error: unknown part '${part}'" >&2
+      echo "${usage}" >&2
+      exit 2
+      ;;
+  esac
+  shift 2
 fi
 if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 9 )); then
   echo "error: max-steps must be an integer >= 9 (the deterministic prefix is 8 steps)" >&2
@@ -89,7 +140,11 @@ replace_exact_line "  RunIdValues = {}" '  RunIdValues = {"runid_1"}' "${audit_c
 replace_exact_line "  SessionIdValues = {}" '  SessionIdValues = {"sessionid_1"}' "${audit_cfg}"
 replace_exact_line "  StringValues = {}" '  StringValues = {"input_batch", "input_late", "alpha"}' "${audit_cfg}"
 content_kinds=(Prompt PeerMessage PeerRequest ExternalEvent FlowStep)
-if [[ "${DURABLE_STEER_AUDIT_ALL_KINDS:-0}" == "1" ]]; then
+# The two groups of kinds a whole-space run is made for: together every
+# content kind, each in one group.
+group_a_kinds=(Prompt)
+group_b_kinds=(PeerMessage PeerRequest ExternalEvent FlowStep)
+if [[ "${DURABLE_STEER_AUDIT_ALL_KINDS:-1}" == "1" ]]; then
   safety_kinds="$(printf '"%s", ' "${content_kinds[@]}")"
   safety_kinds="${safety_kinds%, }"
 else
@@ -117,20 +172,53 @@ if [[ " ${JDK_JAVA_OPTIONS:-} " != *" -Xss"* ]]; then
   export JDK_JAVA_OPTIONS="-Xss512m${JDK_JAVA_OPTIONS:+ ${JDK_JAVA_OPTIONS}}"
 fi
 
-# The premises that let the Prompt safety run stand for every content kind.
+# The premises that let a safety run over some content kinds stand for the
+# others (see the head of this script).
 # 1. The late admission's updates read the kind only to set input_is_prompt
-#    (and the execution kind, which is "ContentTurn" for every content kind).
-# 2. The generated model never reads input_is_prompt's values: it appears only
+#    and the execution kind (which is "ContentTurn" for every content kind)
+#    and, for an admission that offers an earlier input, the two members of
+#    a peer message's Supersede plan.
+# 2. Its guards on the kind hold for every content kind alike.
+# 3. The audit's late admission offers no earlier input and is not silent.
+# 4. The generated model never reads input_is_prompt's values: it appears only
 #    in its own updates, Init, the variable lists and the DOMAIN sizes of the
-#    state constraints. Verdict classifiers are the one exception: an action
+#    state constraints; the audit module names it in comments only. Verdict
+#    classifiers are the one exception: an action
 #    whose only primed updates keep its phase and count the step (such as the
 #    ClassifyStopInputDisposition arms) changes no state, so a kind it reads
-#    cannot reach a state the Prompt run misses, and this audit takes none of
-#    them. Their bodies are left out of the scan; naming one fails the run.
+#    cannot reach a state another kind's run misses, and this audit takes
+#    none of them. Their bodies are left out of the scan; naming one fails
+#    the run.
 model="${spec_dir}/model.tla"
-if [[ "${recovery_scene}" != "true" && "${DURABLE_STEER_AUDIT_ALL_KINDS:-0}" != "1" ]]; then
-  scan_model="${work_dir}/model-without-verdicts.tla"
-  MODEL="${model}" OUT="${scan_model}" AUDIT="${spec_dir}/durable_in_turn_steer_audit.tla" python3 - <<'PY'
+audit_module="${spec_dir}/durable_in_turn_steer_audit.tla"
+# usage: admission_kind_lines; the lines of the late admission's body that
+# name the kind, as the generated model prints them.
+admission_kind_lines() {
+  awk '/^ResolveAdmissionPlanRequestedSteerRunning\(/ { body = 1; next } body && /^$/ { exit } body' "${model}" \
+    | grep -F 'input_kind' || true
+}
+# usage: admission_kind_updates; those of them that are updates.
+admission_kind_updates() {
+  admission_kind_lines | grep -E "^ +/\\\\ [a-z_]+' = " || true
+}
+# usage: admission_kind_guards; those of them that are guards.
+admission_kind_guards() {
+  admission_kind_lines | grep -v -E "^ +/\\\\ [a-z_]+' = " || true
+}
+flag_and_execution_kind_updates="$(printf '%s\n' \
+  "    /\\ input_runtime_execution_kind' = MapSet(input_runtime_execution_kind, input_id, (IF (input_kind = \"Continuation\") THEN \"ResumePending\" ELSE \"ContentTurn\"))" \
+  "    /\\ input_is_prompt' = MapSet(input_is_prompt, input_id, (input_kind = \"Prompt\"))")"
+# Every content kind passes the first guard with a typed turn-append shape
+# and the second with a silent intent match of FALSE.
+content_kind_guards="$(printf '%s\n' \
+  '    /\ (IF ((IF (input_kind = "Prompt") THEN TRUE ELSE (IF (input_kind = "PeerMessage") THEN TRUE ELSE (IF (input_kind = "PeerRequest") THEN TRUE ELSE (IF (input_kind = "ExternalEvent") THEN TRUE ELSE (input_kind = "FlowStep"))))) /\ (turn_append_shape # "Untyped")) THEN TRUE ELSE ((input_kind # "Prompt") /\ (input_kind # "PeerMessage") /\ (input_kind # "PeerRequest") /\ (input_kind # "ExternalEvent") /\ (input_kind # "FlowStep") /\ (turn_append_shape = "Untyped")))' \
+  '    /\ ((requested_lane = Some("Steer")) /\ (input_kind # "PeerResponseProgress") /\ (input_kind # "PeerResponseTerminal") /\ (continuation_kind = "Ordinary") /\ (IF (silent_intent_match = FALSE) THEN TRUE ELSE (input_kind = "PeerRequest")))')"
+# usage: require_flag_unread <what no longer stands>; fails unless nothing in
+# the generated model that changes state reads input_is_prompt.
+require_flag_unread() {
+  local consequence="$1"
+  local scan_model="${work_dir}/model-without-verdicts.tla"
+  MODEL="${model}" OUT="${scan_model}" AUDIT="${audit_module}" python3 - <<'PY'
 import os, re
 text = open(os.environ["MODEL"]).read()
 audit = open(os.environ["AUDIT"]).read()
@@ -162,18 +250,11 @@ for block in blocks:
 open(os.environ["OUT"], "w").write("".join(kept))
 print(f"input_is_prompt premise: {len(verdicts)} verdict-only actions read the flag, none taken by this audit")
 PY
-  admission_kind_updates="$(
-    awk '/^ResolveAdmissionPlanRequestedSteerRunning\(/ { body = 1 } body && /^$/ { exit } body' "${model}" \
-      | grep -E "^ +/\\\\ [a-z_]+' = " | grep -F 'input_kind' || true
-  )"
-  expected_admission_kind_updates="$(printf '%s\n' \
-    "    /\\ input_runtime_execution_kind' = MapSet(input_runtime_execution_kind, input_id, (IF (input_kind = \"Continuation\") THEN \"ResumePending\" ELSE \"ContentTurn\"))" \
-    "    /\\ input_is_prompt' = MapSet(input_is_prompt, input_id, (input_kind = \"Prompt\"))")"
-  if [[ "${admission_kind_updates}" != "${expected_admission_kind_updates}" ]]; then
-    printf '%s\n' "${admission_kind_updates}" >&2
-    echo "error: ResolveAdmissionPlanRequestedSteerRunning now writes the input kind elsewhere; the Prompt safety run no longer stands for every content kind (run with DURABLE_STEER_AUDIT_ALL_KINDS=1 and widen the default)" >&2
+  if grep -v -E '^[[:space:]]*\\\*' "${audit_module}" | grep -q -F 'input_is_prompt'; then
+    echo "error: the audit module now names input_is_prompt outside a comment; ${consequence}" >&2
     exit 1
   fi
+  local flag_reads map_reads
   flag_reads="$(
     grep -n -F 'input_is_prompt' "${scan_model}" \
       | grep -v -E "^[0-9]+:(UnchangedFrame_|VARIABLES |vars == |[A-Za-z]+StateConstraint == )" \
@@ -184,7 +265,52 @@ PY
   map_reads="$(grep -o -E 'Map[A-Za-z]*\(input_is_prompt,' "${scan_model}" | grep -v -E '^Map(Set|Remove)\(' || true)"
   if [[ -n "${flag_reads}" || -n "${map_reads}" ]] || grep -q -F 'input_is_prompt[' "${scan_model}"; then
     printf '%s\n' "${flag_reads}" "${map_reads}" >&2
-    echo "error: the generated model now reads input_is_prompt; the Prompt safety run no longer stands for every content kind (run with DURABLE_STEER_AUDIT_ALL_KINDS=1 and widen the default)" >&2
+    echo "error: the generated model now reads input_is_prompt; ${consequence}" >&2
+    exit 1
+  fi
+}
+if [[ "${recovery_scene}" != "true" && "${DURABLE_STEER_AUDIT_ALL_KINDS:-1}" != "1" ]]; then
+  # A Prompt alone: the kind may reach the state through the flag and the
+  # execution kind only.
+  if [[ "$(admission_kind_updates)" != "${flag_and_execution_kind_updates}" ]]; then
+    admission_kind_updates >&2
+    echo "error: ResolveAdmissionPlanRequestedSteerRunning now writes the input kind elsewhere; the Prompt safety run no longer stands for every content kind (run with DURABLE_STEER_AUDIT_ALL_KINDS=1 and widen the default)" >&2
+    exit 1
+  fi
+  require_flag_unread "the Prompt safety run no longer stands for every content kind (run with DURABLE_STEER_AUDIT_ALL_KINDS=1 and widen the default)"
+elif [[ "${recovery_scene}" != "true" ]]; then
+  # The runs made per group of kinds (the safety runs and the whole-space
+  # contributor bound runs): beside the flag and the execution kind, the kind
+  # may reach the state through the Supersede plan of an admission that offers
+  # an earlier input, and the audit's late admission must offer none.
+  plan_update_prefix="' = IF ((existing_superseded_input_id # None) /\\ (input_kind = \"PeerMessage\") /\\ "
+  kind_updates="$(admission_kind_updates)"
+  other_kind_updates="$(printf '%s\n' "${kind_updates}" \
+    | grep -v -F -x "${flag_and_execution_kind_updates}" \
+    | grep -v -F "    /\\ admission_authorized_existing_actions${plan_update_prefix}" \
+    | grep -v -F "    /\\ admission_authorized_existing_targets${plan_update_prefix}" \
+    || true)"
+  if [[ "$(printf '%s\n' "${kind_updates}" | grep -c '')" != "4" || -n "${other_kind_updates}" ]]; then
+    printf '%s\n' "${kind_updates}" | cut -c1-200 >&2
+    echo "error: ResolveAdmissionPlanRequestedSteerRunning now writes the input kind elsewhere than the prompt flag, the execution kind and the plan of an offered input; the runs made per group of kinds no longer reach together what one run over every content kind reaches (make each of them one run again)" >&2
+    exit 1
+  fi
+  if [[ "$(admission_kind_guards)" != "${content_kind_guards}" ]]; then
+    admission_kind_guards | cut -c1-200 >&2
+    echo "error: ResolveAdmissionPlanRequestedSteerRunning's guards on the input kind changed; read whether every content kind still passes them alike before the runs made per group of kinds stand for one run over every content kind" >&2
+    exit 1
+  fi
+  late_admissions="$(grep -c -F 'ResolveAdmissionPlanRequestedSteerRunning(AuditLate, ' "${audit_module}" || true)"
+  late_admissions_without_offer="$(grep -c -F 'ResolveAdmissionPlanRequestedSteerRunning(AuditLate, None, None, kind, Some("Steer"), "Ordinary", shape, FALSE, None, TRUE, TRUE, FALSE)' "${audit_module}" || true)"
+  if [[ "${late_admissions}" != "1" || "${late_admissions_without_offer}" != "1" ]]; then
+    echo "error: the audit's late admission is no longer the one admission that offers no earlier input (${late_admissions} admissions of the late input, ${late_admissions_without_offer} in the expected form); the runs made per group of kinds no longer reach together what one run over every content kind reaches (make each of them one run again)" >&2
+    exit 1
+  fi
+  require_flag_unread "the runs made per group of kinds no longer reach together what one run over every content kind reaches (make each of them one run again)"
+  # The pair covers states: a step between the two groups' states is in
+  # neither run, so the config may name invariants only.
+  if grep -q -E '^(PROPERTY|PROPERTIES)( |$)' "${audit_cfg}"; then
+    echo "error: the audit's config names a property; the runs made per group of kinds cover state invariants only (a step that admits the late input again under a kind of the other group is in neither run): make each of them one run again, or show that the property holds across such a step" >&2
     exit 1
   fi
 fi
@@ -216,25 +342,29 @@ if [[ "${recovery_scene}" == "true" ]]; then
   exit 0
 fi
 
-run_tlc safety "${audit_cfg}"
-if [[ "${tlc_status}" != "0" ]] \
-  || ! grep -q "Model checking completed. No error has been found." "${work_dir}/safety.log"; then
-  cat "${work_dir}/safety.log" >&2
-  echo "error: durable in-turn steer audit failed (tlc exit ${tlc_status}, bound ${max_steps})" >&2
-  exit 1
-fi
-
-# Every content kind must reach a durable join within the bound: TLC has to
-# report AuditLateNeverJoins violated with the late input narrowed to it.
-for kind in "${content_kinds[@]}"; do
-  name="join-${kind}"
-  goal_cfg="${work_dir}/${name}.cfg"
-  if ! FROM="  AuditLateKinds = {${safety_kinds}}" TO="  AuditLateKinds = {\"${kind}\"}" \
+# usage: kinds_cfg <file> <kind>...; the audit config with the late input
+# narrowed to the given kinds.
+kinds_cfg() {
+  local cfg="$1"
+  shift
+  local kinds
+  kinds="$(printf '"%s", ' "$@")"
+  kinds="${kinds%, }"
+  if ! FROM="  AuditLateKinds = {${safety_kinds}}" TO="  AuditLateKinds = {${kinds}}" \
     awk '$0 == ENVIRON["FROM"] { print ENVIRON["TO"]; found = 1; next } { print } END { exit found ? 0 : 1 }' \
-    "${audit_cfg}" > "${goal_cfg}"; then
+    "${audit_cfg}" > "${cfg}"; then
     echo "error: the audit config lost its AuditLateKinds line" >&2
     exit 1
   fi
+}
+# usage: join_goal <kind>; the kind must reach a durable join within the
+# bound: TLC has to report AuditLateNeverJoins violated with the late input
+# narrowed to it.
+join_goal() {
+  local kind="$1"
+  local name="join-${kind}"
+  local goal_cfg="${work_dir}/${name}.cfg"
+  kinds_cfg "${goal_cfg}" "${kind}"
   printf 'INVARIANT\n  AuditLateNeverJoins\n' >> "${goal_cfg}"
   run_tlc "${name}" "${goal_cfg}"
   if ! grep -q "AuditLateNeverJoins is violated" "${work_dir}/${name}.log"; then
@@ -242,48 +372,146 @@ for kind in "${content_kinds[@]}"; do
     echo "error: durable in-turn steer audit: a late ${kind} steer never joins within bound ${max_steps}" >&2
     exit 1
   fi
-done
+}
+# usage: safety_run <name> <kind>...; the safety run with the late input
+# admitted as each of the given kinds.
+safety_run() {
+  local name="$1"
+  shift
+  local cfg="${work_dir}/${name}.cfg"
+  kinds_cfg "${cfg}" "$@"
+  run_tlc "${name}" "${cfg}"
+  if [[ "${tlc_status}" != "0" ]] \
+    || ! grep -q "Model checking completed. No error has been found." "${work_dir}/${name}.log"; then
+    cat "${work_dir}/${name}.log" >&2
+    echo "error: durable in-turn steer audit failed in its ${name} run (tlc exit ${tlc_status}, bound ${max_steps})" >&2
+    exit 1
+  fi
+}
+
+if [[ "${DURABLE_STEER_AUDIT_ALL_KINDS:-1}" != "1" ]]; then
+  # By hand: one whole-space run for a Prompt alone where two are made.
+  group_a_kinds=(Prompt)
+  group_b_kinds=()
+fi
+# usage: wants <part>...; whether the part asked for is one of those named.
+wants() {
+  local name
+  for name in "$@"; do
+    if [[ "${part}" == "${name}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if wants all safety safety-a; then
+  safety_run safety-a "${group_a_kinds[@]}"
+  if (( ${#group_b_kinds[@]} == 0 )); then
+    # By hand, a Prompt alone: every kind's join all the same.
+    for kind in "${content_kinds[@]}"; do
+      join_goal "${kind}"
+    done
+  else
+    for kind in "${group_a_kinds[@]}"; do
+      join_goal "${kind}"
+    done
+  fi
+fi
+if wants all safety safety-b && (( ${#group_b_kinds[@]} > 0 )); then
+  safety_run safety-b "${group_b_kinds[@]}"
+  for kind in "${group_b_kinds[@]}"; do
+    join_goal "${kind}"
+  done
+fi
+
 # Run contributor bound. The generated guard caps a run's staged
 # contributors at meerkat_machine_run_contributor_limit (256), which no bounded
 # run reaches, so these runs substitute a small bound for it: under a bound of
 # one the late input must never join and must reach the refused join, and
 # under two it must join once, every run keeping the audited run within the
 # bound in force.
-# capacity_cfg <name> <bound operator> -> ${work_dir}/<name>.cfg
+# usage: capacity_cfg <name> <bound operator> [<kind>...] -> ${work_dir}/<name>.cfg;
+# with kinds, the late input is narrowed to them.
 capacity_cfg() {
   local name="$1" bound="$2"
+  shift 2
   local cfg="${work_dir}/${name}.cfg"
-  cp "${audit_cfg}" "${cfg}"
+  if (( $# > 0 )); then
+    kinds_cfg "${cfg}" "$@"
+  else
+    cp "${audit_cfg}" "${cfg}"
+  fi
   printf 'CONSTANT\n  meerkat_machine_run_contributor_limit <- %s\nINVARIANT\n  AuditRunContributorsWithinBound\n' \
     "${bound}" >> "${cfg}"
 }
+# usage: capacity_one_safety <name> <kind>...; the whole-space run under a
+# contributor bound of one with the late input admitted as each of the given
+# kinds: it never joins, and the run stays within the bound.
+capacity_one_safety() {
+  local name="$1"
+  shift
+  capacity_cfg "${name}" AuditOneContributor "$@"
+  printf 'INVARIANT\n  AuditLateNeverJoins\n' >> "${work_dir}/${name}.cfg"
+  run_tlc "${name}" "${work_dir}/${name}.cfg"
+  if [[ "${tlc_status}" != "0" ]] \
+    || ! grep -q "Model checking completed. No error has been found." "${work_dir}/${name}.log"; then
+    cat "${work_dir}/${name}.log" >&2
+    echo "error: durable in-turn steer audit: under a contributor bound of one the late input joined or the run passed the bound in its ${name} run (tlc exit ${tlc_status}, bound ${max_steps})" >&2
+    exit 1
+  fi
+}
 
-capacity_cfg capacity-one-safety AuditOneContributor
-printf 'INVARIANT\n  AuditLateNeverJoins\n' >> "${work_dir}/capacity-one-safety.cfg"
-run_tlc capacity-one-safety "${work_dir}/capacity-one-safety.cfg"
-if [[ "${tlc_status}" != "0" ]] \
-  || ! grep -q "Model checking completed. No error has been found." "${work_dir}/capacity-one-safety.log"; then
-  cat "${work_dir}/capacity-one-safety.log" >&2
-  echo "error: durable in-turn steer audit: under a contributor bound of one the late input joined or the run passed the bound (tlc exit ${tlc_status}, bound ${max_steps})" >&2
-  exit 1
+if wants all capacity capacity-a; then
+  capacity_one_safety capacity-one-safety-a "${group_a_kinds[@]}"
+
+  capacity_cfg capacity-one-refusal AuditOneContributor
+  printf 'INVARIANT\n  AuditCapacityRefusalNeverReached\n' >> "${work_dir}/capacity-one-refusal.cfg"
+  run_tlc capacity-one-refusal "${work_dir}/capacity-one-refusal.cfg"
+  if ! grep -q "AuditCapacityRefusalNeverReached is violated" "${work_dir}/capacity-one-refusal.log"; then
+    cat "${work_dir}/capacity-one-refusal.log" >&2
+    echo "error: durable in-turn steer audit: under a contributor bound of one the late input never waits for a refused join within bound ${max_steps}" >&2
+    exit 1
+  fi
+
+  capacity_cfg capacity-two-join AuditTwoContributors
+  printf 'INVARIANT\n  AuditLateNeverJoins\n' >> "${work_dir}/capacity-two-join.cfg"
+  run_tlc capacity-two-join "${work_dir}/capacity-two-join.cfg"
+  if ! grep -q "AuditLateNeverJoins is violated" "${work_dir}/capacity-two-join.log"; then
+    cat "${work_dir}/capacity-two-join.log" >&2
+    echo "error: durable in-turn steer audit: under a contributor bound of two the late input never joins within bound ${max_steps}" >&2
+    exit 1
+  fi
+fi
+if wants all capacity capacity-b && (( ${#group_b_kinds[@]} > 0 )); then
+  capacity_one_safety capacity-one-safety-b "${group_b_kinds[@]}"
 fi
 
-capacity_cfg capacity-one-refusal AuditOneContributor
-printf 'INVARIANT\n  AuditCapacityRefusalNeverReached\n' >> "${work_dir}/capacity-one-refusal.cfg"
-run_tlc capacity-one-refusal "${work_dir}/capacity-one-refusal.cfg"
-if ! grep -q "AuditCapacityRefusalNeverReached is violated" "${work_dir}/capacity-one-refusal.log"; then
-  cat "${work_dir}/capacity-one-refusal.log" >&2
-  echo "error: durable in-turn steer audit: under a contributor bound of one the late input never waits for a refused join within bound ${max_steps}" >&2
-  exit 1
+if (( ${#group_b_kinds[@]} == 0 )); then
+  groups="one group of kinds by hand: ${group_a_kinds[*]}"
+else
+  groups="two groups of kinds: ${group_a_kinds[*]}; ${group_b_kinds[*]}"
 fi
-
-capacity_cfg capacity-two-join AuditTwoContributors
-printf 'INVARIANT\n  AuditLateNeverJoins\n' >> "${work_dir}/capacity-two-join.cfg"
-run_tlc capacity-two-join "${work_dir}/capacity-two-join.cfg"
-if ! grep -q "AuditLateNeverJoins is violated" "${work_dir}/capacity-two-join.log"; then
-  cat "${work_dir}/capacity-two-join.log" >&2
-  echo "error: durable in-turn steer audit: under a contributor bound of two the late input never joins within bound ${max_steps}" >&2
-  exit 1
-fi
-
-echo "durable in-turn steer audit passed at model_step_count <= ${max_steps} (safety kinds {${safety_kinds}}; ${#content_kinds[@]} content kinds join; a contributor bound of one refuses the join, two takes it)"
+case "${part}" in
+  all)
+    echo "durable in-turn steer audit passed at model_step_count <= ${max_steps} (${groups}; ${#content_kinds[@]} content kinds join; a contributor bound of one refuses the join, two takes it)"
+    ;;
+  safety)
+    echo "durable in-turn steer audit part safety passed at model_step_count <= ${max_steps} (${groups}; ${#content_kinds[@]} content kinds join)"
+    ;;
+  safety-a)
+    echo "durable in-turn steer audit part safety-a passed at model_step_count <= ${max_steps} (safety kinds: ${group_a_kinds[*]}; each joins)"
+    ;;
+  safety-b)
+    echo "durable in-turn steer audit part safety-b passed at model_step_count <= ${max_steps} (safety kinds: ${group_b_kinds[*]}; each joins)"
+    ;;
+  capacity)
+    echo "durable in-turn steer audit part capacity passed at model_step_count <= ${max_steps} (${groups}; a contributor bound of one refuses the join, two takes it)"
+    ;;
+  capacity-a)
+    echo "durable in-turn steer audit part capacity-a passed at model_step_count <= ${max_steps} (late kinds under a bound of one: ${group_a_kinds[*]}; a contributor bound of one refuses the join, two takes it)"
+    ;;
+  capacity-b)
+    echo "durable in-turn steer audit part capacity-b passed at model_step_count <= ${max_steps} (late kinds under a bound of one: ${group_b_kinds[*]}; a contributor bound of one refuses the join)"
+    ;;
+esac

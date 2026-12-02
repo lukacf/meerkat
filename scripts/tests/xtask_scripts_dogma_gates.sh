@@ -472,6 +472,17 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # AuditAfterNeverJoinsTheNextBoundary) violated, and with --mutants
 # AuditJoinNotBeforeItsBoundary, AuditRecalledNeverJoined and the action
 # property AuditRecallKeepsTheOthers violated, one for each seeded defect.
+# peer_message_supersede_audit.sh requires the success line for its seven
+# safety runs and its three controls, its sixteen witnesses
+# (AuditEarlyNeverSuperseded six times, AuditLateNeverBesideTakenEarly,
+# AuditLateNeverBesideJoinedEarly, AuditLateNeverQueued twice,
+# AuditNeverBothLost, AuditChainNeverAllLost and
+# AuditLateNeverTakenBesideWaitingEarly four times) violated, and with
+# --mutants each of its thirteen seeded defects' invariant or action property
+# violated (AuditPlanOnlyForUnreadTracked, AuditNoPlanForTracked,
+# AuditTakenNeverSuperseded, AuditSupersedeOnlyPlanned,
+# AuditJoinedNeverSuperseded, AuditSupersededOnlyAtAccept,
+# AuditGhostNeverTracked, AuditNothingSuperseded).
 printf '%s\n' \
   '#!/bin/sh' \
   'printf "%s\n" "$JAVA_TOOL_OPTIONS" > "$TLC_JAVA_OPTIONS_CAPTURE"' \
@@ -496,6 +507,21 @@ printf '%s\n' \
   'echo "Error: Invariant AuditCapacityRefusalNeverReached is violated."' \
   'echo "Error: Invariant AuditLateHoldsNoClass is violated."' \
   'echo "Error: Invariant AuditGovernedRecoveredInputHoldsNoClass is violated."' \
+  'echo "Error: Invariant AuditEarlyNeverSuperseded is violated."' \
+  'echo "Error: Invariant AuditLateNeverBesideTakenEarly is violated."' \
+  'echo "Error: Invariant AuditLateNeverBesideJoinedEarly is violated."' \
+  'echo "Error: Invariant AuditLateNeverQueued is violated."' \
+  'echo "Error: Invariant AuditNeverBothLost is violated."' \
+  'echo "Error: Invariant AuditChainNeverAllLost is violated."' \
+  'echo "Error: Invariant AuditLateNeverTakenBesideWaitingEarly is violated."' \
+  'echo "Error: Action property AuditPlanOnlyForUnreadTracked is violated."' \
+  'echo "Error: Invariant AuditNoPlanForTracked is violated."' \
+  'echo "Error: Action property AuditTakenNeverSuperseded is violated."' \
+  'echo "Error: Action property AuditSupersedeOnlyPlanned is violated."' \
+  'echo "Error: Action property AuditJoinedNeverSuperseded is violated."' \
+  'echo "Error: Action property AuditSupersededOnlyAtAccept is violated."' \
+  'echo "Error: Invariant AuditGhostNeverTracked is violated."' \
+  'echo "Error: Invariant AuditNothingSuperseded is violated."' \
   'echo "Error: Invariant AuditNeverReopensAfterFailedRealization is violated."' \
   'echo "Error: Invariant NotGoalDeliveredConfirmed is violated."' \
   'echo "Error: Invariant NotGoalNotDelivered is violated."' \
@@ -1520,7 +1546,7 @@ lane_part_output() {
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-at audits-av"
+audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-at audits-av audits-az audits-ba audits-bb audits-bc audits-bd"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
 all_out="$(lane_part_output)" || failed_parts+=" all"
@@ -1547,7 +1573,8 @@ mv_out="$(lane_part_output --part machine-verify)" || failed_parts+=" machine-ve
 #     lane print one more, for the adaptive witness, which the xtask
 #     stand-in leaves without a run;
 #   - the lane refuses as unknown every name of a shard's form that
-#     audit_shards above lacks (audits-<letter>, audits-a<letter>): a name
+#     audit_shards above lacks (audits-<letter>, audits-a<letter>,
+#     audits-b<letter>): a name
 #     it runs to its end is a shard this list lacks, and a name it neither
 #     refuses nor completes stops the probe with the lane's last line.
 # What the census does not see:
@@ -1577,7 +1604,7 @@ mv_out="$(lane_part_output --part machine-verify)" || failed_parts+=" machine-ve
 shard_form_names() {
   local letter
   for letter in a b c d e f g h i j k l m n o p q r s t u v w x y z; do
-    printf '%s\n' "audits-$letter" "audits-a$letter"
+    printf '%s\n' "audits-$letter" "audits-a$letter" "audits-b$letter"
   done
 }
 # lane_arm_shard_names <lane script>: the audit shards the lane names in the
@@ -1928,7 +1955,8 @@ fi
 # outputs; this block passes that runner over only while that row has run
 # in this script. The created identity, identity entry and member residency
 # runners (split by --part) and the durable in-turn steer runner (its main
-# runs in one shard, its recovery scene in another) have theirs here; a
+# runs in four parts, a shard each, its recovery scene in a fifth shard) have
+# theirs here; a
 # runner the census sees more than once, or with --part, and without a row
 # fails, and so does a row whose runner the shards run once under its
 # reference arguments (the row would compare the runner with itself).
@@ -1949,9 +1977,12 @@ fi
 #     the parts with an independent run of the whole runner;
 #   - the steer runner has no form that runs both of its modes, so its
 #     reference is the two modes this row names, under the bound the lane
-#     gives it. When the shards run exactly those two argument lists the row
-#     compares each output with itself: what it holds is that the shards
-#     run those two modes, each once, under one bound.
+#     gives it: its main runs whole (no --part), and its recovery scene with
+#     the scene's seeded defects. The shards run the main runs as four parts,
+#     so the row compares the parts with an independent run of the whole
+#     main mode, and the scene's output with itself: what it holds for the
+#     scene is that the shards run it once, with its seeded defects, under
+#     the bound of the parts.
 # What the rows do not see:
 #   - a run that prints no line of a form its row reads under the stand-in
 #     tlc: it is in neither side;
@@ -2003,9 +2034,10 @@ part_reference_arguments() {
     printf '%s\n' "$wholes"
   fi
 }
-# The steer runner (usage: <max-steps> [--recovery-scene [--mutants]]): its
-# main runs, and its recovery scene with the scene's seeded defects, under
-# the lane's step bound.
+# The steer runner (usage: <max-steps> [--part safety|safety-a|safety-b|
+# capacity|capacity-a|capacity-b |
+# --recovery-scene [--mutants]]): its main runs whole, and its recovery
+# scene with the scene's seeded defects, under the lane's step bound.
 durable_steer_reference_arguments() {
   local steps
   steps="$(cut -d' ' -f1 | LC_ALL=C sort -u)"
@@ -2114,10 +2146,12 @@ fi
 # The rows refuse what they exist for, each by its own finding with the run
 # it is about: a part dropped (the created identity runner's cycle run, the
 # identity entry runner's legacy-end, the member residency runner's
-# witnesses and, apart, its seeded defects), a mode dropped (the steer
+# witnesses and, apart, its seeded defects, the steer runner's first
+# capacity part and, apart, its second safety part), a mode dropped (the steer
 # runner's recovery scene) or run
 # without its seeded defects, a run repeated through a second part (the
-# held run beside the hosted part that holds it), parts that differ in
+# held run beside the hosted part that holds it, the steer runner's whole
+# main mode beside its four parts), parts that differ in
 # their other arguments, a runner run twice without a row, a row whose
 # runner the shards run once and whole, a row that reads no line of one of
 # its kinds, and the durable decision runner passed over without its row.
@@ -2164,9 +2198,11 @@ split_case() {
     printf '%s\n' "$found" | cut -c1-600 | sed "s/^/    split-case-$name| /"
   fi
 }
-# The steer runner's two runs as the lane records them.
-steer_main_run="$(awk -v runner="$durable_steer_runner" '$1 == runner && NF == 2' "$census_tmp/lane-shard-runs")"
-steer_scene_run="$steer_main_run --recovery-scene --mutants"
+# The steer runner's runs as the lane records them: its recovery scene with
+# the scene's seeded defects, and its main runs as four parts (the lane reads
+# the step bound from the environment, so it is read from the scene's line).
+steer_scene_run="$(awk -v runner="$durable_steer_runner" '$1 == runner && $3 == "--recovery-scene"' "$census_tmp/lane-shard-runs")"
+steer_main_run="$(printf '%s\n' "$steer_scene_run" | cut -d' ' -f1-2)"
 split_case created-identity-part-dropped \
   "$created_identity_runner: runs no shard runs: " "space cycle;" \
   "$created_identity_runner --mutants --part cycle" ""
@@ -2188,6 +2224,15 @@ split_case steer-recovery-scene-dropped \
 split_case steer-recovery-defects-dropped \
   "$durable_steer_runner: runs no shard runs: " "run mutant-recovery_ignores_run;" \
   "$steer_scene_run" "$steer_main_run --recovery-scene"
+split_case steer-part-dropped \
+  "$durable_steer_runner: runs no shard runs: " "run capacity-one-refusal;" \
+  "$steer_main_run --part capacity-a" ""
+split_case steer-safety-part-dropped \
+  "$durable_steer_runner: runs no shard runs: " "run safety-b;" \
+  "$steer_main_run --part safety-b" ""
+split_case steer-main-runs-repeated \
+  "$durable_steer_runner: runs the shards repeat or add: " "run safety-a;" \
+  "" "$steer_main_run"
 split_case parts-differ-in-other-arguments \
   "$member_residency_runner: its parts differ in their other arguments ((none);--mutants;)" "" \
   "$member_residency_runner --mutants --part witnesses" "$member_residency_runner --part witnesses"

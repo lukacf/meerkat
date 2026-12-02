@@ -6532,17 +6532,31 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     [runWorkGraphCommand, holdUnobservedWorkGraphAction, workGraphClaimant, approvalsDecidable],
   );
 
-  // Inline-card affordances: undefined when the caller lacks the manage
-  // grant (or the console is read-only) — the card then renders no buttons.
+  // Inline-card affordances. The buttons need the manage grant (and a
+  // console that is not read-only): without it the card renders none.
   // Reassign needs a typed-in target identity, so only the panel offers it.
+  // Every viewer's card can read an item whole (`onReadItem`): a row that a
+  // write's receipt or a list's short row moved holds no description, labels
+  // or evidence of its revision, and its item is read when a person opens
+  // the row's detail.
   const workGraphCardActions = React.useCallback(
     (cardIdentity: string): WorkGraphCardActions | undefined => {
-      if (!canManageWorkGraph) return undefined;
+      // A read through the card's member's door, folded as a re-read (it is
+      // no action and sets no outcome). It is not made while that member's
+      // mob is listed as not loaded: the row keeps saying that its text was
+      // not read.
+      const onReadItem = ({ itemId }: { itemId: string }) => {
+        if (experience?.workgraph?.available !== true) return;
+        if (consoleTransport.mobAddressing?.heldBack(cardIdentity) === true) return;
+        void rereadWorkGraphCard({ id: itemId }, cardIdentity);
+      };
+      if (!canManageWorkGraph) return { onReadItem };
       const { onAttentionReassign: _panelOnly, ...cardHandlers } =
         makeWorkGraphOperatorHandlers(cardIdentity);
-      return cardHandlers;
+      return { ...cardHandlers, onReadItem };
     },
-    [canManageWorkGraph, makeWorkGraphOperatorHandlers],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [canManageWorkGraph, makeWorkGraphOperatorHandlers, experience?.workgraph?.available],
   );
   // One handler bundle per identity for as long as the factory is stable:
   // MessageRow compares `workGraphActions` by reference, so a fresh bundle

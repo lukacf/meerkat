@@ -897,8 +897,13 @@ impl AppState {
         // confinement mode. Without --context-root the tools are rooted in
         // the instance root and the factory reads its hooks and skills from
         // that root, so its convention sources are the ones declared.
+        // The host's limits on its sessions' shell processes, read once
+        // from the four operational variables. A variable that is set to
+        // something the host cannot take refuses the start.
+        let shell_limits = meerkat::ShellHostLimits::from_host_environment()?;
         factory = factory
             .with_host_confinement(&host_confinement)
+            .with_shell_limits(shell_limits)
             .with_protected_host_inputs(
                 &host_inputs,
                 &meerkat::HostConfinement::realm_documents(&realm_paths.root),
@@ -916,6 +921,8 @@ impl AppState {
 
         // The embedding host's finishing touches (its MCP attempt guards).
         let factory = customize(factory);
+        // The limits in force, as the factory holds them.
+        tracing::info!("{}", factory.shell_limits());
         let skill_runtime = factory.build_skill_runtime(&config).await?;
         let provider_registry = factory.provider_runtime_registry();
         // Each session's live router launches inside the factory's own
@@ -9750,6 +9757,8 @@ mod tests {
 
     mod allowed_origins_tests;
     pub(crate) mod committed_reads_tests;
+    mod config_patch_body_tests;
+    mod config_set_body_tests;
     mod default_context_root_tests;
     mod served_hosts_tests;
     use futures::stream;
@@ -14962,6 +14971,98 @@ auth_profile = "openai_key"
             .await
             .expect("schedule/call should start the host and service due work");
         assert_eq!(occurrence.phase, OccurrencePhase::Misfired);
+    }
+
+    /// `POST /schedule/call` answers a write as released: a call that names
+    /// no `answer` gets the whole schedule, equal to the public wire
+    /// schedule. Asked with `answer: "receipt"` it answers the short
+    /// receipt of the write, whose shared members hold the schedule's
+    /// values.
+    #[tokio::test]
+    async fn schedule_call_answers_the_whole_schedule_unless_it_asks_for_the_receipt() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let whole = |schedule_id: ScheduleId| {
+            let state = state.clone();
+            async move {
+                let stored = state
+                    .schedule_service
+                    .get(&schedule_id)
+                    .await
+                    .expect("stored schedule");
+                serde_json::to_value(meerkat_contracts::wire::Schedule::from(&stored))
+                    .expect("public wire schedule")
+            }
+        };
+
+        let mut args = missing_target_schedule_tool_args();
+        args["trigger"] = json!({
+            "type": "once",
+            "due_at_utc": (Utc::now() + Duration::days(1)).to_rfc3339(),
+        });
+        let Json(created) = schedule_call(
+            State(state.clone()),
+            Json(meerkat_contracts::wire::ScheduleToolCallParams {
+                name: "meerkat_schedule_create".into(),
+                arguments: args,
+            }),
+        )
+        .await
+        .expect("schedule tool create should succeed");
+        let schedule_id = ScheduleId::parse(
+            created["schedule_id"]
+                .as_str()
+                .expect("the created schedule's id"),
+        )
+        .expect("valid schedule id");
+        assert_eq!(
+            created,
+            whole(schedule_id.clone()).await,
+            "a call that names no answer is answered the whole schedule, as released"
+        );
+
+        let Json(paused) = schedule_call(
+            State(state.clone()),
+            Json(meerkat_contracts::wire::ScheduleToolCallParams {
+                name: "meerkat_schedule_pause".into(),
+                arguments: json!({ "schedule_id": schedule_id.to_string(), "answer": "receipt" }),
+            }),
+        )
+        .await
+        .expect("schedule tool pause should succeed");
+        let mut members: Vec<&str> = paused
+            .as_object()
+            .expect("the receipt is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            [
+                "changed",
+                "next_occurrence_ordinal",
+                "phase",
+                "revision",
+                "schedule_id"
+            ],
+            "asked for the receipt, POST /schedule/call answers it: {paused}"
+        );
+        assert_eq!(paused["changed"]["kind"], "paused");
+        let schedule = whole(schedule_id).await;
+        for shared in [
+            "schedule_id",
+            "phase",
+            "revision",
+            "next_occurrence_ordinal",
+        ] {
+            assert_eq!(
+                paused[shared], schedule[shared],
+                "the receipt's {shared} is the schedule's"
+            );
+        }
     }
 
     /// `GET /schedules` is a host contract, not the model's tool reply: it

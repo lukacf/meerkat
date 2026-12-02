@@ -329,6 +329,14 @@ impl WorkGraphService {
     /// [`Self::create_goal`] with the targets the goal's item starts with, in
     /// the same store write as the item and its attention binding. With no
     /// target this is `create_goal`.
+    ///
+    /// A value the host bound to a caller ([`Self::for_caller`]) states who
+    /// made the binding
+    /// ([`crate::WorkGraphStore::insert_goal_with_targets_created_by`]): in
+    /// a store that keeps the attention weighing ledger, a binding that
+    /// pursues its item and was made by another than its target owes its
+    /// first turn at once. With no target the goal is `create_goal`'s,
+    /// which states its creator in the same way.
     pub async fn create_goal_with_targets(
         &self,
         request: GoalCreateRequest,
@@ -393,16 +401,31 @@ impl WorkGraphService {
             now,
             json!({ "attention": attention }),
         );
-        let (item, attention) = self
-            .store
-            .insert_goal_with_targets(
-                item,
-                item_event,
-                attention,
-                attention_event,
-                targets.clone(),
-            )
-            .await?;
+        let (item, attention) = match self.binding_creator(&attention.target).await {
+            Some(creator) => {
+                self.store
+                    .insert_goal_with_targets_created_by(
+                        item,
+                        item_event,
+                        attention,
+                        attention_event,
+                        targets.clone(),
+                        creator,
+                    )
+                    .await?
+            }
+            None => {
+                self.store
+                    .insert_goal_with_targets(
+                        item,
+                        item_event,
+                        attention,
+                        attention_event,
+                        targets.clone(),
+                    )
+                    .await?
+            }
+        };
         Ok(WorkGoalView::new(
             WorkItemView::new(item, targets),
             attention,
@@ -416,6 +439,13 @@ impl WorkGraphService {
     /// and a clear as it refuses every other member, and nothing is written;
     /// an item that became terminal after it was read fails the revision
     /// check inside the same write. With every target kept this is `update`.
+    ///
+    /// A value the host bound to a caller ([`Self::for_caller`]) names that
+    /// caller as the writer of a set or a clear, so the write and what it
+    /// owes the attention weighing ledger are one store write
+    /// ([`crate::WorkGraphStore::update_item_with_targets_cas_written_by`]).
+    /// With every target kept the write is `update`'s, which names its
+    /// writer in the same way.
     pub async fn update_with_targets(
         &self,
         request: UpdateWorkItemRequest,
@@ -446,11 +476,28 @@ impl WorkGraphService {
             }
         }
         let expected_previous_revision = item.revision;
+        let written_by = self
+            .item_write_mark(&item.realm_id, &item.namespace, &item.id, now)
+            .await;
         let (item, event) = WorkGraphMachine::update_item(item, request, now)?;
-        let (item, targets) = self
-            .store
-            .update_item_with_targets_cas(item, expected_previous_revision, event, targets)
-            .await?;
+        let (item, targets) = match written_by {
+            Some(written_by) => {
+                self.store
+                    .update_item_with_targets_cas_written_by(
+                        item,
+                        expected_previous_revision,
+                        event,
+                        targets,
+                        written_by,
+                    )
+                    .await?
+            }
+            None => {
+                self.store
+                    .update_item_with_targets_cas(item, expected_previous_revision, event, targets)
+                    .await?
+            }
+        };
         Ok(WorkItemView::new(item, targets))
     }
 }

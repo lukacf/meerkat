@@ -758,6 +758,10 @@ pub fn detached_job_schema_metadata() -> MachineSchemaMetadata {
                     "NeedsAttention",
                 ],
             ),
+            NamedTypeBinding::string_enum(
+                "DetachedJobCapacityWait",
+                &["NotWaiting", "Session", "Mob", "Realm"],
+            ),
         ],
         vec![],
     )

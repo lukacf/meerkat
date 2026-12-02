@@ -33,7 +33,7 @@
 # method is now defined or no longer in the trait, and on an unused type
 # that production code names.
 
-scan_roots = ["crates"]
+scan_roots = ["crates", "connect"]
 
 [[trait]]
 name = "SessionService"

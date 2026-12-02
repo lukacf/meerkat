@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -16,17 +17,19 @@ use meerkat_core::completion_feed::{
 };
 use meerkat_core::ops_lifecycle::{
     OperationId, OperationKind, OperationLifecycleSnapshot, OperationResult, OperationSpec,
-    OpsLifecycleError, OpsLifecycleRegistry, StarterJobEndApplier, StarterJobEndKind,
+    OperationStatus, OpsLifecycleError, OpsLifecycleRegistry, StarterJobEndApplier,
+    StarterJobEndKind,
 };
 use meerkat_core::types::SessionId;
 use meerkat_core::{BlobId, BlobPayload, BlobStore, ExecutionPlacement};
 use meerkat_jobs::{
-    AttemptClaim, AttemptWriteAuthority, CanonicalArgumentsHash, DetachedJobError,
-    DetachedJobService, DetachedJobStore, ExecutionIntentId, InteractionLineageId, JobFailureCode,
-    JobHealthCondition, JobNotification, JobPhase, JobProgress, JobReceipt, JobResultRef, JobSpec,
-    JobSubmissionKey, JobSubscription, JobSubscriptionId, JobTerminalApplication,
-    JobTerminalResult, RestartClass, RunnerHandleRef, RunnerIdentity, RunnerSpecificationRef,
-    ToolIdentity, WorkerId,
+    AttemptClaim, AttemptClaimReceipt, AttemptWriteAuthority, CanonicalArgumentsHash,
+    CapacityAttemptClaim, DetachedJobError, DetachedJobService, DetachedJobStore,
+    ExecutionIntentId, InteractionLineageId, JobCapacityLimit, JobCapacityRequest,
+    JobCapacityScope, JobCapacityWait, JobFailureCode, JobHealthCondition, JobNotification,
+    JobPhase, JobProgress, JobReceipt, JobResultRef, JobSpec, JobSubmissionKey, JobSubscription,
+    JobSubscriptionId, JobTerminalApplication, JobTerminalResult, RestartClass, RunnerHandleRef,
+    RunnerIdentity, RunnerSpecificationRef, ToolIdentity, WorkerId,
 };
 use meerkat_runtime::RuntimeOpsLifecycleRegistry;
 use serde::{Deserialize, Serialize};
@@ -36,14 +39,18 @@ use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, instrument, warn};
 
-use super::config::{ShellConfig, ShellError};
+use super::config::{
+    ShellCapacityRefusal, ShellCapacityRefusalCause, ShellConfig, ShellError, ShellJobLimits,
+};
 use super::monitor_protocol::{
     MonitorAction, MonitorLineOutcome, MonitorOutputProtocol, MonitorProtocolDecoder,
     MonitorProtocolLimits,
 };
 use super::output::{CapturedStream, OutputCaps, capture_bytes_for_chars, read_stream_head_tail};
 use super::process_lifecycle::{OwnedProcessGroup, join_output_bounded, join_reader_bounded};
-use super::types::{BackgroundJob, JobId, JobStatus, JobSummary, JobSummaryStatus};
+use super::types::{
+    BackgroundJob, JobId, JobQueueFacts, JobQueueScope, JobStatus, JobSummary, JobSummaryStatus,
+};
 
 const MAX_VISIBLE_ORIGIN_JOBS: usize = 10_000;
 const LEASE_SETTLEMENT_MARGIN: Duration = Duration::from_mins(1);
@@ -60,6 +67,125 @@ const SHELL_RESULT_MEDIA_TYPE: &str = "application/vnd.meerkat.shell-result+json
 const SHELL_RUNNER_NAME: &str = "meerkat.shell";
 /// The runner of a script monitor this manager starts.
 const MONITOR_RUNNER_NAME: &str = "meerkat.monitor_script";
+/// The source label of a shell job's operation in the session's registry.
+const JOB_OPERATION_SOURCE: &str = "durable_shell_job";
+/// The runners whose jobs are shell processes under a mob's or realm's limit.
+const SHELL_PROCESS_RUNNERS: [&str; 2] = [SHELL_RUNNER_NAME, MONITOR_RUNNER_NAME];
+
+/// What the limits said about one background shell job.
+enum Admission {
+    /// Every limit had room: the attempt is claimed and the job's operation
+    /// is registered.
+    Admitted {
+        claim: AttemptClaimReceipt,
+        operation_id: OperationId,
+    },
+    /// The limit of this scope had no room; the job is unchanged.
+    Held(Held),
+}
+
+/// The limit that held a job back, as it stood when the job was judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Held {
+    scope: JobCapacityWait,
+    limit: u64,
+    running: u64,
+    /// When a mob's or the realm's limit holds the job: the earliest instant
+    /// at which a counted job's attempt lease runs out, in Unix
+    /// milliseconds. Nothing announces a lease running out, so the queue's
+    /// waiter judges again then.
+    recheck_at_ms: Option<u64>,
+}
+
+fn queue_scope(scope: JobCapacityWait) -> Option<JobQueueScope> {
+    match scope {
+        JobCapacityWait::NotWaiting => None,
+        JobCapacityWait::Session => Some(JobQueueScope::Session),
+        JobCapacityWait::Mob => Some(JobQueueScope::Mob),
+        JobCapacityWait::Realm => Some(JobQueueScope::Realm),
+    }
+}
+
+/// What a background shell job may do when a limit holds it back, as judged
+/// before anything of it was stored.
+struct QueueJudgement {
+    /// Whether a job that a limit holds back waits for a slot.
+    may_wait: bool,
+    /// The session's jobs that already wait, oldest first.
+    waiting: Vec<meerkat_jobs::StoredJob>,
+    /// Where nothing may wait: the job's slot under the session's limit,
+    /// taken before the job was stored.
+    slot: Option<SyncSlotGuard>,
+    /// The call's submission was admitted before: it joins its job.
+    replay: bool,
+}
+
+/// What one pass over a session's waiting jobs left.
+#[derive(Debug, Clone, Copy, Default)]
+struct QueuePass {
+    /// Whether a job of the session still waits.
+    still_waiting: bool,
+    /// When the first job still held is worth judging again without any
+    /// other signal: the earliest lease expiry its limit's store named.
+    recheck_at_ms: Option<u64>,
+}
+
+/// The waiter of one session's queue. Dropping it ends it.
+struct QueueWaiter {
+    task: JoinHandle<()>,
+    /// Set by the waiter's own pass, under the admission lock, when it found
+    /// nothing waiting and is about to end. A job held after that arms a new
+    /// waiter; one held before it was seen by that pass.
+    retired: Arc<AtomicBool>,
+}
+
+impl QueueWaiter {
+    fn serves(&self) -> bool {
+        !self.task.is_finished() && !self.retired.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for QueueWaiter {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A background shell job that a limit on running processes holds back. A
+/// queued job with no recorded scope is not one: it was submitted and never
+/// judged (its call was cut off), and only a replay of that call claims it.
+fn is_waiting_shell_job(job: &meerkat_jobs::StoredJob) -> bool {
+    job.machine_state.lifecycle_phase == JobPhase::Queued
+        && job.machine_state.capacity_wait != JobCapacityWait::NotWaiting
+        && job.spec.runner.name() == SHELL_RUNNER_NAME
+}
+
+/// The part of a member delivery address that names its mob, for the store's
+/// mob limit: every address of that mob begins with it, and it ends with the
+/// separator, so a mob whose id only begins with another's is not counted
+/// with it.
+///
+/// `None` for an origin member id outside the member address namespaces: it
+/// names no mob, and its job is held to no mob limit. An id inside a member
+/// namespace that does not parse names no mob that can be read; it is its
+/// own scope, whole, so a mob limit still holds its jobs and no readable
+/// mob's count includes them.
+fn mob_scope_prefix(member: &meerkat_jobs::OriginMemberId) -> Option<String> {
+    let address = member.as_str();
+    match meerkat_runtime::LogicalRuntimeId::new(address).member_address() {
+        Ok(Some(_)) => {
+            // The canonical spelling ends with `:{identity}:{generation}`,
+            // and a `:` inside a component is escaped.
+            let mut parts = address.rsplitn(3, ':');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(_generation), Some(_identity), Some(mob)) => Some(format!("{mob}:")),
+                _ => Some(address.to_string()),
+            }
+        }
+        Ok(None) => None,
+        Err(_) => Some(address.to_string()),
+    }
+}
 
 #[async_trait]
 pub trait ShellJobDeliveryProjector: Send + Sync {
@@ -75,6 +201,61 @@ pub trait ShellJobDeliveryProjector: Send + Sync {
     /// as success.
     async fn acknowledge_applied(&self, _job_id: &str) -> Result<(), String> {
         Ok(())
+    }
+}
+
+/// The failure code of a waiting shell job whose stored specification could
+/// not be read when its turn came.
+const SPECIFICATION_UNREADABLE: &str = "shell_runner_specification_unreadable";
+
+/// The failure code of a waiting shell job that the host process which held
+/// it left behind: a later process ends it and does not start it.
+const LEFT_WAITING_BY_AN_EARLIER_PROCESS: &str = "shell_job_left_waiting_at_host_restart";
+
+/// What the session is told of such a job's end. It claims no restart: the
+/// process that ends the job knows only that it does not hold it, which is
+/// so after a restart and also where the process that held the job still
+/// lives and no longer serves the session.
+const LEFT_WAITING_TOLD: &str = "the host process that held this shell job in its queue no longer \
+                                 serves this session; the job was not started";
+
+/// The background shell jobs this host process holds waiting for a slot.
+///
+/// A job that waits records what it waits for and nothing of who holds it:
+/// no process and no time. This set is what tells a job this process left
+/// waiting (a session's tools that were rebuilt keep it) from one an earlier
+/// process left, which no waiter of this process serves. It decides only
+/// that; a restart forgets it, so every job that waits in the store then is
+/// one an earlier process left.
+#[derive(Debug, Default)]
+struct WaitingHolds(std::sync::Mutex<std::collections::HashSet<String>>);
+
+impl WaitingHolds {
+    /// The one set of this host process.
+    fn of_this_process() -> Arc<Self> {
+        static THIS_PROCESS: std::sync::OnceLock<Arc<WaitingHolds>> = std::sync::OnceLock::new();
+        Arc::clone(THIS_PROCESS.get_or_init(Arc::default))
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// This process holds `job_id` waiting from now on.
+    fn hold(&self, job_id: &meerkat_jobs::JobId) {
+        self.held().insert(job_id.as_str().to_owned());
+    }
+
+    /// Whether this process holds `job_id` waiting.
+    fn holds(&self, job_id: &meerkat_jobs::JobId) -> bool {
+        self.held().contains(job_id.as_str())
+    }
+
+    /// `job_id` waits no more.
+    fn release(&self, job_id: &meerkat_jobs::JobId) {
+        self.held().remove(job_id.as_str());
     }
 }
 
@@ -165,6 +346,12 @@ pub struct DurableShellJobRuntime {
     blob_store: Arc<dyn BlobStore>,
     delivery_projector: Arc<dyn ShellJobDeliveryProjector>,
     monitor_rerun_admission: Option<Arc<dyn MonitorRerunAdmission>>,
+    /// The bound of the session's queue and the limits of its mob and of
+    /// the realm, which act only through this runtime's store.
+    job_limits: ShellJobLimits,
+    /// The waiting jobs this host process holds: one set for the process,
+    /// which every runtime of it shares.
+    waiting_holds: Arc<WaitingHolds>,
 }
 
 impl std::fmt::Debug for DurableShellJobRuntime {
@@ -177,6 +364,7 @@ impl std::fmt::Debug for DurableShellJobRuntime {
                 "monitor_rerun_admission",
                 &self.monitor_rerun_admission.is_some(),
             )
+            .field("job_limits", &self.job_limits)
             .finish_non_exhaustive()
     }
 }
@@ -213,7 +401,35 @@ impl DurableShellJobRuntime {
             blob_store,
             delivery_projector,
             monitor_rerun_admission: None,
+            job_limits: ShellJobLimits::default(),
+            waiting_holds: WaitingHolds::of_this_process(),
         })
+    }
+
+    /// Stand for another host process: a runtime that holds none of the jobs
+    /// this process left waiting. For the rows on a host restart, which have
+    /// one process to run in.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn in_a_process_of_its_own(mut self) -> Self {
+        self.waiting_holds = Arc::default();
+        self
+    }
+
+    /// Set the limits this runtime holds for the session's background jobs:
+    /// the bound of its queue, and its mob's and the realm's limit on running
+    /// processes, which the job store judges. A runtime that is given none
+    /// holds the defaults: 100 waiting jobs, no mob limit, no realm limit.
+    /// The session's own limit is `ShellConfig::max_concurrent_processes`.
+    #[must_use]
+    pub fn with_job_limits(mut self, limits: ShellJobLimits) -> Self {
+        self.job_limits = limits;
+        self
+    }
+
+    /// The limits this runtime holds for the session's background jobs.
+    pub fn job_limits(&self) -> &ShellJobLimits {
+        &self.job_limits
     }
 
     /// Bind the session's say on running its recorded monitors again.
@@ -369,6 +585,15 @@ pub struct JobManager {
     /// A manager nobody told otherwise runs recorded monitors again.
     monitor_tool_enabled: bool,
     recovery_lock: Mutex<()>,
+    /// One admission of a background shell job at a time for this session:
+    /// a submit and a pass over the session's waiting jobs never interleave,
+    /// so waiting jobs start in the order they were submitted.
+    admission_lock: Mutex<()>,
+    /// This manager's shared handle, bound by the tool that owns it, so the
+    /// waiter of its queue can reach it when a slot may have become free.
+    shared_handle: std::sync::OnceLock<std::sync::Weak<JobManager>>,
+    /// The waiter that is armed only while this manager holds a waiting job.
+    queue_waiter: std::sync::Mutex<Option<QueueWaiter>>,
     /// When a model-call boundary next reads this session's jobs. A pure
     /// cache of what the store said at this manager's last boundary read: it
     /// decides when a boundary READS, never what is true of a job. A restart
@@ -422,6 +647,9 @@ impl JobManager {
             durable: None,
             monitor_tool_enabled: true,
             recovery_lock: Mutex::new(()),
+            admission_lock: Mutex::new(()),
+            shared_handle: std::sync::OnceLock::new(),
+            queue_waiter: std::sync::Mutex::new(None),
             boundary_recovery: std::sync::Mutex::new(BoundaryRecovery::Owed),
             boundary_pass: std::sync::atomic::AtomicBool::new(false),
             serves_an_agent: std::sync::atomic::AtomicBool::new(false),
@@ -518,6 +746,42 @@ impl JobManager {
         self.owner_session_bound && self.ops_registry_bound && self.durable.is_some()
     }
 
+    /// Give this manager its own shared handle. The tool that owns the
+    /// manager binds it once; the waiter of the session's queue holds it
+    /// weakly, so a manager nobody else holds is not kept alive by its queue.
+    ///
+    /// The binding is also what makes a manager the judge of the session's
+    /// queue ([`Self::judges_session_queue`]): it is bound by the session's
+    /// shell tool and by nothing else.
+    pub(crate) fn bind_shared_handle(self: &Arc<Self>) {
+        // A second binding names the same manager; the first stands.
+        let _ = self.shared_handle.set(Arc::downgrade(self));
+    }
+
+    /// Whether this manager is the one the session's `shell` calls go
+    /// through. Only that manager judges the session's queue: it lets a
+    /// background job wait, and it starts the jobs that wait. A manager a
+    /// host builds for another route of the session (its monitors, a cancel)
+    /// may count in a registry of its own and holds none of the session's
+    /// limits, and nobody calls it when a slot is free: it lets nothing wait
+    /// and starts no waiting job.
+    fn judges_session_queue(&self) -> bool {
+        self.shared_handle.get().is_some()
+    }
+
+    /// The bound of the session's queue as this manager holds it: 0 where
+    /// nothing can wait, which is a manager with no durable job runtime, a
+    /// job store that judges no capacity, and a manager that does not judge
+    /// the session's queue.
+    fn queue_bound(&self) -> usize {
+        match &self.durable {
+            Some(durable) if self.judges_session_queue() && durable.job_store.judges_capacity() => {
+                durable.job_limits.max_queued_jobs
+            }
+            _ => 0,
+        }
+    }
+
     /// Whether the origin session may start a monitor at this moment, which
     /// is what running a recorded one again amounts to.
     async fn monitor_rerun_answer(&self, durable: &DurableShellJobRuntime) -> MonitorRerunAnswer {
@@ -582,11 +846,16 @@ impl JobManager {
     /// A new manager owes one read of its session's jobs at its first such
     /// poll. Where one of them has not ended and is not running under a
     /// lease that still stands, the recovery pass runs as a shell job call
-    /// runs it, except that it asks no monitor admission, so it runs no
-    /// recorded monitor again and ends none. After that the next read is
-    /// owed only at the first poll after the earliest lease end among the
-    /// jobs still running, and with none running no poll reads again until
-    /// this manager starts a job.
+    /// runs it, with two exceptions. It asks no monitor admission, so it
+    /// runs no recorded monitor again and ends none. And it starts no job
+    /// that a limit holds back: a waiting job this process holds starts at
+    /// the session's next shell job call and at the queue's own triggers,
+    /// and one an earlier host process left waiting is ended here, told, as
+    /// a shell job call ends it. After
+    /// that the next read is owed only at the first poll after the earliest
+    /// lease end among the jobs still running, and with none running no
+    /// poll reads again until this manager starts a job, a waiting one the
+    /// queue starts included.
     ///
     /// The poll does not wait for a pass another caller is running and does
     /// not fail by a store error: either leaves the read owed at the next
@@ -641,6 +910,36 @@ impl JobManager {
             .boundary_recovery
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = BoundaryRecovery::Owed;
+    }
+
+    /// Whether the next model-call boundary reads this session's jobs. For
+    /// the rows on what owes that read.
+    #[cfg(test)]
+    pub(crate) fn boundary_read_owed(&self) -> bool {
+        *self
+            .boundary_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            == BoundaryRecovery::Owed
+    }
+
+    /// The admission lock, taken at once as a pass of the session's queue
+    /// holds it while it works through its list, or `None` where it is held.
+    /// For the row on what a cancel may do meanwhile.
+    #[cfg(test)]
+    pub(crate) fn admission_as_a_pass_holds_it(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.admission_lock.try_lock().ok()
+    }
+
+    /// Whether this host process holds `job_id` as a job that waits. For the
+    /// same row.
+    #[cfg(test)]
+    pub(crate) fn holds_as_waiting(&self, job_id: &JobId) -> bool {
+        let Some(durable) = self.durable.as_ref() else {
+            return false;
+        };
+        meerkat_jobs::JobId::new(job_id.to_string())
+            .is_ok_and(|domain_id| durable.waiting_holds.holds(&domain_id))
     }
 
     /// One boundary's read, the pass where a job owes it, and when the next
@@ -827,6 +1126,26 @@ impl JobManager {
             self.start_recovered_monitor(durable.clone(), job, runner_spec, monitor)
                 .await?;
         }
+        // The session's shell jobs that a limit holds back start here when a
+        // slot is free: every shell job call of the session runs this pass.
+        // A job an earlier host process left waiting is not started: the
+        // pass ends it, told. A pass that fails leaves the jobs as they are
+        // and does not fail the call. A model-call boundary's pass starts
+        // none (it is there to tell, and its poll runs before the boundary
+        // applies a staged tool filter, as for the recorded monitors above):
+        // it only ends what an earlier process left waiting, which the read
+        // below then delivers like the end of a job the host lost.
+        let queue_pass = if self
+            .boundary_pass
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.end_jobs_an_earlier_process_left_waiting().await
+        } else {
+            self.start_waiting_jobs().await.map(|_still_waiting| ())
+        };
+        if let Err(error) = queue_pass {
+            warn!(%error, "a pass over the session's waiting shell jobs failed");
+        }
         let recovered = durable
             .job_store
             .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
@@ -846,7 +1165,13 @@ impl JobManager {
                         "job delivery recovery failed for {public_job_id}: {error}"
                     ))
                 })?;
-            let operation_id = self.register_operation(&public_job_id)?;
+            // An ended job runs nothing: its operation is registered without
+            // a capacity check, under the admission lock like every
+            // registration.
+            let operation_id = {
+                let _admission = self.admission_lock.lock().await;
+                self.register_operation_within(&public_job_id, None)?
+            };
             if self
                 .ops_registry
                 .snapshot(&operation_id)
@@ -897,21 +1222,110 @@ impl JobManager {
         Ok(path)
     }
 
-    fn operation_admission_limit(&self) -> Option<usize> {
-        match self.config.max_concurrent_processes {
+    /// The session's limit as the registry judges it: the configured
+    /// number plus this session's registered, not started operations of
+    /// waiting jobs, which the registry counts and the limit does not.
+    fn operation_admission_limit(&self) -> Result<Option<usize>, ShellError> {
+        Ok(match self.config.max_concurrent_processes {
             0 => None,
-            limit => Some(limit),
+            limit => Some(limit.saturating_add(self.waiting_operation_count()?)),
+        })
+    }
+
+    /// This session's shell job operations that are registered and not
+    /// started: the operations of its waiting jobs. Read from the
+    /// session's registry, the one record of them, so every manager of
+    /// the session and a registry recovered after a restart give the same
+    /// number. Every registration of a job's operation is made under the
+    /// admission lock, as every judgement is, so a job that starts at once
+    /// is never counted here between its registration and its start.
+    fn waiting_operation_count(&self) -> Result<usize, ShellError> {
+        Ok(self
+            .ops_registry
+            .list_operations()
+            .map_err(shell_ops_error)?
+            .iter()
+            .filter(|operation| {
+                operation.kind == OperationKind::BackgroundToolOp
+                    && operation.source_label == JOB_OPERATION_SOURCE
+                    && operation.status == OperationStatus::Provisioning
+            })
+            .count())
+    }
+
+    /// Register the operation of a job that waits: registered in the
+    /// session's registry, not started, and without a capacity check. It
+    /// exists from the submit on, so whatever is recorded about a job's
+    /// operation is recorded for a waiting job as for a running one, and
+    /// the session reads as holding an operation while its job waits. The
+    /// queue pass starts it under the same id. Registering one that is
+    /// registered changes nothing.
+    fn register_waiting_operation(&self, job_id: &JobId) -> Result<OperationId, ShellError> {
+        let operation_id = operation_id_for_job(job_id);
+        let registered = self
+            .ops_registry
+            .snapshot(&operation_id)
+            .map_err(shell_ops_error)?;
+        match registered {
+            None => {
+                self.ops_registry
+                    .register_operation_with_admission_limit(
+                        self.job_operation_spec(job_id, &operation_id),
+                        None,
+                    )
+                    .map_err(shell_ops_error)?;
+            }
+            // Started or over already: it is not a waiting operation.
+            Some(snapshot) if snapshot.status != OperationStatus::Provisioning => {
+                return Ok(operation_id);
+            }
+            Some(_) => {}
+        }
+        self.canonical_job_ops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(job_id.clone(), operation_id.clone());
+        Ok(operation_id)
+    }
+
+    fn job_operation_spec(&self, job_id: &JobId, operation_id: &OperationId) -> OperationSpec {
+        OperationSpec {
+            id: operation_id.clone(),
+            kind: OperationKind::BackgroundToolOp,
+            owner_session_id: self.owner_bridge_session_id.clone(),
+            display_name: format!("shell background job {job_id}"),
+            source_label: JOB_OPERATION_SOURCE.to_string(),
+            operation_source: None,
+            child_session_id: None,
+            expect_peer_channel: false,
         }
     }
 
     fn register_operation(&self, job_id: &JobId) -> Result<OperationId, ShellError> {
+        self.register_operation_within(job_id, self.operation_admission_limit()?)
+    }
+
+    /// Register the job's operation under `limit` and start it. `None`
+    /// registers it without a capacity check: for a job whose place a
+    /// capacity slot already holds, and for a job that is already over,
+    /// which runs nothing. An operation that was registered while its job
+    /// waited is started here and stops being a waiting operation.
+    fn register_operation_within(
+        &self,
+        job_id: &JobId,
+        limit: Option<usize>,
+    ) -> Result<OperationId, ShellError> {
         let operation_id = operation_id_for_job(job_id);
-        if self
+        if let Some(registered) = self
             .ops_registry
             .snapshot(&operation_id)
             .map_err(shell_ops_error)?
-            .is_some()
         {
+            if registered.status == OperationStatus::Provisioning {
+                self.ops_registry
+                    .provisioning_succeeded(&operation_id)
+                    .map_err(shell_ops_error)?;
+            }
             self.canonical_job_ops
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -920,17 +1334,8 @@ impl JobManager {
         }
         self.ops_registry
             .register_operation_with_admission_limit(
-                OperationSpec {
-                    id: operation_id.clone(),
-                    kind: OperationKind::BackgroundToolOp,
-                    owner_session_id: self.owner_bridge_session_id.clone(),
-                    display_name: format!("shell background job {job_id}"),
-                    source_label: "durable_shell_job".to_string(),
-                    operation_source: None,
-                    child_session_id: None,
-                    expect_peer_channel: false,
-                },
-                self.operation_admission_limit(),
+                self.job_operation_spec(job_id, &operation_id),
+                limit,
             )
             .map_err(shell_ops_error)?;
         self.ops_registry
@@ -1243,6 +1648,39 @@ impl JobManager {
                 RunnerIdentity::new(SHELL_RUNNER_NAME, "v1").map_err(shell_job_error)?,
             )
         };
+        // One admission of a background job at a time for this session, so
+        // waiting jobs keep the order they were submitted in. What a shell
+        // job may do when a limit holds it back is judged here, before
+        // anything of it is stored: a job the queue has no room for, or one
+        // that may not wait, is refused with nothing written.
+        let _admission = self.admission_lock.lock().await;
+        let queue = if monitor.is_none() {
+            Some(
+                self.judge_queue_before_submit(&durable, &submission_key)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        // A monitor never waits. Its place under the session's limit is
+        // taken here, before anything of it is stored, so a monitor over the
+        // limit is refused with nothing written and no failed job. A replay
+        // of an admitted call is judged where it claims.
+        let mut monitor_slot = None;
+        if monitor.is_some()
+            && !matches!(
+                durable
+                    .job_store
+                    .get_by_submission_key(&durable.realm_id, &submission_key)
+                    .await,
+                Ok(Some(_))
+            )
+        {
+            match self.try_capacity_slot()? {
+                Ok(slot) => monitor_slot = Some(slot),
+                Err(held) => return Err(self.capacity_refusal(held, 0)),
+            }
+        }
         // Reviewed entry boundary for a detached call: before its first
         // externally visible write (the durable runner specification
         // artifact), after pure validation only. A refusal persists no
@@ -1312,61 +1750,97 @@ impl JobManager {
                 .map_err(shell_job_error)?;
         }
 
-        let claimed_at_ms = unix_time_ms();
-        let lease_expires_at_ms = attempt_lease_expiry_ms(claimed_at_ms, timeout_secs);
-        let claim = match service
-            .claim_attempt(
-                &receipt.job_id,
-                AttemptClaim::new(
-                    WorkerId::new(format!("{runner_label}-worker:{}", std::process::id()))
-                        .map_err(shell_job_error)?,
-                    claimed_at_ms,
-                    lease_expires_at_ms,
-                    RunnerHandleRef::new(format!("inproc-{runner_label}:{}", receipt.job_id))
-                        .map_err(shell_job_error)?,
-                ),
-            )
-            .await
-        {
-            Ok(claim) => claim,
-            Err(error) if receipt.deduplicated => {
-                let current = service
-                    .get(&receipt.job_id)
-                    .await
-                    .map_err(shell_job_error)?
-                    .ok_or_else(|| shell_io("deduplicated shell job disappeared"))?;
-                if current.phase != JobPhase::Queued {
-                    return Ok(public_job_id);
+        let (claim, operation_id) = match queue {
+            // A background shell job: the limits decide whether it starts now
+            // or waits.
+            Some(queue) => {
+                match self
+                    .admit_submitted_shell_job(&durable, &service, &receipt, timeout_secs, queue)
+                    .await?
+                {
+                    Some(admitted) => admitted,
+                    // The job waits for a slot, or the call joined a job that
+                    // does: its receipt names the job, and nothing started.
+                    None => return Ok(public_job_id),
                 }
-                return Err(shell_job_error(error));
             }
-            Err(error) => return Err(shell_job_error(error)),
-        };
-        let write = AttemptWriteAuthority::from(&claim);
-        let operation_id = match self.register_operation(&public_job_id) {
-            Ok(operation_id) => operation_id,
-            Err(error) => {
-                terminal_fail(
-                    &service,
-                    &receipt.job_id,
-                    write,
-                    "shell_operation_admission_failed",
-                )
-                .await;
-                if let Err(delivery_error) = durable
-                    .delivery_projector
-                    .project_job(public_job_id.as_ref())
+            // A monitor: under the session's limit only, and it never waits.
+            None => {
+                // A replay of a call whose monitor was stored and never
+                // claimed takes its place here. Over the limit it is refused
+                // and the monitor stays queued for a later replay.
+                let slot = match monitor_slot {
+                    Some(slot) => slot,
+                    None => match self.try_capacity_slot()? {
+                        Ok(slot) => slot,
+                        Err(held) => return Err(self.capacity_refusal(held, 0)),
+                    },
+                };
+                let claimed_at_ms = unix_time_ms();
+                let lease_expires_at_ms = attempt_lease_expiry_ms(claimed_at_ms, timeout_secs);
+                let claim = match service
+                    .claim_attempt(
+                        &receipt.job_id,
+                        AttemptClaim::new(
+                            WorkerId::new(format!("{runner_label}-worker:{}", std::process::id()))
+                                .map_err(shell_job_error)?,
+                            claimed_at_ms,
+                            lease_expires_at_ms,
+                            RunnerHandleRef::new(format!(
+                                "inproc-{runner_label}:{}",
+                                receipt.job_id
+                            ))
+                            .map_err(shell_job_error)?,
+                        ),
+                    )
                     .await
                 {
-                    warn!(
-                        job_id = %public_job_id,
-                        %delivery_error,
-                        "shell admission failure delivery remains pending"
-                    );
-                }
-                return Err(error);
+                    Ok(claim) => claim,
+                    Err(error) if receipt.deduplicated => {
+                        let current = service
+                            .get(&receipt.job_id)
+                            .await
+                            .map_err(shell_job_error)?
+                            .ok_or_else(|| shell_io("deduplicated shell job disappeared"))?;
+                        if current.phase != JobPhase::Queued {
+                            return Ok(public_job_id);
+                        }
+                        return Err(shell_job_error(error));
+                    }
+                    Err(error) => return Err(shell_job_error(error)),
+                };
+                let write = AttemptWriteAuthority::from(&claim);
+                // The slot holds the monitor's place, so its operation is
+                // registered without a second check.
+                let operation_id = match self.register_operation_within(&public_job_id, None) {
+                    Ok(operation_id) => operation_id,
+                    Err(error) => {
+                        terminal_fail(
+                            &service,
+                            &receipt.job_id,
+                            write,
+                            "shell_operation_admission_failed",
+                        )
+                        .await;
+                        if let Err(delivery_error) = durable
+                            .delivery_projector
+                            .project_job(public_job_id.as_ref())
+                            .await
+                        {
+                            warn!(
+                                job_id = %public_job_id,
+                                %delivery_error,
+                                "shell admission failure delivery remains pending"
+                            );
+                        }
+                        return Err(error);
+                    }
+                };
+                drop(slot);
+                (claim, operation_id)
             }
         };
+        let write = AttemptWriteAuthority::from(&claim);
 
         // The one start that declares the starter fact: a fresh start of a
         // background shell job (never a monitor) by the session's own tool
@@ -1562,6 +2036,997 @@ impl JobManager {
         Ok(public_job_id)
     }
 
+    /// The limits the durable job runtime holds: the queue's bound and the
+    /// mob's and the realm's limit. A manager with no durable runtime starts
+    /// no background job and reads the defaults.
+    fn job_limits(&self) -> ShellJobLimits {
+        self.durable
+            .as_ref()
+            .map(|durable| durable.job_limits.clone())
+            .unwrap_or_default()
+    }
+
+    /// The limit of `scope` on shell processes that run at once.
+    fn limit_of(&self, scope: JobCapacityWait) -> u64 {
+        let limit = match scope {
+            JobCapacityWait::Session | JobCapacityWait::NotWaiting => {
+                self.config.max_concurrent_processes
+            }
+            JobCapacityWait::Mob => self.job_limits().max_concurrent_processes_per_mob,
+            JobCapacityWait::Realm => self.job_limits().max_concurrent_processes_per_realm,
+        };
+        u64::try_from(limit).unwrap_or(u64::MAX)
+    }
+
+    /// The limits above the session's own, which the job store judges with
+    /// the claim: the mob of the member the host recorded on the job, and the
+    /// realm. A job of no mob member is held to no mob limit.
+    fn shared_capacity(&self, stored: &meerkat_jobs::StoredJob) -> JobCapacityRequest {
+        let mut limits = Vec::new();
+        if self.job_limits().max_concurrent_processes_per_mob > 0
+            && let Some(member) = &stored.spec.origin_member_id
+            && let Some(mob) = mob_scope_prefix(member)
+        {
+            limits.push(JobCapacityLimit::new(
+                JobCapacityScope::OriginMemberPrefix(mob),
+                self.limit_of(JobCapacityWait::Mob),
+            ));
+        }
+        if self.job_limits().max_concurrent_processes_per_realm > 0 {
+            limits.push(JobCapacityLimit::new(
+                JobCapacityScope::Store,
+                self.limit_of(JobCapacityWait::Realm),
+            ));
+        }
+        JobCapacityRequest::new(
+            SHELL_PROCESS_RUNNERS
+                .iter()
+                .map(|runner| (*runner).to_string())
+                .collect(),
+            limits,
+        )
+    }
+
+    /// This session's background shell jobs that a limit holds back, in the
+    /// order they were submitted.
+    async fn own_waiting_jobs(
+        &self,
+        durable: &DurableShellJobRuntime,
+    ) -> Result<Vec<meerkat_jobs::StoredJob>, ShellError> {
+        let mut waiting = durable
+            .job_store
+            .list_for_origin(&durable.realm_id, &durable.origin_session_id, usize::MAX)
+            .await
+            .map_err(shell_job_error)?
+            .into_iter()
+            .filter(is_waiting_shell_job)
+            .collect::<Vec<_>>();
+        // Submission order. A job id is `job_` and a version 7 UUID, and
+        // the UUIDs one process generates are ordered by their creation,
+        // also within a millisecond (the uuid crate's shared context). One
+        // session's submits come from one process, one at a time under the
+        // admission lock.
+        waiting.sort_by(|left, right| left.job_id.as_str().cmp(right.job_id.as_str()));
+        Ok(waiting)
+    }
+
+    /// Why and where `stored` waits among `waiting`, this session's waiting
+    /// jobs. `None` for a job no limit holds back.
+    fn queue_facts_among(
+        &self,
+        waiting: &[meerkat_jobs::StoredJob],
+        stored: &meerkat_jobs::StoredJob,
+    ) -> Option<JobQueueFacts> {
+        let scope = queue_scope(stored.machine_state.capacity_wait)?;
+        let ahead = waiting.iter().position(|job| job.job_id == stored.job_id)?;
+        Some(JobQueueFacts {
+            scope,
+            limit: self.limit_of(stored.machine_state.capacity_wait),
+            position: u64::try_from(ahead).unwrap_or(u64::MAX).saturating_add(1),
+        })
+    }
+
+    /// What a background shell job may do when a limit holds it back, judged
+    /// before anything of it is stored.
+    ///
+    /// Where the job store judges capacity and the queue has a bound, a held
+    /// job waits, unless the session's queue is full: then the call is
+    /// refused. Where nothing may wait (a bound of 0, a store that judges no
+    /// capacity, or a manager that does not judge the session's queue: see
+    /// [`Self::queue_bound`]), the session's limit is judged at once, by
+    /// taking the job's slot now, and a call over it is refused. A store that
+    /// judges no capacity cannot hold a mob's or a realm's limit either, so a
+    /// call under such a limit is refused there. A replay of an admitted call
+    /// is never refused here: it joins its job.
+    async fn judge_queue_before_submit(
+        &self,
+        durable: &DurableShellJobRuntime,
+        submission_key: &JobSubmissionKey,
+    ) -> Result<QueueJudgement, ShellError> {
+        let judges_capacity = durable.job_store.judges_capacity();
+        let queue_bound = self.queue_bound();
+        let admitted_before = matches!(
+            durable
+                .job_store
+                .get_by_submission_key(&durable.realm_id, submission_key)
+                .await,
+            Ok(Some(_))
+        );
+        if admitted_before {
+            return Ok(QueueJudgement {
+                may_wait: queue_bound > 0,
+                waiting: Vec::new(),
+                slot: None,
+                replay: true,
+            });
+        }
+        if !judges_capacity
+            && (self.job_limits().max_concurrent_processes_per_mob > 0
+                || self.job_limits().max_concurrent_processes_per_realm > 0)
+        {
+            return Err(self.store_judges_no_limit_refusal());
+        }
+        let may_wait = queue_bound > 0;
+        if !may_wait {
+            return match self.try_capacity_slot()? {
+                Ok(slot) => Ok(QueueJudgement {
+                    may_wait,
+                    waiting: Vec::new(),
+                    slot: Some(slot),
+                    replay: false,
+                }),
+                Err(held) => Err(self.capacity_refusal(held, 0)),
+            };
+        }
+        let waiting = self.own_waiting_jobs(durable).await?;
+        if let Some(head) = waiting.first()
+            && waiting.len() >= queue_bound
+        {
+            let scope = head.machine_state.capacity_wait;
+            let limit = self.limit_of(scope);
+            return Err(self.capacity_refusal(
+                Held {
+                    scope,
+                    limit,
+                    running: limit,
+                    recheck_at_ms: None,
+                },
+                waiting.len(),
+            ));
+        }
+        Ok(QueueJudgement {
+            may_wait,
+            waiting,
+            slot: None,
+            replay: false,
+        })
+    }
+
+    /// Judge the limits for one stored, queued shell job and, where every
+    /// one has room, claim its attempt and register its operation.
+    ///
+    /// The session's own limit is judged first, as a capacity slot in the
+    /// session's machine; then the job store judges the mob's and the realm's
+    /// limit together with the claim, as one atomic step. A limit without
+    /// room gives the slot back and leaves the job queued, so the store never
+    /// admits a claim the session then refuses, and no job ends for want of
+    /// capacity. The job's operation is registered without a second check:
+    /// the slot holds its place until it is.
+    async fn admit(
+        &self,
+        durable: &DurableShellJobRuntime,
+        service: &DetachedJobService,
+        stored: &meerkat_jobs::StoredJob,
+        timeout_secs: u64,
+        slot: Option<SyncSlotGuard>,
+    ) -> Result<Admission, ShellError> {
+        let public_job_id = JobId::from_string(stored.job_id.as_str());
+        let slot = match slot {
+            Some(slot) => slot,
+            None => match self.try_capacity_slot()? {
+                Ok(slot) => slot,
+                Err(held) => return Ok(Admission::Held(held)),
+            },
+        };
+        let claimed_at_ms = unix_time_ms();
+        let claim = AttemptClaim::new(
+            WorkerId::new(format!("shell-worker:{}", std::process::id()))
+                .map_err(shell_job_error)?,
+            claimed_at_ms,
+            attempt_lease_expiry_ms(claimed_at_ms, timeout_secs),
+            RunnerHandleRef::new(format!("inproc-shell:{}", stored.job_id))
+                .map_err(shell_job_error)?,
+        );
+        let capacity = self.shared_capacity(stored);
+        let receipt = if capacity.limits.is_empty() {
+            service
+                .claim_attempt(&stored.job_id, claim)
+                .await
+                .map_err(shell_job_error)?
+        } else {
+            match service
+                .claim_attempt_within_capacity(&stored.job_id, claim, &capacity)
+                .await
+                .map_err(shell_job_error)?
+            {
+                CapacityAttemptClaim::Claimed(receipt) => receipt,
+                CapacityAttemptClaim::Held {
+                    scope,
+                    limit,
+                    running,
+                    next_lease_expiry_ms,
+                } => {
+                    // The slot is dropped here: the session's place is given
+                    // back.
+                    return Ok(Admission::Held(Held {
+                        scope: match scope {
+                            JobCapacityScope::Store => JobCapacityWait::Realm,
+                            _ => JobCapacityWait::Mob,
+                        },
+                        limit,
+                        running,
+                        recheck_at_ms: next_lease_expiry_ms,
+                    }));
+                }
+                _ => {
+                    return Err(shell_io(
+                        "the job store answered a capacity claim in a form this shell does \
+                         not know",
+                    ));
+                }
+            }
+        };
+        let operation_id = match self.register_operation_within(&public_job_id, None) {
+            Ok(operation_id) => operation_id,
+            Err(error) => {
+                terminal_fail(
+                    service,
+                    &stored.job_id,
+                    AttemptWriteAuthority::from(&receipt),
+                    "shell_operation_admission_failed",
+                )
+                .await;
+                if let Err(delivery_error) = durable
+                    .delivery_projector
+                    .project_job(public_job_id.as_ref())
+                    .await
+                {
+                    warn!(
+                        job_id = %public_job_id,
+                        %delivery_error,
+                        "shell admission failure delivery remains pending"
+                    );
+                }
+                return Err(error);
+            }
+        };
+        drop(slot);
+        Ok(Admission::Admitted {
+            claim: receipt,
+            operation_id,
+        })
+    }
+
+    /// Admit a background shell job that was just submitted, or leave it
+    /// waiting. `Some` is the claim and the operation of a job that starts
+    /// now; `None` means the job waits for a slot (or the call joined a job
+    /// that already does), and nothing started.
+    async fn admit_submitted_shell_job(
+        &self,
+        durable: &DurableShellJobRuntime,
+        service: &DetachedJobService,
+        receipt: &JobReceipt,
+        timeout_secs: u64,
+        queue: QueueJudgement,
+    ) -> Result<Option<(AttemptClaimReceipt, OperationId)>, ShellError> {
+        let stored = durable
+            .job_store
+            .get(&receipt.job_id)
+            .await
+            .map_err(shell_job_error)?
+            .ok_or_else(|| shell_io("submitted shell job disappeared"))?;
+        if stored.machine_state.lifecycle_phase != JobPhase::Queued {
+            // A replay of a call whose job has been claimed joins it.
+            return Ok(None);
+        }
+        if stored.machine_state.capacity_wait != JobCapacityWait::NotWaiting {
+            // A replay of a call whose job waits joins it where it stands.
+            // Only the manager that judges the session's queue holds the
+            // job's operation and a waiter for it.
+            if self.judges_session_queue() {
+                self.register_waiting_operation(&JobId::from_string(receipt.job_id.as_str()))?;
+                self.arm_queue_waiter(durable);
+            }
+            return Ok(None);
+        }
+        let waiting = if queue.replay && queue.may_wait {
+            self.own_waiting_jobs(durable).await?
+        } else {
+            queue.waiting
+        };
+        let admission = match waiting.first() {
+            // Jobs of this session already wait: this one waits behind them,
+            // for what the first of them waits for.
+            Some(head) if queue.may_wait => {
+                let scope = head.machine_state.capacity_wait;
+                let limit = self.limit_of(scope);
+                Admission::Held(Held {
+                    scope,
+                    limit,
+                    running: limit,
+                    recheck_at_ms: None,
+                })
+            }
+            _ => match self
+                .admit(durable, service, &stored, timeout_secs, queue.slot)
+                .await
+            {
+                Ok(admission) => admission,
+                Err(error) if receipt.deduplicated => {
+                    let current = service
+                        .get(&receipt.job_id)
+                        .await
+                        .map_err(shell_job_error)?
+                        .ok_or_else(|| shell_io("deduplicated shell job disappeared"))?;
+                    if current.phase != JobPhase::Queued {
+                        return Ok(None);
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        match admission {
+            Admission::Admitted {
+                claim,
+                operation_id,
+            } => Ok(Some((claim, operation_id))),
+            Admission::Held(held) if queue.may_wait => {
+                // This process holds the job from before its record says
+                // that it waits, so no pass of this process takes it for one
+                // an earlier process left.
+                durable.waiting_holds.hold(&receipt.job_id);
+                if let Err(error) = service.hold_for_capacity(&receipt.job_id, held.scope).await {
+                    durable.waiting_holds.release(&receipt.job_id);
+                    return Err(shell_job_error(error));
+                }
+                // The job's operation exists from here on, registered and
+                // not started; the queue pass starts it under the same id.
+                self.register_waiting_operation(&JobId::from_string(receipt.job_id.as_str()))?;
+                self.arm_queue_waiter(durable);
+                info!(
+                    job_id = %receipt.job_id,
+                    scope = ?held.scope,
+                    "background shell job waits for a slot"
+                );
+                Ok(None)
+            }
+            Admission::Held(held) => {
+                // Nothing may wait here, and the session's own limit was
+                // judged before the job was stored: a mob's or the realm's
+                // limit holds it, which only the store can judge, with the
+                // member the host recorded at the insert. The stored job
+                // never ran; it is ended as cancelled, its end is delivered
+                // as any job's, and the call is refused.
+                match service.request_cancel(&receipt.job_id).await {
+                    Ok(_) => {
+                        if let Err(delivery_error) = durable
+                            .delivery_projector
+                            .project_job(receipt.job_id.as_str())
+                            .await
+                        {
+                            warn!(
+                                job_id = %receipt.job_id,
+                                %delivery_error,
+                                "the delivery of a refused background shell job's end remains pending"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        // The job is stored and was not ended: the answer
+                        // says that, not that it was cancelled. It is
+                        // queued and was never held, so nothing starts it
+                        // but a replay of this call.
+                        return Err(shell_io(format!(
+                            "a limit on shell processes refused background job {}, and the \
+                             job could not be ended: it stays stored as queued ({error})",
+                            receipt.job_id
+                        )));
+                    }
+                }
+                Err(self.capacity_refusal(held, 0))
+            }
+        }
+    }
+
+    /// Start this session's waiting shell jobs for which a slot is free, in
+    /// the order they were submitted, and say whether any still wait.
+    ///
+    /// The first job a limit still holds back stops the pass: the jobs of
+    /// one session start in order. Called when the session's own shell calls
+    /// run their recovery pass and when a foreground call gives its slot
+    /// back; the queue's waiter runs the same pass.
+    pub(crate) async fn start_waiting_jobs(&self) -> Result<bool, ShellError> {
+        Ok(self.waiting_jobs_pass(None).await?.still_waiting)
+    }
+
+    /// One pass over this session's waiting jobs. `waiter` is the retirement
+    /// mark of the queue's waiter when the waiter itself runs the pass: a
+    /// pass that leaves nothing waiting sets it before it lets go of the
+    /// admission lock, so a job held afterwards arms a new waiter.
+    async fn waiting_jobs_pass(
+        &self,
+        waiter: Option<&AtomicBool>,
+    ) -> Result<QueuePass, ShellError> {
+        let Some(durable) = self.durable.clone() else {
+            return Ok(QueuePass::default());
+        };
+        if !durable.job_store.judges_capacity() || !self.judges_session_queue() {
+            return Ok(QueuePass::default());
+        }
+        let _admission = self.admission_lock.lock().await;
+        let service = durable.service();
+        // A job an earlier host process left waiting is not this process's
+        // to start: it ends here, told, before anything is registered or
+        // started.
+        let mut waiting = Vec::new();
+        for stored in self.own_waiting_jobs(&durable).await? {
+            if durable.waiting_holds.holds(&stored.job_id) {
+                waiting.push(stored);
+            } else {
+                self.end_job_an_earlier_process_left_waiting(&durable, &service, &stored)
+                    .await;
+            }
+        }
+        // Every waiting job has its operation registered, not started: also
+        // one the session's rebuilt tools found waiting in this process.
+        for stored in &waiting {
+            self.register_waiting_operation(&JobId::from_string(stored.job_id.as_str()))?;
+        }
+        let mut still_waiting = waiting.len();
+        let mut recheck_at_ms = None;
+        for stored in waiting {
+            // The session's own slot first: it is judged in memory, and a
+            // session that is full reads nothing more in this pass.
+            let slot = match self.try_capacity_slot()? {
+                Ok(slot) => slot,
+                Err(held) => {
+                    if stored.machine_state.capacity_wait != held.scope {
+                        service
+                            .hold_for_capacity(&stored.job_id, held.scope)
+                            .await
+                            .map_err(shell_job_error)?;
+                    }
+                    break;
+                }
+            };
+            let runner_spec = match load_runner_spec(&durable, &stored).await {
+                Ok(runner_spec) => runner_spec,
+                Err(error) => {
+                    // The job cannot be started from a specification that
+                    // cannot be read. It is not stepped over, which would
+                    // let the jobs behind it overtake a job that still
+                    // waits: it ends, typed, and leaves the queue, and its
+                    // end is delivered and its operation ended here, with
+                    // no shell call.
+                    warn!(
+                        job_id = %stored.job_id,
+                        %error,
+                        "a waiting shell job's specification could not be read; the job ends"
+                    );
+                    let reason =
+                        JobFailureCode::new(SPECIFICATION_UNREADABLE).map_err(shell_job_error)?;
+                    let status = JobStatus::NeedsAttention {
+                        error: reason.to_string(),
+                    };
+                    service
+                        .mark_needs_attention(&stored.job_id, unix_time_ms(), reason)
+                        .await
+                        .map_err(shell_job_error)?;
+                    durable.waiting_holds.release(&stored.job_id);
+                    if let Err(error) = self
+                        .close_unstarted_job(
+                            &durable,
+                            &JobId::from_string(stored.job_id.as_str()),
+                            &status,
+                        )
+                        .await
+                    {
+                        // The job is over in the store: the session's next
+                        // shell job call delivers its end and ends its
+                        // operation, as for any ended job.
+                        warn!(
+                            job_id = %stored.job_id,
+                            %error,
+                            "the end of a waiting shell job that could not be started was not \
+                             delivered in this pass"
+                        );
+                    }
+                    still_waiting = still_waiting.saturating_sub(1);
+                    continue;
+                }
+            };
+            match self
+                .admit(
+                    &durable,
+                    &service,
+                    &stored,
+                    runner_spec.timeout_secs,
+                    Some(slot),
+                )
+                .await?
+            {
+                Admission::Held(held) => {
+                    if stored.machine_state.capacity_wait != held.scope {
+                        service
+                            .hold_for_capacity(&stored.job_id, held.scope)
+                            .await
+                            .map_err(shell_job_error)?;
+                    }
+                    recheck_at_ms = held.recheck_at_ms;
+                    break;
+                }
+                Admission::Admitted {
+                    claim,
+                    operation_id,
+                } => {
+                    still_waiting = still_waiting.saturating_sub(1);
+                    durable.waiting_holds.release(&stored.job_id);
+                    if let Err(error) = self
+                        .start_admitted_shell_job(
+                            durable.clone(),
+                            stored,
+                            runner_spec,
+                            claim,
+                            operation_id,
+                        )
+                        .await
+                    {
+                        // That job ended as failed to start, with its own
+                        // record; the jobs behind it are still judged.
+                        warn!(%error, "a waiting shell job could not be started");
+                    }
+                }
+            }
+        }
+        if still_waiting > 0 {
+            self.arm_queue_waiter(&durable);
+        } else if let Some(retired) = waiter {
+            retired.store(true, Ordering::Release);
+        } else {
+            // Nothing waits any more: the waiter is not kept.
+            drop(
+                self.queue_waiter
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take(),
+            );
+        }
+        Ok(QueuePass {
+            still_waiting: still_waiting > 0,
+            recheck_at_ms,
+        })
+    }
+
+    /// The part of the queue's pass a model-call boundary runs: the jobs of
+    /// this session that an earlier host process left waiting end, told,
+    /// and nothing is registered or started.
+    async fn end_jobs_an_earlier_process_left_waiting(&self) -> Result<(), ShellError> {
+        let Some(durable) = self.durable.clone() else {
+            return Ok(());
+        };
+        if !durable.job_store.judges_capacity() || !self.judges_session_queue() {
+            return Ok(());
+        }
+        let _admission = self.admission_lock.lock().await;
+        let service = durable.service();
+        for stored in self.own_waiting_jobs(&durable).await? {
+            if !durable.waiting_holds.holds(&stored.job_id) {
+                self.end_job_an_earlier_process_left_waiting(&durable, &service, &stored)
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// End a job of this session that an earlier host process left waiting.
+    ///
+    /// A waiting job does not outlive the host process that held it, as a
+    /// running one does not: the process that held its place in the queue
+    /// and its waiter is gone, or lives and no longer serves the session,
+    /// and starting it now would run a command long after the call that
+    /// asked for it. It never ran. It ends as needing
+    /// attention with a code that says why, its end is delivered and its
+    /// operation ended, as for a waiting job that cannot be started. Only
+    /// the manager that judges the session's queue does this, for its own
+    /// session: another host process on the same job store cannot tell a
+    /// job a live process holds from one a dead process left. The caller
+    /// holds the admission lock. A failure leaves the job to the next pass.
+    async fn end_job_an_earlier_process_left_waiting(
+        &self,
+        durable: &DurableShellJobRuntime,
+        service: &DetachedJobService,
+        stored: &meerkat_jobs::StoredJob,
+    ) {
+        let ended = async {
+            let reason =
+                JobFailureCode::new(LEFT_WAITING_BY_AN_EARLIER_PROCESS).map_err(shell_job_error)?;
+            // What the session is told: the notice of the job's end carries
+            // this sentence; the stored job carries the code.
+            let status = JobStatus::NeedsAttention {
+                error: LEFT_WAITING_TOLD.to_string(),
+            };
+            service
+                .mark_needs_attention(&stored.job_id, unix_time_ms(), reason)
+                .await
+                .map_err(shell_job_error)?;
+            self.close_unstarted_job(
+                durable,
+                &JobId::from_string(stored.job_id.as_str()),
+                &status,
+            )
+            .await
+        }
+        .await;
+        match ended {
+            Ok(()) => info!(
+                job_id = %stored.job_id,
+                "a shell job an earlier host process left waiting ended without having run"
+            ),
+            Err(error) => warn!(
+                job_id = %stored.job_id,
+                %error,
+                "a shell job an earlier host process left waiting could not be ended, or its \
+                 end could not be delivered, in this pass; the next pass ends a job that still \
+                 waits, and the session's next read of its jobs delivers an end already written"
+            ),
+        }
+    }
+
+    /// Close a waiting job that ended without having run: deliver its end
+    /// and end the operation it held since its submit, registered and never
+    /// started, as the session's recovery pass does for an ended job. The
+    /// caller holds the admission lock.
+    async fn close_unstarted_job(
+        &self,
+        durable: &DurableShellJobRuntime,
+        job_id: &JobId,
+        status: &JobStatus,
+    ) -> Result<(), ShellError> {
+        durable
+            .delivery_projector
+            .project_job(job_id.as_ref())
+            .await
+            .map_err(|error| shell_io(format!("job delivery failed: {error}")))?;
+        let operation_id = self.register_operation_within(job_id, None)?;
+        // No attempt ran this job, so no attempt observed its end: it is
+        // applied as a recovery pass applies an end it finds in the store.
+        project_legacy_operation(
+            &*self.ops_registry,
+            &operation_id,
+            status,
+            StarterJobEndApplier::RecoveryPass,
+        )
+        .map_err(shell_ops_error)?;
+        durable
+            .delivery_projector
+            .acknowledge_applied(job_id.as_ref())
+            .await
+            .map_err(|error| {
+                shell_io(format!(
+                    "runtime delivery acknowledgement failed for {job_id}: {error}"
+                ))
+            })
+    }
+
+    /// Start the process of a waiting shell job whose attempt is claimed,
+    /// from the specification it was stored with. The call that submitted it
+    /// has returned, so the process is recorded with no call and no run, as
+    /// a recovered monitor's is.
+    async fn start_admitted_shell_job(
+        &self,
+        durable: DurableShellJobRuntime,
+        stored: meerkat_jobs::StoredJob,
+        runner_spec: ShellRunnerSpecification,
+        claim: AttemptClaimReceipt,
+        operation_id: OperationId,
+    ) -> Result<(), ShellError> {
+        let public_job_id = JobId::from_string(stored.job_id.as_str());
+        let service = durable.service();
+        let write = AttemptWriteAuthority::from(&claim);
+        let launch_place = async {
+            let resolved_dir = self
+                .config
+                .validate_working_dir_async(Path::new(&runner_spec.working_dir))
+                .await?;
+            let shell_path = self.resolved_shell_path().await?;
+            Ok::<_, ShellError>((resolved_dir, shell_path))
+        }
+        .await;
+        let (resolved_dir, shell_path) = match launch_place {
+            Ok(place) => place,
+            Err(error) => {
+                self.fail_unstarted_job(
+                    &durable,
+                    &service,
+                    &stored.job_id,
+                    &public_job_id,
+                    AttemptWriteAuthority::from(&claim),
+                    &operation_id,
+                    "shell_spawn_failed",
+                    format!("shell spawn failed: {error}"),
+                )
+                .await;
+                return Err(error);
+            }
+        };
+        let redactions = configured_redactions(&self.config);
+        let environment = super::custody_spawn::environment(&self.config, &resolved_dir);
+        let spawned = super::custody_spawn::spawn_in_custody(
+            &self.custody_binding(),
+            super::custody_spawn::SpawnIdentity {
+                spawner: super::ToolProcessSpawner::BackgroundJob {
+                    job_id: public_job_id.to_string(),
+                },
+                tool_call_id: None,
+                run_id: None,
+            },
+            &self.confinement,
+            super::custody_spawn::ShellLaunch {
+                program: shell_path.as_os_str(),
+                args: &super::custody_spawn::shell_arguments(
+                    &shell_path,
+                    &runner_spec.command,
+                    runner_spec.stdin.is_some(),
+                ),
+                directory: &resolved_dir,
+                environment: &environment,
+                stdin: runner_spec.stdin.as_deref().map(str::as_bytes),
+            },
+            None,
+            OwnedProcessGroup::new,
+        )
+        .await;
+        let super::custody_spawn::SpawnedInCustody {
+            child,
+            process_group,
+            hold: custody,
+            stdin_feed,
+        } = match spawned {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                let confinement_code = confinement_spawn_failure_code(&error);
+                self.fail_unstarted_job(
+                    &durable,
+                    &service,
+                    &stored.job_id,
+                    &public_job_id,
+                    AttemptWriteAuthority::from(&claim),
+                    &operation_id,
+                    confinement_code.unwrap_or("shell_spawn_failed"),
+                    confinement_code
+                        .map_or_else(|| format!("shell spawn failed: {error}"), str::to_owned),
+                )
+                .await;
+                return Err(ShellError::Io(error));
+            }
+        };
+        let started_at_unix = unix_time_secs();
+        self.projections.lock().await.insert(
+            public_job_id.clone(),
+            JobProjection {
+                view: BackgroundJob {
+                    id: public_job_id.clone(),
+                    command: runner_spec.command,
+                    working_dir: Some(resolved_dir.display().to_string()),
+                    placement: Some(runner_spec.placement),
+                    timeout_secs: runner_spec.timeout_secs,
+                    started_at_unix,
+                    status: JobStatus::Running { started_at_unix },
+                },
+            },
+        );
+        let cancel = Arc::new(Notify::new());
+        let task = spawn_attempt_task(AttemptTask {
+            job_id: stored.job_id,
+            public_job_id: public_job_id.clone(),
+            write,
+            timeout_secs: runner_spec.timeout_secs,
+            child,
+            process_group,
+            cancel: cancel.clone(),
+            durable,
+            projections: self.projections.clone(),
+            active_attempts: self.active_attempts.clone(),
+            ops_registry: self.ops_registry.clone(),
+            operation_id,
+            redactions,
+            resume_progress_cursor: 0,
+            output_caps: OutputCaps::from_max_output_chars(self.config.max_output_chars),
+            custody,
+            stdin_feed,
+        });
+        self.active_attempts.lock().await.insert(
+            public_job_id.clone(),
+            ActiveAttempt {
+                cancel,
+                _task: task,
+            },
+        );
+        // A job the queue starts is a job this manager starts: the next
+        // model-call boundary reads the session's jobs again, so that one
+        // its host then loses is found like any other.
+        self.owe_boundary_recovery();
+        info!(job_id = %public_job_id, "waiting shell job started");
+        Ok(())
+    }
+
+    /// End a claimed job whose process could not be started, as the submit
+    /// path ends one: the job fails with `code`, its end is delivered, and
+    /// its operation is failed once the delivery is committed.
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_unstarted_job(
+        &self,
+        durable: &DurableShellJobRuntime,
+        service: &DetachedJobService,
+        job_id: &meerkat_jobs::JobId,
+        public_job_id: &JobId,
+        write: AttemptWriteAuthority,
+        operation_id: &OperationId,
+        code: &'static str,
+        detail: String,
+    ) {
+        terminal_fail(service, job_id, write, code).await;
+        match durable
+            .delivery_projector
+            .project_job(public_job_id.as_ref())
+            .await
+        {
+            Ok(()) => {
+                if let Err(projection_error) =
+                    self.ops_registry.fail_operation(operation_id, detail)
+                {
+                    warn!(
+                        job_id = %public_job_id,
+                        %projection_error,
+                        "runtime delivery committed but spawn-failure feed projection remains pending"
+                    );
+                } else if let Err(ack_error) = durable
+                    .delivery_projector
+                    .acknowledge_applied(public_job_id.as_ref())
+                    .await
+                {
+                    warn!(
+                        job_id = %public_job_id,
+                        %ack_error,
+                        "spawn-failure feed committed but runtime delivery acknowledgement remains pending"
+                    );
+                }
+            }
+            Err(delivery_error) => {
+                warn!(
+                    job_id = %public_job_id,
+                    %delivery_error,
+                    "shell spawn failure delivery remains pending; refusing early completion-feed projection"
+                );
+            }
+        }
+    }
+
+    /// Whether the waiter of this session's queue is armed. It is armed only
+    /// while a job of the session waits: a session with no waiting job holds
+    /// no waiter, no subscription to the job store's signal and no wait on
+    /// its completion feed.
+    pub(crate) fn queue_waiter_armed(&self) -> bool {
+        self.queue_waiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(QueueWaiter::serves)
+    }
+
+    /// Arm the waiter of this session's queue, unless it is armed. Called
+    /// under the admission lock.
+    ///
+    /// The waiter exists only while this manager holds a waiting job. It
+    /// runs one pass over the session's waiting jobs each time a slot may
+    /// have become free in this process: when a job ends (the job store's
+    /// commit signal ticks at every terminal commit, which frees a mob's or
+    /// the realm's slot) and when an operation of this session ends (the
+    /// session's completion feed advances, which frees a slot of the session:
+    /// a shell job's operation ends after its terminal commit, and the
+    /// session's limit counts its other operations too). It ends when no job
+    /// is left waiting. It runs a first pass at once and reads the feed's
+    /// mark before each pass, so an end that falls between a hold and the
+    /// wait is not lost. Where a mob's or the realm's limit holds the first
+    /// job, it also judges again just after the earliest attempt lease the
+    /// store named runs out: a worker that died ends nothing, and its place
+    /// is free once its lease is over. A manager without a shared handle arms
+    /// nothing: its waiting jobs start at the session's next shell call.
+    fn arm_queue_waiter(&self, durable: &DurableShellJobRuntime) {
+        let Some(handle) = self.shared_handle.get().cloned() else {
+            return;
+        };
+        let mut waiter = self
+            .queue_waiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if waiter.as_ref().is_some_and(QueueWaiter::serves) {
+            return;
+        }
+        let job_signal = durable.job_store.outbox_commit_signal();
+        let mut job_ends = job_signal.subscribe();
+        let mut store_changes = job_signal.subscribe_store_changes();
+        let operation_ends = self.ops_registry.completion_feed();
+        let retired = Arc::new(AtomicBool::new(false));
+        let retiring = retired.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let seen = operation_ends.as_ref().map(|feed| feed.watermark());
+                let recheck_at_ms;
+                {
+                    let Some(manager) = handle.upgrade() else {
+                        return;
+                    };
+                    match manager.waiting_jobs_pass(Some(&retiring)).await {
+                        Ok(pass) if pass.still_waiting => recheck_at_ms = pass.recheck_at_ms,
+                        Ok(_) => return,
+                        Err(error) => {
+                            // The jobs still wait; a store that could not be
+                            // read announces nothing when it can be again.
+                            warn!(%error, "a pass over the session's waiting shell jobs failed");
+                            recheck_at_ms = Some(unix_time_ms().saturating_add(1_000));
+                        }
+                    }
+                }
+                // A lease that runs out announces nothing: where the store
+                // named one, the next pass is due just after it.
+                let lease_ran_out = async {
+                    match recheck_at_ms {
+                        Some(at_ms) => {
+                            let wait_ms = at_ms.saturating_sub(unix_time_ms()).saturating_add(1);
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let operation_ended = async {
+                    match (&operation_ends, seen) {
+                        (Some(feed), Some(seen)) => {
+                            feed.wait_for_advance(seen).await;
+                        }
+                        _ => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    changed = job_ends.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    changed = store_changes.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = operation_ended => {}
+                    () = lease_ran_out => {}
+                }
+            }
+        });
+        *waiter = Some(QueueWaiter { task, retired });
+    }
+
+    /// A foreground call ended and gave its slot back: start what waits.
+    pub(crate) async fn foreground_slot_released(&self) {
+        if !self.queue_waiter_armed() {
+            return;
+        }
+        if let Err(error) = self.start_waiting_jobs().await {
+            warn!(%error, "a pass over the session's waiting shell jobs failed");
+        }
+    }
+
     async fn start_recovered_monitor(
         &self,
         durable: DurableShellJobRuntime,
@@ -1600,7 +3065,10 @@ impl JobManager {
             .await
             .map_err(shell_job_error)?;
         let write = AttemptWriteAuthority::from(&claim);
-        let operation_id = self.register_operation(&public_job_id)?;
+        let operation_id = {
+            let _admission = self.admission_lock.lock().await;
+            self.register_operation(&public_job_id)?
+        };
         let redactions = configured_redactions(&self.config);
         let mut environment = super::custody_spawn::environment(&self.config, &resolved_dir);
         environment.insert(
@@ -1730,6 +3198,35 @@ impl JobManager {
         Ok(Some(hydrate_job(durable, stored).await?))
     }
 
+    /// Why and where this session's job `job_id` waits, when a limit on
+    /// running processes holds it back; `None` for a job that does not wait
+    /// and for any id that is not this session's own shell job. Read beside
+    /// [`Self::get_status`]: the job's status then reads queued.
+    pub async fn job_queue(&self, job_id: &JobId) -> Result<Option<JobQueueFacts>, ShellError> {
+        Ok(self
+            .waiting_job_queues()
+            .await?
+            .into_iter()
+            .find_map(|(waiting, facts)| (waiting == *job_id).then_some(facts)))
+    }
+
+    /// This session's waiting jobs with why and where each waits, in the
+    /// order they were submitted. Read beside [`Self::list_jobs`].
+    pub async fn waiting_job_queues(&self) -> Result<Vec<(JobId, JobQueueFacts)>, ShellError> {
+        self.ensure_recovered().await?;
+        let Some(durable) = &self.durable else {
+            return Ok(Vec::new());
+        };
+        let waiting = self.own_waiting_jobs(durable).await?;
+        Ok(waiting
+            .iter()
+            .filter_map(|stored| {
+                self.queue_facts_among(&waiting, stored)
+                    .map(|facts| (JobId::from_string(stored.job_id.as_str()), facts))
+            })
+            .collect())
+    }
+
     pub async fn list_jobs(&self) -> Result<Vec<JobSummary>, ShellError> {
         self.ensure_recovered().await?;
         let local = self.projections.lock().await.clone();
@@ -1815,12 +3312,28 @@ impl JobManager {
             .await
             .map_err(shell_job_error)?;
         if requested.terminal_result == Some(JobTerminalResult::Cancelled) {
+            // It waits no more, if it did. The hold is given up under the
+            // admission lock: a pass lists the waiting jobs under that lock,
+            // so one that listed this job before its cancel was written still
+            // finds it held, and one that comes later does not list it. A
+            // pass can therefore never take a job that was just cancelled
+            // for one an earlier host process left waiting.
+            {
+                let _admission = self.admission_lock.lock().await;
+                durable.waiting_holds.release(&domain_id);
+            }
             durable
                 .delivery_projector
                 .project_job(job_id.as_ref())
                 .await
                 .map_err(|error| shell_io(format!("job delivery failed: {error}")))?;
-            let operation_id = self.register_operation(job_id)?;
+            // The job is over and runs nothing: its operation is registered
+            // without a capacity check, so a job that waited because the
+            // session was full can be cancelled.
+            let operation_id = {
+                let _admission = self.admission_lock.lock().await;
+                self.register_operation_within(job_id, None)?
+            };
             project_legacy_operation(
                 &*self.ops_registry,
                 &operation_id,
@@ -1903,30 +3416,101 @@ impl JobManager {
             .count())
     }
 
-    pub async fn acquire_sync_slot(&self) -> Result<SyncSlotGuard, ShellError> {
+    /// A place under the session's limit on running processes, taken in the
+    /// session's machine. `Ok(Err(held))` when the limit has no room.
+    fn try_capacity_slot(&self) -> Result<Result<SyncSlotGuard, Held>, ShellError> {
         let operation_id = OperationId::new();
-        self.ops_registry
-            .register_operation_with_admission_limit(
-                OperationSpec {
-                    id: operation_id.clone(),
-                    kind: OperationKind::BackgroundToolCapacitySlot,
-                    owner_session_id: self.owner_bridge_session_id.clone(),
-                    display_name: "shell:sync-slot".to_string(),
-                    source_label: "shell_sync_slot".to_string(),
-                    operation_source: None,
-                    child_session_id: None,
-                    expect_peer_channel: false,
-                },
-                self.operation_admission_limit(),
-            )
-            .map_err(shell_ops_error)?;
+        // The registry counts the operations of waiting jobs, which hold
+        // no place: the limit is judged with them added, and what is
+        // reported is the configured limit and what runs.
+        let waiting = self.waiting_operation_count()?;
+        match self.ops_registry.register_operation_with_admission_limit(
+            OperationSpec {
+                id: operation_id.clone(),
+                kind: OperationKind::BackgroundToolCapacitySlot,
+                owner_session_id: self.owner_bridge_session_id.clone(),
+                display_name: "shell:sync-slot".to_string(),
+                source_label: "shell_sync_slot".to_string(),
+                operation_source: None,
+                child_session_id: None,
+                expect_peer_channel: false,
+            },
+            match self.config.max_concurrent_processes {
+                0 => None,
+                limit => Some(limit.saturating_add(waiting)),
+            },
+        ) {
+            Ok(()) => {}
+            Err(OpsLifecycleError::MaxConcurrentExceeded { limit, active }) => {
+                return Ok(Err(Held {
+                    scope: JobCapacityWait::Session,
+                    limit: u64::try_from(limit.saturating_sub(waiting)).unwrap_or(u64::MAX),
+                    running: u64::try_from(active.saturating_sub(waiting)).unwrap_or(u64::MAX),
+                    recheck_at_ms: None,
+                }));
+            }
+            Err(error) => return Err(shell_ops_error(error)),
+        }
         self.ops_registry
             .provisioning_succeeded(&operation_id)
             .map_err(shell_ops_error)?;
-        Ok(SyncSlotGuard {
+        Ok(Ok(SyncSlotGuard {
             ops_registry: self.ops_registry.clone(),
             operation_id,
-        })
+        }))
+    }
+
+    /// The typed refusal of a call that `held` holds back and that cannot
+    /// wait, with the session's `queued` waiting jobs.
+    fn capacity_refusal(&self, held: Held, queued: usize) -> ShellError {
+        let queued = u64::try_from(queued).unwrap_or(u64::MAX);
+        let queue_bound = u64::try_from(self.queue_bound()).unwrap_or(u64::MAX);
+        ShellCapacityRefusal {
+            cause: if queue_bound > 0 && queued >= queue_bound {
+                ShellCapacityRefusalCause::QueueFull
+            } else {
+                ShellCapacityRefusalCause::NoRoom
+            },
+            scope: queue_scope(held.scope).unwrap_or(JobQueueScope::Session),
+            limit: held.limit,
+            running: held.running,
+            queued,
+            queue_bound,
+        }
+        .into_error()
+    }
+
+    /// The typed refusal of a background command on a host whose job store
+    /// judges no capacity while a mob's or the realm's limit is configured:
+    /// that store can hold no job to such a limit.
+    fn store_judges_no_limit_refusal(&self) -> ShellError {
+        let scope = if self.job_limits().max_concurrent_processes_per_mob > 0 {
+            JobCapacityWait::Mob
+        } else {
+            JobCapacityWait::Realm
+        };
+        ShellCapacityRefusal {
+            cause: ShellCapacityRefusalCause::StoreJudgesNoLimit,
+            scope: queue_scope(scope).unwrap_or(JobQueueScope::Realm),
+            limit: self.limit_of(scope),
+            running: 0,
+            queued: 0,
+            queue_bound: 0,
+        }
+        .into_error()
+    }
+
+    /// The slot of a foreground call. A foreground call holds its turn, so it
+    /// never waits: over the session's limit it is refused, typed
+    /// ([`ShellCapacityRefusal`]).
+    pub async fn acquire_sync_slot(&self) -> Result<SyncSlotGuard, ShellError> {
+        // Judged under the queue's lock: the number of waiting operations
+        // the limit is judged with does not move under it.
+        let _admission = self.admission_lock.lock().await;
+        match self.try_capacity_slot()? {
+            Ok(slot) => Ok(slot),
+            Err(held) => Err(self.capacity_refusal(held, 0)),
+        }
     }
 
     /// Test/support projection that does not launch a subprocess.
@@ -1942,7 +3526,10 @@ impl JobManager {
             ));
         }
         let job_id = JobId::new();
-        self.register_operation(&job_id)?;
+        {
+            let _admission = self.admission_lock.lock().await;
+            self.register_operation(&job_id)?;
+        }
         self.projections.lock().await.insert(
             job_id.clone(),
             JobProjection {
@@ -9186,6 +10773,36 @@ mod durable_tests {
                 assert!(ran.exists(), "the host's route started the script");
             }
         }
+    }
+
+    /// The mob a job is counted under is read from the member address the
+    /// host recorded. An id outside the member namespaces names no mob, so
+    /// its job is held to no mob limit; a member address that does not parse
+    /// is a scope of its own.
+    #[test]
+    fn the_mob_scope_of_a_job_is_read_from_a_member_address_only() {
+        let scope = |id: &str| {
+            mob_scope_prefix(&meerkat_jobs::OriginMemberId::new(id).expect("origin member id"))
+        };
+        assert_eq!(
+            scope("rt:mob-member:ops:018f6a3e-0000-7000-8000-000000000001:anna:1").as_deref(),
+            Some("rt:mob-member:ops:018f6a3e-0000-7000-8000-000000000001:"),
+            "every member of the mob's incarnation begins with it"
+        );
+        assert_eq!(
+            scope("rt:member:ops:anna:1").as_deref(),
+            Some("rt:member:ops:")
+        );
+        assert_eq!(
+            scope("host-session-41"),
+            None,
+            "an id that is no member address names no mob"
+        );
+        assert_eq!(
+            scope("rt:mob-member:ops:anna").as_deref(),
+            Some("rt:mob-member:ops:anna"),
+            "a member address that does not parse is its own scope, whole"
+        );
     }
 
     /// The end of a session's shell jobs reads its caller's deadline before

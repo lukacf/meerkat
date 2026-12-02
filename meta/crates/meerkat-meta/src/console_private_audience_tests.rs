@@ -6233,9 +6233,25 @@ async fn a_private_member_schedules_only_into_itself() -> TestResult {
         json!({ "schedule_id": own_id, "name": "the salary review" }),
     )
     .await?;
+    // The update answers a short receipt that names the changed field, not
+    // the schedule: the new name is read from the schedule itself.
+    let renamed: serde_json::Value = serde_json::from_str(&renamed)?;
     assert!(
-        renamed.contains("the salary review"),
+        renamed["changed"]["kind"] == "updated"
+            && renamed["changed"]["fields"] == json!(["name"])
+            && renamed["schedule_id"] == json!(own_id),
         "the private member renames its own schedule: {renamed}"
+    );
+    let renamed_read = schedule_tool_call(
+        &tools,
+        &private,
+        "meerkat_schedule_get",
+        json!({ "schedule_id": own_id }),
+    )
+    .await?;
+    assert!(
+        renamed_read.contains("the salary review"),
+        "the private member's schedule holds its new name: {renamed_read}"
     );
     let shared_id = created_schedule_id(
         &schedule_tool_call(

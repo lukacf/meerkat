@@ -3395,6 +3395,32 @@ mod shell_family_monitor {
     /// plants the lost attempt instead of waiting for a real one.) Answers
     /// the session and the lost job.
     async fn a_lifetime_that_loses_a_running_shell_job(root: &Path) -> (SessionId, meerkat::JobId) {
+        a_lifetime_that_leaves_a_shell_job(root, LeftBehind::Running).await
+    }
+
+    /// The same lifetime, leaving a shell job of the session WAITING for a
+    /// slot when the host stops: a second job with the recorded job's own
+    /// specification that a limit holds back, as the session's queue records
+    /// one. No host process of the next lifetime held it.
+    async fn a_lifetime_that_leaves_a_shell_job_waiting(
+        root: &Path,
+    ) -> (SessionId, meerkat::JobId) {
+        a_lifetime_that_leaves_a_shell_job(root, LeftBehind::Waiting).await
+    }
+
+    /// What a host lifetime leaves of a shell job when it stops.
+    #[derive(Clone, Copy)]
+    enum LeftBehind {
+        /// Running, under a lease that ran out long ago.
+        Running,
+        /// Waiting for a slot of its session.
+        Waiting,
+    }
+
+    async fn a_lifetime_that_leaves_a_shell_job(
+        root: &Path,
+        left: LeftBehind,
+    ) -> (SessionId, meerkat::JobId) {
         let (script, seen) = OneCallScript::new(
             "shell",
             serde_json::json!({ "command": "printf done", "background": true }),
@@ -3440,17 +3466,26 @@ mod shell_family_monitor {
             meerkat::JobSubmissionKey::new(format!("shell:{session_id}:lost-with-the-host"))
                 .expect("submission key");
         let lost = jobs.submit(spec).await.expect("submit the lost job");
-        jobs.claim_attempt(
-            &lost.job_id,
-            meerkat::AttemptClaim::new(
-                meerkat::WorkerId::new("shell-worker:gone").expect("worker"),
-                1,
-                10,
-                meerkat::RunnerHandleRef::new("inproc-shell:gone").expect("handle"),
-            ),
-        )
-        .await
-        .expect("the lost worker's claim");
+        match left {
+            LeftBehind::Running => {
+                jobs.claim_attempt(
+                    &lost.job_id,
+                    meerkat::AttemptClaim::new(
+                        meerkat::WorkerId::new("shell-worker:gone").expect("worker"),
+                        1,
+                        10,
+                        meerkat::RunnerHandleRef::new("inproc-shell:gone").expect("handle"),
+                    ),
+                )
+                .await
+                .expect("the lost worker's claim");
+            }
+            LeftBehind::Waiting => {
+                jobs.hold_for_capacity(&lost.job_id, meerkat_jobs::JobCapacityWait::Session)
+                    .await
+                    .expect("the job waits for a slot of its session");
+            }
+        }
         lifetime.stand_down().await;
         (session_id, lost.job_id)
     }
@@ -3589,6 +3624,98 @@ mod shell_family_monitor {
         );
     }
 
+    /// A shell job was WAITING for a slot when the host stopped. It does not
+    /// outlive the host process that held it: the session's next run, in the
+    /// next host lifetime, calls no shell job tool, and its first model call
+    /// is told that the job ended without having run, once, with one job-end
+    /// event. The job is not started, the end starts no run of its own, and
+    /// a second run is not told again.
+    #[tokio::test]
+    async fn a_run_is_told_once_of_the_job_left_waiting_across_a_restart() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (session_id, waiting) = a_lifetime_that_leaves_a_shell_job_waiting(temp.path()).await;
+
+        let (script, seen) = OneCallScript::new("shell", serde_json::json!({ "command": "true" }));
+        let lifetime = Lifetime::open(temp.path(), true, script).await;
+        let stored = lifetime
+            .service
+            .load_authoritative_session(&session_id)
+            .await
+            .expect("load the stored session")
+            .expect("the session survives the restart");
+        let blocked = lifetime.build_session(stored, Profile::open()).await;
+        let mut events = lifetime
+            .service
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("subscribe to the session's events");
+        lifetime.run_prompt(&session_id, &blocked).await;
+
+        assert_eq!(
+            terminal_of(&lifetime.job_store, &waiting).await,
+            Some(JobTerminalResult::NeedsAttention {
+                reason: meerkat_jobs::JobFailureCode::new("shell_job_left_waiting_at_host_restart")
+                    .expect("code"),
+            }),
+            "the run ended the job the earlier process left waiting; it was not started"
+        );
+        assert_eq!(
+            DetachedJobService::new(lifetime.job_store.clone())
+                .get(&waiting)
+                .await
+                .expect("read job")
+                .expect("job")
+                .attempt_count,
+            0,
+            "no attempt of the job was ever claimed"
+        );
+        assert_eq!(
+            seen.lock().expect("seen").tools.len(),
+            2,
+            "the run made its two model calls"
+        );
+        assert_eq!(
+            notices_of(&seen, &waiting),
+            vec![1, 1],
+            "the run's first model call is told of the job's end, once"
+        );
+        assert_eq!(
+            job_end_events(&mut events, &waiting).await,
+            vec![(
+                meerkat_core::event::BackgroundJobTerminalStatus::Failed,
+                "the host process that held this shell job in its queue no longer serves this \
+                 session; the job was not started"
+                    .to_string(),
+            )],
+            "one job-end event"
+        );
+
+        // The end starts no run of its own.
+        tokio::time::sleep(QUIET).await;
+        assert_eq!(
+            seen.lock().expect("seen").tools.len(),
+            2,
+            "no run starts for the end of the job"
+        );
+
+        // A second run is not told again.
+        let mut events = lifetime
+            .service
+            .subscribe_session_events(&session_id)
+            .await
+            .expect("subscribe to the session's events again");
+        lifetime.run_prompt(&session_id, &blocked).await;
+        assert_eq!(
+            notices_of(&seen, &waiting),
+            vec![1, 1, 1],
+            "the second run made its one model call and is not told again"
+        );
+        assert!(
+            job_end_events(&mut events, &waiting).await.is_empty(),
+            "the second run emits no job-end event for the job"
+        );
+    }
+
     /// The same for a run that is a single model call: that call is told.
     /// (Another session takes the scripted model's one tool call first.)
     #[tokio::test]
@@ -3700,6 +3827,104 @@ mod shell_family_monitor {
             job_end_events(&mut events, &lost).await,
             vec![told_as_lost()],
             "one job-end event"
+        );
+    }
+}
+
+/// The job store a host's producers submit through (the bundle's producer
+/// job store, which records a member's delivery address on a new job) judges
+/// a limit on running jobs as the store beneath it does. The trait's two
+/// capacity methods have defaults that judge nothing, so a wrapping store
+/// that left them out would turn a realm's or a mob's limit off without a
+/// word: this row goes through the wrapper itself.
+#[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+mod producer_store_capacity {
+    use meerkat::{
+        AttemptClaim, CanonicalArgumentsHash, DetachedJobService, ExecutionIntentId,
+        InteractionLineageId, JobSpec, JobSubmissionKey, RestartClass, RunnerHandleRef,
+        RunnerIdentity, SessionId, ToolIdentity, WorkerId,
+    };
+    use meerkat_jobs::{
+        CapacityAttemptClaim, JobCapacityLimit, JobCapacityRequest, JobCapacityScope,
+    };
+
+    fn shell_job(tag: &str) -> JobSpec {
+        JobSpec::new(
+            "default",
+            SessionId::new(),
+            ExecutionIntentId::new(),
+            InteractionLineageId::new(),
+            ToolIdentity::new("shell", "v1").expect("tool"),
+            RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+            RestartClass::NonResumable,
+            CanonicalArgumentsHash::new("sha256:capacity").expect("hash"),
+            JobSubmissionKey::new(format!("capacity-{tag}")).expect("submission key"),
+        )
+    }
+
+    fn claim(tag: &str) -> AttemptClaim {
+        let now = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock after the epoch")
+                .as_millis(),
+        )
+        .expect("milliseconds fit");
+        AttemptClaim::new(
+            WorkerId::new(format!("worker-{tag}")).expect("worker"),
+            now,
+            now + 600_000,
+            RunnerHandleRef::new(format!("handle-{tag}")).expect("handle"),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_producer_job_store_judges_a_limit_as_the_store_beneath_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (_manifest, persistence) = meerkat::open_realm_persistence_in(
+            temp.path(),
+            "default",
+            Some(meerkat_store::RealmBackend::Sqlite),
+            Some(meerkat_store::RealmOrigin::Explicit),
+        )
+        .await
+        .expect("open realm persistence");
+        let producer = persistence.producer_job_store();
+        assert!(
+            producer.judges_capacity(),
+            "the producer store says what the SQLite store beneath it says"
+        );
+
+        let jobs = DetachedJobService::new(producer);
+        let first = jobs.submit(shell_job("first")).await.expect("submit");
+        let second = jobs.submit(shell_job("second")).await.expect("submit");
+        let one_in_the_store = JobCapacityRequest::new(
+            vec!["meerkat.shell".to_string()],
+            vec![JobCapacityLimit::new(JobCapacityScope::Store, 1)],
+        );
+        let claimed = jobs
+            .claim_attempt_within_capacity(&first.job_id, claim("first"), &one_in_the_store)
+            .await
+            .expect("the first claim is judged");
+        assert!(
+            matches!(claimed, CapacityAttemptClaim::Claimed(_)),
+            "the store has room for one: {claimed:?}"
+        );
+        let held = jobs
+            .claim_attempt_within_capacity(&second.job_id, claim("second"), &one_in_the_store)
+            .await
+            .expect("the second claim is judged");
+        assert!(
+            matches!(
+                held,
+                CapacityAttemptClaim::Held {
+                    scope: JobCapacityScope::Store,
+                    limit: 1,
+                    running: 1,
+                    ..
+                }
+            ),
+            "the one place is taken: {held:?}"
         );
     }
 }

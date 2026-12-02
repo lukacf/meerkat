@@ -938,6 +938,10 @@ pub(crate) enum MeerkatMachineCommandResult {
         #[cfg_attr(not(test), allow(dead_code))]
         admission_signal: crate::driver::ephemeral::PostAdmissionSignal,
     },
+    /// The accept command's input stands admitted and a later step of the
+    /// command failed. Only the unflattened ingress dispatch answers it: the
+    /// command door every other caller uses turns it into the error.
+    AcceptAdmittedThenFailed(crate::meerkat_machine::AdmittedThenFailed),
     Unit,
     Bool(bool),
     Spawned(bool),

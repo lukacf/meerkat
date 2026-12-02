@@ -20,7 +20,7 @@ const SCRIPT_OUTPUT: &str = "first line\nsecond 42";
 /// The most text a call can give on `stdin`.
 const STDIN_CAP: usize = 1024 * 1024;
 
-fn sh_config(root: &std::path::Path) -> ShellConfig {
+pub(super) fn sh_config(root: &std::path::Path) -> ShellConfig {
     ShellConfig {
         enabled: true,
         default_timeout_secs: 30,
@@ -32,7 +32,7 @@ fn sh_config(root: &std::path::Path) -> ShellConfig {
     }
 }
 
-fn enabling(names: &[&str]) -> BuiltinToolConfig {
+pub(super) fn enabling(names: &[&str]) -> BuiltinToolConfig {
     let mut config = BuiltinToolConfig::default();
     for name in names {
         config.policy.enable.insert((*name).to_string());
@@ -42,10 +42,10 @@ fn enabling(names: &[&str]) -> BuiltinToolConfig {
 
 /// A project root with the composite as the factory builds it without an
 /// explicit root: the file tools take the shell's.
-struct Project {
+pub(super) struct Project {
     _temp: tempfile::TempDir,
-    root: PathBuf,
-    dispatcher: CompositeDispatcher,
+    pub(super) root: PathBuf,
+    pub(super) dispatcher: CompositeDispatcher,
 }
 
 fn project() -> Project {
@@ -67,7 +67,7 @@ fn project() -> Project {
     }
 }
 
-struct NoProjection;
+pub(super) struct NoProjection;
 
 #[async_trait]
 impl ShellJobDeliveryProjector for NoProjection {
@@ -77,7 +77,7 @@ impl ShellJobDeliveryProjector for NoProjection {
 }
 
 /// The same composite over a durable job runtime, so `background` is served.
-fn project_with_background_jobs(configure: impl FnOnce(&mut ShellConfig)) -> Project {
+pub(super) fn project_with_background_jobs(configure: impl FnOnce(&mut ShellConfig)) -> Project {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("work");
     std::fs::create_dir_all(&root).unwrap();
@@ -117,7 +117,7 @@ fn project_with_background_jobs(configure: impl FnOnce(&mut ShellConfig)) -> Pro
 
 /// One call through the dispatcher under the provider call id `id`; the
 /// text the model gets back, or the refusal.
-async fn try_call_as(
+pub(super) async fn try_call_as(
     dispatcher: &dyn AgentToolDispatcher,
     id: &str,
     name: &str,
@@ -134,7 +134,7 @@ async fn try_call_as(
         .map(|outcome| outcome.result.text_content())
 }
 
-async fn call_as(
+pub(super) async fn call_as(
     dispatcher: &dyn AgentToolDispatcher,
     id: &str,
     name: &str,
@@ -145,7 +145,7 @@ async fn call_as(
         .unwrap_or_else(|error| panic!("{name} was refused: {error}"))
 }
 
-async fn call(dispatcher: &dyn AgentToolDispatcher, name: &str, args: Value) -> String {
+pub(super) async fn call(dispatcher: &dyn AgentToolDispatcher, name: &str, args: Value) -> String {
     call_as(dispatcher, "shell-beside-file-tools", name, args).await
 }
 
@@ -155,13 +155,13 @@ fn patch(body: &str) -> Value {
 
 /// What a command printed, as the model reads it: everything after the
 /// status line of a shell result or of a job's status.
-fn printed(text: &str) -> &str {
+pub(super) fn printed(text: &str) -> &str {
     text.split_once('\n')
         .map_or("", |(_status, printed)| printed)
 }
 
 /// The job a background call's receipt names.
-fn job_of(receipt: &str) -> String {
+pub(super) fn job_of(receipt: &str) -> String {
     let receipt: Value =
         serde_json::from_str(receipt).expect("a background call answers its receipt as JSON");
     receipt["job_id"]
@@ -171,11 +171,15 @@ fn job_of(receipt: &str) -> String {
 }
 
 /// The status text of `job_id` once the job has ended.
-async fn ended(dispatcher: &dyn AgentToolDispatcher, job_id: &str) -> String {
+pub(super) async fn ended(dispatcher: &dyn AgentToolDispatcher, job_id: &str) -> String {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let status = call(dispatcher, "shell_job_status", json!({ "job_id": job_id })).await;
-            if !status.contains(" running (") && !status.ends_with(" queued") {
+            let state = status.lines().next().unwrap_or_default();
+            if !state.contains(" running (")
+                && !state.ends_with(" queued")
+                && !state.contains(" queued: ")
+            {
                 break status;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

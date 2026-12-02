@@ -561,6 +561,10 @@ rkat config patch [<FILE>] [--json <JSON>] [--expected-generation <N>]
 
 The positional argument is always a file path; inline payloads use `--json` (or `--toml` for `set`).
 
+`rkat config set` takes a full config. In JSON (`--json`, or a `.json` file) it is a JSON object: a JSON array is refused. In JSON and in TOML, a top-level key or table that the config does not hold (a misspelled section name, for one) is refused, as is a top-level `config` key (a read envelope or a set request in place of a config). A refused set writes nothing. One limit stands: a section given as a JSON array inside an otherwise valid config (`{"retry": []}`) is still read by position by the config type, an empty one as the section's defaults.
+
+`rkat config patch` takes a JSON merge patch of the config, which is a JSON object. A patch that is not one (it would replace the whole config) and a patch that names a top-level key the config does not hold are refused, and nothing is written. A `null` for such a key is still applied: it removes a stale key from the document. One limit stands: `rkat config patch` reads its JSON into a value in which the last of a repeated member is kept, so a patch that names a member twice is not refused here, and the last one is applied.
+
 `rkat config get` shows `<redacted>` in place of each stored secret value, in every format; the realm's document file holds the values. A document written back with `<redacted>` in a place keeps the value stored there (see [Secret values in config answers](/concepts/configuration#secret-values-in-config-answers)).
 
 Examples:

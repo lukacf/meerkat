@@ -347,6 +347,124 @@ rust_test(
 )
 
 rust_test(
+    name = "config_body_repeated_member_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-contracts",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "config_body_repeated_member",
+    crate_root = "tests/config_body_repeated_member.rs",
+    crate_features = [
+        "schema",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "tests/fixtures/auth_principals_v0_8_49.json",
+        "tests/fixtures/compiled_application_tool_policy_absent_default_deny_v1.json",
+        "tests/fixtures/compiled_application_tool_policy_unknown_field_v1.json",
+        "tests/fixtures/compiled_application_tool_policy_valid_v1.json",
+    ],
+    srcs = [
+        "tests/config_body_repeated_member.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_BIN_NAME": "config_body_repeated_member",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-contracts",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-capabilities:meerkat_capabilities",
+        "//crates/meerkat-contracts:meerkat_contracts",
+        "//crates/meerkat-core:meerkat_core",
+        "//crates/meerkat-schedule:meerkat_schedule",
+        "//crates/meerkat-workgraph:meerkat_workgraph",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-contracts",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "config_patch_body_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-contracts",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "config_patch_body",
+    crate_root = "tests/config_patch_body.rs",
+    crate_features = [
+        "schema",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "tests/fixtures/auth_principals_v0_8_49.json",
+        "tests/fixtures/compiled_application_tool_policy_absent_default_deny_v1.json",
+        "tests/fixtures/compiled_application_tool_policy_unknown_field_v1.json",
+        "tests/fixtures/compiled_application_tool_policy_valid_v1.json",
+    ],
+    srcs = [
+        "tests/config_patch_body.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.19",
+        "CARGO_BIN_NAME": "config_patch_body",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    data = [],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-contracts",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-capabilities:meerkat_capabilities",
+        "//crates/meerkat-contracts:meerkat_contracts",
+        "//crates/meerkat-core:meerkat_core",
+        "//crates/meerkat-schedule:meerkat_schedule",
+        "//crates/meerkat-workgraph:meerkat_workgraph",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-contracts",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "image_generation_wire_test",
     aliases = aliases(
         package_name = "crates/meerkat-contracts",
@@ -943,6 +1061,8 @@ test_suite(
     tests = [
         ":auth_binding_wire_test",
         ":backend_profile_prompt_cache_wire_test",
+        ":config_body_repeated_member_test",
+        ":config_patch_body_test",
         ":image_generation_wire_test",
         ":jobs_wire_test",
         ":live_audio_format_test",

@@ -471,7 +471,8 @@ enum RetirementQuiesce {
     AfterDetach,
 }
 
-/// Wait, in the quiesce that follows a retiring member's ingress detach,
+/// Send what the retiring member's session still owes for ended peer inputs
+/// and wait, in the quiesce that follows the member's ingress detach,
 /// until no answer the session owes for an ended peer input has
 /// its send in flight, for at most the retirement's named bound for it
 /// (`MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT`, a third of a retire's budget) and
@@ -485,13 +486,39 @@ enum RetirementQuiesce {
 /// its own, so the wait has one: when it passes, the retirement goes on, and
 /// a send still in flight then may meet a peer that drops it.
 ///
+/// Before it waits it has the runtime send what is still owed, through the
+/// member's own comms runtime
+/// (`MeerkatMachine::send_owed_peer_end_answers_before_wire_removal`): the
+/// answer for an input a run had taken, which that run's terminal made
+/// owed when the retirement cancelled the run, and the answer for an input
+/// recalled just before the retirement, are sent by the observer of the
+/// input's own end, which may not have got to them yet. The runtime's pass
+/// claims and sends what the observer has not claimed; the observer's own
+/// send is counted like the pass's, so the wait covers whoever claimed. The
+/// pass and the wait share the one bound. The stage hands the pass the
+/// member's comms runtime: the ingress detach ended the session's drain,
+/// and with it the runtime's own hold of the comms runtime it served.
+///
+/// That call of the runtime first ends the session for the records it
+/// holds marked (an input abandoned with its effect in the session's
+/// history while the session lived on), so that their answers are owed and
+/// sent here and not at the runtime's retire, which the archive runs after
+/// the member is gone from its peers' trust. It is therefore made only for
+/// a retirement that ends the session. Its sends run in work the runtime's
+/// cleanup runtime owns, so the bound here drops the wait and never a
+/// claimed send; where that cleanup runtime cannot be started the call does
+/// nothing, the answers stay owed, and the stage only waits.
+///
 /// It is private to the retirement's stages and has one call, in the quiesce
-/// after the detach: the earlier quiesces do not wait (nothing between them
-/// and that one takes the wire away), and the path that ends a session,
+/// after the detach, for a retirement that ends the session: the earlier
+/// quiesces do not wait (nothing between them and that one takes the wire
+/// away), a retirement that keeps the session for the member's next
+/// incarnation returns before it, and the path that ends a session,
 /// which shares the quiesce's cancels, never does.
 #[cfg(feature = "runtime-adapter")]
 async fn wait_for_owed_peer_end_answer_sends_before_trust_removal(
     adapter: Option<&Arc<meerkat_runtime::MeerkatMachine>>,
+    comms: Option<&Arc<dyn CoreCommsRuntime>>,
     session: &SessionId,
     deadline: Instant,
 ) {
@@ -500,10 +527,15 @@ async fn wait_for_owed_peer_end_answer_sends_before_trust_removal(
     };
     let bound = super::super::provisioner::MEMBER_RETIRE_OWED_ANSWER_SEND_WAIT
         .min(deadline.saturating_duration_since(Instant::now()));
-    if tokio::time::timeout(bound, adapter.wait_owed_peer_end_answer_sends(session))
-        .await
-        .is_err()
-    {
+    let sent_and_waited = async {
+        if let Some(comms) = comms {
+            adapter
+                .send_owed_peer_end_answers_before_wire_removal(session, comms)
+                .await;
+        }
+        adapter.wait_owed_peer_end_answer_sends(session).await;
+    };
+    if tokio::time::timeout(bound, sent_and_waited).await.is_err() {
         #[cfg(test)]
         retirement_stage_test_hooks::record_owed_answer_send_wait_at_its_bound(session);
         tracing::warn!(
@@ -5182,16 +5214,17 @@ impl MobActor {
                     // The member's ingress is detached: nothing more is
                     // admitted, and the cancels above ended what the member
                     // accepted between the earlier quiesce and the detach.
-                    // Every cancel of this retirement sent what it made owed
-                    // in work the runtime owns, and the detach is of the
-                    // ingress only: the member's own sends still leave. The
-                    // stages after this one remove the member from its
-                    // peers' trust: wait, for the retirement's named bound,
-                    // until none of those sends is in flight. This is the
-                    // one wait of a drive of a retirement.
+                    // The detach is of the ingress only: the member's own
+                    // sends still leave. The stages after this one remove
+                    // the member from its peers' trust: have the runtime
+                    // send what the session still owes, through the member's
+                    // comms runtime, and wait, both for the retirement's one
+                    // named bound, until none of those sends is in flight.
+                    // This is the one wait of a drive of a retirement.
                     if quiesce == RetirementQuiesce::AfterDetach {
+                        let comms = provisioner.comms_runtime(&member_ref).await;
                         wait_for_owed_peer_end_answer_sends_before_trust_removal(
-                            adapter.as_ref(), session, deadline,
+                            adapter.as_ref(), comms.as_ref(), session, deadline,
                         ).await;
                     }
                 }

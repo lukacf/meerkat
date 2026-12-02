@@ -1570,6 +1570,9 @@ the request carries.
   is a bare number, so a count that was not read is never read as `0`. The
   list is left out of the answer when none of `queued`, `waiting` and
   `running` was read: an absent list is not an empty one.
+- A read that holds a part, or a sender's count, in a state this build does
+  not name is refused whole with an internal error (`-32000`, `data.error`
+  `internal_error`): nothing is answered in its place.
 - `from` is `{"kind": "member", "agent_identity": ...}`,
   `{"kind": "peer", "peer_id": ..., "display_name"?: ...}`,
   `{"kind": "no_peer"}` (a person's message, a flow step, an event or the

@@ -9619,10 +9619,11 @@ async fn a_caller_is_shown_no_agent_whose_record_its_view_refuses() {
 // ---------------------------------------------------------------------------
 // An archive of an agent whose session still owns mobs. A mob an agent
 // creates with its own `mob_create` is owned by the agent's session and ends
-// with that session's archive: at the host's next start it is removed with
-// its store, and an unarchive does not bring it back. So the family refuses
-// the archive of an agent while its session owns such a mob, `owns_mobs`,
-// and writes nothing; the agent destroys its mobs first.
+// with that session's archive: it is removed with its store at its next
+// load, at the latest the next start of the host, and an unarchive does not
+// bring it back. So the family refuses the archive of an agent while its
+// session owns such a mob, `owns_mobs`, and writes nothing; the agent
+// destroys its mobs first.
 // ---------------------------------------------------------------------------
 
 /// The host turn marker of the rows whose agent uses its own mob tools: a
@@ -10378,6 +10379,203 @@ async fn a_refused_archive_leaves_the_agent_managing_its_mob_after_a_turn_and_a_
     let _ = runtime.shutdown().await;
 }
 
+/// A store the host cannot read holds a mob that may be anybody's. While
+/// there is one, no archive is made on a read that left it out, and every
+/// answer says so:
+///
+/// - an agent that owns nothing that was read is refused
+///   `admission_unsettled`, also when it has nothing to do with the mob:
+///   the answer names the mob and why its owner could not be read, so an
+///   operator can act on it. The store here is quarantined as unreadable,
+///   which stays until an operator resolves it: the sentence says so, and
+///   the typed `retryable` is false with it;
+/// - an agent that owns a mob that was read is refused `owns_mobs`, as it
+///   is when every mob was read, with the mobs that were read, and the
+///   answer adds what the list does not cover and that an operator must
+///   resolve it.
+///
+/// The host is given the names, each with its cause. An agent that asks is
+/// told nothing of the mob that could not be read: not that there is one,
+/// not how many, not why, and no mob's id anywhere in its answer. The agent
+/// that owns nothing reads that the request did not pass and that an
+/// operator must act; the agent that owns a mob reads the answer it reads
+/// when every mob was read, which always says that its count may be
+/// incomplete. Nothing is written.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_while_a_mobs_store_cannot_be_read_is_refused_and_says_what_was_not_read() {
+    const BYSTANDER: &str = "bystander-a";
+    const OWNER: &str = "owner-b";
+    let temp = tempfile::tempdir().unwrap();
+    let mob_id = fresh_mob_id();
+    let child = format!("{mob_id}-child");
+    let kept = format!("{mob_id}-kept");
+    let model = OwnToolsModel::default();
+    let store = {
+        let runtime = launch_owning(temp.path(), &mob_id, model.clone()).await;
+        host_creates(&runtime, MAKER, "planner").await;
+        host_creates(&runtime, BYSTANDER, "worker").await;
+        host_creates(&runtime, OWNER, "worker").await;
+        creates_a_mob_with_its_own_tool(&runtime, &model, MAKER, &child).await;
+        let owner_session = seat_of(&runtime, OWNER).await.0;
+        session_owns_a_mob(&runtime, &owner_session, &kept).await;
+        let store = runtime
+            .mob_runtime()
+            .agent_mob_mcp_state()
+            .expect("the agent mob tools' state")
+            .persistent_mob_store_path(&meerkat_mob::MobId::from(child.as_str()))
+            .expect("the mob tools keep their mobs under a persistent root");
+        assert!(store.exists(), "the mob has a store file: {store:?}");
+        let report = runtime.shutdown().await;
+        // The next launch reopens this state directory in this process: the
+        // teardown is read settled, and the launch waits for the custody.
+        custody_wait::teardown_settled(&report);
+        store
+    };
+    custody_wait::predecessor_custody_released(temp.path()).await;
+    // The store is damaged while the gateway is down.
+    for sidecar in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{sidecar}", store.display()));
+    }
+    std::fs::write(&store, b"not a sqlite database").expect("damage the mob's store");
+
+    let runtime = launch_owning(temp.path(), &mob_id, model.clone()).await;
+    // A lookup of the mob meets the damaged store, which is quarantined from
+    // then on (when the start's own sweep has not met it first).
+    let lookup = runtime
+        .mob_runtime()
+        .agent_mob_mcp_state()
+        .expect("the agent mob tools' state")
+        .handle_for(&meerkat_mob::MobId::from(child.as_str()))
+        .await
+        .map(|_| ());
+    assert!(
+        matches!(&lookup, Err(meerkat_mob::MobError::MobQuarantined { .. })),
+        "the damaged store is quarantined: {lookup:?}"
+    );
+
+    let host = ChangeRequester::host("ops");
+    let agent = ChangeRequester::agent_recorded(MAKER);
+    let named = format!("the mob `{child}` (its store is quarantined: store_unreadable)");
+    let not_known = |next: &str| {
+        json!({
+            "kind": "admission_unsettled",
+            "correlation": "owned_mobs",
+            "retryable": false,
+            "detail": format!(
+                "The mobs the agent owns could not all be read or reached, so the agent was \
+                 not archived or removed: nothing was changed. {next}"
+            ),
+        })
+    };
+    let owns = |mobs: Option<&str>, incomplete: &str| {
+        let mut data = json!({
+            "kind": "owns_mobs",
+            "field": "name",
+            "count": 1,
+            "retryable": false,
+            "detail": format!(
+                "The agent still owns mobs it created, and an archive or a removal would \
+                 remove them: have the agent destroy its mobs first, or keep the agent. \
+                 Nothing was changed. {incomplete}"
+            ),
+        });
+        match mobs {
+            Some(mob) => data["mobs"] = json!([mob]),
+            // A caller that is not given the list is told, every time, that
+            // the count may be incomplete.
+            None => data["may_be_incomplete"] = json!(true),
+        }
+        data
+    };
+    let asks = [
+        (
+            BYSTANDER,
+            &host,
+            "host",
+            not_known(&format!(
+                "In the way: {named}. An operator must resolve the stores whose quarantine \
+                 is other than store_unavailable and the stores this build does not read \
+                 before the request can pass: asking it again does not help until then."
+            )),
+        ),
+        (
+            BYSTANDER,
+            &agent,
+            "agent",
+            not_known(
+                "An operator must act before the request can pass: asking it again does not \
+                 help until then.",
+            ),
+        ),
+        (
+            OWNER,
+            &host,
+            "host",
+            owns(
+                Some(&kept),
+                &format!(
+                    "The list does not cover 1 other mob that could not be read or reached: \
+                     {named}. An operator must resolve the stores whose quarantine is other \
+                     than store_unavailable and the stores this build does not read before \
+                     the request can pass."
+                ),
+            ),
+        ),
+        (
+            OWNER,
+            &agent,
+            "agent",
+            owns(
+                None,
+                "The count may be incomplete: this answer does not say whether other mobs \
+                 could not be read or reached.",
+            ),
+        ),
+    ];
+    for (who, requester, as_whom, expected) in asks {
+        let record = family_agent(&runtime, who).await;
+        let seat = seat_of(&runtime, who).await;
+        // What the host reads of the agent's session before the ask: an
+        // agent that took no turn since the restart has no committed
+        // session yet, and its archive would mark it archived.
+        let session = session_observed(&runtime, &seat.0).await;
+        let archive = archive_of(&runtime, who).await;
+        let refused = family_change(
+            &runtime,
+            requester,
+            &format!("archive-{who}-{as_whom}"),
+            archive,
+        )
+        .await;
+        let data = refused_data(&refused);
+        assert_eq!(
+            data, expected,
+            "the archive of {who}, asked by the {as_whom}"
+        );
+        if as_whom == "agent" {
+            let written = data.to_string();
+            assert!(
+                !written.contains(&child) && !written.contains(&kept),
+                "an agent's answer names no mob: {written}"
+            );
+            assert!(
+                !written.contains("quarantine") && !written.contains("store_unreadable"),
+                "an agent's answer holds no cause of a mob that could not be read: {written}"
+            );
+        }
+        assert_eq!(
+            (
+                family_agent(&runtime, who).await,
+                seat_of(&runtime, who).await,
+                session_observed(&runtime, &seat.0).await,
+            ),
+            (record, seat, session),
+            "nothing was written for {who}"
+        );
+    }
+    let _ = runtime.shutdown().await;
+}
+
 /// The wire form of the refusal, on the Console's `meta/identity/archive`
 /// and `meta/identity/plan` (the handlers the stdio gateway serves too):
 /// JSON-RPC error `-32058` whose data is the refusal. An administrator is
@@ -10456,7 +10654,8 @@ actions = ["agent.identity.create", "agent.view", "agent.identity.manage", "agen
         "the sentence names no mob: {detail}"
     );
 
-    // A person who may change the agent: how many, and no list.
+    // A person who may change the agent: how many, no list, and the word
+    // that goes with every count given without its list.
     let answer = archive(ANN, "ann-1").await;
     let mut data = answer["error"]["data"].clone();
     if let Some(data) = data.as_object_mut() {
@@ -10465,7 +10664,8 @@ actions = ["agent.identity.create", "agent.view", "agent.identity.manage", "agen
     assert_eq!(answer["error"]["code"], json!(REFUSED), "{answer:#}");
     assert_eq!(
         data,
-        json!({"kind": "owns_mobs", "count": 1, "field": "name", "retryable": false}),
+        json!({"kind": "owns_mobs", "count": 1, "may_be_incomplete": true, "field": "name",
+               "retryable": false}),
         "{answer:#}"
     );
 
@@ -10936,7 +11136,8 @@ actions = ["agent.identity.create", "agent.view", "agent.identity.manage", "agen
     };
     let listed = json!({"kind": "owns_mobs", "count": 1, "mobs": [child], "field": "name",
                         "retryable": false});
-    let counted = json!({"kind": "owns_mobs", "count": 1, "field": "name", "retryable": false});
+    let counted = json!({"kind": "owns_mobs", "count": 1, "may_be_incomplete": true,
+                         "field": "name", "retryable": false});
     assert_eq!(
         ask(ROOT, "meta/identity/remove", "root-2").await,
         listed,

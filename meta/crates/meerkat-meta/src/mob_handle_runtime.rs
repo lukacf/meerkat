@@ -23977,7 +23977,7 @@ comms = true
     }
 
     /// Both production decorators, alone and stacked as the builder stacks
-    /// them, forward the read of a session's no-action record to the service
+    /// them, forward a session's no-action record read to the service
     /// they wrap. Without the forward the trait default answers that the
     /// read is unavailable, so a record read through a Meta-hosted session
     /// service would fail where the record stands.

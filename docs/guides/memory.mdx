@@ -408,6 +408,23 @@ tools the build keeps (`ToolSurfaceGate::mounted_native_tools`, or
 `memory_handover`: that session is built without it. The tool's name belongs to
 the memory family's vocabulary, so a tool selection names or denies it there.
 
+A tool selection that is a list of names without `memory_handover` leaves the
+tool mounted and hidden: the model is not offered it and is not told that a
+compaction is near, so it writes no handover. Its compactions carry the
+summary, and with it only a handover the session already recorded.
+A list written before the tool existed (a child's or a helper's short list) is
+such a selection until it names the tool: add `memory_handover` to the list to
+give it.
+
+Governed work: a stock governed realm maps neither the write the
+`memory_handover` tool declares nor the read the `memory_search` tool
+declares, and it hides neither tool. A governed session there is offered
+`memory_handover` (and `memory_search` where it has a memory store), a call of
+either is refused (the model gets the refusal as that call's result and the
+turn continues), and the notice that a compaction is near is still given. A
+refused handover call records nothing: such a session's compactions carry the
+summary, and with it only a handover the session already recorded.
+
 ### Parameters
 
 <ParamField path="obligations" type="string[]">

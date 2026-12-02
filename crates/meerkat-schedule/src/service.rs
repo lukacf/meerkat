@@ -503,9 +503,11 @@ impl ScheduleService {
             .contains(&binding.runnable)
     }
 
-    /// Whether the host keeps any runnable as its own: a door that hides
-    /// the host's schedules has nothing to look for over a service that
-    /// keeps none.
+    /// Whether the host keeps any runnable as its own. Every service keeps
+    /// the WorkGraph wait host's carrier from its construction
+    /// ([`Self::new`]) and no kept name is ever given up, so this answers
+    /// `true` on every service: a door that hides the host's schedules
+    /// always has one name to look for.
     pub(crate) fn keeps_host_owned_runnables(&self) -> bool {
         !self
             .host_owned_runnables

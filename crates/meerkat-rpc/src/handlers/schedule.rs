@@ -77,7 +77,9 @@ fn refuse_reserved_host_runnable(
 /// Whether `schedule_id` names a schedule the host keeps as its own
 /// ([`ScheduleService::is_host_owned`]). The occurrence read asks it: of the
 /// host's own schedule a caller reads what it reads of an id that names
-/// nothing. A service that keeps no runnable as the host's own is not read.
+/// nothing. Every schedule service keeps the WorkGraph wait host's carrier
+/// as the host's own from its construction, so the list is never empty and
+/// the schedule is read once.
 async fn names_a_hosts_own_schedule(
     service: &ScheduleService,
     schedule_id: &ScheduleId,

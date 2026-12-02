@@ -4,7 +4,7 @@ description: "Why the gateways bind loopback, how to publish them behind a rever
 icon: "server"
 ---
 
-*Mirrored from Meerkat Meta main at [0a8447061627](https://github.com/lukacf/meerkat/commit/0a8447061627baf29171617a69c2dc294760308f) on 2026-12-02; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [98e5df226ed5](https://github.com/lukacf/meerkat/commit/98e5df226ed55b9a179fc5e0fa1067cbb0fedde6) on 2026-12-02; Meta version 0.9.19 at that commit.*
 
 Both bundled gateways, the console/admin `meta_gateway` and the SDK-facing
 `rpc_gateway`, bind `127.0.0.1` on an ephemeral port unless the launch selects
@@ -574,6 +574,60 @@ source transcript and object in place, and realtime history hydration accepts
 the reference. The side by side
 recipe, provenance rules and the planned unification are documented in the
 meerkat storage operations runbook under "Blob digests in meerkat and Meta".
+
+## Attachments between members of one gateway
+
+A member's `send_message` or `reply_to_peer` call can attach a file of the
+sending agent's blob store by its blob id (see "Attachments" in Meerkat's
+[comms guide](https://docs.rkat.ai/guides/comms)). In a persistent gateway
+(`rpc_gateway --persistent`) a member's comms runtime, and the runtime that
+receives for it, read the blob store of the member's mob. The members of
+the launch mob, and of every mob one of them created, use the gateway's
+launch store, which is also the store the Console's upload door
+(`meta/blob/upload`) writes to for those mobs. A mob the host created
+beside its launch mob keeps its blobs in a store of its own
+(`<state_dir>/hosted-mobs.d/<the mob's segment>/blobs`), and the upload
+door writes there for that mob. A read of such a mob that finds no blob in
+its own store reads the launch store, so what the mob stored there on an
+earlier release is still read. A member can attach an image a person
+uploaded to its mob, and the member that receives the message is shown
+the host's line for it with the blob's id:
+
+```text
+Attachments of the peer message that follows, stated by this host (a name in quotes is the sender's own word):
+[attachment: "report.png", image/png, 48213 bytes, stored as blob sha256:...]
+```
+
+An attachment that names a blob the store does not hold is refused at the
+sender as `attachment_not_readable`, and nothing is sent. Two members of
+one mob ask the same store, so the receiving member's host holds what the
+sender's held, unless the blob was deleted in between; a reference whose
+blob the store no longer holds is shown as `not readable here`, without
+its id. A reference to a blob that only the own store of a mob the host
+created holds is shown the same way to a member of another mob: the
+receiver's store does not hold it, and nothing copies the blob.
+
+To name a reference, the receiving host asks the store whether it holds the
+blob, within a size of nothing. Meta's base64 face of the store
+(`Base64BlobStoreAdapter`) first asks the store for the blob's size
+(`BinaryBlobStore::stored_size`). `ObjectStoreBlobStore` states it from the
+blob's small metadata object and a head request for the bytes object, and
+the face then answers without the blob's bytes. Where the store states no
+size, the face reads the blob once and judges what it read, as it did
+before the size question existed: that is so for a blob in the old one-file
+layout and for a `BinaryBlobStore` of your own that keeps the provided
+`stored_size`, whose body states none. A store that knows its blobs' sizes
+overrides the method, and a store that wraps another forwards it.
+
+The face asks for the size before every bounded read, not only this one. A
+read the bound allows therefore costs an object store backend more than
+before: the metadata object is read and the bytes object asked for by head,
+and then the blob is read, which reads the metadata object again (four
+lookups where there were two). A blob the store states no size for costs
+the lookups of the size question before its one read: the metadata object
+is looked for twice where it was looked for once (a blob the store does not
+hold, a blob in the old layout), and a blob that has a metadata object and
+no bytes object costs four lookups where there were two.
 
 ## See also
 

@@ -41,8 +41,8 @@
 //! it owed all the same. It is work of that member that the member's
 //! session need not hold: the mob's journal holds it, the mob's machine
 //! recovers it at a start and wakes the member for it, and the mob's own
-//! observation counts it. A named member with one is `busy`, and its
-//! session is not asked. A loaded mob says so from the kickoff phase its
+//! observation counts it. A named member with one is `busy`, and the work
+//! of its session is not read. A loaded mob says so from the kickoff phase its
 //! machine publishes for the member, a mob that is not loaded from the
 //! stored row (`StoredRosterMember::kickoff_owed`): one rule, so a member
 //! does not read idle between its mob's load and the kickoff's admission,
@@ -59,8 +59,13 @@
 //!   with a kickoff the machine still holds reads `busy`. It ends with the
 //!   retirement;
 //! - a kickoff at starting whose input already ended reads `busy` until
-//!   the mob records its outcome, which a mob that is not loaded does at
-//!   its next load.
+//!   the mob records its outcome. A start records it only for a member
+//!   that is live in a running mob with no host hold on its runs; a
+//!   stopped mob that is loaded keeps it owed;
+//! - a member whose session no runtime here holds and that is not seated
+//!   waiting (its restore failed, for one): with a kickoff owed the stored
+//!   form says `busy`; the loaded form does not apply the rule to it and
+//!   reads the member as it reads any other.
 //!
 //! Not established by a row: what a start holds of a kickoff row in a
 //! stopped or a completed mob, and the kickoff of a placed member.
@@ -230,6 +235,17 @@ impl MembersStandingView {
 fn kickoff_is_owed(kickoff: Option<&meerkat_mob::MobMemberKickoffSnapshot>) -> bool {
     use meerkat_mob::MobMemberKickoffPhase as Phase;
     kickoff.is_some_and(|kickoff| matches!(kickoff.phase, Phase::Pending | Phase::Starting))
+}
+
+/// Whether a loaded mob's listed member reads `busy` for a kickoff alone,
+/// by three facts: the mob holds a kickoff owed to it (`kickoff_owed`), it
+/// is seated and waits for a wake with no session built here yet
+/// (`unmaterialized`), a runtime of this process holds its session
+/// (`runtime_here`). An owed kickoff speaks only for a member this process
+/// holds, in one of those two ways. A member another host serves has
+/// neither: its listed entry carries its host's session.
+fn owed_kickoff_is_busy_here(kickoff_owed: bool, unmaterialized: bool, runtime_here: bool) -> bool {
+    kickoff_owed && (unmaterialized || runtime_here)
 }
 
 /// What was read of one named member.
@@ -432,20 +448,23 @@ impl MobMcpState {
                 continue;
             };
             // A kickoff the mob holds owed is the member's own work, and
-            // no session holds it yet: the session is not asked. The rule
-            // is for a member this process holds, live or seated waiting
-            // for a wake. A member another host serves is not read for it:
-            // its listed entry carries its host's session, which no
-            // runtime here holds, and it goes on to the read below, which
-            // answers that its session is not here.
-            if *kickoff_owed
-                && (*unmaterialized
-                    || self
-                        .session_service
-                        .comms_runtime(session_id)
-                        .await
-                        .is_some())
-            {
+            // no session holds it yet: the session's work is not read. The
+            // rule is for a member this process holds, live or seated
+            // waiting for a wake. A member another host serves is not read
+            // for it: its listed entry carries its host's session, which
+            // no runtime here holds, and it goes on to the read below,
+            // which answers that its session is not here. Whether a
+            // runtime here holds the session is asked only where it
+            // decides: a kickoff is owed and the member is not seated
+            // waiting.
+            let runtime_here = *kickoff_owed
+                && !*unmaterialized
+                && self
+                    .session_service
+                    .comms_runtime(session_id)
+                    .await
+                    .is_some();
+            if owed_kickoff_is_busy_here(*kickoff_owed, *unmaterialized, runtime_here) {
                 readings.push(MemberReading::Busy);
                 continue;
             }
@@ -713,6 +732,42 @@ mod tests {
             ]
         );
         assert!(!kickoff_is_owed(None));
+    }
+
+    /// WHICH LISTED MEMBER AN OWED KICKOFF MAKES BUSY. The decision over
+    /// its three facts, all eight cases: a kickoff owed, the member seated
+    /// and waiting with no session built here, a runtime here holding its
+    /// session. Busy needs the kickoff owed and one of the other two. The
+    /// case that tells this rule from "a kickoff owed is busy": owed, a
+    /// session built, no runtime here holding it, which is what the listed
+    /// entry of a member another host serves has.
+    #[test]
+    fn an_owed_kickoff_is_busy_only_for_a_member_held_here() {
+        let mut table = Vec::new();
+        for kickoff_owed in [false, true] {
+            for unmaterialized in [false, true] {
+                for runtime_here in [false, true] {
+                    table.push((
+                        (kickoff_owed, unmaterialized, runtime_here),
+                        owed_kickoff_is_busy_here(kickoff_owed, unmaterialized, runtime_here),
+                    ));
+                }
+            }
+        }
+        println!("ROW (kickoff owed, seated waiting, a runtime here) -> busy: {table:?}");
+        assert_eq!(
+            table,
+            [
+                ((false, false, false), false),
+                ((false, false, true), false),
+                ((false, true, false), false),
+                ((false, true, true), false),
+                ((true, false, false), false),
+                ((true, false, true), true),
+                ((true, true, false), true),
+                ((true, true, true), true),
+            ]
+        );
     }
 
     /// THE WORD OVER THE NAMED MEMBERS. `idle` needs every named member

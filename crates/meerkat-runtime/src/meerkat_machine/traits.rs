@@ -21,6 +21,7 @@ impl SessionServiceRuntimeExt for MeerkatMachine {
                     admission_requirement: crate::accept::AdmissionRequirement::Any,
                     member_residency: MemberResidencyExpectation::Unfenced,
                     expected_attachment: None,
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
                 },
             )
             .await;

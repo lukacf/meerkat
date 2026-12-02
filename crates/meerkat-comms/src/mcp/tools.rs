@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
+use super::send_attachments::{self, SendAttachmentInput};
 #[cfg(test)]
 use crate::{CommsConfig, Keypair};
 use crate::{Router, TrustedPeersView};
@@ -99,6 +100,14 @@ pub struct SendMessageInput {
 struct SendMessageToolInput {
     #[serde(flatten)]
     released: SendMessageInput,
+    /// Optional. Files of your own blob store that this message attaches,
+    /// at most 16, with a "queue" message only. Each entry names a stored
+    /// blob by its id; the receiver is shown one line for each, with its
+    /// name, media type and size. An entry is a reference to the stored
+    /// file unless it sets inline, which carries an image in the message
+    /// itself.
+    #[serde(default)]
+    attachments: Option<Vec<SendAttachmentInput>>,
     /// Optional. Marks this message as your latest word on a topic for this
     /// peer: while the peer has not read your earlier brief on the same
     /// topic, this one replaces it, so the peer reads only the latest.
@@ -160,6 +169,56 @@ pub struct ReplyToPeerInput {
     pub blocks: Option<Vec<CommsToolContentBlock>>,
     /// "queue" for next turn boundary (normal), "steer" for urgent preemption
     pub handling_mode: HandlingMode,
+}
+
+/// The arguments of `reply_to_peer`: the released [`ReplyToPeerInput`] and,
+/// beside it, what the reply attaches.
+///
+/// The released input refuses an argument it does not name. So
+/// `attachments` is taken out of the call first and the released input
+/// reads the rest: every other argument it does not name is refused in its
+/// own words, as before.
+#[derive(Debug)]
+struct ReplyToPeerToolInput {
+    released: ReplyToPeerInput,
+    attachments: Option<Vec<SendAttachmentInput>>,
+}
+
+impl ReplyToPeerToolInput {
+    fn read(args: &Value) -> Result<Self, serde_json::Error> {
+        let mut rest = args.clone();
+        let attachments = rest
+            .as_object_mut()
+            .and_then(|arguments| arguments.remove("attachments"));
+        let released = serde_json::from_value(rest)?;
+        let attachments = attachments
+            .map(serde_json::from_value::<Option<Vec<SendAttachmentInput>>>)
+            .transpose()?
+            .flatten();
+        Ok(Self {
+            released,
+            attachments,
+        })
+    }
+}
+
+/// The schema of `reply_to_peer`: the released input's own, with the
+/// `attachments` argument as `send_message` describes it. The released input
+/// takes no argument it does not name, so the argument is added to its
+/// schema here and not to the type.
+fn reply_to_peer_schema() -> Value {
+    let mut schema = schema_for::<ReplyToPeerInput>();
+    let attachments = schema_for::<SendMessageToolInput>()
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .and_then(|properties| properties.remove("attachments"));
+    if let (Some(attachments), Some(properties)) = (
+        attachments,
+        schema.get_mut("properties").and_then(Value::as_object_mut),
+    ) {
+        properties.insert("attachments".to_string(), attachments);
+    }
+    schema
 }
 
 /// Send a structured request to a peer and expect a correlated response.
@@ -373,13 +432,13 @@ pub fn tools_list() -> Vec<Value> {
     vec![
         json!({
             "name": "send_message",
-            "description": format!("{}{}", "Send a fire-and-forget message to a peer. No response is expected.\n\nWhen to use: Use send_message for one-way collaboration - status updates, notifications, sharing results, or any case where you do not need the peer to reply with structured data. If you need a correlated reply, use send_request instead.\n\nhandling_mode:\n- \"queue\": The message is delivered at the peer's next turn boundary. Use for ordinary collaboration where you do not want to preempt the peer's current task.\n- \"steer\": The peer processes your message immediately, interrupting its current work. Use only for urgent or time-sensitive collaboration.", "\n\nExamples:\n1. Fire-and-forget collaboration:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"FYI: the database migration completed successfully.\", \"handling_mode\": \"queue\"}\n2. Send a generated image without expecting a reply:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"Here is the generated mockup.\", \"blocks\": [{\"type\":\"image_ref\",\"source\":\"blob\",\"blob_id\":\"sha256:generated-image\",\"media_type\":\"image/png\"}], \"handling_mode\": \"queue\"}\n3. Urgent preemption:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"display_name\": \"reporter\", \"body\": \"Stop before editing section 3; the requirement changed.\", \"handling_mode\": \"steer\"}\n\nFailure handling:\n- peer_not_found_or_not_trusted: The peer_id does not match a trusted peer. Call peers first to pick a peer_id.\n- peer_unreachable: The peer exists but is offline or the transport failed. Retry after a delay or inform the user.\n- message_too_large: The message, with its images, is larger than the transport to that peer carries. Nothing was sent and the same message is refused again: send less, or send it in parts."),
+            "description": format!("{}{}", "Send a fire-and-forget message to a peer. No response is expected.\n\nWhen to use: Use send_message for one-way collaboration - status updates, notifications, sharing results, or any case where you do not need the peer to reply with structured data. If you need a correlated reply, use send_request instead.\n\nhandling_mode:\n- \"queue\": The message is delivered at the peer's next turn boundary. Use for ordinary collaboration where you do not want to preempt the peer's current task.\n- \"steer\": The peer processes your message immediately, interrupting its current work. Use only for urgent or time-sensitive collaboration.\n\nattachments (optional): Files of your own blob store that the message attaches, each named by its blob id. The receiver is shown one line for each with its name, media type and size, and reads the file from the blob store it has, where it may not be readable. An image entry with \"inline\": true is carried in the message itself; an image larger than one message to that peer carries is left out, the message is still sent, the receiver is told its size and the limit, and this call's result lists it under attachments_left_out. Attachments travel with handling_mode \"queue\" only.", "\n\nExamples:\n1. Fire-and-forget collaboration:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"FYI: the database migration completed successfully.\", \"handling_mode\": \"queue\"}\n2. Send a generated image without expecting a reply:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"Here is the generated mockup.\", \"blocks\": [{\"type\":\"image_ref\",\"source\":\"blob\",\"blob_id\":\"sha256:generated-image\",\"media_type\":\"image/png\"}], \"handling_mode\": \"queue\"}\n3. Urgent preemption:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"display_name\": \"reporter\", \"body\": \"Stop before editing section 3; the requirement changed.\", \"handling_mode\": \"steer\"}\n4. Attach a stored file by reference:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"The report is attached.\", \"attachments\": [{\"blob_id\": \"sha256:stored-report\", \"name\": \"report.pdf\"}], \"handling_mode\": \"queue\"}\n\nFailure handling:\n- peer_not_found_or_not_trusted: The peer_id does not match a trusted peer. Call peers first to pick a peer_id.\n- peer_unreachable: The peer exists but is offline or the transport failed. Retry after a delay or inform the user.\n- message_too_large: The message, with its images, is larger than the transport to that peer carries. Nothing was sent and the same message is refused again: send less, or send it in parts.\n- attachment_not_readable: A blob that an attachment names is not readable in your blob store. Nothing was sent: attach a blob your store holds.\n- invalid attachments: The attachments cannot be sent as given (with a \"steer\" message, more than 16, or \"inline\" on a file that is not an image). Nothing was sent; the message says what to change."),
             "inputSchema": schema_for::<SendMessageToolInput>()
         }),
         json!({
             "name": "reply_to_peer",
-            "description": format!("{}{}", "Reply to a peer message delivered in the current turn: the one that started it, or one that joined it while it ran. The reply is pre-addressed: the runtime already knows which peer sent each delivered message, so you do not supply a peer_id.\n\nWhen to use: Use reply_to_peer to answer a peer message you received this turn. Use send_message with an explicit peer_id for unsolicited outreach, and use send_response only for typed request/response contracts (send_request traffic).\n\nreply_to (optional): Only needed when more than one peer message arrived in this turn. Each peer message notice shows its Delivery ID. On an ambiguous call the error lists the available delivery ids with their senders; retry with reply_to set to one of them.\n\nhandling_mode:\n- \"queue\": The reply is delivered at the peer's next turn boundary. Use for ordinary collaboration.\n- \"steer\": The peer processes your reply immediately, interrupting its current work. Use only for urgent or time-sensitive collaboration.", "\n\nExamples:\n1. Reply to the turn's peer message:\n   {\"body\": \"Done - the database migration completed successfully.\", \"handling_mode\": \"queue\"}\n2. Disambiguate between multiple deliveries in one turn:\n   {\"reply_to\": \"<delivery-id-from-ambiguous_reply-error>\", \"body\": \"Acknowledged.\", \"handling_mode\": \"queue\"}\n\nFailure handling:\n- no_reply_capability: No peer message was delivered in this turn; there is nothing to reply to. Use peers + send_message instead.\n- ambiguous_reply: Multiple peer messages arrived this turn, or the reply_to id belongs to messages from more than one peer. Nothing was sent. Retry with reply_to set to one of the listed delivery ids, or use send_message to answer a specific peer.\n- unknown_reply_to: The reply_to value does not match any of this turn's deliveries. Use one of the listed delivery ids.\n- peer_not_found_or_not_trusted / peer_unreachable: Same as send_message - the sending peer is no longer trusted or reachable.\n- message_too_large: Same as send_message. Nothing was sent: send less, or send it in parts."),
-            "inputSchema": schema_for::<ReplyToPeerInput>()
+            "description": format!("{}{}", "Reply to a peer message delivered in the current turn: the one that started it, or one that joined it while it ran. The reply is pre-addressed: the runtime already knows which peer sent each delivered message, so you do not supply a peer_id.\n\nWhen to use: Use reply_to_peer to answer a peer message you received this turn. Use send_message with an explicit peer_id for unsolicited outreach, and use send_response only for typed request/response contracts (send_request traffic).\n\nreply_to (optional): Only needed when more than one peer message arrived in this turn. Each peer message notice shows its Delivery ID. On an ambiguous call the error lists the available delivery ids with their senders; retry with reply_to set to one of them.\n\nhandling_mode:\n- \"queue\": The reply is delivered at the peer's next turn boundary. Use for ordinary collaboration.\n- \"steer\": The peer processes your reply immediately, interrupting its current work. Use only for urgent or time-sensitive collaboration.\n\nattachments (optional): Same as send_message: files of your own blob store that the reply attaches, with handling_mode \"queue\" only.", "\n\nExamples:\n1. Reply to the turn's peer message:\n   {\"body\": \"Done - the database migration completed successfully.\", \"handling_mode\": \"queue\"}\n2. Disambiguate between multiple deliveries in one turn:\n   {\"reply_to\": \"<delivery-id-from-ambiguous_reply-error>\", \"body\": \"Acknowledged.\", \"handling_mode\": \"queue\"}\n\nFailure handling:\n- no_reply_capability: No peer message was delivered in this turn; there is nothing to reply to. Use peers + send_message instead.\n- ambiguous_reply: Multiple peer messages arrived this turn, or the reply_to id belongs to messages from more than one peer. Nothing was sent. Retry with reply_to set to one of the listed delivery ids, or use send_message to answer a specific peer.\n- unknown_reply_to: The reply_to value does not match any of this turn's deliveries. Use one of the listed delivery ids.\n- peer_not_found_or_not_trusted / peer_unreachable: Same as send_message - the sending peer is no longer trusted or reachable.\n- message_too_large: Same as send_message. Nothing was sent: send less, or send it in parts.\n- attachment_not_readable / invalid attachments: Same as send_message. Nothing was sent."),
+            "inputSchema": reply_to_peer_schema()
         }),
         json!({
             "name": "send_request",
@@ -473,14 +532,28 @@ pub async fn handle_tools_call_typed(
 
     match name {
         "reply_to_peer" => {
-            let input: ReplyToPeerInput = serde_json::from_value(args.clone())
-                .map_err(|e| format!("Invalid arguments: {e}"))?;
+            let input =
+                ReplyToPeerToolInput::read(args).map_err(|e| format!("Invalid arguments: {e}"))?;
+            let attachments = input.attachments;
+            let mut input = input.released;
             let reply_context = peer_reply_dispatch_context(dispatch_context)?;
             let capability =
                 select_reply_capability(&reply_context.deliveries, input.reply_to.as_deref())?;
             // Trust is re-validated at dispatch time: a capability minted at
             // turn admission does not outlive a trust revocation.
             let to = peer_route(ctx, capability.peer_id, capability.display_name.as_deref())?;
+            // What the reply attaches, read from this sender's own store
+            // before anything is resolved or sent.
+            let marks = send_attachments::attach(
+                &ctx.router,
+                &capability.peer_id,
+                input.handling_mode,
+                meerkat_core::comms::PeerMessageMarks::default(),
+                attachments,
+                &mut input.blocks,
+            )
+            .await?;
+            let left_out = send_attachments::left_out(&marks);
             let blocks = resolve_message_blocks(&input.body, input.blocks, dispatch_context)?;
             // Single content authority: mirrors send_message — when blocks are
             // present they own the content and `body` is projected from their
@@ -503,7 +576,9 @@ pub async fn handle_tools_call_typed(
                 in_reply_to: Some(capability.in_reply_to),
             }
             .with_objective_id(objective_id_from_dispatch_context(dispatch_context)?);
-            dispatch(ctx, command, governed_send_origin(dispatch_context)).await
+            dispatch_marked(ctx, command, marks, governed_send_origin(dispatch_context))
+                .await
+                .map(|sent| send_attachments::with_left_out(sent, left_out))
         }
         "send_message" => {
             let input: SendMessageToolInput = serde_json::from_value(args.clone())
@@ -511,8 +586,21 @@ pub async fn handle_tools_call_typed(
             // Read before anything is resolved or sent: a mark that does
             // not read refuses the call.
             let marks = input.marks()?;
-            let input = input.released;
+            let attachments = input.attachments;
+            let mut input = input.released;
             let to = peer_route(ctx, input.peer_id, input.display_name.as_deref())?;
+            // What the message attaches, read from this sender's own store
+            // before anything is resolved or sent.
+            let marks = send_attachments::attach(
+                &ctx.router,
+                &input.peer_id,
+                input.handling_mode,
+                marks,
+                attachments,
+                &mut input.blocks,
+            )
+            .await?;
+            let left_out = send_attachments::left_out(&marks);
             let blocks = resolve_message_blocks(&input.body, input.blocks, dispatch_context)?;
             // Single content authority: when blocks are present they own the
             // content, and `body` is derived as a projection of their text
@@ -535,7 +623,9 @@ pub async fn handle_tools_call_typed(
                 in_reply_to: None,
             }
             .with_objective_id(objective_id_from_dispatch_context(dispatch_context)?);
-            dispatch_marked(ctx, command, marks, governed_send_origin(dispatch_context)).await
+            dispatch_marked(ctx, command, marks, governed_send_origin(dispatch_context))
+                .await
+                .map(|sent| send_attachments::with_left_out(sent, left_out))
         }
         "send_request" => {
             let input: SendRequestInput = serde_json::from_value(args.clone())
@@ -618,7 +708,9 @@ pub fn comms_tool_operation_target(
             Ok(delivery(input.peer_id, PeerSendKind::Message))
         }
         "reply_to_peer" => {
-            let input: ReplyToPeerInput = parse_input(args)?;
+            let input = ReplyToPeerToolInput::read(args)
+                .map_err(|error| error.to_string())?
+                .released;
             let reply_context =
                 peer_reply_dispatch_context(dispatch_context).map_err(|error| error.to_string())?;
             let capability =
@@ -1036,7 +1128,7 @@ async fn dispatch(
     command: CommsCommand,
     governed_origin: Option<meerkat_core::GovernedSendOrigin>,
 ) -> Result<Value, CommsToolCallError> {
-    // A send that takes no mark from its arguments.
+    // A request and a response carry no mark.
     dispatch_marked(
         ctx,
         command,

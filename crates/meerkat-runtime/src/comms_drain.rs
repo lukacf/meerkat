@@ -866,12 +866,22 @@ pub fn spawn_comms_drain(
                                 return;
                             }
                         };
-                        // A plain message its sender marked as a brief is
-                        // keyed by that sender and the brief's topic, so the
-                        // machine's admission can let it take the place of
-                        // the same sender's earlier unread brief.
                         if candidate_class == PeerInputClass::ActionableMessage {
+                            // A plain message its sender marked as a brief is keyed
+                            // by that sender and the brief's topic, so the machine's
+                            // admission can let it take the place of the same
+                            // sender's earlier unread brief. What the message
+                            // attaches changes no key.
                             crate::peer_brief::key_a_brief(&mut input, &message_marks);
+                            // What the message attaches is shown to the
+                            // receiving agent by this host, as host context
+                            // before the message's own notice.
+                            crate::peer_attachments::attach_notice_lines(
+                                adapter.peer_attachment_blob_store(),
+                                &mut input,
+                                &message_marks,
+                            )
+                            .await;
                         }
                         let governed = governed_comms_origin(
                             &candidate,
@@ -1061,6 +1071,11 @@ async fn accept_routed_peer_ingress(
                 raw_item_id: claim.raw_item_id(),
                 class: claim.class(),
             };
+            // The delivery marks the claim holds for this item. A claim
+            // keeps them only for a sender whose authentication was
+            // established, so a mark read here is that sender's. They are
+            // kept on the row of the input this accept admits.
+            let message_marks = claim.message_marks().clone();
             let result = match (custody, expected_member) {
                 (Some(custody), _) => {
                     adapter
@@ -1070,6 +1085,7 @@ async fn accept_routed_peer_ingress(
                             input,
                             residency(),
                             Some(custody),
+                            message_marks,
                         )
                         .await
                 }
@@ -1080,12 +1096,18 @@ async fn accept_routed_peer_ingress(
                             session_id,
                             input,
                             Some(expected_member),
+                            message_marks,
                         )
                         .await
                 }
                 (None, None) => {
                     adapter
-                        .accept_peer_ingress_with_completion(facts, session_id, input)
+                        .accept_peer_ingress_with_completion(
+                            facts,
+                            session_id,
+                            input,
+                            message_marks,
+                        )
                         .await
                 }
             };
@@ -8685,7 +8707,9 @@ mod tests {
 
     mod drain_in_flight_marker;
     mod governed_peer_ingress;
+    mod peer_attachment_lines;
     mod peer_input_ended_unrun;
+    mod peer_message_marks;
 
     fn durable_direct_member_test_machine() -> Arc<MeerkatMachine> {
         Arc::new(
@@ -8741,9 +8765,8 @@ mod tests {
         sender_authentication: std::sync::Mutex<meerkat_core::PeerIngressSenderAuthentication>,
         /// The governed origin each claimed item carries, if any.
         governed_send_origin: std::sync::Mutex<Option<meerkat_core::GovernedSendOrigin>>,
-        /// The delivery marks the transport carried beside an item, by the
-        /// item's id. The claim keeps them only for a sender whose
-        /// authentication is established, as the comms runtime's claim does.
+        /// The delivery marks the envelope of an item carried, by the item's
+        /// id.
         message_marks:
             std::sync::Mutex<HashMap<InteractionId, meerkat_core::comms::PeerMessageMarks>>,
         /// Row probe, called at the top of every `claim`.
@@ -8769,7 +8792,9 @@ mod tests {
             })
         }
 
-        /// The transport carried `marks` beside the item `id`.
+        /// Claim the item `id` as one whose envelope carried `marks`, as the
+        /// comms queue does for a peer message. The claim keeps them only
+        /// for a sender whose authentication was established.
         fn carry_marks(&self, id: InteractionId, marks: meerkat_core::comms::PeerMessageMarks) {
             self.message_marks
                 .lock()

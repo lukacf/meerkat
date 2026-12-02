@@ -460,9 +460,10 @@ pub trait SessionLlmReconfigureHost: Send + Sync {
     /// first, then the preflight, and answers
     /// [`TargetSessionLlmInspection::LegacyUnverified`]; the runtime says so
     /// in a warning once per session registration. A judge's refusal that
-    /// says the levels cannot be read now is handed back after the preflight
-    /// has passed, never before: a target that cannot be built fails with
-    /// the preflight's error. Such a host may build two clients for one look
+    /// says the levels cannot be read now and may be read later (the
+    /// refusal's own `is_retryable`) is handed back after the preflight has
+    /// passed, never before: a target that cannot be built fails with the
+    /// preflight's error. Such a host may build two clients for one look
     /// (one in its judge, one in its preflight).
     async fn inspect_target_session_llm_identity(
         &self,
@@ -473,10 +474,11 @@ pub trait SessionLlmReconfigureHost: Send + Sync {
             .provider_params
             .as_ref()
             .is_some_and(|params| params.reasoning_effort.is_some());
-        // The judge's refusal that says the levels cannot be read now waits
-        // for the preflight: handed back, it lets a committed handoff be
-        // carried out, and that must be a handoff onto a target whose client
-        // can be built.
+        // The judge's refusal that says the levels cannot be read now, and
+        // may be read later, waits for the preflight: handed back, it lets a
+        // committed handoff be carried out, and that must be a handoff onto
+        // a target whose client can be built. A refusal that cannot pass by
+        // itself is handed back at once, as any definite refusal is.
         let levels_unreadable = if carries_level {
             match self
                 .judge_requested_target_session_llm_identity(session_id, target_identity)
@@ -484,7 +486,7 @@ pub trait SessionLlmReconfigureHost: Send + Sync {
             {
                 Ok(()) => None,
                 Err(RuntimeDriverError::ReasoningEffortRefused(refusal))
-                    if refusal.reason.is_transient() =>
+                    if refusal.is_retryable() =>
                 {
                     Some(refusal)
                 }

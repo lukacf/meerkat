@@ -5226,6 +5226,18 @@ impl DriverEntry {
         }
     }
 
+    /// The request-only contexts the rows of `input_ids` hold from their
+    /// admissions, for the turn that takes them.
+    pub(crate) fn batch_admitted_turn_contexts(
+        &self,
+        input_ids: &[InputId],
+    ) -> Vec<meerkat_core::lifecycle::run_primitive::TurnRequestContext> {
+        match self {
+            DriverEntry::Ephemeral(d) => d.batch_admitted_turn_contexts(input_ids),
+            DriverEntry::Persistent(d) => d.inner_ref().batch_admitted_turn_contexts(input_ids),
+        }
+    }
+
     pub(crate) fn shared_dsl_authority(
         &self,
     ) -> crate::driver::ephemeral::SharedIngressDslAuthority {

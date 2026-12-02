@@ -1296,6 +1296,32 @@ extraction calls.
   resume itself carries is judged after the wake and is answered by the
   typed refusal as everywhere else.
 
+  A plain `meerkat_resume` of a live session that holds a level is judged
+  when its turn starts and is refused in the same typed shape. On a GitHub
+  Copilot account that needs a new sign-in that refusal carries
+  `cause: "new_sign_in_required"` and `retryable: false` (earlier releases
+  answered such a resume `-32603` with the refusal's sentence as text
+  only). A call that has to build a client on such an account fails
+  earlier, at the client's build, and is not a refused level: a
+  `meerkat_run`, and a `meerkat_resume` that rebuilds the session (one that
+  names a level, for one), answer `-32603` with the data
+  `{"cause": "provider_auth", "kind": "user_reauth_required", "provider": ..., "realm_id": ..., "binding_id": ..., "agent_build_failure_cause": "LlmIdentityUnresolvable"}`
+  and no `reasoning_effort_refusal` (`realm_id` and `binding_id` when the
+  session names a binding; after a call created its session the data also
+  names the session). Tell the two apart by the data: a refused level has
+  `kind: "reasoning_effort_refused"`, and the sign-in failure has
+  `cause: "provider_auth"`, where `kind` is the auth kind. For both: sign
+  in again, then send the same call. A running server takes a sign-in made
+  in another process (`rkat auth login copilot` in a terminal); see
+  [A Copilot account that needs a new sign-in](/concepts/providers#a-copilot-account-that-needs-a-new-sign-in).
+  A `meerkat_run` that names a level while GitHub refuses the Copilot
+  token exchange without naming a reason answers the same data with
+  `kind: "source_unavailable"` and one more member,
+  `detail: "token_exchange_refused"`, and its message ends with what to
+  do (try again; if it is refused again, sign in again or check the
+  account's access). `detail` is an optional open string, as in
+  [JSON-RPC's reasoning effort refusal data](/api/rpc#reasoning-effort-refusal-data).
+
   A `meerkat_resume` that names the level (this field, set or clear, or the
   `reasoning_effort` key inside `provider_params`) rebuilds the session, and
   a rebuild can end a resume that was accepted behind a running turn. So

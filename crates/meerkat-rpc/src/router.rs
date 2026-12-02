@@ -3221,6 +3221,10 @@ impl MethodRouter {
                 routed_arm(|| handlers::workgraph::handle_events(id, params, self.runtime.clone()))
                     .await
             }
+            "workgraph/waits" => {
+                routed_arm(|| handlers::workgraph::handle_waits(id, params, self.runtime.clone()))
+                    .await
+            }
             "turn/start" => {
                 routed_arm(|| {
                     handlers::turn::handle_start(

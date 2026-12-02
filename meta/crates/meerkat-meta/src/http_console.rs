@@ -22830,7 +22830,15 @@ async fn handle_console_runtime_rpc_with_visibility(
             {
                 return response_value(response_id, None, Some(error));
             }
-            let answer = member_inbox::MemberInbox::of(runtime.mob_id().as_ref(), &read);
+            // A read with a part in a state this build does not name is
+            // refused whole: nothing of it is written in another state's
+            // place.
+            let answer = match member_inbox::MemberInbox::of(runtime.mob_id().as_ref(), &read) {
+                Ok(answer) => answer,
+                Err(refusal) => {
+                    return internal_error(response_id, format!("member_inbox failed: {refusal}"));
+                }
+            };
             match serde_json::to_value(&answer) {
                 Ok(answer) => response_value(response_id, Some(answer), None),
                 Err(err) => internal_error(response_id, format!("member_inbox failed: {err}")),

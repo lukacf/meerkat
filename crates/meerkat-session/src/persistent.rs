@@ -1447,6 +1447,46 @@ struct StoreCheckpointer {
     run_suspension: std::sync::OnceLock<crate::ephemeral::RunSuspensionHandle>,
 }
 
+/// How a machine-committed live turn failed
+/// ([`PersistentSessionService::run_machine_committed_live_turn_reporting_terminal`]):
+/// what [`PersistentSessionService::run_machine_committed_live_turn`]
+/// returns, and beside it the typed turn error of the run's terminal when
+/// the run ended in a machine-owned terminal failure.
+#[non_exhaustive]
+pub struct MachineCommittedLiveTurnFailure {
+    /// The turn's error, exactly as
+    /// [`PersistentSessionService::run_machine_committed_live_turn`]
+    /// returns it.
+    pub error: SessionError,
+    /// The reserved admission, returned only when the turn did not take it,
+    /// with the meaning it has on
+    /// [`PersistentSessionService::run_machine_committed_live_turn`].
+    pub admission: Option<crate::ephemeral::RuntimeContextAdmissionGuard>,
+    /// The typed turn error of the run's machine-owned terminal failure,
+    /// when the turn's run ended in one: its cause kind, its outcome and its
+    /// typed reason. `error` is then the terminal failure whose message is
+    /// that failure's text; a surface that answers a typed reason (a refused
+    /// reasoning effort level, a client build that provider authentication
+    /// prevented) reads it here instead of from that text. `None` for every
+    /// other failure.
+    pub terminal: Option<meerkat_core::TurnErrorMetadata>,
+}
+
+impl MachineCommittedLiveTurnFailure {
+    /// A failure with no terminal witness: the turn's run did not end in a
+    /// machine-owned terminal failure.
+    fn without_terminal(
+        error: SessionError,
+        admission: Option<crate::ephemeral::RuntimeContextAdmissionGuard>,
+    ) -> Self {
+        Self {
+            error,
+            admission,
+            terminal: None,
+        }
+    }
+}
+
 /// How a direct service turn failed, as the machine-service turn's inner
 /// step returns it.
 enum ServiceTurnFailure {
@@ -1457,6 +1497,13 @@ enum ServiceTurnFailure {
         SessionError,
         Option<crate::ephemeral::RuntimeContextAdmissionGuard>,
     ),
+    /// The turn's run ended in a machine-owned terminal failure: the error
+    /// every caller receives (the terminal failure, as for [`Self::Failed`]
+    /// with no admission), and the run's typed turn error, the machine's
+    /// witness of that terminal. The witness only rides beside the error:
+    /// what is done with the live session is decided by the error, exactly
+    /// as for [`Self::Failed`].
+    FailedAtMachineTerminal(SessionError, Box<meerkat_core::TurnErrorMetadata>),
     /// A store fence gap stopped and suspended the turn's run, which fails
     /// the turn with this error. The live session stays, as a suspended
     /// runtime run's does, for the runtime's settlement of the run and for
@@ -13322,6 +13369,24 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     > {
         self.run_machine_committed_live_turn_with_boundary_mode(protocol, id, req, admission, false)
             .await
+            .map_err(|failure| (failure.error, failure.admission))
+    }
+
+    /// [`Self::run_machine_committed_live_turn`], with the typed turn error
+    /// of the run's terminal beside the error when the turn's run ended in a
+    /// machine-owned terminal failure
+    /// ([`MachineCommittedLiveTurnFailure::terminal`]). The turn, its error
+    /// and its admission are the ones that method gives: only the witness
+    /// is added, for a surface that answers a failed turn's typed reason.
+    pub async fn run_machine_committed_live_turn_reporting_terminal(
+        &self,
+        protocol: MachineServiceTurnCommitProtocol<'_>,
+        id: &SessionId,
+        req: StartTurnRequest,
+        admission: crate::ephemeral::RuntimeContextAdmissionGuard,
+    ) -> Result<RunResult, MachineCommittedLiveTurnFailure> {
+        self.run_machine_committed_live_turn_with_boundary_mode(protocol, id, req, admission, false)
+            .await
     }
 
     /// [`Self::run_machine_committed_live_turn`] for a caller that already
@@ -13342,6 +13407,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     > {
         self.run_machine_committed_live_turn_with_boundary_mode(protocol, id, req, admission, true)
             .await
+            .map_err(|failure| (failure.error, failure.admission))
     }
 
     async fn run_machine_committed_live_turn_with_boundary_mode(
@@ -13351,15 +13417,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         req: StartTurnRequest,
         admission: crate::ephemeral::RuntimeContextAdmissionGuard,
         turn_boundary_already_held: bool,
-    ) -> Result<
-        RunResult,
-        (
-            SessionError,
-            Option<crate::ephemeral::RuntimeContextAdmissionGuard>,
-        ),
-    > {
+    ) -> Result<RunResult, MachineCommittedLiveTurnFailure> {
         if let Err(error) = self.validate_machine_service_turn_protocol(protocol) {
-            return Err((error, Some(admission)));
+            return Err(MachineCommittedLiveTurnFailure::without_terminal(
+                error,
+                Some(admission),
+            ));
         }
 
         let _turn_finalization_guard = if turn_boundary_already_held {
@@ -13379,7 +13442,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .await
             .is_some()
         {
-            return Err((SessionError::Busy { id: id.clone() }, Some(admission)));
+            return Err(MachineCommittedLiveTurnFailure::without_terminal(
+                SessionError::Busy { id: id.clone() },
+                Some(admission),
+            ));
         }
         let turn_identity = match protocol
             .runtime_adapter
@@ -13388,7 +13454,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         {
             Ok(identity) => identity,
             Err(error) => {
-                return Err((
+                return Err(MachineCommittedLiveTurnFailure::without_terminal(
                     runtime_driver_error_to_session_error(error),
                     Some(admission),
                 ));
@@ -13398,22 +13464,34 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let result = self
             .start_turn_inner_with_admission(id, req, Some(admission), protocol, &turn_identity)
             .await;
-        match result {
-            Ok(result) => Ok(result),
-            Err(ServiceTurnFailure::SuspendedAtFenceGap(error)) => Err((error, None)),
-            Err(ServiceTurnFailure::Failed(error, admission)) => {
-                if !matches!(error, SessionError::NotFound { .. })
-                    && !self
-                        .service_turn_error_requires_machine_terminal_receipt(id, &error)
-                        .await
-                {
-                    let _ = self
-                        .discard_live_session_under_runtime_turn_boundary(id)
-                        .await;
-                }
-                Err((error, admission))
+        // The witness of a machine-owned terminal only rides beside the
+        // error: the error alone decides what is done with the live session.
+        let (error, admission, terminal) = match result {
+            Ok(result) => return Ok(result),
+            Err(ServiceTurnFailure::SuspendedAtFenceGap(error)) => {
+                return Err(MachineCommittedLiveTurnFailure::without_terminal(
+                    error, None,
+                ));
             }
+            Err(ServiceTurnFailure::Failed(error, admission)) => (error, admission, None),
+            Err(ServiceTurnFailure::FailedAtMachineTerminal(error, witness)) => {
+                (error, None, Some(*witness))
+            }
+        };
+        if !matches!(error, SessionError::NotFound { .. })
+            && !self
+                .service_turn_error_requires_machine_terminal_receipt(id, &error)
+                .await
+        {
+            let _ = self
+                .discard_live_session_under_runtime_turn_boundary(id)
+                .await;
         }
+        Err(MachineCommittedLiveTurnFailure {
+            error,
+            admission,
+            terminal,
+        })
     }
 
     fn validate_machine_service_turn_protocol(
@@ -13797,7 +13875,13 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                         return Err((commit_error, None).into());
                     }
                 }
-                return Err((terminal_error, None).into());
+                return Err(match machine_terminal_failure {
+                    Some(witness) => ServiceTurnFailure::FailedAtMachineTerminal(
+                        terminal_error,
+                        Box::new(witness),
+                    ),
+                    None => (terminal_error, None).into(),
+                });
             }
         };
 

@@ -1,0 +1,828 @@
+//! `workgraph_wait` on the MCP server host: its schedule host lends the
+//! wait timer while it runs and delivers a wait's wake to the session of
+//! the host's own agent that opened it. A caller of the server opens no
+//! wait: the tool is not on the server's list and a call of it is refused.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use meerkat::surface::WORKGRAPH_WAIT_RUNNABLE;
+use meerkat_core::{RealmSelection, RuntimeBootstrap};
+use serde_json::{Value, json};
+
+use crate::{MeerkatMcpState, handle_tools_call, mcp_tool_request_lifecycle};
+
+const WAIT: &str = "workgraph_wait";
+
+/// The state `rkat-mcp` composes over a realm of its own, with `client` as
+/// the model of every session it runs.
+async fn host_state(
+    temp: &tempfile::TempDir,
+    client: Arc<dyn meerkat::LlmClient>,
+) -> MeerkatMcpState {
+    let mut bootstrap = RuntimeBootstrap::default();
+    bootstrap.realm.selection = RealmSelection::Explicit {
+        realm_id: "mcp-workgraph-wait".into(),
+    };
+    bootstrap.realm.state_root = Some(temp.path().join("realms"));
+    bootstrap.context.user_config_root = Some(temp.path().join("user"));
+    MeerkatMcpState::new_with_bootstrap_options_and_llm(bootstrap, false, Some(client), None)
+        .await
+        .expect("the host composes")
+}
+
+/// Stop the host's schedule host, as the state's drop does.
+async fn stop_schedule_host(state: &MeerkatMcpState) {
+    let handle = state
+        .schedule_host
+        .lock()
+        .expect("the schedule host slot")
+        .take();
+    if let Some(handle) = handle {
+        handle.shutdown().await;
+    }
+}
+
+/// Whether the tools offered to the host's own agents over its WorkGraph
+/// service now hold the wait.
+fn wait_is_offered_to_agents(state: &MeerkatMcpState) -> bool {
+    meerkat::offered_workgraph_tools_list(&state.workgraph_service)
+        .iter()
+        .any(|tool| tool["name"] == WAIT)
+}
+
+/// Whether the server's list for its callers holds the wait.
+fn wait_is_listed_for_callers(state: &MeerkatMcpState) -> bool {
+    state
+        .advertised_tools_list()
+        .iter()
+        .any(|tool| tool["name"] == WAIT)
+}
+
+/// What one request of the model held: the names of the tools it was
+/// offered, its last two messages, and the text of the tool answer its last
+/// message carries, if it carries one.
+struct SeenRequest {
+    tools: Vec<String>,
+    last_messages: String,
+    tool_answer: Option<String>,
+}
+
+/// A model whose first request calls `workgraph_wait` on the item it is
+/// given with a deadline `deadline_in` from that moment, and whose later
+/// requests answer text. It keeps what every request held. Until it is
+/// given an item it answers text.
+struct WaitingLlmClient {
+    item_id: std::sync::Mutex<Option<String>>,
+    deadline_in: chrono::Duration,
+    calls: AtomicUsize,
+    seen: std::sync::Mutex<Vec<SeenRequest>>,
+}
+
+impl WaitingLlmClient {
+    fn new(deadline_in: chrono::Duration) -> Arc<Self> {
+        Arc::new(Self {
+            item_id: std::sync::Mutex::new(None),
+            deadline_in,
+            calls: AtomicUsize::new(0),
+            seen: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn wait_for(&self, item_id: &str) {
+        *self.item_id.lock().expect("the item") = Some(item_id.to_string());
+    }
+
+    fn seen<T>(&self, read: impl FnOnce(&[SeenRequest]) -> T) -> T {
+        read(&self.seen.lock().expect("the seen requests"))
+    }
+
+    /// How many requests ended with the wake of a wait.
+    fn wake_turns(&self) -> usize {
+        self.seen(|seen| {
+            seen.iter()
+                .filter(|request| request.last_messages.contains("Your wait on work item"))
+                .count()
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl meerkat_client::LlmClient for WaitingLlmClient {
+    fn project_replay_messages(
+        &self,
+        messages: &[meerkat_core::Message],
+    ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+        Ok(messages.to_vec())
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a meerkat_client::LlmRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn futures::Stream<Item = Result<meerkat_client::LlmEvent, meerkat_client::LlmError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let usage = || {
+            Ok(meerkat_client::LlmEvent::UsageUpdate {
+                usage: meerkat_core::TurnUsage::host_declared(
+                    meerkat_core::Provider::Anthropic,
+                    &request.model,
+                    meerkat_core::Usage::default(),
+                ),
+            })
+        };
+        let item_id = self.item_id.lock().expect("the item").clone();
+        let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+        self.seen
+            .lock()
+            .expect("the seen requests")
+            .push(SeenRequest {
+                tools: request
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.to_string())
+                    .collect(),
+                last_messages: {
+                    // A wake's request ends with the prompt and, after it,
+                    // the request-only context that holds the wake's facts.
+                    let from = request.messages.len().saturating_sub(2);
+                    format!("{:?}", &request.messages[from..])
+                },
+                tool_answer: match request.messages.last() {
+                    Some(meerkat_core::Message::ToolResults { results, .. }) => {
+                        results.first().map(|result| result.text_content())
+                    }
+                    _ => None,
+                },
+            });
+        let events = match item_id {
+            Some(item_id) if first => vec![
+                Ok(meerkat_client::LlmEvent::ToolCallComplete {
+                    id: "wait-for-the-item".into(),
+                    name: WAIT.into(),
+                    args: json!({
+                        "id": item_id,
+                        "until": "closed",
+                        "deadline_at": (chrono::Utc::now() + self.deadline_in).to_rfc3339(),
+                    }),
+                    meta: None,
+                }),
+                usage(),
+                Ok(meerkat_client::LlmEvent::Done {
+                    outcome: meerkat_client::LlmDoneOutcome::success(
+                        meerkat_core::StopReason::ToolUse,
+                    ),
+                }),
+            ],
+            _ => vec![
+                Ok(meerkat_client::LlmEvent::TextDelta {
+                    delta: "noted".into(),
+                    meta: None,
+                }),
+                usage(),
+                Ok(meerkat_client::LlmEvent::Done {
+                    outcome: meerkat_client::LlmDoneOutcome::success(
+                        meerkat_core::StopReason::EndTurn,
+                    ),
+                }),
+            ],
+        };
+        Box::pin(futures::stream::iter(events))
+    }
+
+    fn provider(&self) -> meerkat_core::Provider {
+        meerkat_core::Provider::Other
+    }
+
+    async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+        Ok(())
+    }
+}
+
+/// An open item of the host's WorkGraph: its id.
+async fn open_item(state: &MeerkatMcpState) -> String {
+    let created = meerkat::handle_unscoped_workgraph_tools_call(
+        &state.workgraph_service,
+        "workgraph_create",
+        &json!({ "title": "an item that stays open" }),
+    )
+    .await
+    .expect("the item is created");
+    created["item"]["id"]
+        .as_str()
+        .expect("the item's id")
+        .to_string()
+}
+
+/// The MCP host lends the wait timer for exactly as long as its schedule
+/// host runs: the tools offered to its own agents hold `workgraph_wait`
+/// while the schedule host runs (the host starts it when it composes), not
+/// after it stopped, and again once it runs again. The server's list for
+/// its callers holds the tool at no time, and the tool has no lifecycle a
+/// caller's call could be admitted under.
+#[tokio::test]
+async fn the_mcp_host_offers_the_wait_to_its_agents_only_while_its_schedule_host_runs() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state = host_state(&temp, WaitingLlmClient::new(chrono::Duration::seconds(1))).await;
+    assert!(
+        wait_is_offered_to_agents(&state),
+        "the running schedule host lends the wait timer"
+    );
+    assert!(!wait_is_listed_for_callers(&state));
+
+    stop_schedule_host(&state).await;
+    assert!(
+        !wait_is_offered_to_agents(&state),
+        "a stopped schedule host has taken its timer back"
+    );
+
+    state
+        .start_schedule_host()
+        .expect("start the schedule host again");
+    assert!(wait_is_offered_to_agents(&state));
+    assert!(!wait_is_listed_for_callers(&state));
+    assert_eq!(
+        mcp_tool_request_lifecycle(WAIT),
+        None,
+        "a caller's call of the wait has no lifecycle to run under"
+    );
+    stop_schedule_host(&state).await;
+}
+
+/// A caller of the server opens no wait. While the host lends its timer to
+/// its own agents, a caller's `workgraph_wait` call is refused as an
+/// unknown tool and no wait is stored, and a caller's schedule on the wait
+/// runnable is refused through the schedule tools with invalid params that
+/// name it. The released WorkGraph tools answer the caller as before.
+#[tokio::test]
+async fn a_callers_wait_is_refused_on_the_mcp_host() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state = host_state(&temp, WaitingLlmClient::new(chrono::Duration::seconds(1))).await;
+    assert!(wait_is_offered_to_agents(&state));
+
+    let created = handle_tools_call(
+        &state,
+        "workgraph_create",
+        &json!({ "title": "an item a caller made" }),
+    )
+    .await
+    .expect("a released WorkGraph tool answers the caller as before");
+    let created = created.to_string();
+    assert!(created.contains("an item a caller made"), "{created}");
+    let item_id = open_item(&state).await;
+
+    let refused = handle_tools_call(
+        &state,
+        WAIT,
+        &json!({
+            "id": item_id,
+            "until": "closed",
+            "deadline_at": (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339(),
+            "waiter": {
+                "kind": "session",
+                "session_id": meerkat_core::SessionId::new().to_string(),
+            },
+        }),
+    )
+    .await
+    .expect_err("a caller's wait is refused");
+    assert_eq!(refused.code, -32601, "{}", refused.message);
+    assert!(
+        refused.message.contains("Unknown tool"),
+        "{}",
+        refused.message
+    );
+    assert!(
+        state
+            .schedule_service
+            .list()
+            .await
+            .expect("list schedules")
+            .is_empty(),
+        "no timer was armed: no wait was opened"
+    );
+
+    let refused = handle_tools_call(
+        &state,
+        "meerkat_schedule_create",
+        &json!({
+            "name": "a caller's schedule",
+            "trigger": {
+                "type": "once",
+                "due_at_utc": (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339(),
+            },
+            "target": { "target_kind": "host_runnable", "runnable": WORKGRAPH_WAIT_RUNNABLE },
+            "planning_horizon_days": 1,
+            "planning_horizon_occurrences": 1,
+        }),
+    )
+    .await
+    .expect_err("a caller's schedule on the wait runnable is refused");
+    assert_eq!(refused.code, -32602, "{}", refused.message);
+    assert!(
+        refused.message.contains(WORKGRAPH_WAIT_RUNNABLE),
+        "{}",
+        refused.message
+    );
+    assert!(
+        state
+            .schedule_service
+            .list()
+            .await
+            .expect("list schedules")
+            .is_empty(),
+        "nothing is stored"
+    );
+    stop_schedule_host(&state).await;
+}
+
+/// On the MCP host through its own `meerkat_run` tool: a session run with
+/// the WorkGraph tools on is offered `workgraph_wait` while the host's
+/// schedule host runs, its model's call opens a wait on an open item and
+/// arms the timer, and when the deadline passes the session gets exactly
+/// one further turn, whose prompt says which item and why and whose request
+/// holds the wake's typed facts. Nothing stays owed and no second turn
+/// follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wait_an_agent_opened_ends_at_its_deadline_as_exactly_one_turn_on_the_mcp_host() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let scripted = WaitingLlmClient::new(chrono::Duration::milliseconds(1500));
+    let state = host_state(&temp, scripted.clone()).await;
+    let item_id = open_item(&state).await;
+    scripted.wait_for(&item_id);
+
+    tokio::time::timeout(
+        std::time::Duration::from_mins(1),
+        handle_tools_call(
+            &state,
+            "meerkat_run",
+            &json!({
+                "prompt": "Wait for the item.",
+                "model": "claude-sonnet-4-5",
+                "provider": "anthropic",
+                "enable_workgraph": true,
+            }),
+        ),
+    )
+    .await
+    .expect("meerkat_run answers")
+    .expect("meerkat_run succeeds");
+
+    // The turn that opened the wait: the tool was offered and answered a
+    // receipt that names the timer.
+    scripted.seen(|seen| {
+        assert!(
+            seen[0].tools.iter().any(|tool| tool == WAIT),
+            "the model is offered the wait: {:?}",
+            seen[0].tools
+        );
+        assert!(
+            seen.len() == 2
+                && seen[1]
+                    .tool_answer
+                    .as_deref()
+                    .is_some_and(|answer| answer.contains("timer_schedule_id")),
+            "the call is answered a receipt: {:?}",
+            seen.iter()
+                .map(|request| &request.last_messages)
+                .collect::<Vec<_>>()
+        );
+    });
+    assert_eq!(scripted.wake_turns(), 0, "the deadline has not passed");
+
+    // The deadline passes: one further turn.
+    let waits = meerkat::WorkWaitHost::new(Arc::clone(state.workgraph_service.store()));
+    for _ in 0..1500 {
+        if scripted.wake_turns() > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let owed = waits.owed_wakes(None, 10).await.expect("the owed wakes");
+    assert_eq!(
+        scripted.wake_turns(),
+        1,
+        "the waiter's session gets one turn at the deadline; still owed: {:?}; the model saw {:?}",
+        owed.wakes,
+        scripted.seen(|seen| seen
+            .iter()
+            .map(|request| request.last_messages.clone())
+            .collect::<Vec<_>>())
+    );
+    scripted.seen(|seen| {
+        let wake = seen
+            .iter()
+            .find(|request| request.last_messages.contains("Your wait on work item"))
+            .expect("the wake's request");
+        assert!(
+            wake.last_messages.contains(&item_id)
+                && wake
+                    .last_messages
+                    .contains("its deadline passed and the item is still open"),
+            "the wake says which item and why: {}",
+            wake.last_messages
+        );
+        assert!(
+            wake.last_messages.contains("Work wait wake: ")
+                && wake.last_messages.contains("deadline_passed"),
+            "the turn's request holds the wake's typed facts: {}",
+            wake.last_messages
+        );
+    });
+
+    // Nothing stays owed, and no second turn follows.
+    for _ in 0..500 {
+        let owed = waits.owed_wakes(None, 10).await.expect("the owed wakes");
+        if owed.wakes.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let owed = waits.owed_wakes(None, 10).await.expect("the owed wakes");
+    assert!(
+        owed.wakes.is_empty(),
+        "nothing stays owed: {:?}",
+        owed.wakes
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(scripted.wake_turns(), 1, "exactly one turn");
+    assert_eq!(
+        scripted.calls.load(Ordering::SeqCst),
+        3,
+        "the call, its answer, and the wake's turn: {:?}",
+        scripted.seen(|seen| seen
+            .iter()
+            .map(|request| request.last_messages.clone())
+            .collect::<Vec<_>>())
+    );
+    stop_schedule_host(&state).await;
+}
+
+/// The bound case: a wake the MCP host cannot deliver is not lost. A wait
+/// whose waiter is a session this host holds no record of times out at its
+/// deadline, the timer's run completes, and the waiter's wake stays owed in
+/// the store under its key through the host's further delivery passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_the_mcp_host_cannot_deliver_stays_owed_under_its_key() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state = host_state(&temp, WaitingLlmClient::new(chrono::Duration::seconds(1))).await;
+    let item_id = open_item(&state).await;
+    let nobody = meerkat_core::SessionId::new();
+    // The host's own write, as an agent's tool reaches the service: a
+    // caller of the server has no such door.
+    let receipt = meerkat::handle_unscoped_workgraph_tools_call(
+        &state.workgraph_service,
+        WAIT,
+        &json!({
+            "id": item_id,
+            "until": "closed",
+            "deadline_at": (chrono::Utc::now() + chrono::Duration::milliseconds(300)).to_rfc3339(),
+            "waiter": { "kind": "session", "session_id": nobody.to_string() },
+        }),
+    )
+    .await
+    .expect("the wait is opened while the host lends its timer");
+    let timer = meerkat::ScheduleId::parse(
+        receipt["timer_schedule_id"]
+            .as_str()
+            .expect("the receipt names the timer schedule"),
+    )
+    .expect("timer id");
+
+    let timer_completed = || async {
+        state
+            .schedule_service
+            .list_occurrences(&timer)
+            .await
+            .expect("the timer's occurrences")
+            .iter()
+            .any(|occurrence| occurrence.phase == meerkat::OccurrencePhase::Completed)
+    };
+    let waits = meerkat::WorkWaitHost::new(Arc::clone(state.workgraph_service.store()));
+    let mut owed = Vec::new();
+    for _ in 0..1500 {
+        owed = waits
+            .owed_wakes(None, 10)
+            .await
+            .expect("the owed wakes")
+            .wakes;
+        if !owed.is_empty() && timer_completed().await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        owed.len(),
+        1,
+        "the timed-out wait owes its waiter one wake: {owed:?}"
+    );
+    let key = owed[0].wake.wake_key.clone();
+    assert!(
+        timer_completed().await,
+        "the timer's run completed: an undelivered wake does not fail it"
+    );
+
+    // The host delivers again and again; the wake stays owed, the same one.
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let later = waits
+        .owed_wakes(None, 10)
+        .await
+        .expect("the owed wakes")
+        .wakes;
+    assert_eq!(later.len(), 1, "nothing is lost: {later:?}");
+    assert_eq!(later[0].wake.wake_key, key, "the same wake under its key");
+    stop_schedule_host(&state).await;
+}
+
+/// A waiter that is durably gone: a session of the host's own agent opens a
+/// wait and is archived through `meerkat_archive` before the wait's
+/// deadline. Its wake can never be delivered, and the MCP host states that
+/// fact: at the deadline the wake ends as undeliverable, once. It does not
+/// stay owed to be delivered again for ever, and the archived session gets
+/// no turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wake_of_a_waiter_archived_before_the_deadline_ends_on_the_mcp_host() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let scripted = WaitingLlmClient::new(chrono::Duration::seconds(4));
+    let state = host_state(&temp, scripted.clone()).await;
+    let item_id = open_item(&state).await;
+    scripted.wait_for(&item_id);
+
+    let ran = tokio::time::timeout(
+        std::time::Duration::from_mins(1),
+        handle_tools_call(
+            &state,
+            "meerkat_run",
+            &json!({
+                "prompt": "Wait for the item.",
+                "model": "claude-sonnet-4-5",
+                "provider": "anthropic",
+                "enable_workgraph": true,
+            }),
+        ),
+    )
+    .await
+    .expect("meerkat_run answers")
+    .expect("meerkat_run succeeds");
+    let ran: Value = match ran["content"][0]["text"].as_str() {
+        Some(text) => serde_json::from_str(text).expect("the run's payload"),
+        None => ran,
+    };
+    let session_id = ran["session_id"]
+        .as_str()
+        .expect("the session's id")
+        .to_string();
+    let receipt: Value = serde_json::from_str(
+        &scripted
+            .seen(|seen| seen.get(1).and_then(|request| request.tool_answer.clone()))
+            .expect("the call is answered a receipt"),
+    )
+    .expect("the receipt");
+    let opened: meerkat::WorkWait =
+        serde_json::from_value(receipt["wait"].clone()).expect("the receipt's wait");
+
+    handle_tools_call(
+        &state,
+        "meerkat_archive",
+        &json!({ "session_id": session_id }),
+    )
+    .await
+    .expect("the session is archived");
+    assert!(
+        chrono::Utc::now() < opened.deadline_at,
+        "the session was archived before the wait's deadline"
+    );
+
+    let waits = meerkat::WorkWaitHost::new(Arc::clone(state.workgraph_service.store()));
+    let waiter_wake = || async {
+        waits
+            .wait(&opened.realm_id, &opened.namespace, &opened.wait_id)
+            .await
+            .expect("read the wait")
+            .expect("the wait is stored")
+            .wake_state(meerkat::WorkWaitWakeRecipientKind::Waiter)
+    };
+    let mut wake = waiter_wake().await;
+    for _ in 0..600 {
+        if wake == meerkat::WorkWaitWakeState::Undeliverable {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        wake = waiter_wake().await;
+    }
+    let owed = waits
+        .owed_wakes(None, 10)
+        .await
+        .expect("the owed wakes")
+        .wakes;
+    eprintln!(
+        "an archived waiter on the MCP host: waiter_wake={wake:?} still_owed={:?} wake_turns={}",
+        owed.iter()
+            .map(|owed| owed.wake.wake_key.clone())
+            .collect::<Vec<_>>(),
+        scripted.wake_turns()
+    );
+    assert_eq!(
+        wake,
+        meerkat::WorkWaitWakeState::Undeliverable,
+        "the wake of an archived waiter ends; it does not stay owed"
+    );
+    assert!(owed.is_empty(), "nothing stays owed: {owed:?}");
+    assert_eq!(
+        scripted.wake_turns(),
+        0,
+        "the archived session gets no turn"
+    );
+    stop_schedule_host(&state).await;
+}
+
+/// Ask `meerkat_help` a question on `state`; returns the help session it
+/// made.
+async fn help_session_on(state: &MeerkatMcpState) -> meerkat_core::SessionId {
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_mins(1),
+        handle_tools_call(
+            state,
+            "meerkat_help",
+            &json!({
+                "question": "How do I add an MCP server?",
+                "model": "claude-sonnet-4-5",
+                "provider": "anthropic",
+            }),
+        ),
+    )
+    .await
+    .expect("meerkat_help answers")
+    .expect("meerkat_help succeeds");
+    let payload: Value = match answer["content"][0]["text"].as_str() {
+        Some(text) => serde_json::from_str(text).expect("the help answer as JSON"),
+        None => answer,
+    };
+    meerkat_core::SessionId::parse(
+        payload["session_id"]
+            .as_str()
+            .expect("the help session's id"),
+    )
+    .expect("a session id")
+}
+
+/// Open a wait on `item_id` for `waiter` that times out `deadline_in_ms`
+/// from now, as an agent's tool reaches the service; returns the wait and
+/// its timer schedule.
+async fn wait_for_session(
+    state: &MeerkatMcpState,
+    item_id: &str,
+    waiter: &meerkat_core::SessionId,
+    deadline_in_ms: i64,
+) -> (meerkat::WorkWait, meerkat::ScheduleId) {
+    let receipt = meerkat::handle_unscoped_workgraph_tools_call(
+        &state.workgraph_service,
+        WAIT,
+        &json!({
+            "id": item_id,
+            "until": "closed",
+            "deadline_at": (chrono::Utc::now() + chrono::Duration::milliseconds(deadline_in_ms)).to_rfc3339(),
+            "waiter": { "kind": "session", "session_id": waiter.to_string() },
+        }),
+    )
+    .await
+    .expect("the wait is opened while the host lends its timer");
+    let wait = serde_json::from_value(receipt["wait"].clone()).expect("the receipt's wait");
+    let timer = meerkat::ScheduleId::parse(
+        receipt["timer_schedule_id"]
+            .as_str()
+            .expect("the receipt names the timer schedule"),
+    )
+    .expect("timer id");
+    (wait, timer)
+}
+
+/// The wait as the store holds it now.
+async fn stored_wait(state: &MeerkatMcpState, opened: &meerkat::WorkWait) -> meerkat::WorkWait {
+    meerkat::WorkWaitHost::new(Arc::clone(state.workgraph_service.store()))
+        .wait(&opened.realm_id, &opened.namespace, &opened.wait_id)
+        .await
+        .expect("read the wait")
+        .expect("the wait is stored")
+}
+
+/// When the pending occurrence of the carrier the host armed for `wait` is
+/// due, read with the host's own authority; `None` when the wait names no
+/// carrier or its carrier has no pending occurrence.
+async fn carrier_due(
+    state: &MeerkatMcpState,
+    wait: &meerkat::WorkWait,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let carrier = meerkat::ScheduleId::parse(wait.wake_carrier_schedule_id.as_deref()?).ok()?;
+    state
+        .schedule_service
+        .list_occurrences(&carrier)
+        .await
+        .expect("the carrier's occurrences")
+        .into_iter()
+        .filter(|occurrence| occurrence.phase == meerkat::OccurrencePhase::Pending)
+        .map(|occurrence| occurrence.due_at_utc)
+        .max()
+}
+
+/// A help session's tools exist only in the live session `meerkat_help`
+/// built. While the server holds that session live, the wake of a wait it
+/// waits on is delivered to it as a turn, like any session's. A restarted
+/// server holds the help session only as a stored record, never delivers a
+/// wake to it, and states so: at the deadline the session gets no turn, the
+/// waiter's wake stays owed, and the wait's carrier is armed for the
+/// deadline plus the age at which such a wake ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_help_sessions_wake_is_delivered_live_and_stays_owed_and_ages_cold_on_the_mcp_host() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // Live: the server that made the help session delivers its wake.
+    let live_model = WaitingLlmClient::new(chrono::Duration::zero());
+    let state = host_state(&temp, live_model.clone()).await;
+    let help_session = help_session_on(&state).await;
+    let live_item = open_item(&state).await;
+    let (live_wait, _) = wait_for_session(&state, &live_item, &help_session, 300).await;
+    for _ in 0..1500 {
+        if live_model.wake_turns() > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        live_model.wake_turns(),
+        1,
+        "the live help session gets its wake as a turn"
+    );
+    let mut live_wake = stored_wait(&state, &live_wait)
+        .await
+        .wake_state(meerkat::WorkWaitWakeRecipientKind::Waiter);
+    for _ in 0..500 {
+        if live_wake == meerkat::WorkWaitWakeState::Delivered {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        live_wake = stored_wait(&state, &live_wait)
+            .await
+            .wake_state(meerkat::WorkWaitWakeRecipientKind::Waiter);
+    }
+    assert_eq!(
+        live_wake,
+        meerkat::WorkWaitWakeState::Delivered,
+        "the wake of a live help session is delivered"
+    );
+    stop_schedule_host(&state).await;
+    drop(state);
+
+    // Cold: a restarted server over the same realm holds the help session
+    // as a stored record.
+    let cold_model = WaitingLlmClient::new(chrono::Duration::zero());
+    let state = host_state(&temp, cold_model.clone()).await;
+    let cold_item = open_item(&state).await;
+    let (cold_wait, timer) = wait_for_session(&state, &cold_item, &help_session, 300).await;
+    for _ in 0..1500 {
+        let completed = state
+            .schedule_service
+            .list_occurrences(&timer)
+            .await
+            .expect("the timer's occurrences")
+            .iter()
+            .any(|occurrence| occurrence.phase == meerkat::OccurrencePhase::Completed);
+        let wake = stored_wait(&state, &cold_wait)
+            .await
+            .wake_state(meerkat::WorkWaitWakeRecipientKind::Waiter);
+        if completed && wake != meerkat::WorkWaitWakeState::NotOwed {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The host's further delivery passes.
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let wait = stored_wait(&state, &cold_wait).await;
+    let wake = wait.wake_state(meerkat::WorkWaitWakeRecipientKind::Waiter);
+    let due = carrier_due(&state, &wait).await;
+    eprintln!(
+        "a cold help session on the MCP host: waiter_wake={wake:?} carrier={:?} carrier_due={due:?} deadline={}",
+        wait.wake_carrier_schedule_id, cold_wait.deadline_at
+    );
+    assert_eq!(
+        wake,
+        meerkat::WorkWaitWakeState::Owed,
+        "the wake of a help session this host holds only as a stored record stays owed"
+    );
+    let age = chrono::Duration::from_std(meerkat::WORK_WAIT_OWNER_NOT_FOUND_AGE)
+        .expect("the age fits a chrono duration");
+    assert!(
+        due.is_some_and(|due| (due - (cold_wait.deadline_at + age)).num_seconds().abs() <= 1),
+        "the wait's carrier is armed for the deadline plus the age: due {due:?}, deadline {}",
+        cold_wait.deadline_at
+    );
+    assert!(
+        cold_model.seen(|seen| seen.is_empty()),
+        "the stored help session gets no turn"
+    );
+    stop_schedule_host(&state).await;
+}

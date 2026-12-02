@@ -735,10 +735,19 @@ the failure document, whose `details` is the typed refusal:
 ```
 
 Read `details.kind` and `reasoning_effort_refusal.reason`, never the message.
-`details.retryable` tells the one transient refusal from the permanent ones:
-it is `true` only for `supported_levels_unavailable` (the account's model
-list is not loaded yet), where the same command can succeed later with no
-change; the exit status is 2 for it too. A word that is not a level
+`details.retryable` is the server's decision for this refusal. Only
+`supported_levels_unavailable` can be retryable; a known
+`new_sign_in_required` cause makes it false. An absent cause means **cause
+unknown** and keeps the released reason-based answer; it says nothing about
+sign-in. Unknown cause strings also keep that answer. The built-in Copilot
+backend reports `new_sign_in_required` for a device sign-in, and, while the
+account's token exchange left it no token, `token_exchange_unavailable` (an
+outage) or `token_exchange_refused` (a 403 that names neither a rate limit
+nor an account action: the message says to try again and, if it is refused
+again, to sign in again or check the account's access); both stay
+retryable. An optional `not_before` is an absolute
+eligibility time, not a recovery promise; without it no time was reported. The
+exit status is 2 for these refusals too. A word that is not a level
 (`--reasoning-effort x_high`) is an argument error: exit status 2 with the
 argument parser's text on stderr and nothing on stdout.
 
@@ -755,6 +764,99 @@ a refusal inside the turn, check `rkat session list` before a fresh run.
 Do not infer the decision
 from the message or from `supported`: both unreadable and unstated levels
 give `null`, while an empty list means the model or route accepts no level.
+
+#### A Copilot account that needs a new sign-in
+
+When a GitHub Copilot device sign-in has to be renewed, `rkat run` tells you
+to sign in again in one of two ways. `rkat run` builds its session's client
+in its own process, before any level is judged, so which one you see depends
+on when the sign-in is found to need renewing.
+
+**At the build** (a new command resolves the sign-in here first, with or
+without `--resume` and with or without `--reasoning-effort`): the command
+fails with the provider-auth failure, not with a level refusal. The exit
+status is 1 and stderr shows, for example:
+
+```text
+Error: Session service error: provider authentication failed: provider=openai kind=user_reauth_required binding=global/copilot_openai
+```
+
+With `--output json` the failure document is:
+
+```json
+{
+  "error": {
+    "code": "INTERNAL_ERROR",
+    "category": "internal",
+    "message": "Session service error: provider authentication failed: provider=openai kind=user_reauth_required binding=global/copilot_openai",
+    "details": {
+      "kind": "user_reauth_required",
+      "provider": "openai",
+      "realm_id": "global",
+      "binding_id": "copilot_openai",
+      "agent_build_failure_cause": "LlmIdentityUnresolvable",
+      "cause": "provider_auth"
+    }
+  }
+}
+```
+
+Read `details.cause` (`provider_auth`) and `details.kind`
+(`user_reauth_required`). No `reasoning_effort_refusal` is present.
+
+**After the build, inside the run**: a request's level is judged again
+before it is sent. Where it is judged while the account holds no model list
+and the device sign-in requires a new sign-in, the level refusal names the
+cause. The exit status is 2, as for every level refusal, the `Error:` line
+ends "Sign in again before making a new request.", and the document is:
+
+```json
+{
+  "error": {
+    "code": "INVALID_PARAMS",
+    "category": "validation",
+    "message": "reasoning effort 'high' cannot be checked for openai model 'gpt-5.4' on copilot/responses: the account's model list is not loaded. Sign in again before making a new request.",
+    "details": {
+      "kind": "reasoning_effort_refused",
+      "retryable": false,
+      "reasoning_effort_refusal": {
+        "requested": "high",
+        "provider": "openai",
+        "model": "gpt-5.4",
+        "route": { "backend": "copilot", "api": "responses" },
+        "reason": "supported_levels_unavailable",
+        "supported": null,
+        "facts": null,
+        "cause": "new_sign_in_required"
+      }
+    }
+  }
+}
+```
+
+A request of such a run that is sent fails on authentication instead, and
+the command exits 1. As a failed turn its document is `PROVIDER_ERROR`, with
+`details.error.reason.reason_type` `llm_auth_error` and
+`details.error.retryable` `false`; a turn that ends abandoned for it prints
+`INTERNAL_ERROR` with no details.
+
+**Every other state names no cause.** A level refused while the list is only
+not loaded yet, or on a route that uses an operator token
+(`github_copilot_token`) and not the device sign-in, comes without `cause`,
+and `details.retryable` keeps the released answer (`true` for
+`supported_levels_unavailable`).
+
+**What to do.** Sign in again with `rkat auth login copilot`, then run the
+command again. Do not repeat it before the sign-in: `details.retryable` is
+`false`, and Meerkat does not retry a refused level. The new command builds
+its client again and is judged from the account's state at that moment, so
+read its own answer: the earlier `cause` and `retryable` do not carry over.
+A run refused inside its turn may have left a session behind (check
+`rkat session list`, as above).
+
+A `cause` this page does not name is not a request to sign in. Only
+`new_sign_in_required` is; any other value is kept as sent and leaves
+`details.retryable` as the reason decides it.
 
 ## See also
 

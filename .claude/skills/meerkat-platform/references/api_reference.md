@@ -748,7 +748,24 @@ WorkGraph tools (no `meerkat_` prefix): `workgraph_create`, `workgraph_get`,
 `workgraph_claim`, `workgraph_release`, `workgraph_update`, `workgraph_block`,
 `workgraph_close`, `workgraph_link`, `workgraph_add_evidence`. The
 attention-scoped `workgraph_attention_reassign` and `workgraph_policy_escalate`
-are not on this unscoped surface.
+are not on this unscoped surface. Neither is `workgraph_wait`: it is a tool of
+an agent's own surface, listed only while a schedule host serves the waits of
+the agent's WorkGraph store. It records that the caller (the calling session or
+mob member, never an argument) wants to be told when a work item closes, or
+when `deadline_at` passes first; it answers at once with a receipt and never
+blocks the turn. A caller of this server that names it is answered as an
+unknown tool. An agent's `workgraph_wait_status` reads how the caller's own
+waits and their wakes stand: for each wait its item, what it waits for, its
+deadline, whether it is waiting, satisfied or timed out, and for each of its
+two wakes (the waiter's, and after a timeout the item owner's) whether it is
+not owed, owed, delivered, undeliverable or owner-not-found. With no arguments
+it lists the waits that still wait and the waits that owe a wake, newest first;
+a wait that ended and owes nothing is read by its `wait_id`. Arguments:
+`wait_id`, `id` (the item), `owed_only`, `limit`. An agent is offered it
+wherever its WorkGraph store keeps waits a host can serve, with or without a
+timer; it reads only the calling session's waits (a mob member's: its own),
+takes no waiter, and another caller's wait reads exactly as a wait that does
+not exist. It opens nothing and fires nothing.
 
 `finish_by` is an optional item time beside the existing `due_at`. `due_at` is
 "Available from": before it an item is not ready and takes no claim. `finish_by`

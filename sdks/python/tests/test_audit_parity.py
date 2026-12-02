@@ -239,6 +239,7 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "workgraph/events": (MeerkatClient, "list_workgraph_events"),
     "workgraph/goal/status": (MeerkatClient, "get_workgraph_goal_status"),
     "workgraph/attention/list": (MeerkatClient, "list_workgraph_attention"),
+    "workgraph/waits": (MeerkatClient, "list_workgraph_waits"),
     "tools/register": (MeerkatClient, "tool"),
 }
 

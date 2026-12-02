@@ -1394,6 +1394,18 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
         ));
     }
 
+    // The read of how waits stand is a WorkGraph method. It is appended
+    // after the last method the catalog held before it (`mob/member_job`),
+    // which itself stands after the methods of the last release.
+    if options.workgraph_enabled {
+        methods.push(RpcMethodDescriptor::typed(
+            "workgraph/waits",
+            "Read how WorkGraph waits and their wakes stand",
+            "WorkWaitStatusRequest",
+            "WorkWaitStatusPage",
+        ));
+    }
+
     methods
 }
 
@@ -1668,6 +1680,7 @@ mod tests {
             "workgraph/events",
             "workgraph/goal/status",
             "workgraph/attention/list",
+            "workgraph/waits",
         ] {
             assert!(
                 methods.iter().any(|m| m == supported),
@@ -1694,6 +1707,57 @@ mod tests {
                 "mutating WorkGraph RPC method must not be advertised: {retired}"
             );
         }
+    }
+
+    /// The read of how waits stand: one WorkGraph method with its typed
+    /// request and result, answered inline, appended after the methods of
+    /// the released catalog (the last is `comms/peers`) and after the method
+    /// the catalog held before it (`mob/member_job`), and absent without
+    /// the WorkGraph surface. It does not have to be the last: another
+    /// appended method may follow.
+    #[test]
+    fn waits_method_follows_the_released_methods_and_the_workgraph_surface() {
+        let methods = rpc_method_catalog(RpcMethodCatalogOptions::documented_surface());
+        let descriptors: Vec<_> = methods
+            .iter()
+            .filter(|method| method.name == "workgraph/waits")
+            .collect();
+        assert_eq!(
+            descriptors.len(),
+            1,
+            "missing or duplicated descriptor for workgraph/waits"
+        );
+        assert_eq!(descriptors[0].params_type, Some("WorkWaitStatusRequest"));
+        assert_eq!(descriptors[0].result_type, Some("WorkWaitStatusPage"));
+        assert_eq!(
+            descriptors[0].request_lifecycle.resolve(None),
+            RequestLifecycle::InlineObservation,
+            "workgraph/waits answers inline"
+        );
+        let position = |name: &str| {
+            methods
+                .iter()
+                .position(|method| method.name == name)
+                .unwrap_or_else(|| panic!("{name} is in the catalog"))
+        };
+        assert!(
+            position("workgraph/waits") > position("comms/peers"),
+            "the read of waits is appended after the released methods"
+        );
+        assert!(
+            position("workgraph/waits") > position("mob/member_job"),
+            "the read of waits is appended after the method the catalog held before it"
+        );
+        let without_workgraph = rpc_method_names(RpcMethodCatalogOptions {
+            workgraph_enabled: false,
+            ..RpcMethodCatalogOptions::documented_surface()
+        });
+        assert!(
+            !without_workgraph
+                .iter()
+                .any(|name| name == "workgraph/waits"),
+            "the read of waits needs the WorkGraph surface"
+        );
     }
 
     /// Catalog totality (Generated-Artifact Theater closure): every public

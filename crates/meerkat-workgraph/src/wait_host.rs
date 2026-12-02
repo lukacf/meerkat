@@ -1,0 +1,627 @@
+//! The host's side of waits.
+//!
+//! WorkGraph owns each wait and decides how it ends. It owns no timer and
+//! delivers nothing. A host that fires deadlines and delivers wakes works
+//! through this module:
+//!
+//! - [`WorkWaitTimer`] is the timer the host lends: a wait an agent opens is
+//!   armed there before it is recorded, and the host is told when a commit
+//!   may have left wakes owed. The timer sits in the [`WorkWaitTimerSlot`] of
+//!   the store, so every service and tool surface over one store handle sees
+//!   the same timer, and `workgraph_wait` is offered only while one is there.
+//! - [`WorkWaitHost`] reads and ends waits across the whole store, every
+//!   realm and namespace, page by page. It takes the store, not a scoped
+//!   service, and no tool reaches it.
+
+use std::fmt;
+use std::sync::{Arc, PoisonError, RwLock};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::WorkGraphError;
+use crate::store::WorkGraphStore;
+use crate::types::{GoalAttentionTarget, WorkItemId, WorkNamespace, WorkOwnerKey, WorkOwnerKind};
+use crate::wait::{
+    WorkWait, WorkWaitDeadlineObservation, WorkWaitId, WorkWaitPageCursor, WorkWaitUnreadable,
+    WorkWaitWake, WorkWaitWakeDeliveryOutcome, WorkWaitWakeRecipient, WorkWaitWakeRecipientKind,
+};
+
+/// What a wake is addressed to, as a host tells recipients apart when it
+/// says which wakes it delivers. Read from the typed target, never from a
+/// name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkWaitWakeTargetKind {
+    /// A session, named by its id: a session target, or an owner key of the
+    /// session kind.
+    Session,
+    /// A mob member, named by its [`WorkOwnerKey::mob_agent`] key.
+    MobAgentOwner,
+    /// Any other owner key: a principal, a label, a mob, or an agent key
+    /// that is not a mob member's.
+    OtherOwner,
+}
+
+impl WorkWaitWakeTargetKind {
+    #[must_use]
+    pub fn of_owner_key(owner_key: &WorkOwnerKey) -> Self {
+        if owner_key.kind == WorkOwnerKind::Session {
+            Self::Session
+        } else if owner_key.as_mob_agent().is_some() {
+            Self::MobAgentOwner
+        } else {
+            Self::OtherOwner
+        }
+    }
+
+    #[must_use]
+    pub fn of_target(target: &GoalAttentionTarget) -> Self {
+        match target {
+            GoalAttentionTarget::Session { .. } => Self::Session,
+            GoalAttentionTarget::Owner { owner_key } => Self::of_owner_key(owner_key),
+        }
+    }
+
+    #[must_use]
+    pub fn of_recipient(recipient: &WorkWaitWakeRecipient) -> Self {
+        match recipient {
+            WorkWaitWakeRecipient::Waiter { target } => Self::of_target(target),
+            WorkWaitWakeRecipient::Owner { owner_key } => Self::of_owner_key(owner_key),
+        }
+    }
+}
+
+/// Whether the host that armed a wait's deadline can deliver a wake of that
+/// wait itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkWaitWakeDelivery {
+    /// This host delivers the wake when it is owed.
+    Delivered,
+    /// This host cannot reach the recipient: the wake is recorded as owed
+    /// and stays owed until a host that can reach the recipient delivers it.
+    OwedOnly,
+}
+
+/// The wait a timer is asked to arm a deadline for. The wait is not recorded
+/// yet; `wait_id` is the id it will have.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct WorkWaitTimerRequest {
+    pub wait_id: WorkWaitId,
+    pub realm_id: String,
+    pub namespace: WorkNamespace,
+    pub item_id: WorkItemId,
+    pub deadline_at: DateTime<Utc>,
+    pub waiter: GoalAttentionTarget,
+}
+
+/// What a timer answers once the deadline is armed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WorkWaitTimerArmed {
+    /// The id of the schedule that fires the deadline, as the waiter can see
+    /// it in its schedule list.
+    pub timer_schedule_id: String,
+    /// Whether this host can deliver the waiter's wake.
+    pub waiter_wake: WorkWaitWakeDelivery,
+    /// The kinds of recipient this host delivers wakes to. A wake for any
+    /// other kind stays owed.
+    pub delivered_recipient_kinds: Vec<WorkWaitWakeTargetKind>,
+}
+
+impl WorkWaitTimerArmed {
+    pub fn new(
+        timer_schedule_id: impl Into<String>,
+        waiter_wake: WorkWaitWakeDelivery,
+        delivered_recipient_kinds: Vec<WorkWaitWakeTargetKind>,
+    ) -> Self {
+        Self {
+            timer_schedule_id: timer_schedule_id.into(),
+            waiter_wake,
+            delivered_recipient_kinds,
+        }
+    }
+}
+
+/// A deadline that was not armed. Either way no wait is recorded.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WorkWaitTimerError {
+    /// The host declined to arm this deadline; nothing was armed.
+    #[error("the host refused to arm the wait's deadline: {reason}")]
+    Refused { reason: String },
+    /// The host tried and could not arm the deadline.
+    #[error("the host could not arm the wait's deadline: {reason}")]
+    Failed { reason: String },
+}
+
+impl WorkWaitTimerError {
+    pub fn refused(reason: impl Into<String>) -> Self {
+        Self::Refused {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn failed(reason: impl Into<String>) -> Self {
+        Self::Failed {
+            reason: reason.into(),
+        }
+    }
+}
+
+/// The timer a host lends to the waits of one store.
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait WorkWaitTimer: Send + Sync {
+    /// Arm the deadline of a wait that is about to be recorded, under the id
+    /// the wait will have. Called before the wait row is written.
+    async fn arm(
+        &self,
+        request: &WorkWaitTimerRequest,
+    ) -> Result<WorkWaitTimerArmed, WorkWaitTimerError>;
+
+    /// A commit may have left wakes owed (an item became terminal). Must not
+    /// block and must not fail the caller; a lost call is recovered by the
+    /// next timer run or the next start.
+    fn wakes_may_be_owed(&self);
+}
+
+/// Where a store keeps the timer its host lends. Empty when made; clones
+/// share one cell.
+#[derive(Clone, Default)]
+pub struct WorkWaitTimerSlot {
+    timer: Arc<RwLock<Option<Arc<dyn WorkWaitTimer>>>>,
+}
+
+impl WorkWaitTimerSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lend `timer` to the store. A timer installed earlier is replaced: the
+    /// host that installed last arms the waits opened from now on.
+    pub fn install(&self, timer: Arc<dyn WorkWaitTimer>) {
+        *self.timer.write().unwrap_or_else(PoisonError::into_inner) = Some(timer);
+    }
+
+    /// The timer installed now, if any.
+    pub fn installed(&self) -> Option<Arc<dyn WorkWaitTimer>> {
+        self.timer
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Take the timer back. From now on no wait is opened through a tool
+    /// over this store until a timer is installed again.
+    pub fn clear(&self) {
+        *self.timer.write().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Take `timer` back if it is the timer installed now, and say whether
+    /// it was. A host that stops calls this with its own timer, so it never
+    /// takes back the timer a host that started later installed.
+    pub fn clear_if(&self, timer: &Arc<dyn WorkWaitTimer>) -> bool {
+        let mut installed = self.timer.write().unwrap_or_else(PoisonError::into_inner);
+        // The same timer object, by its address: two timers of one type are
+        // two timers.
+        let is_installed = installed
+            .as_ref()
+            .is_some_and(|current| std::ptr::addr_eq(Arc::as_ptr(current), Arc::as_ptr(timer)));
+        if is_installed {
+            *installed = None;
+        }
+        is_installed
+    }
+
+    /// Tell the installed timer, if any, that a commit left wakes owed.
+    pub(crate) fn wakes_may_be_owed(&self) {
+        if let Some(timer) = self.installed() {
+            timer.wakes_may_be_owed();
+        }
+    }
+}
+
+impl fmt::Debug for WorkWaitTimerSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkWaitTimerSlot")
+            .field("installed", &self.installed().is_some())
+            .finish()
+    }
+}
+
+/// The answer to a wait opened with its deadline armed: the wait, the
+/// schedule that fires its deadline, and what the arming host delivers, so
+/// that no wake is promised that nobody will deliver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WorkWaitReceipt {
+    pub wait: WorkWait,
+    pub timer_schedule_id: String,
+    pub waiter_wake: WorkWaitWakeDelivery,
+    pub delivered_recipient_kinds: Vec<WorkWaitWakeTargetKind>,
+}
+
+/// Why a wait was not opened with an armed deadline. In every case no wait
+/// row was written by this call.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum WorkWaitOpenError {
+    /// No host lends a timer to this store, so nothing would fire the
+    /// deadline.
+    #[error("no host arms wait deadlines for this store; no wait was opened")]
+    TimerNotInstalled,
+    /// The timer did not arm the deadline.
+    #[error("{0}; no wait was opened")]
+    Timer(#[from] WorkWaitTimerError),
+    /// WorkGraph refused the wait or could not record it.
+    #[error(transparent)]
+    WorkGraph(#[from] WorkGraphError),
+}
+
+/// Why a sweep could not observe one wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkWaitSweepFailureCause {
+    /// The store could not read the wait's row: its column could not be
+    /// read, its JSON does not decode, the wait it decodes to is not valid
+    /// for its lifecycle state, or it does not carry the key of its row.
+    RowUnreadable,
+    /// The wait's row was read, and the observation of the wait failed: its
+    /// own commit, or a read inside it.
+    ObservationFailed,
+}
+
+/// One wait a sweep could not observe. The key is given as the store names
+/// the row.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct WorkWaitSweepFailure {
+    pub realm_id: String,
+    pub namespace: String,
+    pub wait_id: String,
+    pub error: WorkGraphError,
+    /// Whether the row could not be read or its observation failed. A later
+    /// sweep may observe a wait whose observation failed; nothing a sweep
+    /// does mends a row the store cannot read.
+    pub cause: WorkWaitSweepFailureCause,
+}
+
+impl WorkWaitSweepFailure {
+    /// One wait a sweep could not observe, with why.
+    pub fn new(
+        realm_id: impl Into<String>,
+        namespace: impl Into<String>,
+        wait_id: impl Into<String>,
+        error: WorkGraphError,
+        cause: WorkWaitSweepFailureCause,
+    ) -> Self {
+        Self {
+            realm_id: realm_id.into(),
+            namespace: namespace.into(),
+            wait_id: wait_id.into(),
+            error,
+            cause,
+        }
+    }
+}
+
+impl From<WorkWaitUnreadable> for WorkWaitSweepFailure {
+    fn from(row: WorkWaitUnreadable) -> Self {
+        Self {
+            realm_id: row.realm_id,
+            namespace: row.namespace,
+            wait_id: row.wait_id,
+            error: row.error,
+            cause: WorkWaitSweepFailureCause::RowUnreadable,
+        }
+    }
+}
+
+/// What one sweep over the due waits of a store did.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct WorkWaitSweep {
+    /// Waits the sweep observed.
+    pub observed: usize,
+    /// Waits this sweep ended: timed out, or satisfied because their item
+    /// was found terminal.
+    pub ended: usize,
+    /// Waits the sweep could not read or observe. Each stays as it was.
+    pub failures: Vec<WorkWaitSweepFailure>,
+}
+
+/// One wake a store owes, with what a host needs to deliver it and to report
+/// the delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WorkWaitOwedWake {
+    /// The wake: its stable key, wait, item, recipient and reason.
+    pub wake: WorkWaitWake,
+    pub realm_id: String,
+    pub namespace: WorkNamespace,
+    /// The deadline the wait was opened with.
+    pub deadline_at: DateTime<Utc>,
+    /// When the wait ended.
+    pub ended_at: DateTime<Utc>,
+    /// The id of the schedule a host armed to carry this wait's wakes, as
+    /// the wait's record holds it
+    /// ([`WorkWait::wake_carrier_schedule_id`]).
+    pub carrier_schedule_id: Option<String>,
+}
+
+/// One page of the wakes a store owes. `next` continues after the last wait
+/// this page read; `None` says the list ended here.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct WorkWaitWakePage {
+    pub wakes: Vec<WorkWaitOwedWake>,
+    pub unreadable: Vec<WorkWaitUnreadable>,
+    pub next: Option<WorkWaitPageCursor>,
+}
+
+/// A host's handle on the waits of a whole store.
+///
+/// It reads every realm and namespace of the store, which no scoped service
+/// does, so only the composition that owns the store makes one. It opens no
+/// wait and adds nothing to a store that holds none.
+#[derive(Clone)]
+pub struct WorkWaitHost {
+    store: Arc<dyn WorkGraphStore>,
+}
+
+impl WorkWaitHost {
+    pub fn new(store: Arc<dyn WorkGraphStore>) -> Self {
+        Self { store }
+    }
+
+    /// Observe, at `observed_at`, every waiting wait of the store whose
+    /// deadline has passed by then, reading the list `page_limit` waits at a
+    /// time until it ends. Each wait is judged with its item in its own
+    /// commit: it times out, or is satisfied when its item is found
+    /// terminal. A wait that cannot be read or observed is reported and the
+    /// sweep goes on; only a list that cannot be read at all fails the call.
+    pub async fn observe_due(
+        &self,
+        observed_at: DateTime<Utc>,
+        page_limit: usize,
+    ) -> Result<WorkWaitSweep, WorkGraphError> {
+        let page_limit = page_limit.max(1);
+        let mut sweep = WorkWaitSweep::default();
+        let mut after: Option<WorkWaitPageCursor> = None;
+        loop {
+            let page = self
+                .store
+                .list_due_waiting_waits_store_wide(observed_at, after.as_ref(), page_limit)
+                .await?;
+            sweep
+                .failures
+                .extend(page.unreadable.into_iter().map(WorkWaitSweepFailure::from));
+            for wait in page.waits {
+                sweep.observed += 1;
+                // The list only names candidates; the wait is judged again,
+                // with its item, in the observation's own commit.
+                match self
+                    .store
+                    .observe_wait_deadline_atomically(
+                        &wait.realm_id,
+                        &wait.namespace,
+                        &wait.wait_id,
+                        observed_at,
+                    )
+                    .await
+                {
+                    Ok(Some(observation)) => {
+                        if observation.outcome.ended_the_wait() {
+                            sweep.ended += 1;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => sweep.failures.push(WorkWaitSweepFailure {
+                        realm_id: wait.realm_id,
+                        namespace: wait.namespace.as_str().to_string(),
+                        wait_id: wait.wait_id.as_str().to_string(),
+                        error,
+                        cause: WorkWaitSweepFailureCause::ObservationFailed,
+                    }),
+                }
+            }
+            match page.next {
+                // A list that answers the cursor it was given would never
+                // end; stop there.
+                Some(next) if after.as_ref() != Some(&next) => after = Some(next),
+                _ => break,
+            }
+        }
+        Ok(sweep)
+    }
+
+    /// One page of the wakes the store owes and a host has yet to deliver,
+    /// across every realm and namespace: a wake recorded as delivered is not
+    /// listed, and neither is one that ended as undeliverable. `page_limit`
+    /// counts waits; a wait owes at most two wakes.
+    pub async fn owed_wakes(
+        &self,
+        after: Option<&WorkWaitPageCursor>,
+        page_limit: usize,
+    ) -> Result<WorkWaitWakePage, WorkGraphError> {
+        let page = self
+            .store
+            .list_waits_with_undelivered_wakes_store_wide(after, page_limit.max(1))
+            .await?;
+        let mut wakes = Vec::new();
+        for wait in &page.waits {
+            // Only a wait that has ended owes a wake.
+            let Some(ended_at) = wait.ended_at() else {
+                continue;
+            };
+            for wake in wait.undelivered_wakes() {
+                wakes.push(WorkWaitOwedWake {
+                    wake,
+                    realm_id: wait.realm_id.clone(),
+                    namespace: wait.namespace.clone(),
+                    deadline_at: wait.deadline_at,
+                    ended_at,
+                    carrier_schedule_id: wait.wake_carrier_schedule_id.clone(),
+                });
+            }
+        }
+        Ok(WorkWaitWakePage {
+            wakes,
+            unreadable: page.unreadable,
+            next: page.next,
+        })
+    }
+
+    /// Observe one wait at `observed_at`. `None` says the scope holds no
+    /// such wait.
+    pub async fn observe_wait(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        observed_at: DateTime<Utc>,
+    ) -> Result<Option<WorkWaitDeadlineObservation>, WorkGraphError> {
+        self.store
+            .observe_wait_deadline_atomically(realm_id, namespace, wait_id, observed_at)
+            .await
+    }
+
+    /// Report that the wake a wait owed to `recipient` was delivered. A wait
+    /// the scope does not hold owes nothing and answers
+    /// [`WorkWaitWakeDeliveryOutcome::NotOwed`].
+    pub async fn record_wake_delivered(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+    ) -> Result<WorkWaitWakeDeliveryOutcome, WorkGraphError> {
+        Ok(self
+            .store
+            .record_wait_wake_delivered_atomically(realm_id, namespace, wait_id, recipient)
+            .await?
+            .map_or(WorkWaitWakeDeliveryOutcome::NotOwed, |(_, outcome)| outcome))
+    }
+
+    /// Report that the wake a wait owed to `recipient` can never be
+    /// delivered: its recipient can never be woken. The wake ends and is no
+    /// longer owed. A recipient that exists and cannot be woken right now is
+    /// not this case; its wake stays owed. A wait the scope does not hold
+    /// owes nothing and answers [`WorkWaitWakeDeliveryOutcome::NotOwed`].
+    pub async fn record_wake_undeliverable(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+    ) -> Result<WorkWaitWakeDeliveryOutcome, WorkGraphError> {
+        Ok(self
+            .store
+            .record_wait_wake_undeliverable_atomically(realm_id, namespace, wait_id, recipient)
+            .await?
+            .map_or(WorkWaitWakeDeliveryOutcome::NotOwed, |(_, outcome)| outcome))
+    }
+
+    /// Report, at `observed_at`, that no host can find the owner of the wake
+    /// a wait owes to `recipient`: nobody this host can ask holds that
+    /// owner. An owner a host holds and cannot wake right now is not this
+    /// case, and neither is an owner that ended. The wake ends only once
+    /// the wait's deadline plus [`crate::WORK_WAIT_OWNER_NOT_FOUND_AGE`] has
+    /// passed at `observed_at`
+    /// ([`WorkWaitWakeDeliveryOutcome::EndedOwnerNotFound`]); before that it
+    /// stays owed
+    /// ([`WorkWaitWakeDeliveryOutcome::OwnerNotFoundTooEarly`]). A wait the
+    /// scope does not hold owes nothing and answers
+    /// [`WorkWaitWakeDeliveryOutcome::NotOwed`].
+    pub async fn record_wake_owner_not_found(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+        observed_at: DateTime<Utc>,
+    ) -> Result<WorkWaitWakeDeliveryOutcome, WorkGraphError> {
+        Ok(self
+            .store
+            .record_wait_wake_owner_not_found_atomically(
+                realm_id,
+                namespace,
+                wait_id,
+                recipient,
+                observed_at,
+            )
+            .await?
+            .map_or(WorkWaitWakeDeliveryOutcome::NotOwed, |(_, outcome)| outcome))
+    }
+
+    /// Report, at `observed_at`, that this host holds the recipient of the
+    /// wake a wait owes to `recipient` and will never deliver the wake to
+    /// it: a typed fact this host holds about its own record. Another host
+    /// that serves the same store may still deliver the wake, so it stays
+    /// owed until the wait's deadline plus
+    /// [`crate::WORK_WAIT_OWNER_NOT_FOUND_AGE`] has passed at `observed_at`
+    /// ([`WorkWaitWakeDeliveryOutcome::NeverDeliveredHereTooEarly`]); from
+    /// then on the report ends it as undeliverable
+    /// ([`WorkWaitWakeDeliveryOutcome::EndedUndeliverable`]). A recipient
+    /// that cannot be woken right now is not this case. A wait the scope
+    /// does not hold owes nothing and answers
+    /// [`WorkWaitWakeDeliveryOutcome::NotOwed`].
+    pub async fn record_wake_never_delivered_here(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        recipient: WorkWaitWakeRecipientKind,
+        observed_at: DateTime<Utc>,
+    ) -> Result<WorkWaitWakeDeliveryOutcome, WorkGraphError> {
+        Ok(self
+            .store
+            .record_wait_wake_never_delivered_here_atomically(
+                realm_id,
+                namespace,
+                wait_id,
+                recipient,
+                observed_at,
+            )
+            .await?
+            .map_or(WorkWaitWakeDeliveryOutcome::NotOwed, |(_, outcome)| outcome))
+    }
+
+    /// Read one wait as the store holds it. `None` says the scope holds no
+    /// such wait.
+    pub async fn wait(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+    ) -> Result<Option<WorkWait>, WorkGraphError> {
+        self.store.get_wait(realm_id, namespace, wait_id).await
+    }
+
+    /// Record on a wait the id of the schedule this host armed to carry the
+    /// wait's wakes, or remove it with `None` once the host deleted that
+    /// schedule. The wait's lifecycle does not change. The answer says
+    /// whether the scope holds the wait.
+    pub async fn record_wake_carrier(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        wait_id: &WorkWaitId,
+        carrier_schedule_id: Option<&str>,
+    ) -> Result<bool, WorkGraphError> {
+        Ok(self
+            .store
+            .record_wait_wake_carrier_atomically(realm_id, namespace, wait_id, carrier_schedule_id)
+            .await?
+            .is_some())
+    }
+}

@@ -56432,6 +56432,9 @@ fn summarize_runtime_parity_driver_error(error: &RuntimeDriverError) -> String {
         RuntimeDriverError::ReasoningEffortRefused(refusal) => {
             format!("reasoning_effort_refused:{:?}", refusal.reason)
         }
+        RuntimeDriverError::ProviderAuthFailed(failure) => {
+            format!("provider_auth_failed:{}", failure.failure.kind.as_str())
+        }
         RuntimeDriverError::InputIdempotencyConflict { existing_id } => {
             format!("input_idempotency_conflict:{existing_id}")
         }

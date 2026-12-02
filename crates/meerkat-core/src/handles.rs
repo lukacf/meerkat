@@ -725,6 +725,23 @@ pub enum CredentialUseDisposition {
     AlreadyRefreshing,
 }
 
+/// Machine-owned verdict on a stored publication of a lease's credential
+/// that the lease did not publish itself (a sign-in another process stored).
+///
+/// Decided by the per-credential AuthMachine's stored-publication adoption
+/// classifier from its own phase, whether it holds a credential and its own
+/// publication time, plus the stored record's publication time. The shell
+/// that read the record restores the lease from it on [`Self::Take`] and
+/// never decides the verdict itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredPublicationAdoption {
+    /// The lease requires a new sign-in for the credential it holds, and the
+    /// record was published strictly after that credential: take the record.
+    Take,
+    /// Every other case: keep the lease as it is.
+    Keep,
+}
+
 /// Pure provider-runtime observations fed to the AuthMachine's OAuth-login
 /// cached-vs-refresh disposition classifier.
 ///
@@ -2836,6 +2853,62 @@ pub trait AuthLeaseHandle: Send + Sync + std::any::Any {
         Err(DslTransitionError::no_matching(
             "AuthLeaseHandle::resolve_credential_use_admission",
             "classifying credential-use admission requires generated AuthMachine authority",
+        ))
+    }
+
+    /// Classify whether the lease takes a stored publication of its
+    /// credential that it did not publish itself, by the record's
+    /// publication time `stored_published_at_millis` (from the record's
+    /// durable marker).
+    ///
+    /// Drives the per-credential AuthMachine's
+    /// `ResolveStoredPublicationAdoption` read-only classifier over the live
+    /// machine and mirrors the emitted `StoredPublicationAdoptionResolved`
+    /// verdict. The AuthMachine owns the complete policy: take only for a
+    /// lease that requires a new sign-in for a credential it holds, whose
+    /// own publication is strictly earlier. A caller restores the lease from
+    /// the record on [`StoredPublicationAdoption::Take`]; that restore makes
+    /// the record's time the lease's own, so a record is taken at most once.
+    ///
+    /// Production handles must implement this through generated AuthMachine
+    /// authority. The default fails closed so a handwritten handle cannot
+    /// decide which stored sign-in a lease takes.
+    fn resolve_stored_publication_adoption(
+        &self,
+        lease_key: &LeaseKey,
+        stored_published_at_millis: u64,
+    ) -> Result<StoredPublicationAdoption, DslTransitionError> {
+        let _ = (lease_key, stored_published_at_millis);
+        Err(DslTransitionError::no_matching(
+            "AuthLeaseHandle::resolve_stored_publication_adoption",
+            "classifying a stored publication requires generated AuthMachine authority",
+        ))
+    }
+
+    /// Take a stored publication of the lease's credential that the lease
+    /// did not publish itself, when the AuthMachine says so: classify the
+    /// record by its publication time
+    /// ([`Self::resolve_stored_publication_adoption`]) and, on
+    /// [`StoredPublicationAdoption::Take`], restore the lease from that same
+    /// `publication` through the generated `RestoreAuthoritySnapshot` input.
+    ///
+    /// The verdict and the restore it asks for run as one step over the
+    /// lease: nothing changes the lease between them, and the record
+    /// restored is the record that was classified, never one read later.
+    /// On [`StoredPublicationAdoption::Keep`] nothing changes.
+    ///
+    /// Production handles must implement this through generated AuthMachine
+    /// authority. The default fails closed so a handwritten handle cannot
+    /// decide which stored sign-in a lease takes.
+    fn take_stored_publication(
+        &self,
+        lease_key: &LeaseKey,
+        publication: &crate::generated::auth_lease_durable_lifecycle_marker::AuthLeaseDurableRestorePublication,
+    ) -> Result<StoredPublicationAdoption, DslTransitionError> {
+        let _ = (lease_key, publication);
+        Err(DslTransitionError::no_matching(
+            "AuthLeaseHandle::take_stored_publication",
+            "taking a stored publication requires generated AuthMachine authority",
         ))
     }
 

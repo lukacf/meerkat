@@ -2185,7 +2185,30 @@ impl MeerkatMachine {
         admission_custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
     ) -> Result<MeerkatMachineCommandResult, RuntimeDriverError> {
         match self
-            .execute_meerkat_machine_ingress_command_unflattened(command, admission_custody)
+            .execute_meerkat_machine_ingress_command_unflattened(command, admission_custody, None)
+            .await
+        {
+            Ok(MeerkatMachineCommandResult::AcceptAdmittedThenFailed(failed)) => Err(failed.error),
+            other => other,
+        }
+    }
+
+    /// The ingress command for an input admitted beside request-only turn
+    /// context: the context rides the admission to the row it writes and is
+    /// no part of the command or of the input. Its caller reads a result or
+    /// an error and nothing beside it, as the callers of
+    /// [`Self::execute_meerkat_machine_ingress_command_with_custody`] do.
+    pub(super) async fn execute_meerkat_machine_ingress_command_with_turn_context(
+        &self,
+        command: MeerkatMachineCommand,
+        admitted_turn_context: meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+    ) -> Result<MeerkatMachineCommandResult, RuntimeDriverError> {
+        match self
+            .execute_meerkat_machine_ingress_command_unflattened(
+                command,
+                None,
+                Some(admitted_turn_context),
+            )
             .await
         {
             Ok(MeerkatMachineCommandResult::AcceptAdmittedThenFailed(failed)) => Err(failed.error),
@@ -2204,8 +2227,12 @@ impl MeerkatMachine {
         caller: &str,
     ) -> AcceptCommandEnd {
         AcceptCommandEnd::from_command_result(
-            self.execute_meerkat_machine_ingress_command_unflattened(command, admission_custody)
-                .await,
+            self.execute_meerkat_machine_ingress_command_unflattened(
+                command,
+                admission_custody,
+                None,
+            )
+            .await,
             caller,
         )
     }
@@ -2313,6 +2340,7 @@ impl MeerkatMachine {
         &self,
         command: MeerkatMachineCommand,
         admission_custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+        admitted_turn_context: Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
     ) -> Result<MeerkatMachineCommandResult, RuntimeDriverError> {
         let spawner = MachineCleanupTaskSpawner::acquire()?;
         let (session_id, input) = match &command {
@@ -2356,6 +2384,7 @@ impl MeerkatMachine {
                         command,
                         credential_custody,
                         admission_custody,
+                        admitted_turn_context,
                     )
                     .await
             })
@@ -2372,6 +2401,9 @@ impl MeerkatMachine {
         command: MeerkatMachineCommand,
         credential_custody: super::credential_custody::NativeCredentialCustody,
         mut admission_custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+        mut admitted_turn_context: Option<
+            meerkat_core::lifecycle::run_primitive::TurnRequestContext,
+        >,
     ) -> Result<MeerkatMachineCommandResult, RuntimeDriverError> {
         // Shared with the owned admission write, which keeps its copy until
         // the store answers.
@@ -2672,7 +2704,8 @@ impl MeerkatMachine {
                     let resolved = resolved
                         .with_replay_policy(replay_policy)
                         .with_admission_requirement(admission_requirement)
-                        .with_peer_message_marks(peer_message_marks);
+                        .with_peer_message_marks(peer_message_marks)
+                        .with_admitted_turn_context(admitted_turn_context.take());
                     let flags = resolved.coarse_flags();
                     let stages_run_boundary = resolved.stages_run_boundary();
                     self.preview_session_dsl_input(

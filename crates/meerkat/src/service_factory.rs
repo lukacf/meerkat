@@ -61,10 +61,15 @@ struct PendingFactoryHeadCanonicalBoundary {
     prepared: PreparedHeadCanonicalRuntimeBoundary,
 }
 
+/// `auth_failure_detail` is what the provider runtime stated for the
+/// build's provider-auth failure, taken from the build's slot
+/// ([`AgentFactory::with_auth_failure_detail_slot`]); it is used only for
+/// such a failure.
 fn build_agent_error_to_session_error(
     error: BuildAgentError,
     provider: Option<meerkat_core::Provider>,
     auth_binding: Option<&meerkat_core::AuthBindingRef>,
+    auth_failure_detail: Option<meerkat_core::AuthFailureDetail>,
 ) -> SessionError {
     match error {
         BuildAgentError::RuntimeProfile(refusal) => SessionError::CapabilityUnavailable(refusal),
@@ -82,13 +87,14 @@ fn build_agent_error_to_session_error(
                     auth_kind = %kind.as_str(),
                     "provider authentication prevented session materialization"
                 );
-                SessionError::provider_auth_failure(
+                SessionError::provider_auth_failure_with_detail(
                     meerkat_core::service::SessionProviderAuthFailure {
                         kind,
                         provider,
                         realm_id: auth_binding.map(|binding| binding.realm.clone()),
                         binding_id: auth_binding.map(|binding| binding.binding.clone()),
                     },
+                    auth_failure_detail,
                 )
             }
             None => SessionError::build_llm_identity_unresolvable(format!(
@@ -2374,7 +2380,14 @@ impl FactoryAgentBuilder {
         // The relieved build and both constructions inside it are built in
         // their own frames: at opt-level 0 each awaited future reserved
         // twice its size in the poll frame awaiting it.
-        let factory = self.factory.clone();
+        // What the provider runtime adds to the kind of a provider-auth
+        // failure of this build: the errors a build fails with carry none,
+        // so this build's clone of the factory hands its resolutions a slot.
+        let auth_failure_detail = meerkat_core::AuthFailureDetailSlot::new();
+        let factory = self
+            .factory
+            .clone()
+            .with_auth_failure_detail_slot(auth_failure_detail.clone());
         let agent = meerkat_runtime::stack_relief::box_in_own_frame(move || {
             meerkat_runtime::stack_relief::relieve_caller_stack(move || async move {
                 match surface_gate {
@@ -2403,6 +2416,7 @@ impl FactoryAgentBuilder {
                 error,
                 provider_error_context,
                 auth_binding_error_context.as_ref(),
+                auth_failure_detail.take(),
             )
         })?;
         Ok(FactoryAgent {
@@ -2568,6 +2582,7 @@ mod tests {
             )),
             Some(Provider::OpenAI),
             None,
+            None,
         );
 
         assert!(error.is_build_llm_identity_unresolvable());
@@ -2582,6 +2597,7 @@ mod tests {
                 family: "comms".to_string(),
             }),
             Some(Provider::OpenAI),
+            None,
             None,
         );
 
@@ -2635,6 +2651,7 @@ mod tests {
                 BuildAgentError::ReasoningEffortRefused(Box::new(refusal.clone())),
                 Some(Provider::Anthropic),
                 None,
+                None,
             );
             assert!(
                 matches!(
@@ -2673,6 +2690,7 @@ mod tests {
             )),
             Some(Provider::OpenAI),
             Some(&binding),
+            None,
         );
 
         assert!(error.is_build_llm_identity_unresolvable());
@@ -2715,6 +2733,7 @@ mod tests {
             )),
             Some(Provider::OpenAI),
             Some(&binding),
+            None,
         );
         println!("build that needs a new sign-in: session error Display = {error}");
         println!(
@@ -2771,6 +2790,7 @@ mod tests {
             )),
             Some(Provider::OpenAI),
             None,
+            None,
         );
 
         assert!(!error.to_string().contains("sentinel-token-endpoint-body"));
@@ -2798,6 +2818,7 @@ mod tests {
             )),
             Some(Provider::OpenAI),
             None,
+            None,
         );
 
         assert!(!error.to_string().contains("sentinel-exchange-answer"));
@@ -2808,6 +2829,55 @@ mod tests {
         assert!(failure.kind.clears_on_its_own());
         let data = error.structured_data().expect("structured auth failure");
         assert_eq!(data["kind"], "source_unavailable");
+        assert_eq!(error.provider_auth_failure_detail(), None);
+        assert!(data.get("detail").is_none(), "no detail is no member");
+    }
+
+    /// A source failure for which the provider runtime stated a typed
+    /// detail into the build's slot (a token exchange the provider refused
+    /// without naming a reason) keeps its kind and carries the detail on the
+    /// session error: by name in the typed data, and as the advice in the
+    /// public message. The error itself is the released one and holds no
+    /// detail. The source's own reason still stays out of both.
+    #[test]
+    fn a_refused_exchange_build_failure_carries_its_detail() {
+        let error = build_agent_error_to_session_error(
+            BuildAgentError::LlmClient(meerkat_client::FactoryError::ProviderAuth(
+                meerkat_llm_core::provider_runtime::ProviderAuthError::Auth(
+                    meerkat_core::AuthError::SourceUnavailable {
+                        reason: "sentinel-exchange-answer".to_string(),
+                    },
+                ),
+            )),
+            Some(Provider::OpenAI),
+            None,
+            Some(meerkat_core::AuthFailureDetail::TokenExchangeRefused),
+        );
+
+        let message = error.to_string();
+        assert!(!message.contains("sentinel-exchange-answer"), "{message}");
+        assert!(
+            message.ends_with(
+                "provider authentication failed: provider=openai kind=source_unavailable \
+                 detail=token_exchange_refused. The provider refused the account's token \
+                 exchange and named neither a rate limit nor an action on the account: try \
+                 again, and if it is refused again, sign in again or check the account's access."
+            ),
+            "{message}"
+        );
+        let failure = error
+            .provider_auth_failure_data()
+            .expect("a typed provider-auth failure");
+        assert_eq!(failure.kind, meerkat_core::AuthErrorKind::SourceUnavailable);
+        assert!(failure.kind.clears_on_its_own(), "the kind does not move");
+        assert_eq!(
+            error.provider_auth_failure_detail(),
+            Some(meerkat_core::AuthFailureDetail::TokenExchangeRefused)
+        );
+        let data = error.structured_data().expect("structured auth failure");
+        assert_eq!(data["kind"], "source_unavailable");
+        assert_eq!(data["detail"], "token_exchange_refused");
+        assert!(!data.to_string().contains("sentinel-exchange-answer"));
     }
 
     struct MockLlmClient {

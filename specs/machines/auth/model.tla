@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated semantic machine model for AuthMachine.
 
-CONSTANTS AuthLifecyclePhaseValues, BooleanValues, CredentialUseDispositionValues, CredentialUseIntentValues, NatValues, RefreshFailureDispositionValues, SetOfStringValues, SourceCredentialPublicationDispositionValues, StringValues, InputSamples_RestoreAuthoritySnapshot_last_refresh, InputSamples_RestoreAuthoritySnapshot_refresh_attempt, InputSamples_RestoreCredentialLifecycleSnapshot_last_refresh, InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attempt
+CONSTANTS AuthLifecyclePhaseValues, BooleanValues, CredentialUseDispositionValues, CredentialUseIntentValues, NatValues, RefreshFailureDispositionValues, SetOfStringValues, SourceCredentialPublicationDispositionValues, StoredPublicationAdoptionDispositionValues, StringValues, InputSamples_RestoreAuthoritySnapshot_last_refresh, InputSamples_RestoreAuthoritySnapshot_refresh_attempt, InputSamples_RestoreCredentialLifecycleSnapshot_last_refresh, InputSamples_RestoreCredentialLifecycleSnapshot_refresh_attempt
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -592,10 +592,10 @@ RestoreAuthoritySnapshotValid(lifecycle_phase, arg_expires_at, arg_last_refresh,
     /\ last_refresh' = arg_last_refresh
     /\ refresh_attempt' = arg_refresh_attempt
     /\ credential_present' = arg_credential_present
-    /\ credential_generation' = IF (arg_credential_generation > credential_generation) THEN arg_credential_generation ELSE credential_generation
+    /\ credential_generation' = IF (arg_credential_generation > (IF (arg_credential_present /\ (arg_credential_generation <= credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))) THEN (credential_generation + 1) ELSE credential_generation)) THEN arg_credential_generation ELSE IF (arg_credential_present /\ (arg_credential_generation <= credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))) THEN (credential_generation + 1) ELSE credential_generation
     /\ credential_published_at_millis' = arg_credential_published_at_millis
     /\ credential_material_fingerprint' = None
-    /\ adopted_marker_generation' = (IF (arg_credential_present /\ (arg_credential_generation < credential_generation)) THEN Some(arg_credential_generation) ELSE None)
+    /\ adopted_marker_generation' = (IF (arg_credential_present /\ (IF (arg_credential_generation < credential_generation) THEN TRUE ELSE ((arg_credential_generation = credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))))) THEN Some(arg_credential_generation) ELSE None)
     /\ released_publication_at_millis' = (IF arg_credential_present THEN None ELSE released_publication_at_millis)
     /\ UnchangedFrame_e68d2f8d143b21b0
 
@@ -609,10 +609,10 @@ RestoreAuthoritySnapshotExpiring(lifecycle_phase, arg_expires_at, arg_last_refre
     /\ last_refresh' = arg_last_refresh
     /\ refresh_attempt' = arg_refresh_attempt
     /\ credential_present' = arg_credential_present
-    /\ credential_generation' = IF (arg_credential_generation > credential_generation) THEN arg_credential_generation ELSE credential_generation
+    /\ credential_generation' = IF (arg_credential_generation > (IF (arg_credential_present /\ (arg_credential_generation <= credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))) THEN (credential_generation + 1) ELSE credential_generation)) THEN arg_credential_generation ELSE IF (arg_credential_present /\ (arg_credential_generation <= credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))) THEN (credential_generation + 1) ELSE credential_generation
     /\ credential_published_at_millis' = arg_credential_published_at_millis
     /\ credential_material_fingerprint' = None
-    /\ adopted_marker_generation' = (IF (arg_credential_present /\ (arg_credential_generation < credential_generation)) THEN Some(arg_credential_generation) ELSE None)
+    /\ adopted_marker_generation' = (IF (arg_credential_present /\ (IF (arg_credential_generation < credential_generation) THEN TRUE ELSE ((arg_credential_generation = credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))))) THEN Some(arg_credential_generation) ELSE None)
     /\ released_publication_at_millis' = (IF arg_credential_present THEN None ELSE released_publication_at_millis)
     /\ UnchangedFrame_e68d2f8d143b21b0
 
@@ -626,10 +626,10 @@ RestoreAuthoritySnapshotRefreshing(lifecycle_phase, arg_expires_at, arg_last_ref
     /\ last_refresh' = arg_last_refresh
     /\ refresh_attempt' = arg_refresh_attempt
     /\ credential_present' = arg_credential_present
-    /\ credential_generation' = IF (arg_credential_generation > credential_generation) THEN arg_credential_generation ELSE credential_generation
+    /\ credential_generation' = IF (arg_credential_generation > (IF (arg_credential_present /\ (arg_credential_generation <= credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))) THEN (credential_generation + 1) ELSE credential_generation)) THEN arg_credential_generation ELSE IF (arg_credential_present /\ (arg_credential_generation <= credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))) THEN (credential_generation + 1) ELSE credential_generation
     /\ credential_published_at_millis' = arg_credential_published_at_millis
     /\ credential_material_fingerprint' = None
-    /\ adopted_marker_generation' = (IF (arg_credential_present /\ (arg_credential_generation < credential_generation)) THEN Some(arg_credential_generation) ELSE None)
+    /\ adopted_marker_generation' = (IF (arg_credential_present /\ (IF (arg_credential_generation < credential_generation) THEN TRUE ELSE ((arg_credential_generation = credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))))) THEN Some(arg_credential_generation) ELSE None)
     /\ released_publication_at_millis' = (IF arg_credential_present THEN None ELSE released_publication_at_millis)
     /\ UnchangedFrame_e68d2f8d143b21b0
 
@@ -643,10 +643,10 @@ RestoreAuthoritySnapshotExpired(lifecycle_phase, arg_expires_at, arg_last_refres
     /\ last_refresh' = arg_last_refresh
     /\ refresh_attempt' = arg_refresh_attempt
     /\ credential_present' = arg_credential_present
-    /\ credential_generation' = IF (arg_credential_generation > credential_generation) THEN arg_credential_generation ELSE credential_generation
+    /\ credential_generation' = IF (arg_credential_generation > (IF (arg_credential_present /\ (arg_credential_generation <= credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))) THEN (credential_generation + 1) ELSE credential_generation)) THEN arg_credential_generation ELSE IF (arg_credential_present /\ (arg_credential_generation <= credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))) THEN (credential_generation + 1) ELSE credential_generation
     /\ credential_published_at_millis' = arg_credential_published_at_millis
     /\ credential_material_fingerprint' = None
-    /\ adopted_marker_generation' = (IF (arg_credential_present /\ (arg_credential_generation < credential_generation)) THEN Some(arg_credential_generation) ELSE None)
+    /\ adopted_marker_generation' = (IF (arg_credential_present /\ (IF (arg_credential_generation < credential_generation) THEN TRUE ELSE ((arg_credential_generation = credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))))) THEN Some(arg_credential_generation) ELSE None)
     /\ released_publication_at_millis' = (IF arg_credential_present THEN None ELSE released_publication_at_millis)
     /\ UnchangedFrame_e68d2f8d143b21b0
 
@@ -660,10 +660,10 @@ RestoreAuthoritySnapshotReauthRequired(lifecycle_phase, arg_expires_at, arg_last
     /\ last_refresh' = arg_last_refresh
     /\ refresh_attempt' = arg_refresh_attempt
     /\ credential_present' = arg_credential_present
-    /\ credential_generation' = IF (arg_credential_generation > credential_generation) THEN arg_credential_generation ELSE credential_generation
+    /\ credential_generation' = IF (arg_credential_generation > (IF (arg_credential_present /\ (arg_credential_generation <= credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))) THEN (credential_generation + 1) ELSE credential_generation)) THEN arg_credential_generation ELSE IF (arg_credential_present /\ (arg_credential_generation <= credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))) THEN (credential_generation + 1) ELSE credential_generation
     /\ credential_published_at_millis' = arg_credential_published_at_millis
     /\ credential_material_fingerprint' = None
-    /\ adopted_marker_generation' = (IF (arg_credential_present /\ (arg_credential_generation < credential_generation)) THEN Some(arg_credential_generation) ELSE None)
+    /\ adopted_marker_generation' = (IF (arg_credential_present /\ (IF (arg_credential_generation < credential_generation) THEN TRUE ELSE ((arg_credential_generation = credential_generation) /\ (IF (credential_present /\ (credential_published_at_millis # arg_credential_published_at_millis)) THEN TRUE ELSE ((credential_present = FALSE) /\ (released_publication_at_millis # None) /\ (released_publication_at_millis # arg_credential_published_at_millis)))))) THEN Some(arg_credential_generation) ELSE None)
     /\ released_publication_at_millis' = (IF arg_credential_present THEN None ELSE released_publication_at_millis)
     /\ UnchangedFrame_e68d2f8d143b21b0
 
@@ -2215,6 +2215,57 @@ MarkPublicationRefusedWithdrawnReleased(refused_credential_generation, refused_c
     /\ UnchangedFrame_fd0e07f2cab1fc7d
 
 
+ResolveStoredPublicationAdoptionTakeReauthRequired(stored_published_at_millis) ==
+    /\ phase = "ReauthRequired"
+    /\ (credential_present /\ (credential_published_at_millis # None) /\ ((IF "value" \in DOMAIN credential_published_at_millis THEN credential_published_at_millis["value"] ELSE None) < stored_published_at_millis))
+    /\ phase' = "ReauthRequired"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveStoredPublicationAdoptionKeepRefusedReauthRequired(stored_published_at_millis) ==
+    /\ phase = "ReauthRequired"
+    /\ (IF ~(credential_present) THEN TRUE ELSE (IF (credential_published_at_millis = None) THEN TRUE ELSE (stored_published_at_millis <= (IF "value" \in DOMAIN credential_published_at_millis THEN credential_published_at_millis["value"] ELSE None))))
+    /\ phase' = "ReauthRequired"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveStoredPublicationAdoptionKeepValid(stored_published_at_millis) ==
+    /\ phase = "Valid"
+    /\ phase' = "Valid"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveStoredPublicationAdoptionKeepExpiring(stored_published_at_millis) ==
+    /\ phase = "Expiring"
+    /\ phase' = "Expiring"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveStoredPublicationAdoptionKeepExpired(stored_published_at_millis) ==
+    /\ phase = "Expired"
+    /\ phase' = "Expired"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveStoredPublicationAdoptionKeepRefreshing(stored_published_at_millis) ==
+    /\ phase = "Refreshing"
+    /\ phase' = "Refreshing"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
+ResolveStoredPublicationAdoptionKeepReleased(stored_published_at_millis) ==
+    /\ phase = "Released"
+    /\ phase' = "Released"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_fd0e07f2cab1fc7d
+
+
 Next ==
     \/ (phase = "Valid" \/ phase = "Refreshing" \/ phase = "ReauthRequired" \/ phase = "Released") /\ \E expires_at_ts \in OptionU64Values : \E arg_credential_published_at_millis \in 0..2 : \E arg_credential_material_fingerprint \in OptionStringValues : Acquire(expires_at_ts, arg_credential_published_at_millis, arg_credential_material_fingerprint)
     \/ MarkExpiring
@@ -2413,6 +2464,13 @@ Next ==
     \/ (phase = "Refreshing") /\ \E refused_credential_generation \in 0..2 : \E refused_credential_material_fingerprint \in OptionStringValues : MarkPublicationRefusedSupersededRefreshing(refused_credential_generation, refused_credential_material_fingerprint)
     \/ (phase = "ReauthRequired") /\ \E refused_credential_generation \in 0..2 : \E refused_credential_material_fingerprint \in OptionStringValues : MarkPublicationRefusedWithdrawnReauthRequired(refused_credential_generation, refused_credential_material_fingerprint)
     \/ (phase = "Released") /\ \E refused_credential_generation \in 0..2 : \E refused_credential_material_fingerprint \in OptionStringValues : MarkPublicationRefusedWithdrawnReleased(refused_credential_generation, refused_credential_material_fingerprint)
+    \/ (phase = "ReauthRequired") /\ \E stored_published_at_millis \in 0..2 : ResolveStoredPublicationAdoptionTakeReauthRequired(stored_published_at_millis)
+    \/ (phase = "ReauthRequired") /\ \E stored_published_at_millis \in 0..2 : ResolveStoredPublicationAdoptionKeepRefusedReauthRequired(stored_published_at_millis)
+    \/ (phase = "Valid") /\ \E stored_published_at_millis \in 0..2 : ResolveStoredPublicationAdoptionKeepValid(stored_published_at_millis)
+    \/ (phase = "Expiring") /\ \E stored_published_at_millis \in 0..2 : ResolveStoredPublicationAdoptionKeepExpiring(stored_published_at_millis)
+    \/ (phase = "Expired") /\ \E stored_published_at_millis \in 0..2 : ResolveStoredPublicationAdoptionKeepExpired(stored_published_at_millis)
+    \/ (phase = "Refreshing") /\ \E stored_published_at_millis \in 0..2 : ResolveStoredPublicationAdoptionKeepRefreshing(stored_published_at_millis)
+    \/ (phase = "Released") /\ \E stored_published_at_millis \in 0..2 : ResolveStoredPublicationAdoptionKeepReleased(stored_published_at_millis)
     \/ TerminalStutter
 
 oauth_flow_membership_consistent == ((DOMAIN oauth_browser_flow_providers = oauth_browser_flow_ids) /\ (DOMAIN oauth_browser_flow_redirect_uris = oauth_browser_flow_ids) /\ (DOMAIN oauth_browser_flow_expires_at_millis = oauth_browser_flow_ids) /\ (DOMAIN oauth_device_flow_providers = oauth_device_flow_ids) /\ (DOMAIN oauth_device_flow_expires_at_millis = oauth_device_flow_ids) /\ (\A flow_id \in oauth_device_poll_ids : (flow_id \in oauth_device_flow_ids)) /\ (oauth_outstanding_flow_count = (Cardinality(oauth_browser_flow_ids) + Cardinality(oauth_device_flow_ids))))

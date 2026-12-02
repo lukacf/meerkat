@@ -4398,6 +4398,12 @@ pub struct AgentFactory {
     /// deterministic and off the canonical-seam-bypass path
     /// (dogma §65).
     provider_registry: Arc<meerkat_llm_core::provider_runtime::ProviderRuntimeRegistry>,
+    /// Test seam: the clock this factory's provider resolutions read in
+    /// place of the system clock
+    /// ([`Self::with_scripted_copilot_clock_for_tests`]). Compiled only under
+    /// the internal feature `__meerkat-test-scripted-copilot`.
+    #[cfg(feature = "__meerkat-test-scripted-copilot")]
+    scripted_copilot_clock: Option<Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>>,
     /// Off-by-default authority for pre-release live factories. This remains
     /// provider-neutral and can mint only from an exact resolved target.
     experimental_live_admission: crate::ExperimentalLiveAdmissionOwner,
@@ -4425,6 +4431,9 @@ pub struct AgentFactory {
     /// `AgentBuildConfig`, session build options and every wire type.
     operation_refusal_observer:
         Option<Arc<dyn meerkat_core::authorization::OperationRefusalObserver>>,
+    /// See [`Self::with_auth_failure_detail_slot`]. One build's, set on that
+    /// build's clone of the factory.
+    auth_failure_detail_slot: Option<meerkat_core::AuthFailureDetailSlot>,
 }
 
 impl std::fmt::Debug for AgentFactory {
@@ -5429,7 +5438,7 @@ impl AgentFactory {
         auth_binding: AuthBindingRef,
         auth_lease_handle: Option<meerkat_core::handles::GeneratedAuthLeaseHandle>,
     ) -> Result<meerkat_providers::ResolvedConnection, FactoryError> {
-        let mut env = self.host_resolver_environment();
+        let mut env = self.returned_failure_resolver_environment();
         if let Some(auth_lease_handle) = auth_lease_handle {
             env = env.with_auth_lease_handle(auth_lease_handle);
         }
@@ -5670,6 +5679,8 @@ impl AgentFactory {
             skill_source: None,
             custom_store: None,
             provider_registry: Arc::new(build_provider_registry()),
+            #[cfg(feature = "__meerkat-test-scripted-copilot")]
+            scripted_copilot_clock: None,
             experimental_live_admission: crate::ExperimentalLiveAdmissionOwner::default(),
             mob_tools: None,
             #[cfg(feature = "comms")]
@@ -5686,6 +5697,7 @@ impl AgentFactory {
             connector_oauth_authority: None,
             operation_review: None,
             operation_refusal_observer: None,
+            auth_failure_detail_slot: None,
         }
     }
 
@@ -5892,6 +5904,8 @@ impl AgentFactory {
             provider_auth_persistence,
             external_auth_resolvers: BTreeMap::new(),
             provider_registry: Arc::new(build_provider_registry()),
+            #[cfg(feature = "__meerkat-test-scripted-copilot")]
+            scripted_copilot_clock: None,
             experimental_live_admission: crate::ExperimentalLiveAdmissionOwner::default(),
             image_generation_machine: None,
             #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
@@ -5902,6 +5916,7 @@ impl AgentFactory {
             connector_oauth_authority: None,
             operation_review: None,
             operation_refusal_observer: None,
+            auth_failure_detail_slot: None,
         }
     }
 
@@ -6049,6 +6064,66 @@ impl AgentFactory {
         &self,
     ) -> Arc<meerkat_llm_core::provider_runtime::ProviderRuntimeRegistry> {
         Arc::clone(&self.provider_registry)
+    }
+
+    /// Test support; not part of the supported API. This factory with its
+    /// provider runtimes replaced by one: the OpenAI provider runtime over a
+    /// GitHub Copilot runtime whose HTTP transport answers `answers` in
+    /// order, one `(status, JSON body)` per request, whatever the request's
+    /// URL (`meerkat_copilot::CopilotRuntime::with_scripted_answers_for_tests`).
+    /// Everything else of the factory's client resolution stays the
+    /// product's own (the realm's binding, the stored sign-in, the Copilot
+    /// runtime's resolution and mint, the routed client), so a surface's
+    /// tests can run a Copilot route through it without a provider. The
+    /// returned function reads how many requests the transport has answered.
+    ///
+    /// Compiled only under the internal feature
+    /// `__meerkat-test-scripted-copilot`, which a crate turns on from its
+    /// `[dev-dependencies]` and no release build has
+    /// (`scripts/non-shipping-features.json`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "__meerkat-test-scripted-copilot")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_scripted_copilot_answers_for_tests(
+        mut self,
+        answers: Vec<(u16, serde_json::Value)>,
+    ) -> (Self, Arc<dyn Fn() -> u64 + Send + Sync>) {
+        tracing::debug!("test seam: scripted answers replace the Copilot HTTP transport");
+        let (copilot, requests) = meerkat_copilot::CopilotRuntime::with_scripted_answers_for_tests(
+            answers
+                .into_iter()
+                .map(|(status, body)| meerkat_copilot::CopilotScriptedAnswer { status, body })
+                .collect(),
+        );
+        self.provider_registry = Arc::new(
+            meerkat_llm_core::provider_runtime::ProviderRuntimeRegistry::empty().with_runtime(
+                Arc::new(meerkat_openai::OpenAiProviderRuntime::with_copilot(
+                    Arc::new(copilot),
+                )),
+            ),
+        );
+        (self, Arc::new(move || requests.count()))
+    }
+
+    /// Test seam, with [`Self::with_scripted_copilot_answers_for_tests`]:
+    /// the clock this factory's provider resolutions read, so that a
+    /// surface's test can let the scripted account's own deadlines pass (a
+    /// model listing that is due again) without waiting for them.
+    ///
+    /// Compiled only under the internal feature
+    /// `__meerkat-test-scripted-copilot`
+    /// (`scripts/non-shipping-features.json`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "__meerkat-test-scripted-copilot")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_scripted_copilot_clock_for_tests(
+        mut self,
+        now: Arc<dyn Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync>,
+    ) -> Self {
+        self.scripted_copilot_clock = Some(now);
+        self
     }
 
     pub fn with_image_generation_machine(
@@ -6292,12 +6367,63 @@ impl AgentFactory {
         }
     }
 
+    /// Hand the builds of this factory a slot for what a provider-auth
+    /// failure adds to its kind ([`meerkat_core::AuthFailureDetail`]). The
+    /// errors a build fails with are released, closed types and carry no
+    /// such detail; the provider runtime states it into the slot, and the
+    /// caller takes it from its own clone once the build has failed with a
+    /// provider-auth error. Set it on a clone of the factory made for ONE
+    /// build: what the slot holds after a failed build belongs to the
+    /// resolution error that build returned, and a build that resolved
+    /// leaves it empty.
+    #[must_use]
+    pub fn with_auth_failure_detail_slot(
+        mut self,
+        slot: meerkat_core::AuthFailureDetailSlot,
+    ) -> Self {
+        self.auth_failure_detail_slot = Some(slot);
+        self
+    }
+
+    /// Empty the build's detail slot and give what it held: called around
+    /// each resolution attempt so that a detail is kept only with the error
+    /// it was stated for.
+    fn take_auth_failure_detail(&self) -> Option<meerkat_core::AuthFailureDetail> {
+        self.auth_failure_detail_slot
+            .as_ref()
+            .and_then(meerkat_core::AuthFailureDetailSlot::take)
+    }
+
+    /// Put back the detail that was stated for the resolution error a build
+    /// is about to return.
+    fn restate_auth_failure_detail(&self, detail: Option<meerkat_core::AuthFailureDetail>) {
+        if let (Some(slot), Some(detail)) = (&self.auth_failure_detail_slot, detail) {
+            slot.state(detail);
+        }
+    }
+
     /// The resolver environment of this factory's provider resolutions: the
     /// process environment and, under a host confinement, its guard for the
     /// programs the host runs as itself, so a credential command a confined
     /// process could change is refused before it runs.
+    ///
+    /// It states into no slot. It is the environment of a resolution a build
+    /// goes on without or only observes (the image tool's binding, the web
+    /// search helper, a readiness observation): what such a resolution
+    /// would state belongs to no error the build returns. A resolution
+    /// whose failure the build returns takes
+    /// [`Self::returned_failure_resolver_environment`].
     fn host_resolver_environment(&self) -> meerkat_providers::ResolverEnvironment {
         let env = meerkat_providers::ResolverEnvironment::with_process_env();
+        #[cfg(feature = "__meerkat-test-scripted-copilot")]
+        let env = match &self.scripted_copilot_clock {
+            Some(now) => {
+                let mut env = env;
+                env.now = Arc::clone(now);
+                env
+            }
+            None => env,
+        };
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(guard) = self
             .host_confinement
@@ -6307,6 +6433,19 @@ impl AgentFactory {
             return env.with_host_launch_guard(guard);
         }
         env
+    }
+
+    /// The resolver environment of a resolution whose provider-auth failure
+    /// the build returns: [`Self::host_resolver_environment`] with the
+    /// build's detail slot, emptied first, so that what the slot holds after
+    /// the failure was stated for that failure and for no earlier one.
+    fn returned_failure_resolver_environment(&self) -> meerkat_providers::ResolverEnvironment {
+        self.take_auth_failure_detail();
+        let env = self.host_resolver_environment();
+        match &self.auth_failure_detail_slot {
+            Some(slot) => env.with_auth_failure_detail_slot(slot.clone()),
+            None => env,
+        }
     }
 
     /// Install the host's trust over the convention hook sources
@@ -7121,7 +7260,7 @@ impl AgentFactory {
         .map_err(FactoryError::ConnectionTarget)?;
 
         #[allow(unused_mut)]
-        let mut env = self.host_resolver_environment();
+        let mut env = self.returned_failure_resolver_environment();
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(persistence) = self.resolution_provider_auth_persistence()? {
@@ -7133,7 +7272,10 @@ impl AgentFactory {
         }
         let provider_registry = Arc::clone(&self.provider_registry);
         let mut first_resolution_error = None;
+        // What the provider runtime stated for `first_resolution_error`.
+        let mut first_resolution_detail = None;
         for target in candidates {
+            self.take_auth_failure_detail();
             let lease_auth_binding = (!target.auth_binding.is_env_default()
                 || explicit_auth_binding)
                 .then_some(target.auth_binding.clone());
@@ -7193,13 +7335,18 @@ impl AgentFactory {
                     },
                 ) => return Err(FactoryError::ProviderAuth(error)),
                 Err(error) => {
-                    first_resolution_error.get_or_insert(error);
+                    let stated = self.take_auth_failure_detail();
+                    if first_resolution_error.is_none() {
+                        first_resolution_error = Some(error);
+                        first_resolution_detail = stated;
+                    }
                     if explicit_auth_binding {
                         break;
                     }
                 }
             }
         }
+        self.restate_auth_failure_detail(first_resolution_detail);
         Err(FactoryError::ProviderAuth(
             first_resolution_error.unwrap_or_else(|| {
                 meerkat_llm_core::provider_runtime::ProviderAuthError::SourceResolutionFailed(
@@ -7724,7 +7871,7 @@ impl AgentFactory {
             RuntimeBuildMode::SessionOwned(bindings) => Some(bindings.auth_lease().clone()),
             RuntimeBuildMode::StandaloneEphemeral => None,
         };
-        let mut env = self.host_resolver_environment();
+        let mut env = self.returned_failure_resolver_environment();
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(persistence) = self
@@ -8143,7 +8290,7 @@ impl AgentFactory {
                 self.resolve_self_hosted_connection(config, identity, &spec, preferred_realm)?;
 
             #[allow(unused_mut)]
-            let mut env = self.host_resolver_environment();
+            let mut env = self.returned_failure_resolver_environment();
             #[cfg(not(target_arch = "wasm32"))]
             {
                 if let Some(persistence) = self.resolution_provider_auth_persistence()? {
@@ -11820,22 +11967,40 @@ impl AgentFactory {
         // The provider-neutral reasoning effort level is judged against the
         // route of the client this build made, with the catalog row of the
         // model as its backend serves it. A build that carries no level
-        // reads neither.
+        // reads neither. A level source that cannot be read now is brought
+        // up to date once before the level is refused for it, as at a run's
+        // start, and the level is judged again on what it then states.
         if build_config
             .provider_params
             .as_ref()
             .is_some_and(|params| params.reasoning_effort.is_some())
         {
-            validate_reasoning_effort_for_route(
-                provider,
-                &model,
-                build_config.provider_params.as_ref(),
-                llm_adapter.reasoning_route().as_ref(),
-                registry
-                    .profile_witness_for_identity(config, &resolved_llm_identity)
-                    .and_then(|witness| witness.catalog_capabilities()),
-            )
-            .map_err(BuildAgentError::ReasoningEffortRefused)?;
+            let judge = || {
+                validate_reasoning_effort_for_route(
+                    provider,
+                    &model,
+                    build_config.provider_params.as_ref(),
+                    llm_adapter.reasoning_route().as_ref(),
+                    registry
+                        .profile_witness_for_identity(config, &resolved_llm_identity)
+                        .and_then(|witness| witness.catalog_capabilities()),
+                )
+            };
+            let judged = match judge() {
+                Err(refusal) if refusal.reason.is_transient() => {
+                    llm_adapter.refresh_reasoning_effort_source().await;
+                    judge()
+                }
+                judged => judged,
+            };
+            judged.map_err(|mut refusal| {
+                if refusal.reason.is_transient() {
+                    let diagnostics = llm_adapter.on_reasoning_effort_unavailable();
+                    refusal.cause = diagnostics.cause;
+                    refusal.not_before = diagnostics.not_before;
+                }
+                BuildAgentError::ReasoningEffortRefused(refusal)
+            })?;
         }
         if let Some(params) = build_config.provider_params.clone() {
             builder = builder.provider_params(params);
@@ -12568,6 +12733,10 @@ impl AgentFactory {
                         ..
                     }
                 )) => {
+                    // The build goes on without this target: whatever was
+                    // stated for its failure belongs to no error the build
+                    // returns.
+                    self.take_auth_failure_detail();
                     skipped.push(meerkat_core::AgentLlmFallbackSkippedTarget::new(
                         identity,
                         meerkat_core::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
@@ -12996,7 +13165,7 @@ impl AgentFactory {
                         // `rkat auth login`, server-side OAuth completion, etc.)
                         // are read during resolve_binding.
                         #[allow(unused_mut)]
-                        let mut env = self.host_resolver_environment();
+                        let mut env = self.returned_failure_resolver_environment();
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             if let Some(persistence) = self
@@ -13028,6 +13197,9 @@ impl AgentFactory {
                         let mut first_resolution_error: Option<
                             meerkat_llm_core::provider_runtime::ProviderAuthError,
                         > = None;
+                        // What the provider runtime stated for
+                        // `first_resolution_error`.
+                        let mut first_resolution_detail = None;
                         let mut resolved = None;
                         let candidates = Self::resolve_realm_binding_candidates_for_provider(
                             config,
@@ -13039,6 +13211,7 @@ impl AgentFactory {
                             BuildAgentError::LlmClient(FactoryError::ConnectionTarget(e))
                         })?;
                         for target in candidates {
+                            self.take_auth_failure_detail();
                             let resolved_auth_binding = target.auth_binding.clone();
                             let lease_auth_binding = if resolved_auth_binding.is_env_default()
                                 && !explicit_auth_binding
@@ -13097,12 +13270,19 @@ impl AgentFactory {
                                     ));
                                 }
                                 Err(err) => {
-                                    first_resolution_error.get_or_insert(err);
+                                    let stated = self.take_auth_failure_detail();
+                                    if first_resolution_error.is_none() {
+                                        first_resolution_error = Some(err);
+                                        first_resolution_detail = stated;
+                                    }
                                     if explicit_auth_binding {
                                         break;
                                     }
                                 }
                             }
+                        }
+                        if resolved.is_none() {
+                            self.restate_auth_failure_detail(first_resolution_detail);
                         }
                         let (connection, resolved_auth_binding, lease_auth_binding, resolved_model) =
                             resolved.ok_or_else(|| {

@@ -26705,6 +26705,8 @@ mod tests {
     use tokio::sync::RwLock;
 
     mod committed_reads_tests;
+    #[cfg(all(feature = "session-store", feature = "copilot"))]
+    mod copilot_sign_in_at_the_door_tests;
     #[cfg(feature = "session-store")]
     mod schedule_into_unbuilt_session_rows;
 

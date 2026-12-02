@@ -1563,7 +1563,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     "auth_lease_handle",
                     "AuthMachine",
                     "crates/meerkat-runtime/src/handles/auth_lease.rs",
-                    "per-binding AuthMachine registry; AuthLeaseHandle trait impl drives acquire, observe credential freshness, expiring, expired, refresh, reauth, publication refusal, release, source-credential publication, lifecycle event, and wake loop DSL transitions through it",
+                    "per-binding AuthMachine registry; AuthLeaseHandle trait impl drives acquire, observe credential freshness, expiring, expired, refresh, reauth, publication refusal, release, source-credential publication, stored-publication adoption (the verdict and the restore of a refused lease it asks for), lifecycle event, and wake loop DSL transitions through it",
                     CoverageClaims::none()
                         .transitions(&[
                             "Acquire",
@@ -1594,8 +1594,19 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ResolveSourceCredentialPublicationAlreadyPublishedRefreshing",
                             "ResolveSourceCredentialPublicationAlreadyPublishedReauthRequired",
                             "ResolveSourceCredentialPublicationAlreadyPublishedReleased",
+                            "ResolveStoredPublicationAdoptionTakeReauthRequired",
+                            "ResolveStoredPublicationAdoptionKeepRefusedReauthRequired",
+                            "ResolveStoredPublicationAdoptionKeepValid",
+                            "ResolveStoredPublicationAdoptionKeepExpiring",
+                            "ResolveStoredPublicationAdoptionKeepExpired",
+                            "ResolveStoredPublicationAdoptionKeepRefreshing",
+                            "ResolveStoredPublicationAdoptionKeepReleased",
                         ])
-                        .effects(&["WakeRefreshLoop", "SourceCredentialPublicationResolved"]),
+                        .effects(&[
+                            "WakeRefreshLoop",
+                            "SourceCredentialPublicationResolved",
+                            "StoredPublicationAdoptionResolved",
+                        ]),
                 ),
                 machine_anchor(
                     "oauth_flow_handle",
@@ -1730,6 +1741,26 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ResolveSourceCredentialPublicationAlreadyPublishedReleased",
                         ])
                         .effects(&["SourceCredentialPublicationResolved"]),
+                ),
+                scenario(
+                    "stored_publication_adoption",
+                    "a shell that read the credential's stored record asks whether the lease takes it, with the record's publication time, and restores the lease from the record only on take: a lease that requires a new sign-in for a credential it holds takes a record published strictly after that credential, and no other lease takes a record; the restore makes the record's time the lease's own, so a record is taken at most once; and every restore that gives a lease another publication than the last one it carried (the credential it holds, or the one it withdrew) advances the lease's generation, so a late refusal of the earlier publication names a superseded one",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ResolveStoredPublicationAdoptionTakeReauthRequired",
+                            "ResolveStoredPublicationAdoptionKeepRefusedReauthRequired",
+                            "ResolveStoredPublicationAdoptionKeepValid",
+                            "ResolveStoredPublicationAdoptionKeepExpiring",
+                            "ResolveStoredPublicationAdoptionKeepExpired",
+                            "ResolveStoredPublicationAdoptionKeepRefreshing",
+                            "ResolveStoredPublicationAdoptionKeepReleased",
+                            "RestoreAuthoritySnapshotValid",
+                            "RestoreAuthoritySnapshotExpiring",
+                            "RestoreAuthoritySnapshotRefreshing",
+                            "RestoreAuthoritySnapshotExpired",
+                            "RestoreAuthoritySnapshotReauthRequired",
+                        ])
+                        .effects(&["StoredPublicationAdoptionResolved"]),
                 ),
             ],
         ),

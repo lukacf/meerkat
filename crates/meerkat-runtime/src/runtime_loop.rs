@@ -1135,9 +1135,11 @@ impl InteractionTerminalPublicationError {
             // A receipt-less terminal is a legitimate read verdict, but
             // terminal publication expects the receipt its run staged. A
             // refused reconfiguration is the request's own content, like a
-            // failed validation: never retryable here.
+            // failed validation: never retryable here. So is one whose
+            // client build provider authentication prevented.
             crate::RuntimeDriverError::ValidationFailed { .. }
             | crate::RuntimeDriverError::ReasoningEffortRefused(_)
+            | crate::RuntimeDriverError::ProviderAuthFailed(_)
             | crate::RuntimeDriverError::QueuedInputsRefused(_)
             | crate::RuntimeDriverError::ScopedContextGenerationNotAdvanced { .. }
             | crate::RuntimeDriverError::InputRefused { .. }

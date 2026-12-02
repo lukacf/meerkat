@@ -265,6 +265,32 @@ pub trait AgentLlmClient: Send + Sync {
         None
     }
 
+    /// Observe held diagnostics after a strict judgment finds the selected
+    /// route's reasoning levels unavailable. A backend reports what it holds
+    /// and must return immediately: no waiting, blocking, credential
+    /// preparation or inference request.
+    /// Passive route observations and speculative probes do not invoke this
+    /// operation. Decorators forward it to their selected serving client.
+    fn on_reasoning_effort_unavailable(&self) -> crate::ReasoningEffortUnavailable {
+        crate::ReasoningEffortUnavailable::default()
+    }
+
+    /// Bring the source of this client's reasoning levels up to date, once,
+    /// before a run is refused because that source cannot be read now (the
+    /// account's model list is not loaded). A level that is refused prepares
+    /// no request, so without this nothing reads a sign-in renewed since, or
+    /// a list that could be loaded by now, and the same request would be
+    /// refused for ever. A backend whose levels come from account state does
+    /// here what preparing a request does for its credential and its
+    /// account's list, and nothing more: it may read the stored sign-in,
+    /// exchange it and load the list; it sends no inference request and
+    /// acquires no credential a request would not. It reports nothing: the
+    /// level is judged again after it, and
+    /// [`Self::on_reasoning_effort_unavailable`] says why a source is still
+    /// unreadable. The default does nothing. Decorators forward it to their
+    /// selected serving client.
+    async fn refresh_reasoning_effort_source(&self) {}
+
     /// The provider tag this client applies to a request that carries none:
     /// its own default fields, which a request's own tag replaces as a
     /// whole. The agent writes a resolved `reasoning_effort` level into
@@ -5646,11 +5672,16 @@ pub(crate) struct SuspendedRunUsage {
 /// A dropped run's terminal is published from these facts, per sink: to a
 /// sink that got no terminal yet, and only when that sink saw the run start
 /// (or the run announces no start). The tap and the stream therefore each see
-/// at most one terminal, and never a terminal without its start.
+/// at most one terminal, and never a terminal without its start. A run that
+/// will publish its start and is dropped while it waits before it (its level
+/// source is being brought up to date) has shown no sink a start, so it owes
+/// none a terminal.
 #[derive(Debug, Default)]
 pub(crate) struct RunLifecyclePublication {
     /// The run publishes `RunStarted`.
     start_announced: std::sync::atomic::AtomicBool,
+    /// The run will publish its start and is waiting before it.
+    start_pending: std::sync::atomic::AtomicBool,
     started_tapped: std::sync::atomic::AtomicBool,
     started_streamed: std::sync::atomic::AtomicBool,
     terminal_tapped: std::sync::atomic::AtomicBool,
@@ -5690,6 +5721,14 @@ impl RunLifecyclePublication {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// The run waits before the start it will publish (`true`), or that
+    /// wait is over (`false`): the run then publishes its start, or ends
+    /// refused with its terminal and no start.
+    pub(crate) fn set_start_pending(&self, pending: bool) {
+        self.start_pending
+            .store(pending, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn mark_tapped(&self, event: RunLifecycleEvent) {
         self.flag(event, false)
             .store(true, std::sync::atomic::Ordering::Release);
@@ -5702,7 +5741,7 @@ impl RunLifecyclePublication {
 
     /// Where a terminal for a run whose future was dropped is still owed.
     pub(crate) fn owed_terminal(&self) -> OwedRunTerminal {
-        let announced = Self::load(&self.start_announced);
+        let announced = Self::load(&self.start_announced) || Self::load(&self.start_pending);
         OwedRunTerminal {
             tap: !Self::load(&self.terminal_tapped)
                 && (Self::load(&self.started_tapped) || !announced),

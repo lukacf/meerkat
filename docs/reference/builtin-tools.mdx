@@ -331,7 +331,12 @@ switch is carried out, as it was before the level was judged, and each
 request is refused as retryable until the levels can be read. If they then do
 not include the session's level, requests stay refused until the level or the
 model is changed. On the stock host, a target whose client cannot be built is
-held.
+held. One unreadable target is denied instead of switched to: when the
+target's client says why the levels cannot be read and the cause does not
+pass by itself (`new_sign_in_required`: a person has to sign in), the
+refusal is not retryable, and the request ends with the denial
+`CapabilityPolicy`, as for a target that refuses the level. The session
+keeps its model and its level.
 
 A Rust host that implements `SessionLlmReconfigureHost` itself keeps its own
 hooks: for a session that holds a level its judge is asked where the switch

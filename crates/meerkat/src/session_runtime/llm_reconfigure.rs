@@ -68,10 +68,14 @@ fn live_session_read_error_to_runtime_driver(
 
 /// Convert a runtime-driver error back into a session-service error. A
 /// reconfiguration refused for its `reasoning_effort` level keeps its typed
-/// refusal (the session error a refused build has).
+/// refusal (the session error a refused build has), and one whose client
+/// build provider authentication prevented keeps its typed failure.
 pub fn runtime_driver_error_to_session_error(err: RuntimeDriverError) -> SessionError {
     if let Some(refused) = err.reasoning_effort_refused_session_error() {
         return refused;
+    }
+    if let Some(auth) = err.provider_auth_session_error() {
+        return auth;
     }
     SessionError::Agent(AgentError::InternalError(err.to_string()))
 }
@@ -1084,8 +1088,13 @@ impl SessionRuntimeLlmReconfigureHost {
                     &read_here
                 }
             };
+            // What the provider runtime adds to the kind of a provider-auth
+            // failure of this build: the errors it fails with carry none.
+            let auth_failure_detail = meerkat_core::AuthFailureDetailSlot::new();
             let built = self
                 .factory
+                .clone()
+                .with_auth_failure_detail_slot(auth_failure_detail.clone())
                 .build_llm_client_with_selection_for_identity_in_realm(
                     config,
                     identity,
@@ -1093,10 +1102,32 @@ impl SessionRuntimeLlmReconfigureHost {
                     preferred_realm,
                 )
                 .await
-                .map_err(|e| {
-                    RuntimeDriverError::Internal(format!(
+                .map_err(|e| match e {
+                    // Provider authentication (a sign-in that requires a new
+                    // sign-in, for one) keeps its type, as a session build's
+                    // does: the caller is told what to do about the account.
+                    meerkat_client::FactoryError::ProviderAuth(
+                        meerkat_llm_core::provider_runtime::ProviderAuthError::Auth(auth_error),
+                    ) => RuntimeDriverError::ProviderAuthFailed(Box::new(
+                        meerkat_core::service::DetailedProviderAuthFailure::new(
+                            meerkat_core::service::SessionProviderAuthFailure {
+                                kind: auth_error.kind(),
+                                provider: identity.provider,
+                                realm_id: identity
+                                    .auth_binding
+                                    .as_ref()
+                                    .map(|binding| binding.realm.clone()),
+                                binding_id: identity
+                                    .auth_binding
+                                    .as_ref()
+                                    .map(|binding| binding.binding.clone()),
+                            },
+                            auth_failure_detail.take(),
+                        ),
+                    )),
+                    e => RuntimeDriverError::Internal(format!(
                         "Failed to build LLM client for session identity hot-swap: {e}"
-                    ))
+                    )),
                 })?;
             (built.client, built.selection)
         };
@@ -1128,8 +1159,13 @@ impl SessionRuntimeLlmReconfigureHost {
     /// Judge the reasoning effort level `target_identity` carries against
     /// the route of the client built for it and the catalog row of the
     /// target's model in `config`, as a build judges it. A level the route
-    /// does not accept is the typed refusal.
-    fn judge_level_on_built_client(
+    /// does not accept is the typed refusal. A refusal whose reason is
+    /// transient (the levels cannot be read now) carries what the built
+    /// client reports when it is asked why: its cause and the time before
+    /// which a retry cannot succeed, as a build's refusal does. Before such
+    /// a refusal the client is asked once to bring its level source up to
+    /// date, and the level is judged again, as a build and a run's start do.
+    async fn judge_level_on_built_client(
         target_identity: &SessionLlmIdentity,
         adapter: &dyn AgentLlmClient,
         selection: Option<LlmCredentialSelection>,
@@ -1144,16 +1180,32 @@ impl SessionRuntimeLlmReconfigureHost {
             .map_err(|e| {
                 RuntimeDriverError::Internal(format!("Failed to resolve model registry: {e}"))
             })?;
-        crate::factory::validate_reasoning_effort_for_route(
-            identity.provider,
-            &identity.model,
-            identity.provider_params.as_ref(),
-            adapter.reasoning_route().as_ref(),
-            registry
-                .profile_witness_for_identity(config, &identity)
-                .and_then(|witness| witness.catalog_capabilities()),
-        )
-        .map_err(RuntimeDriverError::ReasoningEffortRefused)
+        let judge = || {
+            crate::factory::validate_reasoning_effort_for_route(
+                identity.provider,
+                &identity.model,
+                identity.provider_params.as_ref(),
+                adapter.reasoning_route().as_ref(),
+                registry
+                    .profile_witness_for_identity(config, &identity)
+                    .and_then(|witness| witness.catalog_capabilities()),
+            )
+        };
+        let judged = match judge() {
+            Err(refusal) if refusal.reason.is_transient() => {
+                adapter.refresh_reasoning_effort_source().await;
+                judge()
+            }
+            judged => judged,
+        };
+        judged.map_err(|mut refusal| {
+            if refusal.reason.is_transient() {
+                let diagnostics = adapter.on_reasoning_effort_unavailable();
+                refusal.cause = diagnostics.cause;
+                refusal.not_before = diagnostics.not_before;
+            }
+            RuntimeDriverError::ReasoningEffortRefused(refusal)
+        })
     }
 
     async fn load_config_for_hot_swap(&self) -> Result<Config, RuntimeDriverError> {
@@ -1507,6 +1559,7 @@ impl SessionLlmReconfigureHost for SessionRuntimeLlmReconfigureHost {
             .await?;
         let config = self.load_config_for_hot_swap().await?;
         Self::judge_level_on_built_client(target_identity, adapter.as_ref(), selection, &config)
+            .await
     }
 
     /// One look at the target of a switch, where the switch is decided: the
@@ -1548,7 +1601,8 @@ impl SessionLlmReconfigureHost for SessionRuntimeLlmReconfigureHost {
                 Some(&config),
             )
             .await?;
-        Self::judge_level_on_built_client(target_identity, adapter.as_ref(), selection, &config)?;
+        Self::judge_level_on_built_client(target_identity, adapter.as_ref(), selection, &config)
+            .await?;
         Ok(TargetSessionLlmInspection::HeldEffortAccepted)
     }
 

@@ -51,6 +51,48 @@ Use `workgraph_create` for a durable commitment.
 }
 ```
 
+### What A Write Answers
+
+To an agent, every tool that writes an item (`workgraph_create`,
+`workgraph_claim`, `workgraph_release`, `workgraph_update`,
+`workgraph_policy_escalate`, `workgraph_block`, `workgraph_close`,
+`workgraph_add_evidence`) answers a short receipt of the write, not the item:
+
+```json
+{
+  "receipt": {
+    "id": "0190f3c2-7d1e-7c55-9d2b-5a1f0c3e9a10",
+    "revision": 1,
+    "status": "open",
+    "updated_at": "2026-05-18T09:00:00Z",
+    "changed": {
+      "kind": "created",
+      "title": "Prepare client visit transport reminder",
+      "priority": "high",
+      "due_at": "2026-05-19T08:00:00Z"
+    },
+    "seq": 41
+  }
+}
+```
+
+The receipt is enough to go on: `id` names the item, `revision` is the next
+write's `expected_revision`, `status` and `owner` say where the item stands,
+`changed` says what the write did, and `seq` is the write's place in the event
+history (`workgraph_events` with `after_seq` set to it reads what happened
+since). A create or an update that changes the item's finish-by target names
+it in `changed.finish_by`. It never repeats the description, the labels or the evidence, so
+writing to an item with a long history costs no more than writing to a new
+one. Read the whole item with `workgraph_get` when you need it, or pass
+`"answer": "full"` on a write to get the whole item as its answer. If that
+answer carries `targets_not_read` beside the item, the write happened and the
+item's finish-by target could not be read after it: read the item again, and
+do not repeat the write. A host that
+calls these tools directly through the MCP server gets the whole item when it
+names no `answer`, as before, and the receipt with `"answer": "receipt"`. The
+[reference](/reference/workgraph-reference#mutation-receipts) lists every
+field.
+
 ## Link Dependencies
 
 Use `workgraph_link` to describe relationships.
@@ -89,6 +131,25 @@ The policies are `require_success` (default), `propagate`, and `accept`.
 reconciles the finished children. `require_success` leaves the join
 unsatisfied; it does not reinterpret failure as success.
 
+A parent with a child for each entry is a checklist. Read the parent with its
+entries in one call:
+
+```json
+{
+  "id": "work_complete_release",
+  "namespace": "default",
+  "include_links": true
+}
+```
+
+The answer adds `links` to the item. A child is a link of kind `parent` with
+direction `incoming`, and carries the child's `id`, `title`, `status`, `owner`,
+`due_at`, `evidence_count` and `ready`: who holds each entry, its due time,
+how much evidence it has, and whether it can be taken now. An entry with a due
+time is not ready and cannot be claimed before that time, so `due_at` is a
+"not before", not a deadline. The same read
+answers what any item blocks and what blocks it, also after it is closed.
+
 ## Find Ready Work
 
 Use `workgraph_ready` instead of inferring readiness.
@@ -105,6 +166,12 @@ Ready work is what the machine says is claimable now: an `open` item with no
 unresolved blocker that is due or eligible, or an `in_progress` item whose lease
 has expired. Zero edges or a past date do not by themselves make an item ready;
 ask `workgraph_ready`.
+
+To an agent, `workgraph_ready` and `workgraph_list` answer one short row for
+each item (`rows`): its id, title, status, priority, owner, revision, due
+time, finish-by target, labels and evidence count. Claim with the row's `revision`; read the
+item with `workgraph_get` when you need its description or evidence, or pass
+`"answer": "full"` for the whole items.
 
 ## Claim Before Shared Work
 

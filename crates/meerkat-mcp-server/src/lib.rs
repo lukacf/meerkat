@@ -19072,6 +19072,147 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         assert_eq!(payload["items"].as_array().map(Vec::len), Some(1));
     }
 
+    /// The MCP server's WorkGraph and schedule tools answer a write as
+    /// released: a call that names no `answer` gets the whole item or the
+    /// whole schedule, as the read right after it answers. Asked with
+    /// `answer: "receipt"` a write answers the short receipt.
+    #[tokio::test]
+    async fn test_handle_tools_call_answers_a_write_whole_unless_it_asks_for_the_receipt() {
+        let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let state = MeerkatMcpState::new_with_store(store).await;
+        let call = |name: &'static str, arguments: Value| {
+            let state = &state;
+            async move {
+                unwrap_payload(
+                    Box::pin(handle_tools_call(state, name, &arguments))
+                        .await
+                        .unwrap_or_else(|error| panic!("{name}: {error:?}")),
+                )
+            }
+        };
+
+        // WorkGraph.
+        let created = call("workgraph_create", json!({ "title": "an MCP write" })).await;
+        assert!(
+            created.get("receipt").is_none(),
+            "a call that names no answer is answered the whole item: {created}"
+        );
+        let id = created["item"]["id"].clone();
+        let read = call("workgraph_get", json!({ "id": id })).await;
+        assert_eq!(
+            created.to_string(),
+            read.to_string(),
+            "the whole item, byte for byte the read's, as released"
+        );
+        let evidenced = call(
+            "workgraph_add_evidence",
+            json!({
+                "id": id,
+                "expected_revision": created["item"]["revision"],
+                "evidence": { "kind": "note", "id": "n1", "summary": "a note" },
+                "answer": "receipt",
+            }),
+        )
+        .await;
+        assert!(
+            evidenced.get("item").is_none(),
+            "asked for the receipt, the write answers no item: {evidenced}"
+        );
+        assert_eq!(evidenced["receipt"]["id"], id);
+        assert_eq!(evidenced["receipt"]["changed"]["kind"], "evidence_added");
+        assert_eq!(evidenced["receipt"]["changed"]["evidence_id"], "n1");
+        let read = call("workgraph_get", json!({ "id": id })).await;
+        assert_eq!(evidenced["receipt"]["revision"], read["item"]["revision"]);
+        // The lists: whole items unless the call asks for the rows.
+        let listed = call("workgraph_list", json!({})).await;
+        assert!(
+            listed.get("rows").is_none(),
+            "a list that names no answer answers the whole items: {listed}"
+        );
+        assert_eq!(listed["items"][0], read["item"]);
+        let rows = call("workgraph_ready", json!({ "answer": "summary" })).await;
+        assert!(
+            rows.get("items").is_none(),
+            "asked for the rows, the list answers no items: {rows}"
+        );
+        assert_eq!(rows["rows"][0]["id"], id);
+        assert_eq!(rows["rows"][0]["evidence_count"], 1);
+
+        // Schedule.
+        let created = call(
+            "meerkat_schedule_create",
+            json!({
+                "name": "an MCP schedule",
+                "trigger": {
+                    "type": "once",
+                    "due_at_utc": (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339(),
+                },
+                "target": {
+                    "target_kind": "session",
+                    "type": "materialize_on_demand_session",
+                    "create": { "model": "claude-sonnet-4-5" },
+                    "action": { "type": "prompt", "prompt": "Run the report." }
+                }
+            }),
+        )
+        .await;
+        let schedule_id = created["schedule_id"].clone();
+        let read = call(
+            "meerkat_schedule_get",
+            json!({ "schedule_id": schedule_id }),
+        )
+        .await;
+        assert_eq!(
+            created.to_string(),
+            read.to_string(),
+            "the whole schedule, byte for byte the read's, as released"
+        );
+        assert_eq!(
+            created["target"]["action"]["prompt"], "Run the report.",
+            "with its target: {created}"
+        );
+        let paused = call(
+            "meerkat_schedule_pause",
+            json!({ "schedule_id": schedule_id, "answer": "receipt" }),
+        )
+        .await;
+        let mut members: Vec<&str> = paused
+            .as_object()
+            .expect("the receipt is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        assert_eq!(
+            members,
+            [
+                "changed",
+                "next_occurrence_ordinal",
+                "phase",
+                "revision",
+                "schedule_id"
+            ],
+            "asked for the receipt, the write answers it: {paused}"
+        );
+        assert_eq!(paused["changed"]["kind"], "paused");
+        let read = call(
+            "meerkat_schedule_get",
+            json!({ "schedule_id": schedule_id }),
+        )
+        .await;
+        for shared in [
+            "schedule_id",
+            "phase",
+            "revision",
+            "next_occurrence_ordinal",
+        ] {
+            assert_eq!(
+                paused[shared], read[shared],
+                "the receipt's {shared} is the schedule's"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_handle_tools_call_workgraph_evidence_page_envelope_and_stale_cursor() {
         let store: Arc<dyn SessionStore> = Arc::new(meerkat::MemoryStore::new());

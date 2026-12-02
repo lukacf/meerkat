@@ -111,6 +111,11 @@ be sent again to find out.
 | Refused before any write | An error: the store keeps no targets (`capability_unavailable` from a tool, the unsupported-backend refusal in Rust) | No item exists; a list read shows none |
 | Committed without the target, by a host of 0.9.19 or earlier | The item, by id and revision, without `finish_by` | A read by its id shows the item without a target |
 
+An agent's own tool call answers a receipt in place of the item (see
+[Mutation receipts](#mutation-receipts)). There "the item, with `finish_by`"
+is the receipt with `changed.finish_by`. A host of 0.9.19 or earlier answers
+no receipt: its answer is the item, without the target.
+
 An item is never created with its target refused. The memory and SQLite
 stores commit the item, its target and its event in one write, so no reader
 sees a created item without its target. A store of the host's own that keeps
@@ -471,7 +476,7 @@ launched under an older binding digest.
 | Tool | Purpose |
 |------|---------|
 | `workgraph_create` | Create a work item |
-| `workgraph_get` | Read one item in full, or opt into recent evidence with `evidence_limit` (1 through 20) and continue with `evidence_cursor` |
+| `workgraph_get` | Read one item in full, or opt into a page of its evidence with `evidence_limit` (1 through 20), newest first or with `evidence_order: "oldest_first"` from the first reference on, and continue with `evidence_cursor`; `include_links: true` adds the item's links (for a parent, its checklist) |
 | `workgraph_list` | List items |
 | `workgraph_ready` | List machine-derived ready items |
 | `workgraph_snapshot` | Read items, edges, ready ids, scope, timestamp, and event high-water mark |
@@ -501,6 +506,43 @@ with an explicit `evidence_limit` to continue; a final page has a null cursor.
 Only returned entry count is bounded, not text, bytes, tokens, storage reads or
 encoding; the full stored item is still loaded.
 
+`evidence_order` chooses where the pages begin. `newest_first` is the default
+and the order described above. `oldest_first` pages from the first reference
+the item was given toward the newest: `order` is `append_position_asc`,
+`entries` rise by `position`, and `truncated` means newer positions remain.
+Pass the same `evidence_order` with a cursor: a cursor continues the order it
+was made in, and a cursor of the other order is refused as invalid arguments.
+`evidence_order` without `evidence_limit` is refused; it orders a page.
+
+`include_links: true` adds the item's links to the answer: every edge that
+starts or ends at the item, as `links`. Each link carries the edge's `kind`,
+its `direction` from the item (`outgoing` when the item is the edge's
+`from_id`, `incoming` when it is its `to_id`) and the item at the other end in
+short: `id`, `title` (its first 120 characters), `status`, `owner` (key and
+display name, absent when nobody holds it), `due_at` when set,
+`evidence_count` (withdrawn references included) and `ready`, whether
+`workgraph_ready` would list that item now. `links_total` counts the item's
+links; at most 100 are answered, and `links_truncated: true` says more exist.
+A closed item answers its links the same way, and the option combines with
+the evidence options. The read asks the store for the item's edges and reads
+the linked items by their ids: it reads no list of the namespace's items and
+none of its history. In the SQLite store the edges are found in one pass over
+the namespace's edge rows by their two id columns.
+
+A session confined to one work item (an attention-scoped session) may read no
+other item, and `include_links` answers it nothing of one. Of the item's
+links it is answered only those to the items its attention context names
+(its parents), each as `kind`, `direction` and `id`; a link to any other item
+is neither answered nor counted in `links_total`.
+
+A checklist is a parent item with one child item for each entry: a `parent`
+edge runs from the child to the parent, so the parent's children are its
+`parent` links with direction `incoming`. One `workgraph_get` of the parent
+with `include_links` answers each entry's owner, due time, evidence count and
+readiness. An entry with a `due_at` is not listed by `workgraph_ready` and
+cannot be claimed before that time: a due time is a "not before", not a
+deadline.
+
 Access is checked on every page before the paging options are read. The opaque
 cursor is validated, not authenticated, and binds an item, its realm and
 namespace, revision and append position. A continuation is refused after any
@@ -512,6 +554,119 @@ The public MCP server serves this same tool definition and handler. The tool's
 description and input schema change for every caller; the full-item default
 answer remains unchanged. These options do not change the stored item, RPC,
 REST, generated schema files or SDKs.
+
+### Mutation receipts
+
+A tool that writes an item (`workgraph_create`, `workgraph_claim`,
+`workgraph_release`, `workgraph_update`, `workgraph_policy_escalate`,
+`workgraph_block`, `workgraph_close` and `workgraph_add_evidence`) answers one
+of two things, and its `answer` argument names which: `receipt`, a receipt of
+the write, or `full`, the whole item as `workgraph_get` returns it
+(`{"item": ...}`). A call that names no `answer` gets the answer of its
+surface: an agent's own tool call gets the receipt, and a host's direct call
+through the MCP server gets the whole item, as before. Any other `answer` is
+refused and nothing is written. The receipt:
+
+```json
+{
+  "receipt": {
+    "id": "0190f3c2-7d1e-7c55-9d2b-5a1f0c3e9a10",
+    "revision": 4,
+    "status": "in_progress",
+    "owner": { "kind": "agent", "id": "review-worker", "display_name": "Review worker" },
+    "updated_at": "2026-11-30T10:00:04Z",
+    "changed": {
+      "kind": "evidence_added",
+      "evidence_id": "e1",
+      "evidence_kind": "finding",
+      "evidence_count": 1
+    },
+    "seq": 44
+  }
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `id` | The item's id |
+| `revision` | The item's revision after the write: pass it as the next write's `expected_revision` |
+| `status` | The item's status after the write |
+| `owner` | Who holds the item after the write, by key (`kind`, `id`) and `display_name`. Absent when nobody holds it: a release, a block and a close leave the item without an owner |
+| `updated_at` | When the write happened. For a create it is the item's `created_at` |
+| `changed` | What the write changed, tagged by `kind` (below) |
+| `seq` | The sequence of the event the write appended. `workgraph_events` with `after_seq` set to it reads what happened since. Absent when the store could not say which event the committed write appended (it looks only among the newest events) |
+
+| `changed.kind` | Written by | Also carries |
+|----------------|------------|--------------|
+| `created` | `workgraph_create` | `title`, `priority`, `due_at` when set, and `finish_by` when the create gave the item a finish-by target |
+| `claimed` | `workgraph_claim` | `lease_expires_at` when the claim has a lease |
+| `released` | `workgraph_release` | |
+| `updated` | `workgraph_update` | `fields`, the names of the arguments the update set, and `title`, `priority` and `due_at` when the update set them. An update that set or cleared the finish-by target names `finish_by` in `fields`; `finish_by` is the target after an update that set it, and is absent after one that cleared it |
+| `policy_escalated` | `workgraph_policy_escalate` | |
+| `blocked` | `workgraph_block` | |
+| `closed` | `workgraph_close`, and a `workgraph_claim` of a parent that its failed or cancelled child closes under the parent's child join policy (nothing is claimed) | |
+| `evidence_added` | `workgraph_add_evidence` | `evidence_id`, `evidence_kind`, and `evidence_count`, the item's references after the write, withdrawn ones included |
+
+A receipt never carries the description, the labels or the reference list.
+Every string in it (a title, an owner id or display name, an evidence id or
+kind) is cut to its first 120 characters, so its size has a ceiling whatever
+the item holds: a few hundred bytes for an ordinary write, under a kibibyte
+for text of one byte a character.
+
+A receipt speaks of the finish-by target only when its write changed it. A
+caller that asked for a target and got a receipt compares `changed.finish_by`
+with what it asked for, as it compares the returned item's `finish_by` in a
+whole answer. `answer: "full"` answers the item with its target for every
+write, a claim, a release or a close included.
+
+A whole answer is the item as the write left it. Its targets are read after
+the write, and a write that committed is never answered as a failure because
+that read failed: the call then succeeds and answers the item with its other
+members and no target, with `targets_not_read` beside it:
+
+```json
+{
+  "item": { "id": "0190f3c2-7d1e-7c55-9d2b-5a1f0c3e9a10", "revision": 5, "status": "in_progress" },
+  "targets_not_read": { "cause": "read_failed_after_write" }
+}
+```
+
+The item there names no `finish_by`, and that does not say the item has none:
+read the item with `workgraph_get`, and do not repeat the write. `cause` is
+that one word whatever made the read fail; a reader takes the member's
+presence as the fact and reads past a `cause` it does not know. A create and an update that sets or
+clears the target answer the target from their own write and never answer
+this. A receipt reads no targets.
+
+On a host that opted in to attention turn starts, an agent's
+`workgraph_update` that names a target can also end as a tool error and
+answer no receipt: `attention_mark_not_made` (the write was not made and may
+be asked again) or `commit_not_known` (whether the write was committed is not
+known: read the item with `workgraph_get` before asking again).
+
+Read the whole item with `workgraph_get`. `workgraph_link` and
+`workgraph_attention_reassign` answer as before and take no `answer`.
+
+### Summary rows
+
+`workgraph_list` and `workgraph_ready` answer one of two things, and their
+`answer` argument names which: `summary`, one short row for each item as
+`rows`, or `full`, the whole items as `items`. A call that names no `answer`
+gets the answer of its surface: an agent's own tool call gets the rows, and a
+host's direct call through the MCP server gets the whole items, as before. Any
+other `answer` is refused. `workgraph_snapshot` is unchanged: it answers whole
+items and takes no `answer`.
+
+A row carries the item's `id`, `title` (its first 120 characters), `status`,
+`priority`, `owner` (key and display name, absent when nobody holds it),
+`revision`, `due_at` when set, `finish_by` when the item has a finish-by
+target, `labels` (the first eight; `labels_total` says
+how many the item has when more exist), `evidence_count` (withdrawn
+references included), `created_at` and `updated_at`. It never carries the
+description, the references, the policies or the machine state. The whole
+items of a `full` answer carry `finish_by` as a read does. The page's
+own members (`total_items`, `truncated`, `next_cursor`, the anchor) are the
+same in both answers, and a cursor continues either.
 
 ## RPC
 

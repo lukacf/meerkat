@@ -94,12 +94,34 @@ async fn call(
         .unwrap_or_else(|error| panic!("{name} {args}: {error}"))
 }
 
+/// What a write's answer says of the item it wrote. A write through the
+/// tool surface answers its receipt, and a call that asks for the whole
+/// answer gets the item; both hold the item's id, revision and status.
+fn written(result: &Value) -> &Value {
+    if result["receipt"].is_object() {
+        &result["receipt"]
+    } else {
+        &result["item"]
+    }
+}
+
 fn item_id(result: &Value) -> String {
-    result["item"]["id"].as_str().expect("item id").to_string()
+    written(result)["id"].as_str().expect("item id").to_string()
 }
 
 fn revision(result: &Value) -> u64 {
-    result["item"]["revision"].as_u64().expect("item revision")
+    written(result)["revision"].as_u64().expect("item revision")
+}
+
+/// The key of the owner a write's answer names: a receipt names the owner
+/// by its kind and id, the whole item by its key.
+fn owner_key(result: &Value) -> Value {
+    if result["receipt"].is_object() {
+        let owner = &result["receipt"]["owner"];
+        json!({ "kind": owner["kind"], "id": owner["id"] })
+    } else {
+        result["item"]["owner"]["key"].clone()
+    }
 }
 
 /// The events of one `workgraph_events` call.
@@ -642,7 +664,8 @@ async fn a_claim_under_a_bound_caller_keeps_the_owner_the_call_names() {
         )
         .await;
         assert_eq!(
-            claimed["item"]["owner"]["key"], owner,
+            owner_key(&claimed),
+            owner,
             "sqlite={sqlite}: the item is claimed for the owner the call names: {claimed}"
         );
         let events = events_of(&call(&scene.surface, None, "workgraph_events", json!({})).await);
@@ -734,7 +757,7 @@ async fn an_event_the_store_builds_names_the_bound_caller() {
         )
         .await;
         assert_eq!(
-            ended["item"]["status"],
+            written(&ended)["status"],
             json!("failed"),
             "sqlite={sqlite}: the failed child ends its parent: {ended}"
         );
@@ -1262,10 +1285,7 @@ async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_i
         }),
     )
     .await;
-    assert_eq!(
-        claimed["item"]["owner"]["key"], a,
-        "the claim is served: {claimed}"
-    );
+    assert_eq!(owner_key(&claimed), a, "the claim is served: {claimed}");
     assert_eq!(
         store.claims.load(Ordering::SeqCst),
         1,
@@ -1333,7 +1353,7 @@ async fn a_store_written_for_the_released_methods_serves_and_names_no_actor_on_i
     )
     .await;
     assert_eq!(
-        ended["item"]["status"],
+        written(&ended)["status"],
         json!("failed"),
         "the failed child ends its parent: {ended}"
     );

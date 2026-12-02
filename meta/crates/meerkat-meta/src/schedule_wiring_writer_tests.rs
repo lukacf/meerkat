@@ -849,10 +849,31 @@ async fn a_session_no_member_holds_schedules_into_no_other_session() {
         .schedule_call(&nobodys, "meerkat_schedule_create", into(&anna))
         .await
         .expect("a schedule naming a member's session is written for the member");
-    let members: Value = serde_json::from_str(&members).expect("the created schedule");
+    // The create answers a short receipt. It is not silent about the form
+    // the store wrote: its target is the member's, not the session the call
+    // named, by the kind and ids the stored schedule holds.
+    let members: Value = serde_json::from_str(&members).expect("the created schedule's receipt");
+    let members_schedule = members["schedule_id"]
+        .as_str()
+        .expect("the receipt names the schedule");
+    let members_target = launch.stored_target(members_schedule).await;
+    assert_eq!(
+        members_target["target_kind"], "mob",
+        "a member's session is written as the member's target: {members_target}"
+    );
     assert_eq!(
         members["target"]["target_kind"], "mob",
-        "a member's session is written as the member's target: {members}"
+        "the receipt names the member's target the store wrote: {members}"
+    );
+    assert!(
+        members["target"]["member_id"].is_string()
+            && members["target"]["member_id"] == members_target["member_id"]
+            && members["target"]["mob_id"] == members_target["mob_id"],
+        "the receipt names the member the stored target names: {members} {members_target}"
+    );
+    assert!(
+        members["target"].get("action").is_none() && members["target"].get("session_id").is_none(),
+        "the receipt's target carries no action and not the session the call named: {members}"
     );
     launch.stop().await;
 }

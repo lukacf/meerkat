@@ -370,8 +370,14 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # One of its arms is printed as TLC prints an application with a state-level
 # argument, with the location suffix "(L C L C)" before the ">", so the
 # runner's coverage parsing stays pinned to that form.
-# empty_resume_residency_audit.sh requires its four witnesses violated, and
+# empty_resume_residency_audit.sh requires its five witnesses violated, and
 # with --mutants each seeded defect's invariant or property violated.
+# starter_continuation_chain_audit.sh requires its twelve witnesses violated,
+# and with --mutants each of its twenty-seven seeded defects' invariant or action
+# property violated.
+# operation_starter_job_audit.sh requires its sixteen witnesses violated (ten
+# as action properties, six as invariants), and with --mutants each of its
+# forty-one seeded defects' invariant or action property violated.
 # switch_turn_withdrawal_audit.sh requires its seven witnesses violated, and
 # with --mutants each seeded defect's property or invariant violated.
 # durable_tail_classification_audit.sh requires its Ready witness violated,
@@ -888,9 +894,84 @@ printf '%s\n' \
   'echo "Error: Action property NotAuditWitnessSessionOwnedRetires is violated."' \
   'echo "Error: Action property NotAuditWitnessCompositionKeepsServing is violated."' \
   'echo "Error: Action property NotAuditWitnessQueuedKeepsServing is violated."' \
+  'echo "Error: Action property NotAuditWitnessStarterJobKeepsServing is violated."' \
   'echo "Error: Action property NotAuditWitnessCompositionClaimed is violated."' \
   'echo "Error: Invariant AuditVerdictExactlyOne is violated."' \
+  'echo "Error: Invariant AuditKeepInputsAnswer is violated."' \
+  'echo "Error: Action property AuditKeepInputsLeaveOwnerAndPhase is violated."' \
   'echo "Error: Action property AuditPlacementOwnership is violated."' \
+  'echo "Error: Action property NotAuditWitnessChainReachesTheBound is violated."' \
+  'echo "Error: Action property NotAuditWitnessReservationReachesTheBound is violated."' \
+  'echo "Error: Action property NotAuditWitnessTurnWhileAttached is violated."' \
+  'echo "Error: Action property NotAuditWitnessWithheldAtTheBound is violated."' \
+  'echo "Error: Action property NotAuditWitnessWithheldWhileRunning is violated."' \
+  'echo "Error: Action property NotAuditWitnessResetFromTheBound is violated."' \
+  'echo "Error: Action property NotAuditWitnessResetKeptAtTheBound is violated."' \
+  'echo "Error: Action property NotAuditWitnessTurnAfterReset is violated."' \
+  'echo "Error: Action property NotAuditWitnessNinthReservationWithheld is violated."' \
+  'echo "Error: Action property NotAuditWitnessResetRestoresUnsettledPlaces is violated."' \
+  'echo "Error: Action property NotAuditWitnessKeptAfterAnUnsettledReservation is violated."' \
+  'echo "Error: Action property NotAuditWitnessBoundAgainAfterARelease is violated."' \
+  'echo "Error: Invariant AuditChainNeverAboveTheBound is violated."' \
+  'echo "Error: Invariant AuditChainNeverBelowZero is violated."' \
+  'echo "Error: Invariant AuditChainCountsEveryJobEndTurn is violated."' \
+  'echo "Error: Invariant AuditNoNinthJobEndTurnInARow is violated."' \
+  'echo "Error: Invariant AuditSettleArmsAnswerExactlyWhenDue is violated."' \
+  'echo "Error: Action property AuditReservationWithheldOnlyAtTheBound is violated."' \
+  'echo "Error: Action property AuditSettleOnlyTheOpenReservation is violated."' \
+  'echo "Error: Action property AuditSettleClosesAndGivesBackOnePlace is violated."' \
+  'echo "Error: Action property AuditOnlyAReservationOpensAndASettleCloses is violated."' \
+  'echo "Error: Action property AuditResetKeepsTheOpenPlace is violated."' \
+  'echo "Error: Invariant AuditJobEndArmsAnswerExactlyWhenDue is violated."' \
+  'echo "Error: Invariant AuditResetArmsAnswerExactlyWhenDue is violated."' \
+  'echo "Error: Invariant AuditReservationArmsAnswerExactlyWhenDue is violated."' \
+  'echo "Error: Action property AuditReservationOnlyBelowTheBoundAndIdle is violated."' \
+  'echo "Error: Action property AuditChainCountsJobEndTurns is violated."' \
+  'echo "Error: Action property AuditJobEndTurnOnlyBelowTheBound is violated."' \
+  'echo "Error: Action property AuditJobEndTurnOnlyWhileNoTurnIsActive is violated."' \
+  'echo "Error: Action property AuditWithheldOnlyAtTheBound is violated."' \
+  'echo "Error: Action property AuditChainFallsOnlyByAResetOrARelease is violated."' \
+  'echo "Error: Action property AuditResetOnlyForAContentInputNotTheSystems is violated."' \
+  'echo "Error: Action property NotAuditWitnessFactDeclared is violated."' \
+  'echo "Error: Action property NotAuditWitnessFactWithdrawn is violated."' \
+  'echo "Error: Action property NotAuditWitnessFactEvicted is violated."' \
+  'echo "Error: Action property NotAuditWitnessFactCollected is violated."' \
+  'echo "Error: Invariant NotAuditWitnessContinuesForADeclaredEnd is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOwedBeforeTheEnd is violated."' \
+  'echo "Error: Invariant NotAuditWitnessOwedUntilTheEndIsTaken is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSettledOnceTheWakeTookTheEnd is violated."' \
+  'echo "Error: Invariant NotAuditWitnessSettledOnceTheBoundaryTookTheEnd is violated."' \
+  'echo "Error: Invariant AuditFactNamesAHeldOperation is violated."' \
+  'echo "Error: Invariant AuditSettleAnswersExactly is violated."' \
+  'echo "Error: Invariant AuditOnlyTheWithdrawArmRemoves is violated."' \
+  'echo "Error: Invariant AuditContinuationAnswersExactly is violated."' \
+  'echo "Error: Invariant AuditContinuesOnlyForAnEndedOperation is violated."' \
+  'echo "Error: Invariant AuditOutstandingAnswersExactly is violated."' \
+  'echo "Error: Invariant AuditWorkFollowsTheFact is violated."' \
+  'echo "Error: Invariant AuditResumeAnswersExactly is violated."' \
+  'echo "Error: Invariant NotAuditWitnessResumeAdmissibleForRetainedWork is violated."' \
+  'echo "Error: Action property AuditDeclareOnlyForLiveBackgroundToolOperation is violated."' \
+  'echo "Error: Action property AuditOnlyADeclarationWritesAFact is violated."' \
+  'echo "Error: Action property AuditFactGoesOnlyWithItsOperation is violated."' \
+  'echo "Error: Action property AuditWithdrawRemovesOnlyBeforeTheEnd is violated."' \
+  'echo "Error: Action property AuditEvictRemovesTheFact is violated."' \
+  'echo "Error: Action property AuditOperationBeginsWithoutAFact is violated."' \
+  'echo "Error: Action property NotAuditWitnessEvictionHeldForAnOwedEnd is violated."' \
+  'echo "Error: Action property NotAuditWitnessCollectHeldForAnOwedEnd is violated."' \
+  'echo "Error: Invariant AuditCollectAnswersExactly is violated."' \
+  'echo "Error: Action property AuditNoCollectOfAnOwedEnd is violated."' \
+  'echo "Error: Action property NotAuditWitnessRefusalMarked is violated."' \
+  'echo "Error: Action property NotAuditWitnessRefusalBeforeTheEndMarksNothing is violated."' \
+  'echo "Error: Action property NotAuditWitnessRefusedEndEvicted is violated."' \
+  'echo "Error: Action property NotAuditWitnessTakenEndEvicted is violated."' \
+  'echo "Error: Invariant AuditEvictionAnswersExactly is violated."' \
+  'echo "Error: Invariant AuditARefusedMarkNamesAnEndedStarter is violated."' \
+  'echo "Error: Invariant AuditReleaseAnswersForEveryOperation is violated."' \
+  'echo "Error: Action property AuditNoEvictionOfAnOwedEnd is violated."' \
+  'echo "Error: Action property AuditOnlyTheReleaseMarks is violated."' \
+  'echo "Error: Action property AuditTheReleaseOnlyMarks is violated."' \
+  'echo "Error: Action property AuditAMarkGoesOnlyWithItsOperation is violated."' \
+  'echo "Error: Action property AuditAnOwedEndStaysResumable is violated."' \
   'echo "Error: Action property NotAuditWitnessQueuedInputKept is violated."' \
   'echo "Error: Action property NotAuditWitnessStoppedWithdrawn is violated."' \
   'echo "Error: Action property AuditAbortWithdrawsOnlyTheRequest is violated."' \
@@ -1596,7 +1677,7 @@ lane_part_output() {
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ae audits-af audits-ag audits-ai audits-aj audits-ak audits-al audits-am audits-at audits-av audits-az audits-ba audits-bb audits-bc audits-bd"
+audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ad audits-ae audits-af audits-ag audits-ah audits-ai audits-aj audits-ak audits-al audits-am audits-at audits-av audits-az audits-ba audits-bb audits-bc audits-bd"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
 all_out="$(lane_part_output)" || failed_parts+=" all"

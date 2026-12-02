@@ -12428,6 +12428,176 @@ impl std::fmt::Display for StagedSessionPhase {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum StarterJobEndApplier {
+    #[default]
+    #[serde(rename = "LiveAttempt")]
+    LiveAttempt,
+    #[serde(rename = "RecoveryPass")]
+    RecoveryPass,
+    #[serde(rename = "CancelEntry")]
+    CancelEntry,
+    #[serde(rename = "StartCall")]
+    StartCall,
+}
+impl StarterJobEndApplier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::LiveAttempt => "LiveAttempt",
+            Self::RecoveryPass => "RecoveryPass",
+            Self::CancelEntry => "CancelEntry",
+            Self::StartCall => "StartCall",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for StarterJobEndApplier {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "LiveAttempt" => Ok(Self::LiveAttempt),
+            "RecoveryPass" => Ok(Self::RecoveryPass),
+            "CancelEntry" => Ok(Self::CancelEntry),
+            "StartCall" => Ok(Self::StartCall),
+            other => Err(format!("invalid StarterJobEndApplier value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for StarterJobEndApplier {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for StarterJobEndApplier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum StarterJobEndKind {
+    #[default]
+    #[serde(rename = "Completed")]
+    Completed,
+    #[serde(rename = "Failed")]
+    Failed,
+    #[serde(rename = "Cancelled")]
+    Cancelled,
+    #[serde(rename = "WorkerLost")]
+    WorkerLost,
+    #[serde(rename = "NeedsAttention")]
+    NeedsAttention,
+}
+impl StarterJobEndKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+            Self::WorkerLost => "WorkerLost",
+            Self::NeedsAttention => "NeedsAttention",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for StarterJobEndKind {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Completed" => Ok(Self::Completed),
+            "Failed" => Ok(Self::Failed),
+            "Cancelled" => Ok(Self::Cancelled),
+            "WorkerLost" => Ok(Self::WorkerLost),
+            "NeedsAttention" => Ok(Self::NeedsAttention),
+            other => Err(format!("invalid StarterJobEndKind value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for StarterJobEndKind {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for StarterJobEndKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum StarterWorkKind {
+    #[default]
+    #[serde(rename = "Unbound")]
+    Unbound,
+    #[serde(rename = "Retained")]
+    Retained,
+}
+impl StarterWorkKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unbound => "Unbound",
+            Self::Retained => "Retained",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for StarterWorkKind {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Unbound" => Ok(Self::Unbound),
+            "Retained" => Ok(Self::Retained),
+            other => Err(format!("invalid StarterWorkKind value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for StarterWorkKind {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for StarterWorkKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum StopInputDisposition {
     #[default]
     #[serde(rename = "Abandon")]
@@ -15156,6 +15326,12 @@ pub struct State {
     pub live_close_replay_outcome_by_channel:
         std::collections::BTreeMap<String, LiveCloseReplayOutcome>,
     pub live_close_replay_subject_channel: Option<String>,
+    pub starter_continuation_chain: u64,
+    pub starter_turn_reservation_open: bool,
+    pub starter_turn_reservation_serial: u64,
+    pub op_starter_jobs: std::collections::BTreeMap<String, String>,
+    pub op_starter_work: std::collections::BTreeMap<String, StarterWorkKind>,
+    pub op_starter_delivery_refused: std::collections::BTreeSet<String>,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -16798,6 +16974,24 @@ impl std::fmt::Debug for State {
             .field(
                 "live_close_replay_subject_channel",
                 &self.live_close_replay_subject_channel,
+            )
+            .field(
+                "starter_continuation_chain",
+                &self.starter_continuation_chain,
+            )
+            .field(
+                "starter_turn_reservation_open",
+                &self.starter_turn_reservation_open,
+            )
+            .field(
+                "starter_turn_reservation_serial",
+                &self.starter_turn_reservation_serial,
+            )
+            .field("op_starter_jobs", &self.op_starter_jobs)
+            .field("op_starter_work", &self.op_starter_work)
+            .field(
+                "op_starter_delivery_refused",
+                &self.op_starter_delivery_refused,
             )
             .finish()
     }
@@ -19792,6 +19986,61 @@ pub mod inputs {
         pub channel_id: String,
         pub outcome: LiveCloseReplayOutcome,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyOperationStarterContinuation {
+        pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct DeclareOperationStarterJob {
+        pub operation_id: String,
+        pub job_id: String,
+        pub work: StarterWorkKind,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SettleOperationStarterJob {
+        pub operation_id: String,
+        pub end_kind: StarterJobEndKind,
+        pub applied_by: StarterJobEndApplier,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResetStarterContinuationChain {
+        pub input_id: String,
+        pub input_kind: AdmissionInputKind,
+        pub input_origin: AdmissionInputOriginKind,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyOperationStarterOutstanding {
+        pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyOperationStarterResume {
+        pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ReserveStarterJobEndedTurn {
+        pub runtime_running: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct SettleStarterJobEndedTurnReservation {
+        pub reservation: u64,
+        pub committed: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ReleaseOperationStarterDelivery {
+        pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolveStarterJobEndAdmissionPlan {
+        pub input_id: String,
+        pub authority_binding: Option<String>,
+        pub authority_batch_key: Option<String>,
+        pub existing_superseded_input_id: Option<String>,
+        pub runtime_running: bool,
+        pub active_turn_boundary_available: bool,
+        pub without_wake: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct KeepEmptyResumeForStarterJob {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20248,6 +20497,17 @@ pub enum Input {
     ResumeDeclaredNoAction(inputs::ResumeDeclaredNoAction),
     BeginLiveCloseReplay(inputs::BeginLiveCloseReplay),
     EndLiveCloseReplay(inputs::EndLiveCloseReplay),
+    ClassifyOperationStarterContinuation(inputs::ClassifyOperationStarterContinuation),
+    DeclareOperationStarterJob(inputs::DeclareOperationStarterJob),
+    SettleOperationStarterJob(inputs::SettleOperationStarterJob),
+    ResetStarterContinuationChain(inputs::ResetStarterContinuationChain),
+    ClassifyOperationStarterOutstanding(inputs::ClassifyOperationStarterOutstanding),
+    ClassifyOperationStarterResume(inputs::ClassifyOperationStarterResume),
+    ReserveStarterJobEndedTurn(inputs::ReserveStarterJobEndedTurn),
+    SettleStarterJobEndedTurnReservation(inputs::SettleStarterJobEndedTurnReservation),
+    ReleaseOperationStarterDelivery(inputs::ReleaseOperationStarterDelivery),
+    ResolveStarterJobEndAdmissionPlan(inputs::ResolveStarterJobEndAdmissionPlan),
+    KeepEmptyResumeForStarterJob(inputs::KeepEmptyResumeForStarterJob),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -20870,6 +21130,25 @@ impl Input {
             Self::ResumeDeclaredNoAction(_) => InputKind::ResumeDeclaredNoAction,
             Self::BeginLiveCloseReplay(_) => InputKind::BeginLiveCloseReplay,
             Self::EndLiveCloseReplay(_) => InputKind::EndLiveCloseReplay,
+            Self::ClassifyOperationStarterContinuation(_) => {
+                InputKind::ClassifyOperationStarterContinuation
+            }
+            Self::DeclareOperationStarterJob(_) => InputKind::DeclareOperationStarterJob,
+            Self::SettleOperationStarterJob(_) => InputKind::SettleOperationStarterJob,
+            Self::ResetStarterContinuationChain(_) => InputKind::ResetStarterContinuationChain,
+            Self::ClassifyOperationStarterOutstanding(_) => {
+                InputKind::ClassifyOperationStarterOutstanding
+            }
+            Self::ClassifyOperationStarterResume(_) => InputKind::ClassifyOperationStarterResume,
+            Self::ReserveStarterJobEndedTurn(_) => InputKind::ReserveStarterJobEndedTurn,
+            Self::SettleStarterJobEndedTurnReservation(_) => {
+                InputKind::SettleStarterJobEndedTurnReservation
+            }
+            Self::ReleaseOperationStarterDelivery(_) => InputKind::ReleaseOperationStarterDelivery,
+            Self::ResolveStarterJobEndAdmissionPlan(_) => {
+                InputKind::ResolveStarterJobEndAdmissionPlan
+            }
+            Self::KeepEmptyResumeForStarterJob(_) => InputKind::KeepEmptyResumeForStarterJob,
         }
     }
 }
@@ -21315,6 +21594,17 @@ pub enum InputKind {
     ResumeDeclaredNoAction,
     BeginLiveCloseReplay,
     EndLiveCloseReplay,
+    ClassifyOperationStarterContinuation,
+    DeclareOperationStarterJob,
+    SettleOperationStarterJob,
+    ResetStarterContinuationChain,
+    ClassifyOperationStarterOutstanding,
+    ClassifyOperationStarterResume,
+    ReserveStarterJobEndedTurn,
+    SettleStarterJobEndedTurnReservation,
+    ReleaseOperationStarterDelivery,
+    ResolveStarterJobEndAdmissionPlan,
+    KeepEmptyResumeForStarterJob,
 }
 
 pub mod signals {
@@ -23144,6 +23434,30 @@ pub mod effects {
         pub channel_id: String,
         pub outcome: LiveCloseReplayOutcome,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OperationStarterContinuationClassified {
+        pub operation_id: String,
+        pub continues: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OperationStarterOutstandingClassified {
+        pub operation_id: String,
+        pub outstanding: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct OperationStarterResumeClassified {
+        pub operation_id: String,
+        pub admissible: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct StarterJobEndedTurnReservation {
+        pub reserved: bool,
+        pub reservation: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CompletedOpEvictionHeld {
+        pub operation_id: String,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23430,6 +23744,11 @@ pub enum Effect {
     InboundPeerIdClaimResolved(effects::InboundPeerIdClaimResolved),
     LiveCloseReplayBegun(effects::LiveCloseReplayBegun),
     LiveCloseReplayEnded(effects::LiveCloseReplayEnded),
+    OperationStarterContinuationClassified(effects::OperationStarterContinuationClassified),
+    OperationStarterOutstandingClassified(effects::OperationStarterOutstandingClassified),
+    OperationStarterResumeClassified(effects::OperationStarterResumeClassified),
+    StarterJobEndedTurnReservation(effects::StarterJobEndedTurnReservation),
+    CompletedOpEvictionHeld(effects::CompletedOpEvictionHeld),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -23703,6 +24022,11 @@ pub enum EffectKind {
     InboundPeerIdClaimResolved,
     LiveCloseReplayBegun,
     LiveCloseReplayEnded,
+    OperationStarterContinuationClassified,
+    OperationStarterOutstandingClassified,
+    OperationStarterResumeClassified,
+    StarterJobEndedTurnReservation,
+    CompletedOpEvictionHeld,
 }
 
 pub mod command_capabilities {
@@ -27222,6 +27546,101 @@ pub enum TransitionId {
     EndLiveCloseReplayChannelStillBoundRunning,
     EndLiveCloseReplayChannelStillBoundRetired,
     EndLiveCloseReplayChannelStillBoundStopped,
+    ResolveAdmissionPlanStarterJobEndedContinuationIdle,
+    ResolveAdmissionPlanStarterJobEndedContinuationAttached,
+    ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle,
+    ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached,
+    ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning,
+    ClassifyOperationStarterContinuationContinuesIdle,
+    ClassifyOperationStarterContinuationContinuesAttached,
+    ClassifyOperationStarterContinuationContinuesRunning,
+    ClassifyOperationStarterContinuationContinuesRetired,
+    ClassifyOperationStarterContinuationContinuesStopped,
+    ClassifyOperationStarterContinuationDeclinesIdle,
+    ClassifyOperationStarterContinuationDeclinesAttached,
+    ClassifyOperationStarterContinuationDeclinesRunning,
+    ClassifyOperationStarterContinuationDeclinesRetired,
+    ClassifyOperationStarterContinuationDeclinesStopped,
+    DeclareOperationStarterJobIdle,
+    DeclareOperationStarterJobAttached,
+    DeclareOperationStarterJobRunning,
+    DeclareOperationStarterJobRetired,
+    DeclareOperationStarterJobStopped,
+    ResetStarterContinuationChainIdle,
+    ResetStarterContinuationChainAttached,
+    ResetStarterContinuationChainRunning,
+    ResetStarterContinuationChainKeptIdle,
+    ResetStarterContinuationChainKeptAttached,
+    ResetStarterContinuationChainKeptRunning,
+    ClassifyOperationStarterOutstandingOwedIdle,
+    ClassifyOperationStarterOutstandingOwedAttached,
+    ClassifyOperationStarterOutstandingOwedRunning,
+    ClassifyOperationStarterOutstandingOwedRetired,
+    ClassifyOperationStarterOutstandingOwedStopped,
+    ClassifyOperationStarterOutstandingSettledIdle,
+    ClassifyOperationStarterOutstandingSettledAttached,
+    ClassifyOperationStarterOutstandingSettledRunning,
+    ClassifyOperationStarterOutstandingSettledRetired,
+    ClassifyOperationStarterOutstandingSettledStopped,
+    SettleOperationStarterJobKeepsIdle,
+    SettleOperationStarterJobKeepsAttached,
+    SettleOperationStarterJobKeepsRunning,
+    SettleOperationStarterJobKeepsRetired,
+    SettleOperationStarterJobKeepsStopped,
+    SettleOperationStarterJobWithdrawsIdle,
+    SettleOperationStarterJobWithdrawsAttached,
+    SettleOperationStarterJobWithdrawsRunning,
+    SettleOperationStarterJobWithdrawsRetired,
+    SettleOperationStarterJobWithdrawsStopped,
+    SettleOperationStarterJobAfterEndIdle,
+    SettleOperationStarterJobAfterEndAttached,
+    SettleOperationStarterJobAfterEndRunning,
+    SettleOperationStarterJobAfterEndRetired,
+    SettleOperationStarterJobAfterEndStopped,
+    ClassifyOperationStarterResumeAdmissibleIdle,
+    ClassifyOperationStarterResumeAdmissibleAttached,
+    ClassifyOperationStarterResumeAdmissibleRunning,
+    ClassifyOperationStarterResumeAdmissibleRetired,
+    ClassifyOperationStarterResumeAdmissibleStopped,
+    ClassifyOperationStarterResumeRefusedIdle,
+    ClassifyOperationStarterResumeRefusedAttached,
+    ClassifyOperationStarterResumeRefusedRunning,
+    ClassifyOperationStarterResumeRefusedRetired,
+    ClassifyOperationStarterResumeRefusedStopped,
+    ReserveStarterJobEndedTurnReservedIdle,
+    ReserveStarterJobEndedTurnReservedAttached,
+    ReserveStarterJobEndedTurnWithheldIdle,
+    ReserveStarterJobEndedTurnWithheldAttached,
+    ReserveStarterJobEndedTurnWithheldRunning,
+    ResetStarterContinuationChainHoldingReservationIdle,
+    ResetStarterContinuationChainHoldingReservationAttached,
+    ResetStarterContinuationChainHoldingReservationRunning,
+    SettleStarterJobEndedTurnReservationKeptIdle,
+    SettleStarterJobEndedTurnReservationKeptAttached,
+    SettleStarterJobEndedTurnReservationKeptRunning,
+    SettleStarterJobEndedTurnReservationReleasedIdle,
+    SettleStarterJobEndedTurnReservationReleasedAttached,
+    SettleStarterJobEndedTurnReservationReleasedRunning,
+    ReleaseOperationStarterDeliveryIdle,
+    ReleaseOperationStarterDeliveryAttached,
+    ReleaseOperationStarterDeliveryRunning,
+    ReleaseOperationStarterDeliveryRetired,
+    ReleaseOperationStarterDeliveryStopped,
+    EvictCompletedOpHeldIdle,
+    EvictCompletedOpHeldAttached,
+    EvictCompletedOpHeldRunning,
+    EvictCompletedOpHeldRetired,
+    EvictCompletedOpHeldStopped,
+    KeepEmptyResumeForStarterJobIdle,
+    KeepEmptyResumeForStarterJobAttached,
+    KeepEmptyResumeForStarterJobRunning,
+    KeepEmptyResumeForStarterJobRetired,
+    KeepEmptyResumeForStarterJobStopped,
+    CollectCompletedOpHeldIdle,
+    CollectCompletedOpHeldAttached,
+    CollectCompletedOpHeldRunning,
+    CollectCompletedOpHeldRetired,
+    CollectCompletedOpHeldStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -27793,5 +28212,11 @@ pub fn initial_state() -> State {
         live_close_replay_running_channels: Default::default(),
         live_close_replay_outcome_by_channel: Default::default(),
         live_close_replay_subject_channel: None,
+        starter_continuation_chain: 0,
+        starter_turn_reservation_open: false,
+        starter_turn_reservation_serial: 0,
+        op_starter_jobs: Default::default(),
+        op_starter_work: Default::default(),
+        op_starter_delivery_refused: Default::default(),
     }
 }

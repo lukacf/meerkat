@@ -279,6 +279,12 @@ pub use runtime_delivery_owner::{
     RuntimeDeliveryOwnerRetirementIncomplete, RuntimeDeliveryPass, default_address_resolution,
 };
 #[cfg(not(target_arch = "wasm32"))]
+mod starter_job_end;
+#[cfg(not(target_arch = "wasm32"))]
+pub use starter_job_end::{
+    STARTER_JOB_END_NAMESPACE, StarterJobEndContinuationCarrier, starter_job_end_producer,
+};
+#[cfg(not(target_arch = "wasm32"))]
 mod consent_delivery;
 #[cfg(not(target_arch = "wasm32"))]
 pub use consent_delivery::{

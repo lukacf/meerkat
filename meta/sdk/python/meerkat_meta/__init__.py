@@ -453,6 +453,7 @@ from .types import (
     WorkGraphItem,
     WorkGraphItemsResult,
     WorkGraphSnapshotResult,
+    WorkGraphTargetsNotRead,
 )
 
 # Typed events
@@ -909,6 +910,7 @@ __all__ = [
     "supports_mob_standing",
     "WorkGraphItemsResult",
     "WorkGraphGoalResult",
+    "WorkGraphTargetsNotRead",
     "WorkGraphAttentionReassignResult",
     "WorkGraphEventEntry",
     # Typed events

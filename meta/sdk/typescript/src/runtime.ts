@@ -279,6 +279,7 @@ import {
   dispatchInputToDict,
   contentBlockToDict,
   parseWorkGraphItem,
+  parseWrittenWorkGraphItem,
   parseWorkGraphEdge,
   parseWorkGraphAttentionBinding,
   parseWorkGraphSnapshotResult,
@@ -5727,7 +5728,7 @@ export class MobHandle {
     params.expected_revision = expectedRevision;
     params.owner = workGraphOwnerInputToDict(owner);
     const raw = await this._runtime._rpc("meta/workgraph/claim", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
   async workgraphRelease(
@@ -5741,7 +5742,7 @@ export class MobHandle {
     };
     if (options?.namespace !== undefined) params.namespace = options.namespace;
     const raw = await this._runtime._rpc("meta/workgraph/release", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
   async workgraphClose(
@@ -5753,7 +5754,7 @@ export class MobHandle {
     params.id = id;
     params.expected_revision = expectedRevision;
     const raw = await this._runtime._rpc("meta/workgraph/close", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
   async workgraphBlock(
@@ -5767,7 +5768,7 @@ export class MobHandle {
     };
     if (options?.namespace !== undefined) params.namespace = options.namespace;
     const raw = await this._runtime._rpc("meta/workgraph/block", params);
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
   async workgraphLink(
@@ -5802,7 +5803,7 @@ export class MobHandle {
       "meta/workgraph/evidence/add",
       params,
     );
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
   async workgraphEscalatePolicy(
@@ -5823,7 +5824,7 @@ export class MobHandle {
       "meta/workgraph/policy/escalate",
       params,
     );
-    return parseWorkGraphItem(asWireRecord(raw).item);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
   /** On finish-by mismatch, read the error's returnedItemId with workgraphGet;

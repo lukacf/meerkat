@@ -634,6 +634,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   in Meerkat Connect's helper preparation, which is refused at its
   deadline where it bound again after the hold on its source ended. Not
   shown: a limit on the wall clock at which a hold is answered.
+- A WorkGraph write that committed is no longer answered as an error for
+  the read made after it. `meta/workgraph/claim`, `release`, `close`,
+  `block`, `evidence/add`, `policy/escalate`, `goal/confirm` and
+  `goal/request_close` answer the item as the write left it, with its
+  finish-by target read after the write; where that read failed they
+  answered a WorkGraph error although the write had happened. They now
+  answer a success: `item` with its other members and no `finish_by`, and
+  `targets_not_read: {cause: "read_failed_after_write"}` beside it (beside
+  `item` and `attention` for the two goal methods). Read the item with
+  `meta/workgraph/get`; do not repeat the write. `create` and `update`
+  answer the target from their own write and never answer the member. Both
+  SDKs type it as `WorkGraphTargetsNotRead`: Python on the `WorkGraphItem`
+  a write returns and on `WorkGraphGoalResult` as `targets_not_read`,
+  TypeScript as `targetsNotRead`. A caller that does not know the member
+  reads the item as before. Limits: the member says that the read failed,
+  not why, and nothing is read again for the caller.
 
 ### Security
 

@@ -332,6 +332,10 @@ pub const KNOWN_LEDGER_DOMAINS: &[&str] = &[
     // it is not in any expected-domain list either.
     "runtime-tool-grants",
     "workgraph",
+    // Lazily provisioned by the first wait on a work item, in the WorkGraph
+    // store's file; absent on stores that never opened a wait, so it is not
+    // in any expected-domain list either.
+    "workgraph-waits",
     "jobs",
     "memory",
     "mob",

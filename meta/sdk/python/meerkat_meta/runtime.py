@@ -35,6 +35,16 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger("meerkat_meta")
 
+# The wake contact a gateway's ``meta/cross_mob/peer_info`` gives with a
+# socket member's endpoint: four text values, present together or not at
+# all. ``meta/cross_mob/wire_local`` takes them with a ``remote_`` prefix.
+_WAKE_CONTACT_KEYS = (
+    "wake_contact_name",
+    "wake_contact_peer_id",
+    "wake_contact_address",
+    "wake_contact_pubkey_b64",
+)
+
 from .agent_builder import CallbackDispatcher, SessionAgentBuilder
 from .decisions import DecisionAttestation, _refuse_inside_tool_callback
 from .errors import (
@@ -7242,6 +7252,14 @@ class MobHandle:
                 )
             return info["comms_name"], info["peer_id"], info["address"], None
 
+        def wake_contact_of(info: dict[str, str]) -> dict[str, str] | None:
+            # The wake contact a gateway gives with a socket member's
+            # endpoint: four values, present together or not at all (an
+            # older gateway gives none, and none is passed on).
+            if by_socket and all(info.get(name) for name in _WAKE_CONTACT_KEYS):
+                return {name: info[name] for name in _WAKE_CONTACT_KEYS}
+            return None
+
         remote_name, remote_peer_id, remote_address, remote_key = describe(remote_info)
         local_name, local_peer_id, local_address, local_key = describe(local_info)
         # A side that is wired to this peer already is not this call's to
@@ -7253,6 +7271,7 @@ class MobHandle:
             remote_peer_id,
             remote_address,
             remote_pubkey_b64=remote_key,
+            remote_wake_contact=wake_contact_of(remote_info),
         )
         try:
             await remote_handle.wire_local(
@@ -7261,6 +7280,7 @@ class MobHandle:
                 local_peer_id,
                 local_address,
                 remote_pubkey_b64=local_key,
+                remote_wake_contact=wake_contact_of(local_info),
             )
         except Exception:
             if wired_before:
@@ -7357,6 +7377,7 @@ class MobHandle:
         remote_address: str,
         *,
         remote_pubkey_b64: str | None = None,
+        remote_wake_contact: Mapping[str, str] | None = None,
     ) -> None:
         """Wire a local member to a remote peer (local side only).
 
@@ -7393,6 +7414,13 @@ class MobHandle:
         well: the wire then needs no running member and starts none. Once
         both mobs hold the edge, a peer message to a member that is not
         running is handed to that member's own mob, which starts it.
+
+        ``remote_wake_contact`` is the peer mob's wake contact, for a peer
+        with a socket endpoint: the four ``wake_contact_*`` values of its
+        ``peer_info`` answer, passed on as they were given (all four, or
+        leave it out). With it, a message to that peer while it is not
+        built asks the contact once and the peer's mob builds it. The
+        contact gets no trust.
         """
         params: dict[str, str] = {
             "local_member_id": local_member_id,
@@ -7402,6 +7430,11 @@ class MobHandle:
         }
         if remote_pubkey_b64 is not None:
             params["remote_pubkey_b64"] = remote_pubkey_b64
+        if remote_wake_contact is not None:
+            # The four ``wake_contact_*`` values of the peer's ``peer_info``,
+            # passed on as they were given.
+            for name in _WAKE_CONTACT_KEYS:
+                params[f"remote_{name}"] = remote_wake_contact[name]
         await self._runtime._rpc("meta/cross_mob/wire_local", params)
 
     async def unwire_local(

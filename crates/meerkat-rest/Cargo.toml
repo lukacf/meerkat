@@ -95,8 +95,10 @@ integration-real-tests = []
 [dev-dependencies]
 # The hook run-override fixture (meerkat_core::config::HOOK_RUN_OVERRIDES_FIXTURE_JSON).
 meerkat-core = { workspace = true, features = ["test-support"] }
-# OAuth-protected MCP fixture for the MCP OAuth canaries (test-only).
-meerkat = { workspace = true, features = ["test-mcp-oauth-fixtures"] }
+# OAuth-protected MCP fixture for the MCP OAuth canaries (test-only), and the
+# scripted Copilot transport for the door rows over the built-in Copilot
+# client (test-only; an internal feature of the facade).
+meerkat = { workspace = true, features = ["test-mcp-oauth-fixtures", "__meerkat-test-scripted-copilot"] }
 hyper = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 tempfile = { workspace = true }

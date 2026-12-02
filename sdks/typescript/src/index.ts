@@ -322,6 +322,12 @@ export type {
   WorkItemOwner,
   WorkItemRef,
   WorkItemView,
+  WorkWaitCondition,
+  WorkWaitState,
+  WorkWaitStatusPage,
+  WorkWaitStatusRequest,
+  WorkWaitStatusRow,
+  WorkWaitWakeState,
   WireControlScope,
   WireFlowFailureDetail,
   WireFlowTurnOutcome,
@@ -341,6 +347,7 @@ export {
   parseWorkGraphSnapshot,
   parseWorkItem,
   parseWorkItemView,
+  parseWorkWaitStatusPage,
 } from "./types.js";
 
 export {
@@ -414,6 +421,9 @@ export {
   type MobQuarantinedRefusal,
 } from "./mob-errors.js";
 export {
+  REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
+  REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED,
+  REASONING_CAUSE_TOKEN_EXCHANGE_UNAVAILABLE,
   REASONING_EFFORT_LEVELS,
   REASONING_EFFORT_REFUSAL_REASONS,
   REASONING_EFFORT_REFUSED_KIND,

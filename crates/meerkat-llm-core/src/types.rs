@@ -121,6 +121,26 @@ pub trait LlmClient: Send + Sync {
         None
     }
 
+    /// Held diagnostics for a strict reasoning-effort refusal whose reason is
+    /// `supported_levels_unavailable`. The answer can itself make that
+    /// refusal not retryable.
+    /// This returns immediately. A provider reports what it holds and must
+    /// not acquire a new credential, send the refused inference request or
+    /// change its level.
+    /// Wrappers forward to the same selected client; the default does nothing.
+    fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
+        meerkat_core::ReasoningEffortUnavailable::default()
+    }
+
+    /// Bring the source of this client's reasoning levels up to date, once,
+    /// before a run is refused because that source cannot be read now
+    /// ([`meerkat_core::AgentLlmClient::refresh_reasoning_effort_source`]).
+    /// A provider whose levels come from account state does what preparing
+    /// a request does for its credential and its account's list, and nothing
+    /// more: no inference request. It reports nothing.
+    /// Wrappers forward to the same selected client; the default does nothing.
+    async fn refresh_reasoning_effort_source(&self) {}
+
     /// The route observation of the route `projection` is bound to: what
     /// [`Self::reasoning_route`] reported for the route this client
     /// projected the request on. A client whose route can change between

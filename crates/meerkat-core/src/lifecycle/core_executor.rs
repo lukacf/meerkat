@@ -103,11 +103,12 @@ impl CoreApplyFailureCauseKind {
 pub struct CoreApplyFailureCause {
     pub kind: CoreApplyFailureCauseKind,
     pub message: String,
-    /// The typed reason of the agent error that failed the apply, when the
-    /// failed turn's error must carry it: a scoped tool grant gate the
-    /// session's build refused. The runtime puts it on the failed run's
-    /// [`TurnErrorMetadata::reason`], so a surface answers the refusal as it
-    /// answers the session error. `None` for every other failure.
+    /// The typed reason of the error that failed the apply, when the failed
+    /// turn's error must carry it: a scoped tool grant gate the session's
+    /// build refused, or a refused `reasoning_effort` level. The runtime
+    /// puts it on the failed run's [`TurnErrorMetadata::reason`], so a
+    /// surface answers the turn as it answers the session error. `None` for
+    /// every other failure.
     pub reason: Option<crate::event::AgentErrorReason>,
 }
 
@@ -190,6 +191,12 @@ impl CoreApplyFailureCause {
     pub fn from_session_error(error: &SessionError) -> Self {
         match error.primary_error() {
             SessionError::Agent(agent_error) => Self::from_agent_error(agent_error),
+            // A build that provider authentication prevented carries no
+            // typed reason: the reason is a closed set a released process
+            // decodes strictly, and this cause and the turn error made from
+            // it keep their released members. The failure's sentence is the
+            // message. A surface that holds the typed failure answers it
+            // itself (JSON-RPC records it for the turn's inputs).
             _ => Self::runtime_turn(error.to_string()),
         }
     }
@@ -2678,5 +2685,30 @@ mod tests {
             CoreApplyFailureCause::runtime_turn("loop-minted").reason(),
             None
         );
+    }
+
+    /// A build that provider authentication prevented crosses the executor
+    /// boundary as an ordinary apply failure of the turn: the cause carries
+    /// the failure's sentence as its message and no typed reason, so the
+    /// failed turn's error is what a released process writes for it.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_provider_auth_failure_crosses_the_executor_boundary_without_a_typed_reason() {
+        let failure = crate::service::SessionProviderAuthFailure {
+            kind: crate::AuthErrorKind::UserReauthRequired,
+            provider: crate::Provider::OpenAI,
+            realm_id: Some(crate::RealmId::parse("global").unwrap()),
+            binding_id: Some(crate::BindingId::parse("copilot_openai").unwrap()),
+        };
+        let session_error = SessionError::provider_auth_failure(failure);
+        let sentence = session_error.to_string();
+        let err = CoreExecutorError::apply_failed_from_session_error(session_error);
+        let cause = err.apply_failure_cause();
+        assert_eq!(
+            cause,
+            CoreApplyFailureCause::runtime_turn(sentence),
+            "the cause is the plain apply failure over the failure's sentence"
+        );
+        assert_eq!(cause.reason(), None);
     }
 }

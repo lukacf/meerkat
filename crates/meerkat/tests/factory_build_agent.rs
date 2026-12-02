@@ -259,6 +259,55 @@ fn test_workgraph_tools() -> Arc<dyn AgentToolDispatcher> {
     ))
 }
 
+/// A timer a test lends to a WorkGraph store, as a host that fires wait
+/// deadlines lends its own. It arms nothing.
+struct TestWaitTimer;
+
+#[async_trait]
+impl meerkat_workgraph::WorkWaitTimer for TestWaitTimer {
+    async fn arm(
+        &self,
+        _request: &meerkat_workgraph::WorkWaitTimerRequest,
+    ) -> Result<meerkat_workgraph::WorkWaitTimerArmed, meerkat_workgraph::WorkWaitTimerError> {
+        Ok(meerkat_workgraph::WorkWaitTimerArmed::new(
+            "test-timer",
+            meerkat_workgraph::WorkWaitWakeDelivery::Delivered,
+            vec![meerkat_workgraph::WorkWaitWakeTargetKind::Session],
+        ))
+    }
+
+    fn wakes_may_be_owed(&self) {}
+}
+
+/// WorkGraph tools over a store of their own, with the slot that store
+/// keeps for the timer of the host that serves its waits.
+fn test_workgraph_tools_and_timer_slot() -> (
+    Arc<dyn AgentToolDispatcher>,
+    meerkat_workgraph::WorkWaitTimerSlot,
+) {
+    let store: Arc<dyn meerkat_workgraph::WorkGraphStore> =
+        Arc::new(meerkat::MemoryWorkGraphStore::new());
+    let slot = store
+        .wait_timer_slot()
+        .expect("the store keeps a timer slot")
+        .clone();
+    let tools: Arc<dyn AgentToolDispatcher> = Arc::new(meerkat::WorkGraphToolSurface::new(
+        meerkat::WorkGraphService::new(store),
+    ));
+    (tools, slot)
+}
+
+fn workgraph_build_config(tools: Arc<dyn AgentToolDispatcher>) -> AgentBuildConfig {
+    AgentBuildConfig {
+        workgraph_tools: Some(tools),
+        workgraph_namespace_grant: Some(
+            meerkat::WorkGraphNamespaceGrant::new("dev", "default").unwrap(),
+        ),
+        realm_id: Some(meerkat_core::RealmId::parse("dev").expect("valid realm")),
+        ..AgentBuildConfig::new("claude-sonnet-4-5")
+    }
+}
+
 #[cfg(feature = "comms")]
 async fn add_trusted_peer_with_generated_authority(
     runtime: Arc<CommsRuntime>,
@@ -1741,6 +1790,126 @@ async fn build_agent_with_scheduler_has_tools_when_enabled_and_injected() {
             .iter()
             .any(|value| value.as_str() == Some("current_session")),
         "agent-facing schedule tools should expose current_session"
+    );
+}
+
+/// The WorkGraph tools an agent is built with are bound to the session being
+/// built: the wait it is offered takes no waiter, because the waiter is that
+/// session and no name the agent supplies. The wait is offered because a
+/// host has lent its timer to the store.
+#[tokio::test]
+async fn build_agent_workgraph_wait_is_bound_to_the_building_session() {
+    let (raw_tools, slot) = test_workgraph_tools_and_timer_slot();
+    slot.install(Arc::new(TestWaitTimer));
+    let raw_wait = raw_tools
+        .tools()
+        .iter()
+        .find(|tool| tool.name == "workgraph_wait")
+        .map(|tool| tool.input_schema.clone())
+        .expect("the raw WorkGraph tools define workgraph_wait");
+    assert!(
+        raw_wait["properties"].get("waiter").is_some(),
+        "the raw WorkGraph wait takes the waiter as an argument: {raw_wait}"
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let factory = temp_factory(&temp).workgraph(true);
+    let tool_defs = run_and_capture_tool_defs(factory, workgraph_build_config(raw_tools)).await;
+
+    let wait = tool_defs
+        .iter()
+        .find(|tool| tool.name == "workgraph_wait")
+        .expect("an agent built with WorkGraph tools is offered workgraph_wait");
+    assert!(
+        wait.input_schema["properties"].get("waiter").is_none(),
+        "the agent must not be offered a waiter argument: {}",
+        wait.input_schema
+    );
+    let required = wait.input_schema["required"]
+        .as_array()
+        .expect("required arguments of workgraph_wait");
+    assert!(
+        !required.iter().any(|name| name == "waiter"),
+        "the agent must not be required to name a waiter: {}",
+        wait.input_schema
+    );
+    for argument in ["id", "until", "deadline_at"] {
+        assert!(
+            required.iter().any(|name| name == argument),
+            "workgraph_wait still requires `{argument}`: {}",
+            wait.input_schema
+        );
+    }
+}
+
+/// Nothing fires, nothing is offered: an agent built over a store that no
+/// host has lent a timer to gets the WorkGraph tools without the wait.
+#[tokio::test]
+async fn build_agent_over_a_store_without_a_timer_is_not_offered_workgraph_wait() {
+    let (tools, _slot) = test_workgraph_tools_and_timer_slot();
+    let temp = tempfile::tempdir().unwrap();
+    let factory = temp_factory(&temp).workgraph(true);
+    let tool_names = run_and_capture_tool_names(factory, workgraph_build_config(tools)).await;
+
+    assert!(
+        tool_names.iter().any(|name| name == "workgraph_create"),
+        "the agent has the WorkGraph tools: {tool_names:?}"
+    );
+    assert!(
+        !tool_names.iter().any(|name| name == "workgraph_wait"),
+        "no host fires a deadline for this store, so no wait is offered: {tool_names:?}"
+    );
+}
+
+/// An agent built before a host lends its timer is offered the wait from
+/// the next turn after the timer is installed, and no longer once the host
+/// has taken the timer back: the tools of a turn are listed for that turn.
+#[tokio::test]
+async fn an_agent_built_before_the_timer_is_installed_is_offered_the_wait_while_it_is() {
+    let (tools, slot) = test_workgraph_tools_and_timer_slot();
+    let temp = tempfile::tempdir().unwrap();
+    let factory = temp_factory(&temp).workgraph(true);
+    let capture: Arc<CaptureClient> = Arc::new(CaptureClient::default());
+    let mut build_config = workgraph_build_config(tools);
+    build_config.llm_client_override = Some(capture.clone());
+    let mut agent = factory
+        .build_agent(build_config, &Config::default())
+        .await
+        .unwrap();
+    let offered = |capture: &CaptureClient| {
+        capture
+            .tool_names()
+            .iter()
+            .any(|name| name == "workgraph_wait")
+    };
+
+    agent
+        .run("a turn before any host".to_string().into())
+        .await
+        .unwrap();
+    assert!(!offered(&capture), "{:?}", capture.tool_names());
+
+    let timer: Arc<dyn meerkat_workgraph::WorkWaitTimer> = Arc::new(TestWaitTimer);
+    slot.install(Arc::clone(&timer));
+    agent
+        .run("a turn while a host serves".to_string().into())
+        .await
+        .unwrap();
+    assert!(
+        offered(&capture),
+        "the wait is offered once a timer is installed: {:?}",
+        capture.tool_names()
+    );
+
+    assert!(slot.clear_if(&timer));
+    agent
+        .run("a turn after the host stopped".to_string().into())
+        .await
+        .unwrap();
+    assert!(
+        !offered(&capture),
+        "the wait is no longer offered once the timer is gone: {:?}",
+        capture.tool_names()
     );
 }
 

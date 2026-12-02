@@ -1280,6 +1280,538 @@ async fn teardown_recovery_delivers_the_carried_apply_failure_reason() {
     }
 }
 
+// Copies of what a released v0.9.19 reader decodes and checks the error of a
+// failed turn's stored input row with (tag v0.9.19, re-indented):
+// - `AgentErrorReason` and `TurnErrorMetadata`: meerkat-core's
+//   `src/event.rs`, lines 296-411 and 638-667, with `crate::` written
+//   `meerkat_core::` and without the schema derive;
+// - `InteractionTerminalCandidate`: this crate's `src/input_state.rs`, lines
+//   172-219;
+// - `CompletionOutcome`: this crate's `src/completion.rs`, lines 247-309.
+// The types they name (the run result among them) are this tree's. The row's
+// other members are not copied: `read_and_check` reads only the members of
+// the terminal completion that hold or bind the error.
+#[allow(dead_code)]
+mod released_v0_9_19_failed_turn_row {
+    use meerkat_core::error::{LlmProviderErrorKind, LlmProviderErrorRetryability};
+    use meerkat_core::hooks::{HookFailureReason, HookId, HookPoint, HookReasonCode};
+    use meerkat_core::lifecycle::RunId;
+    use meerkat_core::types::RunResult;
+    use meerkat_core::{TurnTerminalCauseKind, TurnTerminalOutcome};
+    use serde::{Deserialize, Serialize};
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "reason_type", rename_all = "snake_case")]
+    pub enum AgentErrorReason {
+        LlmRateLimited {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            retry_after_ms: Option<u64>,
+        },
+        LlmContextExceeded {
+            /// The context limit the failure reported, in tokens: the model's
+            /// window or input ceiling, or 0 when a provider error named none.
+            max: u32,
+            /// The token count the failure reported. A refusal before dispatch
+            /// reports the request's estimate, above `max`. After dispatch it is
+            /// the provider's count and can be at or below `max`: a response the
+            /// provider stopped because the window filled reports the call's own
+            /// tokens. Do not compute an overflow from `max` and `requested`.
+            requested: u32,
+        },
+        LlmAuthError,
+        LlmInvalidModel {
+            model: String,
+        },
+        LlmProviderError {
+            provider_error_kind: LlmProviderErrorKind,
+            provider_error_retryability: LlmProviderErrorRetryability,
+            provider_error: Value,
+        },
+        LlmNetworkTimeout {
+            duration_ms: u64,
+        },
+        LlmCallTimeout {
+            duration_ms: u64,
+        },
+        HookDenied {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            hook_id: Option<HookId>,
+            point: HookPoint,
+            reason_code: HookReasonCode,
+        },
+        HookTimeout {
+            hook_id: HookId,
+            timeout_ms: u64,
+        },
+        HookExecutionFailed {
+            hook_id: HookId,
+            reason: String,
+        },
+        HookConfigInvalid {
+            reason: String,
+        },
+        StructuredOutputValidationFailed {
+            attempts: u32,
+            reason: String,
+        },
+        InvalidOutputSchema {
+            reason: String,
+        },
+        AuthReauthRequired {
+            binding_key: String,
+            message: String,
+        },
+        CallbackPending {
+            /// Empty on pre-durable-callback (v0.8.7) event-log lines, which
+            /// predate the field; live producers always populate it.
+            #[serde(default, skip_serializing_if = "String::is_empty")]
+            tool_use_id: String,
+            tool_name: String,
+            args: Value,
+        },
+        TurnTerminalCause {
+            outcome: TurnTerminalOutcome,
+            cause_kind: TurnTerminalCauseKind,
+        },
+        ModelFallbackResumeHeld {
+            provider: meerkat_core::Provider,
+            model: String,
+            reason: meerkat_core::model_fallback::ModelFallbackSkipReason,
+        },
+        HookLaunchRefused {
+            hook_id: HookId,
+            reason: HookFailureReason,
+        },
+        /// The provider refused or filtered the response: every
+        /// [`AgentError::ContentFiltered`] failure, with the provider's own
+        /// account when it gave one.
+        ContentFiltered {
+            /// Which refusing stop the provider ended the response with.
+            stop: meerkat_core::types::ContentFilteredStop,
+            /// The provider's tagged evidence, absent when it sent none. An
+            /// unknown provider or a malformed detail decodes as absent.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "meerkat_core::types::deserialize_lenient_provider_stop_detail"
+            )]
+            detail: Option<meerkat_core::types::ProviderStopDetail>,
+        },
+        /// The session's build refused its scoped tool grant gate
+        /// ([`AgentError::ToolGrantGateRefused`]): no grant could honour it. A
+        /// turn whose build was refused carries it, so a surface answers the
+        /// turn with the refusal it answers the session error with.
+        ToolGrantGateRefused {
+            refusal: meerkat_core::tool_grant::GrantGateRefusal,
+        },
+        // The requested `reasoning_effort` level was refused for the model and
+        // route (`AgentError::ReasoningEffortRefused`): at a build, at a
+        // reconfiguration or before a provider request. A turn that failed for
+        // it carries the refusal, so a surface answers the turn with the
+        // refusal it answers the session error with. Boxed to keep the reason,
+        // and every error that carries one, small; the wire form is the
+        // refusal's own.
+        ReasoningEffortRefused {
+            refusal: Box<meerkat_core::ReasoningEffortRefusal>,
+        },
+    }
+
+    /// Stable machine-readable metadata for a turn failure.
+    ///
+    /// Human-readable diagnostics remain in `detail`; consumers should key
+    /// behavior off `kind`/`terminal` instead of parsing display strings.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct TurnErrorMetadata {
+        /// Closed failure classifier, serialized as `llm_failure`,
+        /// `runtime_apply_failure`, etc.
+        pub kind: TurnTerminalCauseKind,
+        /// Whether this error terminated the turn/runtime boundary.
+        #[serde(default)]
+        pub terminal: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub outcome: Option<TurnTerminalOutcome>,
+        /// Original operator-facing diagnostic text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub retryable: Option<bool>,
+        /// Exact typed failure reason retained from the terminal producer.
+        /// Health and recovery projections consume this instead of parsing
+        /// `detail` or re-observing an ephemeral actor failure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reason: Option<AgentErrorReason>,
+    }
+
+    /// Payload observed at the runtime boundary for one exact directed input.
+    /// Generated completion authority later classifies this candidate after the
+    /// runtime commit and session checkpoint have finalized.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "candidate_type", rename_all = "snake_case")]
+    pub(crate) enum InteractionTerminalCandidate {
+        RunResult {
+            result: Box<meerkat_core::types::RunResult>,
+        },
+        CompletedWithoutResult,
+        CallbackPending {
+            /// `None` on rows persisted by pre-durable-callback (v0.8.7) binaries,
+            /// which wrote this variant without the field. The option is part of
+            /// the persisted contract: a legacy row must re-serialize
+            /// byte-identically so its stored `candidate_digest` keeps verifying.
+            /// Live producers always write `Some`.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            tool_use_id: Option<String>,
+            tool_name: String,
+            args: serde_json::Value,
+            /// The call's dedupe key. Absent for a call outside an agent-loop
+            /// round and on rows written before keys existed; skipped when
+            /// absent, so such a row re-serializes byte-identically.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            dedupe_key: Option<meerkat_core::ToolCallDedupeKey>,
+        },
+        CallbackBatchPending {
+            pending_tool_calls: Vec<meerkat_core::error::PendingCallbackToolCall>,
+        },
+        /// The runtime executor observed that the agent's generated turn machine
+        /// had already reached a typed hard-failure terminal.  The metadata is
+        /// durable because recovery must publish the same failure class and detail
+        /// as the live completion path; display-text reclassification is forbidden.
+        MachineTerminalFailure {
+            error: TurnErrorMetadata,
+        },
+        Cancelled,
+        RuntimeTerminated {
+            reason: String,
+        },
+        /// A predecessor settlement's runless answer to an input that a recovered
+        /// boundary consumed without staging its receipt: the input was consumed
+        /// by `run_id` at that boundary, and what the run did for it is not
+        /// known. It carries no result payload and is never a completion.
+        RecoveredBoundaryOutcomeUnknown {
+            run_id: RunId,
+        },
+    }
+
+    /// Outcome delivered to a completion waiter.
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    #[serde(tag = "completion_type", rename_all = "snake_case")]
+    pub enum CompletionOutcome {
+        /// The input was successfully consumed and produced a result.
+        Completed(Box<RunResult>),
+        /// The input was consumed but produced no RunResult (e.g. context-append ops).
+        CompletedWithoutResult,
+        /// The input reached a callback boundary and requires external tool
+        /// fulfillment before the turn can continue.
+        CallbackPending {
+            tool_use_id: String,
+            tool_name: String,
+            args: Value,
+            /// The call's dedupe key, as on
+            /// [`meerkat_core::error::PendingCallbackToolCall`].
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            dedupe_key: Option<meerkat_core::ToolCallDedupeKey>,
+        },
+        /// One assistant tool-use batch is waiting on multiple external callbacks.
+        CallbackBatchPending {
+            pending_tool_calls: Vec<meerkat_core::error::PendingCallbackToolCall>,
+        },
+        /// The input reached the canonical cancellation terminal.
+        Cancelled,
+        /// The input was abandoned before completing, carrying typed failure
+        /// metadata so every surface sees the same structured turn error the
+        /// sibling [`AbandonedWithError`](Self::AbandonedWithError) carries.
+        Abandoned {
+            reason: String,
+            error: TurnErrorMetadata,
+        },
+        /// The accepted execution attempt ended with typed failure metadata.
+        ///
+        /// The durable input may be abandoned or machine-requeued; this public
+        /// result describes the caller's exact attempt, not a second lifecycle
+        /// authority.
+        AbandonedWithError {
+            reason: String,
+            error: TurnErrorMetadata,
+        },
+        /// The turn produced output, but a later runtime finalization step (the
+        /// durable commit) failed, so the run is NOT durably terminal. The produced
+        /// result is deliberately NOT carried on this outcome: a finalization
+        /// failure must be treated as failure by every surface, never surfaced as a
+        /// usable success result (that would be a false belief of success).
+        CompletedWithFinalizationFailure { error: TurnErrorMetadata },
+        /// The runtime was stopped or destroyed while the input was pending,
+        /// carrying typed failure metadata describing the termination cause.
+        RuntimeTerminated {
+            reason: String,
+            error: TurnErrorMetadata,
+        },
+        /// The input was consumed by run `run_id` at a boundary that a recovery
+        /// committed without the input's receipt, and a predecessor settlement
+        /// answered it later. What the run did for this input is not known.
+        ///
+        /// It is not a completion, a cancellation, a failure or a runtime
+        /// termination: read it as not completed, and never redeliver or resubmit
+        /// the input because of it, since its run may have acted on it. Only a
+        /// receipt read meets it; a live completion waiter never does.
+        OutcomeUnknown { run_id: RunId },
+    }
+
+    /// The members of the released stored row this reads: its terminal
+    /// completion.
+    #[derive(Deserialize)]
+    struct StoredRow {
+        terminal_completion: StoredCompletion,
+    }
+
+    /// The members of the released `InputTerminalCompletion` (input_state.rs
+    /// lines 547-583) that hold or bind the error.
+    #[derive(Deserialize)]
+    struct StoredCompletion {
+        candidate_digest: String,
+        #[serde(default)]
+        candidate: Option<InteractionTerminalCandidate>,
+        #[serde(default)]
+        outcome: Option<CompletionOutcome>,
+        phase: Phase,
+    }
+
+    /// The released `InputTerminalCompletionPhase` (input_state.rs lines
+    /// 520-533).
+    #[derive(Deserialize)]
+    #[serde(tag = "phase", rename_all = "snake_case")]
+    enum Phase {
+        Pending,
+        Finalized {
+            receipt_digest: String,
+            finalization: Verdict,
+        },
+    }
+
+    /// The released `InputTerminalCompletionFinalizationVerdict`
+    /// (input_state.rs lines 484-489).
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Verdict {
+        Succeeded,
+        Failed,
+    }
+
+    /// The error the terminal completion of one stored row holds, as the
+    /// released types decoded it.
+    #[derive(Debug)]
+    pub(super) struct Read {
+        pub(super) candidate: Option<InteractionTerminalCandidate>,
+        pub(super) outcome: Option<CompletionOutcome>,
+        pub(super) finalized: bool,
+    }
+
+    /// The released digest of a payload's bytes (input_state.rs lines
+    /// 1083-1089).
+    fn digest_of(bytes: Vec<u8>) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    /// Decode the terminal completion of the stored input row `bytes` with
+    /// the released types and check its two error digests the released way.
+    ///
+    /// The released row check (`validate_row`, input_state.rs lines 607-724)
+    /// recomputes both from what it decoded. The candidate's digest
+    /// (`validate_owner_candidate`, lines 589-605) is over
+    /// `serde_json::to_vec(candidate)` for every candidate that is not a run
+    /// result with a level report (lines 1013-1023); the receipt's digest
+    /// (lines 691-696) is over `serde_json::to_vec(&(outcome, verdict))` for
+    /// every outcome that is not a completion with a level report (lines
+    /// 1032-1052). A failed turn's candidate and outcome are neither.
+    pub(super) fn read_and_check(bytes: &[u8]) -> Result<Read, String> {
+        let row: StoredRow = serde_json::from_slice(bytes)
+            .map_err(|error| format!("the released types do not decode the row: {error}"))?;
+        let completion = row.terminal_completion;
+        if let Some(candidate) = &completion.candidate {
+            let recomputed =
+                digest_of(serde_json::to_vec(candidate).map_err(|error| error.to_string())?);
+            if recomputed != completion.candidate_digest {
+                return Err("terminal completion candidate digest mismatch".to_string());
+            }
+        }
+        let finalized = match (&completion.phase, &completion.outcome) {
+            (
+                Phase::Finalized {
+                    receipt_digest,
+                    finalization,
+                },
+                Some(outcome),
+            ) => {
+                let recomputed = digest_of(
+                    serde_json::to_vec(&(outcome, finalization))
+                        .map_err(|error| error.to_string())?,
+                );
+                if &recomputed != receipt_digest {
+                    return Err("terminal completion receipt digest mismatch".to_string());
+                }
+                true
+            }
+            (Phase::Finalized { .. }, None) => true,
+            (Phase::Pending, None) => false,
+            (Phase::Pending, Some(_)) => {
+                return Err("terminal completion phase/payload shape is invalid".to_string());
+            }
+        };
+        Ok(Read {
+            candidate: completion.candidate,
+            outcome: completion.outcome,
+            finalized,
+        })
+    }
+}
+
+/// Whether `value` holds `part` anywhere under it.
+fn holds_value(value: &serde_json::Value, part: &serde_json::Value) -> bool {
+    value == part
+        || match value {
+            serde_json::Value::Object(members) => {
+                members.values().any(|member| holds_value(member, part))
+            }
+            serde_json::Value::Array(items) => items.iter().any(|item| holds_value(item, part)),
+            _ => false,
+        }
+}
+
+/// The stored rows of a turn whose build provider authentication prevented
+/// stay readable after a step back to the previous release. The failed run
+/// is realized and finalized by the product's own path, from the cause the
+/// executor boundary gives for the session error, into a store file. The
+/// bytes of each stored row are then decoded with copies of the released
+/// 0.9.19 types and checked the way the released row check recomputes the
+/// candidate digest and the receipt digest. Both stages are read: the staged
+/// row (candidate kept, no outcome yet) and the finalized row.
+///
+/// The released reader finds no typed reason on the error, which is what
+/// 0.9.19 itself stored for this failure. The candidate and the outcome as
+/// this release wrote them are what the released types write, member for
+/// member: the row holds no typed failure and nothing for 0.9.19 to drop.
+///
+/// What this does not show: the row's other members are read by this
+/// release's types only (the fixture loads them through the store), and no
+/// 0.9.19 binary is run.
+#[tokio::test]
+async fn a_provider_auth_failed_turns_stored_rows_verify_with_the_released_v0_9_19_types() {
+    use released_v0_9_19_failed_turn_row as released;
+
+    let failure = meerkat_core::service::SessionProviderAuthFailure {
+        kind: meerkat_core::AuthErrorKind::UserReauthRequired,
+        provider: meerkat_core::Provider::OpenAI,
+        realm_id: Some(meerkat_core::RealmId::parse("global").expect("a realm id")),
+        binding_id: Some(meerkat_core::BindingId::parse("copilot_openai").expect("a binding id")),
+    };
+    let typed_failure = serde_json::to_value(&failure).expect("the failure encodes");
+    let cause = CoreApplyFailureCause::from_session_error(
+        &meerkat_core::service::SessionError::provider_auth_failure(failure),
+    );
+    let fixture = Fixture::failed_batch_with_cause(cause.clone()).await;
+    fixture.pending().await;
+    let owner_id = fixture
+        .stored_row(&fixture.inputs[0])
+        .await
+        .state
+        .terminal_completion
+        .expect("a terminal input holds its completion")
+        .owner_input_id;
+
+    // Staged: the owner row keeps the candidate, no outcome yet.
+    for input_id in &fixture.inputs {
+        let bytes = fixture.raw_row(input_id);
+        let read = released::read_and_check(&bytes).unwrap_or_else(|error| {
+            panic!(
+                "the staged row verifies with the released types: {error}: {}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        assert!(!read.finalized && read.outcome.is_none(), "{read:?}");
+        if *input_id == owner_id {
+            let Some(released::InteractionTerminalCandidate::MachineTerminalFailure { error }) =
+                &read.candidate
+            else {
+                panic!("the owner row holds the failed run's candidate, got {read:?}");
+            };
+            assert_eq!(
+                error.reason, None,
+                "the released reader finds no typed reason"
+            );
+            assert_eq!(error.detail.as_deref(), Some(cause.message()));
+            let written: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("the stored row is JSON");
+            assert!(
+                !holds_value(&written, &typed_failure),
+                "the staged row holds no typed failure: {written}"
+            );
+            assert_eq!(
+                serde_json::to_value(read.candidate.as_ref().expect("the candidate"))
+                    .expect("the released candidate encodes"),
+                written["terminal_completion"]["candidate"],
+                "the staged candidate is what the released type writes"
+            );
+        } else {
+            assert!(read.candidate.is_none(), "{read:?}");
+        }
+    }
+
+    let gate = Arc::new(crate::tokio::sync::Mutex::new(()));
+    resolve_machine_terminal_completion_waiters_under_authority(
+        &fixture.driver,
+        None,
+        gate.lock_owned().await,
+        &fixture.carrier,
+        &fixture.inputs,
+        &fixture.run_id,
+        RunFailureCompletionDetail::of_apply_failure(&cause),
+    )
+    .await
+    .expect("the cause finalizes the staged batch");
+    assert!(fixture.carrier.pending_nondirected_run_terminal().is_none());
+
+    // Finalized: the owner row holds the outcome and its receipt digest.
+    for input_id in &fixture.inputs {
+        let bytes = fixture.raw_row(input_id);
+        let read = released::read_and_check(&bytes).unwrap_or_else(|error| {
+            panic!(
+                "the finalized row verifies with the released types: {error}: {}",
+                String::from_utf8_lossy(&bytes)
+            )
+        });
+        assert!(read.finalized, "{read:?}");
+        if *input_id == owner_id {
+            let Some(released::CompletionOutcome::AbandonedWithError { error, .. }) = &read.outcome
+            else {
+                panic!("the owner row holds the failed attempt's outcome, got {read:?}");
+            };
+            assert_eq!(
+                error.reason, None,
+                "the released reader finds no typed reason"
+            );
+            assert_eq!(error.detail.as_deref(), Some(cause.message()));
+            let written: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("the stored row is JSON");
+            assert!(
+                !holds_value(&written, &typed_failure),
+                "the finalized row holds no typed failure: {written}"
+            );
+            assert_eq!(
+                serde_json::to_value(read.outcome.as_ref().expect("the outcome"))
+                    .expect("the released outcome encodes"),
+                written["terminal_completion"]["outcome"],
+                "the finalized outcome is what the released type writes"
+            );
+        } else {
+            assert!(read.outcome.is_none(), "{read:?}");
+        }
+    }
+}
+
 /// Abnormal teardown settles a cancelled run's terminal when an operation of
 /// the run staged an audit observation after the owned terminalization wrote
 /// the run's rows. The observation waits on the live row for the row's next

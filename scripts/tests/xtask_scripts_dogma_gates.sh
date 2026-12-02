@@ -317,7 +317,7 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # of its six seeded defects' invariant or action property violated.
 # run_start_hold_audit.sh requires each of its nine reachability witnesses
 # (seven in its main run, two in its reasons run) to be reported violated.
-# retained_run_settle_audit.sh requires its eleven witnesses violated, and
+# retained_run_settle_audit.sh requires its fifteen witnesses violated, and
 # with --mutants each seeded defect's action property violated.
 # requeue_across_stop_audit.sh requires each of its fifteen reachability
 # witnesses to be reported violated.
@@ -365,7 +365,7 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # violated.
 # member_residency_audit.sh requires a final distinct-state count at or above
 # each run's floor, a coverage block in which each covered action of its
-# eleven runs generated a state and its forty-eight witnesses violated; the lane
+# eleven runs generated a state and its fifty-one witnesses violated; the lane
 # runs it without --mutants, whose refusal lines are listed for a run by hand.
 # One of its arms is printed as TLC prints an application with a state-level
 # argument, with the location suffix "(L C L C)" before the ">", so the
@@ -385,6 +385,9 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # property violated.
 # source_credential_publication_audit.sh (auth) requires each of its nine
 # reachability witnesses violated.
+# stored_publication_adoption_audit.sh (auth) requires its two witnesses
+# violated, and with --mutants each seeded defect's invariant or action
+# property violated.
 # tool_grant_expiry_audit.sh (tool_grant_lifecycle) requires its fifteen
 # witnesses violated, and with --mutants each seeded defect's invariant or
 # action property violated.
@@ -472,10 +475,50 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # AuditAfterNeverJoinsTheNextBoundary) violated, and with --mutants
 # AuditJoinNotBeforeItsBoundary, AuditRecalledNeverJoined and the action
 # property AuditRecallKeepsTheOthers violated, one for each seeded defect.
+# peer_message_supersede_audit.sh requires the success line for its seven
+# safety runs and its three controls, its sixteen witnesses
+# (AuditEarlyNeverSuperseded six times, AuditLateNeverBesideTakenEarly,
+# AuditLateNeverBesideJoinedEarly, AuditLateNeverQueued twice,
+# AuditNeverBothLost, AuditChainNeverAllLost and
+# AuditLateNeverTakenBesideWaitingEarly four times) violated, and with
+# --mutants each of its thirteen seeded defects' invariant or action property
+# violated (AuditPlanOnlyForUnreadTracked, AuditNoPlanForTracked,
+# AuditTakenNeverSuperseded, AuditSupersedeOnlyPlanned,
+# AuditJoinedNeverSuperseded, AuditSupersededOnlyAtAccept,
+# AuditGhostNeverTracked, AuditNothingSuperseded).
+# attention_turn_start_audit.sh (work_attention_lifecycle) requires the
+# success line and status 0 for its quiet-world run and its three
+# whole-space runs, and for each witness run and each seeded defect exactly
+# one whole violation line for the run's own name and a TLC exit status
+# that is neither 0 nor the cap's 3. The list below reports every line on
+# every run with status 0, which cannot serve it. So a run of that module
+# is answered before the list, from the run's own config: the runner ends
+# the config of a witness or seeded-defect run with a comment line that
+# names the violation it expects (TLC reads past it), and that violation
+# is reported, alone, with TLC's status for its kind (12 for an invariant,
+# 13 for an action property). A config named safety-*.cfg without such a
+# line gets the success line and status 0; any other config fails the
+# stand-in. For this runner the stand-in therefore shows that each run is
+# made and judged, never which violation TLC would report: no name of
+# that audit is listed here, and a witness or property it gains needs no
+# entry.
 printf '%s\n' \
   '#!/bin/sh' \
   'printf "%s\n" "$JAVA_TOOL_OPTIONS" > "$TLC_JAVA_OPTIONS_CAPTURE"' \
   'printf "%s\n" "$JDK_JAVA_OPTIONS" > "$TLC_JDK_JAVA_OPTIONS_CAPTURE"' \
+  'case "$*" in *"/attention_turn_start_audit.tla")' \
+  '  cfg=""; prev=""' \
+  '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \
+  '  expected="$(sed -n "s/^.[*] expected: //p" "$cfg")"' \
+  '  if [ -z "$expected" ]; then' \
+  '    case "$cfg" in */safety-*.cfg) echo "Model checking completed. No error has been found."; exit 0 ;; esac' \
+  '    echo "stand-in tlc: $cfg names no expected violation and is no whole-space config" >&2; exit 2' \
+  '  fi' \
+  '  echo "State 1: <Initial predicate>"' \
+  '  echo "Error: $expected is violated."' \
+  '  case "$expected" in "Action property "*) exit 13 ;; esac' \
+  '  exit 12 ;;' \
+  'esac' \
   'echo "Model checking completed. No error has been found."' \
   'echo "Error: Action property AuditNeverCloseEndsALeftover is violated."' \
   'echo "Error: Action property AuditNeverRecoveryEndsCarriedRows is violated."' \
@@ -496,6 +539,21 @@ printf '%s\n' \
   'echo "Error: Invariant AuditCapacityRefusalNeverReached is violated."' \
   'echo "Error: Invariant AuditLateHoldsNoClass is violated."' \
   'echo "Error: Invariant AuditGovernedRecoveredInputHoldsNoClass is violated."' \
+  'echo "Error: Invariant AuditEarlyNeverSuperseded is violated."' \
+  'echo "Error: Invariant AuditLateNeverBesideTakenEarly is violated."' \
+  'echo "Error: Invariant AuditLateNeverBesideJoinedEarly is violated."' \
+  'echo "Error: Invariant AuditLateNeverQueued is violated."' \
+  'echo "Error: Invariant AuditNeverBothLost is violated."' \
+  'echo "Error: Invariant AuditChainNeverAllLost is violated."' \
+  'echo "Error: Invariant AuditLateNeverTakenBesideWaitingEarly is violated."' \
+  'echo "Error: Action property AuditPlanOnlyForUnreadTracked is violated."' \
+  'echo "Error: Invariant AuditNoPlanForTracked is violated."' \
+  'echo "Error: Action property AuditTakenNeverSuperseded is violated."' \
+  'echo "Error: Action property AuditSupersedeOnlyPlanned is violated."' \
+  'echo "Error: Action property AuditJoinedNeverSuperseded is violated."' \
+  'echo "Error: Action property AuditSupersededOnlyAtAccept is violated."' \
+  'echo "Error: Invariant AuditGhostNeverTracked is violated."' \
+  'echo "Error: Invariant AuditNothingSuperseded is violated."' \
   'echo "Error: Invariant AuditNeverReopensAfterFailedRealization is violated."' \
   'echo "Error: Invariant NotGoalDeliveredConfirmed is violated."' \
   'echo "Error: Invariant NotGoalNotDelivered is violated."' \
@@ -534,11 +592,16 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessBusyNotServingRetired is violated."' \
   'echo "Error: Invariant NotAuditWitnessBusyNotServingStopped is violated."' \
   'echo "Error: Invariant NotAuditWitnessInertDestroyed is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRetiredDrainRefusedWhileMarked is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRetainingDrainRefusedWhileMarked is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRetiredDrainTaken is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRetainingDrainTaken is violated."' \
   'echo "Error: Action property AuditAcceptedSettlesTheRetainedRun is violated."' \
   'echo "Error: Action property AuditSettleNotAcceptedWhileDraining is violated."' \
   'echo "Error: Action property AuditRefusedSettleRecordsNothing is violated."' \
   'echo "Error: Action property AuditSettledRunNeverResumes is violated."' \
   'echo "Error: Action property AuditSettledRunEndsCancelled is violated."' \
+  'echo "Error: Action property AuditRetiredDrainOnlyWithNoRunMarked is violated."' \
   'echo "Error: Invariant NotAuditWitnessRetainedRunsAfterGracefulStop is violated."' \
   'echo "Error: Invariant NotAuditWitnessRetainedRunsAfterCrash is violated."' \
   'echo "Error: Invariant NotAuditWitnessExpiredSettled is violated."' \
@@ -846,12 +909,15 @@ printf '%s\n' \
   'echo "Error: Action property NotAuditWitnessBuildPreparationRetryRefusedWake is violated."' \
   'echo "Error: Action property NotAuditWitnessBuildPreparationRetryResolved is violated."' \
   'echo "Error: Action property NotAuditWitnessBuildPreparationRetryRetired is violated."' \
+  'echo "Error: Invariant NotAuditWitnessReleaseClosing is violated."' \
+  'echo "Error: Action property NotAuditWitnessClosedDemoted is violated."' \
+  'echo "Error: Action property NotAuditWitnessDriftEndsMark is violated."' \
   'echo "Error: Assumption line 1, col 1 to line 1, col 2 of module member_residency_audit is false."' \
   'echo "Error: The first argument of <= should be an integer, but instead it is:"' \
   'echo "200000 states generated, 200000 distinct states found, 0 states left on queue."' \
   'echo "The coverage statistics at 2026-01-01 00:00:00"' \
   'for action in RecoverRosterMemberRunning RecoverMemberSessionBindingFreshRunning ObserveMemberProgressChangedOpenRunning ObserveMemberProgressChangedIdleRunning ObserveMemberProgressUnchangedIdleRunning ObserveMemberProgressUnchangedOpenHealthyRunning ObserveMemberProgressUnchangedOpenDegradedRunning ObserveMemberProgressUnchangedOpenWedgedRunning ObserveMemberProgressStaleRunning RetireRunningReleasing RetireRunningPreservingBinding RetireRunningNoBinding RetireStoppedReleasing RetireStoppedPreservingBinding RetireStoppedNoBinding RetireAbsentRunning RetireAbsentStopped RetireAbsentCompleted RetireAbsentDestroyed RetireMember SessionIngressDetachedForMobDestroyRunning ObserveRuntimeRetired ObserveRuntimeRetiredStopped ObserveMemberRetirementArchivedLive ObserveMemberRetirementArchivedRetired ObserveMemberRetirementArchivedLiveStopped ObserveMemberRetirementArchivedRetiredStopped ObserveMemberRetirementArchivedAlreadyCleared ObserveMemberRetirementArchivedStaleRuntimeAlreadyCleared ObserveMemberRetirementArchivedAlreadyClearedStopped ObserveMemberRetirementArchivedStaleRuntimeAlreadyClearedStopped BeginPlacedCompletionLifecycleQuiesceFreshStop StopRunning ResumeStopped BeginPlacedCompletionLifecycleQuiesceFresh MarkCompleted DestroyMob RetireAtScopeCurrentRunning RetireAtScopeCurrentStopped RetireAtScopeNoCurrentIncarnationRunning RetireAtScopeNoCurrentIncarnationStopped RetireAtScopeStaleFenceTokenRunning RetireAtScopeStaleFenceTokenStopped RetireAtScopeStaleSessionBindingRunning RetireAtScopeStaleSessionBindingStopped RetireAtScopeMobNotRunningCompleted RetireAtScopeMobNotRunningDestroyed RecoverRosterMemberResetRunning RecoverMemberSessionBindingReplacingRunning RecoverMemberSessionBindingAlreadyCurrentRunning RetireMemberPeerOnly SessionIngressDetachedForMobDestroyStopped RecoverRosterMemberRetiringRunning RecoverRosterMemberRetiringReplay RecoverRosterMemberRetiredRunning RecoverRosterMemberRetiredCurrentAlreadyAbsent RecoverRosterMemberRetiredStaleGeneration RecoverRosterMemberRetiredStaleIncarnation RecoverRosterMemberRetirementStartedReleasing RecoverRosterMemberRetirementStartedReleasingAlreadyApplied RecoverRosterMemberRetirementStartedPreservingBinding RecoverRosterMemberRetirementStartedPeerOnly RecoverRosterMemberAddressabilityRunning ObserveRespawnTopologyAbandonedStaleEndedSuccessor ObserveMemberRetirementArchivedLivePreservingTopology ObserveMemberRetirementArchivedRetiredPreservingTopology ObserveRuntimeDestroyed ObserveRuntimeDestroyedStopped ObserveRuntimeDestroyedCompleted AdmitDestroyCleanup AuditStartRun FinishRunRunning ForceCancelRunning ForceCancelRunningRuntimeNotLive ForceCancelRunningAlreadyRetiring CancelAllWorkRunning; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
-  'for action in RecoverRosterMemberRunning RecoverMemberSessionBindingFreshRunning RecoverMemberSessionBindingAlreadyCurrentRunning RecoverMemberPeerEndpointFreshRunning RegisterMemberPeerRunning RecoverRosterMemberRetiredRunning RecoverMemberRestoreFailureRunning RecoverMemberRestoreHostRefusedRunning SeedMemberResidencyRunning SeedMemberResidencyStopped SeedMemberResidencyCompleted ResolveMemberHostPreparationRunning ResolveMemberHostPreparationStopped ResolveMemberHostPreparationCompleted PlanBootMaterializationWake PlanBootMaterializationVerify PlanBootMaterializationStayDormant SealBootMaterializationPlan WakeMemberAuthorizedRunning WakeMemberJoinedRunning WakeMemberAlreadyLiveRunning WakeMemberRefusedRunning WakeMemberRefusedStopped WakeMemberRefusedCompleted WakeMemberRefusedDestroyed ResolveMemberRevivalBoundRunning ResolveMemberRevivalSucceededRunningLocal ResolveMemberRevivalFailedRunning ResolveMemberRevivalHostRefusedRunning ResolveMemberRevivalRetryableRunning ResolveMemberRevivalRetryableBuildPreparationRunning ResolveMemberBuildPreparationRunning ResolveMemberBuildPreparationStopped ResolveMemberBuildPreparationCompleted AbandonMemberWakeDormantRunning AbandonMemberWakeBrokenRunning ResolveRecreatedMemberSessionSucceededRunningLocal ResolveMemberRevivalBoundStaleStopped ResolveMemberRevivalBoundStaleCompleted ResolveMemberRevivalBoundStaleDestroyed ResolveMemberRevivalSucceededStaleRunning ResolveMemberRevivalSucceededStaleStopped ResolveMemberRevivalSucceededStaleCompleted ResolveMemberRevivalSucceededStaleDestroyed ResolveMemberRevivalFailedStaleRunning ResolveMemberRevivalFailedStaleStopped ResolveMemberRevivalFailedStaleCompleted ResolveMemberRevivalFailedStaleDestroyed ResolveMemberRevivalHostRefusedStaleRunning ResolveMemberRevivalHostRefusedStaleStopped ResolveMemberRevivalHostRefusedStaleCompleted ResolveMemberRevivalHostRefusedStaleDestroyed ResolveMemberRevivalRetryableStaleRunning ResolveMemberRevivalRetryableStaleStopped ResolveMemberRevivalRetryableStaleCompleted ResolveMemberRevivalRetryableStaleDestroyed AbandonMemberWakeStaleRunning AbandonMemberWakeStaleStopped AbandonMemberWakeStaleCompleted AbandonMemberWakeStaleDestroyed ResolveRecreatedMemberSessionSucceededStaleRunning ResolveRecreatedMemberSessionSucceededStaleStopped ResolveRecreatedMemberSessionSucceededStaleCompleted ResolveRecreatedMemberSessionSucceededStaleDestroyed ResolveMemberRevivalSessionCreatedRunning ResolveMemberRevivalSessionCreatedStaleRunning ResolveMemberRevivalSessionCreatedStaleStopped ResolveMemberRevivalSessionCreatedStaleCompleted ResolveMemberRevivalSessionCreatedStaleDestroyed RecoverMemberSeatSessionUnbornRunning RecoverMemberSeatSessionBornRunning AuthorizeSpawnProfileSeatedRunning ObserveRuntimeReady ReleaseMemberMaterializationReleasedRunning ReleaseMemberMaterializationReleasedStopped ReleaseMemberMaterializationReleasedCompleted ReleaseMemberMaterializationStaleRunning ReleaseMemberMaterializationStaleStopped ReleaseMemberMaterializationStaleCompleted ReleaseMemberMaterializationStaleDestroyed ClassifyMemberLiveMaterializationRevivable ClassifyMemberLiveMaterializationTerminal ClassifyMemberLiveMaterializationTerminalDormant ClassifyPeerNoticeRunning ClassifyPeerNoticeStopped ClassifyPeerNoticeCompleted ClassifyPeerNoticeDestroyed BeginPlacedCompletionLifecycleQuiesceFreshStop StopRunning ResumeStopped BeginPlacedCompletionLifecycleQuiesceFresh CompleteRunning MarkCompleted AdmitDestroyCleanup DestroyMob ShutdownRunning RetireRunningReleasing RetireRunningPreservingBinding RetireStoppedReleasing SessionIngressDetachedForMobDestroyRunning SessionIngressDetachedForMobDestroyStopped ObserveRuntimeRetired ObserveRuntimeRetiredStopped ObserveMemberRetirementArchivedLive ObserveMemberRetirementArchivedRetired ObserveMemberRetirementArchivedLiveStopped ObserveMemberRetirementArchivedRetiredStopped RecoverMemberSessionBindingReplacingRunning BeginExplicitResumeStopped SettleExplicitResumePreparationStopped BeginExplicitResumeReadinessStopped SettleExplicitResumeReadinessStopped AuthorizeExplicitResumeMemberRunning AuthorizeExplicitResumeMemberLiveRunning AuthorizeExplicitResumeMemberJoinRunning ClassifyExplicitResumeMemberLiveRevivable ClassifyExplicitResumeMemberLiveMissing SettleExplicitResumeMemberRunning SettleExplicitResumeMemberReplacedRunning BeginExplicitResumeReadinessRunning SettleExplicitResumeReadinessRunning BeginExplicitResumeTopologyRunning SettleExplicitResumeTopologyRunning FinishExplicitResumeRunning RecoverRosterWiringRunning WireMembersRunning ObserveMemberRetirementArchivedLivePreservingTopology ResolveWiringEdgeRealizationRealizedRunning ResolveWiringEdgeRealizationOwedRunning ResolveWiringEdgeRealizationStaleRunning AuthorizeSpawnProfileRunning BeginSpawnExecFresh CommitDormantSeatRunning CommitSpawnMembershipFresh BeginMemberRotationRunning CommitMemberRotationLiveRunning CommitMemberRotationRetiredRunning RetireRunningReleasingArchiveOnly RetireRunningPreservingBindingArchiveOnly RetireStoppedReleasingArchiveOnly RetireStoppedPreservingBindingArchiveOnly RetireMemberArchiveOnly RetireStoppedPreservingBinding RetireMember RetryRuntimeRetireRunning RetryRuntimeRetireStopped RecoverRosterMemberRetirementStartedReleasing RecoverRosterMemberRetirementStartedPreservingBinding CommitMemberRotationLiveStopped CommitMemberRotationRetiredStopped AdmitDestroyMemberRetireLiveRunning AdmitDestroyMemberRetireArchiveOnlyRunning AdmitDestroyMemberRetireAlreadyRetiringSessionRunning AdmitDestroyMemberRetireAlreadyRetiringReleasedSessionRunning ObserveDestroyMemberRetirementArchivedLiveRunning ObserveDestroyMemberRetirementArchivedRetiredRunning ClassifyMemberReleaseRunning ClassifyMemberReleaseStopped ClassifyMemberReleaseCompleted ClassifyMemberReleaseDestroyed RecoverSpawnedMemberPeerEndpointFreshRunning ResolveRuntimeBindingRefusalRunning ResolveRuntimeBindingRefusalStaleRunning ResolveRuntimeBindingRefusalStaleStopped ResolveRuntimeBindingRefusalStaleCompleted ResolveRuntimeBindingRefusalStaleDestroyed ExemptMemberFromDefinitionWiringSeatedRunning ExemptMemberFromDefinitionWiringSeatedStopped CommitMemberRotationLiveKickoffRunning CommitMemberRotationRetiredKickoffRunning CommitMemberRotationLiveKickoffStopped CommitMemberRotationRetiredKickoffStopped ClassifyMemberReleaseStaleRunning ClassifyMemberReleaseStaleStopped ClassifyMemberReleaseStaleCompleted ClassifyMemberReleaseStaleDestroyed BeginMemberRotationSameSessionRunning CommitMemberRotationSameSessionRunning CommitMemberRotationSameSessionStopped CommitMemberRotationSameSessionKickoffRunning CommitMemberRotationSameSessionKickoffStopped RecoverMemberRotationIntentFreshSessionRunning RecoverMemberRotationIntentSameSessionRunning RecoverMemberRotationIntentDestroyingRunning RecoverRosterWiringAlreadyRecovered RecoverExternalPeerWiringRunning RecoverExternalPeerWiringAlreadyRecovered ConvergeRecoveredRosterTopologyPrune ConvergeRecoveredRosterTopologyRetain RespawnRunning RespawnIdentityEntryRefusedRunning RespawnIdentityEntryRefusedStopped TakeOverIdentityEntryAdopting TakeOverIdentityEntryEnded TakeOverIdentityEntryDeferred TakeOverIdentityEntryNotADeclaredEntry TakeOverIdentityEntryMobNotRunningStopped TakeOverIdentityEntryMobNotRunningDestroyed TakeOverIdentityEntryNonAuthoritative ObserveMemberRetirementArchivedLiveHostAdopted ObserveMemberRetirementArchivedRetiredHostAdopted RecoverIdentityEntryAdoptingMarkedRunning RecoverIdentityEntryAdoptingStaleRunning ObserveMemberRetirementArchivedRetiredPreservingTopology RecordMemberCustodyUnrestoredSeatedRunning RecordMemberCustodyUnrestoredSeatedStopped ResolveMemberCustodyRestoredRecordedRunning ResolveMemberCustodyRestoredRecordedStopped; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
+  'for action in RecoverRosterMemberRunning RecoverMemberSessionBindingFreshRunning RecoverMemberSessionBindingAlreadyCurrentRunning RecoverMemberPeerEndpointFreshRunning RegisterMemberPeerRunning RecoverRosterMemberRetiredRunning RecoverMemberRestoreFailureRunning RecoverMemberRestoreHostRefusedRunning SeedMemberResidencyRunning SeedMemberResidencyStopped SeedMemberResidencyCompleted ResolveMemberHostPreparationRunning ResolveMemberHostPreparationStopped ResolveMemberHostPreparationCompleted PlanBootMaterializationWake PlanBootMaterializationVerify PlanBootMaterializationStayDormant SealBootMaterializationPlan WakeMemberAuthorizedRunning WakeMemberJoinedRunning WakeMemberAlreadyLiveRunning WakeMemberRefusedRunning WakeMemberRefusedStopped WakeMemberRefusedCompleted WakeMemberRefusedDestroyed ResolveMemberRevivalBoundRunning ResolveMemberRevivalSucceededRunningLocal ResolveMemberRevivalFailedRunning ResolveMemberRevivalHostRefusedRunning ResolveMemberRevivalRetryableRunning ResolveMemberRevivalRetryableBuildPreparationRunning ResolveMemberBuildPreparationRunning ResolveMemberBuildPreparationStopped ResolveMemberBuildPreparationCompleted AbandonMemberWakeDormantRunning AbandonMemberWakeBrokenRunning ResolveRecreatedMemberSessionSucceededRunningLocal ResolveMemberRevivalBoundStaleStopped ResolveMemberRevivalBoundStaleCompleted ResolveMemberRevivalBoundStaleDestroyed ResolveMemberRevivalSucceededStaleRunning ResolveMemberRevivalSucceededStaleStopped ResolveMemberRevivalSucceededStaleCompleted ResolveMemberRevivalSucceededStaleDestroyed ResolveMemberRevivalFailedStaleRunning ResolveMemberRevivalFailedStaleStopped ResolveMemberRevivalFailedStaleCompleted ResolveMemberRevivalFailedStaleDestroyed ResolveMemberRevivalHostRefusedStaleRunning ResolveMemberRevivalHostRefusedStaleStopped ResolveMemberRevivalHostRefusedStaleCompleted ResolveMemberRevivalHostRefusedStaleDestroyed ResolveMemberRevivalRetryableStaleRunning ResolveMemberRevivalRetryableStaleStopped ResolveMemberRevivalRetryableStaleCompleted ResolveMemberRevivalRetryableStaleDestroyed AbandonMemberWakeStaleRunning AbandonMemberWakeStaleStopped AbandonMemberWakeStaleCompleted AbandonMemberWakeStaleDestroyed ResolveRecreatedMemberSessionSucceededStaleRunning ResolveRecreatedMemberSessionSucceededStaleStopped ResolveRecreatedMemberSessionSucceededStaleCompleted ResolveRecreatedMemberSessionSucceededStaleDestroyed ResolveMemberRevivalSessionCreatedRunning ResolveMemberRevivalSessionCreatedStaleRunning ResolveMemberRevivalSessionCreatedStaleStopped ResolveMemberRevivalSessionCreatedStaleCompleted ResolveMemberRevivalSessionCreatedStaleDestroyed RecoverMemberSeatSessionUnbornRunning RecoverMemberSeatSessionBornRunning AuthorizeSpawnProfileSeatedRunning ObserveRuntimeReady ReleaseMemberMaterializationReleasedRunning ReleaseMemberMaterializationReleasedStopped ReleaseMemberMaterializationReleasedCompleted ReleaseMemberMaterializationStaleRunning ReleaseMemberMaterializationStaleStopped ReleaseMemberMaterializationStaleCompleted ReleaseMemberMaterializationStaleDestroyed BeginMemberReleaseCloseRunning BeginMemberReleaseCloseStopped BeginMemberReleaseCloseCompleted ResolveMemberReleaseClosedRunning ResolveMemberReleaseClosedStopped ResolveMemberReleaseClosedCompleted ResolveMemberReleaseClosedStaleRunning ResolveMemberReleaseClosedStaleStopped ResolveMemberReleaseClosedStaleCompleted ResolveMemberReleaseClosedStaleDestroyed EndMemberReleaseCloseRunning EndMemberReleaseCloseStopped EndMemberReleaseCloseCompleted EndMemberReleaseCloseDestroyed ClassifyMemberLiveMaterializationRevivable ClassifyMemberLiveMaterializationTerminal ClassifyMemberLiveMaterializationTerminalDormant ClassifyPeerNoticeRunning ClassifyPeerNoticeStopped ClassifyPeerNoticeCompleted ClassifyPeerNoticeDestroyed BeginPlacedCompletionLifecycleQuiesceFreshStop StopRunning ResumeStopped BeginPlacedCompletionLifecycleQuiesceFresh CompleteRunning MarkCompleted AdmitDestroyCleanup DestroyMob ShutdownRunning RetireRunningReleasing RetireRunningPreservingBinding RetireStoppedReleasing SessionIngressDetachedForMobDestroyRunning SessionIngressDetachedForMobDestroyStopped ObserveRuntimeRetired ObserveRuntimeRetiredStopped ObserveMemberRetirementArchivedLive ObserveMemberRetirementArchivedRetired ObserveMemberRetirementArchivedLiveStopped ObserveMemberRetirementArchivedRetiredStopped RecoverMemberSessionBindingReplacingRunning BeginExplicitResumeStopped SettleExplicitResumePreparationStopped BeginExplicitResumeReadinessStopped SettleExplicitResumeReadinessStopped AuthorizeExplicitResumeMemberRunning AuthorizeExplicitResumeMemberLiveRunning AuthorizeExplicitResumeMemberJoinRunning ClassifyExplicitResumeMemberLiveRevivable ClassifyExplicitResumeMemberLiveMissing SettleExplicitResumeMemberRunning SettleExplicitResumeMemberReplacedRunning BeginExplicitResumeReadinessRunning SettleExplicitResumeReadinessRunning BeginExplicitResumeTopologyRunning SettleExplicitResumeTopologyRunning FinishExplicitResumeRunning RecoverRosterWiringRunning WireMembersRunning ObserveMemberRetirementArchivedLivePreservingTopology ResolveWiringEdgeRealizationRealizedRunning ResolveWiringEdgeRealizationOwedRunning ResolveWiringEdgeRealizationStaleRunning AuthorizeSpawnProfileRunning BeginSpawnExecFresh CommitDormantSeatRunning CommitSpawnMembershipFresh BeginMemberRotationRunning CommitMemberRotationLiveRunning CommitMemberRotationRetiredRunning RetireRunningReleasingArchiveOnly RetireRunningPreservingBindingArchiveOnly RetireStoppedReleasingArchiveOnly RetireStoppedPreservingBindingArchiveOnly RetireMemberArchiveOnly RetireStoppedPreservingBinding RetireMember RetryRuntimeRetireRunning RetryRuntimeRetireStopped RecoverRosterMemberRetirementStartedReleasing RecoverRosterMemberRetirementStartedPreservingBinding CommitMemberRotationLiveStopped CommitMemberRotationRetiredStopped AdmitDestroyMemberRetireLiveRunning AdmitDestroyMemberRetireArchiveOnlyRunning AdmitDestroyMemberRetireAlreadyRetiringSessionRunning AdmitDestroyMemberRetireAlreadyRetiringReleasedSessionRunning ObserveDestroyMemberRetirementArchivedLiveRunning ObserveDestroyMemberRetirementArchivedRetiredRunning ClassifyMemberReleaseRunning ClassifyMemberReleaseStopped ClassifyMemberReleaseCompleted ClassifyMemberReleaseDestroyed RecoverSpawnedMemberPeerEndpointFreshRunning ResolveRuntimeBindingRefusalRunning ResolveRuntimeBindingRefusalStaleRunning ResolveRuntimeBindingRefusalStaleStopped ResolveRuntimeBindingRefusalStaleCompleted ResolveRuntimeBindingRefusalStaleDestroyed ExemptMemberFromDefinitionWiringSeatedRunning ExemptMemberFromDefinitionWiringSeatedStopped CommitMemberRotationLiveKickoffRunning CommitMemberRotationRetiredKickoffRunning CommitMemberRotationLiveKickoffStopped CommitMemberRotationRetiredKickoffStopped ClassifyMemberReleaseStaleRunning ClassifyMemberReleaseStaleStopped ClassifyMemberReleaseStaleCompleted ClassifyMemberReleaseStaleDestroyed BeginMemberRotationSameSessionRunning CommitMemberRotationSameSessionRunning CommitMemberRotationSameSessionStopped CommitMemberRotationSameSessionKickoffRunning CommitMemberRotationSameSessionKickoffStopped RecoverMemberRotationIntentFreshSessionRunning RecoverMemberRotationIntentSameSessionRunning RecoverMemberRotationIntentDestroyingRunning RecoverRosterWiringAlreadyRecovered RecoverExternalPeerWiringRunning RecoverExternalPeerWiringAlreadyRecovered ConvergeRecoveredRosterTopologyPrune ConvergeRecoveredRosterTopologyRetain RespawnRunning RespawnIdentityEntryRefusedRunning RespawnIdentityEntryRefusedStopped TakeOverIdentityEntryAdopting TakeOverIdentityEntryEnded TakeOverIdentityEntryDeferred TakeOverIdentityEntryNotADeclaredEntry TakeOverIdentityEntryMobNotRunningStopped TakeOverIdentityEntryMobNotRunningDestroyed TakeOverIdentityEntryNonAuthoritative ObserveMemberRetirementArchivedLiveHostAdopted ObserveMemberRetirementArchivedRetiredHostAdopted RecoverIdentityEntryAdoptingMarkedRunning RecoverIdentityEntryAdoptingStaleRunning ObserveMemberRetirementArchivedRetiredPreservingTopology RecordMemberCustodyUnrestoredSeatedRunning RecordMemberCustodyUnrestoredSeatedStopped ResolveMemberCustodyRestoredRecordedRunning ResolveMemberCustodyRestoredRecordedStopped; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
   'echo "<ResolveMemberRevivalBoundStaleRunning line 1, col 1 to line 1, col 62 of module model (210 8 210 78)>: 0:490"' \
   'for action in AuditConsumeReviewForEntry AuditConsumeConsentForEntry AuditConsumeReviewRejectedUsed AuditConsumeConsentRejectedAlreadyConsumed AuditAdmitEnteredStep AuditAdmitEnteredStepRejectedMissing AuditAdmitEnteredStepRejectedConsentLinked AuditAdmitEnteredStepRejectedRetired AuditAdmitEnteredStepRejectedNotEntered AuditAdmitEnteredStepRejectedClosing AuditFinishEnteredStepOpen AuditFinishEnteredStepClosing AuditFinishEnteredStepReleases AuditFinishEnteredStepRejectedMissing AuditFinishEnteredStepRejectedNotInFlight AuditReleaseReviewUsed AuditReleaseReviewUsedClosing AuditReleaseReviewRejectedClosing AuditReleaseReviewRejectedMissing AuditRetireReviewRejectedSettled AuditWithdrawConsentRejectedMismatch; do echo "<$action line 1, col 1 to line 1, col 2 of module entered_step_audit>: 1:1"; done' \
   'echo "Error: Invariant NotAuditWitnessCancelWhileStepInFlight is violated."' \
@@ -877,6 +943,13 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessReleasedBound is violated."' \
   'echo "Error: Action property AuditGenerationNeverDecreases is violated."' \
   'echo "Error: Invariant released_publication_only_without_credential is violated."' \
+  'echo "Error: Invariant NotAuditWitnessLaterRecordTaken is violated."' \
+  'echo "Error: Invariant NotAuditWitnessTakenRecordRefused is violated."' \
+  'echo "Error: Invariant AuditRecordTakenAtMostOnce is violated."' \
+  'echo "Error: Invariant AuditAdoptionVerdict is violated."' \
+  'echo "Error: Action property AuditRestoreSetsOwnTime is violated."' \
+  'echo "Error: Action property AuditRefusalKeepsPublication is violated."' \
+  'echo "Error: Action property AuditReplacingRestoreAdvancesGeneration is violated."' \
   'echo "Error: Invariant NotAuditWitnessExpiredByTimer is violated."' \
   'echo "Error: Invariant NotAuditWitnessExpiredAtDispatch is violated."' \
   'echo "Error: Invariant NotAuditWitnessExpiredWhileDownSettledOnRead is violated."' \
@@ -1460,6 +1533,9 @@ printf '%s\n' \
   'echo "Error: Action property AuditResumeGoesToTheBoundary is violated."' \
   'echo "Error: Action property AuditReasonEndsOnlyWithTheTurn is violated."' \
   'echo "Error: Invariant AuditCompletedReasonNamesItsRun is violated."' \
+  'echo "Error: Invariant release_closing_follows_the_phase is violated."' \
+  'echo "Error: Action property AuditClosingRoutesNoRetire is violated."' \
+  'echo "Error: Action property AuditClosedReportDemotes is violated."' \
   'echo "State 1: <Initial predicate>"' \
   > "$tlc_env_tmp/tlc"
 chmod +x "$tlc_env_tmp/tlc"
@@ -1520,7 +1596,7 @@ lane_part_output() {
     TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
     bash crates/xtask/tests/machine_verify_all_tlc_test.sh "$true_bin" "$@" 2>&1
 }
-audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-at audits-av"
+audit_shards="audits-a audits-b audits-c audits-d audits-e audits-f audits-g audits-h audits-i audits-j audits-k audits-l audits-m audits-n audits-o audits-q audits-r audits-s audits-t audits-u audits-v audits-w audits-x audits-y audits-z audits-aa audits-ab audits-ac audits-ae audits-af audits-ag audits-ai audits-aj audits-ak audits-al audits-am audits-at audits-av audits-az audits-ba audits-bb audits-bc audits-bd"
 shard_outputs="$(mktemp -d)"
 failed_parts=""
 all_out="$(lane_part_output)" || failed_parts+=" all"
@@ -1547,7 +1623,8 @@ mv_out="$(lane_part_output --part machine-verify)" || failed_parts+=" machine-ve
 #     lane print one more, for the adaptive witness, which the xtask
 #     stand-in leaves without a run;
 #   - the lane refuses as unknown every name of a shard's form that
-#     audit_shards above lacks (audits-<letter>, audits-a<letter>): a name
+#     audit_shards above lacks (audits-<letter>, audits-a<letter>,
+#     audits-b<letter>): a name
 #     it runs to its end is a shard this list lacks, and a name it neither
 #     refuses nor completes stops the probe with the lane's last line.
 # What the census does not see:
@@ -1577,7 +1654,7 @@ mv_out="$(lane_part_output --part machine-verify)" || failed_parts+=" machine-ve
 shard_form_names() {
   local letter
   for letter in a b c d e f g h i j k l m n o p q r s t u v w x y z; do
-    printf '%s\n' "audits-$letter" "audits-a$letter"
+    printf '%s\n' "audits-$letter" "audits-a$letter" "audits-b$letter"
   done
 }
 # lane_arm_shard_names <lane script>: the audit shards the lane names in the
@@ -1928,10 +2005,13 @@ fi
 # outputs; this block passes that runner over only while that row has run
 # in this script. The created identity, identity entry and member residency
 # runners (split by --part) and the durable in-turn steer runner (its main
-# runs in one shard, its recovery scene in another) have theirs here; a
+# runs in four parts, a shard each, its recovery scene in a fifth shard) have
+# theirs here; a
 # runner the census sees more than once, or with --part, and without a row
 # fails, and so does a row whose runner the shards run once under its
 # reference arguments (the row would compare the runner with itself).
+# The attention turn start runner (nine parts over eight shards, every part
+# under --mutants) has its row here too.
 #
 # No row here reads the lane run's output. What a shard gives a runner is
 # taken from the census's record, and the row runs the runner itself over
@@ -1949,9 +2029,12 @@ fi
 #     the parts with an independent run of the whole runner;
 #   - the steer runner has no form that runs both of its modes, so its
 #     reference is the two modes this row names, under the bound the lane
-#     gives it. When the shards run exactly those two argument lists the row
-#     compares each output with itself: what it holds is that the shards
-#     run those two modes, each once, under one bound.
+#     gives it: its main runs whole (no --part), and its recovery scene with
+#     the scene's seeded defects. The shards run the main runs as four parts,
+#     so the row compares the parts with an independent run of the whole
+#     main mode, and the scene's output with itself: what it holds for the
+#     scene is that the shards run it once, with its seeded defects, under
+#     the bound of the parts.
 # What the rows do not see:
 #   - a run that prints no line of a form its row reads under the stand-in
 #     tlc: it is in neither side;
@@ -1968,6 +2051,7 @@ created_identity_runner=specs/machines/mob_machine/created_identity_audit.sh
 identity_entry_runner=specs/machines/mob_machine/identity_entry_audit.sh
 member_residency_runner=specs/machines/mob_machine/member_residency_audit.sh
 durable_steer_runner=specs/machines/meerkat_machine/durable_in_turn_steer_audit.sh
+attention_runner=specs/machines/work_attention_lifecycle/attention_turn_start_audit.sh
 created_identity_run_lines() {
   sed -nE \
     -e 's/^created identity audit ([A-Za-z0-9_-]+) run: [0-9]+ distinct states .*$/space \1/p' \
@@ -1986,6 +2070,15 @@ member_residency_run_lines() {
     -e 's/^(witness [A-Za-z0-9_-]+) reached in [0-9]+ states$/\1/p' \
     -e 's/^(mutant [A-Za-z0-9_-]+) refused by .*$/\1/p'
 }
+# The attention runner prints one "run <name> | ..." line for every TLC
+# run it makes and judges: the quiet-world run and the three whole-space
+# runs (safety-*), the witnesses (state and step) and the seeded defects.
+attention_run_lines() {
+  sed -nE \
+    -e 's/^run (safety-[a-z]+) \| .*$/space \1/p' \
+    -e 's/^run ((step-)?witness-[A-Za-z0-9_]+) \| .*$/witness \1/p' \
+    -e 's/^run (mutant-[A-Za-z0-9_]+) \| .*$/mutant \1/p'
+}
 # The steer runner prefixes every line of a TLC run with the run's name.
 durable_steer_run_lines() {
   sed -nE 's/^\[([A-Za-z0-9_-]+)\] .*$/run \1/p' | LC_ALL=C sort -u
@@ -2003,9 +2096,10 @@ part_reference_arguments() {
     printf '%s\n' "$wholes"
   fi
 }
-# The steer runner (usage: <max-steps> [--recovery-scene [--mutants]]): its
-# main runs, and its recovery scene with the scene's seeded defects, under
-# the lane's step bound.
+# The steer runner (usage: <max-steps> [--part safety|safety-a|safety-b|
+# capacity|capacity-a|capacity-b |
+# --recovery-scene [--mutants]]): its main runs whole, and its recovery
+# scene with the scene's seeded defects, under the lane's step bound.
 durable_steer_reference_arguments() {
   local steps
   steps="$(cut -d' ' -f1 | LC_ALL=C sort -u)"
@@ -2018,7 +2112,9 @@ durable_steer_reference_arguments() {
 split_tmp="$(mktemp -d)"
 # split_runner_output <runner> <arguments>: the runner's output over the
 # stand-in tlc under <arguments> (run once, then kept), in the file named
-# on stdout; its exit status beside it in <file>.rc.
+# on stdout; its exit status beside it in <file>.rc. A runner's temporary
+# directories go under the rows' own directory (the attention runner
+# keeps every config and model copy it makes and removes nothing).
 split_runner_output() {
   local runner="$1" arguments="$2"
   local file rc=0
@@ -2029,7 +2125,7 @@ split_runner_output() {
     PATH="$tlc_env_tmp:$PATH" \
       TLC_JAVA_OPTIONS_CAPTURE="$capture" \
       TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
-      TLC_WORKERS=1 bash "$runner" $arguments > "$file" 2>&1 || rc=$?
+      TMPDIR="$split_tmp" TLC_WORKERS=1 bash "$runner" $arguments > "$file" 2>&1 || rc=$?
     echo "$rc" > "$file.rc"
   fi
   printf '%s\n' "$file"
@@ -2095,7 +2191,7 @@ lane_split_findings() {
         [ -n "${decision_shard_runs+set}" ] \
           || echo "$runner is run more than once by the shards, or with --part, and the durable decision row that holds it has not run in this script"
         ;;
-      "$created_identity_runner" | "$identity_entry_runner" | "$member_residency_runner" | "$durable_steer_runner") ;;
+      "$created_identity_runner" | "$identity_entry_runner" | "$member_residency_runner" | "$durable_steer_runner" | "$attention_runner") ;;
       *) echo "$runner is run more than once by the shards, or with --part, and has no exactly-once row" ;;
     esac
   done < "$split_tmp/split-runners"
@@ -2103,21 +2199,97 @@ lane_split_findings() {
   split_runner_findings "$identity_entry_runner" identity_entry_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
   split_runner_findings "$member_residency_runner" member_residency_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
   split_runner_findings "$durable_steer_runner" durable_steer_run_lines durable_steer_reference_arguments "run" "$shard_runs"
+  split_runner_findings "$attention_runner" attention_run_lines part_reference_arguments "space witness mutant" "$shard_runs"
 }
 split_findings="$(lane_split_findings "$census_tmp/lane-shard-runs")"
 if [ -z "$split_findings" ]; then
-  ok "TLC lane parts: the audit shards run exactly once each run of the created identity runner ($(cat "$split_tmp/created_identity_audit-judged/counts")), of the identity entry runner ($(cat "$split_tmp/identity_entry_audit-judged/counts")), of the member residency runner ($(cat "$split_tmp/member_residency_audit-judged/counts")) and of the durable in-turn steer runner ($(cat "$split_tmp/durable_in_turn_steer_audit-judged/counts")), and every runner the shards run more than once has such a row"
+  ok "TLC lane parts: the audit shards run exactly once each run of the created identity runner ($(cat "$split_tmp/created_identity_audit-judged/counts")), of the identity entry runner ($(cat "$split_tmp/identity_entry_audit-judged/counts")), of the member residency runner ($(cat "$split_tmp/member_residency_audit-judged/counts")), of the durable in-turn steer runner ($(cat "$split_tmp/durable_in_turn_steer_audit-judged/counts")) and of the attention turn start runner ($(cat "$split_tmp/attention_turn_start_audit-judged/counts")), and every runner the shards run more than once has such a row"
 else
   bad "TLC lane parts drop or repeat a run of a runner the shards run more than once, run such a runner that has no exactly-once row, or keep a row for a runner run once"
   printf '%s\n' "$split_findings" | cut -c1-600 | sed 's/^/    split| /'
 fi
+# The attention runner checks its audit invariants and action properties
+# over the whole space in three runs, each with a config of its own
+# (safety-a.cfg, safety-b.cfg, safety-c.cfg; "Three runs" in the audit
+# module's head). Each run explores the same space, so a name left out of
+# all three would be checked nowhere at the bound, and a name in two is paid
+# for twice. By the configs the runner writes for `--part space` (kept in
+# the directory it names), every name of its two lists (audit_invariants,
+# audit_action_properties) must stand in exactly one of the three, and no
+# other audit name in any. A config without one name is refused by that
+# name: the row judges a copy of the three with one invariant taken out of
+# its config, and one with an action property put into a second.
+# attention_three_runs_findings <runner> <directory of the three configs>:
+# one line per finding.
+attention_three_runs_findings() {
+  local runner="$1" dir="$2" name cfg found
+  for cfg in safety-a.cfg safety-b.cfg safety-c.cfg; do
+    [ -s "$dir/$cfg" ] || echo "the runner wrote no $cfg"
+  done
+  {
+    awk '/^audit_invariants=\($/ || /^audit_action_properties=\($/ { on = 1; next } /^\)$/ { on = 0 } on { print $1 }' "$runner"
+  } | LC_ALL=C sort > "$dir/listed"
+  [ -s "$dir/listed" ] || echo "the runner's two lists were not read"
+  for cfg in safety-a.cfg safety-b.cfg safety-c.cfg; do
+    [ -s "$dir/$cfg" ] || continue
+    awk -v cfg="$cfg" '/^PROPERTIES$/ || /^INVARIANTS$/ { on = 1; next } /^[A-Z_]+( |$)/ { on = 0 } on && $1 ~ /^Audit/ { print $1, cfg }' "$dir/$cfg"
+  done > "$dir/checked"
+  while IFS= read -r name; do
+    found="$(awk -v name="$name" '$1 == name { printf " %s", $2 }' "$dir/checked")"
+    case "$(printf '%s\n' $found | grep -c .)" in
+      1) ;;
+      0) echo "$name is checked in no whole-space run" ;;
+      *) echo "$name is checked in more than one whole-space run:$found" ;;
+    esac
+  done < "$dir/listed"
+  cut -d' ' -f1 "$dir/checked" | LC_ALL=C sort -u | LC_ALL=C comm -13 "$dir/listed" - | sed 's/$/ is checked in a whole-space run and stands on neither list/'
+}
+attention_space_dir="$split_tmp/attention-three-runs"
+attention_space_rc=0
+PATH="$tlc_env_tmp:$PATH" \
+  TLC_JAVA_OPTIONS_CAPTURE="$capture" \
+  TLC_JDK_JAVA_OPTIONS_CAPTURE="$jdk_capture" \
+  ATTENTION_TURN_START_AUDIT_OUT="$attention_space_dir" \
+  TLC_WORKERS=1 bash "$attention_runner" 6 --part space > "$split_tmp/attention-three-runs.out" 2>&1 || attention_space_rc=$?
+attention_three_runs="$(attention_three_runs_findings "$attention_runner" "$attention_space_dir")"
+# The two controls, on copies of the three configs.
+attention_dropped_name="$(awk '/^audit_invariants=\($/ { on = 1; next } /^\)$/ { on = 0 } on { print $1; exit }' "$attention_runner")"
+attention_doubled_name="$(awk '/^audit_action_properties=\($/ { on = 1; next } /^\)$/ { on = 0 } on { print $1; exit }' "$attention_runner")"
+mkdir -p "$split_tmp/attention-three-runs-dropped" "$split_tmp/attention-three-runs-doubled"
+for cfg in safety-a.cfg safety-b.cfg safety-c.cfg; do
+  [ -s "$attention_space_dir/$cfg" ] || continue
+  grep -vx "  $attention_dropped_name" "$attention_space_dir/$cfg" > "$split_tmp/attention-three-runs-dropped/$cfg" || true
+  cp "$attention_space_dir/$cfg" "$split_tmp/attention-three-runs-doubled/$cfg"
+done
+if [ -s "$split_tmp/attention-three-runs-doubled/safety-c.cfg" ]; then
+  awk -v name="$attention_doubled_name" '{ print } /^INVARIANTS$/ { print "  " name }' \
+    "$attention_space_dir/safety-c.cfg" > "$split_tmp/attention-three-runs-doubled/safety-c.cfg"
+fi
+attention_dropped_findings="$(attention_three_runs_findings "$attention_runner" "$split_tmp/attention-three-runs-dropped")"
+attention_doubled_findings="$(attention_three_runs_findings "$attention_runner" "$split_tmp/attention-three-runs-doubled")"
+if [ "$attention_space_rc" = 0 ] && [ -z "$attention_three_runs" ] \
+  && [ -n "$attention_dropped_name" ] && [ -n "$attention_doubled_name" ] \
+  && [ "$attention_dropped_findings" = "$attention_dropped_name is checked in no whole-space run" ] \
+  && [ "$attention_doubled_findings" = "$attention_doubled_name is checked in more than one whole-space run: safety-a.cfg safety-c.cfg" ]; then
+  ok "TLC lane parts: the attention turn start runner's three whole-space configs check each of its $(grep -c '' "$attention_space_dir/listed") audit invariants and action properties in exactly one run and no other audit name, and a config without one name or with a name of another run's is refused by that name"
+else
+  bad "TLC lane parts: the attention turn start runner's three whole-space runs leave an audit invariant or action property unchecked or check one twice, or the row does not refuse a config that does (runner rc=$attention_space_rc)"
+  printf '%s\n' "$attention_three_runs" | cut -c1-300 | sed 's/^/    three-runs| /'
+  printf '%s\n' "$attention_dropped_findings" | cut -c1-300 | sed 's/^/    three-runs-dropped| /'
+  printf '%s\n' "$attention_doubled_findings" | cut -c1-300 | sed 's/^/    three-runs-doubled| /'
+  [ "$attention_space_rc" = 0 ] || show_tail attention-space "$(cat "$split_tmp/attention-three-runs.out")"
+fi
 # The rows refuse what they exist for, each by its own finding with the run
 # it is about: a part dropped (the created identity runner's cycle run, the
 # identity entry runner's legacy-end, the member residency runner's
-# witnesses and, apart, its seeded defects), a mode dropped (the steer
+# witnesses and, apart, its seeded defects, the steer runner's first
+# capacity part and, apart, its second safety part, the attention runner's
+# second whole-space run and, apart, its third group of seeded defects), a
+# mode dropped (the steer
 # runner's recovery scene) or run
 # without its seeded defects, a run repeated through a second part (the
-# held run beside the hosted part that holds it), parts that differ in
+# held run beside the hosted part that holds it, the steer runner's whole
+# main mode beside its four parts), parts that differ in
 # their other arguments, a runner run twice without a row, a row whose
 # runner the shards run once and whole, a row that reads no line of one of
 # its kinds, and the durable decision runner passed over without its row.
@@ -2164,9 +2336,11 @@ split_case() {
     printf '%s\n' "$found" | cut -c1-600 | sed "s/^/    split-case-$name| /"
   fi
 }
-# The steer runner's two runs as the lane records them.
-steer_main_run="$(awk -v runner="$durable_steer_runner" '$1 == runner && NF == 2' "$census_tmp/lane-shard-runs")"
-steer_scene_run="$steer_main_run --recovery-scene --mutants"
+# The steer runner's runs as the lane records them: its recovery scene with
+# the scene's seeded defects, and its main runs as four parts (the lane reads
+# the step bound from the environment, so it is read from the scene's line).
+steer_scene_run="$(awk -v runner="$durable_steer_runner" '$1 == runner && $3 == "--recovery-scene"' "$census_tmp/lane-shard-runs")"
+steer_main_run="$(printf '%s\n' "$steer_scene_run" | cut -d' ' -f1-2)"
 split_case created-identity-part-dropped \
   "$created_identity_runner: runs no shard runs: " "space cycle;" \
   "$created_identity_runner --mutants --part cycle" ""
@@ -2188,6 +2362,35 @@ split_case steer-recovery-scene-dropped \
 split_case steer-recovery-defects-dropped \
   "$durable_steer_runner: runs no shard runs: " "run mutant-recovery_ignores_run;" \
   "$steer_scene_run" "$steer_main_run --recovery-scene"
+split_case steer-part-dropped \
+  "$durable_steer_runner: runs no shard runs: " "run capacity-one-refusal;" \
+  "$steer_main_run --part capacity-a" ""
+split_case steer-safety-part-dropped \
+  "$durable_steer_runner: runs no shard runs: " "run safety-b;" \
+  "$steer_main_run --part safety-b" ""
+split_case steer-main-runs-repeated \
+  "$durable_steer_runner: runs the shards repeat or add: " "run safety-a;" \
+  "" "$steer_main_run"
+# The attention runner's parts as the lane records them (the lane reads
+# its step bound from the environment). Its groups of seeded defects
+# deal the defects by their place in the runner's list, so the run the
+# second case names is read from that part's own output over the
+# stand-in: the first seeded defect the part makes.
+attention_part_run() {
+  awk -v runner="$attention_runner" -v part="$1" '$1 == runner && $NF == part' "$census_tmp/lane-shard-runs"
+}
+attention_space_b_run="$(attention_part_run space-b)"
+attention_mutants_c_run="$(attention_part_run mutants-c)"
+attention_mutants_c_first=""
+if [ -n "$attention_mutants_c_run" ]; then
+  attention_mutants_c_first="$(attention_run_lines < "$(split_runner_output "$attention_runner" "${attention_mutants_c_run#"$attention_runner "}")" | sed -n '1p')"
+fi
+split_case attention-whole-space-run-dropped \
+  "$attention_runner: runs no shard runs: " "space safety-b;" \
+  "$attention_space_b_run" ""
+split_case attention-defect-group-dropped \
+  "$attention_runner: runs no shard runs: " "${attention_mutants_c_first:-no seeded defect was read from the part};" \
+  "$attention_mutants_c_run" ""
 split_case parts-differ-in-other-arguments \
   "$member_residency_runner: its parts differ in their other arguments ((none);--mutants;)" "" \
   "$member_residency_runner --mutants --part witnesses" "$member_residency_runner --part witnesses"

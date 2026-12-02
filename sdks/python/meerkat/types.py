@@ -750,6 +750,15 @@ from .generated.types import WorkGraphEventsResponse as WorkGraphEventsResponse 
 from .generated.types import WorkGraphEventRecord as WorkGraphEventRecord  # noqa: E402
 from .generated.types import WorkGraphFeedPage as WorkGraphFeedPage  # noqa: E402
 
+# The typed read of waits (`workgraph/waits`): its request, its answer, one
+# row of it, and the three closed words a row holds.
+from .generated.types import WorkWaitCondition as WorkWaitCondition  # noqa: E402
+from .generated.types import WorkWaitState as WorkWaitState  # noqa: E402
+from .generated.types import WorkWaitStatusPage as WorkWaitStatusPage  # noqa: E402
+from .generated.types import WorkWaitStatusRequest as WorkWaitStatusRequest  # noqa: E402
+from .generated.types import WorkWaitStatusRow as WorkWaitStatusRow  # noqa: E402
+from .generated.types import WorkWaitWakeState as WorkWaitWakeState  # noqa: E402
+
 # Re-export of the generated wire type — the contract inventory gate enforces
 # that the snapshot wrapper consumes the generated shape, not a hand mirror.
 from .generated.types import WorkGraphSnapshot as WorkGraphSnapshot  # noqa: E402

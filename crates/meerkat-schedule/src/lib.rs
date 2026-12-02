@@ -21,6 +21,7 @@ mod tool_surface;
 mod tools;
 mod trigger;
 mod types;
+mod wake;
 
 pub use driver::{
     DeliveryCompletion, DeliveryDispatch, DeliveryTerminal, ExistingDelivery,
@@ -45,7 +46,9 @@ pub use runnable::{
     HostRunnable, HostRunnableError, HostRunnableInvocation, HostRunnableOutcome,
     HostRunnableRegistry, HostRunnableRegistryError, RunnableProbe, ScheduleRunnableHost,
 };
-pub use service::ScheduleService;
+pub use service::{
+    ReservedHostRunnable, ScheduleService, WORKGRAPH_WAIT_CARRIER_RUNNABLE, WORKGRAPH_WAIT_RUNNABLE,
+};
 pub use store::{
     AcquireScheduleExecutorLeaseOutcome, AcquireScheduleExecutorLeaseRequest,
     ActiveScheduleExecutor, ClaimDueRequest, ClaimDueResult, DisabledScheduleStore,
@@ -83,6 +86,7 @@ pub use types::{
     SessionMaterializationSpec, SessionTargetBinding, TargetBinding, TriggerSpec,
     UpdateScheduleRequest, direct_reasoning_effort_refusal,
 };
+pub use wake::ScheduleWake;
 
 pub const SCHEDULE_CAPABILITY_DISABLED_DESCRIPTION: &str = "config.tools.schedule_enabled is false";
 

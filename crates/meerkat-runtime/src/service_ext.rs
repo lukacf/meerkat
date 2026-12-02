@@ -242,6 +242,48 @@ pub trait SessionServiceRuntimeExt: Send + Sync {
         ))
     }
 
+    /// What one input of a session answers and what it replaced, by typed
+    /// ids: the delivery a peer message says it answers, the inputs that
+    /// ended superseded by it (a sender's brief ends the same sender's
+    /// earlier unread brief on its topic that way), and the input that took
+    /// its own place if it ended superseded. `Ok(None)` when the session
+    /// holds no row of that input.
+    ///
+    /// It is computed from [`Self::list_session_inputs`] with the largest
+    /// tail and from [`Self::input_state`], so it answers wherever both
+    /// do, reads no content beyond the signed `in_reply_to` of a peer
+    /// message, and changes nothing. Whether the caller may see the
+    /// session's inputs is the surface's decision; a surface that shows a
+    /// caller only some rows computes the cause over those rows
+    /// ([`SessionInputsRead::cause_of`](crate::session_inputs::SessionInputsRead::cause_of)):
+    /// what the input replaced is then named only among those rows, and
+    /// what took its place is the input's own recorded outcome, which its
+    /// row already carries.
+    async fn session_input_cause(
+        &self,
+        session_id: &SessionId,
+        input_id: &InputId,
+    ) -> Result<Option<crate::session_input_cause::SessionInputCause>, RuntimeDriverError> {
+        let read = self
+            .list_session_inputs(
+                session_id,
+                crate::session_inputs::SESSION_INPUTS_ENDED_TAIL_MAX,
+            )
+            .await?;
+        let Some(mut cause) = read.cause_of(input_id) else {
+            return Ok(None);
+        };
+        cause.answers = self
+            .input_state(session_id, input_id)
+            .await?
+            .and_then(|stored| stored.state.persisted_input)
+            .and_then(|input| match input {
+                crate::input::Input::Peer(peer) => peer.in_reply_to,
+                _ => None,
+            });
+        Ok(Some(cause))
+    }
+
     /// Canonically reconfigure the LLM identity for a registered live session.
     async fn reconfigure_session_llm_identity(
         &self,

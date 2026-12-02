@@ -5912,6 +5912,80 @@ item members and, beside them, each target that is set."""
 
 
 @dataclass
+class WorkWaitStatusPage:
+    """The answer of a status read: the waits, newest first.
+
+Without a `wait_id` the read lists the waits that are still waiting and
+the waits that owe a wake. A wait that ended and owes nothing (its wakes
+were delivered or ended) is not in that list; it is read by its id."""
+    waits: list[WorkWaitStatusRow]
+    truncated: Optional[bool] = None
+
+    @classmethod
+    def from_wire(cls, value: Any) -> "WorkWaitStatusPage":
+        """Fail-closed wire parser (K21): raises MeerkatError
+        (INVALID_RESPONSE) on missing or mistyped fields.
+        """
+        data = _expect_wire_object(value, 'WorkWaitStatusPage')
+        return cls(
+            truncated=(_expect_wire_bool(data['truncated'], 'WorkWaitStatusPage.truncated') if data.get('truncated') is not None else None),
+            waits=[WorkWaitStatusRow.from_wire(_item) for _item in _expect_wire_list(_require_wire_field(data, 'waits', 'WorkWaitStatusPage'), 'WorkWaitStatusPage.waits')],
+        )
+
+
+@dataclass
+class WorkWaitStatusRequest:
+    """Which waits a status read answers.
+
+`waiter` names whose waits are read. A host that serves the read to an
+agent binds it to the calling session (or the calling member's owner
+key) and never takes it from the agent; a host or an operator reading a
+whole scope leaves it out."""
+    item_id: Optional[str] = None
+    limit: Optional[int] = None
+    namespace: Optional[str] = None
+    owed_only: Optional[bool] = None
+    realm_id: Optional[str] = None
+    wait_id: Optional[str] = None
+    waiter: Optional[GoalAttentionTarget] = None
+
+
+@dataclass
+class WorkWaitStatusRow:
+    """One wait as the status read shows it: what it waits for and until when,
+how it stands, and how each of its two possible wakes stands
+([`WorkWaitWakeState`]: `not_owed`, `owed`, `delivered`, `undeliverable`,
+`owner_not_found`)."""
+    created_at: str
+    deadline_at: str
+    item_id: str
+    owner_wake: WorkWaitWakeState
+    state: WorkWaitState
+    until: WorkWaitCondition
+    wait_id: str
+    waiter_wake: WorkWaitWakeState
+    ended_at: Optional[str] = None
+
+    @classmethod
+    def from_wire(cls, value: Any) -> "WorkWaitStatusRow":
+        """Fail-closed wire parser (K21): raises MeerkatError
+        (INVALID_RESPONSE) on missing or mistyped fields.
+        """
+        data = _expect_wire_object(value, 'WorkWaitStatusRow')
+        return cls(
+            created_at=_expect_wire_str(_require_wire_field(data, 'created_at', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.created_at'),
+            deadline_at=_expect_wire_str(_require_wire_field(data, 'deadline_at', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.deadline_at'),
+            ended_at=(_expect_wire_str(data['ended_at'], 'WorkWaitStatusRow.ended_at') if data.get('ended_at') is not None else None),
+            item_id=_expect_wire_str(_require_wire_field(data, 'item_id', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.item_id'),
+            owner_wake=parse_work_wait_wake_state(_require_wire_field(data, 'owner_wake', 'WorkWaitStatusRow')),
+            state=parse_work_wait_state(_require_wire_field(data, 'state', 'WorkWaitStatusRow')),
+            until=parse_work_wait_condition(_require_wire_field(data, 'until', 'WorkWaitStatusRow')),
+            wait_id=_expect_wire_str(_require_wire_field(data, 'wait_id', 'WorkWaitStatusRow'), 'WorkWaitStatusRow.wait_id'),
+            waiter_wake=parse_work_wait_wake_state(_require_wire_field(data, 'waiter_wake', 'WorkWaitStatusRow')),
+        )
+
+
+@dataclass
 class AttentionReconciliationView:
     """The receipt of one reconciliation of a binding's record: the attributed
 act that took the record out of an attempt nobody could account for and
@@ -9642,6 +9716,21 @@ WorkOwnerKind = Literal['principal', 'agent', 'session', 'mob', 'label']
 # WorkGraph RPC helper wire type for WorkStatus.
 WorkStatus = Literal['open', 'in_progress', 'blocked', 'completed', 'cancelled', 'failed']
 
+# What a wait is waiting for.
+# A status word: the values listed are the ones this version knows, and a
+# reader keeps any other word as it is.
+WorkWaitCondition = Literal['closed'] | str
+
+# How a wait stands, as one word.
+# A status word: the values listed are the ones this version knows, and a
+# reader keeps any other word as it is.
+WorkWaitState = Literal['waiting', 'satisfied', 'timed_out'] | str
+
+# How one of a wait's two possible wakes stands.
+# A status word: the values listed are the ones this version knows, and a
+# reader keeps any other word as it is.
+WorkWaitWakeState = Literal['not_owed', 'owed', 'delivered', 'undeliverable', 'owner_not_found'] | str
+
 WorkGraphStatus = Literal["open", "in_progress", "blocked", "completed", "cancelled", "failed"]
 
 WorkGraphPriority = Literal["low", "medium", "high"]
@@ -12037,6 +12126,24 @@ def parse_attention_marked_by_view(value: Any) -> "AttentionMarkedByView":
         return parsed_host_operator
     # A `writer` this SDK does not know: kept as it came.
     return dict(data)
+
+
+def parse_work_wait_wake_state(value: Any) -> "WorkWaitWakeState":
+    """Wire parser for WorkWaitWakeState, a status word: a word this version does
+    not know is kept as it is; a value that is no string is refused."""
+    return _expect_wire_str(value, 'WorkWaitWakeState')
+
+
+def parse_work_wait_state(value: Any) -> "WorkWaitState":
+    """Wire parser for WorkWaitState, a status word: a word this version does
+    not know is kept as it is; a value that is no string is refused."""
+    return _expect_wire_str(value, 'WorkWaitState')
+
+
+def parse_work_wait_condition(value: Any) -> "WorkWaitCondition":
+    """Wire parser for WorkWaitCondition, a status word: a word this version does
+    not know is kept as it is; a value that is no string is refused."""
+    return _expect_wire_str(value, 'WorkWaitCondition')
 
 
 def parse_work_owner_kind(value: Any) -> "WorkOwnerKind":

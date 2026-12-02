@@ -100,6 +100,21 @@ macro_rules! auth_catalog_machine_dsl {
             AlreadyPublished,
         }
 
+        /// Machine-owned verdict on a stored publication of the lease's
+        /// credential that the lease did not publish itself (a sign-in
+        /// another process stored). The shell that read the record mirrors
+        /// it: `Take` restores the lease from the record, `Keep` leaves the
+        /// lease as it is.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum StoredPublicationAdoptionDisposition {
+            /// The lease requires a new sign-in for the credential it holds
+            /// and the record was published strictly after that credential:
+            /// take the record.
+            Take,
+            /// Every other case: keep the lease.
+            Keep,
+        }
+
         meerkat_machine_dsl::machine! {
         machine AuthMachine {
             version: 1,
@@ -345,6 +360,23 @@ macro_rules! auth_catalog_machine_dsl {
                     refused_credential_generation: u64,
                     #[redacted] refused_credential_material_fingerprint: Option<String>,
                 },
+                // Stored-publication adoption classification. A shell that
+                // read the credential's stored record (which another process
+                // may have written after a sign-in of its own) supplies only
+                // the record's publication time, from its durable marker.
+                // This machine owns the COMPLETE (lifecycle_phase,
+                // self.credential_present,
+                // self.credential_published_at_millis, stored time) -> verdict
+                // policy, emitting `StoredPublicationAdoptionResolved`: Take
+                // only for a lease that requires a new sign-in for a
+                // credential it holds, whose own publication is strictly
+                // earlier than the stored one. The shell restores the lease
+                // from the record only on Take. That restore makes the
+                // record's time the lease's own, so a record is taken at
+                // most once: when its credential is refused in turn, the
+                // same record is no longer later. Each transition self-loops
+                // in its phase (classification never mutates state).
+                ResolveStoredPublicationAdoption { stored_published_at_millis: u64 },
             }
 
             effect AuthMachineEffect {
@@ -383,6 +415,10 @@ macro_rules! auth_catalog_machine_dsl {
                 // Acquire with the fingerprint it classified, AlreadyPublished
                 // -> nothing.
                 SourceCredentialPublicationResolved { disposition: Enum<SourceCredentialPublicationDisposition> },
+                // Stored-publication adoption verdict decided by this
+                // machine. The shell mirrors `disposition`: Take -> restore
+                // the lease from the stored record, Keep -> nothing.
+                StoredPublicationAdoptionResolved { disposition: Enum<StoredPublicationAdoptionDisposition> },
             }
 
             disposition EmitLifecycleEvent => external handoff auth_lease_lifecycle_publication seam SurfaceResultAlignment,
@@ -391,6 +427,7 @@ macro_rules! auth_catalog_machine_dsl {
             disposition CredentialUseAdmissionResolved => local seam SurfaceResultAlignment,
             disposition CancelOAuthFlowsForRelease => external handoff auth_release_oauth_flow_drain seam NoOwnerRealization,
             disposition SourceCredentialPublicationResolved => local seam SurfaceResultAlignment,
+            disposition StoredPublicationAdoptionResolved => local seam SurfaceResultAlignment,
 
             invariant oauth_flow_membership_consistent {
                 self.oauth_browser_flow_providers.keys() == self.oauth_browser_flow_ids
@@ -1380,20 +1417,48 @@ macro_rules! auth_catalog_machine_dsl {
                 }
                 guard { lifecycle_phase == Phase::Valid && credential_present && credential_published_at_millis != None }
                 update {
-                    self.expires_at = expires_at;
-                    self.last_refresh = last_refresh;
-                    self.refresh_attempt = refresh_attempt;
-                    self.credential_present = credential_present;
-                    // A record published at a lower generation (another
-                    // process's) keeps its marker generation; the lease
-                    // keeps the larger one.
+                    // The statements down to the generation advance read
+                    // the state before the restore. A record that gives the
+                    // lease another publication than the last one it
+                    // carried (the credential it holds, or the one it last
+                    // withdrew) is another publication: when its generation
+                    // is not higher than the lease's, the lease's generation
+                    // advances by one, as it does for a publication made in
+                    // this process (Acquire). A refusal that names the
+                    // earlier publication's generation and arrives after the
+                    // restore then names a superseded publication
+                    // (MarkPublicationRefused) and changes nothing. The
+                    // record keeps its marker generation whenever the
+                    // lease's ends up above it. A restore of the publication
+                    // the lease carries, or over a lease that never carried
+                    // one, advances nothing.
                     self.adopted_marker_generation = if credential_present
-                        && credential_generation < self.credential_generation
+                        && (credential_generation < self.credential_generation
+                            || (credential_generation == self.credential_generation
+                                && ((self.credential_present
+                                    && self.credential_published_at_millis != credential_published_at_millis)
+                                    || (self.credential_present == false
+                                        && self.released_publication_at_millis != None
+                                        && self.released_publication_at_millis != credential_published_at_millis))))
                     {
                         Some(credential_generation)
                     } else {
                         None
                     };
+                    if credential_present
+                        && credential_generation <= self.credential_generation
+                        && ((self.credential_present
+                            && self.credential_published_at_millis != credential_published_at_millis)
+                            || (self.credential_present == false
+                                && self.released_publication_at_millis != None
+                                && self.released_publication_at_millis != credential_published_at_millis))
+                    {
+                        self.credential_generation = self.credential_generation + 1;
+                    }
+                    self.expires_at = expires_at;
+                    self.last_refresh = last_refresh;
+                    self.refresh_attempt = refresh_attempt;
+                    self.credential_present = credential_present;
                     self.released_publication_at_millis = if credential_present {
                         None
                     } else {
@@ -1426,20 +1491,48 @@ macro_rules! auth_catalog_machine_dsl {
                 }
                 guard { lifecycle_phase == Phase::Expiring && credential_present && credential_published_at_millis != None }
                 update {
-                    self.expires_at = expires_at;
-                    self.last_refresh = last_refresh;
-                    self.refresh_attempt = refresh_attempt;
-                    self.credential_present = credential_present;
-                    // A record published at a lower generation (another
-                    // process's) keeps its marker generation; the lease
-                    // keeps the larger one.
+                    // The statements down to the generation advance read
+                    // the state before the restore. A record that gives the
+                    // lease another publication than the last one it
+                    // carried (the credential it holds, or the one it last
+                    // withdrew) is another publication: when its generation
+                    // is not higher than the lease's, the lease's generation
+                    // advances by one, as it does for a publication made in
+                    // this process (Acquire). A refusal that names the
+                    // earlier publication's generation and arrives after the
+                    // restore then names a superseded publication
+                    // (MarkPublicationRefused) and changes nothing. The
+                    // record keeps its marker generation whenever the
+                    // lease's ends up above it. A restore of the publication
+                    // the lease carries, or over a lease that never carried
+                    // one, advances nothing.
                     self.adopted_marker_generation = if credential_present
-                        && credential_generation < self.credential_generation
+                        && (credential_generation < self.credential_generation
+                            || (credential_generation == self.credential_generation
+                                && ((self.credential_present
+                                    && self.credential_published_at_millis != credential_published_at_millis)
+                                    || (self.credential_present == false
+                                        && self.released_publication_at_millis != None
+                                        && self.released_publication_at_millis != credential_published_at_millis))))
                     {
                         Some(credential_generation)
                     } else {
                         None
                     };
+                    if credential_present
+                        && credential_generation <= self.credential_generation
+                        && ((self.credential_present
+                            && self.credential_published_at_millis != credential_published_at_millis)
+                            || (self.credential_present == false
+                                && self.released_publication_at_millis != None
+                                && self.released_publication_at_millis != credential_published_at_millis))
+                    {
+                        self.credential_generation = self.credential_generation + 1;
+                    }
+                    self.expires_at = expires_at;
+                    self.last_refresh = last_refresh;
+                    self.refresh_attempt = refresh_attempt;
+                    self.credential_present = credential_present;
                     self.released_publication_at_millis = if credential_present {
                         None
                     } else {
@@ -1472,20 +1565,48 @@ macro_rules! auth_catalog_machine_dsl {
                 }
                 guard { lifecycle_phase == Phase::Refreshing && credential_present && credential_published_at_millis != None }
                 update {
-                    self.expires_at = expires_at;
-                    self.last_refresh = last_refresh;
-                    self.refresh_attempt = refresh_attempt;
-                    self.credential_present = credential_present;
-                    // A record published at a lower generation (another
-                    // process's) keeps its marker generation; the lease
-                    // keeps the larger one.
+                    // The statements down to the generation advance read
+                    // the state before the restore. A record that gives the
+                    // lease another publication than the last one it
+                    // carried (the credential it holds, or the one it last
+                    // withdrew) is another publication: when its generation
+                    // is not higher than the lease's, the lease's generation
+                    // advances by one, as it does for a publication made in
+                    // this process (Acquire). A refusal that names the
+                    // earlier publication's generation and arrives after the
+                    // restore then names a superseded publication
+                    // (MarkPublicationRefused) and changes nothing. The
+                    // record keeps its marker generation whenever the
+                    // lease's ends up above it. A restore of the publication
+                    // the lease carries, or over a lease that never carried
+                    // one, advances nothing.
                     self.adopted_marker_generation = if credential_present
-                        && credential_generation < self.credential_generation
+                        && (credential_generation < self.credential_generation
+                            || (credential_generation == self.credential_generation
+                                && ((self.credential_present
+                                    && self.credential_published_at_millis != credential_published_at_millis)
+                                    || (self.credential_present == false
+                                        && self.released_publication_at_millis != None
+                                        && self.released_publication_at_millis != credential_published_at_millis))))
                     {
                         Some(credential_generation)
                     } else {
                         None
                     };
+                    if credential_present
+                        && credential_generation <= self.credential_generation
+                        && ((self.credential_present
+                            && self.credential_published_at_millis != credential_published_at_millis)
+                            || (self.credential_present == false
+                                && self.released_publication_at_millis != None
+                                && self.released_publication_at_millis != credential_published_at_millis))
+                    {
+                        self.credential_generation = self.credential_generation + 1;
+                    }
+                    self.expires_at = expires_at;
+                    self.last_refresh = last_refresh;
+                    self.refresh_attempt = refresh_attempt;
+                    self.credential_present = credential_present;
                     self.released_publication_at_millis = if credential_present {
                         None
                     } else {
@@ -1518,20 +1639,48 @@ macro_rules! auth_catalog_machine_dsl {
                 }
                 guard { lifecycle_phase == Phase::Expired && credential_present && credential_published_at_millis != None }
                 update {
-                    self.expires_at = expires_at;
-                    self.last_refresh = last_refresh;
-                    self.refresh_attempt = refresh_attempt;
-                    self.credential_present = credential_present;
-                    // A record published at a lower generation (another
-                    // process's) keeps its marker generation; the lease
-                    // keeps the larger one.
+                    // The statements down to the generation advance read
+                    // the state before the restore. A record that gives the
+                    // lease another publication than the last one it
+                    // carried (the credential it holds, or the one it last
+                    // withdrew) is another publication: when its generation
+                    // is not higher than the lease's, the lease's generation
+                    // advances by one, as it does for a publication made in
+                    // this process (Acquire). A refusal that names the
+                    // earlier publication's generation and arrives after the
+                    // restore then names a superseded publication
+                    // (MarkPublicationRefused) and changes nothing. The
+                    // record keeps its marker generation whenever the
+                    // lease's ends up above it. A restore of the publication
+                    // the lease carries, or over a lease that never carried
+                    // one, advances nothing.
                     self.adopted_marker_generation = if credential_present
-                        && credential_generation < self.credential_generation
+                        && (credential_generation < self.credential_generation
+                            || (credential_generation == self.credential_generation
+                                && ((self.credential_present
+                                    && self.credential_published_at_millis != credential_published_at_millis)
+                                    || (self.credential_present == false
+                                        && self.released_publication_at_millis != None
+                                        && self.released_publication_at_millis != credential_published_at_millis))))
                     {
                         Some(credential_generation)
                     } else {
                         None
                     };
+                    if credential_present
+                        && credential_generation <= self.credential_generation
+                        && ((self.credential_present
+                            && self.credential_published_at_millis != credential_published_at_millis)
+                            || (self.credential_present == false
+                                && self.released_publication_at_millis != None
+                                && self.released_publication_at_millis != credential_published_at_millis))
+                    {
+                        self.credential_generation = self.credential_generation + 1;
+                    }
+                    self.expires_at = expires_at;
+                    self.last_refresh = last_refresh;
+                    self.refresh_attempt = refresh_attempt;
+                    self.credential_present = credential_present;
                     self.released_publication_at_millis = if credential_present {
                         None
                     } else {
@@ -1564,20 +1713,48 @@ macro_rules! auth_catalog_machine_dsl {
                 }
                 guard { lifecycle_phase == Phase::ReauthRequired && (credential_present == false || credential_published_at_millis != None) }
                 update {
-                    self.expires_at = expires_at;
-                    self.last_refresh = last_refresh;
-                    self.refresh_attempt = refresh_attempt;
-                    self.credential_present = credential_present;
-                    // A record published at a lower generation (another
-                    // process's) keeps its marker generation; the lease
-                    // keeps the larger one.
+                    // The statements down to the generation advance read
+                    // the state before the restore. A record that gives the
+                    // lease another publication than the last one it
+                    // carried (the credential it holds, or the one it last
+                    // withdrew) is another publication: when its generation
+                    // is not higher than the lease's, the lease's generation
+                    // advances by one, as it does for a publication made in
+                    // this process (Acquire). A refusal that names the
+                    // earlier publication's generation and arrives after the
+                    // restore then names a superseded publication
+                    // (MarkPublicationRefused) and changes nothing. The
+                    // record keeps its marker generation whenever the
+                    // lease's ends up above it. A restore of the publication
+                    // the lease carries, or over a lease that never carried
+                    // one, advances nothing.
                     self.adopted_marker_generation = if credential_present
-                        && credential_generation < self.credential_generation
+                        && (credential_generation < self.credential_generation
+                            || (credential_generation == self.credential_generation
+                                && ((self.credential_present
+                                    && self.credential_published_at_millis != credential_published_at_millis)
+                                    || (self.credential_present == false
+                                        && self.released_publication_at_millis != None
+                                        && self.released_publication_at_millis != credential_published_at_millis))))
                     {
                         Some(credential_generation)
                     } else {
                         None
                     };
+                    if credential_present
+                        && credential_generation <= self.credential_generation
+                        && ((self.credential_present
+                            && self.credential_published_at_millis != credential_published_at_millis)
+                            || (self.credential_present == false
+                                && self.released_publication_at_millis != None
+                                && self.released_publication_at_millis != credential_published_at_millis))
+                    {
+                        self.credential_generation = self.credential_generation + 1;
+                    }
+                    self.expires_at = expires_at;
+                    self.last_refresh = last_refresh;
+                    self.refresh_attempt = refresh_attempt;
+                    self.credential_present = credential_present;
                     self.released_publication_at_millis = if credential_present {
                         None
                     } else {
@@ -2523,6 +2700,56 @@ macro_rules! auth_catalog_machine_dsl {
                     credential_generation: self.credential_generation,
                     credential_published_at_millis: self.credential_published_at_millis,
                 }
+            }
+
+            // --- Stored-publication adoption classification ---
+            //
+            // A lease that requires a new sign-in keeps that verdict over the
+            // credential it holds. A record of the same credential published
+            // strictly after it is another sign-in (another process stored
+            // it): the lease takes that one. A record published at or before
+            // the lease's own publication is the refused credential or an
+            // older one and is kept out; so is every record while the lease
+            // holds no credential or records no publication time (the lease
+            // that withdrew its credential is decided by the durable marker
+            // relation, on released_publication_at_millis). In every other
+            // phase the lease holds a credential nobody refused and takes no
+            // record here. Each transition self-loops; the guards partition
+            // every phase.
+            transition ResolveStoredPublicationAdoptionTake {
+                per_phase [ReauthRequired]
+                on input ResolveStoredPublicationAdoption { stored_published_at_millis }
+                guard "stored_publication_later_than_refused" {
+                    self.credential_present
+                    && self.credential_published_at_millis != None
+                    && self.credential_published_at_millis.get("value") < stored_published_at_millis
+                }
+                update {}
+                to Valid
+                emit StoredPublicationAdoptionResolved { disposition: StoredPublicationAdoptionDisposition::Take }
+            }
+
+            transition ResolveStoredPublicationAdoptionKeepRefused {
+                per_phase [ReauthRequired]
+                on input ResolveStoredPublicationAdoption { stored_published_at_millis }
+                guard "stored_publication_not_later_than_refused" {
+                    // The complement of the Take guard, one negated conjunct
+                    // per disjunct, so the two arms are refuted structurally.
+                    !self.credential_present
+                    || self.credential_published_at_millis == None
+                    || stored_published_at_millis <= self.credential_published_at_millis.get("value")
+                }
+                update {}
+                to Valid
+                emit StoredPublicationAdoptionResolved { disposition: StoredPublicationAdoptionDisposition::Keep }
+            }
+
+            transition ResolveStoredPublicationAdoptionKeep {
+                per_phase [Valid, Expiring, Expired, Refreshing, Released]
+                on input ResolveStoredPublicationAdoption { stored_published_at_millis }
+                update {}
+                to Valid
+                emit StoredPublicationAdoptionResolved { disposition: StoredPublicationAdoptionDisposition::Keep }
             }
         }
             }

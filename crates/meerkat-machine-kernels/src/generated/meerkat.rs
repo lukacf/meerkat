@@ -4321,6 +4321,8 @@ pub enum LiveContextDeliveryReadiness {
     Ready,
     #[serde(rename = "Pending")]
     Pending,
+    #[serde(rename = "Failed")]
+    Failed,
     #[serde(rename = "Revoked")]
     Revoked,
 }
@@ -4329,6 +4331,7 @@ impl LiveContextDeliveryReadiness {
         match self {
             Self::Ready => "Ready",
             Self::Pending => "Pending",
+            Self::Failed => "Failed",
             Self::Revoked => "Revoked",
         }
     }
@@ -4339,6 +4342,7 @@ impl std::convert::TryFrom<&str> for LiveContextDeliveryReadiness {
         match value {
             "Ready" => Ok(Self::Ready),
             "Pending" => Ok(Self::Pending),
+            "Failed" => Ok(Self::Failed),
             "Revoked" => Ok(Self::Revoked),
             other => Err(format!(
                 "invalid LiveContextDeliveryReadiness value `{other}`"

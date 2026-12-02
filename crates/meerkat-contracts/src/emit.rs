@@ -417,6 +417,20 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         // `WorkGraphEventRecord`, as the entry above holds `WorkGraphEvent`;
         // a reader of the entry above reads past the record's two members.
         "WorkGraphFeedPage": schema_for!(meerkat_workgraph::WorkGraphFeedPage),
+        // A work item's targets, carried beside the released item and
+        // request types: the released names above are unchanged, and the
+        // objects that hold a target are these.
+        "WorkItemTargets": schema_for!(meerkat_workgraph::WorkItemTargets),
+        "WorkItemTargetsUpdate": schema_for!(meerkat_workgraph::WorkItemTargetsUpdate),
+        "WorkFinishByUpdate": schema_for!(meerkat_workgraph::WorkFinishByUpdate),
+        "WorkItemView": schema_for!(meerkat_workgraph::WorkItemView),
+        "WorkGoalView": schema_for!(meerkat_workgraph::WorkGoalView),
+        "WorkGraphItemViewsResponse": schema_for!(meerkat_workgraph::WorkGraphItemViewsResponse),
+        "WorkGraphSnapshotView": schema_for!(meerkat_workgraph::WorkGraphSnapshotView),
+        "CreateWorkItemWithTargets": schema_for!(meerkat_workgraph::CreateWorkItemWithTargets),
+        "UpdateWorkItemWithTargets": schema_for!(meerkat_workgraph::UpdateWorkItemWithTargets),
+        "GoalCreateWithTargets": schema_for!(meerkat_workgraph::GoalCreateWithTargets),
+        "PublicGoalCreateWithTargets": schema_for!(meerkat_workgraph::PublicGoalCreateWithTargets),
         // Phase 4c — auth-binding wire types.
         "WireAuthBindingRef": schema_for!(crate::wire::WireAuthBindingRef),
         "WireBackendProfile": schema_for!(crate::wire::WireBackendProfile),

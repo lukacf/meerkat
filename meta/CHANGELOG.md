@@ -138,6 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   meanwhile (a rename, for one) does not refuse the resume and shows in its
   answer, as before. `docs/api/rpc.mdx` no longer says that a change made
   between the resume's write and the resume shows in the answer.
+- Docs: the RPC reference says what becomes of a tracked turn that a graceful shutdown of the gateway cuts (`docs/api/rpc.mdx`, under `meta/turn_result`). The shutdown does not end a durable member's turn: Meerkat keeps the turn's input for the member's next start, which is when the restarted gateway builds the member again, and when that start comes within the stop's requeue max age the member runs the turn then, from its prompt when no round of it was committed and from its last committed round otherwise. The turn's ticket is not carried over, so the restarted gateway answers `unknown` for it, as the reference already said of a restart. Nothing changes in behaviour, in an error code or in an SDK.
 
 ### Fixed
 
@@ -367,9 +368,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   beside a running materialization (the entry stays `warming`, and reads
   `active` when that materialization then ends refused for a cause that
   clears on its own), and the cases that must not raise (a member Core
-  holds Broken, a seat from before the pass, a pending pass, a pass that
-  failed before its reads, a head or an entry that does not read, another
-  journal). No gateway and no SDK was run.
+  holds Broken, a seat from before the pass, a pending pass, the snapshot a
+  pass begins with, a pass that failed before its reads, a head or an entry
+  that does not read, another journal). No gateway and no SDK was run.
 - Identity calls (`meta/identity/*`, and an agent's identity tools) no
   longer treat the members of a mob the host loaded a moment ago as private
   to a person until the host has read who they are private to. The host

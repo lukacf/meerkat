@@ -412,13 +412,15 @@ fn owed_answer_sends_in_flight() -> std::sync::MutexGuard<
 }
 
 /// One task's share of [`OWED_ANSWER_SENDS_IN_FLIGHT`]: counted from its
-/// making to its drop.
-struct OwedAnswerSendInFlight {
+/// making to its drop. The sends of an end's pass hold one, and so does the
+/// observer of an input's own end while it claims and sends that input's
+/// answer.
+pub(crate) struct OwedAnswerSendInFlight {
     session_id: SessionId,
 }
 
 impl OwedAnswerSendInFlight {
-    fn begin(session_id: &SessionId) -> Self {
+    pub(crate) fn begin(session_id: &SessionId) -> Self {
         let mut in_flight = owed_answer_sends_in_flight();
         match in_flight.get(session_id) {
             Some(count) => count.send_modify(|count| *count += 1),
@@ -546,25 +548,74 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
     ) -> std::time::Duration {
-        let owes_any = {
-            let sessions = self.sessions.read().await;
-            sessions.get(session_id).is_some_and(|entry| {
-                !entry
-                    .dsl_authority
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .state()
-                    .peer_end_answers_owed
-                    .is_empty()
-            })
-        };
-        if !owes_any {
+        if !self.owes_a_peer_end_answer(session_id).await {
             return std::time::Duration::ZERO;
         }
         let started = meerkat_core::time_compat::Instant::now();
         self.send_owed_peer_end_answers_through_drain_runtime(session_id)
             .await;
         meerkat_core::time_compat::Instant::now().saturating_duration_since(started)
+    }
+
+    /// Whether the machine of `session_id` holds an answer as owed for an
+    /// ended peer input, read without the session's mutation gate: the read
+    /// by which a caller decides whether to run a pass at all. The pass
+    /// reads its own list under the gate.
+    async fn owes_a_peer_end_answer(&self, session_id: &SessionId) -> bool {
+        let sessions = self.sessions.read().await;
+        sessions.get(session_id).is_some_and(|entry| {
+            !entry
+                .dsl_authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .state()
+                .peer_end_answers_owed
+                .is_empty()
+        })
+    }
+
+    /// Send, through `runtime`, what `session_id` still owes for peer inputs
+    /// that ended before a run finished with them, for a caller that is
+    /// about to take the wire to the session's peers away and has already
+    /// ended the session's work (its runs cancelled, its queued inputs
+    /// cancelled). `runtime` is the session's own comms runtime, which the
+    /// caller holds.
+    ///
+    /// An input a run had taken is ended by that run's terminal, and a
+    /// recalled input by its recall: no pass of an end sends those answers,
+    /// the observer of the input's own end does, when it gets to it. Until
+    /// it has claimed one, the answer is owed and nothing of it is in
+    /// flight, so a wait for the session's sends in flight
+    /// ([`Self::wait_owed_peer_end_answer_sends`]) would find nothing to
+    /// wait for. This runs the session's one pass now: it takes the
+    /// session's mutation gate, which a terminal's publication holds until
+    /// it has resolved its waiters, reads what is still owed and sends it in
+    /// work the cleanup runtime owns, counted for the session. An answer the
+    /// observer claimed first is not owed any more and is skipped; the
+    /// observer's own send is counted too. So after this, a wait for the
+    /// session's sends in flight covers whoever claimed.
+    ///
+    /// The caller hands the runtime because the machine may hold none by
+    /// then: the session's drain serves a runtime only while the session's
+    /// peer ingress is attached, and a caller that has detached the ingress
+    /// (a mob retirement does, before it removes the member from its peers'
+    /// trust) has ended that drain. Every send claims its entry through the
+    /// runtime's own machine first, so a runtime that is not this session's
+    /// finds nothing owed under the ids and sends nothing.
+    ///
+    /// With nothing owed it takes no gate and waits for nothing. Its caller
+    /// goes on after the bound of a pass at the latest, where the cleanup
+    /// runtime runs the sends.
+    pub async fn send_owed_peer_end_answers_before_wire_removal(
+        &self,
+        session_id: &SessionId,
+        runtime: &Arc<dyn meerkat_core::agent::CommsRuntime>,
+    ) {
+        if !self.owes_a_peer_end_answer(session_id).await {
+            return;
+        }
+        self.send_owed_peer_end_answers(session_id, Some(runtime))
+            .await;
     }
 
     /// [`Self::send_owed_peer_end_answers_through_drain_runtime`] for the

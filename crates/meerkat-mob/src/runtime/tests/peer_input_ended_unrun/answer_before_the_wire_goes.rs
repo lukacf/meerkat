@@ -516,17 +516,27 @@ async fn a_retirement_taken_up_again_waits_for_a_send_in_flight_once() {
     );
 }
 
-/// THE WAIT HAS ONE CALL, IN THE QUIESCE AFTER THE DETACH. The row reads the
-/// two source files: the file of the retirement's stages holds the wait and
-/// calls it once, where the quiesce is the one after the ingress detach; the
-/// file of the shared quiesce function, which the path that ends a session
-/// also calls, holds neither the wait nor a call of the runtime's wait under
-/// it.
+/// THE WAIT HAS ONE CALL, IN THE QUIESCE AFTER THE DETACH, AND SO HAS THE
+/// SEND OF WHAT IS STILL OWED. The row reads the two source files: the file
+/// of the retirement's stages holds the wait and calls it once, where the
+/// quiesce is the one after the ingress detach; the file of the shared
+/// quiesce function, which the path that ends a session also calls, holds
+/// neither the wait nor a call of the runtime's wait under it.
+///
+/// The runtime's send of what a session still owes before its wire goes
+/// ends the session for the records it holds marked, so it runs only for a
+/// retirement that ends the session: the stages' file calls it once, in the
+/// body of the wait, the shared quiesce's file never, and between the branch
+/// of a retirement that keeps the session and the wait's one call that
+/// branch returns.
 #[test]
 fn the_wait_for_sends_in_flight_has_one_call_in_the_quiesce_after_the_detach() {
     const WAIT: &str = "wait_for_owed_peer_end_answer_sends_before_trust_removal(";
     const RUNTIME_WAIT: &str = ".wait_owed_peer_end_answer_sends(";
+    const RUNTIME_SEND: &str = ".send_owed_peer_end_answers_before_wire_removal(";
     const AFTER_THE_DETACH: &str = "if quiesce == RetirementQuiesce::AfterDetach {";
+    const KEPT_SESSION: &str = "if keeps_session {";
+    const KEPT_SESSION_RETURNS: &str = "return Ok(None);";
     let stages = include_str!("../../actor/retirement_io.rs");
     let shared = include_str!("../../provisioner.rs");
 
@@ -543,6 +553,20 @@ fn the_wait_for_sends_in_flight_has_one_call_in_the_quiesce_after_the_detach() {
             .rfind(AFTER_THE_DETACH)
             .is_some_and(|guard| !stages[guard..*call].contains('}'))
     });
+    // Between the wait's definition and the send stands no end of a
+    // function: the send is in the wait's own body.
+    let sent_in_the_wait = defined.is_some_and(|defined| {
+        stages[defined..]
+            .find(RUNTIME_SEND)
+            .is_some_and(|send| !stages[defined..defined + send].contains("\n}\n"))
+    });
+    // The nearest branch of a kept session before the wait's call returns
+    // before that call.
+    let kept_session_returns_first = called.first().is_some_and(|call| {
+        stages[..*call]
+            .rfind(KEPT_SESSION)
+            .is_some_and(|kept| stages[kept..*call].contains(KEPT_SESSION_RETURNS))
+    });
     assert_eq!(
         (
             defined.is_some(),
@@ -551,12 +575,19 @@ fn the_wait_for_sends_in_flight_has_one_call_in_the_quiesce_after_the_detach() {
             stages.matches(RUNTIME_WAIT).count(),
             shared.matches(WAIT).count(),
             shared.matches(RUNTIME_WAIT).count(),
+            stages.matches(RUNTIME_SEND).count(),
+            sent_in_the_wait,
+            shared.matches(RUNTIME_SEND).count(),
+            kept_session_returns_first,
         ),
-        (true, 1, true, 1, 0, 0),
+        (true, 1, true, 1, 0, 0, 1, true, 0, true),
         "(the stages' file defines the wait, how many calls of it the file holds, the call \
          stands inside the block of `{AFTER_THE_DETACH}`, how many calls of the runtime's \
          wait the stages' file holds, how often the shared quiesce's file names the wait, how \
-         many calls of the runtime's wait that file holds)"
+         many calls of the runtime's wait that file holds, how many calls of the runtime's \
+         send of what is still owed the stages' file holds, that call stands in the wait's \
+         body, how many such calls the shared quiesce's file holds, the branch of a kept \
+         session before the wait's call returns before it)"
     );
 }
 

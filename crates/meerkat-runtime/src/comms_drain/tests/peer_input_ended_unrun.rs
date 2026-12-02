@@ -1017,6 +1017,7 @@ async fn a_bridge_with_no_completion_to_wait_for_ends_the_sender_record_of_its_d
         Some(subscriber),
         None,
         Some(PeerInputEnd {
+            session_id: session_id.clone(),
             settles_message_from: Some(sender),
         }),
     );

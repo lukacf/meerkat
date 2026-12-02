@@ -722,12 +722,10 @@ struct Standing {
     counts: Option<WireMobStandingCounts>,
 }
 
-const ZERO_COUNTS: WireMobStandingCounts = WireMobStandingCounts {
-    roster_transitions: 0,
-    runs: 0,
-    parked_admission: 0,
-    foreground_owners: 0,
-};
+/// The idle close's four counts, all at zero.
+fn zero_counts() -> WireMobStandingCounts {
+    WireMobStandingCounts::new(0, 0, 0, 0)
+}
 
 impl Standing {
     fn assert_idle(&self, when: &str) {
@@ -737,7 +735,7 @@ impl Standing {
             self.causes.is_empty(),
             "{when}: idle names no cause: {self:?}"
         );
-        assert_eq!(self.counts, Some(ZERO_COUNTS), "{when}: {self:?}");
+        assert_eq!(self.counts, Some(zero_counts()), "{when}: {self:?}");
     }
 
     fn assert_no_unknown_without_a_cause(&self, when: &str) {
@@ -861,31 +859,31 @@ fn foreman_creates_its_mob(gateway: &mut Gateway) {
 
 /// The standing of `mob_id` with nothing in flight and nothing unread.
 fn idle(mob_id: &str) -> MobStandingResult {
-    MobStandingResult {
-        mob_id: mob_id.to_string(),
-        standing: WireMobStanding::Idle,
-        reason: None,
-        causes: Vec::new(),
-        counts: Some(ZERO_COUNTS),
-        composed: None,
-    }
+    MobStandingResult::new(
+        mob_id.to_string(),
+        WireMobStanding::Idle,
+        None,
+        Vec::new(),
+        Some(zero_counts()),
+        None,
+    )
 }
 
 /// The answer the gateway's host reads for a mob whose agent owns a mob
 /// with members, when it could read both: the composed word, no cause, the
 /// mob's own counts at zero, and the mark with what the mob said by itself.
 fn composed(mob_id: &str, word: WireMobStanding) -> MobStandingResult {
-    MobStandingResult {
-        mob_id: mob_id.to_string(),
-        standing: word,
-        reason: None,
-        causes: Vec::new(),
-        counts: Some(ZERO_COUNTS),
-        composed: Some(WireMobStandingComposed {
-            own_standing: WireMobStanding::Unknown,
-            own_causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
-        }),
-    }
+    MobStandingResult::new(
+        mob_id.to_string(),
+        word,
+        None,
+        Vec::new(),
+        Some(zero_counts()),
+        Some(WireMobStandingComposed::new(
+            WireMobStanding::Unknown,
+            vec![WireMobUnknownCause::OwnedMobMembersUnread],
+        )),
+    )
 }
 
 /// An operator of the shipped stdio gateway asks `meta/mobs/standing`, the

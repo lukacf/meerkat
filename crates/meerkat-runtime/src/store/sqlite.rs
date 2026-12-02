@@ -4650,8 +4650,58 @@ CREATE TABLE runtime_tool_grant_audit (
         Ok((path, custody))
     }
 
+    /// Test-only hold at the store's open door: a test arms it for one
+    /// database path, and the next operation that opens that database
+    /// through [`open_runtime_connection`] says that it arrived and waits
+    /// there, on its blocking thread, until the test lets it go.
+    #[cfg(test)]
+    mod open_hold {
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+        use std::sync::mpsc::{Receiver, Sender};
+        use std::time::Duration;
+
+        type Held = (PathBuf, Sender<()>, Receiver<()>);
+
+        static ARMED: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+
+        /// How long a held open waits for its release before it goes on by
+        /// itself, so a failing test cannot park a blocking thread forever.
+        pub(super) const GUARD: Duration = Duration::from_secs(10);
+
+        /// Arm the hold for `path`: the first receiver answers when an
+        /// operation has reached the door, the sender lets it go on.
+        pub(super) fn arm(path: &Path) -> (Receiver<()>, Sender<()>) {
+            let (entered, has_entered) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            ARMED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((path.to_path_buf(), entered, released));
+            (has_entered, release)
+        }
+
+        pub(super) fn wait_if_armed(path: &Path) {
+            let held = {
+                let mut armed = ARMED
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                armed
+                    .iter()
+                    .position(|(armed_path, _, _)| armed_path == path)
+                    .map(|index| armed.remove(index))
+            };
+            if let Some((_, entered, released)) = held {
+                let _ = entered.send(());
+                let _ = released.recv_timeout(GUARD);
+            }
+        }
+    }
+
     #[track_caller]
     fn open_runtime_connection(path: &Path) -> Result<RuntimeConn, RuntimeStoreError> {
+        #[cfg(test)]
+        open_hold::wait_if_armed(path);
         let caller = std::panic::Location::caller();
         let guard =
             meerkat_sqlite::OperationGuard::for_database(path).map_err(map_shared_sqlite_error)?;
@@ -34224,6 +34274,48 @@ ORDER BY runtime_id";
                 "delivery reads created store files:\n{}",
                 created.join("\n")
             );
+        }
+
+        /// A read of the store that a task was awaiting when it was aborted
+        /// is counted by the task's store work owner until its blocking
+        /// work has returned: the store hands its operations' work over
+        /// through the claim-holding runner, which counts it. The read is
+        /// held on its blocking thread at the store's open door.
+        #[tokio::test]
+        async fn a_read_of_an_aborted_task_is_counted_by_its_owner_until_it_returns() {
+            use meerkat_core::store_work::{StoreWorkOwner, with_store_work_owner};
+            let root = TempDir::new().unwrap();
+            let store = SqliteRuntimeStore::new(root.path().join("runtime.sqlite3")).unwrap();
+            let (has_entered, release) = open_hold::arm(store.path());
+            let owner = StoreWorkOwner::new();
+            let task = tokio::spawn(with_store_work_owner(owner.clone(), async move {
+                let runtime_id = LogicalRuntimeId::new("aborted-reader");
+                RuntimeStore::load_session_resume_observation(&store, &runtime_id)
+                    .await
+                    .map(|_| ())
+            }));
+            tokio::task::spawn_blocking(move || has_entered.recv_timeout(open_hold::GUARD))
+                .await
+                .expect("the wait for the read's start returns")
+                .expect("the read reached the store's open door");
+            assert_eq!(owner.in_flight(), 1, "counted while it runs");
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(
+                (
+                    owner.in_flight(),
+                    tokio::time::timeout(Duration::from_millis(50), owner.settled())
+                        .await
+                        .is_ok()
+                ),
+                (1, false),
+                "still counted after its task was aborted"
+            );
+            release.send(()).expect("the read is still there");
+            tokio::time::timeout(open_hold::GUARD, owner.settled())
+                .await
+                .expect("the read returns once it is released");
+            assert_eq!(owner.in_flight(), 0);
         }
 
         /// A database removed under another holder's maintenance fence (an

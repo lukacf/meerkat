@@ -374,12 +374,10 @@ impl From<MobStandingResult> for Standing {
     }
 }
 
-const ZERO_COUNTS: WireMobStandingCounts = WireMobStandingCounts {
-    roster_transitions: 0,
-    runs: 0,
-    parked_admission: 0,
-    foreground_owners: 0,
-};
+/// The idle close's four counts, all at zero.
+fn zero_counts() -> WireMobStandingCounts {
+    WireMobStandingCounts::new(0, 0, 0, 0)
+}
 
 impl Standing {
     /// Idle as the outcome words it: the word, no reason, no cause, and the
@@ -391,7 +389,7 @@ impl Standing {
             self.causes.is_empty(),
             "{when}: idle names no cause: {self:?}"
         );
-        assert_eq!(self.counts, Some(ZERO_COUNTS), "{when}: {self:?}");
+        assert_eq!(self.counts, Some(zero_counts()), "{when}: {self:?}");
     }
 
     /// Busy with a run counted, and no cause: busy is a reading, not a
@@ -962,26 +960,28 @@ async fn the_launch_mob_stands_composed_over_the_mob_its_agent_owns() {
     );
 
     creates_a_mob_with_its_own_tool(&runtime, &model, PLANNER, &child).await;
-    let the_mark = WireMobStandingComposed {
-        own_standing: WireMobStanding::Unknown,
-        own_causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
+    let the_mark = WireMobStandingComposed::new(
+        WireMobStanding::Unknown,
+        vec![WireMobUnknownCause::OwnedMobMembersUnread],
+    );
+    let composed = |word: WireMobStanding| {
+        MobStandingResult::new(
+            mob_id.clone(),
+            word,
+            None,
+            Vec::new(),
+            Some(zero_counts()),
+            Some(the_mark.clone()),
+        )
     };
-    let composed = |word: WireMobStanding| MobStandingResult {
-        mob_id: mob_id.clone(),
-        standing: word,
-        reason: None,
-        causes: Vec::new(),
-        counts: Some(ZERO_COUNTS),
-        composed: Some(the_mark.clone()),
-    };
-    let by_itself = MobStandingResult {
-        mob_id: mob_id.clone(),
-        standing: WireMobStanding::Unknown,
-        reason: None,
-        causes: vec![WireMobUnknownCause::OwnedMobMembersUnread],
-        counts: Some(ZERO_COUNTS),
-        composed: None,
-    };
+    let by_itself = MobStandingResult::new(
+        mob_id.clone(),
+        WireMobStanding::Unknown,
+        None,
+        vec![WireMobUnknownCause::OwnedMobMembersUnread],
+        Some(zero_counts()),
+        None,
+    );
     let quiet = answers_at_last(
         &runtime,
         &mob_id,
@@ -1102,14 +1102,14 @@ async fn the_launch_mob_stands_composed_over_the_mob_its_agent_owns() {
     .await;
 
     destroys_its_mob_with_its_own_tool(&runtime, &model, PLANNER, &child).await;
-    let idle_by_itself = MobStandingResult {
-        mob_id: mob_id.clone(),
-        standing: WireMobStanding::Idle,
-        reason: None,
-        causes: Vec::new(),
-        counts: Some(ZERO_COUNTS),
-        composed: None,
-    };
+    let idle_by_itself = MobStandingResult::new(
+        mob_id.clone(),
+        WireMobStanding::Idle,
+        None,
+        Vec::new(),
+        Some(zero_counts()),
+        None,
+    );
     let after_the_destroy = answers_at_last(
         &runtime,
         &mob_id,
@@ -1898,7 +1898,7 @@ async fn a_mob_over_a_layer_that_does_not_answer_the_removed_actors_read_stands_
             standing: WireMobStanding::Unknown,
             reason: None,
             causes: vec![WireMobUnknownCause::SessionExitUnread],
-            counts: Some(ZERO_COUNTS),
+            counts: Some(zero_counts()),
         },
         "unknown, with exactly the cause of the read that was not answered"
     );

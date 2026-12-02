@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # usage: machine_verify_all_tlc_test.sh <xtask-bin> [--part <part>]
-#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ah|audits-at|audits-av|audits-az|audits-ba|audits-bb|audits-bc|audits-bd
+#        machine_verify_all_tlc_test.sh --part audits-a|...|audits-o|audits-q|...|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ae|audits-af|audits-ag|audits-ah|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-at|audits-av|audits-az|audits-ba|audits-bb|audits-bc|audits-bd
 # The canonical TLC lane, split into parts so each fits a CI job limit:
 #   machine-verify  the bounded adaptive witness plus `machine-verify --all`
 #   audits-a        hand-written audit shard A
@@ -34,7 +34,15 @@ set -euo pipefail
 #   audits-ab       hand-written audit shard AB
 #   audits-ac       hand-written audit shard AC
 #   audits-ad       hand-written audit shard AD
+#   audits-ae       hand-written audit shard AE
+#   audits-af       hand-written audit shard AF
+#   audits-ag       hand-written audit shard AG
 #   audits-ah       hand-written audit shard AH
+#   audits-ai       hand-written audit shard AI
+#   audits-aj       hand-written audit shard AJ
+#   audits-ak       hand-written audit shard AK
+#   audits-al       hand-written audit shard AL
+#   audits-am       hand-written audit shard AM
 #   audits-at       hand-written audit shard AT
 #   audits-av       hand-written audit shard AV
 #   audits-az       hand-written audit shard AZ
@@ -45,7 +53,7 @@ set -euo pipefail
 #   all             every part (the default: `make machine-verify` without
 #                   MACHINE_VERIFY_PART, and the release gate); the nightly
 #                   bounded TLC job runs the machine-verify part only
-# Bazel runs the thirty-eight parts as separate targets
+# Bazel runs the forty-six parts as separate targets
 # (machine_verify_all_tlc_test, machine_verify_audits_a_tlc_test,
 # machine_verify_audits_b_tlc_test, machine_verify_audits_c_tlc_test,
 # machine_verify_audits_d_tlc_test, machine_verify_audits_e_tlc_test,
@@ -61,18 +69,21 @@ set -euo pipefail
 # machine_verify_audits_y_tlc_test, machine_verify_audits_z_tlc_test,
 # machine_verify_audits_aa_tlc_test, machine_verify_audits_ab_tlc_test,
 # machine_verify_audits_ac_tlc_test, machine_verify_audits_ad_tlc_test,
-# machine_verify_audits_ah_tlc_test, machine_verify_audits_at_tlc_test,
-# machine_verify_audits_av_tlc_test,
-# machine_verify_audits_az_tlc_test, machine_verify_audits_ba_tlc_test,
-# machine_verify_audits_bb_tlc_test, machine_verify_audits_bc_tlc_test,
-# machine_verify_audits_bd_tlc_test) so the
+# machine_verify_audits_ae_tlc_test, machine_verify_audits_af_tlc_test,
+# machine_verify_audits_ag_tlc_test, machine_verify_audits_ah_tlc_test,
+# machine_verify_audits_ai_tlc_test, machine_verify_audits_aj_tlc_test,
+# machine_verify_audits_ak_tlc_test, machine_verify_audits_al_tlc_test,
+# machine_verify_audits_am_tlc_test, machine_verify_audits_at_tlc_test,
+# machine_verify_audits_av_tlc_test, machine_verify_audits_az_tlc_test,
+# machine_verify_audits_ba_tlc_test, machine_verify_audits_bb_tlc_test,
+# machine_verify_audits_bc_tlc_test, machine_verify_audits_bd_tlc_test) so the
 # BuildBuddy machine-authority lane runs them in parallel; together they are
-# exactly `all`. CI's tlc-audits job runs the thirty-seven audit shards, one
+# exactly `all`. CI's tlc-audits job runs the forty-five audit shards, one
 # job each.
 # The audit shards never execute xtask, so they alone may omit its path.
 audit_shard() {
   case "$1" in
-    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ah|audits-at|audits-av|audits-az|audits-ba|audits-bb|audits-bc|audits-bd) return 0 ;;
+    audits-a|audits-b|audits-c|audits-d|audits-e|audits-f|audits-g|audits-h|audits-i|audits-j|audits-k|audits-l|audits-m|audits-n|audits-o|audits-q|audits-r|audits-s|audits-t|audits-u|audits-v|audits-w|audits-x|audits-y|audits-z|audits-aa|audits-ab|audits-ac|audits-ad|audits-ae|audits-af|audits-ag|audits-ah|audits-ai|audits-aj|audits-ak|audits-al|audits-am|audits-at|audits-av|audits-az|audits-ba|audits-bb|audits-bc|audits-bd) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -81,13 +92,13 @@ if [[ "${1:-}" == "--part" ]] && audit_shard "${2:-}"; then
   xtask_bin=""
   lane_part="$2"
 else
-  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ad, audits-ah, audits-at, audits-av, audits-az or audits-ba..audits-bd may omit it)}"
+  xtask_bin="${1:?xtask binary path is required (only --part audits-a..audits-o, audits-q..audits-z, audits-aa..audits-am, audits-at, audits-av, audits-az or audits-ba..audits-bd may omit it)}"
   if [[ "${2:-}" == "--part" ]]; then
-    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ad, audits-ah, audits-at, audits-av, audits-az, audits-ba..audits-bd) or all}"
+    lane_part="${3:?--part needs machine-verify, an audit shard (audits-a..audits-o, audits-q..audits-z, audits-aa..audits-am, audits-at, audits-av, audits-az, audits-ba..audits-bd) or all}"
   fi
 fi
 if [[ "${lane_part}" != "machine-verify" && "${lane_part}" != "all" ]] && ! audit_shard "${lane_part}"; then
-  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa..audits-ad, audits-ah, audits-at, audits-av, audits-az, audits-ba..audits-bd, all)" >&2
+  echo "error: unknown lane part '${lane_part}' (machine-verify, audits-a..audits-o, audits-q..audits-z, audits-aa..audits-am, audits-at, audits-av, audits-az, audits-ba..audits-bd, all)" >&2
   exit 2
 fi
 # run_part <part>: whether this invocation runs <part>.
@@ -1336,11 +1347,13 @@ fi
 # keeps the member's session, endpoint, entry and host preparation mark and
 # never unseats it, a scoped release that answers Stale for any incarnation
 # but the current one, a replayed rotation its own terminal can always
-# finish, and a replay that keeps the edges a same-session terminal records
-# again, with the ASSUME over the wake refusal helper. It runs with TLC
-# coverage and requires every listed arm to fire and a floor of distinct
-# states per run, and requires its forty-eight witnesses reached. With
-# --mutants it refuses seventy-two seeded defects, one per residency invariant
+# finish, a replay that keeps the edges a same-session terminal records
+# again, a closed registration's report that leaves the member whose
+# release was closing Dormant, and no runtime retire routed for a member
+# whose release is closing, with the ASSUME over the wake refusal helper. It
+# runs with TLC coverage and requires every listed arm to fire and a floor of
+# distinct states per run, and requires its fifty-one witnesses reached. With
+# --mutants it refuses seventy-six seeded defects, one per residency invariant
 # and property (a same-session start or replay that records no started
 # role, and a terminal that keeps it, among them). The lane runs it in
 # three parts, each with --mutants: its whole-space runs in shard audits-g
@@ -1977,6 +1990,78 @@ if run_part audits-az; then
   TLC_WORKERS="${tlc_workers}" "${peer_message_supersede_audit}" "${PEER_MESSAGE_SUPERSEDE_AUDIT_MAX_STEPS:-14}" --mutants
 fi
 
+# Whether an owed attention turn may start, and what a start, its end, a
+# write and a reconciliation leave of the weighing record
+# (WorkAttentionLifecycleMachine), is model-checked by a hand-written audit
+# over the generated model: one item (its claim, its lease, its revision), a
+# clock, the host's switch and a ledger's row, with every observation handed
+# to the generated arms. It checks every generated invariant plus
+# nineteen invariants and forty-eight action properties over the whole
+# bounded space, in three runs that each explore it under a view and check
+# each property in exactly one of them, and every property again one machine
+# step past the bound in a quiet world; it requires 110
+# witnesses reached (seventy-nine states and thirty-one steps) and refuses
+# 246 seeded defects, each by the one property it names (--mutants).
+# 6 steps reach every witness but one, which the runner makes at 7. The
+# lane runs it in nine parts over eight shards, each run in exactly one of
+# them: its three whole-space runs in audits-ae, audits-af and audits-ag
+# (--part space-a, space-b, space-c), its quiet-world run and the first
+# group of its witnesses in audits-ai (--part quiet, --part witnesses-a),
+# the second group in audits-aj (--part witnesses-b) and its three groups
+# of seeded defects in audits-ak, audits-al and audits-am (--part
+# mutants-a, mutants-b, mutants-c).
+attention_turn_start_audit="${workspace_root}/specs/machines/work_attention_lifecycle/attention_turn_start_audit.sh"
+if [[ ! -x "${attention_turn_start_audit}" ]]; then
+  echo "error: attention turn start audit runner is missing from workspace runfiles: ${attention_turn_start_audit}" >&2
+  exit 1
+fi
+# usage: attention_turn_start_part <runner> <part>; one part of that
+# audit, the runner named by the part's own block. The
+# runner keeps every config, log and copy of the model it makes and removes
+# nothing: the lane gives it a directory, removes it when the part passed
+# and leaves it, named in the runner's first line, when the part failed.
+attention_turn_start_part() {
+  local kept
+  kept="$(mktemp -d "${TMPDIR:-/tmp}/attention-turn-start-audit.XXXXXX")"
+  ATTENTION_TURN_START_AUDIT_OUT="${kept}/kept" TLC_WORKERS="${tlc_workers}" \
+    "$1" "${ATTENTION_TURN_START_AUDIT_MAX_STEPS:-6}" --mutants --part "$2"
+  rm -rf "${kept}"
+}
+if run_part audits-ae; then
+  echo "running bounded attention turn start space-a TLC audit"
+  attention_turn_start_part "${attention_turn_start_audit}" space-a
+fi
+if run_part audits-af; then
+  echo "running bounded attention turn start space-b TLC audit"
+  attention_turn_start_part "${attention_turn_start_audit}" space-b
+fi
+if run_part audits-ag; then
+  echo "running bounded attention turn start space-c TLC audit"
+  attention_turn_start_part "${attention_turn_start_audit}" space-c
+fi
+if run_part audits-ai; then
+  echo "running bounded attention turn start quiet TLC audit"
+  attention_turn_start_part "${attention_turn_start_audit}" quiet
+  echo "running bounded attention turn start witnesses-a TLC audit"
+  attention_turn_start_part "${attention_turn_start_audit}" witnesses-a
+fi
+if run_part audits-aj; then
+  echo "running bounded attention turn start witnesses-b TLC audit"
+  attention_turn_start_part "${attention_turn_start_audit}" witnesses-b
+fi
+if run_part audits-ak; then
+  echo "running bounded attention turn start mutants-a TLC audit"
+  attention_turn_start_part "${attention_turn_start_audit}" mutants-a
+fi
+if run_part audits-al; then
+  echo "running bounded attention turn start mutants-b TLC audit"
+  attention_turn_start_part "${attention_turn_start_audit}" mutants-b
+fi
+if run_part audits-am; then
+  echo "running bounded attention turn start mutants-c TLC audit"
+  attention_turn_start_part "${attention_turn_start_audit}" mutants-c
+fi
+
 # Broad composition full-TLC skips are CI-time/memory-budget exceptions, NOT
 # codegen defects. `machine-verify` still validates drift and the generated
 # ci.cfg structural-invariant contract before honoring these skips. The earlier
@@ -2192,6 +2277,25 @@ run_machine_verify() {
 # cut by group of kinds: the two runs of a pair share the 127784 states
 # reached without the late admission, and 2 x 621198 - 127784 = 1114612,
 # 2 x 556452 - 127784 = 985120;
+# audits-ae, audits-af and audits-ag = the attention turn start audit's
+# three whole-space runs (--part space-a, space-b, space-c), one each and
+# alone: each explores 1274304 distinct states
+# (9.6 million generated); 183-232 s locally with 4 TLC workers, on
+# a host on which the durable decision audit's whole-space run took
+# 241 s at the time (one reading; 191 s in the entry of audits-j), not yet
+# measured on a hosted runner. An estimate, not a measurement: about
+# 360-585 s each, at the 1.98-2.52x that run took hosted (477 s and
+# 607 s) against its time on that host;
+# audits-ai = its quiet-world run and the first group of its witnesses
+# (--part quiet, --part witnesses-a; 56 runs): 155 s locally, about
+# 300-375 s estimated; audits-aj = the second group (--part
+# witnesses-b; 55 runs): 141 s locally, about 305-385 s estimated;
+# audits-ak, audits-al and audits-am = its three groups of seeded defects
+# (--part mutants-a, mutants-b, mutants-c; 82, 82 and 82 runs):
+# 242, 199 and 215 s locally, about 475-600, 395-495 and 435-545 s
+# estimated. None of the eight is measured on a hosted runner yet; the
+# estimates take a run of 5 s or more locally at that factor and every other
+# run at 4-5 s;
 # audits-k, audits-m, audits-n and audits-o = the identity entry audit's
 # declared apply parts with --mutants, each alone: apply 384-460 (the shard
 # 396-484 s), legacy 596-726 (605-751 s), roles 563-740 (604-745 s, and

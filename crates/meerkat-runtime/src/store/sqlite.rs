@@ -20385,6 +20385,238 @@ ORDER BY runtime_id";
             code[..at].split(|&byte| byte == b'\n').count()
         }
 
+        fn is_ident(byte: u8) -> bool {
+            byte.is_ascii_alphanumeric() || byte == b'_'
+        }
+
+        fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+            haystack
+                .windows(needle.len())
+                .position(|window| window == needle)
+        }
+
+        fn trim_end(bytes: &[u8]) -> &[u8] {
+            let end = bytes
+                .iter()
+                .rposition(|byte| !byte.is_ascii_whitespace())
+                .map_or(0, |last| last + 1);
+            &bytes[..end]
+        }
+
+        /// The first `terminator` at bracket depth zero from `from`, or
+        /// where the enclosing bracket closes, or the end.
+        fn end_at_depth_zero(code: &[u8], from: usize, terminators: &[u8]) -> usize {
+            let mut depth = 0_usize;
+            for (offset, &byte) in code[from..].iter().enumerate() {
+                if depth == 0 && terminators.contains(&byte) {
+                    return from + offset;
+                }
+                match byte {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => {
+                        if depth == 0 {
+                            return from + offset;
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            code.len()
+        }
+
+        /// The names of the functions of `code` that answer an open handle:
+        /// a connection, alone or with its operation guard.
+        fn handle_openers(code: &[u8]) -> Vec<String> {
+            let mut openers = Vec::new();
+            let mut at = 0;
+            while let Some(found) = find(&code[at..], b"fn ") {
+                let name_start = at + found + 3;
+                at = name_start;
+                let name_end = name_start
+                    + code[name_start..]
+                        .iter()
+                        .take_while(|&&byte| is_ident(byte))
+                        .count();
+                let signature = &code[name_end..end_at_depth_zero(code, name_end, b"{;")];
+                if find(signature, b"Result<RuntimeConn").is_some()
+                    || find(signature, b"Result<Connection").is_some()
+                {
+                    openers.push(String::from_utf8_lossy(&code[name_start..name_end]).into_owned());
+                }
+            }
+            openers
+        }
+
+        /// What in `code` could hand an open handle back from a closure given
+        /// to `spawn_blocking_holding_claim`, one line per finding. A handle
+        /// is a local of its closure: bound by a plain `let` whose value is
+        /// an opener's answer (or an `if` or a `match` over openers), and
+        /// used afterwards only through a borrow, a method call or `drop`.
+        /// Not seen by it: a function that answers a connection inside
+        /// another type is no opener here (an opener is known by the two
+        /// spellings of its answer type), and a method that takes the handle
+        /// by value reads as a method call.
+        fn answered_handles(code: &[u8]) -> Vec<String> {
+            let openers = handle_openers(code);
+            let mut findings = Vec::new();
+            for open in calls(code, "spawn_blocking_holding_claim") {
+                let span = open..closing(code, open);
+                let body = &code[span.clone()];
+                let mut handles: Vec<(&[u8], Range<usize>)> = Vec::new();
+                let mut at = 0;
+                while let Some(found) = find(&body[at..], b"let ") {
+                    let start = at + found;
+                    at = start + 4;
+                    if start > 0 && is_ident(body[start - 1]) {
+                        continue;
+                    }
+                    let mut name_start = at;
+                    if body[name_start..].starts_with(b"mut ") {
+                        name_start += 4;
+                    }
+                    let name_end = name_start
+                        + body[name_start..]
+                            .iter()
+                            .take_while(|&&byte| is_ident(byte))
+                            .count();
+                    let end = end_at_depth_zero(body, name_end, b";");
+                    let Some(equals) = find(&body[name_end..end], b"=") else {
+                        continue;
+                    };
+                    let plain = trim_end(&body[name_end..name_end + equals]);
+                    if name_end == name_start || !(plain.is_empty() || plain.starts_with(b":")) {
+                        continue;
+                    }
+                    let value_start = name_end + equals + 1;
+                    let value = &body[value_start..end];
+                    let leading = value
+                        .iter()
+                        .position(|byte| !byte.is_ascii_whitespace())
+                        .unwrap_or(value.len());
+                    let value = &value[leading..];
+                    let chooses = value.starts_with(b"if ") || value.starts_with(b"match ");
+                    let opens = openers.iter().any(|opener| {
+                        if chooses {
+                            calls(value, opener).next().is_some()
+                        } else {
+                            value.starts_with(opener.as_bytes())
+                                && value.get(opener.len()) == Some(&b'(')
+                        }
+                    });
+                    if opens {
+                        handles.push((&body[name_start..name_end], start..end));
+                    }
+                }
+                for opener in &openers {
+                    for call in calls(body, opener) {
+                        if !handles.iter().any(|(_, bound)| bound.contains(&call)) {
+                            findings.push(format!(
+                                "sqlite.rs:{}: the answer of {opener} is not bound to a local \
+                                 of its blocking closure by a plain let",
+                                line(code, span.start + call)
+                            ));
+                        }
+                    }
+                }
+                for (name, bound) in &handles {
+                    let mut at = bound.end;
+                    while let Some(found) = find(&body[at..], name) {
+                        let start = at + found;
+                        let end = start + name.len();
+                        at = end;
+                        if (start > 0 && (is_ident(body[start - 1]) || body[start - 1] == b'.'))
+                            || body.get(end).is_some_and(|&byte| is_ident(byte))
+                        {
+                            continue;
+                        }
+                        let before = trim_end(&body[..start]);
+                        if before.ends_with(b"let") || before.ends_with(b"let mut") {
+                            // Bound again: the uses from here are the new
+                            // binding's, which is judged by its own `let`.
+                            break;
+                        }
+                        let after = body[end..]
+                            .iter()
+                            .copied()
+                            .find(|byte| !byte.is_ascii_whitespace());
+                        let borrowed = before.ends_with(b"&") || before.ends_with(b"&mut");
+                        let dropped = before.ends_with(b"drop(") && after == Some(b')');
+                        if borrowed || dropped || after == Some(b'.') {
+                            continue;
+                        }
+                        findings.push(format!(
+                            "sqlite.rs:{}: the handle `{}` leaves its blocking closure's local \
+                             by value",
+                            line(code, span.start + start),
+                            String::from_utf8_lossy(name)
+                        ));
+                    }
+                }
+            }
+            findings
+        }
+
+        /// The store's blocking closures answer data, never an open handle.
+        /// The claim-holding runner counts a closure for its caller's store
+        /// work owner until the closure has returned; its answer is handed
+        /// back uncounted, and where the caller was aborted the runtime
+        /// drops that answer after the count has fallen. So a connection or
+        /// a guard must be a local of the closure that opened it and be
+        /// closed when the closure returns: an answered handle of an aborted
+        /// task would stay open past a count of zero.
+        #[test]
+        fn no_blocking_closure_hands_an_open_handle_back() {
+            let code = code_only(include_str!("sqlite.rs"));
+            assert!(
+                handle_openers(&code)
+                    .iter()
+                    .any(|opener| opener == "open_runtime_connection"),
+                "the store's openers are found"
+            );
+            assert!(
+                calls(&code, "spawn_blocking_holding_claim").count() > 50,
+                "the store's blocking closures are found"
+            );
+            let findings = answered_handles(&code);
+            assert!(findings.is_empty(), "{}", findings.join("\n"));
+
+            // The check itself: a borrowed handle passes; an answered one, one
+            // passed on by value and an opener's answer returned unbound are
+            // each found.
+            let opener = "fn open_runtime_connection(path: &Path) \
+                          -> Result<RuntimeConn, RuntimeStoreError> { open(path) }\n";
+            for (closure, found) in [
+                ("let conn = open_runtime_connection(&path)?; read(&conn)", 0),
+                (
+                    "let mut conn = open_runtime_connection(&path)?; \
+                     let tx = conn.transaction()?; write(&mut conn, &tx)",
+                    0,
+                ),
+                (
+                    "let conn = match kind { A => { open_runtime_connection(&path)? } }; \
+                     read(&conn)",
+                    0,
+                ),
+                ("let conn = open_runtime_connection(&path)?; Ok(conn)", 1),
+                (
+                    "let conn = open_runtime_connection(&path)?; keep(conn, 1)",
+                    1,
+                ),
+                ("open_runtime_connection(&path)", 1),
+            ] {
+                let source = format!(
+                    "{opener}fn operation() {{ \
+                     spawn_blocking_holding_claim(move || {{ {closure} }}) }}\n"
+                );
+                assert_eq!(
+                    answered_handles(&code_only(&source)).len(),
+                    found,
+                    "{closure}"
+                );
+            }
+        }
+
         #[test]
         fn the_bounded_fence_wait_is_called_only_on_blocking_threads() {
             let code = code_only(include_str!("sqlite.rs"));

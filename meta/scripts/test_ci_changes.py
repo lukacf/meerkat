@@ -1158,11 +1158,14 @@ class MonorepoTests(unittest.TestCase):
             # The root files every Rust job runs, marked.
             ("scripts/repo-cargo", "//scripts/repo-cargo"),
             (".github/actions/setup-sccache-ci/action.yml", "//.github/actions/setup-sccache-ci/action.yml"),
+            # The release candidate declaration, marked like them.
+            ("ci/release-candidate", "//ci/release-candidate"),
             # Nothing else: Core, Connect, the root CI, its scripts and docs.
             ("crates/meerkat-core/src/lib.rs", None),
             ("connect/crates/meerkat-connect/src/main.rs", None),
             (".github/workflows/ci.yml", None),
             ("scripts/ci-cargo-lanes.mjs", None),
+            ("ci/products.json", None),
             ("docs/index.mdx", None),
             ("Makefile", None),
             ("metadata/notes.md", None),
@@ -1228,6 +1231,16 @@ class MonorepoTests(unittest.TestCase):
                      ".github/actions/setup-rust-ci/action.yml"):
             with self.subTest(path=path):
                 self.assertEqual(self.classify("pull_request", path), every)
+        # A change that declares its head a release candidate reaches Meta
+        # with every lane, on the pull request and on the push, whatever else
+        # it changes: the Meta release requires meta-checks at that commit.
+        candidate = ci_changes.MONOREPO_CANDIDATE_FILE
+        self.assertTrue((MONOREPO / candidate).is_file(), f"{candidate} names nothing at the monorepo's root")
+        self.assertFalse((ROOT / candidate).exists(), f"meta/{candidate} would share the root's name")
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event, path=candidate):
+                self.assertEqual(self.classify(event, candidate), every)
+                self.assertEqual(self.classify(event, candidate, ".github/workflows/ci.yml"), every)
         # A push that reaches Meta, a dispatch and an empty diff run every lane.
         self.assertEqual(self.classify("push", "meta/docs/guide.mdx"), every)
         self.assertEqual(self.classify("workflow_dispatch", "crates/meerkat-core/src/lib.rs"), every)

@@ -84,6 +84,9 @@ pub(crate) const HOSTED_MOBS_DIR: &str = "hosted-mobs.d";
 /// The name is one path segment that holds no separator and no `.`, and no
 /// capital letter: two ids have two names on a file system that ignores
 /// letter case too, and each name spells back exactly one id.
+///
+/// Every store a hosted mob has for itself is kept under this one name
+/// (the mob's own blob store beside the launch's is found by it too).
 pub(crate) fn hosted_mob_segment(mob_id: &str) -> Option<String> {
     if mob_id.is_empty() {
         return None;

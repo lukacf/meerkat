@@ -911,7 +911,8 @@ pub fn spawn_comms_drain(
                         // wait for.
                         let peer_input_end = (is_inbound_peer_request
                             || candidate_class == PeerInputClass::ActionableMessage)
-                            .then_some(PeerInputEnd {
+                            .then(|| PeerInputEnd {
+                                session_id: session_id.clone(),
                                 settles_message_from: recorded_message_sender,
                             });
                         let (admission, uncommitted) = match accept_routed_peer_ingress(
@@ -20171,8 +20172,11 @@ mod tests {
 
 /// What the drain owes the peer that sent an accepted request or plain
 /// message when that input ends.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PeerInputEnd {
+    /// The session the input was accepted for: an answer its observer sends
+    /// is counted for that session while it is with its transport.
+    session_id: SessionId,
     /// This delivery recorded the message's sender with the machine. When
     /// nothing was admitted with a completion to wait for, no input can end
     /// and the drain ends that record itself. The record of an admitted
@@ -20196,15 +20200,26 @@ struct PeerInputEnd {
 /// to its lane, or when a store fence gap suspended its run, and then the
 /// input has not ended, nothing is owed yet and the peer's record must
 /// stand for the input's real end.
+///
+/// The send is counted for `session_id` from before its claim until it
+/// returns, as the sends of an end's pass are: a caller that is about to
+/// take the wire to the session's peers away and waits for the session's
+/// sends in flight
+/// ([`MeerkatMachine::wait_owed_peer_end_answer_sends`]) waits for this
+/// one too.
 async fn answer_owed_peer_input_end(
     comms_runtime: &Arc<dyn CommsRuntime>,
     interaction_id: meerkat_core::interaction::InteractionId,
+    session_id: &SessionId,
 ) -> bool {
     let Some(handle) = comms_runtime.peer_interaction_handle() else {
         return false;
     };
     let corr_id = meerkat_core::PeerCorrelationId::from_uuid(interaction_id.0);
+    #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
+    crate::handles::end_answer_claim_hold::before_the_observer_looks(corr_id);
     if let Some(owed) = handle.end_answer_owed(corr_id) {
+        let _in_flight = crate::meerkat_machine::OwedAnswerSendInFlight::begin(session_id);
         match comms_runtime
             .send_peer_input_end_answer(interaction_id)
             .await
@@ -20235,7 +20250,7 @@ async fn settle_peer_input_end(
     interaction_id: meerkat_core::interaction::InteractionId,
     end: PeerInputEnd,
 ) {
-    if answer_owed_peer_input_end(comms_runtime, interaction_id).await {
+    if answer_owed_peer_input_end(comms_runtime, interaction_id, &end.session_id).await {
         return;
     }
     let Some(handle) = comms_runtime.peer_interaction_handle() else {
@@ -20410,7 +20425,7 @@ fn spawn_completion_bridge(
         // here, as it does where the drain starts no bridge.
         if let (Some(end), Some(runtime)) = (peer_input_end, runtime.as_ref()) {
             if had_completion {
-                answer_owed_peer_input_end(runtime, interaction_id).await;
+                answer_owed_peer_input_end(runtime, interaction_id, &end.session_id).await;
             } else {
                 settle_peer_input_end(runtime, interaction_id, end).await;
             }

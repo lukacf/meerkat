@@ -597,21 +597,32 @@ pub mod end_answer_claim_hold {
         release: mpsc::Receiver<()>,
     }
 
-    fn holds() -> &'static Mutex<HashMap<PeerCorrelationId, Armed>> {
-        static HOLDS: OnceLock<Mutex<HashMap<PeerCorrelationId, Armed>>> = OnceLock::new();
+    type Holds = Mutex<HashMap<PeerCorrelationId, Armed>>;
+
+    fn holds() -> &'static Holds {
+        static HOLDS: OnceLock<Holds> = OnceLock::new();
         HOLDS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    /// The hold of one answer's claim, armed by [`hold`].
+    /// The holds of an observer before its look ([`hold_the_observer`]).
+    fn observer_holds() -> &'static Holds {
+        static HOLDS: OnceLock<Holds> = OnceLock::new();
+        HOLDS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// The hold of one answer's claim, armed by [`hold`], or of one answer's
+    /// observer before its look, armed by [`hold_the_observer`].
     #[derive(Debug)]
     pub struct HeldEndAnswerClaim {
         corr_id: PeerCorrelationId,
         reached: Arc<crate::tokio::sync::Semaphore>,
         release: mpsc::Sender<()>,
+        armed_in: fn() -> &'static Holds,
     }
 
     impl HeldEndAnswerClaim {
-        /// Wait until the answer was claimed. The claimer is then held.
+        /// Wait until the held point was reached. The task that reached it
+        /// is then held.
         pub async fn reached(&self) {
             if let Ok(permit) = self.reached.acquire().await {
                 // Left in place: `was_reached` reads it.
@@ -619,17 +630,17 @@ pub mod end_answer_claim_hold {
             }
         }
 
-        /// Whether the answer was claimed.
+        /// Whether the held point was reached.
         #[must_use]
         pub fn was_reached(&self) -> bool {
             self.reached.available_permits() > 0
         }
 
-        /// Let the claimer go on to its send. A hold that was never reached
-        /// is disarmed.
+        /// Let the held task go on. A hold that was never reached is
+        /// disarmed.
         pub fn release(&self) {
             let _ = self.release.send(());
-            holds()
+            (self.armed_in)()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&self.corr_id);
@@ -645,9 +656,23 @@ pub mod end_answer_claim_hold {
     /// Arm a hold of the claim of the answer owed under `corr_id`.
     #[must_use]
     pub fn hold(corr_id: PeerCorrelationId) -> HeldEndAnswerClaim {
+        arm(corr_id, holds)
+    }
+
+    /// Arm a hold of the observer of the end of the input under `corr_id`,
+    /// taken before the observer looks for an answer to send: the observer
+    /// reports that it got there and is kept until it is released, so a row
+    /// can let a retirement pass while an answer is owed and the observer
+    /// has not claimed it.
+    #[must_use]
+    pub fn hold_the_observer(corr_id: PeerCorrelationId) -> HeldEndAnswerClaim {
+        arm(corr_id, observer_holds)
+    }
+
+    fn arm(corr_id: PeerCorrelationId, armed_in: fn() -> &'static Holds) -> HeldEndAnswerClaim {
         let reached = Arc::new(crate::tokio::sync::Semaphore::new(0));
         let (release, released) = mpsc::channel();
-        holds()
+        armed_in()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
@@ -661,12 +686,23 @@ pub mod end_answer_claim_hold {
             corr_id,
             reached,
             release,
+            armed_in,
         }
     }
 
     /// Taken by the handle right after it applied the claim of `corr_id`.
     pub(super) fn after_claim(corr_id: PeerCorrelationId) {
-        let armed = holds()
+        hold_here(holds, corr_id);
+    }
+
+    /// Taken by the observer of an input's end before it looks whether an
+    /// answer is owed under `corr_id`.
+    pub(crate) fn before_the_observer_looks(corr_id: PeerCorrelationId) {
+        hold_here(observer_holds, corr_id);
+    }
+
+    fn hold_here(armed_in: fn() -> &'static Holds, corr_id: PeerCorrelationId) {
+        let armed = armed_in()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&corr_id);

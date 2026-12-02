@@ -1462,9 +1462,9 @@ pub use comms_drain::{
 };
 pub(crate) use comms_drain::{
     CommsDrainSlot, GeneratedSupervisorBinding, GeneratedSupervisorRotationReceipt,
-    GeneratedSupervisorRotationSubmit, OwedPeerEndAnswerPass, SupervisorAuthorizeAdmission,
-    SupervisorBindAdmission, SupervisorBridgeCommandAdmission, SupervisorRotationObservation,
-    SupervisorRotationSubmission, SupervisorRotationTaskSlot,
+    GeneratedSupervisorRotationSubmit, OwedAnswerSendInFlight, OwedPeerEndAnswerPass,
+    SupervisorAuthorizeAdmission, SupervisorBindAdmission, SupervisorBridgeCommandAdmission,
+    SupervisorRotationObservation, SupervisorRotationSubmission, SupervisorRotationTaskSlot,
 };
 pub(crate) use dsl_effects::{DslTransitionEffects, apply_dsl_transition_on_authority};
 pub(crate) use visibility::MachineToolVisibilityOwner;

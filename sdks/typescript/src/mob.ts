@@ -23,6 +23,7 @@ import type {
 import type {
   BridgeLiveControlOutcome,
   BridgeLiveControlVerb,
+  JobsGetResult,
   LiveCloseResult,
   LiveOpenResult,
   LiveStatusResult,
@@ -444,6 +445,19 @@ export class Mob {
     opts?: { fromIndex?: number; limit?: number },
   ): Promise<MobMemberHistoryResult> {
     return this.client.mobMemberHistory(this.mobId, agentIdentity, opts);
+  }
+
+  /**
+   * Read one durable job of a member by member (`mob/member_job`).
+   *
+   * `memberRef` is the opaque handle returned by spawn and member-list
+   * responses; the server resolves the mob from it. The call reads a
+   * member's background shell job, also after the member is retired. Every
+   * miss rejects with the same error `jobsGet` rejects with for an unknown
+   * job id.
+   */
+  async memberJob(memberRef: MobMemberRef, jobId: string): Promise<JobsGetResult> {
+    return this.client.mobMemberJob(memberRef, jobId);
   }
 
   /** List tracked member hosts with bind phase and capabilities. */

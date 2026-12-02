@@ -4581,6 +4581,23 @@ only the controlling host knows."""
 
 
 @dataclass
+class MobMemberJobParams:
+    """Request payload for `mob/member_job`: one durable job of one mob member,
+read by member.
+
+`member_ref` is the opaque [`WireMemberRef`] of the member (its mob and
+its identity) and `job_id` the job's id, as a retirement names it or a
+job read returned it. The answer is the result of `jobs/get`. A job is
+answered only when the mob's own records hold its origin session as a
+session of that member; every other case (an unknown job, a job of
+another member or another mob, a member or a mob that does not exist, a
+caller the mob does not let read the member's history) is answered
+exactly as `jobs/get` answers an unknown job id."""
+    job_id: str
+    member_ref: WireMemberRef
+
+
+@dataclass
 class WireMemberHistoryPageBody:
     """Shared transcript page body used by both the bridge
 `MemberHistoryPage` reply and the console `mob/member_history` result —

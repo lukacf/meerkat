@@ -246,6 +246,7 @@ MOB_RPC_CONTRACT_TYPES = [
     # Phase 7 (DEC-P7A-1/W-A8): the multi-host console verb contracts.
     "MobMemberHistoryParams",
     "MobMemberHistoryResult",
+    "MobMemberJobParams",
     "WireMemberHistoryPageBody",
     "MobHostsResult",
     "MobHostStatus",

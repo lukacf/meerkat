@@ -796,6 +796,7 @@ RequestCancelForArchivedOriginQueued ==
 
 RequestCancelForArchivedOriginRetryScheduled ==
     /\ phase = "RetryScheduled"
+    /\ (cancel_requested = FALSE)
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
     /\ cancel_requested' = TRUE
@@ -808,6 +809,7 @@ RequestCancelForArchivedOriginRetryScheduled ==
 
 RequestCancelForArchivedOriginLossObserved ==
     /\ phase = "LossObserved"
+    /\ (cancel_requested = FALSE)
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
     /\ cancel_requested' = TRUE
@@ -816,6 +818,28 @@ RequestCancelForArchivedOriginLossObserved ==
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
     /\ cancel_cause' = Some("OriginSessionArchived")
     /\ UnchangedFrame_a940aff5dcec48a2
+
+
+RequestCancelForArchivedOriginAlreadyRequestedRetryScheduled ==
+    /\ phase = "RetryScheduled"
+    /\ cancel_requested
+    /\ phase' = "Cancelled"
+    /\ model_step_count' = model_step_count + 1
+    /\ delivery_sequence' = (delivery_sequence) + 1
+    /\ terminal_kind' = Some("Cancelled")
+    /\ terminal_delivery_sequence' = (delivery_sequence + 1)
+    /\ UnchangedFrame_302511d401aa1de7
+
+
+RequestCancelForArchivedOriginAlreadyRequestedLossObserved ==
+    /\ phase = "LossObserved"
+    /\ cancel_requested
+    /\ phase' = "Cancelled"
+    /\ model_step_count' = model_step_count + 1
+    /\ delivery_sequence' = (delivery_sequence) + 1
+    /\ terminal_kind' = Some("Cancelled")
+    /\ terminal_delivery_sequence' = (delivery_sequence + 1)
+    /\ UnchangedFrame_302511d401aa1de7
 
 
 Next ==
@@ -894,6 +918,8 @@ Next ==
     \/ RequestCancelForArchivedOriginQueued
     \/ RequestCancelForArchivedOriginRetryScheduled
     \/ RequestCancelForArchivedOriginLossObserved
+    \/ RequestCancelForArchivedOriginAlreadyRequestedRetryScheduled
+    \/ RequestCancelForArchivedOriginAlreadyRequestedLossObserved
     \/ TerminalStutter
 
 fence_tracks_claim_count == (current_fence = attempt_count)

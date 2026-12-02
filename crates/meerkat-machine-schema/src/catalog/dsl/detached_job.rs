@@ -1632,10 +1632,11 @@ machine! {
         }
 
         // `RequestCancelForArchivedOrigin` is `RequestCancel` with a cause:
-        // one arm per `RequestCancel` arm, same guards, same phases, same
-        // effects. The request that sets `cancel_requested` also records
-        // the cause; a job whose cancel was already requested keeps the
-        // cause (or the absence of one) that first request left.
+        // the same guards, phases and effects as the `RequestCancel` arms.
+        // The request that sets `cancel_requested` also records the cause;
+        // a job whose cancel was already requested keeps the cause (or the
+        // absence of one) that first request left, which is why the arms
+        // for a retry-scheduled and a loss-observed job are split by it.
         transition RequestCancelForArchivedOriginRunning {
             on input RequestCancelForArchivedOrigin
             guard {
@@ -1721,6 +1722,7 @@ machine! {
             on input RequestCancelForArchivedOrigin
             guard {
                 self.lifecycle_phase == Phase::RetryScheduled
+                && self.cancel_requested == false
             }
             update {
                 self.cancel_requested = true;
@@ -1741,10 +1743,51 @@ machine! {
             on input RequestCancelForArchivedOrigin
             guard {
                 self.lifecycle_phase == Phase::LossObserved
+                && self.cancel_requested == false
             }
             update {
                 self.cancel_requested = true;
                 self.cancel_cause = Some(DetachedJobCancelCause::OriginSessionArchived);
+                self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
+                self.terminal_delivery_sequence = self.delivery_sequence + 1;
+                self.delivery_sequence += 1;
+            }
+            to Cancelled
+            emit TerminalCommitted {
+                job_id: self.job_id,
+                terminal_kind: DetachedJobTerminalKind::Cancelled,
+                delivery_sequence: self.terminal_delivery_sequence
+            }
+        }
+
+        // A job whose cancel was requested before its worker was lost is
+        // ended the same way, and keeps what that earlier request recorded.
+        transition RequestCancelForArchivedOriginAlreadyRequestedRetryScheduled {
+            on input RequestCancelForArchivedOrigin
+            guard {
+                self.lifecycle_phase == Phase::RetryScheduled
+                && self.cancel_requested
+            }
+            update {
+                self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
+                self.terminal_delivery_sequence = self.delivery_sequence + 1;
+                self.delivery_sequence += 1;
+            }
+            to Cancelled
+            emit TerminalCommitted {
+                job_id: self.job_id,
+                terminal_kind: DetachedJobTerminalKind::Cancelled,
+                delivery_sequence: self.terminal_delivery_sequence
+            }
+        }
+
+        transition RequestCancelForArchivedOriginAlreadyRequestedLossObserved {
+            on input RequestCancelForArchivedOrigin
+            guard {
+                self.lifecycle_phase == Phase::LossObserved
+                && self.cancel_requested
+            }
+            update {
                 self.terminal_kind = Some(DetachedJobTerminalKind::Cancelled);
                 self.terminal_delivery_sequence = self.delivery_sequence + 1;
                 self.delivery_sequence += 1;

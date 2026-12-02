@@ -1837,6 +1837,7 @@ job_RequestCancelForArchivedOriginRetryScheduled ==
        /\ packet.variant = "RequestCancelForArchivedOrigin"
        /\ ~HigherPriorityReady("job_authority")
        /\ job_phase = "RetryScheduled"
+       /\ (job_cancel_requested = FALSE)
        /\ job_phase' = "Cancelled"
        /\ job_cancel_requested' = TRUE
        /\ job_delivery_sequence' = (job_delivery_sequence) + 1
@@ -1859,6 +1860,7 @@ job_RequestCancelForArchivedOriginLossObserved ==
        /\ packet.variant = "RequestCancelForArchivedOrigin"
        /\ ~HigherPriorityReady("job_authority")
        /\ job_phase = "LossObserved"
+       /\ (job_cancel_requested = FALSE)
        /\ job_phase' = "Cancelled"
        /\ job_cancel_requested' = TRUE
        /\ job_delivery_sequence' = (job_delivery_sequence) + 1
@@ -1872,6 +1874,48 @@ job_RequestCancelForArchivedOriginLossObserved ==
        /\ delivered_routes' = delivered_routes
        /\ emitted_effects' = emitted_effects \cup { [machine |-> "job", variant |-> "TerminalCommitted", payload |-> [delivery_sequence |-> (job_delivery_sequence + 1), job_id |-> job_job_id, terminal_kind |-> "Cancelled"], effect_id |-> (model_step_count + 1), source_transition |-> "RequestCancelForArchivedOriginLossObserved"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "job", transition |-> "RequestCancelForArchivedOriginLossObserved", actor |-> "job_authority", step |-> (model_step_count + 1), from_phase |-> job_phase, to_phase |-> "Cancelled"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+job_RequestCancelForArchivedOriginAlreadyRequestedRetryScheduled ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "job"
+       /\ packet.variant = "RequestCancelForArchivedOrigin"
+       /\ ~HigherPriorityReady("job_authority")
+       /\ job_phase = "RetryScheduled"
+       /\ job_cancel_requested
+       /\ job_phase' = "Cancelled"
+       /\ job_delivery_sequence' = (job_delivery_sequence) + 1
+       /\ job_terminal_kind' = Some("Cancelled")
+       /\ job_terminal_delivery_sequence' = (job_delivery_sequence + 1)
+       /\ UnchangedFrame_68ab02d600aaf724
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = AppendIfMissing(pending_routes, [route |-> "job_terminal_enters_runtime_inbox", source_machine |-> "job", effect |-> "TerminalCommitted", target_machine |-> "runtime_delivery", target_input |-> "CommitDelivery", payload |-> [delivery_id |-> "terminal", source_sequence |-> (job_delivery_sequence + 1)], actor |-> "runtime_delivery_authority", effect_id |-> (model_step_count + 1), source_transition |-> "RequestCancelForArchivedOriginAlreadyRequestedRetryScheduled"])
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "job", variant |-> "TerminalCommitted", payload |-> [delivery_sequence |-> (job_delivery_sequence + 1), job_id |-> job_job_id, terminal_kind |-> "Cancelled"], effect_id |-> (model_step_count + 1), source_transition |-> "RequestCancelForArchivedOriginAlreadyRequestedRetryScheduled"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "job", transition |-> "RequestCancelForArchivedOriginAlreadyRequestedRetryScheduled", actor |-> "job_authority", step |-> (model_step_count + 1), from_phase |-> job_phase, to_phase |-> "Cancelled"]}
+       /\ model_step_count' = model_step_count + 1
+
+
+job_RequestCancelForArchivedOriginAlreadyRequestedLossObserved ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "job"
+       /\ packet.variant = "RequestCancelForArchivedOrigin"
+       /\ ~HigherPriorityReady("job_authority")
+       /\ job_phase = "LossObserved"
+       /\ job_cancel_requested
+       /\ job_phase' = "Cancelled"
+       /\ job_delivery_sequence' = (job_delivery_sequence) + 1
+       /\ job_terminal_kind' = Some("Cancelled")
+       /\ job_terminal_delivery_sequence' = (job_delivery_sequence + 1)
+       /\ UnchangedFrame_68ab02d600aaf724
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = AppendIfMissing(pending_routes, [route |-> "job_terminal_enters_runtime_inbox", source_machine |-> "job", effect |-> "TerminalCommitted", target_machine |-> "runtime_delivery", target_input |-> "CommitDelivery", payload |-> [delivery_id |-> "terminal", source_sequence |-> (job_delivery_sequence + 1)], actor |-> "runtime_delivery_authority", effect_id |-> (model_step_count + 1), source_transition |-> "RequestCancelForArchivedOriginAlreadyRequestedLossObserved"])
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "job", variant |-> "TerminalCommitted", payload |-> [delivery_sequence |-> (job_delivery_sequence + 1), job_id |-> job_job_id, terminal_kind |-> "Cancelled"], effect_id |-> (model_step_count + 1), source_transition |-> "RequestCancelForArchivedOriginAlreadyRequestedLossObserved"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "job", transition |-> "RequestCancelForArchivedOriginAlreadyRequestedLossObserved", actor |-> "job_authority", step |-> (model_step_count + 1), from_phase |-> job_phase, to_phase |-> "Cancelled"]}
        /\ model_step_count' = model_step_count + 1
 
 
@@ -2481,8 +2525,10 @@ EntryPacketAdmissible_job(packet) ==
     \/ /\ (packet.variant = "RequestCancelForArchivedOrigin") /\ (job_phase = "WaitingExternal") /\ (job_cancel_requested)
     \/ /\ (packet.variant = "RequestCancelForArchivedOrigin") /\ (job_phase = "Cancelled")
     \/ /\ (packet.variant = "RequestCancelForArchivedOrigin") /\ (job_phase = "Queued")
-    \/ /\ (packet.variant = "RequestCancelForArchivedOrigin") /\ (job_phase = "RetryScheduled")
-    \/ /\ (packet.variant = "RequestCancelForArchivedOrigin") /\ (job_phase = "LossObserved")
+    \/ /\ (packet.variant = "RequestCancelForArchivedOrigin") /\ (job_phase = "RetryScheduled") /\ ((job_cancel_requested = FALSE))
+    \/ /\ (packet.variant = "RequestCancelForArchivedOrigin") /\ (job_phase = "LossObserved") /\ ((job_cancel_requested = FALSE))
+    \/ /\ (packet.variant = "RequestCancelForArchivedOrigin") /\ (job_phase = "RetryScheduled") /\ (job_cancel_requested)
+    \/ /\ (packet.variant = "RequestCancelForArchivedOrigin") /\ (job_phase = "LossObserved") /\ (job_cancel_requested)
 
 runtime_delivery__entry_packet__runtime_delivery_recipient_outcomes_after_set(current, recipient, outcome) ==
     MapSet(current, recipient, outcome)
@@ -3015,6 +3061,8 @@ CoreNext ==
     \/ job_RequestCancelForArchivedOriginQueued
     \/ job_RequestCancelForArchivedOriginRetryScheduled
     \/ job_RequestCancelForArchivedOriginLossObserved
+    \/ job_RequestCancelForArchivedOriginAlreadyRequestedRetryScheduled
+    \/ job_RequestCancelForArchivedOriginAlreadyRequestedLossObserved
     \/ \E arg_delivery_id \in StringValues : \E arg_source_sequence \in 0..2 : runtime_delivery_CommitNewDelivery(arg_delivery_id, arg_source_sequence)
     \/ \E arg_delivery_id \in StringValues : \E arg_source_sequence \in 0..2 : runtime_delivery_ReuseCommittedDelivery(arg_delivery_id, arg_source_sequence)
     \/ \E arg_delivery_id \in StringValues : \E arg_source_sequence \in 0..2 : runtime_delivery_RejectSourceSequenceConflict(arg_delivery_id, arg_source_sequence)

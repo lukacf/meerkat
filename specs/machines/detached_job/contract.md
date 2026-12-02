@@ -663,12 +663,32 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 ### `RequestCancelForArchivedOriginRetryScheduled`
 - From: `RetryScheduled`
 - On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
 - Emits: `TerminalCommitted`
 - To: `Cancelled`
 
 ### `RequestCancelForArchivedOriginLossObserved`
 - From: `LossObserved`
 - On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `TerminalCommitted`
+- To: `Cancelled`
+
+### `RequestCancelForArchivedOriginAlreadyRequestedRetryScheduled`
+- From: `RetryScheduled`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
+- Emits: `TerminalCommitted`
+- To: `Cancelled`
+
+### `RequestCancelForArchivedOriginAlreadyRequestedLossObserved`
+- From: `LossObserved`
+- On: `RequestCancelForArchivedOrigin`()
+- Guards:
+  - ``
 - Emits: `TerminalCommitted`
 - To: `Cancelled`
 

@@ -240,6 +240,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RequestCancelForArchivedOriginLossObserved`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginAlreadyRequestedRetryScheduled`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RequestCancelForArchivedOriginAlreadyRequestedLossObserved`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Effects
 - `JobSubmitted`

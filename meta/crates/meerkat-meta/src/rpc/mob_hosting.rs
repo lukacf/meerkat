@@ -162,14 +162,14 @@ pub(crate) enum StandingReader {
 /// holds, whatever its members are doing and whatever they own, and it
 /// names none of them.
 fn standing_withheld(mob_id: &MobId) -> meerkat_contracts::MobStandingResult {
-    meerkat_contracts::MobStandingResult {
-        mob_id: mob_id.to_string(),
-        standing: meerkat_contracts::WireMobStanding::Unknown,
-        reason: None,
-        causes: vec![meerkat_contracts::WireMobUnknownCause::MembersNotVisible],
-        counts: None,
-        composed: None,
-    }
+    meerkat_contracts::MobStandingResult::new(
+        mob_id.to_string(),
+        meerkat_contracts::WireMobStanding::Unknown,
+        None,
+        vec![meerkat_contracts::WireMobUnknownCause::MembersNotVisible],
+        None,
+        None,
+    )
 }
 
 /// The word of the mob set's records for a mob that has no actor to ask,
@@ -194,14 +194,14 @@ fn word_of_the_records(
         | Read::Changed
         | Read::SetIncomplete => {
             let rendered = meerkat_mob_mcp::MobStandingView::of(observed);
-            Some(meerkat_contracts::MobStandingResult {
-                mob_id: mob_id.to_string(),
-                standing: rendered.standing,
-                reason: rendered.reason,
-                causes: rendered.causes,
-                counts: rendered.counts,
-                composed: rendered.composed,
-            })
+            Some(meerkat_contracts::MobStandingResult::new(
+                mob_id.to_string(),
+                rendered.standing,
+                rendered.reason,
+                rendered.causes,
+                rendered.counts,
+                rendered.composed,
+            ))
         }
         // An actor's observation, a destroyed or absent mob, and whatever
         // a later build of the set adds: no word of the records.

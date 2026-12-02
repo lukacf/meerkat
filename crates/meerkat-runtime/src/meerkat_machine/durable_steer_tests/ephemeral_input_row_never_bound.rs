@@ -81,7 +81,7 @@ fn ephemeral_response_progress() -> Input {
 type Seed = (InputLifecycleState, Option<RunId>);
 
 /// The row the store holds for `input_id`.
-async fn stored_row(
+pub(super) async fn stored_row(
     store: &Arc<dyn crate::store::RuntimeStore>,
     session_id: &SessionId,
     input_id: &InputId,
@@ -95,7 +95,7 @@ async fn stored_row(
 /// The run each stored input is bound to as a 0.9.19 host's recovery counts
 /// it: every stored row in Staged, Applied or AppliedPendingConsumption
 /// with a last run, whatever its durability.
-async fn bound_as_a_0_9_19_host_counts(
+pub(super) async fn bound_as_a_0_9_19_host_counts(
     store: &Arc<dyn crate::store::RuntimeStore>,
     session_id: &SessionId,
 ) -> Vec<(InputId, RunId)> {
@@ -176,7 +176,7 @@ async fn stored_end(
 }
 
 /// The run the scripted runner is inside.
-fn active_run(rig: &DurableSteerRig) -> RunId {
+pub(super) fn active_run(rig: &DurableSteerRig) -> RunId {
     rig.script
         .active_run
         .lock()

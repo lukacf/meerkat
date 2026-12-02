@@ -4582,6 +4582,29 @@ export function workGraphEvidenceInputToDict(
 
 // -- WorkGraphItem -----------------------------------------------------------
 
+/**
+ * Stands beside the item a WorkGraph write returns when the write committed
+ * and the item's targets could not be read after it. The item then names no
+ * `finishBy`, and that does not say the item has none: read the item with
+ * `workgraphGet`, and do not repeat the write. `cause` is one word
+ * (`read_failed_after_write`); the presence of this value is the fact, and a
+ * `cause` you do not know is read past.
+ */
+export interface WorkGraphTargetsNotRead {
+  readonly cause: string;
+}
+
+/** The `targets_not_read` member of a write's answer, when it is there. */
+export function parseWorkGraphTargetsNotRead(
+  raw: unknown,
+): WorkGraphTargetsNotRead | undefined {
+  const member = asRecord(raw).targets_not_read;
+  if (member === null || typeof member !== "object" || Array.isArray(member)) {
+    return undefined;
+  }
+  return { cause: String(asRecord(member).cause ?? "") };
+}
+
 export interface WorkGraphItem {
   readonly id: string;
   readonly realmId: string;
@@ -4608,6 +4631,22 @@ export interface WorkGraphItem {
   readonly terminalAt: string | null;
   readonly externalRefs: readonly WorkGraphExternalRef[];
   readonly evidenceRefs: readonly WorkGraphEvidenceRef[];
+  /**
+   * Not a member of the item: set only on the item a write returns (claim,
+   * release, close, block, add evidence, policy escalation), when that write
+   * committed and the item's targets could not be read after it.
+   */
+  readonly targetsNotRead?: WorkGraphTargetsNotRead;
+}
+
+/**
+ * The item of a write's answer `{ item, targets_not_read? }`, with
+ * `targetsNotRead` carried onto it when the answer has it.
+ */
+export function parseWrittenWorkGraphItem(raw: unknown): WorkGraphItem {
+  const item = parseWorkGraphItem(asRecord(raw).item);
+  const targetsNotRead = parseWorkGraphTargetsNotRead(raw);
+  return targetsNotRead === undefined ? item : { ...item, targetsNotRead };
 }
 
 export function parseWorkGraphItem(raw: unknown): WorkGraphItem {
@@ -4760,14 +4799,23 @@ export function parseWorkGraphItemsResult(raw: unknown): WorkGraphItemsResult {
 export interface WorkGraphGoalResult {
   readonly item: WorkGraphItem;
   readonly attention: WorkGraphAttentionBinding;
+  /**
+   * Set when the goal's write committed and its item's targets could not be
+   * read after it (a confirmation, a close request): the item and the
+   * binding are whole, the item names no `finishBy`, and the goal is read
+   * again for it.
+   */
+  readonly targetsNotRead?: WorkGraphTargetsNotRead;
 }
 
 export function parseWorkGraphGoalResult(raw: unknown): WorkGraphGoalResult {
   const d = asRecord(raw);
-  return {
+  const targetsNotRead = parseWorkGraphTargetsNotRead(raw);
+  const result = {
     item: parseWorkGraphItem(d.item),
     attention: parseWorkGraphAttentionBinding(d.attention),
   };
+  return targetsNotRead === undefined ? result : { ...result, targetsNotRead };
 }
 
 export interface WorkGraphAttentionReassignResult {

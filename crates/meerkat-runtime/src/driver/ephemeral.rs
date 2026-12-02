@@ -6726,6 +6726,7 @@ impl EphemeralRuntimeDriver {
             active_turn_boundary_available,
             without_wake,
         )
+        .for_starter_job_end(input.is_starter_job_end())
         .with_authority_binding(crate::input_authority::generated_binding(input)?);
         let effects = self.dsl_preview(
             Self::resolve_admission_plan_input(&authority),
@@ -6739,6 +6740,65 @@ impl EphemeralRuntimeDriver {
         input: &Input,
     ) -> Result<ResolvedAdmission, RuntimeDriverError> {
         self.resolve_admission_with_wake_policy(input, false, false)
+    }
+
+    /// Reserve a job-end turn that the retained-work carrier delivers
+    /// (`ReserveStarterJobEndedTurn`): the machine applies the job-end
+    /// continuation arm's bound and refuses while a run is in flight; the
+    /// caller, the feed wake, asks only after it found the driver quiescent
+    /// (in an earlier hold of the driver's lock). `Some`: the
+    /// turn's place is reserved and the end may be handed over; the value
+    /// is the reservation's serial, which its settle names (a reservation
+    /// left open by a wake that never settled stays counted and can no
+    /// longer be settled). `None`: the chain is at its bound and nothing is
+    /// handed over. An error: a turn is active (no arm answers); the caller
+    /// keeps the completion and asks again.
+    pub(crate) fn reserve_starter_job_ended_turn(
+        &mut self,
+    ) -> Result<Option<u64>, RuntimeDriverError> {
+        let effects = self.dsl_apply_effects(
+            mm_dsl::MeerkatMachineInput::ReserveStarterJobEndedTurn {
+                runtime_running: self.runtime_phase_snapshot() == RuntimeState::Running,
+            },
+            "ReserveStarterJobEndedTurn",
+        )?;
+        effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                mm_dsl::MeerkatMachineEffect::StarterJobEndedTurnReservation {
+                    reserved,
+                    reservation,
+                } => Some(reserved.then_some(reservation)),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                RuntimeDriverError::Internal(
+                    "ReserveStarterJobEndedTurn emitted no StarterJobEndedTurnReservation effect"
+                        .into(),
+                )
+            })
+    }
+
+    /// Settle the open reservation of a job-end turn
+    /// (`SettleStarterJobEndedTurnReservation`): `reservation` is the serial
+    /// its reserve answered, `committed` says whether the wake that
+    /// reserved it committed a new delivery. Committed, the place stays
+    /// counted; not committed, it is given back. With no reservation open,
+    /// or for another serial than the open one's, the machine refuses the
+    /// settle.
+    pub(crate) fn settle_starter_job_ended_turn_reservation(
+        &mut self,
+        reservation: u64,
+        committed: bool,
+    ) -> Result<(), RuntimeDriverError> {
+        self.dsl_apply_effects(
+            mm_dsl::MeerkatMachineInput::SettleStarterJobEndedTurnReservation {
+                reservation,
+                committed,
+            },
+            "SettleStarterJobEndedTurnReservation",
+        )
+        .map(drop)
     }
 
     pub(crate) fn resolve_admission_with_active_turn_boundary(
@@ -6986,10 +7046,22 @@ impl EphemeralRuntimeDriver {
             resolved.authority().active_turn_boundary_available(),
             resolved.authority().without_wake(),
         )
+        .for_starter_job_end(input.is_starter_job_end())
         .with_authority_binding(crate::input_authority::generated_binding(&input)?);
         let effects = self.dsl_apply_effects(
             Self::resolve_admission_plan_input(&authority),
             "ResolveAdmissionPlan",
+        )?;
+        // Whether this admitted input lets the chain of job-end turns start
+        // again is the machine's rule: the driver hands it the input's kind
+        // and origin as the input carries them, for every admitted input.
+        self.dsl_apply(
+            mm_dsl::MeerkatMachineInput::ResetStarterContinuationChain {
+                input_id: Self::dsl_key(&input_id),
+                input_kind: mm_dsl::AdmissionInputKind::from(input.kind()),
+                input_origin: mm_dsl::AdmissionInputOriginKind::from(&input.header().source),
+            },
+            "ResetStarterContinuationChain",
         )?;
         self.bind_input_context_target(&input_id, &input)?;
         // The original destination witness, kept on the row for result
@@ -7227,6 +7299,7 @@ impl EphemeralRuntimeDriver {
             resolved.authority().active_turn_boundary_available(),
             resolved.authority().without_wake(),
         )
+        .for_starter_job_end(input.is_starter_job_end())
         .with_authority_binding(crate::input_authority::generated_binding(input)?);
         let effects = self.dsl_preview(
             Self::resolve_admission_plan_input(&authority),

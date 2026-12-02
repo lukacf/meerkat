@@ -6423,3 +6423,1184 @@ async fn a_spawn_rollback_driven_by_a_retire_sends_no_kickoff_notice_for_the_mem
     );
     fixture.finish().await;
 }
+
+/// A retire admitted while a release's close is in flight retires the
+/// member. The member's release is admitted and its close waits in the
+/// runtime store (the finalization of the registration's unregister is
+/// parked); the member is retired meanwhile; the store is opened and the
+/// release answers. The retire, or the retirement the mob then owns, must
+/// end `Retired`; no member may stand under the name; a second retire
+/// answers `Ok`.
+///
+/// The row opens the store once the retire is with the actor: its
+/// retirement started, or the actor parked it.
+///
+/// RED: a retirement that starts while MobMachine holds the member Live
+/// over a registration that is closing. It routes a runtime retire to a
+/// registration that is closed and ends stuck at `retire-runtime-route`,
+/// and a second retire answers the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_admitted_while_a_releases_close_is_in_flight_retires_the_member() {
+    let mut faults = None;
+    let fixture = WakeFixture::build_with_runtime_store(
+        "retire-in-release-close",
+        |_| {},
+        |_| {},
+        false,
+        None,
+        MobStorage::in_memory(),
+        |store| {
+            let wrapper =
+                crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore::wrapping(store);
+            faults = Some(Arc::clone(&wrapper));
+            wrapper
+        },
+    )
+    .await;
+    let faults = faults.expect("the fixture wraps its runtime store");
+    let member = fixture.spawn("released-then-retired").await;
+    let session = fixture.session(&member).await;
+
+    // The release is admitted; its close parks in the store.
+    faults.park_unregister_finalizations(&session);
+    let release = {
+        let handle = fixture.handle.clone();
+        let released = member.clone();
+        tokio::spawn(async move { handle.release_member(&released).await })
+    };
+    tokio::time::timeout(WAIT, async {
+        while faults.parked_unregister_finalization_arrivals(&session) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the release's close reaches the store");
+
+    let parked_before = parked_member_controls(&fixture, &member);
+    let retire = {
+        let handle = fixture.handle.clone();
+        let retired = member.clone();
+        tokio::spawn(async move { handle.retire(retired).await })
+    };
+    tokio::time::timeout(WAIT, async {
+        while fixture.residency(&member).is_some()
+            && parked_member_controls(&fixture, &member) == parked_before
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the retire reaches the actor: its retirement starts or it is parked");
+    assert!(
+        !release.is_finished(),
+        "the release's close is still parked when the retire is with the actor"
+    );
+
+    faults.release_unregister_finalizations();
+    let released = tokio::time::timeout(WAIT, release)
+        .await
+        .expect("the release answers once the store is opened")
+        .expect("the release task joins");
+    let retired = tokio::time::timeout(WAIT, retire)
+        .await
+        .expect("the retire answers")
+        .expect("the retire task joins");
+    let ended_retired = retire_ended_retired(&fixture, &member, &retired).await;
+    let second = tokio::time::timeout(WAIT, fixture.handle.retire(member.clone())).await;
+    let seated = fixture.handle.get_member(&member).await;
+    assert!(
+        released.is_ok()
+            && ended_retired
+            && matches!(second, Ok(Ok(())))
+            && matches!(seated, Ok(None)),
+        "a retire admitted while a release's close was in flight did not retire the member: the \
+         release answered {released:?}; the retire answered {retired:?}; a second retire \
+         answered {second:?}; the member after it: {seated:?}"
+    );
+    fixture.finish().await;
+}
+
+/// The actor's own count of the Retire, Respawn, Reload and Release controls
+/// of `member` it has parked, read from its probe and not through the actor.
+fn parked_member_controls(fixture: &WakeFixture, member: &AgentIdentity) -> u64 {
+    fixture
+        .handle
+        .lifecycle_observations
+        .parked_member_controls
+        .borrow()
+        .get(member)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Whether a retire that answered `retired` ended with the member retired:
+/// `Ok`, or still running at its caller's budget and then settled `Retired`
+/// by the mob, which owns it from there.
+async fn retire_ended_retired(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+    retired: &Result<(), MobError>,
+) -> bool {
+    match retired {
+        Ok(()) => true,
+        Err(
+            MobError::MemberRetirementInProgress { .. }
+            | MobError::MemberRetirementAdmissionPending { .. },
+        ) => {
+            let Some(mut settlement) = fixture.handle.retirement_settlement(member) else {
+                return false;
+            };
+            matches!(
+                tokio::time::timeout(WAIT, settlement.settled()).await,
+                Ok(Some(crate::runtime::RetirementSettlement::Retired))
+            )
+        }
+        Err(_) => false,
+    }
+}
+
+/// A member whose release answered and whose routed release never arrives.
+/// The runtime sends the release of a closed registration to the mob after
+/// the close's last step, as a command of its own, and that send can fail
+/// to come (the registration holds no route to the mob, the send fails, the
+/// registration is no longer the runtime's own when it would send). The
+/// rows below hold that command for good: the returned sender is never
+/// sent. The member's registration is closed; what MobMachine holds for the
+/// member is what the mob itself made of the release.
+async fn released_without_its_routed_release(
+    label: &str,
+    name: &str,
+) -> (
+    WakeFixture,
+    AgentIdentity,
+    crate::tokio::sync::watch::Sender<bool>,
+) {
+    let fixture = WakeFixture::new(label).await;
+    let member = fixture.spawn(name).await;
+    let routed_release =
+        crate::runtime::composition::release_signal_test_hold::hold(member.as_str());
+    tokio::time::timeout(WAIT, fixture.handle.release_member(&member))
+        .await
+        .expect("the release answers when its close ends")
+        .expect("release a quiescent member");
+    (fixture, member, routed_release)
+}
+
+/// A retire after a release whose routed release never arrives retires the
+/// member.
+///
+/// RED: leave the member Live in MobMachine until the routed release
+/// comes. The retirement routes a runtime retire to a registration that is
+/// closed and ends stuck at `retire-runtime-route`; or, where the member's
+/// controls wait for that release, the retire is never answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_after_a_release_whose_routed_release_never_arrives_retires_the_member() {
+    let (fixture, member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-retire", "unrouted-retired").await;
+    let retired = tokio::time::timeout(WAIT, fixture.handle.retire(member.clone())).await;
+    let ended_retired = match &retired {
+        Ok(answer) => retire_ended_retired(&fixture, &member, answer).await,
+        Err(_) => false,
+    };
+    let seated = fixture.handle.get_member(&member).await;
+    assert!(
+        ended_retired && matches!(seated, Ok(None)),
+        "a retire after a release whose routed release never arrived did not retire the member: \
+         the retire answered {retired:?}; the member after it: {seated:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A respawn after a release whose routed release never arrives seats the
+/// member's next incarnation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_respawn_after_a_release_whose_routed_release_never_arrives_seats_the_successor() {
+    let (fixture, member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-respawn", "unrouted-respawned").await;
+    let generation = fixture.entry(&member).await.generation;
+    let respawned = tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .respawn_member(member.clone(), crate::runtime::MemberRespawn::new()),
+    )
+    .await;
+    let seated = fixture.handle.get_member(&member).await;
+    assert!(
+        matches!(respawned, Ok(Ok(_)))
+            && matches!(&seated, Ok(Some(entry)) if entry.generation != generation),
+        "a respawn after a release whose routed release never arrived did not seat the \
+         successor: the respawn answered {respawned:?}; the member after it: {seated:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A registration reload after a release whose routed release never arrives
+/// is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_after_a_release_whose_routed_release_never_arrives_is_answered() {
+    let (fixture, member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-reload", "unrouted-reloaded").await;
+    let reloaded =
+        tokio::time::timeout(WAIT, fixture.handle.reload_member_registration(&member)).await;
+    assert!(
+        reloaded.is_ok(),
+        "a registration reload after a release whose routed release never arrived was not \
+         answered"
+    );
+    fixture.finish().await;
+}
+
+/// A second release after a release whose routed release never arrives is
+/// answered: nothing is left to release.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_after_a_release_whose_routed_release_never_arrives_is_answered() {
+    let (fixture, member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-release", "unrouted-released").await;
+    let released = tokio::time::timeout(WAIT, fixture.handle.release_member(&member)).await;
+    assert!(
+        matches!(released, Ok(Ok(()))),
+        "a second release after a release whose routed release never arrived answered \
+         {released:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A Complete after a release whose routed release never arrives completes
+/// the mob.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_complete_after_a_release_whose_routed_release_never_arrives_completes_the_mob() {
+    let (fixture, _member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-complete", "unrouted-completed")
+            .await;
+    let completed = tokio::time::timeout(WAIT, fixture.handle.complete()).await;
+    assert!(
+        matches!(completed, Ok(Ok(()))),
+        "a Complete after a release whose routed release never arrived answered {completed:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A Reset after a release whose routed release never arrives resets the
+/// mob: no member stands under the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_after_a_release_whose_routed_release_never_arrives_resets_the_mob() {
+    let (fixture, member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-reset", "unrouted-reset").await;
+    let reset = tokio::time::timeout(WAIT, fixture.handle.reset()).await;
+    let seated = fixture.handle.get_member(&member).await;
+    assert!(
+        matches!(reset, Ok(Ok(()))) && matches!(seated, Ok(None)),
+        "a Reset after a release whose routed release never arrived answered {reset:?}; the \
+         member after it: {seated:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A RetireAll after a release whose routed release never arrives retires
+/// the member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_all_after_a_release_whose_routed_release_never_arrives_retires_the_member() {
+    let (fixture, member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-retire-all", "unrouted-all").await;
+    let retired = tokio::time::timeout(WAIT, fixture.handle.retire_all()).await;
+    let seated = fixture.handle.get_member(&member).await;
+    assert!(
+        matches!(retired, Ok(Ok(()))) && matches!(seated, Ok(None)),
+        "a RetireAll after a release whose routed release never arrived answered {retired:?}; \
+         the member after it: {seated:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A Destroy after a release whose routed release never arrives destroys
+/// the mob.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_destroy_after_a_release_whose_routed_release_never_arrives_destroys_the_mob() {
+    let (fixture, _member, _routed_release) =
+        released_without_its_routed_release("release-unrouted-destroy", "unrouted-destroyed").await;
+    let destroyed = tokio::time::timeout(WAIT, fixture.handle.destroy()).await;
+    assert!(
+        matches!(destroyed, Ok(Ok(_))),
+        "a Destroy after a release whose routed release never arrived answered {destroyed:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A release that closed nothing holds no later retire. The member has a
+/// run in flight, so its release is refused retryably and no registration is
+/// closed; the run ends; a retire then retires the member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_refused_for_work_in_flight_holds_no_later_retire() {
+    let fixture = WakeFixture::new("release-busy-then-retire").await;
+    let member = fixture.spawn("busy-released-then-retired").await;
+    fixture.client.block();
+    let started_before = fixture.client.started_count();
+    let entry = fixture.entry(&member).await;
+    let turn = fixture
+        .handle
+        .start_work_with_mode(
+            entry.agent_runtime_id,
+            entry.fence_token,
+            WorkRef::new(),
+            WorkSpec::new(token("busy-then-retire"), WorkOrigin::Internal),
+            HandlingMode::Queue,
+        )
+        .await
+        .expect("the turn is admitted");
+    fixture.client.wait_started(started_before + 1).await;
+
+    let refused = tokio::time::timeout(WAIT, fixture.handle.release_member(&member))
+        .await
+        .expect("the release answers");
+    assert!(
+        matches!(refused, Err(MobError::LifecycleOperationPending { .. })),
+        "a release with work in flight is refused retryably: {refused:?}"
+    );
+
+    fixture.client.release();
+    tokio::time::timeout(WAIT, turn.wait())
+        .await
+        .expect("the turn finishes")
+        .expect("the turn succeeds");
+
+    let retired = tokio::time::timeout(WAIT, fixture.handle.retire(member.clone())).await;
+    let ended_retired = match &retired {
+        Ok(answer) => retire_ended_retired(&fixture, &member, answer).await,
+        Err(_) => false,
+    };
+    let seated = fixture.handle.get_member(&member).await;
+    assert!(
+        ended_retired && matches!(seated, Ok(None)),
+        "a retire after a release that closed nothing did not retire the member: the retire \
+         answered {retired:?}; the member after it: {seated:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A peer message sent to a member while its release closes its
+/// registration is refused, and the same message sent after the release
+/// wakes the member and is delivered once. The release is admitted and its
+/// close waits in the runtime store; a wired peer sends the member a
+/// message meanwhile: the member's comms runtime is already gone, the send
+/// is refused (a wiring error) and nothing is delivered. The store is
+/// opened, the release answers and the member is Dormant; the peer sends
+/// again, the member wakes and the message stands once in its transcript.
+///
+/// The row holds what a send meets in that window, before this change and
+/// with it: the end of the close changes nothing of the member but its
+/// residency.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_message_sent_while_its_recipients_release_is_closing_is_refused_and_wakes_it_later()
+{
+    let mut faults = None;
+    let fixture = WakeFixture::build_with_runtime_store(
+        "message-in-release-close",
+        |_| {},
+        |_| {},
+        false,
+        None,
+        MobStorage::in_memory(),
+        |store| {
+            let wrapper =
+                crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore::wrapping(store);
+            faults = Some(Arc::clone(&wrapper));
+            wrapper
+        },
+    )
+    .await;
+    let faults = faults.expect("the fixture wraps its runtime store");
+    let sender = fixture.spawn("close-sender").await;
+    let recipient = fixture.spawn("close-recipient").await;
+    fixture.wire(&sender, &recipient).await;
+    let session = fixture.session(&recipient).await;
+
+    faults.park_unregister_finalizations(&session);
+    let release = {
+        let handle = fixture.handle.clone();
+        let released = recipient.clone();
+        tokio::spawn(async move { handle.release_member(&released).await })
+    };
+    tokio::time::timeout(WAIT, async {
+        while faults.parked_unregister_finalization_arrivals(&session) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the release's close reaches the store");
+
+    let body = token("in-close");
+    let refused = tokio::time::timeout(
+        WAIT,
+        fixture.handle.send_peer_message(
+            sender.clone(),
+            recipient.clone(),
+            body.as_str(),
+            HandlingMode::Queue,
+        ),
+    )
+    .await;
+    let residency_in_close = fixture.residency(&recipient);
+    let delivered_in_close = fixture
+        .transcript(&session)
+        .await
+        .matches(body.as_str())
+        .count();
+    assert!(
+        matches!(refused, Ok(Err(MobError::WiringError(_))))
+            && residency_in_close == Some(mob_dsl::MemberMaterializationPhase::Live)
+            && delivered_in_close == 0
+            && !release.is_finished(),
+        "a peer message sent while its recipient's release was closing: the send answered \
+         {refused:?}; the recipient was {residency_in_close:?}; the message stands \
+         {delivered_in_close} time(s) in its transcript; the release had answered: {}",
+        release.is_finished()
+    );
+
+    faults.release_unregister_finalizations();
+    tokio::time::timeout(WAIT, release)
+        .await
+        .expect("the release answers once the store is opened")
+        .expect("the release task joins")
+        .expect("release a quiescent member");
+    fixture
+        .wait_residency(
+            &recipient,
+            Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        )
+        .await;
+
+    let receipt = tokio::time::timeout(
+        WAIT,
+        fixture.handle.send_peer_message(
+            sender.clone(),
+            recipient.clone(),
+            body.as_str(),
+            HandlingMode::Queue,
+        ),
+    )
+    .await
+    .expect("the second send answers")
+    .expect("the released recipient is woken and the message handed off");
+    assert_eq!(receipt.to, recipient);
+    assert_eq!(fixture.delivered_count(&recipient, &body).await, 1);
+    fixture
+        .wait_residency(&recipient, Some(mob_dsl::MemberMaterializationPhase::Live))
+        .await;
+    fixture.finish().await;
+}
+
+/// A host delivery to a member while its release closes its registration
+/// runs once, and the member serves afterwards. As the peer message's row,
+/// with the host's own work in the peer's place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_delivery_while_its_members_release_is_closing_runs_once() {
+    let mut faults = None;
+    let fixture = WakeFixture::build_with_runtime_store(
+        "delivery-in-release-close",
+        |_| {},
+        |_| {},
+        false,
+        None,
+        MobStorage::in_memory(),
+        |store| {
+            let wrapper =
+                crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore::wrapping(store);
+            faults = Some(Arc::clone(&wrapper));
+            wrapper
+        },
+    )
+    .await;
+    let faults = faults.expect("the fixture wraps its runtime store");
+    let member = fixture.spawn("close-delivered").await;
+    let session = fixture.session(&member).await;
+    let entry = fixture.entry(&member).await;
+
+    faults.park_unregister_finalizations(&session);
+    let release = {
+        let handle = fixture.handle.clone();
+        let released = member.clone();
+        tokio::spawn(async move { handle.release_member(&released).await })
+    };
+    tokio::time::timeout(WAIT, async {
+        while faults.parked_unregister_finalization_arrivals(&session) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the release's close reaches the store");
+
+    let body = token("in-close-host");
+    let delivery = {
+        let handle = fixture.handle.clone();
+        let body = body.clone();
+        tokio::spawn(async move {
+            match handle
+                .start_work_with_mode(
+                    entry.agent_runtime_id,
+                    entry.fence_token,
+                    WorkRef::new(),
+                    WorkSpec::new(body, WorkOrigin::Internal),
+                    HandlingMode::Queue,
+                )
+                .await
+            {
+                Ok(turn) => Ok(turn.wait().await.map(|_| ())),
+                Err(error) => Err(error),
+            }
+        })
+    };
+    let _ = tokio::time::timeout(STEP, async {
+        while !delivery.is_finished()
+            && fixture.residency(&member) != Some(mob_dsl::MemberMaterializationPhase::Waking)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let residency_in_close = fixture.residency(&member);
+
+    faults.release_unregister_finalizations();
+    let released = tokio::time::timeout(WAIT, release)
+        .await
+        .expect("the release answers once the store is opened")
+        .expect("the release task joins");
+    let delivered = tokio::time::timeout(WAIT, delivery).await;
+    let _ = tokio::time::timeout(STEP, async {
+        while fixture
+            .transcript(&session)
+            .await
+            .matches(body.as_str())
+            .count()
+            == 0
+            || fixture.residency(&member) != Some(mob_dsl::MemberMaterializationPhase::Live)
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let stands = fixture
+        .transcript(&session)
+        .await
+        .matches(body.as_str())
+        .count();
+    let residency = fixture.residency(&member);
+    assert!(
+        released.is_ok()
+            && matches!(delivered, Ok(Ok(Ok(Ok(())))))
+            && stands == 1
+            && residency == Some(mob_dsl::MemberMaterializationPhase::Live),
+        "a host delivery while its member's release was closing: the release answered \
+         {released:?}; the delivery answered {delivered:?}; its text stands {stands} time(s) \
+         in the member's transcript; the member was {residency_in_close:?} when the store was \
+         opened and is {residency:?} now"
+    );
+    fixture.finish().await;
+}
+
+/// The incarnation MobMachine holds marked as closing for `member`'s
+/// release, when it holds one.
+fn release_closing(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+) -> Option<mob_dsl::AgentRuntimeId> {
+    fixture
+        .handle
+        .machine_state_watch_rx
+        .borrow()
+        .member_release_closing
+        .get(&mob_dsl::AgentIdentity::from_domain(member))
+        .cloned()
+}
+
+/// A marker behind the commands the row sent before it: when it answers,
+/// the actor has handled them.
+async fn actor_handled_what_was_sent(fixture: &WakeFixture) {
+    let marker = fixture
+        .handle
+        .enqueue_actor_command_for_test(|reply_tx| crate::runtime::state::MobCommand::ObserveIdle {
+            reply_tx,
+        })
+        .await
+        .expect("the marker reaches the actor");
+    let _ = tokio::time::timeout(WAIT, marker)
+        .await
+        .expect("the marker answers")
+        .expect("the actor replies");
+}
+
+/// A held member's releases close its registration once. An apply that
+/// holds a Live member for an undeclared role move releases it twice, by
+/// its own release and by the actor's release of the held member, in either
+/// order. The first close waits in the runtime store; MobMachine holds the
+/// member marked as closing. The row sends the held member's release once
+/// more: MobMachine refuses its begin, so it closes nothing and ends
+/// nothing, and the mark of the close that runs still stands. The store is
+/// opened: the apply answers the hold, the member is Dormant, the mark is
+/// gone, and one unregister reached the store.
+///
+/// RED: drop the begin's `member_release_not_closing` guard
+/// (`BeginMemberReleaseClose`). The repeated release's begin is admitted,
+/// its close closes nothing, and its end ends the mark of the close that
+/// still waits in the store: the row reads no mark there ("MobMachine holds
+/// the member marked while its close runs", left: None).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_members_releases_close_its_registration_once() {
+    use crate::runtime::{DeclaredEntry, DeclaredEntryOutcome, DeclaredRoster};
+
+    let mut faults = None;
+    let fixture = WakeFixture::build_with_runtime_store(
+        "role-hold-releases",
+        |_| {},
+        |definition| {
+            let lead = definition
+                .profiles
+                .get_mut(&ProfileName::from("lead"))
+                .and_then(ProfileBinding::as_inline_mut)
+                .expect("inline lead");
+            lead.model = "gpt-5.5".to_string();
+            lead.runtime_mode = crate::MobRuntimeMode::TurnDriven;
+            lead.tools = ToolConfig {
+                comms: true,
+                ..ToolConfig::default()
+            };
+        },
+        true,
+        None,
+        MobStorage::in_memory(),
+        |store| {
+            let wrapper =
+                crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore::wrapping(store);
+            faults = Some(Arc::clone(&wrapper));
+            wrapper
+        },
+    )
+    .await;
+    let faults = faults.expect("the fixture wraps its runtime store");
+    let identity = AgentIdentity::from(format!("held-released-{}", Uuid::new_v4().simple()));
+    let entry = |role: &str| DeclaredEntry::new(SpawnMemberSpec::new(role, identity.clone()));
+
+    let seated = tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .apply_declared_roster(DeclaredRoster::partial([entry("worker")])),
+    )
+    .await
+    .expect("the apply answers")
+    .expect("the apply runs");
+    let session = match seated.entries.get(&identity) {
+        Some(DeclaredEntryOutcome::Seated { session_id, .. }) => session_id.clone(),
+        other => panic!("the identity is seated: {other:?}"),
+    };
+    fixture
+        .ensure_live(&identity)
+        .await
+        .expect("the first wake builds the member");
+    fixture.wait_binding_landed(&identity).await;
+    let runtime_id =
+        mob_dsl::AgentRuntimeId::from_domain(&fixture.entry(&identity).await.agent_runtime_id);
+
+    // The apply holds the member's undeclared role move and releases it;
+    // the first close parks in the store.
+    faults.park_unregister_finalizations(&session);
+    let held = {
+        let handle = fixture.handle.clone();
+        let roster = DeclaredRoster::partial([entry("lead")]);
+        tokio::spawn(async move { handle.apply_declared_roster(roster).await })
+    };
+    tokio::time::timeout(WAIT, async {
+        while faults.parked_unregister_finalization_arrivals(&session) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a release's close reaches the store");
+    actor_handled_what_was_sent(&fixture).await;
+    assert_eq!(
+        release_closing(&fixture, &identity),
+        Some(runtime_id.clone()),
+        "MobMachine holds the member marked while its close runs"
+    );
+
+    // The held member's release once more, while the close runs. The
+    // command carries no reply, so the receiver is dropped at once.
+    drop(
+        fixture
+            .handle
+            .enqueue_actor_command_for_test::<()>(|_| {
+                crate::runtime::state::MobCommand::ReleaseHeldMember {
+                    agent_identity: identity.clone(),
+                    session_id: session.clone(),
+                }
+            })
+            .await
+            .expect("the held member's release reaches the actor"),
+    );
+    actor_handled_what_was_sent(&fixture).await;
+    for _ in 0..30 {
+        assert_eq!(
+            release_closing(&fixture, &identity),
+            Some(runtime_id.clone()),
+            "a release refused at its begin ends no mark: the mark of the close that runs \
+             stands until that close ends"
+        );
+        assert_eq!(
+            fixture.residency(&identity),
+            Some(mob_dsl::MemberMaterializationPhase::Live)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        faults.parked_unregister_finalization_arrivals(&session),
+        1,
+        "one close of the member's registration runs"
+    );
+
+    faults.release_unregister_finalizations();
+    let held = tokio::time::timeout(WAIT, held)
+        .await
+        .expect("the apply answers once the store is opened")
+        .expect("the apply task joins")
+        .expect("the apply runs");
+    assert!(
+        matches!(
+            held.entries.get(&identity),
+            Some(DeclaredEntryOutcome::RoleMigrationHeld { from, to })
+                if from.as_str() == "worker" && to.as_str() == "lead"
+        ),
+        "the apply answers the hold; no release's caller is left unanswered: {held:?}"
+    );
+    fixture
+        .wait_residency(
+            &identity,
+            Some(mob_dsl::MemberMaterializationPhase::Dormant),
+        )
+        .await;
+    actor_handled_what_was_sent(&fixture).await;
+    assert_eq!(
+        release_closing(&fixture, &identity),
+        None,
+        "the close's end ends its mark"
+    );
+    assert_eq!(
+        faults.parked_unregister_finalization_arrivals(&session),
+        1,
+        "the member's registration was closed once"
+    );
+    fixture.finish().await;
+}
+
+/// A retirement whose start meets a release of the same member in progress
+/// is answered "pending" and has started nothing: MobMachine is unchanged
+/// and the member stays seated and Live (the retirement's steps before its
+/// start, the drain of member-live mutations and the close of the member's
+/// live channel when it has one, have run). The member effect lane queues
+/// an effect it may not start yet (the row holds its start by the lane's
+/// test seam, as the graph gate holds it): MobMachine holds no mark for a
+/// close that is queued, so a retire of the member is admitted, and its own
+/// first step queues behind the close. Let go, the close starts first and
+/// MobMachine marks the member; the row keeps the close in the store, so the
+/// retirement reaches its start while the mark stands. Its start is refused
+/// by the machine, and the retire answers that a release of the member is
+/// pending (the code a busy release answers), started nothing and left the
+/// member seated and Live. With the store opened the release answers, the
+/// member is Dormant, and a second retire retires it.
+///
+/// RED: answer the machine's refusal as it comes (drop the retirement's
+/// naming of it at its start). The retire answers the guard's rejection as
+/// an internal error with no wire code ("guard rejected transition from
+/// phase Running for input::Retire").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_that_meets_a_queued_releases_close_is_answered_pending() {
+    use crate::runtime::actor::member_effect_lane::member_effect_start_test_hold;
+
+    let mut faults = None;
+    let fixture = WakeFixture::build_with_runtime_store(
+        "retire-with-release-queued",
+        |_| {},
+        |_| {},
+        false,
+        None,
+        MobStorage::in_memory(),
+        |store| {
+            let wrapper =
+                crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore::wrapping(store);
+            faults = Some(Arc::clone(&wrapper));
+            wrapper
+        },
+    )
+    .await;
+    let faults = faults.expect("the fixture wraps its runtime store");
+    let member = fixture.spawn("queued-close-retired").await;
+    let session = fixture.session(&member).await;
+    let mob_id = fixture.handle.mob_id().to_string();
+    let queued = |count: usize| {
+        let mob_id = mob_id.clone();
+        async move {
+            tokio::time::timeout(WAIT, async {
+                while member_effect_start_test_hold::queued(&mob_id) < count {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the member effect is queued behind the hold");
+        }
+    };
+
+    faults.park_unregister_finalizations(&session);
+    member_effect_start_test_hold::hold(&mob_id);
+    let parked_before = parked_member_controls(&fixture, &member);
+    let release = {
+        let handle = fixture.handle.clone();
+        let released = member.clone();
+        tokio::spawn(async move { handle.release_member(&released).await })
+    };
+    queued(1).await;
+    let marked_while_queued = release_closing(&fixture, &member);
+    let retire = {
+        let handle = fixture.handle.clone();
+        let retired = member.clone();
+        tokio::spawn(async move { handle.retire(retired).await })
+    };
+    queued(2).await;
+    let retire_parked_while_queued = parked_member_controls(&fixture, &member) != parked_before;
+    let answered_while_queued = release.is_finished() || retire.is_finished();
+
+    member_effect_start_test_hold::release(&mob_id);
+    tokio::time::timeout(WAIT, async {
+        while faults.parked_unregister_finalization_arrivals(&session) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the release's close reaches the store");
+    let retired = tokio::time::timeout(WAIT, retire)
+        .await
+        .expect("the retire answers while the close runs")
+        .expect("the retire task joins");
+    let pending = matches!(
+        &retired,
+        Err(MobError::SharedRetirementFailure(cause))
+            if matches!(cause.as_ref(), MobError::LifecycleOperationPending { .. })
+    );
+    let code = retired.as_ref().err().and_then(MobError::wire_error_code);
+    let residency_at_the_answer = fixture.residency(&member);
+    let marked_at_the_answer = release_closing(&fixture, &member);
+    let release_answered_in_the_close = release.is_finished();
+
+    faults.release_unregister_finalizations();
+    let released = tokio::time::timeout(WAIT, release)
+        .await
+        .expect("the release answers once the store is opened")
+        .expect("the release task joins");
+    fixture
+        .wait_residency(&member, Some(mob_dsl::MemberMaterializationPhase::Dormant))
+        .await;
+    let seated_after_release = fixture.handle.get_member(&member).await;
+    let second = tokio::time::timeout(WAIT, fixture.handle.retire(member.clone()))
+        .await
+        .expect("the second retire answers");
+    let ended_retired = retire_ended_retired(&fixture, &member, &second).await;
+    assert!(
+        marked_while_queued.is_none()
+            && !retire_parked_while_queued
+            && !answered_while_queued
+            && pending
+            && code == Some(meerkat_contracts::ErrorCode::SessionBusy)
+            && residency_at_the_answer == Some(mob_dsl::MemberMaterializationPhase::Live)
+            && marked_at_the_answer.is_some()
+            && !release_answered_in_the_close
+            && released.is_ok()
+            && matches!(seated_after_release, Ok(Some(_)))
+            && ended_retired
+            && release_closing(&fixture, &member).is_none(),
+        "a retire that met a queued release's close: MobMachine held the member marked while \
+         the close was queued: {marked_while_queued:?}; the retire was parked while the close \
+         was queued: {retire_parked_while_queued}; either had answered then: \
+         {answered_while_queued}; the retire answered {retired:?} (wire code {code:?}) with \
+         the member {residency_at_the_answer:?}, marked {marked_at_the_answer:?}, the release \
+         answered by then: {release_answered_in_the_close}; the release answered \
+         {released:?}; the member after it: {seated_after_release:?}; a second retire \
+         answered {second:?}"
+    );
+    fixture.finish().await;
+}
+
+/// A member whose release's close failed after its registration's teardown
+/// began, with what a row needs to act on it.
+struct FailedClose {
+    fixture: WakeFixture,
+    faults: Arc<crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore>,
+    machine: Arc<meerkat_runtime::MeerkatMachine>,
+    member: AgentIdentity,
+    session: SessionId,
+    entry: crate::roster::RosterEntry,
+    /// The registration the release closed.
+    released: meerkat_runtime::RuntimeSessionRegistrationWitness,
+}
+
+impl FailedClose {
+    /// Whether the runtime still holds the registration the release closed
+    /// as its session's registration, with no runtime loop attached: what a
+    /// teardown that failed after it took hold leaves behind, the anchor a
+    /// later unregister retries from.
+    async fn leftover_registration_stands(&self) -> bool {
+        self.machine
+            .current_session_registration_witness(&self.session)
+            .await
+            .is_some_and(|current| current == self.released && !current.has_ended())
+            && !self
+                .machine
+                .session_has_live_executor_attachment(&self.session)
+                .await
+    }
+
+    /// Whether a retire of the member retired it, with no member under the
+    /// name and no registration of its session left behind.
+    async fn retire_ends_retired(&self) -> (Result<(), MobError>, bool) {
+        let retired = tokio::time::timeout(WAIT, self.fixture.handle.retire(self.member.clone()))
+            .await
+            .expect("the retire answers");
+        let ended = retire_ended_retired(&self.fixture, &self.member, &retired).await
+            && matches!(self.fixture.handle.get_member(&self.member).await, Ok(None))
+            && self
+                .machine
+                .current_session_registration_witness(&self.session)
+                .await
+                .is_none();
+        (retired, ended)
+    }
+}
+
+/// A release whose close fails after its registration's teardown began
+/// leaves the member Dormant. The store fails the write that ends the
+/// registration's unregister, a definite failure the runtime rolls back to
+/// an anchor: the same registration, with no runtime loop, that a later
+/// unregister retries from. The release answers the failure; that
+/// registration serves nothing any more, so MobMachine holds the member
+/// Dormant, and the mark ends with the close. The store keeps failing that
+/// write until the row turns the fault off.
+async fn released_with_a_failed_close(label: &str, name: &str) -> FailedClose {
+    let mut faults = None;
+    let fixture = WakeFixture::build_with_runtime_store(
+        label,
+        |_| {},
+        |_| {},
+        false,
+        None,
+        MobStorage::in_memory(),
+        |store| {
+            let wrapper =
+                crate::runtime::tests::actor_isolation::FaultInjectingRuntimeStore::wrapping(store);
+            faults = Some(Arc::clone(&wrapper));
+            wrapper
+        },
+    )
+    .await;
+    let faults = faults.expect("the fixture wraps its runtime store");
+    let member = fixture.spawn(name).await;
+    let session = fixture.session(&member).await;
+    let entry = fixture.entry(&member).await;
+    let machine = MobSessionService::acquire_runtime_adapter(&*fixture.service, None)
+        .expect("the service's runtime")
+        .expect("a runtime-backed service");
+    let released = machine
+        .current_session_registration_witness(&session)
+        .await
+        .expect("the live member is registered");
+
+    faults.fail_unregister_finalizations(
+        &session,
+        Some(crate::runtime::tests::actor_isolation::UnregisterFinalizationFault::WriteFailed),
+    );
+    let failed = tokio::time::timeout(WAIT, fixture.handle.release_member(&member)).await;
+    actor_handled_what_was_sent(&fixture).await;
+    let closed = FailedClose {
+        fixture,
+        faults,
+        machine,
+        member,
+        session,
+        entry,
+        released,
+    };
+    let residency = closed.fixture.residency(&closed.member);
+    let marked = release_closing(&closed.fixture, &closed.member);
+    let leftover = closed.leftover_registration_stands().await;
+    assert!(
+        matches!(failed, Ok(Err(MobError::Internal(_))))
+            && residency == Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            && marked.is_none()
+            && leftover,
+        "a release whose close failed after its teardown began: it answered {failed:?}; the \
+         member was {residency:?} and MobMachine held it marked: {marked:?}; the released \
+         registration stood with no runtime loop: {leftover}"
+    );
+    closed
+}
+
+/// A host delivery to a member whose release's close failed after its
+/// teardown began wakes it and runs once: the wake replaces the leftover
+/// registration with one that serves. A retire then retires the member as
+/// a Live one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_delivery_after_a_release_whose_close_failed_wakes_the_member_once() {
+    let closed = released_with_a_failed_close("delivery-after-failed-close", "close-failed").await;
+    closed
+        .faults
+        .fail_unregister_finalizations(&closed.session, None);
+    let body = token("after-failed-close");
+    let delivered = tokio::time::timeout(WAIT, async {
+        match closed
+            .fixture
+            .handle
+            .start_work_with_mode(
+                closed.entry.agent_runtime_id.clone(),
+                closed.entry.fence_token,
+                WorkRef::new(),
+                WorkSpec::new(body.clone(), WorkOrigin::Internal),
+                HandlingMode::Queue,
+            )
+            .await
+        {
+            Ok(turn) => Ok(turn.wait().await.map(|_| ())),
+            Err(error) => Err(error),
+        }
+    })
+    .await;
+    let stands = closed
+        .fixture
+        .transcript(&closed.session)
+        .await
+        .matches(body.as_str())
+        .count();
+    let residency = closed.fixture.residency(&closed.member);
+    let serving = closed
+        .machine
+        .current_session_registration_witness(&closed.session)
+        .await
+        .is_some_and(|current| current != closed.released)
+        && closed
+            .machine
+            .session_has_live_executor_attachment(&closed.session)
+            .await;
+    let (retired, ended) = closed.retire_ends_retired().await;
+    assert!(
+        matches!(delivered, Ok(Ok(Ok(()))))
+            && stands == 1
+            && residency == Some(mob_dsl::MemberMaterializationPhase::Live)
+            && serving
+            && ended,
+        "a host delivery after a failed close answered {delivered:?}; its text stands {stands} \
+         time(s) in the member's transcript; the member was {residency:?} over a new \
+         registration that serves: {serving}; a retire answered {retired:?}"
+    );
+    closed.fixture.finish().await;
+}
+
+/// A retire of a member whose release's close failed after its teardown
+/// began ends the leftover registration first and retires the member. With
+/// the store writing again the retirement retries that registration's
+/// unregister before anything else of its own, and then runs as a Dormant
+/// member's does.
+///
+/// RED: drop the retirement's step that ends the leftover registration
+/// first. The retire ends stuck at `retire-ingress-detach`: the runtime
+/// refuses the detach of a session whose registration is "a teardown-only
+/// unregister retry anchor", and the member and the registration stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_after_a_release_whose_close_failed_ends_the_leftover_registration() {
+    let closed = released_with_a_failed_close("retire-after-failed-close", "close-failed").await;
+    closed
+        .faults
+        .fail_unregister_finalizations(&closed.session, None);
+    let (retired, ended) = closed.retire_ends_retired().await;
+    assert!(
+        ended,
+        "a retire of a member whose release's close failed answered {retired:?}; the member \
+         after it: {:?}; a registration of its session stood: {}",
+        closed.fixture.handle.get_member(&closed.member).await,
+        closed
+            .machine
+            .current_session_registration_witness(&closed.session)
+            .await
+            .is_some()
+    );
+    closed.fixture.finish().await;
+}
+
+/// A second release of such a member answers Ok and changes nothing (the
+/// member is Dormant: nothing is materialized to release), so the leftover
+/// registration still stands; a retire then ends it and retires the member.
+///
+/// RED: drop the retirement's step that ends the leftover registration
+/// first. The second release still answers Ok over a Dormant member, and
+/// the retire ends stuck at `retire-ingress-detach` over the anchor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_after_a_second_release_of_a_failed_close_ends_the_leftover_registration() {
+    let closed =
+        released_with_a_failed_close("release-twice-after-failed-close", "close-failed").await;
+    closed
+        .faults
+        .fail_unregister_finalizations(&closed.session, None);
+    let second = tokio::time::timeout(WAIT, closed.fixture.handle.release_member(&closed.member))
+        .await
+        .expect("the second release answers");
+    actor_handled_what_was_sent(&closed.fixture).await;
+    let residency = closed.fixture.residency(&closed.member);
+    let leftover = closed.leftover_registration_stands().await;
+    let (retired, ended) = closed.retire_ends_retired().await;
+    assert!(
+        second.is_ok()
+            && residency == Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            && leftover
+            && ended,
+        "a second release after a failed close answered {second:?}; the member was \
+         {residency:?}; the leftover registration stood after it: {leftover}; a retire \
+         answered {retired:?}"
+    );
+    closed.fixture.finish().await;
+}
+
+/// While the store still fails the write that ends the leftover
+/// registration's unregister, a retire of such a member answers that
+/// failure and has started nothing: the member is seated and Dormant, and
+/// the leftover registration stands. With the store writing again the same
+/// retire retires the member.
+///
+/// RED: drop the retirement's step that ends the leftover registration
+/// first. The retire answers a retirement stuck at `retire-ingress-detach`
+/// that names the anchor, not the store's failure, and with the store
+/// writing again a retire answers the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retire_after_a_failed_close_answers_the_unregisters_failure_while_the_store_fails() {
+    let closed = released_with_a_failed_close("retire-while-the-store-fails", "close-failed").await;
+    let refused = tokio::time::timeout(WAIT, closed.fixture.handle.retire(closed.member.clone()))
+        .await
+        .expect("the retire answers while the store fails");
+    actor_handled_what_was_sent(&closed.fixture).await;
+    let text = format!("{refused:?}");
+    let not_started = matches!(&refused, Err(MobError::SharedRetirementFailure(_)));
+    let seated = closed.fixture.handle.get_member(&closed.member).await;
+    let residency = closed.fixture.residency(&closed.member);
+    let leftover = closed.leftover_registration_stands().await;
+
+    closed
+        .faults
+        .fail_unregister_finalizations(&closed.session, None);
+    let (retired, ended) = closed.retire_ends_retired().await;
+    assert!(
+        not_started
+            && text.contains("Store write failed")
+            && !text.contains("teardown-only")
+            && matches!(seated, Ok(Some(_)))
+            && residency == Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            && leftover
+            && ended,
+        "a retire while the store failed the leftover registration's unregister answered \
+         {refused:?}; the member after it: {seated:?}, {residency:?}; the leftover \
+         registration stood: {leftover}; with the store writing a retire answered {retired:?}"
+    );
+    closed.fixture.finish().await;
+}

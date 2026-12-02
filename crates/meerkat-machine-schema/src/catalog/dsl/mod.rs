@@ -360,6 +360,11 @@ fn meerkat_queue_to_run_command_plans() -> Vec<CommandPlanSchema> {
         "ResolveAdmissionPlanWorkgraphAttentionContinuationIdle",
         "ResolveAdmissionPlanWorkgraphAttentionContinuationAttached",
         "ResolveAdmissionPlanWorkgraphAttentionContinuationRunning",
+        "ResolveAdmissionPlanStarterJobEndedContinuationIdle",
+        "ResolveAdmissionPlanStarterJobEndedContinuationAttached",
+        "ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle",
+        "ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached",
+        "ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning",
         "ResolveAdmissionPlanOperationIdle",
         "ResolveAdmissionPlanOperationAttached",
         "ResolveAdmissionPlanOperationRunning",
@@ -440,6 +445,7 @@ fn meerkat_queue_to_run_command_plans() -> Vec<CommandPlanSchema> {
             authority_type: "AuthorizedAcceptedInputMaterialization".to_owned(),
             source_inputs: vec![
                 input_variant_id("ResolveAdmissionPlan"),
+                input_variant_id("ResolveStarterJobEndAdmissionPlan"),
                 input_variant_id("QueueAccepted"),
                 input_variant_id("SteerAccepted"),
             ],
@@ -759,6 +765,7 @@ pub fn detached_job_schema_metadata() -> MachineSchemaMetadata {
                 "DetachedJobCapacityWait",
                 &["NotWaiting", "Session", "Mob", "Realm"],
             ),
+            NamedTypeBinding::string_enum("DetachedJobCancelCause", &["OriginSessionArchived"]),
         ],
         vec![],
     )
@@ -1881,6 +1888,21 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
             NamedTypeBinding::string_enum(
                 "AdmissionInputOriginKind",
                 &["Operator", "Peer", "Flow", "System", "External"],
+            ),
+            NamedTypeBinding::string_enum("StarterWorkKind", &["Unbound", "Retained"]),
+            NamedTypeBinding::string_enum(
+                "StarterJobEndKind",
+                &[
+                    "Completed",
+                    "Failed",
+                    "Cancelled",
+                    "WorkerLost",
+                    "NeedsAttention",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "StarterJobEndApplier",
+                &["LiveAttempt", "RecoveryPass", "CancelEntry", "StartCall"],
             ),
             NamedTypeBinding::string_enum(
                 "AdmissionPolicyApplyMode",
@@ -3455,6 +3477,17 @@ runtime_internal_inputs!(
         ClassifyLlmFailureRecovery,
         ClassifyOperationCompletionFeed,
         ClassifyOperationCompletionWake,
+        ClassifyOperationStarterContinuation,
+        DeclareOperationStarterJob,
+        SettleOperationStarterJob,
+        ResetStarterContinuationChain,
+        ClassifyOperationStarterOutstanding,
+        ClassifyOperationStarterResume,
+        ReserveStarterJobEndedTurn,
+        SettleStarterJobEndedTurnReservation,
+        ReleaseOperationStarterDelivery,
+        ResolveStarterJobEndAdmissionPlan,
+        KeepEmptyResumeForStarterJob,
         ClassifyOperationDurability,
         ClassifyRecoveredInputDurability,
         ClassifyStopInputDisposition,
@@ -5528,6 +5561,12 @@ runtime_internal_inputs!(
         BeginMemberRotation,
         CommitMemberRotation,
         ClassifyMemberRelease,
+        // The close of a member's release: the actor marks it in the step
+        // that starts the close, and the close's commit reports its end.
+        // None is a surface command.
+        BeginMemberReleaseClose,
+        ResolveMemberReleaseClosed,
+        EndMemberReleaseClose,
         // Identity entries: the handle's legacy adoption and the actor's
         // agent-lane member admission. Neither is a surface command.
         AdoptLegacyIdentityEntry,

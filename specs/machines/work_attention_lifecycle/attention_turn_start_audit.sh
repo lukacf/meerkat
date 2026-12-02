@@ -24,19 +24,39 @@
 # guard refuses no other start.
 #
 # usage: attention_turn_start_audit.sh <max-steps> [--mutants]
-#          [--part quiet|space|witnesses|mutants] [extra tlc args...]
+#          [--part quiet|space|space-a|space-b|space-c|witnesses|witnesses-a
+#                 |witnesses-b|mutants|mutants-a|mutants-b|mutants-c]
+#          [extra tlc args...]
 #
 # With no --part it makes the quiet-world run (every audit property one
-# machine step past the bound inside the quiet world), then the whole-space
-# run at the bound, then the witness runs and, with --mutants, the seeded
-# defects, in that order. --part quiet makes only the quiet-world run,
-# --part space only the whole-space run, --part witnesses only the witness
-# runs and --part mutants only the seeded defects, so the four can be made
-# side by side; every run is made by exactly one of the four parts. The
-# quiet-world run takes seconds; the whole-space run does not fit the
-# canonical lane's per-run cap and is a run made by hand. The runner counts
-# the runs it makes: the quiet and the space part each make exactly one,
-# and the last line says the count of every invocation.
+# machine step past the bound inside the quiet world), then the three
+# whole-space runs at the bound, then the witness runs and, with
+# --mutants, the seeded defects, in that order. --part quiet makes only
+# the quiet-world run; --part space only the three whole-space runs
+# (--part space-a the first, which checks every action property and three
+# audit invariants; --part space-c the third, which checks two; --part
+# space-b the second, which checks every other audit invariant;
+# see "Three runs" in the audit module's head); --part witnesses only the
+# witness runs (the state witnesses, then the step witnesses; --part
+# witnesses-a those in the odd places of the two lists below taken as
+# one, --part witnesses-b those in the even places); --part mutants only
+# the seeded defects (--part mutants-a, mutants-b and mutants-c the
+# first, the second and the third of every three in the list below).
+# Every run is made by exactly one of the parts quiet, space-a, space-b,
+# space-c, witnesses-a, witnesses-b, mutants-a, mutants-b and mutants-c:
+# a witness runs in exactly one of its two groups and a defect in exactly
+# one of its three. No part reads another's output, and the canonical
+# lane runs the parts in shards of their own. The runner counts the runs
+# it makes: the quiet part and each of the three whole-space parts make
+# exactly one, the space part three, and the last line says the count of
+# every invocation.
+#
+# A whole-space run explores one state per view (AuditWholeSpaceView in
+# the audit module, whose head says why that loses nothing): its config
+# alone names the view, and before it starts the runner reads the module's
+# text and refuses a module for which the view's premise does not hold.
+# The quiet-world run, the witness runs and the seeded defects run
+# without the view.
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's step
@@ -65,10 +85,16 @@
 # narrow_runs: the shallowest in the quiet world, see there). Such a run
 # ends as expected
 # only when exactly one line of its log is, whole, `Error: Invariant <name>
-# is violated.` or `Error: Action property <name> is violated.` for the
+# is violated.` (or, for a seeded defect marked `initial`, TLC's wording
+# for an invariant the initial state itself violates, `Error: Invariant
+# <name> is violated by the initial state:`) or `Error: Action property
+# <name> is violated.` for the
 # run's own name AND TLC's exit status is neither 0 nor the cap's 3; the
 # line count and the status of every such run are printed, and appended to
 # the file named by ATTENTION_TURN_START_AUDIT_STATUS when that is set.
+# The config of such a run ends with a comment line that names the
+# violation it is expected to report: TLC reads past it, and a stand-in
+# for TLC (a dry run of this script, the lane's checks) answers from it.
 # Every config, log and trace is kept: in the directory named by
 # ATTENTION_TURN_START_AUDIT_OUT, which must not exist yet, or else in a
 # new temporary directory whose name is printed; nothing is removed at
@@ -79,27 +105,80 @@
 # closed as TLC INCOMPLETE (exit 3).
 set -euo pipefail
 
-usage="usage: attention_turn_start_audit.sh <max-steps> [--mutants] [--part quiet|space|witnesses|mutants] [extra tlc args...]"
+usage="usage: attention_turn_start_audit.sh <max-steps> [--mutants] [--part quiet|space|space-a|space-b|space-c|witnesses|witnesses-a|witnesses-b|mutants|mutants-a|mutants-b|mutants-c] [extra tlc args...]"
 max_steps="${1:?${usage}}"
 shift
 run_mutants=false
-if [[ "${1:-}" == "--mutants" ]]; then
-  run_mutants=true
-  shift
-fi
 part=""
-if [[ "${1:-}" == "--part" ]]; then
-  part="${2:-}"
-  case "${part}" in
-    quiet|space|witnesses) ;;
-    mutants) run_mutants=true ;;
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mutants)
+      run_mutants=true
+      shift
+      ;;
+    --part)
+      part="${2:-}"
+      case "${part}" in
+        quiet|space|space-a|space-b|space-c|witnesses|witnesses-a|witnesses-b|mutants|mutants-a|mutants-b|mutants-c) ;;
+        *)
+          echo "error: --part needs one of quiet, space, space-a, space-b, space-c, witnesses, witnesses-a, witnesses-b, mutants, mutants-a, mutants-b, mutants-c; got '${part}'" >&2
+          exit 2
+          ;;
+      esac
+      shift 2
+      ;;
     *)
-      echo "error: --part needs quiet, space, witnesses or mutants, got '${part}'" >&2
-      exit 2
+      break
       ;;
   esac
-  shift 2
-fi
+done
+# A part runs alone, whatever else the command line names.
+run_quiet=true
+run_space=true
+run_witnesses=true
+# The whole-space run, the group of witnesses and the group of seeded
+# defects to run: a letter, or none named (all of them).
+space_run=""
+witness_group=""
+mutant_group=""
+case "${part}" in
+  quiet)
+    run_space=false
+    run_witnesses=false
+    run_mutants=false
+    ;;
+  space|space-a|space-b|space-c)
+    run_quiet=false
+    run_witnesses=false
+    run_mutants=false
+    if [[ "${part}" == space-* ]]; then
+      space_run="${part#space-}"
+    fi
+    ;;
+  witnesses|witnesses-a|witnesses-b)
+    run_quiet=false
+    run_space=false
+    run_mutants=false
+    if [[ "${part}" == witnesses-* ]]; then
+      witness_group="${part#witnesses-}"
+    fi
+    ;;
+  mutants|mutants-a|mutants-b|mutants-c)
+    run_quiet=false
+    run_space=false
+    run_witnesses=false
+    run_mutants=true
+    if [[ "${part}" == mutants-* ]]; then
+      mutant_group="${part#mutants-}"
+    fi
+    ;;
+esac
+# usage: group_of <place> <letters>; the letter of the group a place in a
+# list falls to when the list is dealt out in turn to those groups
+group_of() {
+  local letters="$2"
+  printf '%s' "${letters:$(( ($1 - 1) % ${#letters} )):1}"
+}
 if ! [[ "${max_steps}" =~ ^[0-9]+$ ]] || (( max_steps < 6 )); then
   echo "error: max-steps must be an integer >= 6 (the deepest witness run at the given bound takes 6 machine steps)" >&2
   exit 2
@@ -118,7 +197,7 @@ deep_witnesses=" StartWithdrawnWhilePausedIsPutBackWithoutItsMark "
 # defect refused under it are found and refused in the whole space; with
 # one worker and without it the deepest of these runs took longer than the
 # per-run cap.
-narrow_runs=" witness-StartOverABaselineUnderTheMarker witness-WithdrawnStartIsPutBackWithItsMark witness-WithdrawnStartIsPutBackWithoutItsMark witness-NeverStagedEndIsPutBackWithItsMark witness-SecondIncompleteEndClearsItsOwnMark witness-KeptMarkOwesOneTurn witness-AcknowledgmentDeferredBesideALaterStart witness-NamedWriteDuringTheLaterStartIsKeptByItsCompletion witness-StartWithdrawnWhilePausedIsPutBackWithoutItsMark mutant-start_under_the_marker_clears_its_mark mutant-kept_mark_owes_a_second_turn mutant-acknowledgment_beside_an_outstanding_start mutant-withdrawal_without_its_claim_keeps_the_mark mutant-never_staged_end_without_its_claim_keeps_the_mark mutant-withdrawal_puts_the_mark_back_without_asking_the_claim mutant-withdrawal_under_the_marker_leaves_never_weighed mutant-second_incomplete_end_keeps_its_own_mark witness-PausedEndedRecordTakesAnothersMark witness-PausedRecordUnderTheMarkerTakesAnothersMark mutant-unnamed_mark_on_a_paused_ended_record mutant-mark_naming_the_target_on_a_paused_ended_record mutant-unnamed_mark_on_a_paused_record_under_the_marker mutant-mark_naming_the_target_on_a_paused_record_under_the_marker mutant-start_past_the_exchange_limit_after_an_incomplete_end mutant-start_past_the_exchange_limit_while_the_marker_stands "
+narrow_runs=" step-witness-AnothersMarkOfAnEndedRecordWhilePaused step-witness-AnothersMarkUnderTheMarkerWhilePaused witness-StartOverABaselineUnderTheMarker witness-WithdrawnStartIsPutBackWithItsMark witness-WithdrawnStartIsPutBackWithoutItsMark witness-NeverStagedEndIsPutBackWithItsMark witness-SecondIncompleteEndClearsItsOwnMark witness-KeptMarkOwesOneTurn witness-AcknowledgmentDeferredBesideALaterStart witness-NamedWriteDuringTheLaterStartIsKeptByItsCompletion witness-StartWithdrawnWhilePausedIsPutBackWithoutItsMark mutant-start_under_the_marker_clears_its_mark mutant-kept_mark_owes_a_second_turn mutant-acknowledgment_beside_an_outstanding_start mutant-withdrawal_without_its_claim_keeps_the_mark mutant-never_staged_end_without_its_claim_keeps_the_mark mutant-withdrawal_puts_the_mark_back_without_asking_the_claim mutant-withdrawal_under_the_marker_leaves_never_weighed mutant-second_incomplete_end_keeps_its_own_mark witness-PausedEndedRecordTakesAnothersMark witness-PausedRecordUnderTheMarkerTakesAnothersMark mutant-unnamed_mark_on_a_paused_ended_record mutant-mark_naming_the_target_on_a_paused_ended_record mutant-unnamed_mark_on_a_paused_record_under_the_marker mutant-mark_naming_the_target_on_a_paused_record_under_the_marker mutant-start_past_the_exchange_limit_after_an_incomplete_end mutant-start_past_the_exchange_limit_while_the_marker_stands "
 # usage: narrow_cfg <run name> <cfg>; adds the quiet world to the
 # constraints of a run listed in narrow_runs
 narrow_cfg() {
@@ -172,7 +251,8 @@ arms = [
     "TurnCompletedActive", "TurnCompletedPaused", "TurnCompletedSuperseded",
     "TurnCompletedStopped", "WithdrawTurnStartActive", "WithdrawTurnStartPaused",
     "WithdrawTurnStartSuperseded", "WithdrawTurnStartStopped",
-    "PauseActive", "ResumePaused", "SupersedeActive",
+    "PauseActive", "PausePaused", "ResumePaused", "SupersedeActive", "SupersedePaused",
+    "StopActive", "StopPaused",
     "ObserveContinuityCarriedActive", "ObserveContinuityCarriedPaused",
     "ObserveContinuityCarriedSuperseded", "ObserveContinuityCarriedStopped",
     "ObserveContinuityNotCarriedActive", "ObserveContinuityNotCarriedPaused",
@@ -238,6 +318,152 @@ expected = sorted(["phase", "model_step_count", "revision", "paused_until_utc_ms
                    "marked_item_revision", "started_over_record",
                    "started_over_item_revision", "own_writes_through_item_revision"])
 assert variables == expected, f"the audit names the generated variables {expected}, model.tla declares {variables}"
+# Every first-record arm asks first that there is no record: the audit
+# module offers the first record, and asks which first-record arms are
+# enabled, only in a state with no record ("The first record" in its
+# head). The conjunct must stand in each arm's text, a flat conjunction,
+# and the audit must compose every first-record arm the model defines.
+import re
+first_record_arms = sorted(arm for arm in arms if arm.startswith("InitializeWeighing"))
+defined = sorted(set(re.findall(r"^(InitializeWeighing[A-Za-z]*)\(", text, re.M)))
+assert defined == first_record_arms, f"the audit composes {first_record_arms}, model.tla defines {defined}"
+for arm in first_record_arms:
+    body = text.split("\n" + arm + "(", 1)[1].split("\n\n", 1)[0].split("\n")[1:]
+    assert body and all(line.startswith("    /\\ ") for line in body), f"{arm} is not a flat conjunction"
+    assert '    /\\ (weighing_record = "NoRecord")' in body, f"{arm} does not ask that there is no record"
+# A copy of an arm for a phase is offered only in that phase, the
+# thirty arms that ask for a marker of an incomplete end only where
+# one stands, and the four ordinary arms of the reconciliation only
+# without the word that it acknowledges one ("The copies, the marker and
+# the word" in the audit module's head): each on the word of the arm's
+# own conjunct, which must stand in its text, a flat conjunction.
+PHASED_FAMILIES = (
+    "TurnCompleted",
+    "TurnCompletedKeepingAnothersMark",
+    "TurnCompletedOverItsOwnWrites",
+    "TurnCompletedOverItsOwnWritesKeepingAnothersMark",
+    "WithdrawTurnStart",
+    "ReconcileWeighing",
+    "ReconcileAcknowledgingIncompleteEnd",
+    "AcknowledgeIncompleteEnd",
+    "ReconcileAcknowledgingIncompleteEndKeepingAnothersMark",
+    "AcknowledgeIncompleteEndKeepingAnothersMark",
+    "AcknowledgeIncompleteEndAwaitsTheLaterStart",
+    "ObserveContinuityCarried",
+    "ObserveContinuityNotCarried",
+)
+PHASED_COPIES = [(family, copy) for family in PHASED_FAMILIES
+                 for copy in ("Active", "Paused", "Superseded", "Stopped")]
+PHASED_COPIES += [("WithdrawTurnStartUnderTheMarkerNotActive", copy)
+                  for copy in ("Paused", "Superseded", "Stopped")]
+UNDER_THE_MARKER = [family + copy for family, copy in PHASED_COPIES
+                    if "Acknowledg" in family or family == "WithdrawTurnStartUnderTheMarkerNotActive"]
+UNDER_THE_MARKER += ["WithdrawTurnStartRestoringTheMark", "WithdrawTurnStartUnderTheMarker",
+                     "TurnEndedNeverStagedRestoringTheMark", "TurnEndedNeverStagedUnderTheMarker",
+                     "TurnStartWhileTheMarkerStands", "MarkAnothersWriteWhileTheMarkerStands",
+                     "MarkAnothersWriteWhileTheMarkerStandsPaused"]
+WITHOUT_THE_WORD = ["ReconcileWeighing" + copy for copy in ("Active", "Paused", "Superseded", "Stopped")]
+assert len(UNDER_THE_MARKER) == 30 and len(set(UNDER_THE_MARKER)) == 30
+for family, copy in PHASED_COPIES:
+    arm = family + copy
+    body = text.split("\n" + arm + "(", 1)[1].split("\n\n", 1)[0].split("\n")[1:]
+    assert body and all(line.startswith("    /\\ ") for line in body), f"{arm} is not a flat conjunction"
+    assert '    /\\ phase = "' + copy + '"' in body, f"{arm} does not ask that the binding is {copy}"
+for arm in UNDER_THE_MARKER:
+    body = text.split("\n" + arm + "(", 1)[1].split("\n\n", 1)[0].split("\n")[1:]
+    assert body and all(line.startswith("    /\\ ") for line in body), f"{arm} is not a flat conjunction"
+    assert "    /\\ (incomplete_end_starts # 0)" in body, f"{arm} does not ask that a marker stands"
+for arm in WITHOUT_THE_WORD:
+    body = text.split("\n" + arm + "(", 1)[1].split("\n\n", 1)[0].split("\n")[1:]
+    assert "    /\\ (acknowledges_incomplete_end = FALSE)" in body, f"{arm} does not ask that the reconciliation acknowledges nothing"
+# Four of the end's five arms are offered only on a started record of an
+# Active binding ("The end" in the audit module's head), on the word of
+# two conjuncts of each. The fifth, TurnEndedIncomplete, is offered in
+# every state: a seeded defect drops each of its guards in turn.
+ENDS_OF_A_STARTED_RECORD = (
+    "TurnEndedNeverStaged", "TurnEndedNeverStagedRestoringTheMark",
+    "TurnEndedNeverStagedUnderTheMarker", "TurnEndedIncompleteOverItsOwnMark",
+)
+assert sorted(ENDS_OF_A_STARTED_RECORD + ("TurnEndedIncomplete",)) == sorted(
+    arm for arm in arms if arm.startswith("TurnEnded")), "the audit composes other end arms than the five"
+for arm in ENDS_OF_A_STARTED_RECORD:
+    body = text.split("\n" + arm + "(", 1)[1].split("\n\n", 1)[0].split("\n")[1:]
+    assert body and all(line.startswith("    /\\ ") for line in body), f"{arm} is not a flat conjunction"
+    assert '    /\\ phase = "Active"' in body, f"{arm} does not ask that the binding is Active"
+    assert '    /\\ (weighing_record = "Started")' in body, f"{arm} does not ask that the record is started"
+# An arm is handed one value for an argument its text never names
+# ("Arguments an arm never reads" in the audit module's head): the four
+# first-record arms that name only the origin, the attempt verdict's
+# arms, each asked once for every value of what it names, and the
+# sixteen completion arms, none of which names how far its caller says
+# the turn wrote (read in the model; a seeded defect's copy may name it
+# and is then refused on the one value the audit hands).
+NOT_READ_BY_A_FIRST_RECORD = {
+    "InitializeWeighingUnresolved": (["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"], ["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"][2:]),
+    "InitializeWeighingUnresolvedNotActivePaused": (["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"], ["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"][2:]),
+    "InitializeWeighingUnresolvedNotActiveSuperseded": (["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"], ["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"][2:]),
+    "InitializeWeighingUnresolvedNotActiveStopped": (["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"], ["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"][2:]),
+}
+NOT_READ_BY_AN_ATTEMPT_VERDICT = {
+    "ClassifyAttemptOptedOut": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),
+    "ClassifyAttemptContinuityNotCarried": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),
+    "ClassifyAttemptUntrusted": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),
+    "ClassifyAttemptNotActivePaused": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),
+    "ClassifyAttemptNotActiveSuperseded": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),
+    "ClassifyAttemptNotActiveStopped": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),
+    "ClassifyAttemptEndedIncomplete": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),
+    "ClassifyAttemptNotTheStandingStart": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"][1:]),
+    "ClassifyAttemptClaimLost": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"][1:]),
+    "ClassifyAttemptAnotherTarget": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"][2:]),
+    "ClassifyAttemptHandOverAgain": (["attempt_starts", "handover_target_is_recorded", "deduplication"], []),
+    "ClassifyAttemptDoNotResubmit": (["attempt_starts", "handover_target_is_recorded", "deduplication"], []),
+}
+
+
+def reads_none(source, table):
+    """Each arm of the table begins with the parameters the audit hands it
+    in that order, and its text names none of the ones the audit hands it
+    one value for."""
+    for arm, (leading, unread) in table.items():
+        head, body = source.split("\n" + arm + "(", 1)[1].split("\n\n", 1)[0].split(") ==\n", 1)
+        parameters = [name.strip() for name in head.split(",")]
+        assert parameters[:len(leading)] == leading, f"{arm} takes {parameters}, the audit hands it {leading} first"
+        for name in unread:
+            assert not re.search(r"\b" + name + r"\b", body), f"{arm} reads {name}, for which the audit hands it one value"
+
+
+assert sorted(NOT_READ_BY_AN_ATTEMPT_VERDICT) == sorted(
+    arm for arm in arms if arm.startswith("ClassifyAttempt")), "the audit composes other attempt verdicts than the twelve"
+reads_none(text, NOT_READ_BY_A_FIRST_RECORD)
+reads_none(text, NOT_READ_BY_AN_ATTEMPT_VERDICT)
+COMPLETION_FAMILIES = ("TurnCompleted", "TurnCompletedKeepingAnothersMark",
+                       "TurnCompletedOverItsOwnWrites",
+                       "TurnCompletedOverItsOwnWritesKeepingAnothersMark")
+COMPLETION_LEADING = ["item_revision", "offered_starts", "observed_item_revision",
+                      "weighed_through_item_revision"]
+NOT_READ_BY_A_COMPLETION = {
+    family + copy: (COMPLETION_LEADING, COMPLETION_LEADING[3:])
+    for family in COMPLETION_FAMILIES for copy in ("Active", "Paused", "Superseded", "Stopped")
+}
+assert sorted(NOT_READ_BY_A_COMPLETION) == sorted(
+    arm for arm in arms if arm.startswith("TurnCompleted")), "the audit composes other completion arms than the sixteen"
+reads_none(text, NOT_READ_BY_A_COMPLETION)
+# The depth of a chain: the audit hands every start it makes, and every
+# start it asks about outside the two exchange invariants and their
+# witness, depth 0 ("THE EXCHANGE LIMIT" in the audit module's head).
+# That is no start lost only while a start arm reads the depth in its
+# one guard line and nowhere else: each of the three start arms takes
+# the depth last and names it in that line alone (read in the model; a
+# seeded defect's copy drops or moves that one line).
+START_ARMS = ("TurnStartFirst", "TurnStartAfterIncompleteEnd", "TurnStartWhileTheMarkerStands")
+assert sorted(START_ARMS) == sorted(
+    arm for arm in arms if arm.startswith("TurnStart")), "the audit composes other start arms than the three"
+for arm in START_ARMS:
+    head, body = text.split("\n" + arm + "(", 1)[1].split("\n\n", 1)[0].split(") ==\n", 1)
+    parameters = [name.strip() for name in head.split(",")]
+    assert parameters[-1] == "exchange_depth", f"{arm} takes {parameters}, the audit hands it the depth last"
+    naming = [line for line in body.split("\n") if re.search(r"\bexchange_depth\b", line)]
+    assert naming == ["    /\\ (exchange_depth <= 4)"], f"{arm} reads the depth in {naming}, the audit hands it depth 0 on the word of one guard line"
 PY
 
 replace_exact_line() {
@@ -260,6 +486,7 @@ audit_invariants=(
   AuditHandOverAgainOnlyForTheStandingAttempt
   AuditBindOnlyWhileContinuityIsCarried
   AuditBoundaryReconciliationNeverTakesAStandingStart
+  AuditAttemptAnswerFollowsTheTable
   AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit
   AuditCreationBaselinesOnlyWhenItOwesNothing
   AuditUnstatedReplacementOfOwedWorkIsUnresolved
@@ -273,6 +500,32 @@ audit_invariants=(
   AuditNoStartPastTheExchangeLimit
   AuditTheExchangeGuardRefusesNothingElse
 )
+# The whole space is checked in three runs. The first checks every action
+# property and the three audit invariants listed here (the weighing
+# verdict, the hand-over answer and its table); the third checks the two
+# listed for it (the attempt verdict and the continuity answer); the
+# second checks every other audit invariant. A name may stand on one of
+# the two lists only, and must be an audit invariant.
+audit_invariants_of_the_first_run=(
+  AuditVerdictExactlyOne
+  AuditHandOverAgainOnlyForTheStandingAttempt
+  AuditAttemptAnswerFollowsTheTable
+)
+audit_invariants_of_the_third_run=(
+  AuditAttemptVerdictExactlyOne
+  AuditContinuityAnswersTheComparison
+)
+for name in "${audit_invariants_of_the_first_run[@]}" "${audit_invariants_of_the_third_run[@]}"; do
+  if [[ " ${audit_invariants[*]} " != *" ${name} "* ]]; then
+    echo "error: ${name} is not an audit invariant" >&2
+    exit 1
+  fi
+  if [[ " ${audit_invariants_of_the_first_run[*]} " == *" ${name} "* \
+    && " ${audit_invariants_of_the_third_run[*]} " == *" ${name} "* ]]; then
+    echo "error: ${name} is listed for two whole-space runs" >&2
+    exit 1
+  fi
+done
 audit_action_properties=(
   AuditStartOnlyWhileTheClaimStands
   AuditNoStartBesideAnotherOwnersClaim
@@ -305,6 +558,10 @@ audit_action_properties=(
   AuditReconciliationOnlyWhenGranted
   AuditReconciliationOnlyAtTheItemRevision
   AuditReconciliationOnlyOfTheNamedAttempt
+  AuditTerminalPhasesLatch
+  AuditNoStepWritesBothTheRecordAndTheBinding
+  AuditWeighedOnlyByACompletion
+  AuditOffActiveOnlyAFirstRecordOrAnEndWrites
   AuditEndOnlyOfTheStandingStart
   AuditEndOnlyOnAReceiptThatNamesTheStart
   AuditAnyStageAttemptLeavesEffectsUnknown
@@ -321,9 +578,14 @@ audit_action_properties=(
 )
 
 # usage: write_cfg <file> <only> [<steps>]
-# <only> is "" (every audit property), one audit property (that property
-# alone), or "NotAuditWitness<name>" (that witness's negation alone). The
-# generated invariants are checked in every run.
+# <only> is "" (every audit property), "space-a" (every action property
+# and the first whole-space run's audit invariants), "space-c" (the third
+# run's invariants alone), "space-b" (every audit invariant of neither
+# list, alone), one audit property (that property
+# alone), "NotAuditWitness<name>" (that witness's negation alone, an
+# invariant) or "NotAuditStepWitness<name>" (that step witness's negation
+# alone, an action property). The generated invariants are checked in
+# every run.
 write_cfg() {
   local cfg="$1" only="$2" steps="${3:-${max_steps}}"
   cp "${ci_cfg}" "${cfg}"
@@ -340,7 +602,29 @@ write_cfg() {
       listed+="${listed:+
 }  ${name}"
     done
-  elif [[ " ${audit_action_properties[*]} " == *" ${only} "* ]]; then
+  elif [[ "${only}" == "space-a" ]]; then
+    for name in "${audit_action_properties[@]}"; do
+      properties+="${properties:+
+}  ${name}"
+    done
+    for name in "${audit_invariants_of_the_first_run[@]}"; do
+      listed+="${listed:+
+}  ${name}"
+    done
+  elif [[ "${only}" == "space-b" ]]; then
+    for name in "${audit_invariants[@]}"; do
+      if [[ " ${audit_invariants_of_the_first_run[*]} ${audit_invariants_of_the_third_run[*]} " != *" ${name} "* ]]; then
+        listed+="${listed:+
+}  ${name}"
+      fi
+    done
+  elif [[ "${only}" == "space-c" ]]; then
+    for name in "${audit_invariants_of_the_third_run[@]}"; do
+      listed+="${listed:+
+}  ${name}"
+    done
+  elif [[ " ${audit_action_properties[*]} " == *" ${only} "* \
+    || "${only}" == NotAuditStepWitness* ]]; then
     properties="  ${only}"
   elif [[ " ${audit_invariants[*]} " == *" ${only} "* || "${only}" == NotAuditWitness* ]]; then
     listed="  ${only}"
@@ -407,19 +691,30 @@ record() {
   fi
 }
 
+# usage: expects <cfg> <"Invariant X" or "Action property X">; ends the config
+# with the comment line that names the violation its run is expected to
+# report
+expects() {
+  printf '\\* expected: %s\n' "$2" >> "$1"
+}
+
 # usage: expect_violation <name> <"Invariant X" or "Action property X"> [initial];
 # judges the run just made: exactly one whole line names the violation, and
 # TLC's exit status is neither 0 nor the cap's 3. With `initial` the
 # violation is expected in the initial state, for which TLC has a wording of
-# its own.
+# its own ("is violated by the initial state:"): either wording then counts
+# as the violation, and still exactly one line may name it. (The lane-parts
+# self-test runs this script with a stand-in tlc that knows one wording.)
 expect_violation() {
   local name="$1" expected="$2" where="${3:-}"
-  local log="${work_dir}/${name}.log" line count
+  local log="${work_dir}/${name}.log" line count initial_line
   line="Error: ${expected} is violated."
-  if [[ "${where}" == "initial" ]]; then
-    line="Error: ${expected} is violated by the initial state:"
-  fi
   count="$(grep -cxF -- "${line}" "${log}" || true)"
+  if [[ "${where}" == "initial" ]]; then
+    initial_line="Error: ${expected} is violated by the initial state:"
+    count="$(( count + $(grep -cxF -- "${initial_line}" "${log}" || true) ))"
+    line="${line}' or '${initial_line}"
+  fi
   record "${name}" "${count} line(s) '${line}'" "${tlc_status}"
   if [[ "${count}" != "1" || "${tlc_status}" == "0" || "${tlc_status}" == "3" ]]; then
     cat "${log}"
@@ -428,7 +723,7 @@ expect_violation() {
   fi
 }
 
-if [[ -z "${part}" || "${part}" == "quiet" ]]; then
+if [[ "${run_quiet}" == "true" ]]; then
 # First, because it is quick: every audit property and invariant one machine
 # step past the bound, in the quiet world. The withdrawal under the marker
 # off Active is first taken at that step; this run steps through it.
@@ -447,20 +742,137 @@ if [[ "${tlc_status}" != "0" ]] \
 fi
 fi
 
-if [[ -z "${part}" || "${part}" == "space" ]]; then
-safety_cfg="${work_dir}/safety.cfg"
-write_cfg "${safety_cfg}" ""
-run_tlc safety "${safety_cfg}" "${model_dir}" "${safety_workers}" \
-  "${extra_tlc_args[@]+"${extra_tlc_args[@]}"}"
-cat "${work_dir}/safety.log"
-record safety "$(grep -cF -- "Model checking completed. No error has been found." "${work_dir}/safety.log" || true) line(s) 'Model checking completed. No error has been found.'" "${tlc_status}"
-if [[ "${tlc_status}" != "0" ]] \
-  || ! grep -q "Model checking completed. No error has been found." "${work_dir}/safety.log"; then
-  echo "error: attention turn start audit failed (tlc exit ${tlc_status}, bound ${max_steps})" >&2
-  exit 1
-fi
+if [[ "${run_space}" == "true" ]]; then
+# The whole-space runs (not indented under their part: the lines are the
+# runner's as they were).
+# The view's premise, read from the module's text (the head of the module
+# says what rests on it). Outside the witnesses, the variable groups, the
+# initial state and the UNCHANGED frames, a variable the view leaves out
+# is read only after the step (primed), but for a count a step raises by
+# one or is asked to have raised; no step keeps an act's argument (every
+# step that is not that act clears it); and what the view leaves out
+# besides the arguments is named by the steps alone, never by a property.
+AUDIT="${model_dir}/attention_turn_start_audit.tla" python3 - <<'PY'
+import os
+import re
+import sys
+
+text = open(os.environ["AUDIT"]).read()
+body = text.split("\nEXTENDS model\n", 1)[1]
+lines = [line.split("\\*", 1)[0].rstrip() for line in body.split("\n")]
+start = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?=\(| ==)")
+definitions, name = {}, None
+declared, in_variables = [], False
+for line in lines:
+    if line.startswith("VARIABLES"):
+        in_variables = True
+        continue
+    match = start.match(line)
+    if match:
+        in_variables = False
+        name = match.group(1)
+        definitions[name] = line[match.end():]
+    elif in_variables:
+        declared += re.findall(r"[a-z_]+", line)
+    elif name is not None:
+        definitions[name] += "\n" + line
+assert declared and len(declared) == len(set(declared)), declared
+# A definition's text from here on is what follows its "==".
+definitions = {name: text.split("==", 1)[1] for name, text in definitions.items()}
+word = r"[A-Za-z_][A-Za-z0-9_]*"
+groups = {name for name, text in definitions.items()
+          if re.fullmatch(r"\s*<<[\sA-Za-z0-9_,]*>>\s*", text)}
+
+
+def members(names):
+    """The audit variables a list of variables and variable groups names
+    (a generated variable or a group of them names none)."""
+    out = []
+    for item in names:
+        if item in declared:
+            out.append(item)
+        elif item in groups:
+            out += members(re.findall(word, definitions[item]))
+    return out
+
+
+view = re.findall(word, definitions["AuditWholeSpaceView"])
+assert all(item == "vars" or item in declared or item in groups for item in view), view
+viewed = set(members(view))
+left_out = [name for name in declared if name not in viewed]
+arguments = set(members(["argumentVars"]))
+assert arguments and arguments <= set(left_out), "the view keeps an argument"
+# The definitions the next-state relation is made of.
+steps, queue = set(), ["AuditNext"]
+while queue:
+    name = queue.pop()
+    if name in steps:
+        continue
+    steps.add(name)
+    queue += [item for item in re.findall(word, definitions[name]) if item in definitions]
+errors = []
+for name, text in definitions.items():
+    witness = name.startswith("AuditWitness") or name.startswith("NotAudit")
+    if not witness:
+        for other in re.findall(r"\b(?:AuditWitness|NotAudit)[A-Za-z0-9_]*", text):
+            errors.append(f"{name} names the witness {other}")
+    if witness or name in groups or name == "AuditInit":
+        continue
+    frames = re.findall(r"UNCHANGED\s+<<([^>]*)>>", text) + re.findall(r"UNCHANGED\s+(" + word + ")", text)
+    for frame in frames:
+        for variable in sorted(arguments & set(members(re.findall(word, frame)))):
+            errors.append(f"{name} keeps the argument {variable} over a step")
+    text = re.sub(r"UNCHANGED\s+<<[^>]*>>", " ", text)
+    text = re.sub(r"UNCHANGED\s+" + word, " ", text)
+    text = re.sub(r"\b([a-z_]+)' = \1 \+ 1\b", " ", text)
+    text = re.sub(r"\b([a-z_]+)' # \1\b", " ", text)
+    for variable in left_out:
+        if re.search(r"\b" + variable + r"\b(?!')", text):
+            errors.append(f"{name} reads {variable}, which the view leaves out")
+        elif variable not in arguments and name not in steps and re.search(r"\b" + variable + r"\b", text):
+            errors.append(f"{name} is no step and reads {variable}', which a step may leave as it was")
+if errors:
+    sys.exit("error: the whole-space view does not hold for this module:\n  " + "\n  ".join(errors))
+print(f"the whole-space view leaves out {len(left_out)} of {len(declared)} audit variables: "
+      + ", ".join(left_out))
+PY
+for run in a b c; do
+  if [[ -n "${space_run}" && "${space_run}" != "${run}" ]]; then
+    continue
+  fi
+  safety_cfg="${work_dir}/safety-${run}.cfg"
+  write_cfg "${safety_cfg}" "space-${run}"
+  printf 'VIEW AuditWholeSpaceView\n' >> "${safety_cfg}"
+  run_tlc "safety-${run}" "${safety_cfg}" "${model_dir}" "${safety_workers}" \
+    "${extra_tlc_args[@]+"${extra_tlc_args[@]}"}"
+  cat "${work_dir}/safety-${run}.log"
+  record "safety-${run}" "$(grep -cF -- "Model checking completed. No error has been found." "${work_dir}/safety-${run}.log" || true) line(s) 'Model checking completed. No error has been found.'" "${tlc_status}"
+  if [[ "${tlc_status}" != "0" ]] \
+    || ! grep -q "Model checking completed. No error has been found." "${work_dir}/safety-${run}.log"; then
+    echo "error: attention turn start audit failed in whole-space run ${run} (tlc exit ${tlc_status}, bound ${max_steps})" >&2
+    exit 1
+  fi
+done
 fi
 
+if [[ "${run_witnesses}" == "true" ]]; then
+# The witness runs (not indented under their part either). A witness
+# belongs to one of two groups by its place in the two lists below taken
+# as one: the first, third, fifth ... to a, the others to b. --part
+# witnesses-a and --part witnesses-b each run one group and pass over the
+# other's witnesses.
+witness_number=0
+witnesses_run=0
+# usage: witness_is_passed_over; counts the next witness and says whether
+# this run passes over it
+witness_is_passed_over() {
+  witness_number=$(( witness_number + 1 ))
+  if [[ -n "${witness_group}" && "${witness_group}" != "$(group_of "${witness_number}" ab)" ]]; then
+    return 0
+  fi
+  witnesses_run=$(( witnesses_run + 1 ))
+  return 1
+}
 for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimReadAsClaimLost \
   ClaimUnderAnotherKeyReadAsClaimLost NoStartBesideAnotherOwnersClaim \
   NoStartOnTheTargetsLapsedClaim OptedOutStartsNothing CompletionWhileOptedOut \
@@ -489,6 +901,9 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   PausedRecordUnderTheMarkerTakesAnothersMark \
   CreationByAnotherStartsWithNoSecondWrite \
   ReplacementOfABindingBehindItsItemByWhoMadeIt \
+  OutstandingTurnWhilePaused OutstandingTurnWhileSuperseded OutstandingTurnWhileStopped \
+  OwedTurnWhilePausedStartsNothing OwedTurnWhileSupersededStartsNothing \
+  OwedTurnWhileStoppedStartsNothing OptedOutWithNoLedger \
   EndedIncompleteStartsNothing EndThatStagedNothingIsOwedAgain \
   StartAfterAnIncompleteEndUnderTheNextCount MarkerStaysThroughTheLaterCompletion \
   OrdinaryReconciliationKeepsTheMarker AcknowledgmentBaselinesAndClearsTheMarker \
@@ -502,8 +917,8 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   NamedWriteDuringTheLaterStartIsKeptByItsCompletion \
   LastLinkOfAChainStarts \
   StartWithdrawnWhilePausedIsPutBackWithoutItsMark; do
-  if [[ -n "${part}" && "${part}" != "witnesses" ]]; then
-    break
+  if witness_is_passed_over; then
+    continue
   fi
   cfg="${work_dir}/witness-${witness}.cfg"
   witness_steps="${max_steps}"
@@ -512,6 +927,7 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   fi
   write_cfg "${cfg}" "NotAuditWitness${witness}" "${witness_steps}"
   narrow_cfg "witness-${witness}" "${cfg}"
+  expects "${cfg}" "Invariant NotAuditWitness${witness}"
   # One worker: TLC explores breadth first in order and prints the whole
   # trace of the shallowest state that reaches the witness.
   run_tlc "witness-${witness}" "${cfg}" "${model_dir}" 1 \
@@ -522,7 +938,53 @@ for witness in StartUnderALiveClaim LapsedLeaseReadAsClaimLost ReleasedClaimRead
   echo "witness ${witness} reached in ${depth} states"
 done
 
-if [[ "${run_mutants}" == "true" && ( -z "${part}" || "${part}" == "mutants" ) ]]; then
+# The step witnesses: each is an action property that says its step is
+# never taken, checked alone, and TLC must refute it. The trace ends in the
+# step: the first record, the completion, the withdrawal, the
+# reconciliation and the two acknowledgments that keep no mark taken
+# while the binding is paused, replaced and stopped,
+# the lifecycle steps into and inside those phases, the write of the
+# binding's own target taken by each of that arm's six copies, and the
+# mark of another's write taken in a paused binding by each of its three
+# arms there (the two after an incomplete end in the quiet world, see
+# narrow_runs).
+for witness in FirstRecordWhilePaused FirstRecordWhileSuperseded FirstRecordWhileStopped \
+  CompletionWhilePaused CompletionWhileSuperseded CompletionWhileStopped \
+  WithdrawalWhilePaused WithdrawalWhileSuperseded WithdrawalWhileStopped \
+  ReconciliationWhilePaused ReconciliationWhileSuperseded ReconciliationWhileStopped \
+  AcknowledgmentOfAnEndedRecordWhilePaused AcknowledgmentOfAnEndedRecordWhileSuperseded \
+  AcknowledgmentOfAnEndedRecordWhileStopped AcknowledgmentOfAPastEndWhilePaused \
+  AcknowledgmentOfAPastEndWhileSuperseded AcknowledgmentOfAPastEndWhileStopped \
+  PauseOfAPausedBinding ReplacementOfAPausedBinding StopOfAnActiveBinding \
+  StopOfAPausedBinding \
+  PursuerWriteOfABaselinedRecord PursuerWriteOfAWeighedRecord \
+  PursuerWriteOfABaselinedRecordWhilePaused PursuerWriteOfAWeighedRecordWhilePaused \
+  OwnWriteOfAStartedRecord OwnWriteOfAStartedRecordWhilePaused \
+  AnothersMarkOfAStartedRecordWhilePaused AnothersMarkOfAnEndedRecordWhilePaused \
+  AnothersMarkUnderTheMarkerWhilePaused; do
+  if witness_is_passed_over; then
+    continue
+  fi
+  cfg="${work_dir}/step-witness-${witness}.cfg"
+  write_cfg "${cfg}" "NotAuditStepWitness${witness}"
+  narrow_cfg "step-witness-${witness}" "${cfg}"
+  expects "${cfg}" "Action property NotAuditStepWitness${witness}"
+  # One worker: the trace is whole and ends in the shallowest such step.
+  run_tlc "step-witness-${witness}" "${cfg}" "${model_dir}" 1 \
+    "${extra_tlc_args[@]+"${extra_tlc_args[@]}"}"
+  log="${work_dir}/step-witness-${witness}.log"
+  expect_violation "step-witness-${witness}" "Action property NotAuditStepWitness${witness}"
+  depth="$(grep -cE '^State [0-9]+:' "${log}" || true)"
+  echo "step witness ${witness} taken after ${depth} states"
+done
+echo "witnesses reached: ${witnesses_run} of the ${witness_number} in the two lists"
+if (( witnesses_run == 0 )); then
+  echo "error: no witness was run" >&2
+  exit 1
+fi
+fi
+
+if [[ "${run_mutants}" == "true" ]]; then
   # Shared by every mutant edit: each helper rewrites the copied generated
   # model in place and requires exactly one match.
   mutate_prelude='
@@ -571,6 +1033,18 @@ def frame_variables(arm):
     inner = definitions[0].split("<<", 1)[1].rsplit(">>", 1)[0]
     return frames[0], [variable.strip() for variable in inner.split(",")]
 
+def write_instead_of_keeping(arm, variable, expression):
+    """Make the arm write variable (to expression) where its one named frame kept it."""
+    frame, variables = frame_variables(arm)
+    assert variable in variables, f"the frame of {arm} does not keep {variable}: {variables}"
+    kept = ", ".join(name for name in variables if name != variable)
+    replace_arm_line(
+        arm,
+        frame,
+        "    /\\ " + variable + chr(39) + " = " + expression + "\n    /\\ UNCHANGED << " + kept + " >>",
+        whole_line=True,
+    )
+
 # The generated lines, whole, of the owed guard of the start arm and of the
 # guard of the mark arms on a baselined or weighed record, and the clause
 # both end in.
@@ -584,8 +1058,19 @@ AT_OR_BEHIND = "(item_revision >= weighed_item_revision)"
   # edit on stdin (run after the prelude above) that rewrites the copied
   # generated model in place, then checks the one property and requires TLC
   # to report the expected violation.
+  # A seeded defect belongs to one of three groups by its place in this
+  # file: the first, fourth, seventh ... to a, the second, fifth ... to b,
+  # the third, sixth ... to c. --part mutants-a, mutants-b and mutants-c
+  # each run one group and pass over the others' defects.
+  mutant_number=0
+  mutants_run=0
   mutate() {
     local name="$1" property="$2" expected="$3" where="${4:-}"
+    mutant_number=$(( mutant_number + 1 ))
+    if [[ -n "${mutant_group}" && "${mutant_group}" != "$(group_of "${mutant_number}" abc)" ]]; then
+      return 0
+    fi
+    mutants_run=$(( mutants_run + 1 ))
     local dir="${work_dir}/mutant-${name}"
     mkdir -p "${dir}"
     cp "${model_dir}"/*.tla "${dir}/"
@@ -593,7 +1078,84 @@ AT_OR_BEHIND = "(item_revision >= weighed_item_revision)"
       printf '%s\n' "${mutate_prelude}"
       cat
       printf '%s\n' 'open(model_path, "w").write(model)'
-    } | MODEL="${dir}/model.tla" python3 -
+      # The audit asks the first record only where there is no record, on
+      # the word of each first-record arm's own conjunct: a seeded defect
+      # that removed that conjunct could not be refused by TLC, so the
+      # runner refuses it here.
+      printf '%s\n' \
+        'for arm in sorted(set(re.findall(r"^(InitializeWeighing[A-Za-z]*)\(", model, re.M))):' \
+        '    body = model.split("\n" + arm + "(", 1)[1].split("\n\n", 1)[0].split("\n")[1:]' \
+        '    assert "    /\\ (weighing_record = \"NoRecord\")" in body, f"a seeded defect may not remove the no-record conjunct of {arm}: the audit asks the first record only where there is no record"' \
+        '# Nor may one remove the phase conjunct of a per-phase copy, the marker' \
+        '# conjunct of an arm that asks for a marker or the conjunct by which an' \
+        '# ordinary reconciliation acknowledges nothing: the audit offers a copy' \
+        '# only in its phase, those arms only where a marker stands and the' \
+        '# ordinary reconciliation only without the word.' \
+        'PHASED_COPIES = [(family, copy) for family in ("TurnCompleted", "TurnCompletedKeepingAnothersMark", "TurnCompletedOverItsOwnWrites", "TurnCompletedOverItsOwnWritesKeepingAnothersMark", "WithdrawTurnStart", "ReconcileWeighing", "ReconcileAcknowledgingIncompleteEnd", "AcknowledgeIncompleteEnd", "ReconcileAcknowledgingIncompleteEndKeepingAnothersMark", "AcknowledgeIncompleteEndKeepingAnothersMark", "AcknowledgeIncompleteEndAwaitsTheLaterStart", "ObserveContinuityCarried", "ObserveContinuityNotCarried") for copy in ("Active", "Paused", "Superseded", "Stopped")]' \
+        'PHASED_COPIES += [("WithdrawTurnStartUnderTheMarkerNotActive", copy) for copy in ("Paused", "Superseded", "Stopped")]' \
+        'UNDER_THE_MARKER = [family + copy for family, copy in PHASED_COPIES' \
+        '                    if "Acknowledg" in family or family == "WithdrawTurnStartUnderTheMarkerNotActive"]' \
+        'UNDER_THE_MARKER += ["WithdrawTurnStartRestoringTheMark", "WithdrawTurnStartUnderTheMarker",' \
+        '                     "TurnEndedNeverStagedRestoringTheMark", "TurnEndedNeverStagedUnderTheMarker",' \
+        '                     "TurnStartWhileTheMarkerStands", "MarkAnothersWriteWhileTheMarkerStands",' \
+        '                     "MarkAnothersWriteWhileTheMarkerStandsPaused"]' \
+        'WITHOUT_THE_WORD = ["ReconcileWeighing" + copy for copy in ("Active", "Paused", "Superseded", "Stopped")]' \
+        'for family, copy in PHASED_COPIES:' \
+        '    body = model.split("\n" + family + copy + "(", 1)[1].split("\n\n", 1)[0].split("\n")[1:]' \
+        '    assert "    /\\ phase = \"" + copy + "\"" in body, f"a seeded defect may not remove the phase conjunct of {family}{copy}"' \
+        'for arm in UNDER_THE_MARKER:' \
+        '    body = model.split("\n" + arm + "(", 1)[1].split("\n\n", 1)[0].split("\n")[1:]' \
+        '    assert "    /\\ (incomplete_end_starts # 0)" in body, f"a seeded defect may not remove the marker conjunct of {arm}"' \
+        'for arm in WITHOUT_THE_WORD:' \
+        '    body = model.split("\n" + arm + "(", 1)[1].split("\n\n", 1)[0].split("\n")[1:]' \
+        '    assert "    /\\ (acknowledges_incomplete_end = FALSE)" in body, f"a seeded defect may not remove the conjunct by which {arm} acknowledges nothing"' \
+        '# Nor the two conjuncts on whose word four of the end arms are offered' \
+        '# only on a started record of an Active binding.' \
+        'for arm in ("TurnEndedNeverStaged", "TurnEndedNeverStagedRestoringTheMark", "TurnEndedNeverStagedUnderTheMarker", "TurnEndedIncompleteOverItsOwnMark"):' \
+        '    body = model.split("\n" + arm + "(", 1)[1].split("\n\n", 1)[0].split("\n")[1:]' \
+        '    assert "    /\\ phase = \"Active\"" in body, f"a seeded defect may not remove the phase conjunct of {arm}"' \
+        '    assert "    /\\ (weighing_record = \"Started\")" in body, f"a seeded defect may not remove the started conjunct of {arm}"' \
+        '# Nor may one make an arm read an argument the audit hands it one value' \
+        '# for: a first-record arm that names only the origin, in every copy; an' \
+        '# attempt verdict, in the copy the attempt verdict invariant is checked on.' \
+        'NOT_READ_BY_A_FIRST_RECORD = {' \
+        '    "InitializeWeighingUnresolved": (["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"], ["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"][2:]),' \
+        '    "InitializeWeighingUnresolvedNotActivePaused": (["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"], ["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"][2:]),' \
+        '    "InitializeWeighingUnresolvedNotActiveSuperseded": (["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"], ["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"][2:]),' \
+        '    "InitializeWeighingUnresolvedNotActiveStopped": (["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"], ["origin", "item_revision", "creator", "mode", "replaced_record", "replaced_weighed_item_revision"][2:]),' \
+        '}' \
+        'NOT_READ_BY_AN_ATTEMPT_VERDICT = {' \
+        '    "ClassifyAttemptOptedOut": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),' \
+        '    "ClassifyAttemptContinuityNotCarried": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),' \
+        '    "ClassifyAttemptUntrusted": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),' \
+        '    "ClassifyAttemptNotActivePaused": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),' \
+        '    "ClassifyAttemptNotActiveSuperseded": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),' \
+        '    "ClassifyAttemptNotActiveStopped": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),' \
+        '    "ClassifyAttemptEndedIncomplete": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"]),' \
+        '    "ClassifyAttemptNotTheStandingStart": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"][1:]),' \
+        '    "ClassifyAttemptClaimLost": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"][1:]),' \
+        '    "ClassifyAttemptAnotherTarget": (["attempt_starts", "handover_target_is_recorded", "deduplication"], ["attempt_starts", "handover_target_is_recorded", "deduplication"][2:]),' \
+        '    "ClassifyAttemptHandOverAgain": (["attempt_starts", "handover_target_is_recorded", "deduplication"], []),' \
+        '    "ClassifyAttemptDoNotResubmit": (["attempt_starts", "handover_target_is_recorded", "deduplication"], []),' \
+        '}' \
+        '' \
+        '' \
+        'def reads_none(source, table):' \
+        '    """Each arm of the table begins with the parameters the audit hands it' \
+        '    in that order, and its text names none of the ones the audit hands it' \
+        '    one value for."""' \
+        '    for arm, (leading, unread) in table.items():' \
+        '        head, body = source.split("\n" + arm + "(", 1)[1].split("\n\n", 1)[0].split(") ==\n", 1)' \
+        '        parameters = [name.strip() for name in head.split(",")]' \
+        '        assert parameters[:len(leading)] == leading, f"{arm} takes {parameters}, the audit hands it {leading} first"' \
+        '        for name in unread:' \
+        '            assert not re.search(r"\b" + name + r"\b", body), f"{arm} reads {name}, for which the audit hands it one value"' \
+        '' \
+        '' \
+        'reads_none(model, NOT_READ_BY_A_FIRST_RECORD)' \
+        'if os.environ["AUDIT_CHECKED_PROPERTY"] == "AuditAttemptVerdictExactlyOne":' \
+        '    reads_none(model, NOT_READ_BY_AN_ATTEMPT_VERDICT)'
+    } | MODEL="${dir}/model.tla" AUDIT_CHECKED_PROPERTY="${property}" python3 -
     if cmp -s "${model_dir}/model.tla" "${dir}/model.tla"; then
       echo "error: mutant ${name} left the generated model unchanged" >&2
       exit 1
@@ -601,6 +1163,7 @@ AT_OR_BEHIND = "(item_revision >= weighed_item_revision)"
     local cfg="${work_dir}/mutant-${name}.cfg"
     write_cfg "${cfg}" "${property}" "${mutant_steps:-${max_steps}}"
     narrow_cfg "mutant-${name}" "${cfg}"
+    expects "${cfg}" "${expected}"
     # One worker: the violation reported is the shallowest one.
     run_tlc "mutant-${name}" "${cfg}" "${dir}" 1 \
       "${extra_tlc_args[@]+"${extra_tlc_args[@]}"}"
@@ -1190,6 +1753,337 @@ PY
     "Action property AuditReconciliationOnlyOfAnOpenOrUncarriedRecord" <<'PY'
 replace_arm_line("ReconcileWeighingActive", 'weighing_record = "Started"', "    /\\ TRUE")
 PY
+
+  # ---- The arms of a binding that is not Active, and the lifecycle arms.
+  # The copies of an arm for Paused, Superseded and Stopped come from one
+  # catalog arm each, so a wrong copy is the generator's defect: every such
+  # copy the audit composes takes at least one defect here, and so does
+  # every lifecycle arm of a paused binding.
+  #
+  # usage: arm_defect <name> <"Action property"|"Invariant"> <property> <arm>
+  #        <the generated line> [<the line in its place, default "/\ TRUE">]
+  arm_defect() {
+    local name="$1" kind="$2" property="$3"
+    export AUDIT_DEFECT_ARM="$4" AUDIT_DEFECT_LINE="$5"
+    export AUDIT_DEFECT_INSTEAD="${6:-    /\\ TRUE}"
+    mutate "${name}" "${property}" "${kind} ${property}" <<'PY'
+replace_arm_line(
+    os.environ["AUDIT_DEFECT_ARM"], os.environ["AUDIT_DEFECT_LINE"],
+    os.environ["AUDIT_DEFECT_INSTEAD"], whole_line=True,
+)
+PY
+  }
+  lower() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+  }
+  count_line_of_an_end='    /\ (weighing_starts = (offered_starts + 1))'
+  revision_line_of_an_end='    /\ (weighed_item_revision = item_revision)'
+  started_line='    /\ (weighing_record = "Started")'
+  grant_line='    /\ (grant = "HostOperator")'
+  fence_line='    /\ (fenced_item_revision = item_revision)'
+  attempt_line_of_a_reconciliation='    /\ (weighing_starts = offered_starts)'
+  open_or_uncarried_line='    /\ (IF (weighing_record = "Started") THEN TRUE ELSE (IF (weighing_record = "Unresolved") THEN TRUE ELSE (IF (weighing_record = "EndedIncomplete") THEN TRUE ELSE (IF (record_epoch # ledger_epoch) THEN TRUE ELSE (item_revision < weighed_item_revision)))))'
+  boundary_line='    /\ (IF (scope = "NamedRecord") THEN TRUE ELSE (IF ((weighing_record # "Started") /\ (weighing_record # "EndedIncomplete")) THEN TRUE ELSE (record_epoch # ledger_epoch)))'
+  carried_line_of_the_answer='    /\ attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions)'
+  not_carried_line_of_the_answer='    /\ (attention_continuity_carried(witness_names_ledger, witness_epoch, ledger_epoch, witness_starts, ledger_starts, witness_resolutions, ledger_resolutions) = FALSE)'
+
+  # One defect at least in each phase's copy of the first record, the
+  # completion, the withdrawal, the reconciliation and the two continuity
+  # answers: a baselined first record and one that owes a turn (only an
+  # Active binding's creation owes one), an end taken whatever count it was
+  # offered under, a reconciliation with no grant, a reconciliation behind
+  # the boundary that takes a standing start, and an answer given whatever
+  # the comparison says.
+  for phase in Paused Superseded Stopped; do
+    while_phase="while_$(lower "${phase}")"
+    arm_defect "first_record_baselined_${while_phase}" "Action property" \
+      AuditFirstRecordOffActiveIsUnresolved "InitializeWeighingUnresolvedNotActive${phase}" \
+      "    /\\ weighing_record' = \"Unresolved\"" "    /\\ weighing_record' = \"Baselined\""
+    arm_defect "first_record_owes_a_turn_${while_phase}" "Action property" \
+      AuditFirstRecordOffActiveIsUnresolved "InitializeWeighingUnresolvedNotActive${phase}" \
+      "    /\\ weighing_record' = \"Unresolved\"" "    /\\ weighing_record' = \"NeverWeighed\""
+    arm_defect "completion_of_an_earlier_start_${while_phase}" "Action property" \
+      AuditCompletionOnlyOfItsOwnStart "TurnCompleted${phase}" "${count_line_of_an_end}"
+    arm_defect "withdrawal_of_another_start_${while_phase}" "Action property" \
+      AuditWithdrawalOnlyOfItsOwnStart "WithdrawTurnStart${phase}" "${count_line_of_an_end}"
+    arm_defect "reconciliation_without_a_grant_${while_phase}" "Action property" \
+      AuditReconciliationOnlyWhenGranted "ReconcileWeighing${phase}" "${grant_line}"
+    arm_defect "reconciliation_behind_the_boundary_of_a_standing_start_${while_phase}" \
+      Invariant AuditBoundaryReconciliationNeverTakesAStandingStart \
+      "ReconcileWeighing${phase}" "${boundary_line}"
+    arm_defect "continuity_called_carried_${while_phase}" Invariant \
+      AuditContinuityAnswersTheComparison "ObserveContinuityCarried${phase}" \
+      "${carried_line_of_the_answer}"
+    arm_defect "continuity_called_not_carried_${while_phase}" Invariant \
+      AuditContinuityAnswersTheComparison "ObserveContinuityNotCarried${phase}" \
+      "${not_carried_line_of_the_answer}"
+  done
+
+  # The copies of the two acknowledgments that keep no mark, each taken
+  # with no grant: the one of an ended record, and the one of an end the
+  # record has moved on from.
+  for phase in Paused Superseded Stopped; do
+    while_phase="while_$(lower "${phase}")"
+    arm_defect "acknowledging_reconciliation_without_a_grant_${while_phase}" "Action property" \
+      AuditReconciliationOnlyWhenGranted "ReconcileAcknowledgingIncompleteEnd${phase}" \
+      "${grant_line}"
+    arm_defect "acknowledgment_of_a_past_end_without_a_grant_${while_phase}" "Action property" \
+      AuditReconciliationOnlyWhenGranted "AcknowledgeIncompleteEnd${phase}" "${grant_line}"
+  done
+
+  # The other guards of an end, each in one copy: the completion's revision,
+  # the withdrawal's revision, a withdrawal of a record that is not started,
+  # the reconciliation's fence, attempt and open-or-uncarried guards, and a
+  # completion, a withdrawal and a reconciliation that do not ask whether
+  # continuity is carried.
+  arm_defect completion_without_revision_guard_while_superseded "Action property" \
+    AuditCompletionOnlyOfTheStartedRevision TurnCompletedSuperseded "${revision_line_of_an_end}"
+  arm_defect withdrawal_at_another_revision_while_stopped "Action property" \
+    AuditWithdrawalOnlyOfItsOwnStart WithdrawTurnStartStopped "${revision_line_of_an_end}"
+  arm_defect withdrawal_of_a_record_not_started_while_superseded "Action property" \
+    AuditWithdrawalOnlyOfItsOwnStart WithdrawTurnStartSuperseded "${started_line}"
+  arm_defect reconciliation_without_the_item_fence_while_stopped "Action property" \
+    AuditReconciliationOnlyAtTheItemRevision ReconcileWeighingStopped "${fence_line}"
+  arm_defect reconciliation_of_another_attempt_while_paused "Action property" \
+    AuditReconciliationOnlyOfTheNamedAttempt ReconcileWeighingPaused \
+    "${attempt_line_of_a_reconciliation}"
+  arm_defect reconciliation_of_any_record_while_superseded "Action property" \
+    AuditReconciliationOnlyOfAnOpenOrUncarriedRecord ReconcileWeighingSuperseded \
+    "${open_or_uncarried_line}"
+  arm_defect completion_without_continuity_while_stopped "Action property" \
+    AuditResolutionOnlyWhileContinuityIsCarried TurnCompletedStopped "${CONTINUITY_GUARD}"
+  arm_defect withdrawal_without_continuity_while_superseded "Action property" \
+    AuditResolutionOnlyWhileContinuityIsCarried WithdrawTurnStartSuperseded "${CONTINUITY_GUARD}"
+  arm_defect reconciliation_without_continuity_while_paused "Action property" \
+    AuditResolutionOnlyWhileContinuityIsCarried ReconcileWeighingPaused "${CONTINUITY_GUARD}"
+
+  # A completion of a record that is not started: of a reconciled record, on
+  # an Active binding and on a stopped one.
+  arm_defect completion_of_a_record_not_started "Action property" \
+    AuditWeighedOnlyByACompletion TurnCompletedActive "${started_line}"
+  arm_defect completion_of_a_record_not_started_while_stopped "Action property" \
+    AuditWeighedOnlyByACompletion TurnCompletedStopped "${started_line}"
+
+  # A trust conjunct dropped in a copy: the write is taken on a record the
+  # ledger's evidence does not carry.
+  arm_defect completion_on_a_row_of_another_binding_while_stopped "Action property" \
+    AuditNothingWrittenOnAnUntrustedRecord TurnCompletedStopped "${names_line}"
+  arm_defect withdrawal_on_a_row_of_another_epoch_while_superseded "Action property" \
+    AuditNothingWrittenOnAnUntrustedRecord WithdrawTurnStartSuperseded "${epoch_line}"
+  # (No copy drops a completion's "not ahead of its item": the completion's
+  # own two bounds refuse that record, see above.)
+  arm_defect completion_on_a_row_of_another_epoch_while_paused "Action property" \
+    AuditNothingWrittenOnAnUntrustedRecord TurnCompletedPaused "${epoch_line}"
+  arm_defect reconciliation_on_a_row_of_another_binding_while_stopped "Action property" \
+    AuditNothingWrittenOnAnUntrustedRecord ReconcileWeighingStopped "${names_line}"
+
+  # The pursuer's write in the three copies the defects above do not edit
+  # (a weighed record of an Active binding, and a baselined and a weighed
+  # record of a paused one): in each a write that passes over a revision, a
+  # write past the item and a write on a row of another epoch and of
+  # another binding; and each paused copy also taken in a phase that takes
+  # no pursuer's write (a replaced binding, a stopped one).
+  for copy in weighed_record:WeighedActive \
+    baselined_record_while_paused:BaselinedPaused \
+    weighed_record_while_paused:WeighedPaused; do
+    arm="WeighPursuerWrite${copy##*:}"
+    arm_defect "pursuer_write_over_a_broken_chain_on_a_${copy%%:*}" "Action property" \
+      AuditPursuerWriteMovesTheRecordOneRevision "${arm}" \
+      '    /\ (written_item_revision = (weighed_item_revision + 1))'
+    arm_defect "pursuer_write_past_the_item_on_a_${copy%%:*}" "Action property" \
+      AuditPursuerWriteMovesTheRecordOneRevision "${arm}" \
+      "${pursuer_write_past_the_item_line}"
+    trust_defect "pursuer_write_on_a_row_of_another_epoch_on_a_${copy%%:*}" "${arm}" \
+      "${epoch_line}"
+    trust_defect "pursuer_write_on_a_row_of_another_binding_on_a_${copy%%:*}" "${arm}" \
+      "${names_line}"
+  done
+  # usage: pursuer_write_in_another_phase <name> <property> <arm> <phase>
+  pursuer_write_in_another_phase() {
+    local name="$1" property="$2"
+    export AUDIT_DEFECT_ARM="$3" AUDIT_DEFECT_PHASE="$4"
+    mutate "${name}" "${property}" "Action property ${property}" <<'PY'
+arm = os.environ["AUDIT_DEFECT_ARM"]
+replace_arm_line(
+    arm,
+    '    /\\ phase = "Paused"',
+    '    /\\ (phase = "Paused" \\/ phase = "' + os.environ["AUDIT_DEFECT_PHASE"] + '")',
+    whole_line=True,
+)
+replace_arm_line(arm, "    /\\ phase' = \"Paused\"", "    /\\ phase' = phase", whole_line=True)
+PY
+  }
+  pursuer_write_in_another_phase pursuer_write_on_a_baselined_record_while_superseded \
+    AuditOffActiveOnlyAFirstRecordOrAnEndWrites WeighPursuerWriteBaselinedPaused Superseded
+  pursuer_write_in_another_phase pursuer_write_on_a_weighed_record_while_stopped \
+    AuditPursuerWriteMovesTheRecordOneRevision WeighPursuerWriteWeighedPaused Stopped
+  # The paused copy of that write on a started record, taken in a replaced
+  # binding as well.
+  pursuer_write_in_another_phase own_write_on_a_started_record_while_superseded \
+    AuditOffActiveOnlyAFirstRecordOrAnEndWrites WeighPursuerWriteStartedPaused Superseded
+  # The mark of another's write on a started record of a paused binding,
+  # taken in a replaced binding as well (the same edit of the arm's phase).
+  pursuer_write_in_another_phase anothers_mark_on_a_started_record_while_superseded \
+    AuditOffActiveOnlyAFirstRecordOrAnEndWrites MarkAnothersWriteWhileStartedPaused Superseded
+
+  # A "not active" verdict arm that answers in another phase than its own:
+  # that phase has two verdicts and its own has none. One for each copy of
+  # the weighing classification and of the attempt classification.
+  for pair in Paused:Superseded Superseded:Stopped Stopped:Paused; do
+    own="${pair%%:*}"
+    other="${pair##*:}"
+    arm_defect "weighing_verdict_of_$(lower "${own}")_answered_while_$(lower "${other}")" \
+      Invariant AuditVerdictExactlyOne "ClassifyWeighingNotActive${own}" \
+      "    /\\ phase = \"${own}\"" "    /\\ phase = \"${other}\""
+    arm_defect "attempt_verdict_of_$(lower "${own}")_answered_while_$(lower "${other}")" \
+      Invariant AuditAttemptVerdictExactlyOne "ClassifyAttemptNotActive${own}" \
+      "    /\\ phase = \"${own}\"" "    /\\ phase = \"${other}\""
+  done
+
+  # A lifecycle arm of a paused binding that also writes the record.
+  # usage: lifecycle_defect <name> <property> <arm> <variable> <expression>
+  lifecycle_defect() {
+    local name="$1" property="$2"
+    export AUDIT_DEFECT_ARM="$3" AUDIT_DEFECT_VARIABLE="$4" AUDIT_DEFECT_EXPRESSION="$5"
+    mutate "${name}" "${property}" "Action property ${property}" <<'PY'
+write_instead_of_keeping(
+    os.environ["AUDIT_DEFECT_ARM"], os.environ["AUDIT_DEFECT_VARIABLE"],
+    os.environ["AUDIT_DEFECT_EXPRESSION"],
+)
+PY
+  }
+  # A stop and a second pause that end the outstanding turn as its
+  # completion would: the record's own properties cannot tell that step
+  # from a completion; that it also moved the binding is what refuses it.
+  completes_the_turn='(IF (weighing_record = "Started") THEN "Weighed" ELSE weighing_record)'
+  lifecycle_defect stop_of_a_paused_binding_completes_its_turn \
+    AuditNoStepWritesBothTheRecordAndTheBinding StopPaused weighing_record \
+    "${completes_the_turn}"
+  lifecycle_defect pause_of_a_paused_binding_completes_its_turn \
+    AuditNoStepWritesBothTheRecordAndTheBinding PausePaused weighing_record \
+    "${completes_the_turn}"
+  # A resume that takes a started record to baselined, and a replacement
+  # that takes an unresolved one there: neither is a reconciliation.
+  lifecycle_defect resume_reconciles_a_started_record \
+    AuditStartedLeavesOnlyByItsEndOrAReconciliation ResumePaused weighing_record \
+    '(IF (weighing_record = "Started") THEN "Baselined" ELSE weighing_record)'
+  lifecycle_defect replacement_of_a_paused_binding_resolves_its_record \
+    AuditUnresolvedLeavesOnlyByAReconciliation SupersedePaused weighing_record \
+    '(IF (weighing_record = "Unresolved") THEN "Baselined" ELSE weighing_record)'
+
+  # A stopped binding resumed (the resume also taken from Stopped, the end
+  # time cleared with it), and a replaced binding stopped by its completion.
+  mutate stopped_binding_resumed AuditTerminalPhasesLatch \
+    "Action property AuditTerminalPhasesLatch" <<'PY'
+replace_arm_line(
+    "ResumePaused",
+    '    /\\ phase = "Paused"',
+    '    /\\ (phase = "Paused" \\/ phase = "Stopped")',
+    whole_line=True,
+)
+write_instead_of_keeping("ResumePaused", "terminal_at_utc_ms", "None")
+PY
+  arm_defect replaced_binding_stopped_by_its_completion "Action property" \
+    AuditTerminalPhasesLatch TurnCompletedSuperseded \
+    "    /\\ phase' = \"Superseded\"" "    /\\ phase' = \"Stopped\""
+
+  # A start accepted on a binding that is not Active, once per phase: the
+  # start arm also taken there, the binding left in its phase.
+  for phase in Paused Superseded Stopped; do
+    export AUDIT_DEFECT_PHASE="${phase}"
+    mutate "start_accepted_while_$(lower "${phase}")" AuditNoStartWhenNotActive \
+      "Action property AuditNoStartWhenNotActive" <<'PY'
+replace_arm_line(
+    "TurnStartFirst",
+    '    /\\ phase = "Active"',
+    '    /\\ (phase = "Active" \\/ phase = "' + os.environ["AUDIT_DEFECT_PHASE"] + '")',
+    whole_line=True,
+)
+replace_arm_line(
+    "TurnStartFirst", "    /\\ phase' = \"Active\"", "    /\\ phase' = phase", whole_line=True
+)
+PY
+  done
+
+  # A mark and a claim bind accepted on a paused binding.
+  for pair in mark:MarkUnweighedUnclaimed bind:BindClaimActive; do
+    export AUDIT_DEFECT_ARM="${pair##*:}"
+    mutate "${pair%%:*}_while_paused" AuditOffActiveOnlyAFirstRecordOrAnEndWrites \
+      "Action property AuditOffActiveOnlyAFirstRecordOrAnEndWrites" <<'PY'
+arm = os.environ["AUDIT_DEFECT_ARM"]
+replace_arm_line(
+    arm, '    /\\ phase = "Active"', '    /\\ (phase = "Active" \\/ phase = "Paused")', whole_line=True
+)
+replace_arm_line(arm, "    /\\ phase' = \"Active\"", "    /\\ phase' = phase", whole_line=True)
+PY
+  done
+
+  # Opted out: answered with the switch on (two verdicts), and answered only
+  # when the row names the binding (with the switch off and a row that
+  # names another, no verdict: opted out must ask for no ledger).
+  arm_defect opted_out_answered_with_the_switch_on Invariant AuditVerdictExactlyOne \
+    ClassifyWeighingOptedOut '    /\ (turn_starts_enabled = FALSE)'
+  arm_defect opted_out_asks_for_the_rows_binding Invariant AuditVerdictExactlyOne \
+    ClassifyWeighingOptedOut '    /\ (turn_starts_enabled = FALSE)' \
+    '    /\ (turn_starts_enabled = FALSE)
+    /\ (record_names_binding = TRUE)'
+
+  # The attempt classification's other arms. Two answers exchanged with
+  # exactly one verdict kept ("another target" for the recorded target with
+  # no de-duplication stated, "do not resubmit" for another target): only
+  # the table refuses it.
+  mutate another_target_and_do_not_resubmit_exchanged AuditAttemptAnswerFollowsTheTable \
+    "Invariant AuditAttemptAnswerFollowsTheTable" <<'PY'
+replace_arm_line(
+    "ClassifyAttemptAnotherTarget",
+    "    /\\ (handover_target_is_recorded = FALSE)",
+    "    /\\ (handover_target_is_recorded = TRUE)\n    /\\ (deduplication = \"NotStated\")",
+    whole_line=True,
+)
+replace_arm_line(
+    "ClassifyAttemptDoNotResubmit",
+    "    /\\ (handover_target_is_recorded = TRUE)",
+    "    /\\ (handover_target_is_recorded = FALSE)",
+    whole_line=True,
+)
+replace_arm_line(
+    "ClassifyAttemptDoNotResubmit", "    /\\ (deduplication = \"NotStated\")", "    /\\ TRUE", whole_line=True
+)
+PY
+  # One guard dropped in each arm that had no defect: a second verdict.
+  claim_not_lost_line='    /\ attention_claim_not_lost(bound_claimed_at_utc_ms, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere)'
+  arm_defect claim_lost_answered_while_the_claim_is_not_lost Invariant \
+    AuditAttemptVerdictExactlyOne ClassifyAttemptClaimLost \
+    '    /\ (attention_claim_not_lost(bound_claimed_at_utc_ms, claimed_at_utc_ms, lease_expires_at_utc_ms, now_utc_ms, claim_held_elsewhere) = FALSE)'
+  arm_defect do_not_resubmit_beside_a_lost_claim Invariant AuditAttemptVerdictExactlyOne \
+    ClassifyAttemptDoNotResubmit "${claim_not_lost_line}"
+  arm_defect do_not_resubmit_at_another_count Invariant AuditAttemptVerdictExactlyOne \
+    ClassifyAttemptDoNotResubmit '    /\ (weighing_starts = attempt_starts)'
+  arm_defect another_target_on_a_record_not_started Invariant AuditAttemptVerdictExactlyOne \
+    ClassifyAttemptAnotherTarget "${started_line}"
+  arm_defect not_the_standing_start_for_the_standing_start Invariant \
+    AuditAttemptVerdictExactlyOne ClassifyAttemptNotTheStandingStart \
+    '    /\ (IF (weighing_record # "Started") THEN TRUE ELSE (weighing_starts # attempt_starts))'
+  arm_defect attempt_untrusted_on_a_trusted_record Invariant AuditAttemptVerdictExactlyOne \
+    ClassifyAttemptUntrusted \
+    '    /\ (IF (record_epoch # ledger_epoch) THEN TRUE ELSE (IF (record_names_binding = FALSE) THEN TRUE ELSE (item_revision < weighed_item_revision)))'
+  arm_defect attempt_continuity_not_carried_while_carried Invariant \
+    AuditAttemptVerdictExactlyOne ClassifyAttemptContinuityNotCarried \
+    '    /\ (continuity_carried = FALSE)'
+
+  # The comparison closed in one direction only, once per count and
+  # direction: continuity called carried while the witness announces a
+  # start or a resolution the ledger does not hold (the bracket around a
+  # write: what was announced and is not held must end closed), and while
+  # the ledger holds one the witness was never told of.
+  continuity_defect continuity_with_an_announced_start_the_ledger_does_not_hold \
+    '(IF (witness_names_ledger = TRUE) THEN ((witness_epoch = ledger_epoch) /\ (witness_starts >= ledger_starts) /\ (witness_resolutions = ledger_resolutions)) ELSE FALSE)'
+  continuity_defect continuity_with_an_announced_resolution_the_ledger_does_not_hold \
+    '(IF (witness_names_ledger = TRUE) THEN ((witness_epoch = ledger_epoch) /\ (witness_starts = ledger_starts) /\ (witness_resolutions >= ledger_resolutions)) ELSE FALSE)'
+  continuity_defect continuity_with_a_start_the_witness_was_not_told_of \
+    '(IF (witness_names_ledger = TRUE) THEN ((witness_epoch = ledger_epoch) /\ (witness_starts <= ledger_starts) /\ (witness_resolutions = ledger_resolutions)) ELSE FALSE)'
+  continuity_defect continuity_with_a_resolution_the_witness_was_not_told_of \
+    '(IF (witness_names_ledger = TRUE) THEN ((witness_epoch = ledger_epoch) /\ (witness_starts = ledger_starts) /\ (witness_resolutions <= ledger_resolutions)) ELSE FALSE)'
 
   # --- A start whose run ended without completing ---
 
@@ -1818,11 +2712,22 @@ replace_arm_line(
     whole_line=True,
 )
 PY
+  echo "seeded defects refused: ${mutants_run} of the ${mutant_number} in the list"
+  if (( mutants_run == 0 )); then
+    echo "error: no seeded defect was run" >&2
+    exit 1
+  fi
 fi
-# The runner's own check of its parts: the quiet and the space part make
-# exactly one run each, and no part makes none.
-if [[ "${part}" == "quiet" || "${part}" == "space" ]] && (( runs_made != 1 )); then
-  echo "error: part ${part} made ${runs_made} runs, expected exactly 1" >&2
+# The runner's own check of its parts: the quiet part and each of the three
+# whole-space parts make exactly one run, the space part three, and no
+# invocation makes none.
+expected_runs=""
+case "${part}" in
+  quiet|space-a|space-b|space-c) expected_runs=1 ;;
+  space) expected_runs=3 ;;
+esac
+if [[ -n "${expected_runs}" ]] && (( runs_made != expected_runs )); then
+  echo "error: part ${part} made ${runs_made} runs, expected exactly ${expected_runs}" >&2
   exit 1
 fi
 if (( runs_made == 0 )); then

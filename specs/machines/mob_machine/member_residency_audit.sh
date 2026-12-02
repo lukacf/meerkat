@@ -70,6 +70,15 @@
 #   on the same session, and the edge rows its terminal batch records
 #   again), the end-of-replay topology convergence, the seal and the
 #   successor's wake.
+# The wake and the retire run also take the close of a member's release (its
+# begin, the report of a closed registration with its no-op twin, and the
+# end of a close that closed nothing) in Running and Stopped, and the
+# terminal run takes it in Completed and Destroyed, so the generated
+# invariant release_closing_follows_the_phase is checked with a mark
+# present. The wake run checks that the report of a closed registration
+# leaves the marked member Dormant (AuditClosedReportDemotes), and the retire
+# run that no runtime retire is routed for a member whose release is closing
+# (AuditClosingRoutesNoRetire).
 # Every run checks every generated invariant (the residency invariants among
 # them), AuditAttemptEndsClosed and AuditWakingClosable (an open attempt is
 # never replaced and ends only Live, Dormant or without a phase; every Waking
@@ -170,9 +179,9 @@ fi
 # Each run's distinct-state floor is 90% of the whole space its first green
 # run found, so a guard that silently disables arms fails the lane.
 seed_states=3078
-wake_states=4530
-retire_states=25892
-terminal_states=422
+wake_states=4794
+retire_states=26372
+terminal_states=438
 resume_states=4004
 edge_states=1148
 seat_states=46248
@@ -266,6 +275,14 @@ wake_covered_actions=(
   ReleaseMemberMaterializationReleasedStopped
   ReleaseMemberMaterializationStaleRunning
   ReleaseMemberMaterializationStaleStopped
+  BeginMemberReleaseCloseRunning
+  BeginMemberReleaseCloseStopped
+  ResolveMemberReleaseClosedRunning
+  ResolveMemberReleaseClosedStopped
+  ResolveMemberReleaseClosedStaleRunning
+  ResolveMemberReleaseClosedStaleStopped
+  EndMemberReleaseCloseRunning
+  EndMemberReleaseCloseStopped
   ClassifyMemberLiveMaterializationRevivable
   ClassifyMemberLiveMaterializationTerminal
   ClassifyMemberLiveMaterializationTerminalDormant
@@ -352,6 +369,12 @@ terminal_covered_actions=(
   ReleaseMemberMaterializationReleasedCompleted
   ReleaseMemberMaterializationStaleCompleted
   ReleaseMemberMaterializationStaleDestroyed
+  BeginMemberReleaseCloseCompleted
+  ResolveMemberReleaseClosedCompleted
+  ResolveMemberReleaseClosedStaleCompleted
+  ResolveMemberReleaseClosedStaleDestroyed
+  EndMemberReleaseCloseCompleted
+  EndMemberReleaseCloseDestroyed
   ClassifyPeerNoticeCompleted
   ClassifyPeerNoticeDestroyed
   ClassifyMemberReleaseCompleted
@@ -580,7 +603,8 @@ write_cfg() {
   AuditReleaseEpochFence
   AuditBindingRefusalFenced
   AuditFreshCreateOnlyUnborn
-  AuditSealedExemptsOnlyASeat"
+  AuditSealedExemptsOnlyASeat
+  AuditClosedReportDemotes"
       run_invariants="
   AuditWakingClosable
   AuditWakeExactlyOne
@@ -595,7 +619,8 @@ write_cfg() {
   AuditRetireRoutesOnlyRegistered
   AuditDestroyFencesRotation
   AuditReseatUnbornIffNeverBorn
-  AuditRotationDecidesExemptionAnew"
+  AuditRotationDecidesExemptionAnew
+  AuditClosingRoutesNoRetire"
       run_invariants="
   AuditWakingClosable
   AuditRetirementArchivable"
@@ -861,7 +886,9 @@ if [[ "${part}" == "all" || "${part}" == "witnesses" ]]; then
     "wake:Action property:BuildPreparationRetryRecorded" \
     "wake:Action property:BuildPreparationRetryRefusedWake" \
     "wake:Action property:BuildPreparationRetryResolved" \
-    "retire:Action property:BuildPreparationRetryRetired"; do
+    "retire:Action property:BuildPreparationRetryRetired" \
+    "wake:Invariant:ReleaseClosing" "wake:Action property:ClosedDemoted" \
+    "wake:Action property:DriftEndsMark"; do
     run="${witness%%:*}"
     rest="${witness#*:}"
     kind="${rest%%:*}"
@@ -1378,6 +1405,25 @@ add_guard("ClassifyMemberReleaseRunning", "((scope_agent_runtime_id = None) \\/ 
   mutate retire archive_keeps_build_preparation_retry \
     "Error: Invariant build_preparation_retry_belongs_to_a_member is violated" \
     'keep_var("ObserveMemberRetirementArchivedLive", "member_host_preparation_causes")' "$@"
+  # The drift arm keeps the mark of a release's close: the mark outlives the
+  # member's Live phase.
+  mutate wake drift_keeps_release_closing \
+    "Error: Invariant release_closing_follows_the_phase is violated" \
+    'keep_var("ClassifyMemberLiveMaterializationRevivable", "member_release_closing")' "$@"
+  # A routed retirement start ignores the mark of a release's close.
+  mutate retire retire_ignores_release_closing \
+    "Error: Action property AuditClosingRoutesNoRetire is violated" \
+    'drop_guard("RetireRunningReleasing", "member_release_closing")' "$@"
+  # The report of a closed registration leaves the marked member Live.
+  mutate wake closed_report_keeps_live \
+    "Error: Action property AuditClosedReportDemotes is violated" \
+    'keep_var("ResolveMemberReleaseClosedRunning", "member_materialization")' "$@"
+  # The report of a closed registration owes no endpoint: under a sealed
+  # plan it leaves a member that has no durable endpoint Dormant with none
+  # owed.
+  mutate wake closed_report_owes_no_endpoint \
+    "Error: Invariant dormant_member_has_durable_endpoint is violated" \
+    'keep_var("ResolveMemberReleaseClosedRunning", "member_boot_obligation_owed")' "$@"
 fi
 if [[ "${part}" == "witnesses" ]]; then
   echo "member residency audit reached every witness (witness runs)"

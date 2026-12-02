@@ -326,6 +326,24 @@ pub type JobTerminalKind = dsl::DetachedJobTerminalKind;
 /// jobs held it at its last capacity judgement.
 pub type JobCapacityWait = dsl::DetachedJobCapacityWait;
 
+/// Why a job's cancel was requested, where the request named a cause (a fact
+/// of the job's own record). A request that names none, a caller's own
+/// cancel, has no value here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum JobCancelCause {
+    /// The session the job was started from was archived.
+    OriginSessionArchived,
+}
+
+impl From<dsl::DetachedJobCancelCause> for JobCancelCause {
+    fn from(value: dsl::DetachedJobCancelCause) -> Self {
+        match value {
+            dsl::DetachedJobCancelCause::OriginSessionArchived => Self::OriginSessionArchived,
+        }
+    }
+}
+
 /// Who applies a job's terminal outcome to the runtime that awaits it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

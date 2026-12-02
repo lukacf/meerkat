@@ -2754,6 +2754,42 @@ pub enum AdmissionInputOriginKind {
     External,
 }
 
+/// The kind of end a background job's producer is about to apply to the
+/// job's operation, as the job's own record states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterJobEndKind {
+    #[default]
+    Completed,
+    Failed,
+    Cancelled,
+    WorkerLost,
+    NeedsAttention,
+}
+
+/// Who applies a background job's end to the job's operation: the attempt
+/// that ran the job, a recovery pass that found the end in the job store, a
+/// cancel entry that ended a job no attempt was running, or the start call
+/// whose process could not be started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterJobEndApplier {
+    #[default]
+    LiveAttempt,
+    RecoveryPass,
+    CancelEntry,
+    StartCall,
+}
+
+/// What the run that started a background job holds for its work: nothing a
+/// later turn could be asked under (`Unbound`, every ungoverned run), or the
+/// retained work of a governed run (`Retained`), which a job-end turn may be
+/// asked to resume. A raw fact the shell reads from its dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterWorkKind {
+    #[default]
+    Unbound,
+    Retained,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum AdmissionPolicyApplyMode {
     #[default]
@@ -5064,6 +5100,42 @@ macro_rules! meerkat_catalog_machine_dsl {
             // that channel and is not what is read after a later open,
             // whenever its replay ends.
             live_close_replay_subject_channel: Option<String>,
+
+            // --- A job's end that wakes the agent that started it ---
+            //
+            // Facts of this process, appended after the earlier fields: none is persisted, and
+            // each starts at its default after a restart.
+            //
+            // Consecutive job-end turns admitted since the last
+            // `ResetStarterContinuationChain` (the chain bound).
+            starter_continuation_chain: u64,
+            // A job-end turn's place is reserved and not settled yet
+            // (`ReserveStarterJobEndedTurn`, then
+            // `SettleStarterJobEndedTurnReservation`): the place the chain
+            // counts for it is kept or given back by that settle alone.
+            starter_turn_reservation_open: bool,
+            // The serial of the last reservation asked (reserved or reused):
+            // a settle names the serial it settles, and only the current one
+            // is taken.
+            starter_turn_reservation_serial: u64,
+            // The job an operation was started for by the session's own
+            // agent, by operation id: declared right after registration,
+            // withdrawn before an end its producer's live attempt did not
+            // observe, and kept until its operation is collected or evicted.
+            // Recovery never writes it: a record read back after a restart
+            // names no starter.
+            op_starter_jobs: Map<String, String>,
+            // The kind of work the starting run of each such job holds
+            // (`DeclareOperationStarterJob`), kept and removed with the fact.
+            op_starter_work: Map<String, Enum<StarterWorkKind>>,
+            // The ended starter jobs whose committed delivery the delivery
+            // owner refused for good (`ReleaseOperationStarterDelivery`), by
+            // operation id: no resume is owed for them any more. A mark is
+            // kept only beside a starter fact and is removed with it. The
+            // bounded retention of ended operations holds an operation
+            // exactly while the resume classifier would answer yes for it and
+            // it is not in this set. Recovery never writes it.
+            op_starter_delivery_refused: Set<String>,
         }
 
         init(Initializing) {
@@ -5235,6 +5307,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             input_runtime_execution_kind = EmptyMap,
             input_runtime_peer_response_terminal_apply_intent = EmptyMap,
             input_is_prompt = EmptyMap,
+            starter_continuation_chain = 0,
+            starter_turn_reservation_open = false,
+            starter_turn_reservation_serial = 0,
             input_lane = EmptyMap,
             input_recovery_lanes = EmptyMap,
             admission_authorized_lanes = EmptyMap,
@@ -5261,6 +5336,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             completion_feed_sequences = EmptyMap,
             completion_feed_kinds = EmptyMap,
             completion_feed_terminal_outcomes = EmptyMap,
+            op_starter_jobs = EmptyMap,
+            op_starter_work = EmptyMap,
+            op_starter_delivery_refused = EmptySet,
             completion_feed_terminal_payload = EmptyMap,
             op_terminal_outcomes = EmptyMap,
             op_terminal_payload = EmptyMap,
@@ -7721,7 +7799,9 @@ macro_rules! meerkat_catalog_machine_dsl {
             // An empty resume (the resume batch ended with no pending
             // boundary) asks whether the registration retires: only a
             // Session-owned registration with nothing queued does.
-            ResolveEmptyResumeRetirement { queued_input_present: bool },
+            ResolveEmptyResumeRetirement {
+                queued_input_present: bool,
+            },
             // The composition re-claims residency of a recovered registration
             // it placed: the boot rebind of its signal dispatcher applies no
             // placement, so it claims the exact recovered binding directly.
@@ -7883,6 +7963,83 @@ macro_rules! meerkat_catalog_machine_dsl {
                 channel_id: String,
                 outcome: Enum<LiveCloseReplayOutcome>,
             },
+            // Whether an ended operation continues the agent that started it,
+            // asked by the registry of its own instance and answered from
+            // what that instance holds for the operation.
+            ClassifyOperationStarterContinuation { operation_id: String },
+            // The session's own agent started this operation for `job_id`:
+            // applied by the shell right after it registered the operation
+            // for the agent's own fresh start of a background job.
+            // `work` is what the starting run holds for its work, as the
+            // shell read it from its dispatch.
+            DeclareOperationStarterJob {
+                operation_id: String,
+                job_id: String,
+                work: Enum<StarterWorkKind>,
+            },
+            // The shell is about to apply an end to this operation: the kind
+            // of end the job's record states and who applies it, as the shell
+            // read them. The machine decides whether that end is one the
+            // job's own attempt observed (the operation keeps its starter
+            // fact) or not (the fact is withdrawn while the operation has
+            // not ended).
+            SettleOperationStarterJob {
+                operation_id: String,
+                end_kind: Enum<StarterJobEndKind>,
+                applied_by: Enum<StarterJobEndApplier>,
+            },
+            // An input was admitted (`input_id`), with its kind and its
+            // origin as the driver read them from the input: the machine
+            // decides whether the chain of job-end turns starts again at zero.
+            ResetStarterContinuationChain {
+                input_id: String,
+                input_kind: Enum<AdmissionInputKind>,
+                input_origin: Enum<AdmissionInputOriginKind>,
+            },
+            // Whether a job the session's own agent started is still owed its
+            // end's turn, asked by the registry of its own instance for one
+            // operation that holds the starter fact.
+            ClassifyOperationStarterOutstanding { operation_id: String },
+            // Whether the turn an ended starter job is owed may be asked as a
+            // resume of the starting run's retained work, asked by the
+            // registry of its own instance.
+            ClassifyOperationStarterResume { operation_id: String },
+            // The runtime is about to hand a job's end to the retained-work
+            // carrier instead of admitting the job-end continuation: the
+            // wake's place is reserved under the continuation arm's bound,
+            // and with the raw fact `runtime_running` its resolution is given.
+            ReserveStarterJobEndedTurn { runtime_running: bool },
+            // The wake that reserved a job-end turn settles its open
+            // reservation with one raw fact: whether it committed a new
+            // delivery (one governed turn comes of it, the place is kept) or
+            // not (its hand-over failed, an earlier attempt had committed
+            // the end, or an earlier delivery is pending: the place is given
+            // back). `reservation` is the serial the reserve answered: only
+            // the reservation that is open now is settled.
+            SettleStarterJobEndedTurnReservation { reservation: u64, committed: bool },
+            // The delivery owner refused the committed delivery of this
+            // ended starter job's end for good, asked by the registry of its
+            // own instance.
+            ReleaseOperationStarterDelivery { operation_id: String },
+            // The admission plan of the continuation a job's end gives the
+            // agent that started the job, asked in place of
+            // `ResolveAdmissionPlan`: the shell read from the input that it is
+            // that continuation (its typed turn append is the jobs' durable
+            // completion records) and reports nothing else about it. The
+            // other members are the raw facts `ResolveAdmissionPlan` takes.
+            ResolveStarterJobEndAdmissionPlan {
+                input_id: String,
+                authority_binding: Option<String>,
+                authority_batch_key: Option<String>,
+                existing_superseded_input_id: Option<String>,
+                runtime_running: bool,
+                active_turn_boundary_available: bool,
+                without_wake: bool,
+            },
+            // An empty resume while a job of the session's own agent is still
+            // owed its end's turn (the operations registry's own
+            // classification): the registration keeps serving.
+            KeepEmptyResumeForStarterJob,
         }
 
         surface_only [
@@ -9315,6 +9472,19 @@ macro_rules! meerkat_catalog_machine_dsl {
                 channel_id: String,
                 outcome: Enum<LiveCloseReplayOutcome>,
             },
+            // The answer to `ClassifyOperationStarterContinuation`.
+            OperationStarterContinuationClassified { operation_id: String, continues: bool },
+            // The answer to `ClassifyOperationStarterOutstanding`.
+            OperationStarterOutstandingClassified { operation_id: String, outstanding: bool },
+            // The answer to `ClassifyOperationStarterResume`.
+            OperationStarterResumeClassified { operation_id: String, admissible: bool },
+            // The answer to `ReserveStarterJobEndedTurn`.
+            // `reservation` is the serial the settle must name.
+            StarterJobEndedTurnReservation { reserved: bool, reservation: u64 },
+            // The answer to `EvictCompletedOp` for an operation the bounded
+            // retention does not take yet: the resume of its starting run's
+            // retained work is still owed for its end.
+            CompletedOpEvictionHeld { operation_id: String },
         }
 
         // =====================================================================
@@ -9614,6 +9784,12 @@ macro_rules! meerkat_catalog_machine_dsl {
         // The driver that asks the machine to abandon a queued input reads
         // the answer from its own transition.
         disposition QueuedInputAbandonResolved => local seam SurfaceResultAlignment,
+        // The registry that asks reads the answer from its own transition.
+        disposition OperationStarterContinuationClassified => local seam SurfaceResultAlignment,
+        disposition OperationStarterOutstandingClassified => local seam SurfaceResultAlignment,
+        disposition OperationStarterResumeClassified => local seam SurfaceResultAlignment,
+        disposition StarterJobEndedTurnReservation => local seam SurfaceResultAlignment,
+        disposition CompletedOpEvictionHeld => local seam SurfaceResultAlignment,
 
         // =====================================================================
         // Helpers
@@ -11376,6 +11552,19 @@ macro_rules! meerkat_catalog_machine_dsl {
             || self.turn_phase == TurnPhase::WaitingForOps
             || self.turn_phase == TurnPhase::DrainingBoundary
             || self.turn_phase == TurnPhase::Completed
+        }
+
+        // The job-end turn bound as facts of every state: the chain is
+        // never above its eight places, and an open reservation always
+        // holds a counted place (its not-committed settle always has one
+        // to give back).
+        invariant starter_continuation_chain_is_within_its_bound {
+            self.starter_continuation_chain <= 8
+        }
+
+        invariant open_starter_turn_reservation_holds_a_place {
+            self.starter_turn_reservation_open == false
+            || self.starter_continuation_chain > 0
         }
 
 
@@ -16103,6 +16292,23 @@ macro_rules! meerkat_catalog_machine_dsl {
                 queued_input_present == true
                 || self.residency_owner == SessionResidencyOwner::Composition
             }
+            update {}
+            to Idle
+            emit EmptyResumeRetirementResolved { verdict: EmptyResumeRetirementVerdict::KeepServing }
+        }
+
+        // The same verdict for an empty resume while a job of the session's
+        // own agent is still owed its end's turn (it has not ended, or its
+        // end has not been taken by the wake yet). The runtime sends this
+        // input, not `ResolveEmptyResumeRetirement`, when the operations
+        // registry's own classification answers that such a job is
+        // outstanding: a notice-only wake for something else (a host's job,
+        // a monitor, a job-end past the chain bound) must not retire the
+        // registration that agent is waiting in. Whatever is queued and
+        // whoever owns the residency, the registration keeps serving.
+        transition KeepEmptyResumeForStarterJob {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input KeepEmptyResumeForStarterJob
             update {}
             to Idle
             emit EmptyResumeRetirementResolved { verdict: EmptyResumeRetirementVerdict::KeepServing }
@@ -21837,6 +22043,199 @@ macro_rules! meerkat_catalog_machine_dsl {
                 execution_handling_mode: None,
                 live_interrupt_required: false,
                 live_boundary_delivery: None
+            }
+        }
+
+        // The end of a background job the session's own agent started re-enters
+        // as a fresh queued content turn, like a WorkGraph attention
+        // continuation: the turn carries the job's completion record. The
+        // chain is bounded: after eight such turns in a row the next one is
+        // admitted as an ordinary continuation (no turn of its own) until the
+        // chain is reset (`ResetStarterContinuationChain`).
+        transition ResolveAdmissionPlanStarterJobEndedContinuation {
+            per_phase [Idle, Attached]
+            on input ResolveStarterJobEndAdmissionPlan { input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "runtime_running_matches_phase" {
+                (runtime_running == true && self.lifecycle_phase == Phase::Running)
+                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+            }
+            guard "chain_below_bound" { self.starter_continuation_chain < 8 }
+            // A turn of its own only while no turn is active. Below the bound
+            // with a run in flight or an active turn boundary no arm admits
+            // the continuation: the producer keeps the completion and asks
+            // again, and the active turn's own next request may take it.
+            guard "no_active_turn" {
+                runtime_running == false && active_turn_boundary_available == false
+            }
+            update {
+                self.starter_continuation_chain = self.starter_continuation_chain + 1;
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.remove(input_id);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Queue);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunStart);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ContentTurn);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunStart,
+                policy_wake_mode: if without_wake {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    AdmissionPolicyWakeMode::WakeIfIdle
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::QueueNextTurn,
+                policy_routing_disposition: AdmissionRoutingDisposition::Queue,
+                lane: InputLane::Queue,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: AdmissionExistingQueuedActionKind::None,
+                existing_input_id: None,
+                requires_active_pre_admission: without_wake == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunStart,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ContentTurn,
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: false,
+                request_immediate_processing: false,
+                interrupt_yielding: false,
+                wake_if_idle: without_wake == false,
+                execution_handling_mode: None,
+                live_interrupt_required: false,
+                live_boundary_delivery: None
+            }
+        }
+
+        // Past the chain bound the continuation is admitted as the ordinary
+        // detached wake, whatever the phase: this arm is the default
+        // continuation's whole update and emit. Like that arm it has no
+        // answer for a governed input while a run is in flight, which is
+        // refused and kept by its producer as an ordinary continuation is.
+        transition ResolveAdmissionPlanStarterJobEndedContinuationWithheld {
+            per_phase [Idle, Attached, Running]
+            on input ResolveStarterJobEndAdmissionPlan { input_id, authority_binding, authority_batch_key, existing_superseded_input_id, runtime_running, active_turn_boundary_available, without_wake }
+            // An ungoverned input carries no binding. It carries a batch key
+            // only when its host supplied a requester: the key is that
+            // requester's, so inputs of different requesters never share a run.
+            guard "exact_input_authority_binding" {
+                (authority_binding == None
+                    && !self.input_authority_bindings.contains_key(input_id)
+                    && ((authority_batch_key == None
+                            && !self.input_authority_batch_keys.contains_key(input_id))
+                        || (authority_batch_key != None
+                            && authority_batch_key.get("value") != ""
+                            && (!self.input_authority_batch_keys.contains_key(input_id)
+                                || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))))
+                || (authority_binding != None && authority_batch_key != None
+                    && authority_binding.get("value") != ""
+                    && authority_batch_key.get("value") != ""
+                    && (!self.input_authority_bindings.contains_key(input_id)
+                        || self.input_authority_bindings.get_cloned(input_id) == authority_binding)
+                    && (!self.input_authority_batch_keys.contains_key(input_id)
+                        || self.input_authority_batch_keys.get_cloned(input_id) == authority_batch_key))
+            }
+            guard "same_authority_supersession" {
+                existing_superseded_input_id == None
+                || self.input_authority_batch_keys.get_cloned(existing_superseded_input_id.get("value")) == authority_batch_key
+            }
+            guard "governed_live_steer_unavailable" {
+                authority_binding == None || runtime_running == false
+            }
+            guard "runtime_running_matches_phase" {
+                (runtime_running == true && self.lifecycle_phase == Phase::Running)
+                || (runtime_running == false && self.lifecycle_phase != Phase::Running)
+            }
+            guard "chain_at_bound" { self.starter_continuation_chain >= 8 }
+            update {
+                if authority_binding != None {
+                    self.input_authority_bindings.insert(input_id, authority_binding.get("value"));
+                }
+                if authority_batch_key != None {
+                    self.input_authority_batch_keys.insert(input_id, authority_batch_key.get("value"));
+                }
+                self.admission_authorized_live_boundary_delivery.insert(input_id, LiveBoundaryDelivery::RequestOnly);
+                self.admission_authorized_lanes.insert(input_id, InputLane::Steer);
+                self.admission_authorized_plans.insert(input_id, AdmissionPlanKind::Queued);
+                self.admission_authorized_existing_actions.remove(input_id);
+                self.admission_authorized_existing_targets.remove(input_id);
+                self.input_runtime_boundary.insert(input_id, RecoveredRunApplyBoundary::RunCheckpoint);
+                self.input_runtime_execution_kind.insert(input_id, RecoveredRuntimeExecutionKind::ResumePending);
+                self.input_runtime_peer_response_terminal_apply_intent.remove(input_id);
+                self.input_is_prompt.insert(input_id, false);
+            }
+            to Idle
+            emit AdmissionResolved {
+                input_id: input_id,
+                policy_version: 1,
+                policy_apply_mode: AdmissionPolicyApplyMode::StageRunBoundary,
+                policy_wake_mode: if without_wake {
+                    AdmissionPolicyWakeMode::None
+                } else {
+                    if runtime_running || active_turn_boundary_available {
+                        AdmissionPolicyWakeMode::InterruptYielding
+                    } else {
+                        AdmissionPolicyWakeMode::WakeIfIdle
+                    }
+                },
+                policy_queue_mode: AdmissionPolicyQueueMode::Fifo,
+                policy_consume_point: AdmissionPolicyConsumePoint::OnRunComplete,
+                policy_drain_policy: AdmissionPolicyDrainPolicy::SteerBatch,
+                policy_routing_disposition: AdmissionRoutingDisposition::Steer,
+                lane: InputLane::Steer,
+                plan: AdmissionPlanKind::Queued,
+                queue_action: AdmissionQueueActionKind::EnqueueTo,
+                existing_action: AdmissionExistingQueuedActionKind::None,
+                existing_input_id: None,
+                requires_active_pre_admission: without_wake == false,
+                runtime_boundary: AdmissionRunApplyBoundary::RunCheckpoint,
+                runtime_execution_kind: AdmissionRuntimeExecutionKind::ResumePending,
+                runtime_peer_response_terminal_apply_intent: None,
+                record_transcript: false,
+                request_immediate_processing: false,
+                interrupt_yielding: without_wake == false
+                    && (runtime_running == true || active_turn_boundary_available == true),
+                wake_if_idle: without_wake == false
+                    && runtime_running == false
+                    && active_turn_boundary_available == false,
+                execution_handling_mode: None,
+                live_interrupt_required: true,
+                live_boundary_delivery: Some(LiveBoundaryDelivery::RequestOnly)
             }
         }
 
@@ -29159,11 +29558,16 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
             }
             update {
+                // A refused delivery's mark does not outlive this operation's
+                // starter fact.
+                self.op_starter_delivery_refused.remove(operation_id);
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
                 self.op_sources.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);
                 self.op_progress_counts.remove(operation_id);
+                self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
                 self.active_op_count -= 1;
             }
             to Idle
@@ -29775,6 +30179,460 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
+        // An ended operation continues its starter exactly when this instance
+        // still holds the starter fact for it (declared for the agent's own
+        // fresh start, never withdrawn, never restored by recovery) and its
+        // stored end is completed, failed or cancelled. An end the registry
+        // made itself (aborted, retired, terminated), an end applied after a
+        // withdrawal, a record read back after a restart and every other
+        // operation continue nothing. Two arms, so the answer is a fact of
+        // which arm is enabled, not only a value of the emitted effect.
+        transition ClassifyOperationStarterContinuationContinues {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterContinuation { operation_id }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "end_its_attempt_observed" {
+                self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                    == Some(OperationTerminalOutcomeKind::Completed)
+                || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                    == Some(OperationTerminalOutcomeKind::Failed)
+                || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                    == Some(OperationTerminalOutcomeKind::Cancelled)
+            }
+            update {}
+            to Idle
+            emit OperationStarterContinuationClassified {
+                operation_id: operation_id,
+                continues: true
+            }
+        }
+
+        transition ClassifyOperationStarterContinuationDeclines {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterContinuation { operation_id }
+            guard "no_starter_fact_or_no_such_end" {
+                !self.op_starter_jobs.contains_key(operation_id)
+                || !(self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+            }
+            update {}
+            to Idle
+            emit OperationStarterContinuationClassified {
+                operation_id: operation_id,
+                continues: false
+            }
+        }
+
+        // A job the session's own agent started is still owed its end's turn
+        // while the operation holds the starter fact and either has not ended
+        // or has ended (completed, failed or cancelled) with a completion that
+        // neither the runtime's wake nor the agent's own boundary has taken:
+        // its feed sequence is past both cursors. The empty-resume verdict of
+        // the session takes this answer, so a notice-only wake for something
+        // else does not retire the registration the agent is waiting in.
+        transition ClassifyOperationStarterOutstandingOwed {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterOutstanding { operation_id }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "not_ended_or_end_not_taken" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
+                || ((self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                            == Some(OperationTerminalOutcomeKind::Completed)
+                        || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                            == Some(OperationTerminalOutcomeKind::Failed)
+                        || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                            == Some(OperationTerminalOutcomeKind::Cancelled))
+                    && self.completion_feed_sequences.contains_key(operation_id)
+                    && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                        > self.completion_runtime_injected_cursor
+                    && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                        > self.completion_agent_applied_cursor)
+            }
+            update {}
+            to Idle
+            emit OperationStarterOutstandingClassified {
+                operation_id: operation_id,
+                outstanding: true
+            }
+        }
+
+        transition ClassifyOperationStarterOutstandingSettled {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterOutstanding { operation_id }
+            guard "no_starter_fact_or_end_taken" {
+                !self.op_starter_jobs.contains_key(operation_id)
+                || !(self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
+                    || ((self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                                == Some(OperationTerminalOutcomeKind::Completed)
+                            || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                                == Some(OperationTerminalOutcomeKind::Failed)
+                            || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                                == Some(OperationTerminalOutcomeKind::Cancelled))
+                        && self.completion_feed_sequences.contains_key(operation_id)
+                        && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                            > self.completion_runtime_injected_cursor
+                        && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                            > self.completion_agent_applied_cursor))
+            }
+            update {}
+            to Idle
+            emit OperationStarterOutstandingClassified {
+                operation_id: operation_id,
+                outstanding: false
+            }
+        }
+
+        // The starter fact is declared only for a registered background tool
+        // operation that has not ended, and names a job.
+        transition DeclareOperationStarterJob {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input DeclareOperationStarterJob { operation_id, job_id, work }
+            guard "background_tool_operation" {
+                self.op_kinds.get_copied(operation_id) == Some(OperationKind::BackgroundToolOp)
+            }
+            guard "operation_not_ended" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+            }
+            guard "job_named" { job_id != "" }
+            // An id that already has a completion-feed entry (one recovered
+            // for an earlier operation of the same id) takes no fact: that
+            // entry's outcome is not this operation's end.
+            guard "no_feed_entry_yet" {
+                !self.completion_feed_sequences.contains_key(operation_id)
+            }
+            update {
+                self.op_starter_jobs.insert(operation_id, job_id);
+                self.op_starter_work.insert(operation_id, work);
+            }
+            to Idle
+        }
+
+        // The turn an ended starter job is owed may be asked as a resume of
+        // the starting run's retained work only while this registration holds
+        // the fact with retained work, the stored end is one the job's own
+        // attempt observed, and no turn of the agent has taken that end yet
+        // (its feed sequence is past the agent-applied cursor). A record read
+        // back after a restart, a withdrawn fact, an unbound starter and an
+        // end the agent already saw answer no: the delivery owner then
+        // refuses the committed row for good. Two arms, so the answer is
+        // which arm is enabled.
+        transition ClassifyOperationStarterResumeAdmissible {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterResume { operation_id }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "work_retained" {
+                self.op_starter_work.get_copied(operation_id) == Some(StarterWorkKind::Retained)
+            }
+            guard "end_its_attempt_observed_and_not_taken" {
+                (self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                && self.completion_feed_sequences.contains_key(operation_id)
+                && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit OperationStarterResumeClassified {
+                operation_id: operation_id,
+                admissible: true
+            }
+        }
+
+        transition ClassifyOperationStarterResumeRefused {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ClassifyOperationStarterResume { operation_id }
+            // The negation of the admissible arm's three guards, written as
+            // the plain disjunction of their single negations: the
+            // same-trigger exclusivity contract refutes the pair case by
+            // case and has no rule for a negated conjunction.
+            guard "no_retained_starter_or_end_taken" {
+                !self.op_starter_jobs.contains_key(operation_id)
+                || self.op_starter_work.get_copied(operation_id) != Some(StarterWorkKind::Retained)
+                || !(self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                || !self.completion_feed_sequences.contains_key(operation_id)
+                || !(self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor)
+            }
+            update {}
+            to Idle
+            emit OperationStarterResumeClassified {
+                operation_id: operation_id,
+                admissible: false
+            }
+        }
+
+        // Which end keeps the starter fact. Only an end the job's own
+        // attempt observed does: a completed or failed end is the fenced
+        // attempt's settlement whether the attempt or a recovery pass applies
+        // it; a cancellation only when the attempt applies it. A lost
+        // worker, a job that needs attention, an end applied by a cancel
+        // entry and a process the start call could not start are ends nobody
+        // watched happen (or that the start call itself reports): the fact is
+        // withdrawn. Withdrawal removes the fact only while the operation has
+        // not ended: once an end is stored the fact is what the classifier
+        // answers from, so a late settlement cannot change the answer for
+        // that end. The three arms answer every input.
+        transition SettleOperationStarterJobKeeps {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input SettleOperationStarterJob { operation_id, end_kind, applied_by }
+            guard "end_its_attempt_observed" {
+                ((end_kind == StarterJobEndKind::Completed || end_kind == StarterJobEndKind::Failed)
+                    && (applied_by == StarterJobEndApplier::LiveAttempt
+                        || applied_by == StarterJobEndApplier::RecoveryPass))
+                || (end_kind == StarterJobEndKind::Cancelled
+                    && applied_by == StarterJobEndApplier::LiveAttempt)
+            }
+            update {}
+            to Idle
+        }
+
+        transition SettleOperationStarterJobWithdraws {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input SettleOperationStarterJob { operation_id, end_kind, applied_by }
+            guard "end_not_its_attempts" {
+                !(((end_kind == StarterJobEndKind::Completed || end_kind == StarterJobEndKind::Failed)
+                        && (applied_by == StarterJobEndApplier::LiveAttempt
+                            || applied_by == StarterJobEndApplier::RecoveryPass))
+                    || (end_kind == StarterJobEndKind::Cancelled
+                        && applied_by == StarterJobEndApplier::LiveAttempt))
+            }
+            guard "operation_not_ended" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
+            }
+            update {
+                // A refused delivery's mark does not outlive this operation's
+                // starter fact.
+                self.op_starter_delivery_refused.remove(operation_id);
+                self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
+            }
+            to Idle
+        }
+
+        transition SettleOperationStarterJobAfterEnd {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input SettleOperationStarterJob { operation_id, end_kind, applied_by }
+            guard "end_not_its_attempts" {
+                !(((end_kind == StarterJobEndKind::Completed || end_kind == StarterJobEndKind::Failed)
+                        && (applied_by == StarterJobEndApplier::LiveAttempt
+                            || applied_by == StarterJobEndApplier::RecoveryPass))
+                    || (end_kind == StarterJobEndKind::Cancelled
+                        && applied_by == StarterJobEndApplier::LiveAttempt))
+            }
+            guard "operation_ended_or_not_held" {
+                !(self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                    || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring))
+            }
+            update {}
+            to Idle
+        }
+
+        // The driver hands every admitted input's kind and origin here, as it
+        // read them from the input, and the machine decides: a prompt, peer
+        // message or request, external event or flow step whose origin is not
+        // the system lets the chain of job-end turns start again at zero. A
+        // system-origin input (another mechanism of the runtime's own, such
+        // as a detached job's durable completion prompt) and every other
+        // kind keep the chain, so two system mechanisms cannot keep each
+        // other going. Both arms require that the id holds an admitted plan:
+        // the driver applies the input right after the admission that wrote
+        // the plan, and an id that was never admitted is refused. The two
+        // arms answer every admitted input.
+        transition ResetStarterContinuationChain {
+            per_phase [Idle, Attached, Running]
+            on input ResetStarterContinuationChain { input_id, input_kind, input_origin }
+            guard "input_admitted" { self.admission_authorized_plans.contains_key(input_id) }
+            guard "content_kind" {
+                input_kind == AdmissionInputKind::Prompt
+                || input_kind == AdmissionInputKind::PeerMessage
+                || input_kind == AdmissionInputKind::PeerRequest
+                || input_kind == AdmissionInputKind::ExternalEvent
+                || input_kind == AdmissionInputKind::FlowStep
+            }
+            guard "not_the_systems_own" { input_origin != AdmissionInputOriginKind::System }
+            guard "no_reservation_open" { self.starter_turn_reservation_open == false }
+            update {
+                self.starter_continuation_chain = 0;
+            }
+            to Idle
+        }
+
+        // The same restart while a job-end turn's reservation is open: the
+        // open reservation keeps its place across the restart, so the chain
+        // restarts at one. The turn that reservation stands for, if its wake
+        // commits, is a job-end turn after this reset, and a settle that did
+        // not commit takes back that place and no other. So at every state
+        // the chain is the job-end turns since the last restart plus the
+        // open place.
+        transition ResetStarterContinuationChainHoldingReservation {
+            per_phase [Idle, Attached, Running]
+            on input ResetStarterContinuationChain { input_id, input_kind, input_origin }
+            guard "input_admitted" { self.admission_authorized_plans.contains_key(input_id) }
+            guard "content_kind" {
+                input_kind == AdmissionInputKind::Prompt
+                || input_kind == AdmissionInputKind::PeerMessage
+                || input_kind == AdmissionInputKind::PeerRequest
+                || input_kind == AdmissionInputKind::ExternalEvent
+                || input_kind == AdmissionInputKind::FlowStep
+            }
+            guard "not_the_systems_own" { input_origin != AdmissionInputOriginKind::System }
+            guard "one_reservation_open" { self.starter_turn_reservation_open == true }
+            update {
+                self.starter_continuation_chain = 1;
+            }
+            to Idle
+        }
+
+        transition ResetStarterContinuationChainKept {
+            per_phase [Idle, Attached, Running]
+            on input ResetStarterContinuationChain { input_id, input_kind, input_origin }
+            guard "input_admitted" { self.admission_authorized_plans.contains_key(input_id) }
+            guard "other_kind_or_the_systems_own" {
+                input_origin == AdmissionInputOriginKind::System
+                || !(input_kind == AdmissionInputKind::Prompt
+                    || input_kind == AdmissionInputKind::PeerMessage
+                    || input_kind == AdmissionInputKind::PeerRequest
+                    || input_kind == AdmissionInputKind::ExternalEvent
+                    || input_kind == AdmissionInputKind::FlowStep)
+            }
+            update {}
+            to Idle
+        }
+
+        // A job-end turn delivered by the retained-work carrier is not
+        // admitted as the job-end continuation, so its arm cannot count it.
+        // The runtime reserves the turn here first, under that arm's own
+        // rules: below the bound and with no turn active the chain grows by
+        // one and the end is handed over; at the bound nothing is handed over
+        // (the end stays a notice); below the bound with a turn active no arm
+        // answers, the runtime keeps the completion and asks again. One
+        // reservation is asked per wake, and a wake hands over one retained
+        // end. The two arms agree with the continuation's on the bound
+        // and on `runtime_running`, the same raw fact its resolution is
+        // given. They do not read whether an active turn boundary is
+        // available, which the continuation arm also requires: the only
+        // caller is the feed wake, which found the driver quiescent (no
+        // active turn boundary) in an earlier hold of the driver's lock and
+        // reserves in a later one, both under the wake's authority guard.
+        // The reserved place stays OPEN until the wake settles it, so the
+        // chain never gives back the place of a turn that ran: a settle
+        // takes back only the open place, and with nothing open no arm
+        // answers it. Every reserve takes the next serial and answers it; a
+        // settle names its serial and is taken only for the current one, so
+        // a repeated settle and a late settle of an earlier reservation find
+        // no arm. A reserve while a reservation is still open (its wake
+        // ended before it settled) counts a NEW place: the machine cannot
+        // know whether that wake committed, so the earlier place stays
+        // counted and the earlier reservation can no longer be settled. The
+        // count can run high by such a wake and never low. An open
+        // reservation therefore always holds a counted place.
+        transition ReserveStarterJobEndedTurnReserved {
+            per_phase [Idle, Attached]
+            on input ReserveStarterJobEndedTurn { runtime_running }
+            guard "chain_below_bound" { self.starter_continuation_chain < 8 }
+            guard "no_active_turn" { runtime_running == false }
+            update {
+                self.starter_continuation_chain = self.starter_continuation_chain + 1;
+                self.starter_turn_reservation_open = true;
+                self.starter_turn_reservation_serial = self.starter_turn_reservation_serial + 1;
+            }
+            to Idle
+            emit StarterJobEndedTurnReservation {
+                reserved: true,
+                reservation: self.starter_turn_reservation_serial
+            }
+        }
+
+        transition ReserveStarterJobEndedTurnWithheld {
+            per_phase [Idle, Attached, Running]
+            on input ReserveStarterJobEndedTurn { runtime_running }
+            guard "chain_at_bound" { self.starter_continuation_chain >= 8 }
+            update {}
+            to Idle
+            emit StarterJobEndedTurnReservation {
+                reserved: false,
+                reservation: self.starter_turn_reservation_serial
+            }
+        }
+
+        // The settle of the open reservation, by the serial its reserve
+        // answered. Committed: one governed turn comes of the wake, and the
+        // place stays counted. Not committed: no turn comes of it, and the
+        // place is given back, so the attempt after a failed hand-over takes
+        // the same place and not a second one. Two arms, so the answer is
+        // which arm is enabled; with nothing open, or for another serial,
+        // none is. Neither arm answers a retired or stopped runtime: one
+        // that retires or stops between a wake's reserve and its settle
+        // refuses the settle, so the place stays counted and the
+        // reservation open, as for a wake that was cut off.
+        transition SettleStarterJobEndedTurnReservationKept {
+            per_phase [Idle, Attached, Running]
+            on input SettleStarterJobEndedTurnReservation { reservation, committed }
+            guard "one_open" { self.starter_turn_reservation_open == true }
+            guard "its_own" { reservation == self.starter_turn_reservation_serial }
+            guard "committed" { committed == true }
+            update {
+                self.starter_turn_reservation_open = false;
+            }
+            to Idle
+        }
+
+        transition SettleStarterJobEndedTurnReservationReleased {
+            per_phase [Idle, Attached, Running]
+            on input SettleStarterJobEndedTurnReservation { reservation, committed }
+            guard "one_open" { self.starter_turn_reservation_open == true }
+            guard "its_own" { reservation == self.starter_turn_reservation_serial }
+            guard "not_committed" { committed == false }
+            guard "holds_a_place" { self.starter_continuation_chain > 0 }
+            update {
+                self.starter_continuation_chain = self.starter_continuation_chain - 1;
+                self.starter_turn_reservation_open = false;
+            }
+            to Idle
+        }
+
+        // The delivery owner refused the committed delivery of an ended
+        // starter job's end for good: no turn comes of it and no resume is
+        // owed for it any more. The mark is taken only for an operation that
+        // holds a starter fact and has ended with a completion-feed entry (a
+        // delivery exists only for an end), and it goes with that fact. It
+        // changes nothing but the eviction below: the resume classifier's
+        // own answer is not touched, and nothing can hold a refused end
+        // again. The arm answers every input.
+        transition ReleaseOperationStarterDelivery {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input ReleaseOperationStarterDelivery { operation_id }
+            update {
+                if self.op_starter_jobs.contains_key(operation_id)
+                    && self.completion_feed_sequences.contains_key(operation_id)
+                {
+                    self.op_starter_delivery_refused.insert(operation_id);
+                }
+            }
+            to Idle
+        }
+
         transition ClassifyOperationDurabilityDiscard {
             per_phase [Idle]
             on input ClassifyOperationDurability { operation_id, kind }
@@ -29932,6 +30790,17 @@ macro_rules! meerkat_catalog_machine_dsl {
                     && terminal_payload.is_data_variant(OpTerminalPayload::Terminated))
             }
             update {
+                // A refused delivery's mark does not outlive this operation's
+                // starter fact.
+                self.op_starter_delivery_refused.remove(operation_id);
+                // A recovered entry is not an end this registration's own
+                // attempt observed: an operation of the same id that holds a
+                // starter fact loses it, so the entry's outcome continues
+                // nothing. The registry recovers entries only into a new
+                // instance, which holds no fact; the remove makes that true
+                // of the machine by itself.
+                self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
                 self.completion_sequence_claims.insert(completion_sequence);
                 self.completion_feed_sequences.insert(operation_id, completion_sequence);
                 self.completion_feed_kinds.insert(operation_id, kind);
@@ -30039,6 +30908,22 @@ macro_rules! meerkat_catalog_machine_dsl {
             }
         }
 
+        // The bounded retention of ended operations asks for the oldest one.
+        // Two arms, so the answer is which arm is enabled: the operation is
+        // evicted, or it is held. It is held from the moment the resume of
+        // its starting run's retained work becomes owed for its end, and for
+        // exactly as long: while the resume classifier would answer yes (the
+        // same three guards: the starter fact, retained work, an end its
+        // attempt observed that no turn of the agent has taken) and the
+        // delivery owner has not refused its delivery. So the hold does not
+        // wait for a wake to hand the end over, and nothing is named that an
+        // arm could overwrite. The held operations are this registration's
+        // retained starter jobs whose end no turn has taken and whose
+        // delivery was not refused, and nothing else; one turn boundary takes
+        // every such end at once. The held arm's guards are negated in the
+        // evicting arm as the plain disjunction of their single negations
+        // (the same-trigger exclusivity contract refutes the pair case by
+        // case).
         transition EvictCompletedOp {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input EvictCompletedOp { operation_id }
@@ -30050,6 +30935,20 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Cancelled)
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retired)
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Terminated)
+            }
+            guard "delivery_refused_or_no_resume_owed" {
+                self.op_starter_delivery_refused.contains(operation_id)
+                || !self.op_starter_jobs.contains_key(operation_id)
+                || self.op_starter_work.get_copied(operation_id) != Some(StarterWorkKind::Retained)
+                || !(self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                || !self.completion_feed_sequences.contains_key(operation_id)
+                || !(self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor)
             }
             update {
                 if self.completion_feed_sequences.contains_key(operation_id) {
@@ -30063,6 +30962,9 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.completion_feed_kinds.remove(operation_id);
                 self.completion_feed_terminal_outcomes.remove(operation_id);
                 self.completion_feed_terminal_payload.remove(operation_id);
+                self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
+                self.op_starter_delivery_refused.remove(operation_id);
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
                 self.op_peer_ready.remove(operation_id);
@@ -30075,6 +30977,52 @@ macro_rules! meerkat_catalog_machine_dsl {
             emit EvictCompletedRecord { operation_id: operation_id }
         }
 
+        transition EvictCompletedOpHeld {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input EvictCompletedOp { operation_id }
+            guard "op_registered" { self.op_statuses.contains_key(operation_id) }
+            guard "op_terminal" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Completed)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Failed)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Aborted)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Cancelled)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retired)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Terminated)
+            }
+            guard "delivery_not_refused" {
+                !self.op_starter_delivery_refused.contains(operation_id)
+            }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "work_retained" {
+                self.op_starter_work.get_copied(operation_id) == Some(StarterWorkKind::Retained)
+            }
+            guard "end_its_attempt_observed_and_not_taken" {
+                (self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                && self.completion_feed_sequences.contains_key(operation_id)
+                && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit CompletedOpEvictionHeld { operation_id: operation_id }
+        }
+
+        // A host's drain of the ended operations asks for each of them. It
+        // answers as the bounded retention does, by the same two sets of
+        // guards: an operation whose end still owes the resume of its
+        // starting run's retained work, and whose delivery was not refused,
+        // is held and nothing changes; any other ended operation is
+        // collected. So a drain never removes the record an owed end is
+        // answered from. A collected operation's starter entries (its fact,
+        // its work kind and its refused mark) go with its record, as they
+        // go with an eviction. Its completion-feed entry stays, as a drain
+        // leaves it for every kind of operation: the public feed may still
+        // list the row.
         transition CollectCompletedOp {
             per_phase [Idle, Attached, Running, Retired, Stopped]
             on input CollectCompletedOp { operation_id }
@@ -30087,6 +31035,20 @@ macro_rules! meerkat_catalog_machine_dsl {
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retired)
                 || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Terminated)
             }
+            guard "delivery_refused_or_no_resume_owed" {
+                self.op_starter_delivery_refused.contains(operation_id)
+                || !self.op_starter_jobs.contains_key(operation_id)
+                || self.op_starter_work.get_copied(operation_id) != Some(StarterWorkKind::Retained)
+                || !(self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                || !self.completion_feed_sequences.contains_key(operation_id)
+                || !(self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor)
+            }
             update {
                 self.op_statuses.remove(operation_id);
                 self.op_kinds.remove(operation_id);
@@ -30095,9 +31057,47 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.op_terminal_outcomes.remove(operation_id);
                 self.op_terminal_payload.remove(operation_id);
                 self.op_completion_seq.remove(operation_id);
+                self.op_starter_jobs.remove(operation_id);
+                self.op_starter_work.remove(operation_id);
+                self.op_starter_delivery_refused.remove(operation_id);
             }
             to Idle
             emit CollectCompletedResult
+        }
+
+        transition CollectCompletedOpHeld {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input CollectCompletedOp { operation_id }
+            guard "op_registered" { self.op_statuses.contains_key(operation_id) }
+            guard "op_terminal" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Completed)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Failed)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Aborted)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Cancelled)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retired)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Terminated)
+            }
+            guard "delivery_not_refused" {
+                !self.op_starter_delivery_refused.contains(operation_id)
+            }
+            guard "holds_starter_fact" { self.op_starter_jobs.contains_key(operation_id) }
+            guard "work_retained" {
+                self.op_starter_work.get_copied(operation_id) == Some(StarterWorkKind::Retained)
+            }
+            guard "end_its_attempt_observed_and_not_taken" {
+                (self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Completed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Failed)
+                    || self.completion_feed_terminal_outcomes.get_copied(operation_id)
+                        == Some(OperationTerminalOutcomeKind::Cancelled))
+                && self.completion_feed_sequences.contains_key(operation_id)
+                && self.completion_feed_sequences.get_copied(operation_id).get("value")
+                    > self.completion_agent_applied_cursor
+            }
+            update {}
+            to Idle
+            emit CompletedOpEvictionHeld { operation_id: operation_id }
         }
 
         // Surface request lifecycle authority. The surface executor owns

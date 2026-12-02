@@ -2640,7 +2640,8 @@ fn observe_prior_commits(
 
 /// The run each input is still bound to, for every non-terminal input the
 /// store holds in Staged, Applied or AppliedPendingConsumption with a last
-/// run. A store that cannot list its input rows proves nothing bound: a cursor
+/// run and that recovery keeps (see `stored_input_bound_run`). A store that
+/// cannot list its input rows proves nothing bound: a cursor
 /// tail then classifies as an ordinary interrupted tail, never as continuable.
 async fn load_bound_input_runs(
     store: &dyn RuntimeStore,
@@ -2658,19 +2659,54 @@ async fn load_bound_input_runs(
         )));
     }
     let (rows, _revision, _token) = snapshot.into_parts();
-    Ok(rows
-        .into_iter()
-        .filter_map(|(bundle, _digest)| {
-            let bound_phase = matches!(
-                bundle.seed.phase,
-                InputLifecycleState::Staged
-                    | InputLifecycleState::Applied
-                    | InputLifecycleState::AppliedPendingConsumption
-            );
-            let run_id = bundle.seed.last_run_id?;
-            bound_phase.then_some((bundle.state.input_id, run_id))
-        })
-        .collect())
+    let mut bound = HashMap::new();
+    for (bundle, _digest) in rows {
+        if let Some(run_id) = stored_input_bound_run(&bundle)? {
+            bound.insert(bundle.state.input_id, run_id);
+        }
+    }
+    Ok(bound)
+}
+
+/// The run a stored input row keeps bound for a run cursor: the row's last
+/// run, when the row is Staged, Applied or AppliedPendingConsumption and
+/// recovery keeps the row.
+///
+/// A row recovery discards binds nothing. Whether it discards a row is the
+/// generated durability classification's answer, the same one the recovery
+/// of the input ledger acts on, asked here as that recovery asks it for a
+/// row of the unfinished set. A run cursor whose inputs include such a row
+/// names an input that will not be there when the run could begin again, so
+/// its tail is an ordinary interrupted one, repaired and not continued.
+fn stored_input_bound_run(
+    bundle: &crate::input_state::StoredInputState,
+) -> Result<Option<RunId>, DurableTailRecoveryError> {
+    let bound_phase = matches!(
+        bundle.seed.phase,
+        InputLifecycleState::Staged
+            | InputLifecycleState::Applied
+            | InputLifecycleState::AppliedPendingConsumption
+    );
+    let Some(run_id) = bundle.seed.last_run_id.clone() else {
+        return Ok(None);
+    };
+    if !bound_phase {
+        return Ok(None);
+    }
+    let disposition = crate::meerkat_machine::driver::machine_classify_recovered_input_durability(
+        &bundle.state,
+        false,
+    )
+    .map_err(|error| {
+        DurableTailRecoveryError::Authority(format!(
+            "the durability classification of stored input {} did not answer: {error}",
+            bundle.state.input_id
+        ))
+    })?;
+    if disposition == mm_dsl::RecoveredInputRecoveryDisposition::Discard {
+        return Ok(None);
+    }
+    Ok(Some(run_id))
 }
 
 /// The unfinished inputs whose stored row is outside the bound phases and is
@@ -4607,6 +4643,158 @@ mod store_authority_tests {
         AssistantBlock, BlockAssistantMessage, TranscriptMessageIdentity, UserMessage,
         message_timestamp_now,
     };
+
+    fn applied_row(
+        input: crate::input::Input,
+        run_id: &RunId,
+    ) -> crate::input_state::StoredInputState {
+        let mut state = crate::input_state::InputState::new_accepted(input.id().clone());
+        state.durability = Some(input.header().durability);
+        state.persisted_input = Some(input);
+        let mut seed = crate::input_state::InputStateSeed::new_accepted();
+        seed.phase = InputLifecycleState::Applied;
+        seed.last_run_id = Some(run_id.clone());
+        crate::input_state::StoredInputState { state, seed }
+    }
+
+    /// The generated durability classification of a stored row, as recovery
+    /// asks it for a row of the unfinished set.
+    fn recovery_disposition(
+        row: &crate::input_state::StoredInputState,
+    ) -> mm_dsl::RecoveredInputRecoveryDisposition {
+        crate::meerkat_machine::driver::machine_classify_recovered_input_durability(
+            &row.state, false,
+        )
+        .expect("the generated durability classification answers")
+    }
+
+    /// The class the generated tail classifier gives a provisional tail whose
+    /// run cursor names the inputs of `named`, with `rows` read for the
+    /// cursor's evidence the way the store's rows are, and whether it
+    /// carries a continuation.
+    fn cursor_tail_class(
+        run_id: &RunId,
+        named: &[&crate::input_state::StoredInputState],
+        rows: &[&crate::input_state::StoredInputState],
+    ) -> (DurableTailRecoveryClass, bool) {
+        let bound_input_runs: HashMap<InputId, RunId> = rows
+            .iter()
+            .filter_map(|row| {
+                stored_input_bound_run(row)
+                    .expect("the row is classified")
+                    .map(|run| (row.state.input_id.clone(), run))
+            })
+            .collect();
+        let (committed, provisional) = whole_blob_cursor_fixture(
+            run_id.clone(),
+            Vec::new(),
+            Some(cursor(
+                run_id,
+                named.iter().map(|row| row.state.input_id.clone()).collect(),
+                RunResumePoint::ToolsPending {
+                    assistant_message: staged_tool_call_message(run_id),
+                },
+            )),
+        );
+        let RecoveryCandidatePreparation::Prepared(candidate) =
+            prepare_whole_blob_recovery_candidate(committed, Some(provisional), &bound_input_runs)
+                .expect("the cursor tail prepares")
+        else {
+            panic!("the cursor tail must prepare a candidate");
+        };
+        (candidate.class, candidate.continuation.is_some())
+    }
+
+    /// An input that recovery discards binds no run. A job-end turn that had
+    /// committed a round when its host stopped leaves its input in the store
+    /// as an unfinished ephemeral row, applied to that run. Recovery discards
+    /// such a row before the run could begin again, so the row does not
+    /// count as bound: a run cursor that names it is then an ordinary
+    /// interrupted tail's, repaired and not continued, and no run is marked
+    /// that nothing could begin. A durable input applied to the same run
+    /// still binds it, and so does a row that records no class.
+    ///
+    /// Both decisions are the generated machine's: which rows recovery
+    /// discards (the durability classification) and what a tail is whose
+    /// cursor's inputs are not all bound (the tail classifier). The row
+    /// pins each answer, so evidence filtered by a rule of the shell's own
+    /// that disagrees with either fails here.
+    #[test]
+    fn an_input_that_recovery_discards_binds_no_run_for_its_cursor() {
+        let run_id = RunId::new();
+        let prompt = applied_row(
+            crate::input::Input::Prompt(crate::input::PromptInput::new("a prompt", None)),
+            &run_id,
+        );
+        let mut unclassed = applied_row(
+            crate::input::Input::Prompt(crate::input::PromptInput::new("a second prompt", None)),
+            &run_id,
+        );
+        unclassed.state.durability = None;
+        let record = meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+            "shell",
+            "job-1",
+            meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+            "exit code 0".to_string(),
+        );
+        let job_end = applied_row(
+            crate::input::Input::Continuation(crate::input::ContinuationInput::starter_job_ended(
+                record,
+                Vec::new(),
+            )),
+            &run_id,
+        );
+
+        // The generated durability classification: recovery keeps a durable
+        // row and a row without a class, and discards an unfinished
+        // ephemeral one.
+        assert_eq!(
+            recovery_disposition(&prompt),
+            mm_dsl::RecoveredInputRecoveryDisposition::Retain
+        );
+        assert_eq!(
+            recovery_disposition(&unclassed),
+            mm_dsl::RecoveredInputRecoveryDisposition::Retain
+        );
+        assert_eq!(
+            recovery_disposition(&job_end),
+            mm_dsl::RecoveredInputRecoveryDisposition::Discard
+        );
+
+        // A row recovery keeps binds its run; a row it discards binds none.
+        assert_eq!(
+            stored_input_bound_run(&prompt).expect("a durable row is classified"),
+            Some(run_id.clone())
+        );
+        assert_eq!(
+            stored_input_bound_run(&unclassed).expect("a row without a class is classified"),
+            Some(run_id.clone())
+        );
+        assert_eq!(
+            stored_input_bound_run(&job_end).expect("an ephemeral row is classified"),
+            None,
+            "an input recovery discards kept its run bound"
+        );
+
+        // The generated tail classifier: a cursor that names a kept input
+        // continues; one that names the discarded input is an interrupted
+        // tail's, the class of a cursor whose inputs are no longer bound,
+        // with no continuation. So is one that names the discarded input
+        // beside a kept one: every input a cursor names must be bound.
+        let rows = [&prompt, &unclassed, &job_end];
+        assert_eq!(
+            cursor_tail_class(&run_id, &[&prompt], &rows),
+            (DurableTailRecoveryClass::ContinuableCandidate, true)
+        );
+        let unbound = cursor_tail_class(&run_id, &[&prompt], &[]);
+        assert_ne!(unbound.0, DurableTailRecoveryClass::ContinuableCandidate);
+        assert!(!unbound.1);
+        assert_eq!(cursor_tail_class(&run_id, &[&job_end], &rows), unbound);
+        assert_eq!(
+            cursor_tail_class(&run_id, &[&prompt, &job_end], &rows),
+            unbound
+        );
+    }
 
     #[test]
     fn nonterminal_transcript_snapshot_is_not_a_recovered_turn_end() {

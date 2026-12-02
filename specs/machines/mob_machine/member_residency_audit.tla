@@ -98,6 +98,16 @@
 \*     topology convergence, the boot plan and seal, and the successor's
 \*     wake.
 \*
+\* The close of a member's release (the mark MobMachine holds from the
+\* step that starts the close to its end) is driven in three of the runs:
+\* the wake run and the retire run take its begin, the report of a closed
+\* registration with its no-op twin and the end of a close that closed
+\* nothing in Running and Stopped beside every other arm of those runs (the
+\* drift, the releases of three epochs, Stop and Resume, the retirement
+\* starts, the rotation and the destroy), and the terminal run takes them
+\* in Completed and Destroyed. So the generated invariant
+\* release_closing_follows_the_phase is checked with a mark present.
+\*
 \* Domains are fixed per run (see the runner). Each run explores its whole
 \* reachable space under a state constraint that caps the machine's wake
 \* attempt mint (member_wake_attempt_sequence <= AuditMaxAttempts, set per run)
@@ -135,6 +145,12 @@
 \*     session is created afresh) and AuditSealedExemptsOnlyASeat (after the
 \*     seal a member becomes exempt from the definition's wiring rules only
 \*     in a step that seats a new incarnation of it);
+\*   wake also: AuditClosedReportDemotes (the report of a closed
+\*     registration leaves the marked member Dormant, without its epoch and
+\*     without its mark, whatever a release of that registration would be
+\*     answered);
+\*   retire also: AuditClosingRoutesNoRetire (no arm routes a runtime retire
+\*     for a member whose release is closing);
 \*   retire: AuditRetireRoutesOnlyRegistered (no runtime retire is routed
 \*     for a member with no registration), AuditRetirementArchivable (a
 \*     retiring member whose ingress detach closed has an enabled archive
@@ -363,6 +379,20 @@ ReleaseArm(rid, fence, ep) ==
     \/ ReleaseMemberMaterializationStaleRunning(rid, fence, ep, "RegistrationReleased")
     \/ ReleaseMemberMaterializationStaleStopped(rid, fence, ep, "RegistrationReleased")
 
+\* The close of a member's release in the Running and Stopped phases: its
+\* begin (the mark), the report of a closed registration (which makes the
+\* marked member Dormant), that report's no-op twin and the end of a close
+\* that closed nothing.
+ReleaseCloseArm(id, rid, fence) ==
+    \/ BeginMemberReleaseCloseRunning(id, rid, fence)
+    \/ BeginMemberReleaseCloseStopped(id, rid, fence)
+    \/ ResolveMemberReleaseClosedRunning(id, rid)
+    \/ ResolveMemberReleaseClosedStopped(id, rid)
+    \/ ResolveMemberReleaseClosedStaleRunning(id, rid)
+    \/ ResolveMemberReleaseClosedStaleStopped(id, rid)
+    \/ EndMemberReleaseCloseRunning(id, rid)
+    \/ EndMemberReleaseCloseStopped(id, rid)
+
 \* The release epochs of the wake run: the recorded one, another one (the
 \* stale release after a newer wake) and none.
 AuditReleaseEpochs == {Epoch1, Epoch2, None}
@@ -448,6 +478,7 @@ WReady == \E ep \in AuditEpochs : ObserveRuntimeReady(Rid1, 1, ep)
 WReadyEpoch1 == ObserveRuntimeReady(Rid1, 1, Epoch1)
 WRelease == \E ep \in AuditReleaseEpochs : ReleaseArm(Some(Rid1), Some(1), ep)
 WReleaseEpoch1 == ReleaseArm(Some(Rid1), Some(1), Epoch1)
+WReleaseClose == ReleaseCloseArm(Id1, Rid1, 1)
 WDetach ==
     \/ SessionIngressDetachedForMobDestroyRunning(AuditMob, Rid1)
     \/ SessionIngressDetachedForMobDestroyStopped(AuditMob, Rid1)
@@ -518,6 +549,7 @@ AuditWakeNext ==
     \/ AuditStaleFeedback(Id1, Rid1, 1, 0, Sess1)
     \/ WReady
     \/ WRelease
+    \/ WReleaseClose
     \/ AuditClassify(Id1)
     \/ AuditNotice(Id1)
     \/ AuditReleaseVerdict(Id1)
@@ -661,6 +693,7 @@ AuditRetireNext ==
     \/ ResolveMemberBuildPreparationRunning(Id1)
     \/ WReadyEpoch1
     \/ WReleaseEpoch1
+    \/ WReleaseClose
     \/ RetireArms
     \/ RRetry
     \/ RRuntimeRetired
@@ -692,6 +725,15 @@ TRelease ==
     \/ ReleaseMemberMaterializationStaleCompleted(Some(Rid1), Some(1), Epoch1, "RegistrationReleased")
     \/ ReleaseMemberMaterializationStaleDestroyed(Some(Rid1), Some(1), Epoch1, "RegistrationReleased")
 
+\* The close of a member's release in the Completed and Destroyed phases.
+TReleaseClose ==
+    \/ BeginMemberReleaseCloseCompleted(Id1, Rid1, 1)
+    \/ ResolveMemberReleaseClosedCompleted(Id1, Rid1)
+    \/ ResolveMemberReleaseClosedStaleCompleted(Id1, Rid1)
+    \/ ResolveMemberReleaseClosedStaleDestroyed(Id1, Rid1)
+    \/ EndMemberReleaseCloseCompleted(Id1, Rid1)
+    \/ EndMemberReleaseCloseDestroyed(Id1, Rid1)
+
 TNotice ==
     \E ic \in AuditInputClasses :
         \/ ClassifyPeerNoticeCompleted(Id1, Id1, ic)
@@ -720,6 +762,7 @@ AuditTerminalNext ==
     \/ AuditWakePath(Id1)
     \/ WReadyEpoch1
     \/ TRelease
+    \/ TReleaseClose
     \/ TNotice
     \/ TReleaseVerdict
     \/ \E a \in AuditAttempts :
@@ -1464,6 +1507,17 @@ AuditReleaseEpochFence ==
            => Phase1Next = Phase1
       ]_vars
 
+\* The report of a closed registration makes the marked member Dormant,
+\* whatever a release of that registration would be answered by then: after
+\* it member 1 is Dormant, holds no registration epoch and holds no mark.
+AuditClosedReportDemotes ==
+    [][(\/ ResolveMemberReleaseClosedRunning(Id1, Rid1)
+        \/ ResolveMemberReleaseClosedStopped(Id1, Rid1))
+           => /\ Phase1Next = Some("Dormant")
+              /\ Id1 \notin DOMAIN member_materialization_epoch'
+              /\ Id1 \notin DOMAIN member_release_closing'
+      ]_vars
+
 \* Only an unborn seat's session is created afresh: a member whose session
 \* was ever created takes the successor search, else Broken, never the fresh
 \* create.
@@ -1488,6 +1542,12 @@ AuditRetireRoutesOnlyRegistered ==
            => /\ Phase1 \notin {Some("Dormant"), Some("Waking")}
               /\ Rid1 \notin runtime_retire_archive_only
       ]_vars
+
+\* No runtime retire is routed to a registration that is closing: while
+\* MobMachine holds member 1 marked for its release's close, no arm routes a
+\* runtime retire for it.
+AuditClosingRoutesNoRetire ==
+    [][(Id1 \in DOMAIN member_release_closing) => ~RoutingRetire]_vars
 
 \* Member 1's retirement waits only for its archive: the incarnation is
 \* Retiring with its pending session and its ingress detach closed.
@@ -1715,6 +1775,20 @@ AuditWitnessStaleInStopped ==
     /\ ENABLED ResolveMemberRevivalBoundStaleStopped(Id1, member_wake_attempt_sequence)
 \* Wake run: the drift arm reopens a Live member's wake.
 AuditWitnessDrift == member_materialization_drift_count > 0
+\* Wake run: MobMachine holds member 1 marked for its release's close.
+AuditWitnessReleaseClosing == Id1 \in DOMAIN member_release_closing
+\* Wake run: the report of a closed registration returns the marked, Live
+\* member to Dormant.
+AuditWitnessClosedDemotedStep ==
+    /\ Id1 \in DOMAIN member_release_closing
+    /\ Phase1 = Some("Live")
+    /\ Phase1Next = Some("Dormant")
+    /\ ResolveMemberReleaseClosedRunning(Id1, Rid1)
+\* Wake run: a drift reopens the wake of a marked member and ends its mark.
+AuditWitnessDriftEndsMarkStep ==
+    /\ Id1 \in DOMAIN member_release_closing
+    /\ Phase1Next = Some("Waking")
+    /\ Id1 \notin DOMAIN member_release_closing'
 \* Wake run: a wake verdict records Broken.
 AuditWitnessBrokenWake == Id1 \in DOMAIN member_restore_failures /\ Id1 \in DOMAIN identity_to_runtime
 \* Wake run: a member owing no endpoint cause closes Live before an endpoint is
@@ -1980,4 +2054,7 @@ NotAuditWitnessBuildPreparationRetryRecorded == [][~AuditWitnessBuildPreparation
 NotAuditWitnessBuildPreparationRetryRefusedWake == [][~AuditWitnessBuildPreparationRetryRefusedWakeStep]_vars
 NotAuditWitnessBuildPreparationRetryResolved == [][~AuditWitnessBuildPreparationRetryResolvedStep]_vars
 NotAuditWitnessBuildPreparationRetryRetired == [][~AuditWitnessBuildPreparationRetryRetiredStep]_vars
+NotAuditWitnessReleaseClosing == ~AuditWitnessReleaseClosing
+NotAuditWitnessClosedDemoted == [][~AuditWitnessClosedDemotedStep]_vars
+NotAuditWitnessDriftEndsMark == [][~AuditWitnessDriftEndsMarkStep]_vars
 ====

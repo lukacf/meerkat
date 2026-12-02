@@ -18,6 +18,7 @@ mod live;
 mod mcp_live;
 mod mob;
 mod models;
+mod no_action;
 mod operator_instruction;
 mod params;
 mod portable_spec;
@@ -104,6 +105,7 @@ pub use decision::{
     WireDecisionTier, WirePresentationAudience, WirePresentationLink, WirePresentationRecord,
     WireUnreadableDecision,
 };
+pub use no_action::{SessionNoActionRecordParams, SessionNoActionRecordResult, WireNoActionRecord};
 pub use operator_instruction::{
     InstructionSetErrorData, MobInstructionStatusParams, MobInstructionStatusResult,
     MobInstructionWriteResult, MobRevokeInstructionParams, MobSetInstructionParams,
@@ -253,14 +255,14 @@ pub use mob::{
     WireMobQuarantineClass, WireMobReconcileStage, WireMobRespawnOutcome,
     WireMobRestoreRetryOutcome, WireMobResumeOverrideField, WireMobRun, WireMobRunAccounting,
     WireMobRunMemberAccounting, WireMobRunResultEnvelope, WireMobRunStatus,
-    WireMobRunUsageAttribution, WireMobRuntimeMode, WireMobStanding, WireMobStandingCounts,
-    WireMobStandingReason, WireMobToolConfig, WireMobUnknownCause, WireMobWireAction,
-    WirePeerConnectivity, WirePeerConnectivitySnapshot, WireProjectionProvenance,
-    WireQuarantinedMob, WireReachability, WireRenderClass, WireRenderMetadata, WireRenderSalience,
-    WireRouteInstallObligation, WireRuntimeBinding, WireScopeDeniedDetail, WireToolAccessPolicy,
-    WireToolFilter, WireTrustedPeerIdentity, WireTrustedPeerSpec, WireUnreachablePeer,
-    WireWorkExecutionLifecyclePhase, WireWorkGraphFlowExecutionBinding, WireWorkGraphFlowWorkRef,
-    WireWorkOrigin,
+    WireMobRunUsageAttribution, WireMobRuntimeMode, WireMobStanding, WireMobStandingComposed,
+    WireMobStandingCounts, WireMobStandingReason, WireMobToolConfig, WireMobUnknownCause,
+    WireMobWireAction, WirePeerConnectivity, WirePeerConnectivitySnapshot,
+    WireProjectionProvenance, WireQuarantinedMob, WireReachability, WireRenderClass,
+    WireRenderMetadata, WireRenderSalience, WireRouteInstallObligation, WireRuntimeBinding,
+    WireScopeDeniedDetail, WireToolAccessPolicy, WireToolFilter, WireTrustedPeerIdentity,
+    WireTrustedPeerSpec, WireUnreachablePeer, WireWorkExecutionLifecyclePhase,
+    WireWorkGraphFlowExecutionBinding, WireWorkGraphFlowWorkRef, WireWorkOrigin,
 };
 pub use models::{
     CatalogModelEntry, ModelsCatalogResponse, ProviderCatalog, WireModelBetaHeader,

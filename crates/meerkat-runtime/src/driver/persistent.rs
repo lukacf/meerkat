@@ -614,6 +614,8 @@ impl PersistentRuntimeDriver {
                 crate::driver::ephemeral::RuntimeControlProjection::default(),
             )),
             crate::driver::ephemeral::new_ingress_dsl_authority(),
+            // A driver built outside a session entry counts for itself.
+            crate::session_quiescence::SessionQuiescenceCounter::new(),
         )
     }
 
@@ -623,13 +625,18 @@ impl PersistentRuntimeDriver {
         blob_store: Arc<dyn BlobStore>,
         control: Arc<StdRwLock<crate::driver::ephemeral::RuntimeControlProjection>>,
         dsl: SharedIngressDslAuthority,
+        quiescence: crate::session_quiescence::SessionQuiescenceCounter,
     ) -> Self {
         let execution_custody = store
             .execution_custody()
             .map(|owner| owner.try_acquire_shared().map(Arc::new))
             .transpose();
-        let mut inner =
-            EphemeralRuntimeDriver::new_with_control_and_dsl(runtime_id.clone(), control, dsl);
+        let mut inner = EphemeralRuntimeDriver::new_with_control_and_dsl(
+            runtime_id.clone(),
+            control,
+            dsl,
+            quiescence,
+        );
         inner.set_durable_replay_authority();
         inner.set_consent_scope_domain(store.hosting_capability().domain_ref());
         Self {
@@ -672,25 +679,35 @@ impl PersistentRuntimeDriver {
             blob_store,
             control,
             dsl,
+            // A driver built outside a session entry counts for itself.
+            crate::session_quiescence::SessionQuiescenceCounter::new(),
             durability_health,
             custody,
         )
     }
 
+    /// `quiescence` is the counter created with `dsl`: the session entry's
+    /// own for a session's driver.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_with_control_health_and_execution_custody(
         runtime_id: LogicalRuntimeId,
         store: Arc<dyn RuntimeStore>,
         blob_store: Arc<dyn BlobStore>,
         control: Arc<StdRwLock<crate::driver::ephemeral::RuntimeControlProjection>>,
         dsl: SharedIngressDslAuthority,
+        quiescence: crate::session_quiescence::SessionQuiescenceCounter,
         durability_health: crate::meerkat_machine::DurabilityHealthHandle,
         execution_custody: Result<
             Option<Arc<crate::store::RuntimeStoreExecutionClaim>>,
             crate::store::RuntimeStoreExecutionCustodyError,
         >,
     ) -> Self {
-        let mut inner =
-            EphemeralRuntimeDriver::new_with_control_and_dsl(runtime_id.clone(), control, dsl);
+        let mut inner = EphemeralRuntimeDriver::new_with_control_and_dsl(
+            runtime_id.clone(),
+            control,
+            dsl,
+            quiescence,
+        );
         inner.set_work_durability_health(durability_health.clone());
         inner.set_durable_replay_authority();
         inner.set_consent_scope_domain(store.hosting_capability().domain_ref());

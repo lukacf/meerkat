@@ -21,6 +21,7 @@ impl SessionServiceRuntimeExt for MeerkatMachine {
                     admission_requirement: crate::accept::AdmissionRequirement::Any,
                     member_residency: MemberResidencyExpectation::Unfenced,
                     expected_attachment: None,
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
                 },
             )
             .await;
@@ -1935,6 +1936,7 @@ impl MeerkatMachine {
             let mut d = driver.lock().await;
             if Self::stage_dsl_transition_on_authority(
                 &d.shared_dsl_authority(),
+                &d.quiescence_counter(),
                 crate::meerkat_machine::dsl::MeerkatMachineInput::StopCurrentRunForRun {
                     run_id: crate::meerkat_machine::dsl::RunId::from_domain(run_id),
                 },

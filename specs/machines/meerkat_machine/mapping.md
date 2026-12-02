@@ -6065,6 +6065,51 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ResolveLiveCloseSettlementStopped`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `BeginLiveCloseReplayIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginLiveCloseReplayAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginLiveCloseReplayRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginLiveCloseReplayRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `BeginLiveCloseReplayStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelGoneIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelGoneAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelGoneRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelGoneRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelGoneStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundIdle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundAttached`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundRunning`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundRetired`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `EndLiveCloseReplayChannelStillBoundStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `RecordLiveCommandAcceptedIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -9392,6 +9437,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ForgoLiveContextBootstrapRunning`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `DeclareNoActionRecorded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ResumeDeclaredNoActionToBoundary`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Effects
 - `RuntimeBound`
@@ -10198,6 +10249,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `InboundPeerIdClaimResolved`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `LiveCloseReplayBegun`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `LiveCloseReplayEnded`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `OperationStarterContinuationClassified`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -10285,6 +10342,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `live_close_settlement_deferral_is_for_closed_channels`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `live_close_replay_running_channel_is_bound_or_revoked`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `live_delegation_operation_has_exact_join_identity`
@@ -10453,6 +10516,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `tool_grant_ungated_servers_are_not_gated`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `no_action_reason_stands_only_at_a_round_end`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `starter_continuation_chain_is_within_its_bound`

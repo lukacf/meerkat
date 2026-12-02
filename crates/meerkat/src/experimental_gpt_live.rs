@@ -15774,6 +15774,47 @@ mod tests {
         meerkat_live::LiveChannelId,
         tempfile::TempDir,
     ) {
+        let (service, runtime, host, session_id, channel_id, temp, _) =
+            deferred_rows_fixture_with(false).await;
+        (service, runtime, host, session_id, channel_id, temp)
+    }
+
+    /// [`deferred_rows_fixture`] whose close owes a replay: the custody is
+    /// taken while the channel is still bound, as the shipped close takes
+    /// it, so the session machine holds the replay as running from the close
+    /// on.
+    async fn deferred_rows_fixture_owing_replay() -> (
+        Arc<crate::PersistentSessionService<crate::FactoryAgentBuilder>>,
+        Arc<meerkat_runtime::MeerkatMachine>,
+        meerkat_live::LiveAdapterHost,
+        meerkat_core::SessionId,
+        meerkat_live::LiveChannelId,
+        tempfile::TempDir,
+        meerkat_runtime::meerkat_machine::LiveCloseReplayCustody,
+    ) {
+        let (service, runtime, host, session_id, channel_id, temp, replay) =
+            deferred_rows_fixture_with(true).await;
+        let replay = replay.expect("the fixture took the replay's custody");
+        assert!(replay.is_recorded(), "{replay:?}");
+        assert_eq!(
+            runtime.session_live_close_replay(&session_id).await,
+            Some(meerkat_runtime::SessionLiveCloseReplay::Running),
+            "the channel is closed and its replay has not ended"
+        );
+        (service, runtime, host, session_id, channel_id, temp, replay)
+    }
+
+    async fn deferred_rows_fixture_with(
+        owing_replay: bool,
+    ) -> (
+        Arc<crate::PersistentSessionService<crate::FactoryAgentBuilder>>,
+        Arc<meerkat_runtime::MeerkatMachine>,
+        meerkat_live::LiveAdapterHost,
+        meerkat_core::SessionId,
+        meerkat_live::LiveChannelId,
+        tempfile::TempDir,
+        Option<meerkat_runtime::meerkat_machine::LiveCloseReplayCustody>,
+    ) {
         let (service, runtime, session_id, temp) = materialized_member_session().await;
         let channel_id = meerkat_live::LiveChannelId::new("deferred-close-rows");
         let admission = runtime
@@ -15790,6 +15831,15 @@ mod tests {
         )
         .await
         .expect("host channel opened");
+        let replay = if owing_replay {
+            Some(
+                runtime
+                    .begin_live_close_replay(&session_id, &channel_id)
+                    .await,
+            )
+        } else {
+            None
+        };
         runtime
             .abandon_live_open_admission(&session_id, &channel_id)
             .await
@@ -15798,7 +15848,7 @@ mod tests {
             .defer_live_close_settlement(&session_id, &channel_id)
             .await
             .expect("deferral recorded on the closed channel");
-        (service, runtime, host, session_id, channel_id, temp)
+        (service, runtime, host, session_id, channel_id, temp, replay)
     }
 
     /// A user row the transport deferred to the close.
@@ -16231,6 +16281,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::GaveUp(
@@ -16347,6 +16398,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             ),
         );
         // The settlement queues on the boundary the member turn holds.
@@ -16413,6 +16465,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::Settled,
@@ -16458,6 +16511,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::Settled,
@@ -16527,6 +16581,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::Settled,
@@ -16615,6 +16670,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::Settled,
@@ -16855,6 +16911,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::GaveUp(
@@ -16887,6 +16944,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             )
             .await,
             crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::GaveUp(
@@ -16894,6 +16952,135 @@ mod tests {
             ),
         );
         drop(boundary);
+        assert_eventually_user_row(&service, &session_id, ROW).await;
+    }
+
+    /// Wait (bounded) until the session machine holds no running close
+    /// replay, and answer what it holds then.
+    async fn close_replay_once_none_runs(
+        runtime: &meerkat_runtime::MeerkatMachine,
+        session_id: &meerkat_core::SessionId,
+    ) -> meerkat_runtime::SessionLiveCloseReplay {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let replay = runtime
+                    .session_live_close_replay(session_id)
+                    .await
+                    .expect("the session is registered");
+                if replay != meerkat_runtime::SessionLiveCloseReplay::Running {
+                    break replay;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the close's replay ends")
+    }
+
+    /// The replay a given-up settlement leaves behind is a fact of the
+    /// session machine: it reads as running while its row waits for the
+    /// member turn's boundary, with the settlement long returned, and as
+    /// ended cleanly once the row has landed.
+    #[tokio::test(start_paused = true)]
+    async fn the_machine_holds_the_replay_running_until_its_rows_have_landed() {
+        let (service, runtime, host, session_id, channel_id, _temp, replay) =
+            deferred_rows_fixture_owing_replay().await;
+        let boundary = service
+            .acquire_runtime_turn_finalization_guard(&session_id)
+            .await;
+        const ROW: &str = "A row the replay holds behind a long member turn.";
+        assert_eq!(
+            crate::session_runtime::live_orchestration::settle_live_close_playback_deferred(
+                Arc::clone(&service),
+                Arc::clone(&runtime),
+                host.owned_handle(),
+                vec![deferred_user_row("item:replay-fact", ROW)],
+                session_id.clone(),
+                channel_id.clone(),
+                None,
+                replay,
+            )
+            .await,
+            crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::GaveUp(
+                crate::session_runtime::live_orchestration::DeferredCloseSettlementGiveUp::HangGuard
+            ),
+        );
+        // The settlement has returned; the replay waits on the boundary.
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            runtime.session_live_close_replay(&session_id).await,
+            Some(meerkat_runtime::SessionLiveCloseReplay::Running),
+            "the row has not landed: the replay has not ended"
+        );
+        drop(boundary);
+        assert_eventually_user_row(&service, &session_id, ROW).await;
+        assert_eq!(
+            close_replay_once_none_runs(&runtime, &session_id).await,
+            meerkat_runtime::SessionLiveCloseReplay::EndedCleanly,
+        );
+    }
+
+    /// A settlement that applies its rows itself ends the replay when it
+    /// returns. A row the session refused is not in the transcript: the
+    /// replay ends as rows unrecorded, not cleanly.
+    #[tokio::test]
+    async fn a_refused_deferred_row_ends_the_replay_as_rows_unrecorded() {
+        let (service, runtime, host, session_id, channel_id, _temp, replay) =
+            deferred_rows_fixture_owing_replay().await;
+        assert_eq!(
+            crate::session_runtime::live_orchestration::settle_live_close_playback_deferred(
+                Arc::clone(&service),
+                Arc::clone(&runtime),
+                host.owned_handle(),
+                vec![output_start_without_custody()],
+                session_id.clone(),
+                channel_id.clone(),
+                None,
+                replay,
+            )
+            .await,
+            crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::Settled,
+        );
+        assert_eq!(
+            runtime.session_live_close_replay(&session_id).await,
+            Some(meerkat_runtime::SessionLiveCloseReplay::EndedOtherwise(
+                meerkat_runtime::SessionLiveCloseReplayEnd::RowsUnrecorded
+            )),
+            "the settlement ended the replay before it returned"
+        );
+        assert_eq!(
+            eventually_unrecorded_row_notices(&service, &session_id).await,
+            vec![unrecorded_output_start_notice()]
+        );
+    }
+
+    /// A settlement whose rows all land ends the replay cleanly when it
+    /// returns.
+    #[tokio::test]
+    async fn a_settlement_that_applies_its_rows_ends_the_replay_cleanly() {
+        let (service, runtime, host, session_id, channel_id, _temp, replay) =
+            deferred_rows_fixture_owing_replay().await;
+        const ROW: &str = "A row the settlement applies itself.";
+        assert_eq!(
+            crate::session_runtime::live_orchestration::settle_live_close_playback_deferred(
+                Arc::clone(&service),
+                Arc::clone(&runtime),
+                host.owned_handle(),
+                vec![deferred_user_row("item:settled-replay", ROW)],
+                session_id.clone(),
+                channel_id.clone(),
+                None,
+                replay,
+            )
+            .await,
+            crate::session_runtime::live_orchestration::DeferredCloseSettlementOutcome::Settled,
+        );
+        assert_eq!(
+            runtime.session_live_close_replay(&session_id).await,
+            Some(meerkat_runtime::SessionLiveCloseReplay::EndedCleanly),
+        );
         assert_eventually_user_row(&service, &session_id, ROW).await;
     }
 
@@ -16947,6 +17134,7 @@ mod tests {
             session_id.clone(),
             channel_id.clone(),
             None,
+            runtime.__unrecorded_live_close_replay_custody_for_test(session_id, channel_id),
         )
     }
 
@@ -17143,6 +17331,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             ),
         );
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -17356,6 +17545,7 @@ mod tests {
                 session_id.clone(),
                 channel_id.clone(),
                 None,
+                runtime.__unrecorded_live_close_replay_custody_for_test(&session_id, &channel_id),
             ),
         );
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;

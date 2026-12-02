@@ -145,6 +145,7 @@ This overview follows the generated OpenAPI artifact at
 | `GET` | `/sessions` | List sessions |
 | `GET` | `/sessions/{id}` | Fetch session metadata and usage |
 | `GET` | `/sessions/{id}/status` | Fetch current runtime state for a session |
+| `GET` | `/sessions/{id}/no_action_record` | Read the session's no-action record: the id and the reason of a run that ended by declaring no action (`record` is `null` when nothing is on record; with the query `run_id`, only that run's record is answered) |
 | `GET` | `/sessions/{id}/history` | Fetch committed session transcript messages |
 | `POST` | `/sessions/{id}/system_context` | Append one ordinary durable ordered System message |
 | `POST` | `/sessions/{id}/system_prompt` | Replace one durable versioned system-prompt key |
@@ -1765,7 +1766,7 @@ envelope:
 | 403 | `ORIGIN_NOT_ALLOWED` | The request carries an `Origin` that the realm's `[rest] allowed_origins` does not list, or a browser marks it `Sec-Fetch-Site: cross-site` and it carries no `Origin`. A client that sends no `Origin` header never meets it |
 | 403 | `HOST_NOT_SERVED` | The request's `Host` names a host the server does not answer for: not `localhost`, not an address literal, not listed in `[rest] served_hosts`. `details.host` names the refused host |
 | 404 | `NOT_FOUND` | Resource not found |
-| 409 | `CONFLICT` | Operation conflicts with current state |
+| 409 | `CONFLICT` | Operation conflicts with current state. A write on a `/schedules` route (create excepted: update, pause, resume, delete) that another writer of the same store overtook at every one of the service's four attempts answers it, with the store's text (`concurrency error: ...`); nothing was written and the request can be made again. `POST /schedule/call` answers the same case as the schedule tools do, `500` `INTERNAL_ERROR`. A schedule write the store refuses although no other writer changed the schedule (its rule of one occurrence for one due time, for one) is not this case: it answers `500` `INTERNAL_ERROR` with the store's reason, and a repeat does not cure it. See "Schedule lifecycle" in the [scheduling guide](/guides/scheduling) |
 | 409 | `DUPLICATE_INPUT` | Duplicate runtime input; response also carries top-level `existing_id` |
 | 409 | `DUPLICATE_REQUEST_ID` | Request ID is already in flight |
 | 410 | `GONE` | Resource is no longer available |

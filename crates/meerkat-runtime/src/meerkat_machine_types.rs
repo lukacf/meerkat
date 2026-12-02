@@ -888,6 +888,9 @@ pub(crate) enum MeerkatMachineCommand {
         admission_requirement: crate::accept::AdmissionRequirement,
         member_residency: MemberResidencyExpectation,
         expected_attachment: Option<RuntimeExecutorAttachmentWitness>,
+        /// The delivery marks the claim of a peer message held, kept on the
+        /// accepted input's row. Empty for every other input.
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     },
     AcceptWithoutWake {
         session_id: SessionId,
@@ -1676,6 +1679,21 @@ meerkat_machine_later_runtime_internal_inputs!(
     // the call.
     LiveExecutionLifecycle => [
         ForgoLiveContextBootstrap,
+    ],
+    // An agent's declaration that it takes no action: the session's
+    // turn-state handle records it for the running turn, and takes a
+    // resumed run that had declared to its boundary without a model
+    // request.
+    RunExecutionLifecycle => [
+        DeclareNoAction,
+        ResumeDeclaredNoAction,
+    ],
+    // The replay a live channel's close started: begun by the close's own
+    // task before its first await (`MeerkatMachine::begin_live_close_replay`)
+    // and ended by that replay's custody, on every way out.
+    LiveTopologyReconfiguration => [
+        BeginLiveCloseReplay,
+        EndLiveCloseReplay,
     ],
     // The starter fact of a background operation and its classifier, applied
     // by the operations registry on its own instance: declared for the

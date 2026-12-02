@@ -128,6 +128,30 @@ impl PeerAttachment {
             ),
         }
     }
+
+    /// The line a receiving agent is shown for this attachment when its
+    /// blob is not readable in the blob store the receiving host has.
+    ///
+    /// It is one line whatever the reason: a blob the store does not hold
+    /// and a blob the store cannot read are shown in the same words, and
+    /// the line names no blob id. An attachment that is not a stored blob
+    /// has no blob to read and is shown as [`Self::notice_line`] shows it.
+    pub fn notice_line_not_readable(&self) -> String {
+        match &self.content {
+            PeerAttachmentContent::Blob { .. } => {
+                let media_type = shown(&self.media_type, is_media_type_char);
+                let size_bytes = self.size_bytes;
+                let named = match &self.name {
+                    Some(name) => format!("\"{}\", ", shown(name, is_name_char)),
+                    None => String::new(),
+                };
+                format!("[attachment: {named}{media_type}, {size_bytes} bytes, not readable here]")
+            }
+            PeerAttachmentContent::TooLarge { .. } | PeerAttachmentContent::Unknown => {
+                self.notice_line()
+            }
+        }
+    }
 }
 
 /// Why a message's attachments are not sent as they are.
@@ -187,11 +211,25 @@ pub fn check_peer_attachments(
 /// The lines a receiving agent is shown for a message's attachments: one for
 /// each of the first [`MAX_PEER_ATTACHMENTS`], and one more that counts the
 /// rest when a sender named more.
-pub fn peer_attachment_notice_lines(attachments: &[PeerAttachment]) -> Vec<String> {
+///
+/// `readable_here` is the receiving host's answer for one attachment: whether
+/// its blob is readable in the blob store that host has. An attachment it
+/// answers `false` for is shown as [`PeerAttachment::notice_line_not_readable`]
+/// shows it. It is asked for the attachments that are shown, in their order.
+pub fn peer_attachment_notice_lines(
+    attachments: &[PeerAttachment],
+    mut readable_here: impl FnMut(&PeerAttachment) -> bool,
+) -> Vec<String> {
     let mut lines: Vec<String> = attachments
         .iter()
         .take(MAX_PEER_ATTACHMENTS)
-        .map(PeerAttachment::notice_line)
+        .map(|attachment| {
+            if readable_here(attachment) {
+                attachment.notice_line()
+            } else {
+                attachment.notice_line_not_readable()
+            }
+        })
         .collect();
     if let Some(more) = attachments
         .len()
@@ -306,7 +344,7 @@ mod tests {
             })
             .collect();
 
-        let lines = peer_attachment_notice_lines(&many);
+        let lines = peer_attachment_notice_lines(&many, |_| true);
 
         assert_eq!(lines.len(), MAX_PEER_ATTACHMENTS + 1);
         assert_eq!(
@@ -319,9 +357,51 @@ mod tests {
             "{longest}"
         );
         assert_eq!(
-            peer_attachment_notice_lines(&many[..2]).len(),
+            peer_attachment_notice_lines(&many[..2], |_| true).len(),
             2,
             "no line counts the rest when nothing is left out"
+        );
+    }
+
+    #[test]
+    fn a_blob_that_is_not_readable_here_is_shown_without_its_id_and_only_shown_ones_are_asked() {
+        let blob = PeerAttachment::blob(
+            Some("report.pdf".to_string()),
+            "application/pdf",
+            4096,
+            blob_id(),
+        );
+        let left_out = PeerAttachment::too_large(None, "image/png", 2_000_000, 1_048_576);
+        assert_eq!(
+            blob.notice_line_not_readable(),
+            "[attachment: \"report.pdf\", application/pdf, 4096 bytes, not readable here]"
+        );
+        assert_eq!(
+            left_out.notice_line_not_readable(),
+            left_out.notice_line(),
+            "an attachment that was left out has no blob to read"
+        );
+
+        let mut asked = 0;
+        let lines = peer_attachment_notice_lines(&[blob.clone(), left_out.clone()], |_| {
+            asked += 1;
+            false
+        });
+        assert_eq!(
+            lines,
+            vec![blob.notice_line_not_readable(), left_out.notice_line()]
+        );
+        assert_eq!(asked, 2);
+
+        let many: Vec<_> = (0..MAX_PEER_ATTACHMENTS + 3).map(small).collect();
+        let mut asked = 0;
+        let _ = peer_attachment_notice_lines(&many, |_| {
+            asked += 1;
+            true
+        });
+        assert_eq!(
+            asked, MAX_PEER_ATTACHMENTS,
+            "the rest are counted, not read"
         );
     }
 

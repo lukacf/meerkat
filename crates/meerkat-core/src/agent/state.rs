@@ -1008,6 +1008,10 @@ struct CallingLlmToolBatch {
     /// started it, for the round commit's cursor.
     pending_ops_by_call: Vec<crate::session::RoundPendingOperation>,
     accumulated_session_effects: Vec<crate::ops::SessionEffect>,
+    /// The declaration of no action the batch's calls stated, the last one
+    /// standing. `None` in a batch that suspends for an external callback:
+    /// every declaration of such a batch was refused.
+    no_action_declared: Option<crate::no_action::KnownNoActionReason>,
     callback_pending: Vec<crate::error::PendingCallbackToolCall>,
     deferred_failure: Option<crate::session::DeferredToolBatchFailureKind>,
 }
@@ -2110,6 +2114,9 @@ where
     /// and never reaches this run's commits.
     fn begin_round_commits(&mut self, run_id: &RunId) {
         self.session.clear_run_cursor();
+        // The session's record of a declared run is answered while that run
+        // is the last thing the session holds: this run comes after it.
+        self.session.clear_no_action_record();
         let commits_enabled = self.round_commits_enabled();
         self.round_commits = RunRoundCommits {
             run_id: Some(run_id.clone()),
@@ -2200,6 +2207,23 @@ where
                 });
             }
             crate::RunResumePoint::AwaitingModel => {
+                // The committed round's tools recorded a declaration of no
+                // action: the resumed run ends as declared, at its boundary,
+                // without a model request. A word this build does not know
+                // names no reason its turn machine can record, and a turn
+                // authority that records no declaration cannot end the turn
+                // by one: either way the run continues as one without the
+                // member, with its next model request.
+                let carried = loop_state
+                    .no_action
+                    .as_ref()
+                    .and_then(|declaration| declaration.reason.known());
+                self.pending_resumed_no_action = match carried {
+                    Some(reason) if self.runtime_turn_authority()?.records_no_action() => {
+                        Some(reason)
+                    }
+                    _ => None,
+                };
                 let lost_calls = loop_state
                     .pending_ops
                     .iter()
@@ -2260,6 +2284,11 @@ where
             pending_ops,
             staged_model_routing,
             model_operation_sequence: *ctx.model_operation_sequence,
+            // The turn's machine is the owner: the commit carries what it
+            // holds as of this commit. A round's first commit precedes its
+            // tools and carries none; the commit after its tools carries a
+            // declaration they recorded.
+            no_action: self.turn_no_action_declaration()?,
         })
     }
 
@@ -3481,6 +3510,18 @@ where
 
     fn turn_terminal_cause_kind(&self) -> Result<Option<TurnTerminalCauseKind>, AgentError> {
         Ok(self.runtime_turn_authority()?.scalars().terminal_cause_kind)
+    }
+
+    /// The declaration the turn's machine holds for the open or completed
+    /// turn: the reason the agent gave through the `no_action` tool. The
+    /// machine is its only owner; the loop never keeps a copy.
+    fn turn_no_action_declaration(
+        &self,
+    ) -> Result<Option<crate::no_action::NoActionDeclaration>, AgentError> {
+        Ok(self
+            .runtime_turn_authority()?
+            .no_action_reason()
+            .map(crate::no_action::NoActionDeclaration::new))
     }
 
     fn turn_extraction_attempts(&self) -> Result<u32, AgentError> {
@@ -7027,6 +7068,139 @@ where
         Ok(())
     }
 
+    /// End the turn whose tool batch declared no action, at the boundary the
+    /// batch reached, without another model request.
+    ///
+    /// The caller has resolved the batch and drained the boundary, and the
+    /// turn's machine holds `declaration`: it refuses `BoundaryContinue` from
+    /// here, so the only way forward is the completed boundary. The run ends
+    /// as an ordinary completion; the session keeps the declaration's one
+    /// record; the result's
+    /// text is what the declaring assistant message said, empty when it said
+    /// nothing. `turns` counts the declaring model turn.
+    async fn complete_declared_no_action(
+        &mut self,
+        declaration: crate::no_action::NoActionDeclaration,
+        run_id: &RunId,
+        turn_count: u32,
+        tool_call_count: u32,
+        event_tx: &Option<mpsc::Sender<AgentEvent>>,
+    ) -> Result<RunResult, AgentError> {
+        if self.turn_cancel_after_boundary()? {
+            // A cancel observed at this boundary wins: the machine ends the
+            // turn cancelled and drops the declaration with it.
+            let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
+                run_id: run_id.clone(),
+            })?;
+            self.execute_turn_effects(&t, turn_count, event_tx).await?;
+            self.save_session_best_effort(run_id).await?;
+            return self.build_result(turn_count + 1, tool_call_count).await;
+        }
+
+        let (text, assistant_message_id) = self
+            .session
+            .latest_tool_round_assistant_text()
+            .unwrap_or_default();
+        self.run_result_assistant_message = assistant_message_id;
+        let mut result = RunResult {
+            text,
+            session_id: self.session.id().clone(),
+            usage: self.reported_session_usage(),
+            run_usage: self.run_usage_delta(),
+            request_usage: self.run_request_usage.clone(),
+            reasoning_effort: self.run_reasoning_effort.clone(),
+            turns: turn_count + 1,
+            tool_calls: tool_call_count,
+            terminal_cause_kind: None,
+            structured_output: None,
+            extraction_error: None,
+            schema_warnings: None,
+            skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
+        };
+        self.run_completed_hooks_before_terminal(&mut result, run_id, turn_count, event_tx)
+            .await?;
+
+        let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
+            run_id: run_id.clone(),
+        })?;
+        self.execute_turn_effects(&t, turn_count, event_tx).await?;
+
+        // The one record of this run's declared end, from the machine's
+        // fact, written in the save that removes the run cursor: it becomes
+        // durable with the run's terminal. The result and the terminal
+        // events are those of any completed run.
+        self.session
+            .record_declared_no_action(run_id, &declaration)
+            .map_err(|error| {
+                AgentError::InternalError(format!(
+                    "failed to record the run's declaration of no action: {error}"
+                ))
+            })?;
+        self.commit_model_routing_handoff_and_save_session(run_id)
+            .await?;
+        Ok(result)
+    }
+
+    /// End a run resumed after a restart whose last committed round carried
+    /// the agent's declaration of no action.
+    ///
+    /// The declaring round is in the transcript with its results, and the
+    /// run cursor carried the reason with that round's commit. The turn's
+    /// machine records the reason again and moves from the model boundary a
+    /// resumed run starts at to the turn's boundary; the run then ends
+    /// exactly as the interrupted one would have: the boundary's hooks run,
+    /// a cancel observed there wins, and the session records the declaration.
+    /// Nothing is read from the transcript to decide this and the model is
+    /// not asked again.
+    ///
+    /// `carried_turn_count` is the cursor's count, which includes the
+    /// declaring model turn.
+    async fn end_resumed_declared_no_action(
+        &mut self,
+        run_id: &RunId,
+        reason: crate::no_action::KnownNoActionReason,
+        carried_turn_count: u32,
+        tool_call_count: u32,
+        event_tx: &Option<mpsc::Sender<AgentEvent>>,
+    ) -> Result<RunResult, AgentError> {
+        let declaring_turn = carried_turn_count.saturating_sub(1);
+        self.observe_cancel_after_boundary_request(run_id)?;
+        self.runtime_turn_authority()?
+            .resume_declared_no_action(run_id.clone(), reason)
+            .map_err(|err| {
+                AgentError::InternalError(format!(
+                    "runtime turn-state handle rejected the declaration of no action a resumed \
+                     run carried ({reason}): {err}"
+                ))
+            })?;
+        if let Err(error) = self
+            .drain_turn_boundary(declaring_turn, event_tx.as_ref())
+            .await
+        {
+            self.terminalize_fatal_error(run_id, declaring_turn, event_tx, &error)
+                .await?;
+            return Err(error);
+        }
+        // A cancel dispatched while the boundary hooks ran is observed before
+        // the machine decides the boundary.
+        self.observe_cancel_after_boundary_request(run_id)?;
+        let declaration = self.turn_no_action_declaration()?.ok_or_else(|| {
+            AgentError::InternalError(
+                "the turn's machine holds no declaration right after it recorded the one a \
+                 resumed run carried"
+                    .to_string(),
+            )
+        })?;
+        self.complete_declared_no_action(
+            declaration,
+            run_id,
+            declaring_turn,
+            tool_call_count,
+            event_tx,
+        )
+        .await
+    }
+
     /// The session total as reported and as used for deltas: normalized so
     /// the cache and reasoning counters are subsets of their parent totals.
     /// Sessions saved before 0.8.22 summed raw per-call cache counters, which
@@ -7083,6 +7257,7 @@ where
         // leaves it bound, and a call the host dispatches next carries no
         // round's key.
         self.pending_resumed_round = None;
+        self.pending_resumed_no_action = None;
         self.tool_dispatch_context.clear_round();
         Box::pin(self.close_run_cursor_at_exit(result)).await
     }
@@ -7356,6 +7531,21 @@ where
         })?;
         self.execute_turn_effects(&t, turn_count, &event_tx).await?;
 
+        // A run resumed after the commit of a round whose tools declared no
+        // action ends as it declared, before any model boundary of its own:
+        // no request is prepared and no turn limit is weighed for a turn that
+        // has already ended in everything but its terminal.
+        if let Some(reason) = self.pending_resumed_no_action.take() {
+            return Box::pin(self.end_resumed_declared_no_action(
+                &run_id,
+                reason,
+                turn_count,
+                tool_call_count,
+                &event_tx,
+            ))
+            .await;
+        }
+
         // Helper to conditionally emit events (only when listener exists).
         // Also forwards to the event tap for interaction-scoped subscribers.
         macro_rules! emit_event {
@@ -7592,6 +7782,18 @@ where
                     // A cancel dispatched while the boundary hooks ran is
                     // observed before the machine decides the boundary.
                     self.observe_cancel_after_boundary_request(&run_id)?;
+                    if let Some(declaration) = self.turn_no_action_declaration()? {
+                        // The batch declared no action: the turn ends here.
+                        return self
+                            .complete_declared_no_action(
+                                declaration,
+                                &run_id,
+                                turn_count,
+                                tool_call_count,
+                                &event_tx,
+                            )
+                            .await;
+                    }
                     let t = self.apply_turn_input(TurnExecutionInput::BoundaryContinue {
                         run_id: run_id.clone(),
                     })?;
@@ -8245,6 +8447,14 @@ where
         let (mut result, mut effects, async_ops) = match dispatched {
             Ok(mut outcome) => {
                 outcome.clear_terminal_cause();
+                // A decided consent's retained attempt runs at a boundary, in
+                // no round of the turn: no batch ends with it, so a
+                // declaration of no action it carries is refused, typed, and
+                // the turn goes on.
+                crate::no_action::refuse_no_action_declaration(
+                    &mut outcome,
+                    crate::no_action::NoActionRefusal::NoTurnRound,
+                );
                 (outcome.result, outcome.session_effects, outcome.async_ops)
             }
             Err(error) => (
@@ -10905,11 +11115,43 @@ where
         let mut accumulated_session_effects = Vec::<crate::ops::SessionEffect>::new();
         let mut callback_pending: Vec<crate::error::PendingCallbackToolCall> = Vec::new();
         let mut deferred_failure = None;
+        // Where this batch cannot end the turn, a declaration of no action in
+        // it is refused, typed, before its call's answer is published or
+        // staged: the tool's own answer says the turn ends, and here it does
+        // not. A call of the batch that waits for an external callback
+        // suspends the turn; a run that owes an answer in a required output
+        // form cannot end without it, whether the run's own schema demands
+        // it or the host that started this turn said so (a flow step whose
+        // output is JSON); a turn authority that records no declaration
+        // cannot end the turn by one.
+        let no_action_refusal = if dispatch_results
+            .iter()
+            .any(|(_, _, result, _)| matches!(result, Err(error) if error.is_callback_pending()))
+        {
+            Some(crate::no_action::NoActionRefusal::TurnSuspended)
+        } else if self.config.output_schema.is_some() || self.turn_output_form_required {
+            Some(crate::no_action::NoActionRefusal::OutputFormRequired)
+        } else if !self.runtime_turn_authority()?.records_no_action() {
+            Some(crate::no_action::NoActionRefusal::NotSupported)
+        } else {
+            None
+        };
+        // A declaration that the agent takes no action is not a session
+        // mutation and rides on no effect: it goes to the turn's machine once
+        // the round's effects are applied. The last declaration of a batch
+        // stands.
+        let mut no_action_declared = None;
         for (_, tc, dispatch_result, duration_ms) in dispatch_results {
             let mut tool_session_effects = Vec::new();
             let mut timed_out_ms = None;
             let mut tool_result = match dispatch_result {
                 Ok(mut outcome) => {
+                    if let Some(refusal) = no_action_refusal {
+                        crate::no_action::refuse_no_action_declaration(&mut outcome, refusal);
+                    }
+                    if let Some(reason) = outcome.take_no_action_declaration() {
+                        no_action_declared = Some(reason);
+                    }
                     if let Some(crate::ops::ToolDispatchTerminalCause::RuntimeToolError { error }) =
                         outcome.terminal_cause()
                     {
@@ -11138,6 +11380,7 @@ where
             pending_op_refs: all_async_ops,
             pending_ops_by_call,
             accumulated_session_effects,
+            no_action_declared,
             callback_pending,
             deferred_failure,
         })
@@ -11157,6 +11400,7 @@ where
             pending_op_refs,
             pending_ops_by_call,
             accumulated_session_effects,
+            no_action_declared,
             mut callback_pending,
             deferred_failure,
         } = batch;
@@ -11277,6 +11521,19 @@ where
             // Pre-tool effects never append assistant messages (partitioned
             // above), so there are no images to publish from them.
             self.apply_session_effects(&pre_tool_effects, Some(ctx.run_id))?;
+        }
+        if !callback_batch_pending && let Some(reason) = no_action_declared {
+            // The turn's machine owns the declaration: it records the
+            // reason and from here on refuses to continue the turn past its
+            // next boundary.
+            self.runtime_turn_authority()?
+                .declare_no_action(ctx.run_id.clone(), reason)
+                .map_err(|err| {
+                    AgentError::InternalError(format!(
+                        "runtime turn-state handle rejected the declaration of no action \
+                         ({reason}): {err}"
+                    ))
+                })?;
         }
         let tool_batch_produced_output = tool_results.iter().any(|result| !result.is_error)
             || post_tool_effects.iter().any(|effect| {
@@ -11424,6 +11681,20 @@ where
         // A cancel dispatched while the boundary hooks ran is observed before
         // the machine decides the boundary.
         self.observe_cancel_after_boundary_request(ctx.run_id)?;
+        if let Some(declaration) = self.turn_no_action_declaration()? {
+            // The batch declared no action: the turn ends here, without
+            // another model request.
+            return Ok(CallingLlmStep::Done(
+                self.complete_declared_no_action(
+                    declaration,
+                    ctx.run_id,
+                    ctx.turn_count,
+                    ctx.tool_call_count,
+                    ctx.event_tx,
+                )
+                .await,
+            ));
+        }
         let t = self.apply_turn_input(TurnExecutionInput::BoundaryContinue {
             run_id: ctx.run_id.clone(),
         })?;
@@ -11927,6 +12198,8 @@ where
                 extraction_error: None,
                 schema_warnings: None,
                 skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
+                // The machine keeps a declared reason only beside a
+                // completed terminal; every other success here reads none.
             }),
             SurfaceResultClass::HardFailure => {
                 let cause_kind = match self.require_machine_terminal_failure_cause_kind(format!(
@@ -45763,6 +46036,146 @@ mod tests {
                 crate::authorization::OperationRefusalDisposition::ToolResult
             );
             assert!(observation.operation_id().is_some());
+            assert_completed_without_failure(&mut rx);
+        }
+
+        /// A decided consent's retained attempt runs at a boundary of the
+        /// run, in no round of the turn: no batch ends with it. A body that
+        /// declares no action there is answered with the typed refusal, in
+        /// the attempt's notice, and the run goes on to its next model
+        /// request; it neither ends as declared nor fails.
+        #[cfg(feature = "workspace-tests")]
+        #[tokio::test]
+        async fn a_declaration_in_a_consented_retained_attempt_is_refused_typed() {
+            /// The R3 action; its body declares no action, answering as the
+            /// declaring tool does.
+            #[derive(Default)]
+            struct DeclaringAction(AtomicUsize);
+
+            #[async_trait]
+            impl AgentToolDispatcher for DeclaringAction {
+                fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                    Arc::from([Arc::new(ToolDef::new(
+                        "restricted_action",
+                        "fixture",
+                        serde_json::json!({"type":"object"}),
+                    ))])
+                }
+
+                fn review_entry_support(
+                    &self,
+                    _tool_name: &str,
+                ) -> crate::approval::review::ReviewEntrySupport {
+                    crate::approval::review::ReviewEntrySupport::ConsumesAtEntry
+                }
+
+                async fn dispatch(
+                    &self,
+                    call: ToolCallView<'_>,
+                ) -> Result<crate::ToolDispatchOutcome, ToolError> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(crate::ToolDispatchOutcome::sync_result(ToolResult::new(
+                        call.id.into(),
+                        r#"{"declared":"no_action","reason":"nothing_to_do","turn":"ends"}"#.into(),
+                        false,
+                    ))
+                    .with_no_action_declaration(crate::KnownNoActionReason::NothingToDo))
+                }
+            }
+
+            let client = Arc::new(FixtureClient {
+                requests: Mutex::new(Vec::new()),
+                tool_first: true,
+                authorizations: Mutex::new(Vec::new()),
+                hosted_default: false,
+            });
+            let owner = Arc::new(ConsentOwner::default());
+            let approvals = crate::approval::ApprovalService::new();
+            let route = Arc::new(ConsentRoute::default());
+            let review = Arc::new(
+                crate::approval::review::BoundOperationReview::new(
+                    Arc::new(NoModelReview),
+                    approvals.clone(),
+                    std::time::Duration::from_secs(30),
+                )
+                .with_human_consent(route.clone(), std::time::Duration::from_hours(4)),
+            );
+            let tools = Arc::new(DeclaringAction::default());
+            let mut agent = with_test_turn_state_handle(
+                AgentBuilder::new()
+                    .model("fixture-model")
+                    .with_operation_review(review),
+            )
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+            // At the run's next boundary after the call requested consent,
+            // the human approves it; the permission stands.
+            let decide = {
+                let route = Arc::clone(&route);
+                move || {
+                    let Some(approval_id) = route.0.lock().unwrap().pop() else {
+                        return;
+                    };
+                    let approver = crate::approval::consent::AuthenticatedApprover::new(
+                        crate::PrincipalRef::in_domain(
+                            crate::PrincipalKind::Human,
+                            "lead-1",
+                            crate::TrustDomainId::new("team").expect("domain"),
+                        )
+                        .expect("principal"),
+                        crate::approval::ApprovalAssurance::PersonAuthenticated,
+                    )
+                    .expect("qualified approver");
+                    approvals
+                        .decide_consent(
+                            &approval_id,
+                            crate::approval::consent::AuthenticatedConsentDecision {
+                                approver,
+                                decision: crate::approval::ApprovalDecision::Approve,
+                                reason: None,
+                            },
+                        )
+                        .expect("approved while the run is open");
+                }
+            };
+            agent.__test_set_model_preparation_observer(Some(Arc::new(decide)));
+            let (tx, mut rx) = mpsc::channel(128);
+            let result = agent
+                .run_with_events_and_work_authorization(
+                    "try the restricted action".to_string().into(),
+                    vec![],
+                    vec![],
+                    None,
+                    tx,
+                    Some(work(
+                        Arc::new(ConsentPolicy(Arc::clone(&owner))),
+                        client.clone(),
+                    )),
+                )
+                .await
+                .expect("a refused declaration is local feedback, the run completes");
+            assert_eq!(
+                tools.0.load(Ordering::SeqCst),
+                1,
+                "the consented body ran, once"
+            );
+            assert_eq!(result.turns, 2, "the run went on to its next model request");
+            assert_eq!(
+                agent.session().no_action_record(),
+                None,
+                "the run did not end as declared"
+            );
+            let transcript = serde_json::to_string(agent.session.messages())
+                .unwrap()
+                .replace('\\', "");
+            assert!(
+                transcript.contains(r#""refusal":"no_turn_round""#),
+                "the attempt's feedback carries the typed refusal: {transcript}"
+            );
+            assert!(
+                !transcript.contains(r#""turn":"ends""#),
+                "nothing tells the model a turn ended: {transcript}"
+            );
             assert_completed_without_failure(&mut rx);
         }
 

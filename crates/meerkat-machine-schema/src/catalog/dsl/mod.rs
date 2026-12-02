@@ -1563,7 +1563,7 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
             ),
             NamedTypeBinding::string_enum(
                 "LiveContextDeliveryReadiness",
-                &["Ready", "Pending", "Revoked"],
+                &["Ready", "Pending", "Failed", "Revoked"],
             ),
             NamedTypeBinding::string_enum(
                 "LiveConversationStartCause",
@@ -2205,6 +2205,10 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
             ),
             NamedTypeBinding::string_enum("LiveRefreshPublicStatus", &["Queued"]),
             NamedTypeBinding::string_enum("LiveClosePublicStatus", &["Closed"]),
+            NamedTypeBinding::string_enum(
+                "LiveCloseReplayOutcome",
+                &["Clean", "RowsUnrecorded", "Interrupted"],
+            ),
             NamedTypeBinding::string_enum(
                 "LiveCommandPublicKind",
                 &[
@@ -3106,6 +3110,16 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 ],
             ),
             NamedTypeBinding::string_enum("TurnCancellationReason", &["Observed"]),
+            NamedTypeBinding::string_enum(
+                "NoActionReason",
+                &[
+                    "NothingToDo",
+                    "AlreadyDone",
+                    "NotAddressedToMe",
+                    "WaitingOnAnother",
+                    "Superseded",
+                ],
+            ),
             NamedTypeBinding::type_path_field_presence_set(
                 "ToolVisibilityWitness",
                 "crate::catalog::dsl::meerkat_machine::ToolVisibilityWitness",
@@ -3346,6 +3360,8 @@ runtime_internal_inputs!(
         RecordLiveCloseClosed,
         DeferLiveCloseSettlement,
         ResolveLiveCloseSettlement,
+        BeginLiveCloseReplay,
+        EndLiveCloseReplay,
         RecordLiveCommandAccepted,
         RecordLiveCommandRejected,
         RecordLiveRefreshQueued,
@@ -3682,6 +3698,12 @@ runtime_internal_inputs!(
         // prefix: the channel's context drain applies it before the rows
         // queued during the call. No caller can ask for it.
         ForgoLiveContextBootstrap,
+        // An agent's declaration that it takes no action, applied by the
+        // session's turn-state handle: the record for the running turn, and
+        // a resumed run that had declared going to its boundary without a
+        // model request. No caller can ask for either.
+        DeclareNoAction,
+        ResumeDeclaredNoAction,
     ]
 );
 

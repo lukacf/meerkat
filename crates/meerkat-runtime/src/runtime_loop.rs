@@ -4746,13 +4746,14 @@ async fn stop_runtime_loop_executor_from_dsl_effect(
         Box<dyn meerkat_core::lifecycle::CoreExecutorTurnFinalizationGuard>,
     >,
 ) -> bool {
-    let authority = {
+    let (authority, quiescence) = {
         let driver = driver.lock().await;
-        driver.shared_dsl_authority()
+        (driver.shared_dsl_authority(), driver.quiescence_counter())
     };
 
     let effects = match crate::meerkat_machine::apply_dsl_transition_on_authority(
         &authority,
+        &quiescence,
         crate::meerkat_machine::dsl::MeerkatMachineInput::StopRuntimeExecutor {
             reason: reason.clone(),
         },
@@ -5365,9 +5366,9 @@ async fn prepare_turn_state_for_primitive(
         // live-steer class) has no turn-start transition to apply.
         return Ok(crate::run_progress::TurnStartSignal::NotSignalled);
     };
-    let authority = {
+    let (authority, quiescence) = {
         let driver = driver.lock().await;
-        driver.shared_dsl_authority()
+        (driver.shared_dsl_authority(), driver.quiescence_counter())
     };
     let mut auth = authority
         .lock()
@@ -5383,7 +5384,7 @@ async fn prepare_turn_state_for_primitive(
     if auth.state().lifecycle_phase == crate::meerkat_machine::dsl::MeerkatPhase::Retired {
         return Ok(crate::run_progress::TurnStartSignal::NotSignalled);
     }
-    crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(&mut *auth, input)
+    crate::session_quiescence::doors::counted_apply(&mut auth, &quiescence, input)
         .map(|_| crate::run_progress::TurnStartSignal::Signalled)
         .map_err(|err| {
             crate::RuntimeDriverError::Internal(format!(
@@ -12932,6 +12933,89 @@ mod tests {
         );
         assert_eq!(staged.appends, vec![typed_append]);
         Ok(())
+    }
+
+    /// The quiescence counter at S8 (`prepare_turn_state_for_primitive`): the
+    /// turn start of a run the driver began is applied directly on the
+    /// driver's shared authority and bumps once. A retired runtime is not
+    /// signalled, and nothing is counted.
+    #[tokio::test]
+    async fn the_quiescence_counter_moves_at_s8_the_turn_start() {
+        let input = make_prompt("a turn the row starts");
+        let input_id = input.id().clone();
+        let primitive =
+            input_to_primitive(&input, input_id).expect("single input metadata cannot conflict");
+
+        let started_driver = |name: &str| {
+            let mut shell = crate::driver::ephemeral::EphemeralRuntimeDriver::new(
+                crate::identifiers::LogicalRuntimeId::new(name),
+            );
+            shell
+                .ensure_contract_session_authority()
+                .expect("contract session authority");
+            crate::meerkat_machine::DriverEntry::Ephemeral(shell)
+        };
+
+        let run_id = RunId::new();
+        let mut entry = started_driver("quiescence-s8-turn-start");
+        let begun = crate::meerkat_machine::driver::machine_begin_run(&mut entry, run_id.clone())
+            .expect("the idle runtime starts the run");
+        assert!(matches!(
+            begun,
+            crate::meerkat_machine::driver::BeginRunOutcome::Started
+        ));
+        let counter = entry.quiescence_counter();
+        let driver: crate::meerkat_machine::SharedDriver =
+            Arc::new(crate::tokio::sync::Mutex::new(entry));
+        let before = counter.load();
+        let signal = prepare_turn_state_for_primitive(&driver, &run_id, &primitive)
+            .await
+            .expect("the run's turn starts");
+        assert!(matches!(
+            signal,
+            crate::run_progress::TurnStartSignal::Signalled
+        ));
+        assert_eq!(
+            counter.load(),
+            before + 1,
+            "S8: the turn start's apply bumps once"
+        );
+
+        // A retired runtime: the function returns before the door.
+        let retired = started_driver("quiescence-s8-retired");
+        {
+            let authority = retired.shared_dsl_authority();
+            let mut authority = authority
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let session_id = authority
+                .state()
+                .session_id
+                .clone()
+                .expect("the contract authority has a session");
+            crate::session_quiescence::doors::counted_apply(
+                &mut authority,
+                &retired.quiescence_counter(),
+                crate::meerkat_machine::dsl::MeerkatMachineInput::Retire { session_id },
+            )
+            .expect("the idle runtime retires");
+        }
+        let retired_counter = retired.quiescence_counter();
+        let retired: crate::meerkat_machine::SharedDriver =
+            Arc::new(crate::tokio::sync::Mutex::new(retired));
+        let before = retired_counter.load();
+        let signal = prepare_turn_state_for_primitive(&retired, &RunId::new(), &primitive)
+            .await
+            .expect("a retired runtime is a skip, not a failure");
+        assert!(matches!(
+            signal,
+            crate::run_progress::TurnStartSignal::NotSignalled
+        ));
+        assert_eq!(
+            retired_counter.load(),
+            before,
+            "no door is reached: nothing is counted"
+        );
     }
 
     #[test]

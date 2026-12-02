@@ -1158,6 +1158,13 @@ impl RpcMobSessionService {
 #[cfg(feature = "mob")]
 #[async_trait::async_trait]
 impl SessionService for RpcMobSessionService {
+    async fn read_no_action_record(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, meerkat_core::service::SessionError> {
+        self.service.read_no_action_record(id).await
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &meerkat_core::SessionId,
@@ -2030,6 +2037,15 @@ impl meerkat_mob::MobSessionService for RpcMobSessionService {
             session_id,
         )
         .await;
+    }
+
+    /// Forwarded for the same reason: the wrapped service retains the
+    /// removed actors, so only it can say which have not finished. The
+    /// trait default answers "cannot say".
+    fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+        <PersistentSessionService<FactoryAgentBuilder> as meerkat_mob::MobSessionService>::removed_actor_exits_read(
+            self.service.as_ref(),
+        )
     }
 
     fn supports_persistent_sessions(&self) -> bool {
@@ -14546,6 +14562,24 @@ impl SessionRuntime {
             .read_session_instructions(session_id)
             .await
             .map_err(session_instruction_error_to_rpc)
+    }
+
+    /// Read a session's no-action record, the id and the reason of a run
+    /// that ended by declaring no action (`session/no_action_record`), from
+    /// the session the service holds. `Ok(None)` when nothing is on record.
+    /// A staged session is not materialized yet and has run nothing, so
+    /// nothing is on record for it.
+    pub async fn read_no_action_record(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, RpcError> {
+        if self.staged_sessions.contains(session_id).await {
+            return Ok(None);
+        }
+        self.service
+            .read_no_action_record(session_id)
+            .await
+            .map_err(session_error_to_rpc)
     }
 
     async fn refuse_staged_operator_instructions(

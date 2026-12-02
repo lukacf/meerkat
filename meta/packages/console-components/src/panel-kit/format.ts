@@ -69,6 +69,24 @@ export function formatAbsoluteTime(value: TimeInput): string {
   });
 }
 
+/** The calendar day of a time in the viewer's own zone: "2026-07-08". A
+ * value that is a day already (no time of day) reads as it is written;
+ * unreadable input returns an empty string so callers can omit the field. */
+export function formatLocalDay(value: TimeInput): string {
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const ms = toEpochMs(value);
+  if (ms === null) return "";
+  const date = new Date(ms);
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+/** Whether a time lies before now. Unreadable input does not. */
+export function isPastTime(value: TimeInput, now: number = Date.now()): boolean {
+  const ms = toEpochMs(value);
+  return ms !== null && ms < now;
+}
+
 /** Local clock time for dense timelines: "14:52". A 24-hour clock whatever
  * the locale, as the chat's message times and the logs read. */
 export function formatClockTime(value: TimeInput): string {

@@ -2681,6 +2681,7 @@ class WorkGraphItem:
     terminal_at: str | None
     external_refs: list[Any]
     evidence_refs: list[Any]
+    finish_by: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WorkGraphItem:
@@ -2699,6 +2700,7 @@ class WorkGraphItem:
             machine_state=dict(data.get("machine_state") or {}),
             revision=_coerce_int(data.get("revision")),
             due_at=data.get("due_at"),
+            finish_by=data.get("finish_by"),
             not_before=data.get("not_before"),
             snoozed_until=data.get("snoozed_until"),
             created_at=str(data.get("created_at", "")),
@@ -4343,6 +4345,272 @@ def _hosting_report(value: Any, owner: str) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         raise ContractMismatchError(f"{owner} must be an object, got {type(value).__name__}")
     return dict(value)
+
+
+# A gateway whose hosting calls include ``meta/mobs/standing`` names this
+# beside ``hosted_mobs``. A gateway that serves the hosting calls without it
+# does not know the method.
+MOB_STANDING = "mob_standing"
+
+
+def supports_mob_standing(capabilities: CapabilitiesResult | list[str] | tuple[str, ...]) -> bool:
+    """Whether this gateway answers a mob's standing
+    (``meta/mobs/standing``): its ``feature_capabilities`` name
+    ``"mob_standing"``.
+
+    Takes a :class:`CapabilitiesResult` or its ``feature_capabilities``.
+    ``MetaRuntime.mobs.standing`` checks it before each call.
+    """
+    features = (
+        capabilities.feature_capabilities
+        if isinstance(capabilities, CapabilitiesResult)
+        else capabilities
+    )
+    return MOB_STANDING in features
+
+
+# Where a mob stands. The first six are a loaded mob's, from what its actor
+# observed: ``busy`` (work is in flight or owed), ``idle`` (nothing is in
+# flight and every piece of evidence was read), ``finished``, ``closed``,
+# ``stopped``, ``unknown`` (nothing was counted in flight, and the read
+# cannot say that the mob is idle: ``causes`` says why). The others say why
+# the mob has no actor to ask: ``unloading``, ``held``, ``quarantined``,
+# ``dormant``, ``loading``, ``changed``, ``set_incomplete``, ``absent``; a
+# mob that is not loaded reads ``stopped`` when the host's record keeps its
+# stop. Only ``idle`` means idle. An open list: a word newer than this SDK
+# is kept as its text and never means idle.
+MOB_STANDINGS: frozenset[str] = frozenset(
+    {
+        "busy",
+        "idle",
+        "finished",
+        "closed",
+        "stopped",
+        "unknown",
+        "unloading",
+        "held",
+        "quarantined",
+        "dormant",
+        "loading",
+        "changed",
+        "set_incomplete",
+        "absent",
+    }
+)
+
+# How a mob finished (``completed``, ``destroyed``) or why its admission is
+# closed (the others). An open list.
+MOB_STANDING_REASONS: frozenset[str] = frozenset(
+    {
+        "completed",
+        "destroyed",
+        "idle_close",
+        "last_owner_released",
+        "stand_down",
+        "shutdown",
+        "durability_fail_stop",
+        "actor_lost",
+        "dispatch_failed",
+    }
+)
+
+# What an ``unknown`` standing could not read, could not validate or found
+# lost, one word per piece of evidence. ``observation_timed_out`` and
+# ``observation_failed`` say that the mob's actor did not answer in time or
+# could not be asked. ``members_not_visible`` is the one cause of the answer
+# a Console gives, for a loaded mob, a caller who is no administrator of its
+# access configuration; that answer has no counts. An open list.
+MOB_UNKNOWN_CAUSES: frozenset[str] = frozenset(
+    {
+        "no_runtime_adapter",
+        "members_placed",
+        "sessions_not_readable",
+        "member_inbox_unread",
+        "peer_delivery_unconfirmed",
+        "unstable",
+        "member_work_unvalidated",
+        "detached_work_lost",
+        "aborted_task_left_work",
+        "session_exit_unread",
+        "live_channel_unread",
+        "remote_turn_intents_unread",
+        "previous_attachment_cleanup",
+        "inputs_owed_to_no_registration",
+        "scan_not_run",
+        "owned_mob_members_unread",
+        "member_operation_missing",
+        "observation_timed_out",
+        "observation_failed",
+        "members_not_visible",
+    }
+)
+
+
+def _standing_count(counts: dict[str, Any], name: str) -> int:
+    value = counts.get(name)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ContractMismatchError(
+            f"MobStandingCounts.{name} must be a whole number, got {value!r}"
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class MobStandingCounts:
+    """The four counts a mob's actor read with its standing, as diagnostics:
+    roster changes in flight, member turns and flow runs in flight or
+    accepted, commands parked before their admission, and foreground owners.
+    All four at zero is not by itself idle: :attr:`MobStanding.standing`
+    says."""
+
+    roster_transitions: int
+    runs: int
+    parked_admission: int
+    foreground_owners: int
+
+    @classmethod
+    def from_dict(cls, data: Any) -> MobStandingCounts:
+        counts = _hosting_answer(data, "MobStandingCounts")
+        return cls(
+            roster_transitions=_standing_count(counts, "roster_transitions"),
+            runs=_standing_count(counts, "runs"),
+            parked_admission=_standing_count(counts, "parked_admission"),
+            foreground_owners=_standing_count(counts, "foreground_owners"),
+        )
+
+
+@dataclass(frozen=True)
+class MobStandingComposed:
+    """The mark of a standing the host composed over the mobs the mob's
+    members own, with what the mob said by itself: ``own_standing`` and
+    ``own_causes``. It stands beside a composed ``idle`` or ``busy`` and
+    beside no other answer. ``own_causes`` are the causes of the mob's own
+    answer, not of the answer that carries the mark: a composed answer has
+    no causes. Both keep a word this SDK does not know as its text."""
+
+    own_standing: str
+    own_causes: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: Any) -> MobStandingComposed:
+        mark = _hosting_answer(data, "MobStandingComposed")
+        own_standing = mark.get("own_standing")
+        if not isinstance(own_standing, str):
+            raise ContractMismatchError(
+                "MobStandingComposed.own_standing must be a string, got "
+                f"{type(own_standing).__name__}: {own_standing!r}"
+            )
+        own_causes = mark.get("own_causes")
+        if own_causes is None:
+            own_causes = []
+        if not isinstance(own_causes, list) or not all(
+            isinstance(cause, str) for cause in own_causes
+        ):
+            raise ContractMismatchError(
+                f"MobStandingComposed.own_causes must be a list of strings, got {own_causes!r}"
+            )
+        return cls(own_standing=own_standing, own_causes=tuple(own_causes))
+
+
+@dataclass(frozen=True)
+class MobStanding:
+    """Where one mob of a host stands, as ``meta/mobs/standing`` answers it:
+    Meerkat's own answer for the mob, handed on by the gateway unchanged.
+    The stdio gateway this SDK starts answers its host so, and a Console an
+    administrator of its access configuration. Every other caller of a
+    Console reads, for a loaded mob, ``unknown`` with the one cause
+    ``members_not_visible`` and no counts, whatever the mob holds and
+    whatever its members are doing or own.
+
+    ``standing`` is one of :data:`MOB_STANDINGS`; a gateway newer than this
+    SDK may send another word, which is kept as its text with
+    :attr:`known_standing` false. Read :attr:`is_idle` to decide that a mob
+    is idle: it is true for the word ``idle`` and for no other, so a word
+    this SDK does not know never reads as idle. ``reason`` says how a
+    ``finished`` mob finished or why a ``closed`` mob's admission is closed
+    (:data:`MOB_STANDING_REASONS`). ``causes`` is not empty exactly when the
+    standing is ``unknown``: each names one piece of evidence the read did
+    not have (:data:`MOB_UNKNOWN_CAUSES`). ``counts`` is present when the
+    mob's actor answered, and ``None`` for a mob that has none to ask.
+
+    ``idle`` covers the mob's own admission and the mobs its members own,
+    and nothing outside them: a schedule that is due and a delivery another
+    owner holds for a member are not part of the answer. A mob whose member
+    owns a mob with members says ``unknown`` with
+    ``owned_mob_members_unread`` by itself: its own read does not read the
+    members of a mob its members own. A mob that a member created stays
+    below this mob after that member was retired, for as long as it exists.
+    The host serves those mobs too and
+    reads them together: when it could read them all it answers ``idle``
+    when all are quiet, or ``busy`` when one of them is working, and the
+    answer then carries :attr:`composed`, with what the mob's own
+    observation said (``unknown`` with that cause, or ``idle`` where its
+    own read named none: a mob that was loaded again, or one whose member
+    that created the mob below was retired). ``counts`` stay the asked
+    mob's own, also in a
+    composed answer. When the host could not read them all, the answer is
+    ``unknown`` with ``owned_mob_members_unread``, without
+    :attr:`composed`. Read the causes of an answer
+    from :attr:`causes` alone: ``composed.own_causes`` are not causes of
+    the answer.
+
+    It is what the gateway said when it was asked: the mob may be busy
+    again at the next call.
+    """
+
+    mob_id: str
+    standing: str
+    reason: str | None = None
+    causes: tuple[str, ...] = ()
+    counts: MobStandingCounts | None = None
+    composed: MobStandingComposed | None = None
+
+    @property
+    def is_idle(self) -> bool:
+        """Whether the mob stood idle: the word ``idle``, and no other."""
+        return self.standing == "idle"
+
+    @property
+    def known_standing(self) -> bool:
+        """Whether ``standing`` is one of :data:`MOB_STANDINGS`."""
+        return self.standing in MOB_STANDINGS
+
+    @classmethod
+    def from_dict(cls, data: Any) -> MobStanding:
+        answer = _hosting_answer(data, "MobStanding")
+        mob_id = answer.get("mob_id")
+        if not isinstance(mob_id, str):
+            raise ContractMismatchError(
+                f"MobStanding.mob_id must be a string, got {type(mob_id).__name__}: {mob_id!r}"
+            )
+        standing = answer.get("standing")
+        if not isinstance(standing, str):
+            raise ContractMismatchError(
+                "MobStanding.standing must be a string, got "
+                f"{type(standing).__name__}: {standing!r}"
+            )
+        reason = answer.get("reason")
+        if reason is not None and not isinstance(reason, str):
+            raise ContractMismatchError(
+                f"MobStanding.reason must be a string, got {type(reason).__name__}: {reason!r}"
+            )
+        causes = answer.get("causes")
+        if causes is None:
+            causes = []
+        if not isinstance(causes, list) or not all(isinstance(cause, str) for cause in causes):
+            raise ContractMismatchError(
+                f"MobStanding.causes must be a list of strings, got {causes!r}"
+            )
+        counts = answer.get("counts")
+        composed = answer.get("composed")
+        return cls(
+            mob_id=mob_id,
+            standing=standing,
+            reason=reason,
+            causes=tuple(causes),
+            counts=None if counts is None else MobStandingCounts.from_dict(counts),
+            composed=None if composed is None else MobStandingComposed.from_dict(composed),
+        )
 
 
 @dataclass(frozen=True)

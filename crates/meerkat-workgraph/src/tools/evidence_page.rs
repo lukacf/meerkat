@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::read_page::{self, PageRead};
-use crate::{WorkEvidenceRef, WorkItem, WorkItemId, WorkNamespace};
+use crate::{WorkEvidenceRef, WorkItemId, WorkNamespace};
 
 use super::{WorkGraphToolError, WorkGraphToolErrorCode, map_error};
 
@@ -48,14 +48,19 @@ fn invalid(message: &str) -> WorkGraphToolError {
 }
 
 /// Called only after the existing get has checked scope and read the item.
-/// No domain request or stored object gains presentation options.
-pub(super) fn project(item: WorkItem, arguments: &Value) -> Result<Value, WorkGraphToolError> {
+/// No domain request or stored object gains presentation options. The item
+/// is answered with its targets beside its released members.
+pub(super) fn project(
+    view: crate::WorkItemView,
+    arguments: &Value,
+) -> Result<Value, WorkGraphToolError> {
     let Some(limit) = arguments.get("evidence_limit") else {
         if arguments.get("evidence_cursor").is_some() {
             return Err(invalid("an evidence cursor requires evidence_limit"));
         }
-        return Ok(json!({ "item": item }));
+        return Ok(json!({ "item": view }));
     };
+    let item = &view.item;
     if arguments.get("cursor").is_some() {
         return Err(invalid(
             "use evidence_cursor with evidence_limit; cursor does not continue evidence pages",
@@ -139,7 +144,7 @@ pub(super) fn project(item: WorkItem, arguments: &Value) -> Result<Value, WorkGr
         next_cursor,
         entries,
     };
-    let mut item_value = serde_json::to_value(&item).map_err(|error| {
+    let mut item_value = serde_json::to_value(&view).map_err(|error| {
         WorkGraphToolError::new(
             WorkGraphToolErrorCode::InternalError,
             format!("WorkGraph item is not encodable: {error}"),

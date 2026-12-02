@@ -6631,6 +6631,12 @@ macro_rules! delegate_mob_session_service {
             async fn await_removed_actor_exit(&self, session_id: &meerkat_core::types::SessionId) {
                 self.inner.await_removed_actor_exit(session_id).await;
             }
+            // The trait default answers "cannot say". Forwarded, so the read
+            // of the removed actors that have not finished is the inner
+            // service's, which retains them.
+            fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+                self.inner.removed_actor_exits_read()
+            }
             async fn await_event_projection_drain(
                 &self,
                 session_id: &meerkat_core::types::SessionId,
@@ -6651,6 +6657,14 @@ macro_rules! delegate_mob_session_service {
             }
             async fn rearm_all_checkpointers(&self) {
                 self.inner.rearm_all_checkpointers().await;
+            }
+            async fn archived_session_background_work_not_ended(
+                &self,
+                session_id: &meerkat_core::types::SessionId,
+            ) -> Result<Option<Vec<String>>, SessionError> {
+                self.inner
+                    .archived_session_background_work_not_ended(session_id)
+                    .await
             }
         }
     };
@@ -7980,6 +7994,11 @@ impl MobSessionService for AfterCreateMobSessionService {
     async fn await_removed_actor_exit(&self, session_id: &meerkat_core::types::SessionId) {
         self.inner.await_removed_actor_exit(session_id).await;
     }
+    // Default answers "cannot say" (see the same seam in
+    // `delegate_mob_session_service!`).
+    fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+        self.inner.removed_actor_exits_read()
+    }
     async fn await_event_projection_drain(
         &self,
         session_id: &meerkat_core::types::SessionId,
@@ -8000,6 +8019,14 @@ impl MobSessionService for AfterCreateMobSessionService {
     }
     async fn rearm_all_checkpointers(&self) {
         self.inner.rearm_all_checkpointers().await;
+    }
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session_id: &meerkat_core::types::SessionId,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        self.inner
+            .archived_session_background_work_not_ended(session_id)
+            .await
     }
 }
 
@@ -22938,6 +22965,15 @@ comms = true
             Ok(true)
         }
 
+        async fn archived_session_background_work_not_ended(
+            &self,
+            _session_id: &meerkat_core::SessionId,
+        ) -> Result<Option<Vec<String>>, SessionError> {
+            self.record("archived_session_background_work_not_ended");
+            // The trait default answers that it is not known.
+            Ok(Some(vec!["job-1".to_string()]))
+        }
+
         async fn predecessor_tool_restrictions(
             &self,
             _session_id: &meerkat_core::SessionId,
@@ -22996,6 +23032,11 @@ comms = true
 
         async fn await_removed_actor_exit(&self, _session_id: &meerkat_core::types::SessionId) {
             self.record("await_removed_actor_exit");
+        }
+
+        fn removed_actor_exits_read(&self) -> Option<meerkat_mob::RemovedActorExitsRead> {
+            self.record("removed_actor_exits_read");
+            Some(meerkat_mob::RemovedActorExitsRead::default())
         }
 
         async fn load_persisted_session_metadata(
@@ -24301,6 +24342,120 @@ comms = true
     }
 
     /// Both decorators, alone and stacked as the builder stacks them, forward
+    /// a retirement's question which background jobs an archived session
+    /// left not ended to the inner service. Without the forward the trait
+    /// default answers that it is not known, so the journal row of a member
+    /// retired behind them names no job, whatever its session left.
+    ///
+    /// RED (before the forwards): every shape answers that it is not known
+    /// and the inner service is never asked.
+    #[tokio::test]
+    async fn mob_session_wrappers_forward_the_jobs_an_archived_session_left_not_ended() {
+        let session_id = meerkat_core::types::SessionId::new();
+        let probe = Arc::new(ForwardingProbe::default());
+        let mut observed = Vec::new();
+        for (shape, wrapper) in decorated_shapes(&probe) {
+            probe.calls.lock().expect("probe calls").clear();
+            let answer = wrapper
+                .archived_session_background_work_not_ended(&session_id)
+                .await
+                .expect("an answer");
+            observed.push((shape, answer, probe.calls()));
+        }
+        let named = || Some(vec!["job-1".to_string()]);
+        let asked = || vec!["archived_session_background_work_not_ended"];
+        assert_eq!(
+            observed,
+            vec![
+                ("pre-build", named(), asked()),
+                ("after-create", named(), asked()),
+                ("after-create over pre-build", named(), asked()),
+            ],
+            "each shape hands on the inner service's answer, from exactly one inner call"
+        );
+    }
+
+    /// A member retired on a persistent mob whose session service is layered
+    /// as the gateway layers it (an after-create hook over the bootstrap's
+    /// pre-build layer) has a journal row that says what its archived
+    /// session left not ended. The session ran no background job, the
+    /// factory's builder lists the job store, and so the row holds the
+    /// answer that none was left: an empty list. A layer that kept the trait
+    /// default answered that it is not known, and the row said so whatever
+    /// the session left.
+    ///
+    /// RED (before the forwards): the row says it is not known.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_member_retired_through_the_persistent_layers_records_what_its_session_left() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let definition = MobDefinition::from_toml(
+            "[mob]\nid = \"persistent-layers-retired-jobs\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\n\
+             [profiles.worker.tools]\ncomms = true\n",
+        )
+        .expect("mob definition");
+        let (storage, provenance) =
+            crate::mob_composition_manifest::persistent_mob_storage(dir.path().join("mob.sqlite3"))
+                .expect("mob storage");
+        let spec = MobBootstrapSpec::persistent(
+            definition,
+            storage,
+            provenance,
+            dir.path().to_path_buf(),
+            4,
+        )
+        .await
+        .expect("persistent spec")
+        .with_options(MobBootstrapOptions {
+            allow_ephemeral_sessions: true,
+            notify_orchestrator_on_resume: true,
+            default_llm_client: Some(Arc::new(meerkat_client::TestClient::default())),
+        })
+        .with_after_create_hook(Arc::new(|_session_id, _context| Box::pin(async {})));
+        let runtime = Box::pin(MobRuntime::bootstrap(spec))
+            .await
+            .expect("bootstrap the mob runtime");
+        let handle = runtime.handle();
+        let member = meerkat_mob::AgentIdentity::from("worker-1");
+        handle
+            .ensure_member(SpawnMemberSpec::new(
+                ProfileName::from("worker"),
+                member.clone(),
+            ))
+            .await
+            .expect("the member joins the mob");
+        handle
+            .retire(member.clone())
+            .await
+            .expect("retire the member");
+
+        let page = handle
+            .member_lifecycle_events(
+                meerkat_mob::MobJournalCursor::START,
+                meerkat_mob::IDENTITY_ENTRY_PAGE_MAX,
+            )
+            .await
+            .expect("the member lifecycle journal");
+        let recorded = page
+            .records
+            .iter()
+            .find_map(|record| match &record.event {
+                meerkat_mob::MemberLifecycleEvent::Retired {
+                    agent_identity,
+                    jobs_not_ended,
+                    ..
+                } if agent_identity == &member => Some(jobs_not_ended.clone()),
+                _ => None,
+            })
+            .expect("the retirement is journaled");
+        assert_eq!(
+            recorded,
+            Some(Vec::new()),
+            "the row holds the answer of the read behind both layers: none was left"
+        );
+        handle.shutdown().await.expect("shutdown");
+    }
+
+    /// Both decorators, alone and stacked as the builder stacks them, forward
     /// a resume spawn's durable tail presence check to the inner service.
     /// Without the forward, the trait default refuses the check for a
     /// service that keeps durable sessions (or, for one that does not,
@@ -24873,9 +25028,10 @@ comms = true
     }
 
     /// Both decorators, alone and stacked, forward the removed-actor exit
-    /// wait and the durable MCP attachment intent change to the inner
-    /// service instead of answering their trait defaults (an immediate
-    /// return and a typed `Unsupported`).
+    /// wait, the read of the removed actors that have not finished and the
+    /// durable MCP attachment intent change to the inner service instead of
+    /// answering their trait defaults (an immediate return, "cannot say"
+    /// and a typed `Unsupported`).
     #[tokio::test]
     async fn mob_session_wrappers_forward_removed_actor_exit_and_mcp_attachment_intent() {
         let session_id = meerkat_core::types::SessionId::new();
@@ -24883,6 +25039,11 @@ comms = true
         for (shape, wrapper) in decorated_shapes(&probe) {
             probe.calls.lock().expect("probe calls").clear();
             wrapper.await_removed_actor_exit(&session_id).await;
+            assert_eq!(
+                wrapper.removed_actor_exits_read(),
+                Some(meerkat_mob::RemovedActorExitsRead::default()),
+                "{shape}: the inner service's read, not the default"
+            );
             let recorded = wrapper
                 .update_session_mcp_attachment_intent(
                     &session_id,
@@ -24905,6 +25066,7 @@ comms = true
                 probe.calls(),
                 vec![
                     "await_removed_actor_exit",
+                    "removed_actor_exits_read",
                     "update_session_mcp_attachment_intent"
                 ],
                 "{shape}: each reaches the inner service exactly once"

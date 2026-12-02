@@ -103770,6 +103770,359 @@
     "title": "ContractVersion",
     "type": "object"
   },
+  "CreateWorkItemWithTargets": {
+    "$defs": {
+      "CancelledChildJoinPolicy": {
+        "description": "Policy applied when a direct child linked by a `parent` edge is cancelled.",
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "ExternalWorkRef": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "FailedChildJoinPolicy": {
+        "description": "Policy applied when a direct child linked by a `parent` edge fails.",
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "WorkCompletionPolicy": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "self_attest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "host_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "principal_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "supervisor",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "reviewer_quorum",
+                "type": "string"
+              },
+              "threshold": {
+                "format": "uint16",
+                "maximum": 64,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "threshold"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkEvidenceKind": {
+        "description": "Typed classification of confirmation evidence.\n\nThis is the canonical signal the `WorkGraphLifecycleMachine` consumes to\ndecide completion-policy satisfaction. The producer\n(`confirmation_evidence_for_policy`) sets this field; the raw\n[`WorkEvidenceRef::kind`] string remains only as opaque provenance/display\nand is never re-read to classify evidence for the satisfaction decision.",
+        "oneOf": [
+          {
+            "enum": [
+              "host_confirmation",
+              "principal_confirmation",
+              "supervisor_confirmation",
+              "reviewer_confirmation"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "self_attest",
+            "description": "Generic / self-attested evidence that does not satisfy any\nconfirmation policy on its own.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkEvidenceRef": {
+        "description": "A typed pointer to evidence for a work item. Evidence is append-only:\nnothing edits or removes a ref, and a later ref can withdraw earlier ones\nby listing their ids in `withdraws`.",
+        "properties": {
+          "confirmation_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkEvidenceKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed confirmation classification set by the trusted producer. Drives the\nmachine-owned completion-policy satisfaction decision. Generic evidence\nleaves this unset (treated as `SelfAttest`)."
+          },
+          "confirming_owner_key": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkOwnerKey"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed identity of the confirming owner for supervisor/reviewer\nconfirmations. Set by the trusted producer; the machine records distinct\nowners per confirmation kind."
+          },
+          "execution_binding_id": {
+            "description": "Typed execution provenance stamped only by the execution bridge. The\nopaque `id` remains a display/dedup projection and is never interpreted\nas mutation authority.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "Opaque provenance/display label for the evidence. It is parsed into the\ntyped confirmation classification at the ingress boundary only; no\ncompletion-policy satisfaction decision re-reads this string. The typed\n[`WorkEvidenceRef::confirmation_kind`] is the authoritative carrier.",
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "withdraws": {
+            "description": "Ids of earlier evidence refs on the same item that this ref withdraws.\nA ref is withdrawn when a later ref on the item lists its id; nothing\nis edited or removed. A withdrawal names only earlier refs, never its\nown id or another withdrawal; confirmation and execution evidence can\nneither be withdrawn nor withdraw. Omitted when empty, so a ref without\nwithdrawals keeps its encoding.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      },
+      "WorkPriority": {
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "type": "string"
+      },
+      "WorkStatus": {
+        "enum": [
+          "open",
+          "in_progress",
+          "blocked",
+          "completed",
+          "cancelled",
+          "failed"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "[`CreateWorkItemRequest`] and the targets the new item starts with.",
+    "properties": {
+      "cancelled_child_join_policy": {
+        "$ref": "#/$defs/CancelledChildJoinPolicy",
+        "default": "require_success"
+      },
+      "completion_policy": {
+        "$ref": "#/$defs/WorkCompletionPolicy",
+        "default": {
+          "kind": "self_attest"
+        }
+      },
+      "description": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "due_at": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "evidence_refs": {
+        "items": {
+          "$ref": "#/$defs/WorkEvidenceRef"
+        },
+        "type": "array"
+      },
+      "external_refs": {
+        "items": {
+          "$ref": "#/$defs/ExternalWorkRef"
+        },
+        "type": "array"
+      },
+      "failed_child_join_policy": {
+        "$ref": "#/$defs/FailedChildJoinPolicy",
+        "default": "require_success"
+      },
+      "finish_by": {
+        "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "labels": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array",
+        "uniqueItems": true
+      },
+      "namespace": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "not_before": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "priority": {
+        "$ref": "#/$defs/WorkPriority",
+        "default": "medium"
+      },
+      "realm_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "snoozed_until": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "status": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkStatus"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "title": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "title"
+    ],
+    "title": "CreateWorkItemWithTargets",
+    "type": "object"
+  },
   "DecisionListResult": {
     "$defs": {
       "WireAskUserAnswer": {
@@ -117414,6 +117767,453 @@
       "attention"
     ],
     "title": "GoalCreateResult",
+    "type": "object"
+  },
+  "GoalCreateWithTargets": {
+    "$defs": {
+      "AttentionDelegatedAuthority": {
+        "enum": [
+          "add_evidence",
+          "close_own_review_item",
+          "request_closure",
+          "close_if_policy_allows"
+        ],
+        "type": "string"
+      },
+      "AttentionProjectionPolicy": {
+        "properties": {
+          "include_parent_context": {
+            "default": true,
+            "type": "boolean"
+          },
+          "max_text_chars": {
+            "default": 4096,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "CancelledChildJoinPolicy": {
+        "description": "Policy applied when a direct child linked by a `parent` edge is cancelled.",
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "ExternalWorkRef": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "FailedChildJoinPolicy": {
+        "description": "Policy applied when a direct child linked by a `parent` edge fails.",
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "GoalAttentionTarget": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "session",
+                "type": "string"
+              },
+              "session_id": {
+                "$ref": "#/$defs/SessionId"
+              }
+            },
+            "required": [
+              "kind",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "owner",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SessionId": {
+        "description": "Unique identifier for a session (UUID v7 for time-ordering)",
+        "type": "string"
+      },
+      "WorkAttentionMode": {
+        "enum": [
+          "pursue",
+          "coordinate",
+          "review",
+          "falsify",
+          "judge",
+          "observe"
+        ],
+        "type": "string"
+      },
+      "WorkCompletionPolicy": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "self_attest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "host_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "principal_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "supervisor",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "reviewer_quorum",
+                "type": "string"
+              },
+              "threshold": {
+                "format": "uint16",
+                "maximum": 64,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "threshold"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkEvidenceKind": {
+        "description": "Typed classification of confirmation evidence.\n\nThis is the canonical signal the `WorkGraphLifecycleMachine` consumes to\ndecide completion-policy satisfaction. The producer\n(`confirmation_evidence_for_policy`) sets this field; the raw\n[`WorkEvidenceRef::kind`] string remains only as opaque provenance/display\nand is never re-read to classify evidence for the satisfaction decision.",
+        "oneOf": [
+          {
+            "enum": [
+              "host_confirmation",
+              "principal_confirmation",
+              "supervisor_confirmation",
+              "reviewer_confirmation"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "self_attest",
+            "description": "Generic / self-attested evidence that does not satisfy any\nconfirmation policy on its own.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkEvidenceRef": {
+        "description": "A typed pointer to evidence for a work item. Evidence is append-only:\nnothing edits or removes a ref, and a later ref can withdraw earlier ones\nby listing their ids in `withdraws`.",
+        "properties": {
+          "confirmation_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkEvidenceKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed confirmation classification set by the trusted producer. Drives the\nmachine-owned completion-policy satisfaction decision. Generic evidence\nleaves this unset (treated as `SelfAttest`)."
+          },
+          "confirming_owner_key": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkOwnerKey"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed identity of the confirming owner for supervisor/reviewer\nconfirmations. Set by the trusted producer; the machine records distinct\nowners per confirmation kind."
+          },
+          "execution_binding_id": {
+            "description": "Typed execution provenance stamped only by the execution bridge. The\nopaque `id` remains a display/dedup projection and is never interpreted\nas mutation authority.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "Opaque provenance/display label for the evidence. It is parsed into the\ntyped confirmation classification at the ingress boundary only; no\ncompletion-policy satisfaction decision re-reads this string. The typed\n[`WorkEvidenceRef::confirmation_kind`] is the authoritative carrier.",
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "withdraws": {
+            "description": "Ids of earlier evidence refs on the same item that this ref withdraws.\nA ref is withdrawn when a later ref on the item lists its id; nothing\nis edited or removed. A withdrawal names only earlier refs, never its\nown id or another withdrawal; confirmation and execution evidence can\nneither be withdrawn nor withdraw. Omitted when empty, so a ref without\nwithdrawals keeps its encoding.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      },
+      "WorkPriority": {
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "type": "string"
+      },
+      "WorkStatus": {
+        "enum": [
+          "open",
+          "in_progress",
+          "blocked",
+          "completed",
+          "cancelled",
+          "failed"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "[`GoalCreateRequest`] and the targets the goal's item starts with.",
+    "properties": {
+      "cancelled_child_join_policy": {
+        "$ref": "#/$defs/CancelledChildJoinPolicy",
+        "default": "require_success"
+      },
+      "completion_policy": {
+        "$ref": "#/$defs/WorkCompletionPolicy",
+        "default": {
+          "kind": "self_attest"
+        }
+      },
+      "delegated_authority": {
+        "$ref": "#/$defs/AttentionDelegatedAuthority",
+        "default": "add_evidence"
+      },
+      "description": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "due_at": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "evidence_refs": {
+        "items": {
+          "$ref": "#/$defs/WorkEvidenceRef"
+        },
+        "type": "array"
+      },
+      "external_refs": {
+        "items": {
+          "$ref": "#/$defs/ExternalWorkRef"
+        },
+        "type": "array"
+      },
+      "failed_child_join_policy": {
+        "$ref": "#/$defs/FailedChildJoinPolicy",
+        "default": "require_success"
+      },
+      "finish_by": {
+        "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "labels": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array",
+        "uniqueItems": true
+      },
+      "mode": {
+        "$ref": "#/$defs/WorkAttentionMode",
+        "default": "pursue"
+      },
+      "namespace": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "not_before": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "priority": {
+        "$ref": "#/$defs/WorkPriority",
+        "default": "medium"
+      },
+      "projection_policy": {
+        "$ref": "#/$defs/AttentionProjectionPolicy",
+        "default": {
+          "include_parent_context": true,
+          "max_text_chars": 4096
+        }
+      },
+      "realm_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "snoozed_until": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "status": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkStatus"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "target": {
+        "$ref": "#/$defs/GoalAttentionTarget"
+      },
+      "title": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "title",
+      "target"
+    ],
+    "title": "GoalCreateWithTargets",
     "type": "object"
   },
   "GoalRequestCloseRequest": {
@@ -148060,6 +148860,11 @@
             "type": "string"
           },
           {
+            "const": "idle",
+            "description": "A running mob with admission open in which nothing is in flight:\nevery piece of evidence the observation reads was read, was\nempty, and held still while it was read. It covers the mob's own\nadmission and nothing outside it (a schedule that is due, a\ndelivery another owner holds for a member, the mobs its members\ncreated), and the mob may be busy again when the caller next\nacts. An answer that carries `composed` covers the mobs the\nmob's members own on the same host too.",
+            "type": "string"
+          },
+          {
             "const": "finished",
             "description": "The mob has finished and takes no more work; `reason` says how.\nAlso given, with `destroyed` and no counts, for an id whose mob\nthis host process destroyed, until the process restarts.",
             "type": "string"
@@ -148076,7 +148881,7 @@
           },
           {
             "const": "unknown",
-            "description": "Nothing was counted in flight, but the read cannot say that the\nmob is idle; `causes` names the evidence it did not read.",
+            "description": "Nothing was counted in flight, but the read cannot say that the\nmob is idle; `causes` names each piece of evidence it could not\nread, could not validate or found lost.",
             "type": "string"
           },
           {
@@ -148124,10 +148929,30 @@
             "type": "string"
           }
         ],
-        "description": "Where a mob stands, as `mob/standing` answers it. The first five words\nare a served mob's, from what its actor observed; the others say why\nthe mob is not served, and none of them means idle. Two of the first\nfive are also given without counts from the host's own record of a\nmob that has no actor to ask: see `finished` and `stopped`. No word\nsays idle:\na quiet running mob reads `unknown`. The vocabulary may grow: a reader\nkeeps a word it does not know and treats it as unknown, never as idle."
+        "description": "Where a mob stands, as `mob/standing` answers it. The first six words\nare a served mob's, from what its actor observed; the others say why\nthe mob is not served, and none of them means idle. Two of the first\nsix are also given without counts from the host's own record of a\nmob that has no actor to ask: see `finished` and `stopped`. Only\n`idle` says idle: a quiet running mob whose evidence was not all read\nreads `unknown`. The vocabulary may grow: a reader keeps a word it\ndoes not know and treats it as unknown, never as idle."
+      },
+      "WireMobStandingComposed": {
+        "description": "The mark of a standing the host composed, and the mob's own answer\nbeside it.\n\nA mob's actor reads its own members and nothing outside them: while a\nmember of the mob owns a mob with seated members, the actor answers\n`unknown` with the one cause `owned_mob_members_unread`. A host that\nserves the mob can read it together with the mobs its members own or\ncreated and answer `idle` or `busy` over all of them. Such an answer\ncarries this mark, and an answer that is the mob's own, as its actor\nobserved it, never does. The mark holds what the mob's own observation\nsaid, so the answer keeps both: `unknown` with that cause, or `idle`\nonce the sessions that seated those members were registered anew (the\nmob was unloaded and loaded again, or the host restarted). It stands\nonly beside a composed `idle` or `busy`.",
+        "properties": {
+          "own_causes": {
+            "description": "The causes of that own answer. They are not causes of the answer\nthat carries the mark: a composed answer has no `causes` of its own.",
+            "items": {
+              "$ref": "#/$defs/WireMobUnknownCause"
+            },
+            "type": "array"
+          },
+          "own_standing": {
+            "$ref": "#/$defs/WireMobStanding",
+            "description": "Where the mob stands by its own actor's observation alone."
+          }
+        },
+        "required": [
+          "own_standing"
+        ],
+        "type": "object"
       },
       "WireMobStandingCounts": {
-        "description": "The four counts an idle close reads, as diagnostics of a `mob/standing`\nanswer. All four at zero is not idle: see `standing`.",
+        "description": "The four counts an idle close reads, as diagnostics of a `mob/standing`\nanswer. All four at zero is not by itself idle: `standing` says.",
         "properties": {
           "foreground_owners": {
             "description": "Foreground owners of the mob.",
@@ -148220,7 +149045,7 @@
         "anyOf": [
           {
             "const": "no_runtime_adapter",
-            "description": "The mob has no runtime to ask about its members' sessions.",
+            "description": "The mob has no runtime to ask about its members' work.",
             "type": "string"
           },
           {
@@ -148230,17 +149055,77 @@
           },
           {
             "const": "sessions_not_readable",
-            "description": "Members' sessions could not be asked.",
+            "description": "A member's session is not registered with the runtime of this\nprocess, and its store did not say in time whether it holds\ndurable work.",
             "type": "string"
           },
           {
-            "const": "peer_delivery_not_traced",
-            "description": "A peer delivery between members is not followed to its admission.",
+            "const": "member_inbox_unread",
+            "description": "A member's inbox could not be read.",
             "type": "string"
           },
           {
-            "const": "handoffs_not_tracked",
-            "description": "Work the actor hands to a task of its own is not counted.",
+            "const": "peer_delivery_unconfirmed",
+            "description": "The mob handed an item to a member's inbox (a peer message, a\nnotice, an injected event) and what became of it can no longer\nbe read.",
+            "type": "string"
+          },
+          {
+            "const": "unstable",
+            "description": "The evidence moved while it was read, on every attempt of the\nobservation.",
+            "type": "string"
+          },
+          {
+            "const": "member_work_unvalidated",
+            "description": "A member's runtime work could not be read without waiting, or\nwas not complete.",
+            "type": "string"
+          },
+          {
+            "const": "detached_work_lost",
+            "description": "A task the mob owned ended without settling its work: what it\ncarried is lost from view.",
+            "type": "string"
+          },
+          {
+            "const": "aborted_task_left_work",
+            "description": "The mob aborted a task of its own while it kept running, and\nwhat that task had started in a member's runtime is not held by\nanything the observation reads.",
+            "type": "string"
+          },
+          {
+            "const": "session_exit_unread",
+            "description": "Which removed session actors are still exiting could not be\nread, or one is still exiting under a session this mob never\nbound.",
+            "type": "string"
+          },
+          {
+            "const": "live_channel_unread",
+            "description": "A member's live channel work is not vouched for: the replay of\nthe rows a closed live channel left did not end cleanly (a row\nof the closed channel is not in the transcript, or whether\nevery row landed is not known), or that replay is still\noutstanding for a member that has gone dormant. While a live\nchannel is open, or its replay runs under a member hosted\nhere, the mob reads busy. A live channel that closed cleanly\nleaves no cause. The cause follows the live channel admitted\nlast on the session: a replay that did not end cleanly stands\nuntil another live channel is admitted there (what that\nchannel's own close leaves then decides) or the session is\nregistered anew.",
+            "type": "string"
+          },
+          {
+            "const": "remote_turn_intents_unread",
+            "description": "The last scan of the remote turn intents could not read its\nstore.",
+            "type": "string"
+          },
+          {
+            "const": "previous_attachment_cleanup",
+            "description": "A member's previous attachment was still stopping when this\nactor took the member over.",
+            "type": "string"
+          },
+          {
+            "const": "inputs_owed_to_no_registration",
+            "description": "A member's resume failed after its inputs were requeued, and its\nrun state has not been read again since.",
+            "type": "string"
+          },
+          {
+            "const": "scan_not_run",
+            "description": "The observation did not make its full read of the members: the\nmob was not quiet when the observation began. Ask again.",
+            "type": "string"
+          },
+          {
+            "const": "owned_mob_members_unread",
+            "description": "A session of this mob seats a member of another mob (one a\nmember of this mob created or owns), whose work is not read.",
+            "type": "string"
+          },
+          {
+            "const": "member_operation_missing",
+            "description": "The mob holds a member as seated whose operation its owner's\nregistry does not hold as running or in flight.",
             "type": "string"
           },
           {
@@ -148254,22 +149139,38 @@
             "type": "string"
           },
           {
+            "const": "members_not_visible",
+            "description": "The surface does not tell this caller where the mob stands:\nthe caller is not entitled to every member a mob's standing\nis read from (the mob's own members, or those of a mob its\nmembers own). Answered only by a host surface that tells its\ncallers apart, as the one cause and without counts, whatever\nthose members are doing. Such a surface may give it to a\nwhole class of callers, whatever the mob holds. Core's own\nsurfaces (`mob/standing` and the agent tools) never answer it.",
+            "type": "string"
+          },
+          {
             "description": "A word this version does not know, as it was sent.",
             "type": "string"
           }
         ],
-        "description": "One piece of evidence an observation of a quiet mob did not read, so\nthat it answers `unknown` instead of idle. The vocabulary may grow: a\nreader keeps a cause it does not know."
+        "description": "One piece of evidence an observation of a quiet mob could not read,\ncould not validate or found lost, so that it answers `unknown`\ninstead of idle. An `unknown` an observation gives names at least\none. The vocabulary may grow: a reader keeps a cause it does not\nknow."
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "Response payload for `mob/standing`.",
     "properties": {
       "causes": {
-        "description": "For `unknown`: the evidence the observation did not read.",
+        "description": "For `unknown`: each piece of evidence the observation could not\nread, could not validate or found lost.",
         "items": {
           "$ref": "#/$defs/WireMobUnknownCause"
         },
         "type": "array"
+      },
+      "composed": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WireMobStandingComposed"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Present exactly when the host composed `standing` over the mobs the\nmob's members own or created. Absent otherwise: `standing` is then\nthe mob's own answer, with one exception. `unknown` with the one\ncause `owned_mob_members_unread` is also the host's word for a mob\nthat reads `idle` by itself while a mob one of its members created\ncould not be read together with it (it is not loaded, for one); it\nhas the form of the mob's own answer and no mark.\nA reader that does not know this member reads the answer without\nit."
       },
       "counts": {
         "anyOf": [
@@ -148280,7 +149181,7 @@
             "type": "null"
           }
         ],
-        "description": "The idle close's four counts. Present when the mob's actor answered."
+        "description": "The idle close's four counts. Present when the mob's actor answered.\nThey are the asked mob's own, also in a composed answer."
       },
       "mob_id": {
         "type": "string"
@@ -155581,6 +156482,394 @@
       "target"
     ],
     "title": "PublicGoalCreateRequest",
+    "type": "object"
+  },
+  "PublicGoalCreateWithTargets": {
+    "$defs": {
+      "AttentionDelegatedAuthority": {
+        "enum": [
+          "add_evidence",
+          "close_own_review_item",
+          "request_closure",
+          "close_if_policy_allows"
+        ],
+        "type": "string"
+      },
+      "AttentionProjectionPolicy": {
+        "properties": {
+          "include_parent_context": {
+            "default": true,
+            "type": "boolean"
+          },
+          "max_text_chars": {
+            "default": 4096,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "CancelledChildJoinPolicy": {
+        "description": "Policy applied when a direct child linked by a `parent` edge is cancelled.",
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "ExternalWorkRef": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "FailedChildJoinPolicy": {
+        "description": "Policy applied when a direct child linked by a `parent` edge fails.",
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "GoalAttentionTarget": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "session",
+                "type": "string"
+              },
+              "session_id": {
+                "$ref": "#/$defs/SessionId"
+              }
+            },
+            "required": [
+              "kind",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "owner",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "PublicGoalCompletionPolicy": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "self_attest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SessionId": {
+        "description": "Unique identifier for a session (UUID v7 for time-ordering)",
+        "type": "string"
+      },
+      "WorkAttentionMode": {
+        "enum": [
+          "pursue",
+          "coordinate",
+          "review",
+          "falsify",
+          "judge",
+          "observe"
+        ],
+        "type": "string"
+      },
+      "WorkEvidenceKind": {
+        "description": "Typed classification of confirmation evidence.\n\nThis is the canonical signal the `WorkGraphLifecycleMachine` consumes to\ndecide completion-policy satisfaction. The producer\n(`confirmation_evidence_for_policy`) sets this field; the raw\n[`WorkEvidenceRef::kind`] string remains only as opaque provenance/display\nand is never re-read to classify evidence for the satisfaction decision.",
+        "oneOf": [
+          {
+            "enum": [
+              "host_confirmation",
+              "principal_confirmation",
+              "supervisor_confirmation",
+              "reviewer_confirmation"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "self_attest",
+            "description": "Generic / self-attested evidence that does not satisfy any\nconfirmation policy on its own.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkEvidenceRef": {
+        "description": "A typed pointer to evidence for a work item. Evidence is append-only:\nnothing edits or removes a ref, and a later ref can withdraw earlier ones\nby listing their ids in `withdraws`.",
+        "properties": {
+          "confirmation_kind": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkEvidenceKind"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed confirmation classification set by the trusted producer. Drives the\nmachine-owned completion-policy satisfaction decision. Generic evidence\nleaves this unset (treated as `SelfAttest`)."
+          },
+          "confirming_owner_key": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkOwnerKey"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed identity of the confirming owner for supervisor/reviewer\nconfirmations. Set by the trusted producer; the machine records distinct\nowners per confirmation kind."
+          },
+          "execution_binding_id": {
+            "description": "Typed execution provenance stamped only by the execution bridge. The\nopaque `id` remains a display/dedup projection and is never interpreted\nas mutation authority.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "Opaque provenance/display label for the evidence. It is parsed into the\ntyped confirmation classification at the ingress boundary only; no\ncompletion-policy satisfaction decision re-reads this string. The typed\n[`WorkEvidenceRef::confirmation_kind`] is the authoritative carrier.",
+            "type": "string"
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "withdraws": {
+            "description": "Ids of earlier evidence refs on the same item that this ref withdraws.\nA ref is withdrawn when a later ref on the item lists its id; nothing\nis edited or removed. A withdrawal names only earlier refs, never its\nown id or another withdrawal; confirmation and execution evidence can\nneither be withdrawn nor withdraw. Omitted when empty, so a ref without\nwithdrawals keeps its encoding.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      },
+      "WorkPriority": {
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "type": "string"
+      },
+      "WorkStatus": {
+        "enum": [
+          "open",
+          "in_progress",
+          "blocked",
+          "completed",
+          "cancelled",
+          "failed"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "[`PublicGoalCreateRequest`] and the targets the goal's item starts with.",
+    "properties": {
+      "cancelled_child_join_policy": {
+        "$ref": "#/$defs/CancelledChildJoinPolicy",
+        "default": "require_success"
+      },
+      "completion_policy": {
+        "$ref": "#/$defs/PublicGoalCompletionPolicy",
+        "default": {
+          "kind": "self_attest"
+        }
+      },
+      "delegated_authority": {
+        "$ref": "#/$defs/AttentionDelegatedAuthority",
+        "default": "add_evidence"
+      },
+      "description": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "due_at": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "evidence_refs": {
+        "items": {
+          "$ref": "#/$defs/WorkEvidenceRef"
+        },
+        "type": "array"
+      },
+      "external_refs": {
+        "items": {
+          "$ref": "#/$defs/ExternalWorkRef"
+        },
+        "type": "array"
+      },
+      "failed_child_join_policy": {
+        "$ref": "#/$defs/FailedChildJoinPolicy",
+        "default": "require_success"
+      },
+      "finish_by": {
+        "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "labels": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array",
+        "uniqueItems": true
+      },
+      "mode": {
+        "$ref": "#/$defs/WorkAttentionMode",
+        "default": "pursue"
+      },
+      "namespace": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "not_before": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "priority": {
+        "$ref": "#/$defs/WorkPriority",
+        "default": "medium"
+      },
+      "projection_policy": {
+        "$ref": "#/$defs/AttentionProjectionPolicy",
+        "default": {
+          "include_parent_context": true,
+          "max_text_chars": 4096
+        }
+      },
+      "realm_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "snoozed_until": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "status": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkStatus"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "target": {
+        "$ref": "#/$defs/GoalAttentionTarget"
+      },
+      "title": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "title",
+      "target"
+    ],
+    "title": "PublicGoalCreateWithTargets",
     "type": "object"
   },
   "PublicGoalRequestCloseRequest": {
@@ -167955,6 +169244,45 @@
     "title": "SessionInstructionWriteResult",
     "type": "object"
   },
+  "SessionNoActionRecordResult": {
+    "$defs": {
+      "WireNoActionRecord": {
+        "description": "The record a session keeps of a run that ended by declaring no action:\nwhich run, and the reason its agent declared. It is answered while that\nrun is the last thing the session holds.\n\nA later server may add members; a reader ignores a member it does not\nknow.",
+        "properties": {
+          "reason": {
+            "description": "The reason the agent declared. One of `nothing_to_do`,\n`already_done`, `not_addressed_to_me`, `waiting_on_another`,\n`superseded` today. The vocabulary may grow: a reader keeps a word\nit does not know.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "The run that ended by declaring no action. A record names one run:\ncompare it with the run you ask about, or give that run in the\nrequest.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "reason"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Response payload for `session/no_action_record`.",
+    "properties": {
+      "record": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WireNoActionRecord"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "The record, with the run it is about. Always present; `null` when\nnothing is on record: no run declared, something was stored after\nthe declared run (a later run's first committed round included), a\nlater run is running on the server that answers, the stored record\nis not consistent with the session, or the request named another\nrun.\n\nA later run that has stored nothing and that the answering server\ndoes not host (its process ended, or another process hosts it) is\nnot known to the read: the record of the earlier run is then still\nanswered, under the earlier run's id."
+      }
+    },
+    "title": "SessionNoActionRecordResult",
+    "type": "object"
+  },
   "SessionStreamCloseResult": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "Response payload for `session/stream_close`.",
@@ -172473,6 +173801,285 @@
     "description": "Exact, opaque trust-domain namespace for a qualified principal id.\n\nDomain ids are not inferred from hostnames or normalized. Constructing one\nvalidates its syntax, not the caller's authority to assert that domain.",
     "title": "TrustDomainId",
     "type": "string"
+  },
+  "UpdateWorkItemWithTargets": {
+    "$defs": {
+      "ExternalWorkRef": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkCompletionPolicy": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "self_attest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "host_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "principal_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "supervisor",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "reviewer_quorum",
+                "type": "string"
+              },
+              "threshold": {
+                "format": "uint16",
+                "maximum": 64,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "threshold"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkFinishByUpdate": {
+        "description": "Explicit update to the optional, nonoperative finish-by item data.\nAt the request field, absence and JSON null both mean Keep.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "set",
+                "type": "string"
+              },
+              "value": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "clear",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      },
+      "WorkPriority": {
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "[`UpdateWorkItemRequest`] and what the update does to the item's targets.",
+    "properties": {
+      "completion_policy": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkCompletionPolicy"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "description": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "due_at": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "expected_revision": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "external_refs": {
+        "items": {
+          "$ref": "#/$defs/ExternalWorkRef"
+        },
+        "type": "array"
+      },
+      "finish_by": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkFinishByUpdate"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Absent/null keeps the target; an explicit operation sets or clears it."
+      },
+      "id": {
+        "type": "string"
+      },
+      "labels": {
+        "items": {
+          "type": "string"
+        },
+        "type": [
+          "array",
+          "null"
+        ],
+        "uniqueItems": true
+      },
+      "namespace": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "not_before": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "priority": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkPriority"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "realm_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "snoozed_until": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "title": {
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "id",
+      "expected_revision"
+    ],
+    "title": "UpdateWorkItemWithTargets",
+    "type": "object"
   },
   "VisibilityClass": {
     "$defs": {
@@ -208285,6 +209892,11 @@
         "type": "string"
       },
       {
+        "const": "idle",
+        "description": "A running mob with admission open in which nothing is in flight:\nevery piece of evidence the observation reads was read, was\nempty, and held still while it was read. It covers the mob's own\nadmission and nothing outside it (a schedule that is due, a\ndelivery another owner holds for a member, the mobs its members\ncreated), and the mob may be busy again when the caller next\nacts. An answer that carries `composed` covers the mobs the\nmob's members own on the same host too.",
+        "type": "string"
+      },
+      {
         "const": "finished",
         "description": "The mob has finished and takes no more work; `reason` says how.\nAlso given, with `destroyed` and no counts, for an id whose mob\nthis host process destroyed, until the process restarts.",
         "type": "string"
@@ -208301,7 +209913,7 @@
       },
       {
         "const": "unknown",
-        "description": "Nothing was counted in flight, but the read cannot say that the\nmob is idle; `causes` names the evidence it did not read.",
+        "description": "Nothing was counted in flight, but the read cannot say that the\nmob is idle; `causes` names each piece of evidence it could not\nread, could not validate or found lost.",
         "type": "string"
       },
       {
@@ -208349,12 +209961,224 @@
         "type": "string"
       }
     ],
-    "description": "Where a mob stands, as `mob/standing` answers it. The first five words\nare a served mob's, from what its actor observed; the others say why\nthe mob is not served, and none of them means idle. Two of the first\nfive are also given without counts from the host's own record of a\nmob that has no actor to ask: see `finished` and `stopped`. No word\nsays idle:\na quiet running mob reads `unknown`. The vocabulary may grow: a reader\nkeeps a word it does not know and treats it as unknown, never as idle.",
+    "description": "Where a mob stands, as `mob/standing` answers it. The first six words\nare a served mob's, from what its actor observed; the others say why\nthe mob is not served, and none of them means idle. Two of the first\nsix are also given without counts from the host's own record of a\nmob that has no actor to ask: see `finished` and `stopped`. Only\n`idle` says idle: a quiet running mob whose evidence was not all read\nreads `unknown`. The vocabulary may grow: a reader keeps a word it\ndoes not know and treats it as unknown, never as idle.",
     "title": "WireMobStanding"
+  },
+  "WireMobStandingComposed": {
+    "$defs": {
+      "WireMobStanding": {
+        "anyOf": [
+          {
+            "const": "busy",
+            "description": "Work is in flight or owed in the mob.",
+            "type": "string"
+          },
+          {
+            "const": "idle",
+            "description": "A running mob with admission open in which nothing is in flight:\nevery piece of evidence the observation reads was read, was\nempty, and held still while it was read. It covers the mob's own\nadmission and nothing outside it (a schedule that is due, a\ndelivery another owner holds for a member, the mobs its members\ncreated), and the mob may be busy again when the caller next\nacts. An answer that carries `composed` covers the mobs the\nmob's members own on the same host too.",
+            "type": "string"
+          },
+          {
+            "const": "finished",
+            "description": "The mob has finished and takes no more work; `reason` says how.\nAlso given, with `destroyed` and no counts, for an id whose mob\nthis host process destroyed, until the process restarts.",
+            "type": "string"
+          },
+          {
+            "const": "closed",
+            "description": "The mob's admission is closed and this actor takes no more work;\n`reason` says why. Closed is not finished.",
+            "type": "string"
+          },
+          {
+            "const": "stopped",
+            "description": "The mob is stopped: paused until it is resumed. Also given, with\nno counts, for a mob that is not loaded when the host's record of\nit says it is stopped.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "Nothing was counted in flight, but the read cannot say that the\nmob is idle; `causes` names each piece of evidence it could not\nread, could not validate or found lost.",
+            "type": "string"
+          },
+          {
+            "const": "unloading",
+            "description": "The mob's idle unload is admitted and not answered yet: its actor\nmay still answer busy.",
+            "type": "string"
+          },
+          {
+            "const": "held",
+            "description": "A child mob held before activation, until its owner resolves.",
+            "type": "string"
+          },
+          {
+            "const": "quarantined",
+            "description": "The mob's store did not restore and is kept quarantined.",
+            "type": "string"
+          },
+          {
+            "const": "dormant",
+            "description": "The mob is known and not loaded; this read loads nothing. A mob\nthat completed and was then unloaded reads this: finished is told\nonly while the mob is loaded or, for a destroy, until the host\nprocess restarts. A stopped mob reads this until the host has\nread its store's stop.",
+            "type": "string"
+          },
+          {
+            "const": "loading",
+            "description": "The mob's one load is in flight.",
+            "type": "string"
+          },
+          {
+            "const": "changed",
+            "description": "Another actor serves the mob by now: ask again.",
+            "type": "string"
+          },
+          {
+            "const": "set_incomplete",
+            "description": "The host has not read every mob it holds yet: a mob of this id\nmay exist.",
+            "type": "string"
+          },
+          {
+            "const": "absent",
+            "description": "The host has no mob of this id. An id whose create is in flight\nreads this until the mob is there, and so does a mob that was\ndestroyed before the host process last started.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "Where a mob stands, as `mob/standing` answers it. The first six words\nare a served mob's, from what its actor observed; the others say why\nthe mob is not served, and none of them means idle. Two of the first\nsix are also given without counts from the host's own record of a\nmob that has no actor to ask: see `finished` and `stopped`. Only\n`idle` says idle: a quiet running mob whose evidence was not all read\nreads `unknown`. The vocabulary may grow: a reader keeps a word it\ndoes not know and treats it as unknown, never as idle."
+      },
+      "WireMobUnknownCause": {
+        "anyOf": [
+          {
+            "const": "no_runtime_adapter",
+            "description": "The mob has no runtime to ask about its members' work.",
+            "type": "string"
+          },
+          {
+            "const": "members_placed",
+            "description": "Members are placed on another host, whose work is not read.",
+            "type": "string"
+          },
+          {
+            "const": "sessions_not_readable",
+            "description": "A member's session is not registered with the runtime of this\nprocess, and its store did not say in time whether it holds\ndurable work.",
+            "type": "string"
+          },
+          {
+            "const": "member_inbox_unread",
+            "description": "A member's inbox could not be read.",
+            "type": "string"
+          },
+          {
+            "const": "peer_delivery_unconfirmed",
+            "description": "The mob handed an item to a member's inbox (a peer message, a\nnotice, an injected event) and what became of it can no longer\nbe read.",
+            "type": "string"
+          },
+          {
+            "const": "unstable",
+            "description": "The evidence moved while it was read, on every attempt of the\nobservation.",
+            "type": "string"
+          },
+          {
+            "const": "member_work_unvalidated",
+            "description": "A member's runtime work could not be read without waiting, or\nwas not complete.",
+            "type": "string"
+          },
+          {
+            "const": "detached_work_lost",
+            "description": "A task the mob owned ended without settling its work: what it\ncarried is lost from view.",
+            "type": "string"
+          },
+          {
+            "const": "aborted_task_left_work",
+            "description": "The mob aborted a task of its own while it kept running, and\nwhat that task had started in a member's runtime is not held by\nanything the observation reads.",
+            "type": "string"
+          },
+          {
+            "const": "session_exit_unread",
+            "description": "Which removed session actors are still exiting could not be\nread, or one is still exiting under a session this mob never\nbound.",
+            "type": "string"
+          },
+          {
+            "const": "live_channel_unread",
+            "description": "A member's live channel work is not vouched for: the replay of\nthe rows a closed live channel left did not end cleanly (a row\nof the closed channel is not in the transcript, or whether\nevery row landed is not known), or that replay is still\noutstanding for a member that has gone dormant. While a live\nchannel is open, or its replay runs under a member hosted\nhere, the mob reads busy. A live channel that closed cleanly\nleaves no cause. The cause follows the live channel admitted\nlast on the session: a replay that did not end cleanly stands\nuntil another live channel is admitted there (what that\nchannel's own close leaves then decides) or the session is\nregistered anew.",
+            "type": "string"
+          },
+          {
+            "const": "remote_turn_intents_unread",
+            "description": "The last scan of the remote turn intents could not read its\nstore.",
+            "type": "string"
+          },
+          {
+            "const": "previous_attachment_cleanup",
+            "description": "A member's previous attachment was still stopping when this\nactor took the member over.",
+            "type": "string"
+          },
+          {
+            "const": "inputs_owed_to_no_registration",
+            "description": "A member's resume failed after its inputs were requeued, and its\nrun state has not been read again since.",
+            "type": "string"
+          },
+          {
+            "const": "scan_not_run",
+            "description": "The observation did not make its full read of the members: the\nmob was not quiet when the observation began. Ask again.",
+            "type": "string"
+          },
+          {
+            "const": "owned_mob_members_unread",
+            "description": "A session of this mob seats a member of another mob (one a\nmember of this mob created or owns), whose work is not read.",
+            "type": "string"
+          },
+          {
+            "const": "member_operation_missing",
+            "description": "The mob holds a member as seated whose operation its owner's\nregistry does not hold as running or in flight.",
+            "type": "string"
+          },
+          {
+            "const": "observation_timed_out",
+            "description": "The mob's actor did not answer the observation within the\nsurface's bound: it may be inside a long command.",
+            "type": "string"
+          },
+          {
+            "const": "observation_failed",
+            "description": "The mob's actor refused the observation or could not be asked\n(it is shutting down, or it is gone). `mob/standing` answers an\nerror only for the read's own refusals: a caller without the\nlist scope, or a host that is standing down.",
+            "type": "string"
+          },
+          {
+            "const": "members_not_visible",
+            "description": "The surface does not tell this caller where the mob stands:\nthe caller is not entitled to every member a mob's standing\nis read from (the mob's own members, or those of a mob its\nmembers own). Answered only by a host surface that tells its\ncallers apart, as the one cause and without counts, whatever\nthose members are doing. Such a surface may give it to a\nwhole class of callers, whatever the mob holds. Core's own\nsurfaces (`mob/standing` and the agent tools) never answer it.",
+            "type": "string"
+          },
+          {
+            "description": "A word this version does not know, as it was sent.",
+            "type": "string"
+          }
+        ],
+        "description": "One piece of evidence an observation of a quiet mob could not read,\ncould not validate or found lost, so that it answers `unknown`\ninstead of idle. An `unknown` an observation gives names at least\none. The vocabulary may grow: a reader keeps a cause it does not\nknow."
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "The mark of a standing the host composed, and the mob's own answer\nbeside it.\n\nA mob's actor reads its own members and nothing outside them: while a\nmember of the mob owns a mob with seated members, the actor answers\n`unknown` with the one cause `owned_mob_members_unread`. A host that\nserves the mob can read it together with the mobs its members own or\ncreated and answer `idle` or `busy` over all of them. Such an answer\ncarries this mark, and an answer that is the mob's own, as its actor\nobserved it, never does. The mark holds what the mob's own observation\nsaid, so the answer keeps both: `unknown` with that cause, or `idle`\nonce the sessions that seated those members were registered anew (the\nmob was unloaded and loaded again, or the host restarted). It stands\nonly beside a composed `idle` or `busy`.",
+    "properties": {
+      "own_causes": {
+        "description": "The causes of that own answer. They are not causes of the answer\nthat carries the mark: a composed answer has no `causes` of its own.",
+        "items": {
+          "$ref": "#/$defs/WireMobUnknownCause"
+        },
+        "type": "array"
+      },
+      "own_standing": {
+        "$ref": "#/$defs/WireMobStanding",
+        "description": "Where the mob stands by its own actor's observation alone."
+      }
+    },
+    "required": [
+      "own_standing"
+    ],
+    "title": "WireMobStandingComposed",
+    "type": "object"
   },
   "WireMobStandingCounts": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
-    "description": "The four counts an idle close reads, as diagnostics of a `mob/standing`\nanswer. All four at zero is not idle: see `standing`.",
+    "description": "The four counts an idle close reads, as diagnostics of a `mob/standing`\nanswer. All four at zero is not by itself idle: `standing` says.",
     "properties": {
       "foreground_owners": {
         "description": "Foreground owners of the mob.",
@@ -208670,7 +210494,7 @@
     "anyOf": [
       {
         "const": "no_runtime_adapter",
-        "description": "The mob has no runtime to ask about its members' sessions.",
+        "description": "The mob has no runtime to ask about its members' work.",
         "type": "string"
       },
       {
@@ -208680,17 +210504,77 @@
       },
       {
         "const": "sessions_not_readable",
-        "description": "Members' sessions could not be asked.",
+        "description": "A member's session is not registered with the runtime of this\nprocess, and its store did not say in time whether it holds\ndurable work.",
         "type": "string"
       },
       {
-        "const": "peer_delivery_not_traced",
-        "description": "A peer delivery between members is not followed to its admission.",
+        "const": "member_inbox_unread",
+        "description": "A member's inbox could not be read.",
         "type": "string"
       },
       {
-        "const": "handoffs_not_tracked",
-        "description": "Work the actor hands to a task of its own is not counted.",
+        "const": "peer_delivery_unconfirmed",
+        "description": "The mob handed an item to a member's inbox (a peer message, a\nnotice, an injected event) and what became of it can no longer\nbe read.",
+        "type": "string"
+      },
+      {
+        "const": "unstable",
+        "description": "The evidence moved while it was read, on every attempt of the\nobservation.",
+        "type": "string"
+      },
+      {
+        "const": "member_work_unvalidated",
+        "description": "A member's runtime work could not be read without waiting, or\nwas not complete.",
+        "type": "string"
+      },
+      {
+        "const": "detached_work_lost",
+        "description": "A task the mob owned ended without settling its work: what it\ncarried is lost from view.",
+        "type": "string"
+      },
+      {
+        "const": "aborted_task_left_work",
+        "description": "The mob aborted a task of its own while it kept running, and\nwhat that task had started in a member's runtime is not held by\nanything the observation reads.",
+        "type": "string"
+      },
+      {
+        "const": "session_exit_unread",
+        "description": "Which removed session actors are still exiting could not be\nread, or one is still exiting under a session this mob never\nbound.",
+        "type": "string"
+      },
+      {
+        "const": "live_channel_unread",
+        "description": "A member's live channel work is not vouched for: the replay of\nthe rows a closed live channel left did not end cleanly (a row\nof the closed channel is not in the transcript, or whether\nevery row landed is not known), or that replay is still\noutstanding for a member that has gone dormant. While a live\nchannel is open, or its replay runs under a member hosted\nhere, the mob reads busy. A live channel that closed cleanly\nleaves no cause. The cause follows the live channel admitted\nlast on the session: a replay that did not end cleanly stands\nuntil another live channel is admitted there (what that\nchannel's own close leaves then decides) or the session is\nregistered anew.",
+        "type": "string"
+      },
+      {
+        "const": "remote_turn_intents_unread",
+        "description": "The last scan of the remote turn intents could not read its\nstore.",
+        "type": "string"
+      },
+      {
+        "const": "previous_attachment_cleanup",
+        "description": "A member's previous attachment was still stopping when this\nactor took the member over.",
+        "type": "string"
+      },
+      {
+        "const": "inputs_owed_to_no_registration",
+        "description": "A member's resume failed after its inputs were requeued, and its\nrun state has not been read again since.",
+        "type": "string"
+      },
+      {
+        "const": "scan_not_run",
+        "description": "The observation did not make its full read of the members: the\nmob was not quiet when the observation began. Ask again.",
+        "type": "string"
+      },
+      {
+        "const": "owned_mob_members_unread",
+        "description": "A session of this mob seats a member of another mob (one a\nmember of this mob created or owns), whose work is not read.",
+        "type": "string"
+      },
+      {
+        "const": "member_operation_missing",
+        "description": "The mob holds a member as seated whose operation its owner's\nregistry does not hold as running or in flight.",
         "type": "string"
       },
       {
@@ -208704,11 +210588,16 @@
         "type": "string"
       },
       {
+        "const": "members_not_visible",
+        "description": "The surface does not tell this caller where the mob stands:\nthe caller is not entitled to every member a mob's standing\nis read from (the mob's own members, or those of a mob its\nmembers own). Answered only by a host surface that tells its\ncallers apart, as the one cause and without counts, whatever\nthose members are doing. Such a surface may give it to a\nwhole class of callers, whatever the mob holds. Core's own\nsurfaces (`mob/standing` and the agent tools) never answer it.",
+        "type": "string"
+      },
+      {
         "description": "A word this version does not know, as it was sent.",
         "type": "string"
       }
     ],
-    "description": "One piece of evidence an observation of a quiet mob did not read, so\nthat it answers `unknown` instead of idle. The vocabulary may grow: a\nreader keeps a cause it does not know.",
+    "description": "One piece of evidence an observation of a quiet mob could not read,\ncould not validate or found lost, so that it answers `unknown`\ninstead of idle. An `unknown` an observation gives names at least\none. The vocabulary may grow: a reader keeps a cause it does not\nknow.",
     "title": "WireMobUnknownCause"
   },
   "WireModelRoutingApprovalPhase": {
@@ -208769,6 +210658,26 @@
       }
     ],
     "title": "ModelRoutingApprovalPhase"
+  },
+  "WireNoActionRecord": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "The record a session keeps of a run that ended by declaring no action:\nwhich run, and the reason its agent declared. It is answered while that\nrun is the last thing the session holds.\n\nA later server may add members; a reader ignores a member it does not\nknow.",
+    "properties": {
+      "reason": {
+        "description": "The reason the agent declared. One of `nothing_to_do`,\n`already_done`, `not_addressed_to_me`, `waiting_on_another`,\n`superseded` today. The vocabulary may grow: a reader keeps a word\nit does not know.",
+        "type": "string"
+      },
+      "run_id": {
+        "description": "The run that ended by declaring no action. A record names one run:\ncompare it with the run you ask about, or give that run in the\nrequest.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "run_id",
+      "reason"
+    ],
+    "title": "WireNoActionRecord",
+    "type": "object"
   },
   "WireNonPortableResourceKind": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -227423,6 +229332,800 @@
     "title": "WorkEventsResult",
     "type": "object"
   },
+  "WorkFinishByUpdate": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "Explicit update to the optional, nonoperative finish-by item data.\nAt the request field, absence and JSON null both mean Keep.",
+    "oneOf": [
+      {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "set",
+            "type": "string"
+          },
+          "value": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op",
+          "value"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "clear",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "WorkFinishByUpdate"
+  },
+  "WorkGoalView": {
+    "$defs": {
+      "AttentionDelegatedAuthority": {
+        "enum": [
+          "add_evidence",
+          "close_own_review_item",
+          "request_closure",
+          "close_if_policy_allows"
+        ],
+        "type": "string"
+      },
+      "AttentionProjectionPolicy": {
+        "properties": {
+          "include_parent_context": {
+            "default": true,
+            "type": "boolean"
+          },
+          "max_text_chars": {
+            "default": 4096,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "SessionId": {
+        "description": "Unique identifier for a session (UUID v7 for time-ordering)",
+        "type": "string"
+      },
+      "WorkAttentionBinding": {
+        "properties": {
+          "binding_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "delegated_authority": {
+            "$ref": "#/$defs/AttentionDelegatedAuthority"
+          },
+          "machine_state": {
+            "$ref": "#/$defs/WorkAttentionMachineStateSchema",
+            "default": {
+              "lifecycle_phase": "active",
+              "paused_until_utc_ms": null,
+              "revision": 1,
+              "superseded_by_binding_key": null,
+              "terminal_at_utc_ms": null
+            }
+          },
+          "mode": {
+            "$ref": "#/$defs/WorkAttentionMode"
+          },
+          "projection_policy": {
+            "$ref": "#/$defs/AttentionProjectionPolicy",
+            "default": {
+              "include_parent_context": true,
+              "max_text_chars": 4096
+            }
+          },
+          "status": {
+            "$ref": "#/$defs/WorkAttentionStatus"
+          },
+          "target": {
+            "$ref": "#/$defs/WorkAttentionTarget"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "work_ref": {
+            "$ref": "#/$defs/WorkItemRef"
+          }
+        },
+        "required": [
+          "binding_id",
+          "work_ref",
+          "target",
+          "mode",
+          "status",
+          "delegated_authority",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "WorkAttentionMachineStateSchema": {
+        "properties": {
+          "lifecycle_phase": {
+            "type": "string"
+          },
+          "paused_until_utc_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "superseded_by_binding_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "terminal_at_utc_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "lifecycle_phase",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "WorkAttentionMode": {
+        "enum": [
+          "pursue",
+          "coordinate",
+          "review",
+          "falsify",
+          "judge",
+          "observe"
+        ],
+        "type": "string"
+      },
+      "WorkAttentionStatus": {
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "const": "active",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "paused",
+                "type": "string"
+              },
+              "until": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "superseded",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "stopped",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkAttentionTarget": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "session",
+                "type": "string"
+              },
+              "session_id": {
+                "$ref": "#/$defs/SessionId"
+              }
+            },
+            "required": [
+              "kind",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "lowered_owner",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkItemRef": {
+        "properties": {
+          "item_id": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "realm_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "realm_id",
+          "namespace",
+          "item_id"
+        ],
+        "type": "object"
+      },
+      "WorkItemView": {
+        "description": "A work item with its targets: what a surface answers with, and what a\nreader of a target asks for. On the wire it is one object: the released\nitem members and, beside them, each target that is set.",
+        "properties": {
+          "cancelled_child_join_policy": {
+            "enum": [
+              "require_success",
+              "propagate",
+              "accept"
+            ],
+            "type": "string"
+          },
+          "claim": {
+            "anyOf": [
+              {
+                "properties": {
+                  "claimed_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "expiry_observed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "lease_expires_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "owner": {
+                    "properties": {
+                      "display_name": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "key": {
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "enum": [
+                              "principal",
+                              "agent",
+                              "session",
+                              "mob",
+                              "label"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "id"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "key"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "owner",
+                  "claimed_at"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "completion_policy": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "self_attest",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "host_confirmed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "principal_confirmed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "supervisor",
+                    "type": "string"
+                  },
+                  "owner_key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "owner_key"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "reviewer_quorum",
+                    "type": "string"
+                  },
+                  "threshold": {
+                    "format": "uint16",
+                    "maximum": 64,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "threshold"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "due_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence_refs": {
+            "items": {
+              "properties": {
+                "confirmation_kind": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "enum": [
+                            "host_confirmation",
+                            "principal_confirmation",
+                            "supervisor_confirmation",
+                            "reviewer_confirmation"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "const": "self_attest",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "confirming_owner_key": {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "enum": [
+                            "principal",
+                            "agent",
+                            "session",
+                            "mob",
+                            "label"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "execution_binding_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "summary": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "withdraws": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "external_refs": {
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "failed_child_join_policy": {
+            "enum": [
+              "require_success",
+              "propagate",
+              "accept"
+            ],
+            "type": "string"
+          },
+          "finish_by": {
+            "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "machine_state": {
+            "description": "Catalog-generated WorkGraphLifecycleMachine state projection.",
+            "type": "object"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "not_before": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "properties": {
+                  "display_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "key"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "priority": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "realm_id": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snoozed_until": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "open",
+              "in_progress",
+              "blocked",
+              "completed",
+              "cancelled",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "terminal_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "realm_id",
+          "namespace",
+          "title",
+          "status",
+          "completion_policy",
+          "failed_child_join_policy",
+          "cancelled_child_join_policy",
+          "priority",
+          "machine_state",
+          "revision",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "A goal's item, with its targets, and the attention binding a goal verb\nanswers with.",
+    "properties": {
+      "attention": {
+        "$ref": "#/$defs/WorkAttentionBinding"
+      },
+      "item": {
+        "$ref": "#/$defs/WorkItemView"
+      }
+    },
+    "required": [
+      "item",
+      "attention"
+    ],
+    "title": "WorkGoalView",
+    "type": "object"
+  },
   "WorkGraphEventsResponse": {
     "$defs": {
       "WorkGraphEvent": {
@@ -227865,6 +230568,519 @@
       "events"
     ],
     "title": "WorkGraphFeedPage",
+    "type": "object"
+  },
+  "WorkGraphItemViewsResponse": {
+    "$defs": {
+      "WorkItemView": {
+        "description": "A work item with its targets: what a surface answers with, and what a\nreader of a target asks for. On the wire it is one object: the released\nitem members and, beside them, each target that is set.",
+        "properties": {
+          "cancelled_child_join_policy": {
+            "enum": [
+              "require_success",
+              "propagate",
+              "accept"
+            ],
+            "type": "string"
+          },
+          "claim": {
+            "anyOf": [
+              {
+                "properties": {
+                  "claimed_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "expiry_observed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "lease_expires_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "owner": {
+                    "properties": {
+                      "display_name": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "key": {
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "enum": [
+                              "principal",
+                              "agent",
+                              "session",
+                              "mob",
+                              "label"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "id"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "key"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "owner",
+                  "claimed_at"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "completion_policy": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "self_attest",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "host_confirmed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "principal_confirmed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "supervisor",
+                    "type": "string"
+                  },
+                  "owner_key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "owner_key"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "reviewer_quorum",
+                    "type": "string"
+                  },
+                  "threshold": {
+                    "format": "uint16",
+                    "maximum": 64,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "threshold"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "due_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence_refs": {
+            "items": {
+              "properties": {
+                "confirmation_kind": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "enum": [
+                            "host_confirmation",
+                            "principal_confirmation",
+                            "supervisor_confirmation",
+                            "reviewer_confirmation"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "const": "self_attest",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "confirming_owner_key": {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "enum": [
+                            "principal",
+                            "agent",
+                            "session",
+                            "mob",
+                            "label"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "execution_binding_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "summary": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "withdraws": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "external_refs": {
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "failed_child_join_policy": {
+            "enum": [
+              "require_success",
+              "propagate",
+              "accept"
+            ],
+            "type": "string"
+          },
+          "finish_by": {
+            "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "machine_state": {
+            "description": "Catalog-generated WorkGraphLifecycleMachine state projection.",
+            "type": "object"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "not_before": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "properties": {
+                  "display_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "key"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "priority": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "realm_id": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snoozed_until": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "open",
+              "in_progress",
+              "blocked",
+              "completed",
+              "cancelled",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "terminal_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "realm_id",
+          "namespace",
+          "title",
+          "status",
+          "completion_policy",
+          "failed_child_join_policy",
+          "cancelled_child_join_policy",
+          "priority",
+          "machine_state",
+          "revision",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "One page of work items with their targets: [`WorkGraphItemsResponse`] with\neach item answered as a [`WorkItemView`].",
+    "properties": {
+      "anchor_event_seq": {
+        "format": "int64",
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "changed_since_anchor": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "items": {
+        "items": {
+          "$ref": "#/$defs/WorkItemView"
+        },
+        "type": "array"
+      },
+      "next_cursor": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "total_items": {
+        "format": "uint",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "truncated": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "items"
+    ],
+    "title": "WorkGraphItemViewsResponse",
     "type": "object"
   },
   "WorkGraphItemsResponse": {
@@ -229248,6 +232464,883 @@
     "title": "WorkGraphSnapshot",
     "type": "object"
   },
+  "WorkGraphSnapshotView": {
+    "$defs": {
+      "AttentionDelegatedAuthority": {
+        "enum": [
+          "add_evidence",
+          "close_own_review_item",
+          "request_closure",
+          "close_if_policy_allows"
+        ],
+        "type": "string"
+      },
+      "AttentionProjectionPolicy": {
+        "properties": {
+          "include_parent_context": {
+            "default": true,
+            "type": "boolean"
+          },
+          "max_text_chars": {
+            "default": 4096,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "SessionId": {
+        "description": "Unique identifier for a session (UUID v7 for time-ordering)",
+        "type": "string"
+      },
+      "WorkAttentionBinding": {
+        "properties": {
+          "binding_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "delegated_authority": {
+            "$ref": "#/$defs/AttentionDelegatedAuthority"
+          },
+          "machine_state": {
+            "$ref": "#/$defs/WorkAttentionMachineStateSchema",
+            "default": {
+              "lifecycle_phase": "active",
+              "paused_until_utc_ms": null,
+              "revision": 1,
+              "superseded_by_binding_key": null,
+              "terminal_at_utc_ms": null
+            }
+          },
+          "mode": {
+            "$ref": "#/$defs/WorkAttentionMode"
+          },
+          "projection_policy": {
+            "$ref": "#/$defs/AttentionProjectionPolicy",
+            "default": {
+              "include_parent_context": true,
+              "max_text_chars": 4096
+            }
+          },
+          "status": {
+            "$ref": "#/$defs/WorkAttentionStatus"
+          },
+          "target": {
+            "$ref": "#/$defs/WorkAttentionTarget"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "work_ref": {
+            "$ref": "#/$defs/WorkItemRef"
+          }
+        },
+        "required": [
+          "binding_id",
+          "work_ref",
+          "target",
+          "mode",
+          "status",
+          "delegated_authority",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "WorkAttentionMachineStateSchema": {
+        "properties": {
+          "lifecycle_phase": {
+            "type": "string"
+          },
+          "paused_until_utc_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "superseded_by_binding_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "terminal_at_utc_ms": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "lifecycle_phase",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "WorkAttentionMode": {
+        "enum": [
+          "pursue",
+          "coordinate",
+          "review",
+          "falsify",
+          "judge",
+          "observe"
+        ],
+        "type": "string"
+      },
+      "WorkAttentionStatus": {
+        "oneOf": [
+          {
+            "properties": {
+              "state": {
+                "const": "active",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "paused",
+                "type": "string"
+              },
+              "until": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "superseded",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
+                "const": "stopped",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkAttentionTarget": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "session",
+                "type": "string"
+              },
+              "session_id": {
+                "$ref": "#/$defs/SessionId"
+              }
+            },
+            "required": [
+              "kind",
+              "session_id"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "lowered_owner",
+                "type": "string"
+              },
+              "owner_key": {
+                "$ref": "#/$defs/WorkOwnerKey"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "WorkEdge": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "from_id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkEdgeKind"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "realm_id": {
+            "type": "string"
+          },
+          "to_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "realm_id",
+          "namespace",
+          "kind",
+          "from_id",
+          "to_id",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "WorkEdgeKind": {
+        "enum": [
+          "blocks",
+          "parent",
+          "related",
+          "supersedes",
+          "derived_from"
+        ],
+        "type": "string"
+      },
+      "WorkItemRef": {
+        "properties": {
+          "item_id": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "realm_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "realm_id",
+          "namespace",
+          "item_id"
+        ],
+        "type": "object"
+      },
+      "WorkItemView": {
+        "description": "A work item with its targets: what a surface answers with, and what a\nreader of a target asks for. On the wire it is one object: the released\nitem members and, beside them, each target that is set.",
+        "properties": {
+          "cancelled_child_join_policy": {
+            "enum": [
+              "require_success",
+              "propagate",
+              "accept"
+            ],
+            "type": "string"
+          },
+          "claim": {
+            "anyOf": [
+              {
+                "properties": {
+                  "claimed_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "expiry_observed_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "lease_expires_at": {
+                    "format": "date-time",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "owner": {
+                    "properties": {
+                      "display_name": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "key": {
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "enum": [
+                              "principal",
+                              "agent",
+                              "session",
+                              "mob",
+                              "label"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "id"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "key"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "owner",
+                  "claimed_at"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "completion_policy": {
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "self_attest",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "host_confirmed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "principal_confirmed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "supervisor",
+                    "type": "string"
+                  },
+                  "owner_key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "owner_key"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "reviewer_quorum",
+                    "type": "string"
+                  },
+                  "threshold": {
+                    "format": "uint16",
+                    "maximum": 64,
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "threshold"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "due_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "evidence_refs": {
+            "items": {
+              "properties": {
+                "confirmation_kind": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "enum": [
+                            "host_confirmation",
+                            "principal_confirmation",
+                            "supervisor_confirmation",
+                            "reviewer_confirmation"
+                          ],
+                          "type": "string"
+                        },
+                        {
+                          "const": "self_attest",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "confirming_owner_key": {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "kind": {
+                          "enum": [
+                            "principal",
+                            "agent",
+                            "session",
+                            "mob",
+                            "label"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "id"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "execution_binding_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "label": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "summary": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "withdraws": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "external_refs": {
+            "items": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "failed_child_join_policy": {
+            "enum": [
+              "require_success",
+              "propagate",
+              "accept"
+            ],
+            "type": "string"
+          },
+          "finish_by": {
+            "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "labels": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "machine_state": {
+            "description": "Catalog-generated WorkGraphLifecycleMachine state projection.",
+            "type": "object"
+          },
+          "namespace": {
+            "type": "string"
+          },
+          "not_before": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "properties": {
+                  "display_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "key"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "priority": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          },
+          "realm_id": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snoozed_until": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "open",
+              "in_progress",
+              "blocked",
+              "completed",
+              "cancelled",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "terminal_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "realm_id",
+          "namespace",
+          "title",
+          "status",
+          "completion_policy",
+          "failed_child_join_policy",
+          "cancelled_child_join_policy",
+          "priority",
+          "machine_state",
+          "revision",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKey": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/$defs/WorkOwnerKind"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
+      "WorkOwnerKind": {
+        "enum": [
+          "principal",
+          "agent",
+          "session",
+          "mob",
+          "label"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "[`WorkGraphSnapshot`] with each item answered as a [`WorkItemView`].",
+    "properties": {
+      "all_namespaces": {
+        "type": "boolean"
+      },
+      "anchor_event_seq": {
+        "format": "int64",
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "attention": {
+        "default": [],
+        "items": {
+          "$ref": "#/$defs/WorkAttentionBinding"
+        },
+        "type": "array"
+      },
+      "captured_at": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "changed_since_anchor": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "edges": {
+        "items": {
+          "$ref": "#/$defs/WorkEdge"
+        },
+        "type": "array"
+      },
+      "event_high_water_mark": {
+        "format": "int64",
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "items": {
+        "items": {
+          "$ref": "#/$defs/WorkItemView"
+        },
+        "type": "array"
+      },
+      "namespace": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "next_cursor": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "ready_item_ids": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "realm_id": {
+        "type": "string"
+      },
+      "total_items": {
+        "format": "uint",
+        "minimum": 0,
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "truncated": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "realm_id",
+      "all_namespaces",
+      "captured_at",
+      "items",
+      "edges",
+      "ready_item_ids"
+    ],
+    "title": "WorkGraphSnapshotView",
+    "type": "object"
+  },
   "WorkItem": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "properties": {
@@ -229721,6 +233814,542 @@
       "item_id"
     ],
     "title": "WorkItemRef",
+    "type": "object"
+  },
+  "WorkItemTargets": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "The targets a work item carries beside its released members.\n\nA target is item data only: it does not gate readiness, a claim or a\nclose, and no machine holds it.",
+    "properties": {
+      "finish_by": {
+        "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      }
+    },
+    "title": "WorkItemTargets",
+    "type": "object"
+  },
+  "WorkItemTargetsUpdate": {
+    "$defs": {
+      "WorkFinishByUpdate": {
+        "description": "Explicit update to the optional, nonoperative finish-by item data.\nAt the request field, absence and JSON null both mean Keep.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "set",
+                "type": "string"
+              },
+              "value": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "clear",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "type": "object"
+          }
+        ]
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "What an update does to an item's targets. Each member absent keeps that\ntarget as it is.",
+    "properties": {
+      "finish_by": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkFinishByUpdate"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Absent/null keeps the target; an explicit operation sets or clears it."
+      }
+    },
+    "title": "WorkItemTargetsUpdate",
+    "type": "object"
+  },
+  "WorkItemView": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "A work item with its targets: what a surface answers with, and what a\nreader of a target asks for. On the wire it is one object: the released\nitem members and, beside them, each target that is set.",
+    "properties": {
+      "cancelled_child_join_policy": {
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "claim": {
+        "anyOf": [
+          {
+            "properties": {
+              "claimed_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "expiry_observed_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "lease_expires_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "owner": {
+                "properties": {
+                  "display_name": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "key": {
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "kind": {
+                        "enum": [
+                          "principal",
+                          "agent",
+                          "session",
+                          "mob",
+                          "label"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "id"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "key"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "owner",
+              "claimed_at"
+            ],
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "completion_policy": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "self_attest",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "host_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "principal_confirmed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "supervisor",
+                "type": "string"
+              },
+              "owner_key": {
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": [
+                      "principal",
+                      "agent",
+                      "session",
+                      "mob",
+                      "label"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind",
+              "owner_key"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "reviewer_quorum",
+                "type": "string"
+              },
+              "threshold": {
+                "format": "uint16",
+                "maximum": 64,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "threshold"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "created_at": {
+        "format": "date-time",
+        "type": "string"
+      },
+      "description": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "due_at": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "evidence_refs": {
+        "items": {
+          "properties": {
+            "confirmation_kind": {
+              "anyOf": [
+                {
+                  "oneOf": [
+                    {
+                      "enum": [
+                        "host_confirmation",
+                        "principal_confirmation",
+                        "supervisor_confirmation",
+                        "reviewer_confirmation"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "const": "self_attest",
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "confirming_owner_key": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "enum": [
+                        "principal",
+                        "agent",
+                        "session",
+                        "mob",
+                        "label"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "execution_binding_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "withdraws": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "external_refs": {
+        "items": {
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "failed_child_join_policy": {
+        "enum": [
+          "require_success",
+          "propagate",
+          "accept"
+        ],
+        "type": "string"
+      },
+      "finish_by": {
+        "description": "Nonoperative finish-by target; it does not gate readiness or claims.",
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "id": {
+        "type": "string"
+      },
+      "labels": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array",
+        "uniqueItems": true
+      },
+      "machine_state": {
+        "description": "Catalog-generated WorkGraphLifecycleMachine state projection.",
+        "type": "object"
+      },
+      "namespace": {
+        "type": "string"
+      },
+      "not_before": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "owner": {
+        "anyOf": [
+          {
+            "properties": {
+              "display_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "key": {
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": [
+                      "principal",
+                      "agent",
+                      "session",
+                      "mob",
+                      "label"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "priority": {
+        "enum": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "type": "string"
+      },
+      "realm_id": {
+        "type": "string"
+      },
+      "revision": {
+        "format": "uint64",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "snoozed_until": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "status": {
+        "enum": [
+          "open",
+          "in_progress",
+          "blocked",
+          "completed",
+          "cancelled",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "terminal_at": {
+        "format": "date-time",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "title": {
+        "type": "string"
+      },
+      "updated_at": {
+        "format": "date-time",
+        "type": "string"
+      }
+    },
+    "required": [
+      "id",
+      "realm_id",
+      "namespace",
+      "title",
+      "status",
+      "completion_policy",
+      "failed_child_join_policy",
+      "cancelled_child_join_policy",
+      "priority",
+      "machine_state",
+      "revision",
+      "created_at",
+      "updated_at"
+    ],
+    "title": "WorkItemView",
     "type": "object"
   },
   "WorkItemsResult": {

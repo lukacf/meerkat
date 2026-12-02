@@ -42,6 +42,58 @@
 use super::member_wake::MemberWiringEdge;
 use super::*;
 
+/// Test seam: members whose spawn activation waits before it realizes its
+/// wiring until the test releases it, so a row can act between a respawn's
+/// build of its successor and the restore of the predecessor's wiring.
+#[cfg(test)]
+static SPAWN_WIRING_HOLDS_FOR_TEST: std::sync::Mutex<
+    Vec<(
+        AgentIdentity,
+        Arc<crate::tokio::sync::watch::Sender<bool>>,
+        crate::tokio::sync::watch::Receiver<bool>,
+    )>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// A spawn activation held before its wiring step
+/// ([`hold_spawn_wiring_for_test`]).
+#[cfg(test)]
+pub(in crate::runtime) struct SpawnWiringHoldForTest {
+    /// `true` once an activation of the member reached the hold.
+    pub(in crate::runtime) entered: crate::tokio::sync::watch::Receiver<bool>,
+    /// Send `true` to let the held activation go on.
+    pub(in crate::runtime) release: crate::tokio::sync::watch::Sender<bool>,
+}
+
+/// Hold every spawn activation of `identity` before its wiring step until
+/// the returned hold's `release` sends `true`. The actor waits in the hold:
+/// a row acts there only through what needs no actor command.
+#[cfg(test)]
+pub(in crate::runtime) fn hold_spawn_wiring_for_test(
+    identity: &AgentIdentity,
+) -> SpawnWiringHoldForTest {
+    let (entered_tx, entered) = crate::tokio::sync::watch::channel(false);
+    let (release, released) = crate::tokio::sync::watch::channel(false);
+    SPAWN_WIRING_HOLDS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((identity.clone(), Arc::new(entered_tx), released));
+    SpawnWiringHoldForTest { entered, release }
+}
+
+#[cfg(test)]
+async fn wait_for_spawn_wiring_release_for_test(identity: &AgentIdentity) {
+    let held = SPAWN_WIRING_HOLDS_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(armed, _, _)| armed == identity)
+        .map(|(_, entered, released)| (Arc::clone(entered), released.clone()));
+    if let Some((entered, mut released)) = held {
+        entered.send_replace(true);
+        let _ = released.wait_for(|released| *released).await;
+    }
+}
+
 /// Monotonic per-actor identifier for one spawn activation.
 ///
 /// Mirrors the `actor_ticket!` shape used by the admission and resume lanes;
@@ -554,6 +606,15 @@ pub(in crate::runtime) struct PendingSpawnActivation {
     /// `rollback_failed_spawn` (retire + unwire), which is exactly the
     /// destructive graph mutation the control is serializing against.
     deferred_outcome: Option<Box<SpawnActivationStageOutcome>>,
+    /// The listeners of the session this activation's spawn built. A
+    /// respawn's successor is built with their accept held; the wiring step
+    /// releases them once it has realized the restored wiring, and an
+    /// activation that ends otherwise drops this guard, so the listeners of
+    /// a session it leaves standing accept as a session built without the
+    /// hold does. The guard holds the comms runtime that spawn built, never
+    /// whatever session the identity names later.
+    #[cfg(feature = "runtime-adapter")]
+    held_listeners: super::super::builder::RestoredMemberListeners,
 }
 
 /// Why one activation is parked, and since when (observability only; the
@@ -1030,7 +1091,7 @@ impl MobActor {
         let provisioner = Arc::clone(&self.provisioner);
         let command_tx = self.command_tx.clone();
         let mob_id = self.definition.id.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("retained_spawn_cleanup", async move {
             let result = provisioner
                 .abort_member_provision(&custody.member_ref, &custody.operation_id, &reason)
                 .await;
@@ -1105,7 +1166,7 @@ impl MobActor {
         let provisioner = Arc::clone(&self.provisioner);
         let command_tx = self.command_tx.clone();
         let mob_id = self.definition.id.clone();
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("pending_spawn_anchor_cleanup", async move {
             let result = task_anchor.settle(&provisioner).await;
             if command_tx
                 .send(RoutedMobCommand::internal(
@@ -1528,6 +1589,24 @@ impl MobActor {
         Box::pin(self.tick_spawn_activation_custody()).await;
         let state = SpawnActivateState::admit(ctx, admitted);
         let custody = SpawnActivationCustody::from_state(&state);
+        // The activation holds the listeners of the session its spawn built
+        // from here to its wiring step, or to its own end.
+        #[cfg(feature = "runtime-adapter")]
+        let held_listeners = super::super::builder::RestoredMemberListeners::default();
+        // Only a respawn's successor is built with the hold, so only a
+        // respawn's activation reads the comms runtime here: a spawn that is
+        // no respawn has nothing to release and reads nothing more than it
+        // did. The provision asks for the hold on this same fact, a respawn
+        // origin.
+        #[cfg(feature = "runtime-adapter")]
+        {
+            let SpawnActivationRoute::Receipt(receipt) = &route;
+            if receipt.respawn_origin.is_some() {
+                held_listeners
+                    .take(self.provisioner.as_ref(), &state.member_ref)
+                    .await;
+            }
+        }
         // NOTE: nothing may settle a route between here and the pause
         // decision below — a settlement replies and can emit durable
         // respawn-topology abandonment, which is exactly what a graph-scoped
@@ -1554,6 +1633,8 @@ impl MobActor {
             inflight: None,
             parked: None,
             deferred_outcome: None,
+            #[cfg(feature = "runtime-adapter")]
+            held_listeners,
         };
         // The membership commit already happened on the actor; this member
         // exists in MobMachine. If a graph-scoped control owns the mob, hold
@@ -1633,7 +1714,7 @@ impl MobActor {
                     let worker = self.spawn_activation_worker_context();
                     let command_tx = self.command_tx.clone();
                     let mob_id = self.definition.id.clone();
-                    self.actor_io_tasks.spawn(async move {
+                    self.spawn_work("spawn_activation_stage", async move {
                         let result = worker.run(&custody, *work).await;
                         if command_tx
                             .send(RoutedMobCommand::internal(
@@ -1963,9 +2044,18 @@ impl MobActor {
             ticket,
             route,
             custody,
+            #[cfg(feature = "runtime-adapter")]
+            held_listeners,
             ..
         } = pending;
         self.pending_spawn_activations.remove(&ticket);
+        // The activation ended, however it ended: its guard over the
+        // listeners of the session its spawn built goes here. An activation
+        // that ended before its wiring step (a failure whose unwinding did
+        // not end the session) leaves no listener bound with its accept
+        // held; one released at the wiring step is left as it is.
+        #[cfg(feature = "runtime-adapter")]
+        drop(held_listeners);
         // The activation ended, however it ended: a key route still held
         // back for it (it never reached its membership step) is published
         // as machine state names the member now.
@@ -2186,8 +2276,17 @@ impl MobActor {
                 SpawnActivationStep::Continue
             }
             SpawnActivationPhase::WiringRealize => {
+                #[cfg(test)]
+                wait_for_spawn_wiring_release_for_test(&pending.state.agent_identity).await;
                 match Box::pin(self.realize_spawn_wiring(&mut pending.state)).await {
                     Ok(()) => {
+                        // A respawn's successor was built with the accept of
+                        // its comms listeners held; the wiring step restored
+                        // its predecessor's trust rows, so they begin to
+                        // accept. A session with no held listener (every
+                        // spawn that is no respawn) is left as it is.
+                        #[cfg(feature = "runtime-adapter")]
+                        pending.held_listeners.release();
                         pending.phase = SpawnActivationPhase::Kickoff;
                         SpawnActivationStep::Continue
                     }
@@ -3319,7 +3418,7 @@ impl MobActor {
                 let command_tx = self.command_tx.clone();
                 let mob_id = self.definition.id.clone();
                 let identity = agent_identity.clone();
-                self.actor_io_tasks.spawn(async move {
+                self.spawn_work("policy_spawn_waiters_release", async move {
                     for (authority, payload, reply_tx) in resubmit {
                         if command_tx
                             .send(RoutedMobCommand {

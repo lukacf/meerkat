@@ -1000,4 +1000,5 @@ async fn a_bridge_with_no_completion_to_wait_for_ends_the_sender_record_of_its_d
 }
 
 /// A loop that stops by itself, and the path of its watcher.
+mod latest_brief;
 mod loop_stops_by_itself;

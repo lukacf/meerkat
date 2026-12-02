@@ -19,6 +19,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Each fact is `{"state": "observed", "value": ...}` or `{"state": "not_observed", "cause": "never_observed"}`, so an observed zero and a fact the read does not hold never read alike. The work in flight and the health class of a running member are what the mob recorded at the member's last status read (`meta/member_status`); a running member whose status was never read has none yet. A member that is seated and not running reads observed, with no work in flight and healthy.
   - `view` says whether the answer can have left members out: `complete` for an access administrator, `may_be_incomplete` for every other caller, whether or not a member was left out. The operator of a console with no access rules reads `may_be_incomplete` too, since a member private to a person is kept from that operator. An administrator reads `complete` only where it was counted (a row for every roster entry the read found, or for every name the request names), and `may_be_incomplete` when the listing left an entry out: a generated runtime id that is not its identity's current one, or an entry whose binding could not be read. No count of members left out and no total over members is given.
   - Reading the facts asks no actor, reads no session and wakes no member. The read is served on the Console only: the stdio gateway does not serve it, and the SDKs have no wrapper for it. The RPC reference describes it under `meta/mob_status`.
+- WorkGraph items in the Python and TypeScript SDKs carry an optional
+  informational finish-by target. Create and goal-create take a timestamp;
+  updates use explicit set/clear operations, with omission or null keeping
+  the target. TypeScript's `WorkGraphItem.finishBy` remains optional for
+  consumer-created items; decoding supplies a string or null. The Console
+  shows the target's day, in the viewer's own time zone, as "Finish by", with
+  "(passed)" after it on work that is not finished and whose target has
+  passed, beside the availability date, which keeps its labels
+  "Available from" / "From". The work item card now also shows its "From"
+  day and the day of its "updated" time in the viewer's own time zone; it
+  showed the UTC date. Finish-by changes no readiness, claim, ordering,
+  attention-authority, wake, or close rule.
+
+- `meta/mobs/standing {mob_id}`: an operator of a gateway can read whether a
+  mob of the host is idle, busy, or not known to be either. Until now only an
+  agent with mob scope was told, in the result of its own `mob_list_members`
+  with `include_standing: true`; no method of the gateway carried it. The
+  answer is Meerkat's own standing of the mob (its `mob/standing` result),
+  handed on unchanged: `standing` (`idle`, `busy`, `unknown`, `finished`,
+  `closed`, `stopped`, or the word for a mob that has no actor to ask, such as
+  `dormant`), `reason` with `finished` and `closed`, `causes` with `unknown`
+  (never empty there), and the four `counts` when the mob's actor answered.
+  Only `idle` means idle. A mob whose member created or owns another mob with
+  members says `unknown` with `owned_mob_members_unread` by itself: its own
+  read does not read the members of a mob its members own. A mob that a
+  member created stays below this mob after that member was retired, for as
+  long as it exists. The host serves
+  those mobs too and reads them together: when it could read every one, the
+  answer is composed, `idle` when all are quiet and `busy` when one of them
+  is working, and carries `composed` (`own_standing`, `own_causes`) with
+  what the mob's own observation said (`unknown` with the cause, or `idle`
+  where its own read named none: a mob that was loaded again, or one whose
+  member that created the mob below was retired), no `causes`, and the
+  asked mob's own `counts`. A mob below that has finished, was destroyed or
+  is no longer held by the host's mob set is left out. When the host could
+  not read them all (a mob below that is not loaded, stopped, closed or
+  unknown for another reason), the answer is `unknown` with that cause and
+  no `composed`. The method is one of
+  the hosting family (`meta/mobs/*`): it is served where the family is, on
+  the stdio gateway and on `/console/rpc`, it loads no mob, and an id the
+  host does not have is refused as on `get`. A gateway that serves it lists
+  the feature capability `mob_standing`; the stdio gateway lists it beside
+  `hosted_mobs`.
+
+  On the stdio gateway the host reads Meerkat's verdict. On the Console the
+  method needs no grant, unlike the other six of the family
+  (`runtime.admin`): a caller reads it for a mob the caller may address, and
+  what the caller reads follows what the caller is entitled to and nothing
+  the mob holds. An administrator of the access configuration reads what
+  the host reads, the composed answer included. Every other caller reads,
+  for a loaded mob, `unknown` with the one cause `members_not_visible`, no
+  reason and no counts: no mob is asked, and the answer is the same whether
+  the mob has a member, whether the Console shows the caller each of its
+  members, whatever its members are doing and whether one of them owns a
+  mob. Holding `runtime.admin` does not change what a caller reads of a
+  loaded mob. An administrator is a signed-in person the access
+  configuration lists under `admins`, whether its rules are enforced or
+  not: a Console without a sign-in, and a Console whose configuration names
+  no administrator, have no caller who reads a
+  loaded mob's verdict. `meta/capabilities` lists the method and
+  `mob_standing` to a Console caller without `runtime.admin`, who is listed
+  no other method of the family and not `hosted_mobs`.
+
+  For a mob that is not loaded, a mob an agent created too, the word of the
+  host's records (`dormant`, `stopped` and the others) goes to a caller
+  whose `meta/mobs/get` of the mob the Console's access check lets through
+  (an administrator, `runtime.admin` where access is enforced, every caller
+  where it is not), and every other caller reads the `members_not_visible`
+  answer. Only a word of the records is handed on so: an answer the mob's
+  actor gave goes to an administrator alone.
+
+  Not shown by a test: the
+  decisions for a mob an agent created are tested with the caller's two
+  facts set by the test, and on a Console with a sign-in for an
+  administrator and for one caller who is none. Python:
+  `runtime.mobs.standing(mob_id)` returns `MobStanding`
+  (`supports_mob_standing`, `MOB_STANDINGS`, `MOB_STANDING_REASONS`,
+  `MOB_UNKNOWN_CAUSES`, `MobStandingCounts`). TypeScript:
+  `rt.mobs.standing(mobId)` resolves `MobStanding` (`supportsMobStanding`,
+  `parseMobStanding`, and the same vocabularies). See
+  [Mobs of a host](docs/api/rpc.mdx#mobs-of-a-host).
 
 - `StdioDecisionConnection::notice_openings(owner)` (Rust): the task by which a stdio connection tells its host of open decisions without a list. A stdio gateway runs it in two steps: `DecisionOpeningsAtStart::read(owner)` before it reports that it is ready, and `StdioDecisionConnection::notice_openings_from(start)` once the connection serves. The gateway so lists its decision store before it is ready and not right after: a second process on the state directory that writes its first decision as soon as the gateway is ready meets no list of the gateway's. A connection that serves still reads the store of its own accord: once for each decision right before its notice (a decision that is no longer open by then is not noticed), and a list when its subscription fell behind the runtime's openings. Those reads record nothing, with one exception: a decision the connection is told its own runtime opened is read with the read that records an expiry it observes, as before. A decision it comes to by the list after a lag is read without recording, whoever opened it. An unsolicited notice of a decision another process opens after the gateway's reading is not supported; the list after a lag may happen to notice one.
 
@@ -426,6 +507,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   answer of the method; and the gateway's request line on stdin, which has
   no size limit. See `docs/api/rpc.mdx`.
 
+- Console schedules: a `meta/schedule/update`, or the first write of a
+  `meta/schedule/resume`, that loses one race to a writer that made no new
+  revision (a rename, for one, or the schedule host's own planning) now
+  succeeds, where the entry above on an overtaken `meta/schedule/update`
+  answers `-32009` with `actual_revision`
+  equal to `expected_revision`. Core's schedule service now applies an
+  overtaken update again from a new read, with the revision the door read
+  checked again each time (the root changelog has the whole of it), so the
+  write is applied to the schedule as that writer left it and both changes
+  stand. `-32009` `schedule_revision_conflict` is still the answer when the
+  schedule moved to a new revision between the call's read and its write,
+  and when the write is overtaken at every one of the service's four
+  attempts (then with the revision the door reads after the last of them,
+  equal to the expected one unless the last of those writers made a new
+  revision). A write the store refuses although no other writer changed
+  the schedule (its rule of one occurrence for one due time, for one) no
+  longer answers `-32009`: the service answers it as its internal error
+  and the door passes that on (`-32000`), since reading the schedule again
+  does not cure it. The door's code is not changed, only its comments;
+  "Changes made meanwhile" in `docs/api/rpc.mdx` says what it now answers.
+
 ### Security
 
 - The dependency audit of Meta's feature sets passes again. `meta/deny.toml`
@@ -447,6 +549,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   be removed.
 
 ### Upgrade notes
+
+- Finish-by mutation helpers confirm by presence and type only (a string
+  target after create, goal-create or set; none after clear; they read no
+  timestamp) and raise the existing `ContractMismatchError` when the request
+  is not confirmed, including when an older gateway ignores the field. The
+  write may already have committed;
+  the helpers do not retry. When the returned item has a valid id and revision,
+  the error carries `returned_item_id` / `returned_item_revision` in Python and
+  `returnedItemId` / `returnedItemRevision` in TypeScript. Read that id with
+  `workgraph_get` / `workgraphGet` to inspect the possibly committed resource
+  instead of repeating create or goal-create. Malformed responses leave the
+  pair absent. Older readers accept an absent target, but older
+  writers can drop it when rewriting an item.
 
 - A host that speaks JSON-RPC to the stdio gateway itself, never calls `meta/decisions/list`, and treats a notification it does not expect as an error now receives a `meta/decisions/notice` for each durable decision the runtime opens and for each one already open when it connects: ignore the notification, or read it. The sentence "a host that never lists decisions receives no notices" no longer holds. Hosts on the SDKs see no change unless they registered a notice handler.
 

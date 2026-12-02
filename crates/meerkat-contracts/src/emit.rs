@@ -211,6 +211,7 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WireMobStandingReason": schema_for!(crate::wire::WireMobStandingReason),
         "WireMobUnknownCause": schema_for!(crate::wire::WireMobUnknownCause),
         "WireMobStandingCounts": schema_for!(crate::wire::WireMobStandingCounts),
+        "WireMobStandingComposed": schema_for!(crate::wire::WireMobStandingComposed),
         "WireMobDestroyReport": schema_for!(crate::wire::WireMobDestroyReport),
         "WireMobDestroyMemberRefusal": schema_for!(crate::wire::WireMobDestroyMemberRefusal),
         "WireMemberReloadRefusal": schema_for!(crate::wire::WireMemberReloadRefusal),
@@ -417,6 +418,20 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         // `WorkGraphEventRecord`, as the entry above holds `WorkGraphEvent`;
         // a reader of the entry above reads past the record's two members.
         "WorkGraphFeedPage": schema_for!(meerkat_workgraph::WorkGraphFeedPage),
+        // A work item's targets, carried beside the released item and
+        // request types: the released names above are unchanged, and the
+        // objects that hold a target are these.
+        "WorkItemTargets": schema_for!(meerkat_workgraph::WorkItemTargets),
+        "WorkItemTargetsUpdate": schema_for!(meerkat_workgraph::WorkItemTargetsUpdate),
+        "WorkFinishByUpdate": schema_for!(meerkat_workgraph::WorkFinishByUpdate),
+        "WorkItemView": schema_for!(meerkat_workgraph::WorkItemView),
+        "WorkGoalView": schema_for!(meerkat_workgraph::WorkGoalView),
+        "WorkGraphItemViewsResponse": schema_for!(meerkat_workgraph::WorkGraphItemViewsResponse),
+        "WorkGraphSnapshotView": schema_for!(meerkat_workgraph::WorkGraphSnapshotView),
+        "CreateWorkItemWithTargets": schema_for!(meerkat_workgraph::CreateWorkItemWithTargets),
+        "UpdateWorkItemWithTargets": schema_for!(meerkat_workgraph::UpdateWorkItemWithTargets),
+        "GoalCreateWithTargets": schema_for!(meerkat_workgraph::GoalCreateWithTargets),
+        "PublicGoalCreateWithTargets": schema_for!(meerkat_workgraph::PublicGoalCreateWithTargets),
         // Phase 4c — auth-binding wire types.
         "WireAuthBindingRef": schema_for!(crate::wire::WireAuthBindingRef),
         "WireBackendProfile": schema_for!(crate::wire::WireBackendProfile),
@@ -702,6 +717,8 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WireSessionInstructionSlot": schema_for!(crate::wire::WireSessionInstructionSlot),
         "SessionInstructionWriteResult": schema_for!(crate::wire::SessionInstructionWriteResult),
         "SessionInstructionStatusResult": schema_for!(crate::wire::SessionInstructionStatusResult),
+        "WireNoActionRecord": schema_for!(crate::wire::WireNoActionRecord),
+        "SessionNoActionRecordResult": schema_for!(crate::wire::SessionNoActionRecordResult),
         "MobInstructionWriteResult": schema_for!(crate::wire::MobInstructionWriteResult),
         "MobInstructionStatusResult": schema_for!(crate::wire::MobInstructionStatusResult),
         "WireDecisionPhase": schema_for!(crate::wire::WireDecisionPhase),
@@ -825,6 +842,7 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "SetSessionInstructionParams": schema_for!(crate::wire::SetSessionInstructionParams),
         "RevokeSessionInstructionParams": schema_for!(crate::wire::RevokeSessionInstructionParams),
         "SessionInstructionStatusParams": schema_for!(crate::wire::SessionInstructionStatusParams),
+        "SessionNoActionRecordParams": schema_for!(crate::wire::SessionNoActionRecordParams),
         "MobSetInstructionParams": schema_for!(crate::wire::MobSetInstructionParams),
         "MobRevokeInstructionParams": schema_for!(crate::wire::MobRevokeInstructionParams),
         "MobInstructionStatusParams": schema_for!(crate::wire::MobInstructionStatusParams),

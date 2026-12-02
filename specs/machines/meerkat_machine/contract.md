@@ -501,6 +501,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `compaction_requested`: `Bool`
 - `staged_rollback_ended_run`: `Option<RunId>`
 - `staged_rollback_ended_inputs`: `Set<String>`
+- `turn_no_action_reason`: `Option<NoActionReason>`
+- `live_close_replay_running_channels`: `Set<String>`
+- `live_close_replay_outcome_by_channel`: `Map<String, LiveCloseReplayOutcome>`
+- `live_close_replay_subject_channel`: `Option<String>`
 - `starter_continuation_chain`: `u64`
 - `starter_turn_reservation_open`: `Bool`
 - `starter_turn_reservation_serial`: `u64`
@@ -958,6 +962,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `PeerMessageInputSettled`(corr_id: PeerCorrelationId, sender: PeerId)
 - `PeerMarkedInputSessionEnded`(corr_id: PeerCorrelationId, reason: InputAbandonReason)
 - `ForgoLiveContextBootstrap`(session_id: String, channel_id: String, lease_id: String, reserved_cursor: u64, retained_sessions: Map<String, String>, retained_cursors: Map<String, u64>, retained_digests: Map<String, String>, retained_commits: Map<String, String>, retained_dispositions: Map<String, LiveContextRowDisposition>, retained_append_by_cursor: Map<u64, String>)
+- `DeclareNoAction`(run_id: RunId, reason: NoActionReason)
+- `ResumeDeclaredNoAction`(run_id: RunId, reason: NoActionReason)
+- `BeginLiveCloseReplay`(session_id: String, channel_id: String)
+- `EndLiveCloseReplay`(session_id: String, channel_id: String, outcome: LiveCloseReplayOutcome)
 - `ClassifyOperationStarterContinuation`(operation_id: String)
 - `DeclareOperationStarterJob`(operation_id: String, job_id: String, work: StarterWorkKind)
 - `SettleOperationStarterJob`(operation_id: String, end_kind: StarterJobEndKind, applied_by: StarterJobEndApplier)
@@ -1251,6 +1259,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `CompactionRequestConsumed`(run_id: RunId)
 - `QueuedInputAbandonResolved`(input_id: String, disposition: QueuedInputAbandonDisposition, phase: Option<InputPhase>)
 - `InboundPeerIdClaimResolved`(verdict: InboundPeerIdClaimVerdict)
+- `LiveCloseReplayBegun`(session_id: String, channel_id: String)
+- `LiveCloseReplayEnded`(session_id: String, channel_id: String, outcome: LiveCloseReplayOutcome)
 - `OperationStarterContinuationClassified`(operation_id: String, continues: Bool)
 - `OperationStarterOutstandingClassified`(operation_id: String, outstanding: Bool)
 - `OperationStarterResumeClassified`(operation_id: String, admissible: Bool)
@@ -1567,6 +1577,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `live_delegation_items_are_channel_bound_and_capped`
 - `live_channel_state_requires_registered_session`
 - `live_close_settlement_deferral_is_for_closed_channels`
+- `live_close_replay_running_channel_is_bound_or_revoked`
+- `live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended`
 - `live_delegation_operation_has_exact_join_identity`
 - `live_delegation_worker_binding_is_exact`
 - `live_delegation_existing_member_has_worker_binding`
@@ -1623,6 +1635,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `tool_grant_open_names_are_gated`
 - `tool_grant_not_mounted_are_not_gated`
 - `tool_grant_ungated_servers_are_not_gated`
+- `no_action_reason_stands_only_at_a_round_end`
 - `starter_continuation_chain_is_within_its_bound`
 - `open_starter_turn_reservation_holds_a_place`
 
@@ -12045,6 +12058,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_current`
   - `turn_waiting_for_ops`
   - `barrier_not_satisfied`
+  - `no_action_not_declared`
 - Emits: `TurnCheckCompaction`
 - To: `Running`
 
@@ -12073,6 +12087,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_current`
   - `turn_draining_boundary`
   - `cancel_after_boundary_not_requested`
+  - `no_action_not_declared`
 - Emits: `TurnBoundaryApplied`, `TurnCheckCompaction`
 - To: `Running`
 
@@ -12112,6 +12127,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `run_matches_current`
   - `turn_draining_boundary`
+  - `no_action_not_declared`
 - To: `Running`
 
 ### `ExtractionStart`
@@ -12281,6 +12297,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `standalone_terminal_effect_matches`
   - `standalone_turn_terminal`
   - `standalone_completed_coherent`
+  - `standalone_no_action_only_beside_completed`
   - `standalone_cancelled_coherent`
   - `standalone_failed_specific`
   - `standalone_failed_coherent`
@@ -12295,6 +12312,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_binding`
   - `turn_completed_or_failed`
   - `completed_terminal_is_coherent`
+  - `no_action_only_beside_completed`
   - `failed_terminal_has_specific_cause`
   - `failed_terminal_outcome_matches_cause`
 - To: `Idle`
@@ -12307,6 +12325,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_binding`
   - `turn_completed_or_failed`
   - `completed_terminal_is_coherent`
+  - `no_action_only_beside_completed`
   - `failed_terminal_has_specific_cause`
   - `failed_terminal_outcome_matches_cause`
 - To: `Attached`
@@ -12319,6 +12338,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_binding`
   - `turn_completed_or_failed`
   - `completed_terminal_is_coherent`
+  - `no_action_only_beside_completed`
   - `failed_terminal_has_specific_cause`
   - `failed_terminal_outcome_matches_cause`
 - To: `Retired`
@@ -14513,6 +14533,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -14524,6 +14546,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -14535,6 +14559,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -14546,6 +14572,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -14557,6 +14585,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_waits_in_a_lane`
+  - `superseder_tracked_and_waiting`
   - `live_admission_authorized_supersede_target`
   - `same_input_authority`
 - Emits: `RecordTerminalOutcome`
@@ -21930,6 +21960,161 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `session_id_present`
   - `settlement_is_deferred`
 - Emits: `LiveCloseSettlementResolved`
+- To: `Stopped`
+
+### `BeginLiveCloseReplayIdle`
+- From: `Idle`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Idle`
+
+### `BeginLiveCloseReplayAttached`
+- From: `Attached`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Attached`
+
+### `BeginLiveCloseReplayRunning`
+- From: `Running`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Running`
+
+### `BeginLiveCloseReplayRetired`
+- From: `Retired`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Retired`
+
+### `BeginLiveCloseReplayStopped`
+- From: `Stopped`
+- On: `BeginLiveCloseReplay`(session_id, channel_id)
+- Guards:
+  - `session_id_present`
+  - `channel_id_present`
+  - `channel_is_bound_to_session`
+  - `replay_not_running`
+- Emits: `LiveCloseReplayBegun`
+- To: `Stopped`
+
+### `EndLiveCloseReplayChannelGoneIdle`
+- From: `Idle`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_gone`
+- Emits: `LiveCloseReplayEnded`
+- To: `Idle`
+
+### `EndLiveCloseReplayChannelGoneAttached`
+- From: `Attached`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_gone`
+- Emits: `LiveCloseReplayEnded`
+- To: `Attached`
+
+### `EndLiveCloseReplayChannelGoneRunning`
+- From: `Running`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_gone`
+- Emits: `LiveCloseReplayEnded`
+- To: `Running`
+
+### `EndLiveCloseReplayChannelGoneRetired`
+- From: `Retired`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_gone`
+- Emits: `LiveCloseReplayEnded`
+- To: `Retired`
+
+### `EndLiveCloseReplayChannelGoneStopped`
+- From: `Stopped`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_gone`
+- Emits: `LiveCloseReplayEnded`
+- To: `Stopped`
+
+### `EndLiveCloseReplayChannelStillBoundIdle`
+- From: `Idle`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_still_bound`
+- Emits: `LiveCloseReplayEnded`
+- To: `Idle`
+
+### `EndLiveCloseReplayChannelStillBoundAttached`
+- From: `Attached`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_still_bound`
+- Emits: `LiveCloseReplayEnded`
+- To: `Attached`
+
+### `EndLiveCloseReplayChannelStillBoundRunning`
+- From: `Running`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_still_bound`
+- Emits: `LiveCloseReplayEnded`
+- To: `Running`
+
+### `EndLiveCloseReplayChannelStillBoundRetired`
+- From: `Retired`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_still_bound`
+- Emits: `LiveCloseReplayEnded`
+- To: `Retired`
+
+### `EndLiveCloseReplayChannelStillBoundStopped`
+- From: `Stopped`
+- On: `EndLiveCloseReplay`(session_id, channel_id, outcome)
+- Guards:
+  - `session_id_present`
+  - `replay_is_running`
+  - `channel_is_still_bound`
+- Emits: `LiveCloseReplayEnded`
 - To: `Stopped`
 
 ### `RecordLiveCommandAcceptedIdle`
@@ -32814,6 +32999,22 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `exact_failed_preparation`
   - `reserved_prefix_is_not_yet_crossed`
   - `retained_outbox_is_exact_forgone_complement`
+- To: `Running`
+
+### `DeclareNoActionRecorded`
+- From: `Running`
+- On: `DeclareNoAction`(run_id, reason)
+- Guards:
+  - `run_matches_current`
+  - `turn_waiting_for_ops`
+- To: `Running`
+
+### `ResumeDeclaredNoActionToBoundary`
+- From: `Running`
+- On: `ResumeDeclaredNoAction`(run_id, reason)
+- Guards:
+  - `run_matches_current`
+  - `turn_calling_llm`
 - To: `Running`
 
 ## Coverage

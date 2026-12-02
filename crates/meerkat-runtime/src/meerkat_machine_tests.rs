@@ -18925,6 +18925,7 @@ async fn deduplicated_accept_with_completion_emits_no_new_signal() {
                 admission_requirement: crate::accept::AdmissionRequirement::Any,
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             },
         )
         .await
@@ -18958,6 +18959,7 @@ async fn deduplicated_accept_with_completion_emits_no_new_signal() {
                 admission_requirement: crate::accept::AdmissionRequirement::Any,
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             },
         )
         .await
@@ -23169,6 +23171,7 @@ async fn exact_hard_interrupt_reaches_retiring_draining_run_only() {
             .expect("draining attachment should remain registered");
         MeerkatMachine::stage_dsl_transition_on_authority(
             &entry.dsl_authority,
+            &entry.quiescence,
             mm_dsl::MeerkatMachineInput::Retire {
                 session_id: mm_dsl::SessionId::from_domain(&session_id),
             },
@@ -28494,6 +28497,7 @@ async fn exact_run_boundary_cancel_remains_admitted_after_unregister_drain_begin
             .expect("draining attachment should remain registered");
         MeerkatMachine::stage_dsl_transition_on_authority(
             &entry.dsl_authority,
+            &entry.quiescence,
             mm_dsl::MeerkatMachineInput::Retire {
                 session_id: mm_dsl::SessionId::from_domain(&race.session_id),
             },
@@ -54559,6 +54563,7 @@ async fn modeled_meerkat_accept_with_completion_attached_steer_matches_runtime()
                 admission_requirement: crate::accept::AdmissionRequirement::Any,
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             },
         )
         .await
@@ -54657,6 +54662,7 @@ async fn modeled_meerkat_accept_with_completion_idle_queue_signal_matches_runtim
                 admission_requirement: crate::accept::AdmissionRequirement::Any,
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             },
         )
         .await
@@ -54956,6 +54962,7 @@ async fn modeled_meerkat_accept_with_completion_running_steer_signal_matches_run
                 admission_requirement: crate::accept::AdmissionRequirement::Any,
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             },
         )
         .await
@@ -55815,6 +55822,7 @@ async fn modeled_meerkat_accept_with_completion_running_peer_interrupt_signal_ma
                 admission_requirement: crate::accept::AdmissionRequirement::Any,
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             },
         )
         .await
@@ -56272,6 +56280,7 @@ fn runtime_parity_probe_command(
                 admission_requirement: crate::accept::AdmissionRequirement::Any,
                 member_residency: MemberResidencyExpectation::Unfenced,
                 expected_attachment: None,
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             }
         }
         RuntimeParityProbeInput::AcceptWithoutWake => MeerkatMachineCommand::AcceptWithoutWake {

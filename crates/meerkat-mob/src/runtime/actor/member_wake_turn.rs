@@ -1768,13 +1768,15 @@ impl MobActor {
             return;
         };
         let session_service = Arc::clone(&self.session_service);
-        self.actor_io_tasks
-            .spawn(super::super::member_build_preparer::report_member_built(
+        self.spawn_work(
+            "report_member_built_to_host",
+            super::super::member_build_preparer::report_member_built(
                 Some(preparer),
                 session_service,
                 identity.clone(),
                 session_id,
-            ));
+            ),
+        );
     }
 
     /// Resolve `run`'s attempt Broken for `error` (the recorded reason keeps a
@@ -2025,7 +2027,7 @@ impl MobActor {
         let identity = run.identity.clone();
         let mob_id = self.definition.id.clone();
         // Built in the task, for the reason `roll_back_member_wake` gives.
-        self.actor_io_tasks.spawn(async move {
+        self.spawn_work("member_wake_provision_rollback", async move {
             let member_ref = rollback.member_ref.clone();
             let provision = rollback.pending(&identity, Arc::clone(&provisioner));
             if let Err(retained) = provision.rollback_retaining_custody().await {
@@ -2089,8 +2091,10 @@ impl MobActor {
 /// own result), it releases them here for the session it can name, so they
 /// accept as a session built without the hold does. A session a restore
 /// step was still building when the step ended without its result has no
-/// name here and keeps its listeners held until it ends.
-async fn release_listeners_of(provisioner: &dyn MobProvisioner, member_ref: &MemberRef) {
+/// name here and keeps its listeners held until it ends. The actor's other
+/// rebuilds (an explicit Resume, a registration reload) release through it
+/// where a rollback of theirs does not settle.
+pub(super) async fn release_listeners_of(provisioner: &dyn MobProvisioner, member_ref: &MemberRef) {
     if let Some(comms) = provisioner.comms_runtime(member_ref).await {
         comms.release_held_listeners();
     }

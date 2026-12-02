@@ -2611,3 +2611,107 @@ async fn a_status_read_through_another_manager_that_meets_a_cancel_answers_the_s
     host.release("release");
     assert!(!host.has("queued-started"), "the cancelled job never ran");
 }
+
+/// A running job of the agent's own is cancelled. Its attempt commits the
+/// cancellation in the store and has its delivery still to make when a
+/// status read of the session runs its recovery pass, finds the cancelled
+/// job and applies the end first. The end is the attempt's own write (the
+/// stored job says so: an attempt was claimed and its lease had not run
+/// out), so the job continues the agent that started it, exactly as when
+/// its worker applies the end itself. Which of the two comes first decides
+/// nothing. With `through_another_manager` the read is made through a
+/// second job manager of the session over the same registry, which holds
+/// nothing of the attempt.
+async fn a_pass_applies_a_running_jobs_cancelled_end_first(through_another_manager: bool) {
+    let host = Host::new();
+    let session = SessionId::new();
+    let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let delivery = Held::new();
+    let tools = tools_over(
+        &host,
+        &session,
+        registry.clone(),
+        host.blobs.clone(),
+        Arc::new(HeldDelivery(delivery.clone())),
+    );
+    let other = tools_over(
+        &host,
+        &session,
+        registry.clone(),
+        host.blobs.clone(),
+        Arc::new(NoProjection),
+    );
+    let reader = if through_another_manager {
+        &other
+    } else {
+        &tools
+    };
+
+    let job = background_job(&tools, "call-1", HOLDS_A_SLOT).await;
+    status_once(&tools, &job, " running (").await;
+
+    // The cancel is requested. The job's attempt commits it in the store
+    // and is held at its delivery, before it applies the end.
+    delivery.hold(1);
+    call_as(
+        &tools,
+        "call-2",
+        "shell_job_cancel",
+        json!({ "job_id": job }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(20), delivery.arrived())
+        .await
+        .expect("the job's attempt comes to its delivery");
+    assert_eq!(
+        stored_job(&host, &job).await.terminal_result,
+        Some(meerkat_jobs::JobTerminalResult::Cancelled),
+        "the attempt committed the cancellation"
+    );
+
+    // A status read's pass finds the cancelled job and applies its end,
+    // while the attempt is still held.
+    let answer = call_as(
+        reader,
+        "call-3",
+        "shell_job_status",
+        json!({ "job_id": job }),
+    )
+    .await;
+    assert!(
+        answer
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .contains("cancelled"),
+        "the read answers the cancelled job's status: {answer}"
+    );
+    let operation = ended_operation(&registry, &job).await;
+    delivery.release();
+
+    assert_eq!(
+        ends_on_the_feed(&registry, &operation),
+        1,
+        "the job's end is on the session's feed once"
+    );
+    assert_eq!(
+        registry
+            .classify_operation_starter_continuation(&operation)
+            .expect("classify"),
+        Some(OperationStarterJob {
+            job_id: job.clone(),
+        }),
+        "a running job's committed cancellation continues the agent that started it, whoever applies it"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_running_job_continues_its_starter_when_a_pass_applies_its_end_first() {
+    a_pass_applies_a_running_jobs_cancelled_end_first(false).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_running_job_continues_its_starter_when_another_managers_pass_applies_its_end_first()
+ {
+    a_pass_applies_a_running_jobs_cancelled_end_first(true).await;
+}

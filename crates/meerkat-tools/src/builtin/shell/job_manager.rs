@@ -1214,7 +1214,7 @@ impl JobManager {
                     &*self.ops_registry,
                     &operation_id,
                     &status,
-                    StarterJobEndApplier::RecoveryPass,
+                    stored_end_applier(&job),
                 )
                 .map_err(shell_ops_error)?;
             }
@@ -5033,6 +5033,45 @@ fn over_after_refusal(
         Ok(())
     } else {
         Err(refusal)
+    }
+}
+
+/// Whether a stored cancelled end is the write of the job's own attempt.
+///
+/// The detached job machine ends a job as cancelled in two ways. An attempt
+/// acknowledges a requested cancel, from running or from waiting on an
+/// external party, and only while it is claimed and its lease is not
+/// recorded as run out. Or the request itself ends a job that no attempt
+/// runs: a queued job, which no attempt ever claimed (its count of attempts
+/// is zero), or a job whose worker was lost (loss observed, or a retry
+/// scheduled), whose lease the machine recorded as run out when the loss
+/// was observed. Only a claim clears that record, and a claim leaves the job
+/// running. So these two stored members tell the two ways apart.
+///
+/// Nothing here reads a clock: a cancellation its attempt acknowledged
+/// inside its lease reads as the attempt's own however long after that
+/// lease's time it is read.
+fn cancelled_by_its_attempt(job: &meerkat_jobs::StoredJob) -> bool {
+    job.terminal_result == Some(JobTerminalResult::Cancelled)
+        && job.machine_state.attempt_count > 0
+        && !job.machine_state.lease_expired
+}
+
+/// Who a pass states as the applier of a stored end it applies.
+///
+/// A cancelled end that the job's own attempt wrote is that attempt's
+/// settlement, as every completed and failed end is, and the pass applies
+/// it as the attempt does ([`StarterJobEndApplier::LiveAttempt`] is what the
+/// registry is told for an end the job's own attempt observed). The job
+/// then keeps the agent that started it whichever of the attempt and a pass
+/// applies the end first, and whichever manager of the session the pass
+/// belongs to. Every other end a pass finds is applied as a recovery
+/// pass's.
+fn stored_end_applier(job: &meerkat_jobs::StoredJob) -> StarterJobEndApplier {
+    if cancelled_by_its_attempt(job) {
+        StarterJobEndApplier::LiveAttempt
+    } else {
+        StarterJobEndApplier::RecoveryPass
     }
 }
 
@@ -11309,6 +11348,233 @@ mod durable_tests {
         assert!(
             over_after_refusal(&registry, &unknown, refusal).is_err(),
             "a refusal for an operation that does not read over stands"
+        );
+    }
+
+    /// The store and service of the rows that pin which stored cancelled
+    /// end is its attempt's own write.
+    fn cancel_fact_store(temp: &TempDir) -> (Arc<dyn DetachedJobStore>, DetachedJobService) {
+        let store: Arc<dyn DetachedJobStore> = Arc::new(
+            SqliteDetachedJobStore::open(temp.path().join("cancel-fact.db"))
+                .expect("open detached job store"),
+        );
+        (store.clone(), DetachedJobService::new(store))
+    }
+
+    /// A claim whose lease runs from `claimed_at_ms` to `lease_expires_at_ms`.
+    fn claim_between(worker: &str, claimed_at_ms: u64, lease_expires_at_ms: u64) -> AttemptClaim {
+        AttemptClaim::new(
+            WorkerId::new(worker).expect("worker"),
+            claimed_at_ms,
+            lease_expires_at_ms,
+            RunnerHandleRef::new(format!("handle-of-{worker}")).expect("handle"),
+        )
+    }
+
+    async fn stored_cancelled(
+        store: &Arc<dyn DetachedJobStore>,
+        job_id: &meerkat_jobs::JobId,
+    ) -> StoredJob {
+        let stored = store
+            .get(job_id)
+            .await
+            .expect("read the stored job")
+            .expect("the stored job");
+        assert_eq!(
+            stored.terminal_result,
+            Some(JobTerminalResult::Cancelled),
+            "staging: the job is cancelled"
+        );
+        stored
+    }
+
+    /// A job cancelled while it was queued: no attempt was ever claimed, so
+    /// the end is not an attempt's write, and a pass applies it as a
+    /// recovery pass's.
+    #[tokio::test]
+    async fn a_job_cancelled_while_queued_is_not_cancelled_by_its_attempt() {
+        let temp = TempDir::new().expect("tempdir");
+        let (store, service) = cancel_fact_store(&temp);
+        let job = service
+            .submit(test_job_spec(SessionId::new()))
+            .await
+            .expect("submit")
+            .job_id;
+        service.request_cancel(&job).await.expect("cancel");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert_eq!(stored.machine_state.attempt_count, 0);
+        assert!(!cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::RecoveryPass
+        );
+    }
+
+    /// A job cancelled after its worker's lease ran out and the loss was
+    /// observed: the request ended it, no attempt did.
+    #[tokio::test]
+    async fn a_job_cancelled_after_its_lease_ran_out_is_not_cancelled_by_its_attempt() {
+        let temp = TempDir::new().expect("tempdir");
+        let (store, service) = cancel_fact_store(&temp);
+        let job = service
+            .submit(test_job_spec(SessionId::new()))
+            .await
+            .expect("submit")
+            .job_id;
+        let claimed = service
+            .claim_attempt(&job, claim_between("worker-that-is-lost", 1, 2))
+            .await
+            .expect("claim");
+        service
+            .observe_lease_expired(&job, (&claimed).into(), 3)
+            .await
+            .expect("observe the loss");
+        service.request_cancel(&job).await.expect("cancel");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert_eq!(stored.machine_state.attempt_count, 1);
+        assert!(
+            stored.machine_state.lease_expired,
+            "the machine recorded the lease as run out"
+        );
+        assert!(!cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::RecoveryPass
+        );
+    }
+
+    /// A job cancelled while a retry was scheduled after its worker was
+    /// lost: scheduling the retry does not clear the record that the lease
+    /// ran out, and the request ended the job.
+    #[tokio::test]
+    async fn a_job_cancelled_with_a_retry_scheduled_is_not_cancelled_by_its_attempt() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, store, _config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(store.clone());
+        let job = service
+            .submit(test_monitor_job_spec(&runtime, session_id, "cancel-fact-retry").await)
+            .await
+            .expect("submit")
+            .job_id;
+        let claimed = service
+            .claim_attempt(&job, claim_between("worker-before-the-retry", 1, 2))
+            .await
+            .expect("claim");
+        service
+            .record_checkpoint(
+                &job,
+                (&claimed).into(),
+                meerkat_jobs::CheckpointRef::new("checkpoint:v1").expect("checkpoint"),
+                2,
+            )
+            .await
+            .expect("checkpoint");
+        service
+            .observe_lease_expired(&job, (&claimed).into(), 3)
+            .await
+            .expect("observe the loss");
+        service
+            .schedule_retry(&job, unix_time_ms().saturating_add(60_000))
+            .await
+            .expect("schedule the retry");
+        service.request_cancel(&job).await.expect("cancel");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert_eq!(stored.machine_state.attempt_count, 1);
+        assert!(stored.machine_state.lease_expired);
+        assert!(!cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::RecoveryPass
+        );
+    }
+
+    /// A running job whose attempt acknowledged the requested cancel inside
+    /// its lease: the end is the attempt's own write, and a pass applies it
+    /// as the attempt does.
+    #[tokio::test]
+    async fn a_cancel_its_attempt_acknowledged_is_cancelled_by_its_attempt() {
+        let temp = TempDir::new().expect("tempdir");
+        let (store, service) = cancel_fact_store(&temp);
+        let job = service
+            .submit(test_job_spec(SessionId::new()))
+            .await
+            .expect("submit")
+            .job_id;
+        let now = unix_time_ms();
+        let claimed = service
+            .claim_attempt(
+                &job,
+                claim_between("worker-that-acknowledges", now, now.saturating_add(60_000)),
+            )
+            .await
+            .expect("claim");
+        let requested = service.request_cancel(&job).await.expect("request");
+        assert_eq!(
+            requested.terminal_result, None,
+            "staging: a running job's cancel is only requested"
+        );
+        service
+            .acknowledge_cancel(&job, (&claimed).into(), now)
+            .await
+            .expect("the attempt acknowledges the cancel");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert!(cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::LiveAttempt
+        );
+    }
+
+    /// The same end read long after the lease's time, and after a recovery
+    /// pass of the session's manager has run over the job: it still reads as
+    /// the attempt's own. The fact is the stored members as the machine left
+    /// them; no clock is compared with the lease when it is read.
+    #[tokio::test]
+    async fn a_cancel_its_attempt_acknowledged_reads_the_same_after_the_leases_time() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(store.clone());
+        let job = service
+            .submit(test_job_spec(session_id))
+            .await
+            .expect("submit")
+            .job_id;
+        // A lease that ran from 1 ms to 2 ms of the epoch: its time is long
+        // past whenever this row runs.
+        let claimed = service
+            .claim_attempt(&job, claim_between("worker-of-a-short-lease", 1, 2))
+            .await
+            .expect("claim");
+        service.request_cancel(&job).await.expect("request");
+        service
+            .acknowledge_cancel(&job, (&claimed).into(), 2)
+            .await
+            .expect("the attempt acknowledges the cancel inside its lease");
+        assert!(unix_time_ms() > 2, "staging: the lease's time has passed");
+
+        let stored = stored_cancelled(&store, &job).await;
+        assert!(cancelled_by_its_attempt(&stored));
+
+        let manager = JobManager::new(config).with_durable_job_runtime(runtime);
+        manager
+            .ensure_recovered()
+            .await
+            .expect("the recovery pass runs over the ended job");
+        let stored = stored_cancelled(&store, &job).await;
+        assert!(
+            !stored.machine_state.lease_expired,
+            "a pass records no lease expiry for a job that has ended"
+        );
+        assert!(cancelled_by_its_attempt(&stored));
+        assert_eq!(
+            stored_end_applier(&stored),
+            StarterJobEndApplier::LiveAttempt
         );
     }
 }

@@ -1330,36 +1330,33 @@ fn meerkat_defer_sweep_staged_rollback_arms_follow_every_published_variant() {
 }
 
 /// MeerkatMachine's replay of a live channel's close appends and moves
-/// nothing published. Its two inputs and two effects are declared last in
-/// their lists: `AbandonQueuedInput` and `QueuedInputAbandonResolved`, the
-/// last input and effect 0.9.19 published, keep their indexes (427 and 266),
-/// and the replay's members directly follow the last member that landed
-/// before them (`PeerMarkedInputSessionEnded` and
-/// `InboundPeerIdClaimResolved`, of the peer input outcome), in `Input`,
-/// `InputKind`, `Effect` and `EffectKind` alike. Its fifteen arms are on the
-/// late tail: `RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning`,
-/// the last `TransitionId` variant 0.9.19 published, keeps index 2890, the
-/// defer sweep's five arms follow it, and the replay's arms directly follow
-/// the last arm that landed before them
-/// (`PeerInputEndedSettledMessageStopped`). An input or effect declared
-/// beside its siblings mid-list, or an arm left off the late tail, moves
-/// one of these pins.
+/// nothing published. `AbandonQueuedInput` and `QueuedInputAbandonResolved`,
+/// the last input and effect 0.9.19 published, keep their indexes (427 and
+/// 266), and the replay's two inputs and two effects come after them, next
+/// to each other and in their declared order, in `Input`, `InputKind`,
+/// `Effect` and `EffectKind` alike. Its fifteen arms are on the late tail:
+/// `RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning`, the last
+/// `TransitionId` variant 0.9.19 published, keeps index 2890, the defer
+/// sweep's five arms follow it, and the replay's arms come after those, next
+/// to each other and in their declared order. Which unpublished members sit
+/// before or after the replay's is not pinned here: a member that landed
+/// earlier sits before them and one that lands later is appended after
+/// them. An input or effect declared among the published members, or an arm
+/// left off the late tail, moves one of these pins.
 #[test]
 fn meerkat_live_close_replay_members_follow_every_published_variant() {
     let rendered = render_machine_kernel_module(&meerkat_machine());
     let input = (
         "AbandonQueuedInput",
         427,
-        "PeerMarkedInputSessionEnded",
         ["BeginLiveCloseReplay", "EndLiveCloseReplay"],
     );
     let effect = (
         "QueuedInputAbandonResolved",
         266,
-        "InboundPeerIdClaimResolved",
         ["LiveCloseReplayBegun", "LiveCloseReplayEnded"],
     );
-    for (name, (published_last, published_index, landed_last, appended)) in [
+    for (name, (published_last, published_index, appended)) in [
         ("Input", input),
         ("InputKind", input),
         ("Effect", effect),
@@ -1373,18 +1370,23 @@ fn meerkat_live_close_replay_members_follow_every_published_variant() {
             Some(published_index),
             "`{name}::{published_last}`, the last variant 0.9.19 published, keeps its index"
         );
-        let landed_index = variants
+        let first = variants
             .iter()
-            .position(|variant| variant == landed_last)
-            .expect("the last member that landed before the replay's is a rendered variant");
+            .position(|variant| variant == appended[0])
+            .expect("the replay's first member is a rendered variant");
         assert!(
-            landed_index > published_index,
-            "`{name}::{landed_last}` landed after the last variant 0.9.19 published"
+            first > published_index,
+            "the replay's `{name}` members come after the last variant 0.9.19 published"
         );
         assert_eq!(
-            variants[landed_index + 1..landed_index + 1 + appended.len()].to_vec(),
+            variants
+                .iter()
+                .skip(first)
+                .take(appended.len())
+                .cloned()
+                .collect::<Vec<_>>(),
             appended.map(str::to_owned).to_vec(),
-            "the replay's members directly follow the last `{name}` member that landed before them"
+            "the replay's `{name}` members sit next to each other in their declared order"
         );
     }
 
@@ -1400,16 +1402,6 @@ fn meerkat_live_close_replay_members_follow_every_published_variant() {
         .position(|variant| variant == "DeferInputBehindBacklogEndedByStagedRollbackStopped")
         .expect("the named variant is a rendered TransitionId variant");
     assert_eq!(sweep_last, published_last + 5);
-    // The last arm that landed before the replay's: the peer input
-    // outcome's.
-    let landed_last = variants
-        .iter()
-        .position(|variant| variant == "PeerInputEndedSettledMessageStopped")
-        .expect("the named variant is a rendered TransitionId variant");
-    assert!(
-        landed_last > sweep_last,
-        "the peer input outcome's arms follow the defer sweep's"
-    );
     let arms = [
         "BeginLiveCloseReplayIdle",
         "BeginLiveCloseReplayAttached",
@@ -1428,10 +1420,23 @@ fn meerkat_live_close_replay_members_follow_every_published_variant() {
         "EndLiveCloseReplayChannelStillBoundStopped",
     ]
     .map(str::to_owned);
+    let first = variants
+        .iter()
+        .position(|variant| *variant == arms[0])
+        .expect("the replay's first arm is a rendered TransitionId variant");
+    assert!(
+        first > sweep_last,
+        "the replay's arms come after the defer sweep's, on the late tail"
+    );
     assert_eq!(
-        variants[landed_last + 1..landed_last + 1 + arms.len()].to_vec(),
+        variants
+            .iter()
+            .skip(first)
+            .take(arms.len())
+            .cloned()
+            .collect::<Vec<_>>(),
         arms.to_vec(),
-        "the replay's arms directly follow the arms that landed before them"
+        "the replay's arms sit next to each other in their declared order"
     );
 }
 

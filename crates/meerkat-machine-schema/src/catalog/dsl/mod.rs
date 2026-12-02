@@ -765,6 +765,7 @@ pub fn detached_job_schema_metadata() -> MachineSchemaMetadata {
                 "DetachedJobCapacityWait",
                 &["NotWaiting", "Session", "Mob", "Realm"],
             ),
+            NamedTypeBinding::string_enum("DetachedJobCancelCause", &["OriginSessionArchived"]),
         ],
         vec![],
     )

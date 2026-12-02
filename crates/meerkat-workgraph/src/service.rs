@@ -1349,6 +1349,11 @@ impl WorkGraphService {
         self.goal_confirm(request).await
     }
 
+    /// Close a goal's item through the goal's binding and answer both.
+    ///
+    /// The binding is answered from the close's own write, and nothing is
+    /// read after that write: a close that committed is never answered as
+    /// an error.
     pub async fn goal_request_close(
         &self,
         request: GoalRequestCloseRequest,
@@ -1369,8 +1374,8 @@ impl WorkGraphService {
             )
             .await?;
         let requested_status = WorkStatus::from(request.status);
-        let item = self
-            .close(CloseWorkItemRequest {
+        let (item, bindings) = self
+            .close_answering_bindings(CloseWorkItemRequest {
                 id: item.id.clone(),
                 realm_id: Some(item.realm_id.clone()),
                 namespace: Some(item.namespace.clone()),
@@ -1378,14 +1383,16 @@ impl WorkGraphService {
                 status: requested_status,
             })
             .await?;
-        let attention = self
-            .attention_binding(AttentionBindingRequest {
-                binding_id: attention.binding_id,
-                realm_id: Some(item.realm_id.clone()),
-                namespace: Some(item.namespace.clone()),
-            })
-            .await?
-            .attention;
+        // The close is committed and nothing is read after it, so nothing
+        // here can answer a committed close as a failure. The binding is
+        // answered from the close itself: as the close's write stopped it,
+        // or, where it was ended before and the close did not write it, as
+        // the close listed it before its write. A binding that listing did
+        // not hold is answered as it was read before the close.
+        let attention = bindings
+            .into_iter()
+            .find(|binding| binding.binding_id == attention.binding_id)
+            .unwrap_or(attention);
         Ok(GoalRequestCloseResult { item, attention })
     }
 
@@ -2497,6 +2504,21 @@ impl WorkGraphService {
     }
 
     pub async fn close(&self, request: CloseWorkItemRequest) -> Result<WorkItem, WorkGraphError> {
+        self.close_answering_bindings(request)
+            .await
+            .map(|(closed, _)| closed)
+    }
+
+    /// The body of [`Self::close`]: the closed item and the item's bindings
+    /// as the close leaves them, from the close's own listing and write.
+    /// Each binding that was live is stopped in the store write that closes
+    /// the item and is answered as written; a binding that was ended before
+    /// is not written and is answered as listed. Nothing is read after the
+    /// write.
+    async fn close_answering_bindings(
+        &self,
+        request: CloseWorkItemRequest,
+    ) -> Result<(WorkItem, Vec<WorkAttentionBinding>), WorkGraphError> {
         let now = self.store.get_store_time_utc().await?;
         let item = self
             .get(
@@ -2507,7 +2529,15 @@ impl WorkGraphService {
             .await?;
         let expected_previous_revision = item.revision;
         let (item, event) = WorkGraphMachine::close_item(item, request, now)?;
-        let attention_updates = self.attention_stop_updates_for_item(&item, now).await?;
+        let AttentionAtClose {
+            stop_updates: attention_updates,
+            ended_before: mut bindings,
+        } = self.attention_at_close(&item, now).await?;
+        bindings.extend(
+            attention_updates
+                .iter()
+                .map(|(stopped, _, _)| stopped.clone()),
+        );
         let closed = match self
             .item_write_mark(&item.realm_id, &item.namespace, &item.id, now)
             .await
@@ -2537,14 +2567,15 @@ impl WorkGraphService {
         // Dependent readiness and parent joins are derived from the committed
         // graph by the next atomic claim/readiness observation. Returning from
         // this method never reports failure after the close already committed.
-        Ok(closed)
+        Ok((closed, bindings))
     }
 
-    async fn attention_stop_updates_for_item(
+    /// The bindings of an item at its close, from one listing.
+    async fn attention_at_close(
         &self,
         item: &WorkItem,
         now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>, WorkGraphError> {
+    ) -> Result<AttentionAtClose, WorkGraphError> {
         let bindings = self
             .store
             .list_attention(AttentionListRequest {
@@ -2554,22 +2585,28 @@ impl WorkGraphService {
                 status: None,
             })
             .await?;
-        bindings
+        let (ended_before, live): (Vec<_>, Vec<_>) = bindings
             .into_iter()
             .filter(|binding| binding.work_ref.item_id == item.id)
-            .filter(|binding| {
-                !matches!(
+            .partition(|binding| {
+                matches!(
                     binding.status,
                     WorkAttentionStatus::Stopped | WorkAttentionStatus::Superseded
                 )
-            })
+            });
+        let stop_updates = live
+            .into_iter()
             .map(|binding| {
                 let expected_previous_revision = binding.machine_state.revision;
                 let stopped = WorkAttentionMachine::stop(binding, expected_previous_revision, now)?;
                 let event = attention_updated_event(&stopped, now);
                 Ok((stopped, expected_previous_revision, event))
             })
-            .collect()
+            .collect::<Result<Vec<_>, WorkGraphError>>()?;
+        Ok(AttentionAtClose {
+            stop_updates,
+            ended_before,
+        })
     }
 
     pub async fn link(&self, request: LinkWorkItemsRequest) -> Result<WorkEdge, WorkGraphError> {
@@ -3342,6 +3379,16 @@ impl<'a> NamespaceGraphIndex<'a> {
     }
 }
 
+/// The bindings of an item at its close, from the close's one listing.
+struct AttentionAtClose {
+    /// The stop of each binding that is live, for the close's store write:
+    /// the stopped binding, the revision it replaces and its event.
+    stop_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+    /// The bindings that were ended before the close, which it does not
+    /// write.
+    ended_before: Vec<WorkAttentionBinding>,
+}
+
 fn attention_updated_event(
     binding: &WorkAttentionBinding,
     now: chrono::DateTime<chrono::Utc>,
@@ -4074,7 +4121,7 @@ fn item_admission_request_digest(
 mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use chrono::{DateTime, Duration, Utc};
@@ -4117,6 +4164,11 @@ mod tests {
     struct RefreshConflictStore {
         inner: MemoryWorkGraphStore,
         fail_updated_events: AtomicUsize,
+        /// Armed by a row: once a write of an item with its bindings is
+        /// committed, every read of a binding fails.
+        fail_binding_reads_after_a_close: AtomicBool,
+        close_committed: AtomicBool,
+        binding_reads_after_a_close: AtomicUsize,
     }
 
     impl RefreshConflictStore {
@@ -4124,11 +4176,37 @@ mod tests {
             Self {
                 inner: MemoryWorkGraphStore::new(),
                 fail_updated_events: AtomicUsize::new(0),
+                fail_binding_reads_after_a_close: AtomicBool::new(false),
+                close_committed: AtomicBool::new(false),
+                binding_reads_after_a_close: AtomicUsize::new(0),
             }
         }
 
         fn fail_next_refresh_update(&self) {
             self.fail_updated_events.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn fail_binding_reads_after_a_close(&self) {
+            self.fail_binding_reads_after_a_close
+                .store(true, Ordering::SeqCst);
+        }
+
+        /// The binding reads asked of this store after a committed write of
+        /// an item with its bindings, while it was armed.
+        fn binding_reads_after_a_close(&self) -> usize {
+            self.binding_reads_after_a_close.load(Ordering::SeqCst)
+        }
+
+        /// Counts a binding read and says whether it is one this store
+        /// refuses.
+        fn refuses_binding_read(&self) -> bool {
+            let refused = self.fail_binding_reads_after_a_close.load(Ordering::SeqCst)
+                && self.close_committed.load(Ordering::SeqCst);
+            if refused {
+                self.binding_reads_after_a_close
+                    .fetch_add(1, Ordering::SeqCst);
+            }
+            refused
         }
     }
 
@@ -4224,14 +4302,17 @@ mod tests {
             item_event: WorkGraphEvent,
             attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
         ) -> Result<WorkItem, crate::WorkGraphError> {
-            self.inner
+            let written = self
+                .inner
                 .update_item_and_attention_cas(
                     item,
                     expected_previous_revision,
                     item_event,
                     attention_updates,
                 )
-                .await
+                .await?;
+            self.close_committed.store(true, Ordering::SeqCst);
+            Ok(written)
         }
 
         async fn get_item(
@@ -4297,6 +4378,11 @@ mod tests {
             namespace: &WorkNamespace,
             binding_id: &WorkAttentionBindingId,
         ) -> Result<Option<WorkAttentionBinding>, crate::WorkGraphError> {
+            if self.refuses_binding_read() {
+                return Err(crate::WorkGraphError::Store(
+                    "this store reads no binding after a close".to_string(),
+                ));
+            }
             self.inner
                 .get_attention(realm_id, namespace, binding_id)
                 .await
@@ -4306,6 +4392,11 @@ mod tests {
             &self,
             filter: AttentionListRequest,
         ) -> Result<Vec<WorkAttentionBinding>, crate::WorkGraphError> {
+            if self.refuses_binding_read() {
+                return Err(crate::WorkGraphError::Store(
+                    "this store reads no binding after a close".to_string(),
+                ));
+            }
             self.inner.list_attention(filter).await
         }
 
@@ -5692,6 +5783,140 @@ mod tests {
         assert_eq!(fetched.status, crate::WorkStatus::Completed);
         let ready = service.ready(Default::default()).await.expect("ready");
         assert!(ready.iter().any(|item| item.id == blocked.id));
+    }
+
+    async fn goal_for_a_close(
+        service: &WorkGraphService,
+        session: &str,
+    ) -> crate::types::GoalCreateResult {
+        let session_id = meerkat_core::SessionId::parse(session).expect("valid session id");
+        service
+            .create_goal(crate::types::GoalCreateRequest {
+                failed_child_join_policy: Default::default(),
+                cancelled_child_join_policy: Default::default(),
+                priority: Default::default(),
+                labels: Default::default(),
+                due_at: None,
+                not_before: None,
+                snoozed_until: None,
+                external_refs: Vec::new(),
+                evidence_refs: Vec::new(),
+                status: None,
+                realm_id: None,
+                namespace: None,
+                title: "goal that is closed".to_string(),
+                description: None,
+                target: crate::types::GoalAttentionTarget::Session { session_id },
+                mode: crate::types::WorkAttentionMode::Pursue,
+                completion_policy: crate::types::WorkCompletionPolicy::SelfAttest,
+                delegated_authority: crate::types::AttentionDelegatedAuthority::AddEvidence,
+                projection_policy: crate::types::AttentionProjectionPolicy::default(),
+            })
+            .await
+            .expect("create the goal")
+    }
+
+    /// A goal close answers the goal's binding from its own write. The close
+    /// writes the item and the stop of each live binding of it in one store
+    /// write, and the method reads nothing after that write: a store that
+    /// reads no binding once the write is committed still answers the close,
+    /// with the binding as the write left it.
+    #[tokio::test]
+    async fn a_goal_close_answers_its_binding_from_its_own_write() {
+        let store = Arc::new(RefreshConflictStore::new());
+        let service =
+            WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default());
+        let goal = goal_for_a_close(&service, "019e63c2-0000-7000-8000-0000000003c1").await;
+        assert_eq!(
+            goal.attention.status,
+            crate::types::WorkAttentionStatus::Active
+        );
+
+        store.fail_binding_reads_after_a_close();
+        let closed = service
+            .goal_request_close(crate::types::GoalRequestCloseRequest {
+                binding_id: goal.attention.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: goal.item.revision,
+                status: crate::types::GoalTerminalStatus::Cancelled,
+            })
+            .await
+            .expect("a close that committed is answered, whatever the store reads after it");
+
+        assert_eq!(closed.item.id, goal.item.id);
+        assert_eq!(closed.item.status, crate::WorkStatus::Cancelled);
+        assert_eq!(closed.attention.binding_id, goal.attention.binding_id);
+        assert_eq!(
+            closed.attention.status,
+            crate::types::WorkAttentionStatus::Stopped
+        );
+        assert_eq!(
+            store.binding_reads_after_a_close(),
+            0,
+            "the close reads no binding after its write"
+        );
+        // What it answered is what the store holds.
+        let stored = store
+            .inner
+            .get_attention(
+                "realm",
+                &WorkNamespace::default(),
+                &goal.attention.binding_id,
+            )
+            .await
+            .expect("read the binding")
+            .expect("the binding is stored");
+        assert_eq!(closed.attention, stored);
+        let item = store
+            .inner
+            .get_item("realm", &WorkNamespace::default(), &goal.item.id)
+            .await
+            .expect("read the item")
+            .expect("the item is stored");
+        assert_eq!(item.status, crate::WorkStatus::Cancelled);
+        assert_eq!(item.revision, closed.item.revision);
+    }
+
+    /// A binding that was ended before the close is not written by it. The
+    /// close answers that binding as it stood when the close listed the
+    /// item's bindings, before its write, and still reads nothing after it.
+    #[tokio::test]
+    async fn a_goal_close_answers_a_binding_ended_before_it_as_it_stood() {
+        let store = Arc::new(RefreshConflictStore::new());
+        let service =
+            WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default());
+        let goal = goal_for_a_close(&service, "019e63c2-0000-7000-8000-0000000003c2").await;
+        let now = store.inner.get_store_time_utc().await.expect("store time");
+        let revision = goal.attention.machine_state.revision;
+        let stopped = super::WorkAttentionMachine::stop(goal.attention.clone(), revision, now)
+            .expect("stop the binding");
+        let event = super::attention_updated_event(&stopped, now);
+        let stopped = store
+            .inner
+            .update_attention_cas(stopped, revision, event)
+            .await
+            .expect("store the stopped binding");
+
+        store.fail_binding_reads_after_a_close();
+        let closed = service
+            .goal_request_close(crate::types::GoalRequestCloseRequest {
+                binding_id: goal.attention.binding_id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: goal.item.revision,
+                status: crate::types::GoalTerminalStatus::Cancelled,
+            })
+            .await
+            .expect("a close that committed is answered, whatever the store reads after it");
+
+        assert_eq!(closed.item.status, crate::WorkStatus::Cancelled);
+        assert_eq!(closed.attention, stopped);
+        assert_eq!(
+            store.binding_reads_after_a_close(),
+            0,
+            "the close reads no binding after its write"
+        );
     }
 
     #[tokio::test]

@@ -1570,6 +1570,9 @@ the request carries.
   is a bare number, so a count that was not read is never read as `0`. The
   list is left out of the answer when none of `queued`, `waiting` and
   `running` was read: an absent list is not an empty one.
+- A read that holds a part, or a sender's count, in a state this build does
+  not name is refused whole with an internal error (`-32000`, `data.error`
+  `internal_error`): nothing is answered in its place.
 - `from` is `{"kind": "member", "agent_identity": ...}`,
   `{"kind": "peer", "peer_id": ..., "display_name"?: ...}`,
   `{"kind": "no_peer"}` (a person's message, a flow step, an event or the
@@ -5731,6 +5734,20 @@ The paging rules are Meerkat's (`docs/api/rpc.mdx`, `workgraph/list`).
 | `meta/workgraph/attention/reassign` | `{binding_id, expected_revision, target (as goal/create), namespace?}`; coordinate-mode bindings only | `{previous, attention}` |
 | `meta/workgraph/attention/prune` | `{updated_before?: RFC3339, namespace?}`; deletes terminal (superseded/stopped) binding rows only | `{pruned}` |
 | `meta/workgraph/attention/break_glass_reassign` | console surface only: `{binding_id, expected_revision, target, reason (required, non-empty), namespace?}`; the principal is the authenticated console principal, never a wire param (a caller without one gets `-32030`, and `meta/capabilities` does not list the method to it) | `{previous, attention}` |
+
+A write that committed is never answered as an error for the read made after
+it. `claim`, `release`, `close`, `block`, `evidence/add`, `policy/escalate`,
+`goal/confirm` and `goal/request_close` answer the item as the write left it,
+with its finish-by target read after the write. Where that read fails the
+result is still a success: `item` carries its other members and no
+`finish_by`, and `targets_not_read: {cause: "read_failed_after_write"}` stands
+beside it (beside `item` and `attention` for the two goal methods). The item
+then names no target, and that does not say it has none: read it with
+`meta/workgraph/get`, and do not repeat the write. `cause` is that one word
+whatever made the read fail; a reader takes the member's presence as the fact
+and reads past a `cause` it does not know. `create` and `update` answer the
+target from their own write, an update that names no target with the target
+the item keeps, and never answer this member.
 
 `goal/create`, `attention/*`, and `policy/escalate` reject a non-default
 `namespace` (`-32602`) because upstream turn-overlay resolution reads only the

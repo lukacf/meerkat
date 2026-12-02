@@ -5098,7 +5098,10 @@ pub struct SessionShellJobsEnd {
 /// realm tag or kind is not touched.
 ///
 /// The request is the durable one a `shell_job_cancel` call makes, so it
-/// reaches an attempt whichever process runs it. A job whose worker's lease
+/// reaches an attempt whichever process runs it, and it records its cause on
+/// the job's record (`JobCancelCause::OriginSessionArchived`), which tells
+/// a job ended this way from one a caller cancelled. A job whose cancel was
+/// already requested keeps what that request recorded. A job whose worker's lease
 /// expired is first observed as lost, as a recovery of the session's jobs
 /// observes it, and the request then ends it at once: the session will not
 /// be built again, so no later recovery would. One job's refused request
@@ -5165,7 +5168,10 @@ pub async fn end_session_shell_jobs(
                 );
             }
         }
-        match service.request_cancel(&job.job_id).await {
+        match service
+            .request_cancel_for_archived_origin(&job.job_id)
+            .await
+        {
             Ok(snapshot) => match snapshot.terminal_result {
                 Some(JobTerminalResult::Cancelled) => end.cancelled.push(job.job_id),
                 // The job ended by itself between the listing and the request.
@@ -11015,6 +11021,65 @@ mod durable_tests {
             again,
             SessionShellJobsEnd::default(),
             "a second step finds nothing left to ask"
+        );
+    }
+
+    /// A job ended with its session holds the cause on its own record,
+    /// read back through the SQLite store, and a job its caller cancelled
+    /// holds none: the two are told apart by a typed fact of the record.
+    #[tokio::test]
+    async fn a_job_ended_with_its_session_holds_the_cause_and_a_callers_cancel_holds_none() {
+        let temp = TempDir::new().expect("tempdir");
+        let store: Arc<dyn DetachedJobStore> = Arc::new(
+            SqliteDetachedJobStore::open(temp.path().join("jobs.db"))
+                .expect("open detached job store"),
+        );
+        let service = DetachedJobService::new(store.clone());
+        let session = SessionId::new();
+        let mut job_ids = Vec::new();
+        for name in ["by-caller", "with-session"] {
+            let mut spec = test_job_spec(session.clone());
+            spec.execution_intent_id =
+                ExecutionIntentId::from_string(format!("cause-intent-{name}")).expect("intent");
+            spec.submission_key =
+                JobSubmissionKey::new(format!("cause-submission-{name}")).expect("submission");
+            job_ids.push(service.submit(spec).await.expect("submit").job_id);
+        }
+        let (by_caller, with_session) = (job_ids[0].clone(), job_ids[1].clone());
+
+        let cancelled = service
+            .request_cancel(&by_caller)
+            .await
+            .expect("the caller's cancel");
+        assert_eq!(
+            cancelled.terminal_result,
+            Some(JobTerminalResult::Cancelled)
+        );
+
+        let end = end_session_shell_jobs(store.clone(), "test-realm", &session, None)
+            .await
+            .expect("end the session's jobs");
+        assert_eq!(
+            (
+                end.cancelled.clone(),
+                end.cancel_requested.len(),
+                end.unanswered.len(),
+                end.not_reached.len()
+            ),
+            (vec![with_session.clone()], 0, 0, 0),
+            "the session's one open job is cancelled: {end:?}"
+        );
+
+        let reopened = DetachedJobService::new(store);
+        assert_eq!(
+            reopened.cancel_cause(&with_session).await.expect("read"),
+            Some(meerkat_jobs::JobCancelCause::OriginSessionArchived),
+            "a job ended with its session holds no cause"
+        );
+        assert_eq!(
+            reopened.cancel_cause(&by_caller).await.expect("read"),
+            None,
+            "a caller's cancel was given a cause"
         );
     }
 

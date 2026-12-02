@@ -487,9 +487,11 @@ impl MeerkatMachine {
     /// Wait until no send of an answer owed for an ended peer input of
     /// `session_id` is in flight in work this process owns.
     ///
-    /// The exact cancel of a queued input and a retire send what the
-    /// session owes in work the machine's cleanup runtime owns, and answer
-    /// their callers once the bound of a pass has passed while a claimed
+    /// Every end of a session that sends what the session owes (the exact
+    /// cancel of a queued input, a retire, a stop, an unregister, a destroy
+    /// and the sweep of a retired runtime) sends in work the machine's
+    /// cleanup runtime owns, and answers its caller once the bound of a
+    /// pass has passed while a claimed
     /// answer's send may still be with its transport. A caller that is
     /// about to take the wire to the session's peers away waits here first,
     /// under a bound of its own: a send to a peer on a socket ends at the
@@ -499,8 +501,10 @@ impl MeerkatMachine {
     /// this wait need not end by itself. A mob's retirement waits here
     /// once, for a bound of its own, after it has detached the member's
     /// ingress and before it
-    /// removes it from its peers' trust; a host that retires a runtime
-    /// itself and then closes its comms does the same with its own bound.
+    /// removes it from its peers' trust; a host that retires, stops,
+    /// unregisters or destroys a runtime
+    /// itself and then closes its comms is to wait here the same way, with
+    /// a bound of its own, if those sends are to reach their peers.
     /// It returns at once when nothing is in flight.
     pub async fn wait_owed_peer_end_answer_sends(&self, session_id: &SessionId) {
         loop {

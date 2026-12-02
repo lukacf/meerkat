@@ -549,7 +549,8 @@ const ENDED: &str = "(the end answered without a failure, it returned while the 
 /// registration standing makes a marked message's answer owed and its
 /// cleanup claims it; the transport answers only after more than the bound.
 ///
-/// - The stop answers no later than the bound of its pass.
+/// - The stop answers while the send is in flight: the row gives it a
+///   little more than the bound of a pass, with the transport parked.
 /// - The send is not cut at the bound: it is still counted for the session,
 ///   and once the transport answers, the answer is sent, once.
 #[tokio::test]
@@ -567,7 +568,8 @@ async fn a_stop_does_not_cut_a_claimed_answers_send_at_the_bound_of_its_pass() {
 /// makes a marked message's answer owed and the pass it owns claims it; the
 /// transport answers only after more than the bound.
 ///
-/// - The unregister answers no later than the bound of its pass.
+/// - The unregister answers while the send is in flight: the row gives it
+///   a little more than the bound of a pass, with the transport parked.
 /// - The send is not cut at the bound: it is still counted for the session
 ///   with its registration gone, and once the transport answers, the answer
 ///   is sent, once.
@@ -586,7 +588,8 @@ async fn an_unregister_does_not_cut_a_claimed_answers_send_at_the_bound_of_its_p
 /// marked message's answer owed and the pass it owns claims it; the
 /// transport answers only after more than the bound.
 ///
-/// - The destroy answers no later than the bound of its pass.
+/// - The destroy answers while the send is in flight: the row gives it a
+///   little more than the bound of a pass, with the transport parked.
 /// - The send is not cut at the bound: it is still counted for the session
 ///   with its runtime destroyed, and once the transport answers, the answer
 ///   is sent, once.
@@ -605,7 +608,8 @@ async fn a_destroy_does_not_cut_a_claimed_answers_send_at_the_bound_of_its_pass(
 /// retired runtime makes a marked message's answer owed and the pass it
 /// owns claims it; the transport answers only after more than the bound.
 ///
-/// - The sweep answers no later than the bound of its pass.
+/// - The sweep answers while the send is in flight: the row gives it a
+///   little more than the bound of a pass, with the transport parked.
 /// - The send is not cut at the bound: it is still counted for the session,
 ///   and once the transport answers, the answer is sent, once.
 #[tokio::test]

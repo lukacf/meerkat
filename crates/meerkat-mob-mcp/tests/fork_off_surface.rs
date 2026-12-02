@@ -2041,7 +2041,12 @@ async fn forker_checks_lists_and_retires_only_its_own_children() {
         (&forker.surface, "bystander"),
         (&bystander.surface, "owned-child"),
     ] {
-        for tool in ["mob_check_member", "mob_member_inbox", "mob_retire_member"] {
+        for tool in [
+            "mob_check_member",
+            "mob_member_inbox",
+            "mob_member_load",
+            "mob_retire_member",
+        ] {
             assert!(
                 matches!(
                     call(
@@ -2181,7 +2186,12 @@ async fn a_member_whose_authority_names_no_mob_keeps_its_owner_view_and_its_chil
         (&forker.surface, "bystander"),
         (&bystander.surface, "kept-child"),
     ] {
-        for tool in ["mob_check_member", "mob_member_inbox", "mob_retire_member"] {
+        for tool in [
+            "mob_check_member",
+            "mob_member_inbox",
+            "mob_member_load",
+            "mob_retire_member",
+        ] {
             assert!(
                 matches!(
                     call(
@@ -2264,7 +2274,12 @@ async fn owned_member_tools_type_a_retired_or_missing_target_as_not_found() {
         .expect("retire the child");
     assert_not_seated(&handle, "gone-child").await;
 
-    for tool in ["mob_check_member", "mob_member_inbox", "mob_retire_member"] {
+    for tool in [
+        "mob_check_member",
+        "mob_member_inbox",
+        "mob_member_load",
+        "mob_retire_member",
+    ] {
         for (surface, who) in [
             (&forker.surface, "its spawner"),
             (&bystander.surface, "a non-owner"),

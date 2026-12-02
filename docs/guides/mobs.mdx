@@ -1978,6 +1978,18 @@ own sight with the `mob_member_inbox` tool; see
 [What a member was sent](/reference/builtin-tools#what-a-member-was-sent) for
 its answer.
 
+How loaded a member is can be read without entering the mob's work loop:
+`MobHandle::member_recorded_progress` (the member's work in flight and its
+health class, as the mob recorded them at the member's last status read),
+`MobHandle::member_admission_backlog` (the deliveries parked behind each
+member's admission) and `MobHandle::member_admission_limits` (the bound on
+one member's parked deliveries). They are a host's reads: the host decides
+whom it shows them to. An agent reads the same facts for a member it owns
+or manages
+with the `mob_member_load` tool, which answers a member the host's member
+tool audience hides from it as a member the mob does not hold; see
+[How loaded a member is](/reference/builtin-tools#how-loaded-a-member-is).
+
 Retiring a member also retires every member it spawned with `fork_off`,
 transitively and deepest first: `mob/retire` over JSON-RPC, `meerkat_mob_retire`
 over MCP, the browser runtime's `mob_retire`, and `MobHandle::retire` in

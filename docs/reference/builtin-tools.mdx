@@ -60,6 +60,7 @@ may apply explicit presets of their own.
 | `mob_retire_member` | Mob | Yes | `mob` + mob scope, or ownership of the member | Retire a member and archive its session |
 | `mob_check_member` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read member execution status and output; `standing` says where the member stands in one word (`finished`, `running`, `retiring`, `broken`, `no_run_open`, `run_state_unread`, `unknown`), never idle |
 | `mob_member_inbox` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read what a member was sent that is queued, waiting for a run or taken by one, with each row's sender and clocks and the counts per sender; no row holds content. See [What a member was sent](#what-a-member-was-sent) |
+| `mob_member_load` | Mob | Yes | `mob` + mob scope, or ownership of the member | Read how loaded a member is: its work in flight, the deliveries parked behind its admission and its health class, with the limit that bounds the parked deliveries. See [How loaded a member is](#how-loaded-a-member-is) |
 | `mob_list_members` | Mob | Yes | `mob` + mob scope; without it, only the members the caller owns | List a mob's members; with mob scope and `include_standing: true` the result also carries the mob's `standing` (`busy`, `idle`, `finished`, `closed`, `stopped`, or `unknown` with `causes`). For a mob whose members own or created mobs it is the answer `mob/standing` composes over those mobs, with `composed` holding the mob's own answer, as far as the caller's own view goes: a mob below that the caller does not manage, whose host keeps a member from the caller's member tools, or that is not loaded, is left out as if it were absent. Every `standing` carries `covers`, which says so in the same words whatever was read |
 | `mob_list` | Mob | Yes | `mob` + generated authority | List the managed mobs the caller may manage |
 | `mob_wire` | Mob | Yes | `mob` + mob scope | Wire a member to a local or external peer |
@@ -903,6 +904,8 @@ tool arguments. Without manage scope over the mob, the forker can still:
   was not read;
 - read what any of its descendants was sent with `mob_member_inbox` (see
   [What a member was sent](#what-a-member-was-sent));
+- read how loaded any of its descendants is with `mob_member_load` (see
+  [How loaded a member is](#how-loaded-a-member-is));
 - retire any of its descendants with `mob_retire_member`;
 - list its descendants, and only those, with `mob_list_members`.
 
@@ -915,7 +918,8 @@ its audience hides from the calling member exactly as a member the mob does
 not hold, with manage scope too, and do nothing to it.
 
 From 0.9.15 these tools keep to the audience as well: `mob_check_member`
-and `mob_retire_member` (and the later tool `mob_member_inbox`) answer a
+and `mob_retire_member` (and the later tools `mob_member_inbox` and
+`mob_member_load`) answer a
 member the audience hides in the same way;
 `wire_members`, `unwire_members`, `mob_wire` and
 `mob_unwire` answer so for either member they name, and `council` for a
@@ -936,8 +940,8 @@ roster rows, so its rule can rest on a member's durable labels.
 From 0.9.15: the
 other mob tools of an agent (`mob_spawn_member`, `fork_off`,
 `council`, `conclude_objective`, `mob_check_member`, `mob_retire_member`,
-`mob_list_members`, `mob_wire` and `mob_unwire`, and the later tool
-`mob_member_inbox`) follow the same rule for a
+`mob_list_members`, `mob_wire` and `mob_unwire`, and the later tools
+`mob_member_inbox` and `mob_member_load`) follow the same rule for a
 mob that has an audience: a refusal the mob answers is passed on whole only
 when its type shows that it names nothing but the mob and the members the
 call itself names, and any other is answered as `the mob refused the call.
@@ -1057,6 +1061,60 @@ it, so add it once every host that builds the profile's members runs this
 release. Where a host names the native tools a construction keeps (a host
 that records the tool surface of what it builds), a member whose recorded
 set does not name `mob_member_inbox` is built without it.
+
+### How loaded a member is
+
+`mob_member_load` takes a `mob_id` and a `member_id` and answers how loaded
+that member is: the work it has in flight, the deliveries parked behind its
+admission and its health class, beside the limit that bounds the parked
+deliveries. Its admission is that of `mob_check_member`: manage scope over
+the mob, or ownership of the member. Reading the facts enters no actor
+queue, reads no session and wakes no member.
+
+```json
+{
+  "member_id": "worker-1",
+  "queue": {
+    "in_flight": { "state": "observed", "value": 2 },
+    "parked": { "state": "observed", "value": 0 }
+  },
+  "health": { "state": "observed", "value": "healthy" },
+  "limits": { "admission_lane_capacity": 256 }
+}
+```
+
+| Field | What it holds |
+|-------|---------------|
+| `queue.in_flight` | The member's open run, its pending tool calls and its pending operations: the count `mob_check_member` reports as `progress.in_flight_work` |
+| `queue.parked` | The deliveries waiting behind the member's admission, read as the call is answered |
+| `health` | `healthy`, `degraded`, `wedged` or `unknown` |
+| `limits.admission_lane_capacity` | The most deliveries one member's lane parks; a delivery past it is refused with `mob_member_admission_backlog_full`. It is a constant of the build, the same for every mob and every caller |
+
+Each fact is `{"state": "observed", "value": ...}` or `{"state":
+"not_observed", "cause": "never_observed"}`. An observed `0` is a zero; a
+fact that was not read is never written as one. The mob records a running
+member's work in flight and health class when the member's status is read
+(`mob_check_member`), so both are as fresh as that last read, and read
+`not_observed` for a member whose status was never read. A member that is
+seated and not running needs no such read.
+
+The answer holds this one member's facts and the build's limit, and no
+figure of any other member. The call is refused as `mob_member_inbox`
+refuses its own: a member of the mob the caller neither owns nor manages is
+access denied, a name whose retirement is recorded is `member_retired`, and
+a name no member holds is `member_not_found`. On a mob whose host hides
+members from other members' tools (`MobBuilder::with_member_tool_audience`),
+a member the audience hides from the caller is answered exactly as a member
+the mob does not hold, before anything of it is read.
+
+`mob_member_load` is mounted with the other agent mob tools wherever a
+profile has `tools.mob` on. A profile's `tools.deny` that lists the earlier
+mob tool names does not deny it: add `mob_member_load` to the list to keep a
+member from reading the load of the members it owns. An earlier release does
+not know the name and can refuse to build a member whose deny list holds it,
+so add it once every host that builds the profile's members runs this
+release. Where a host names the native tools a construction keeps, a member
+whose recorded set does not name `mob_member_load` is built without it.
 
 Host/operator surfaces for placement, binding, grants, observation, live
 member sessions, and hard cancellation are control-plane APIs, not agent

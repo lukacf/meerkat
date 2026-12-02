@@ -62,6 +62,7 @@ pub(crate) const TOOL_COUNCIL: &str = "council";
 const TOOL_MOB_RETIRE_MEMBER: &str = "mob_retire_member";
 const TOOL_MOB_CHECK_MEMBER: &str = "mob_check_member";
 const TOOL_MOB_MEMBER_INBOX: &str = "mob_member_inbox";
+const TOOL_MOB_MEMBER_LOAD: &str = "mob_member_load";
 const TOOL_MOB_LIST_MEMBERS: &str = "mob_list_members";
 const TOOL_MOB_LIST: &str = "mob_list";
 const TOOL_MOB_WIRE: &str = "mob_wire";
@@ -744,6 +745,7 @@ impl AgentMobToolSurface {
          - mob_retire_member: Archive a member and its session\n\
          - mob_check_member: Check a member's execution status and output\n\
          - mob_member_inbox: See what a member was sent that is queued, waiting or running, and from whom\n\
+         - mob_member_load: See how loaded a member is: work in flight, deliveries parked, health, and the limit\n\
          - mob_list_members: List all members of a mob\n\
          - mob_list: List all mobs you manage\n\n\
          Use `delegate` for simple one-off helpers. Use explicit mob tools for complex multi-agent workflows."
@@ -3584,6 +3586,44 @@ impl AgentMobToolSurface {
         Self::encode_result(call, json!(result))
     }
 
+    async fn dispatch_mob_member_load(
+        &self,
+        call: ToolCallView<'_>,
+    ) -> Result<meerkat_core::ToolDispatchOutcome, ToolError> {
+        let args: MemberArgs = call
+            .parse_args()
+            .map_err(|e| ToolError::invalid_arguments(call.name, e.to_string()))?;
+
+        let mob_id = MobId::from(args.mob_id);
+        let identity = AgentIdentity::from(args.member_id);
+        // The admission of `mob_member_inbox`: a member the caller owns, or
+        // manage scope over the mob; a member the host hides from the caller
+        // answers as a name the mob does not hold before anything is read.
+        let handle = self
+            .ensure_owned_member_authority(call.name, &mob_id, &identity)
+            .await?;
+        self.state.pause_agent_call().await;
+
+        // Three reads of what the mob already holds: none enters the actor's
+        // queue, reads a session or wakes the member.
+        let progress = handle.member_recorded_progress(&identity).await;
+        // A member with no parked delivery has no entry in the reading,
+        // which is an observed zero.
+        let parked = handle
+            .member_admission_backlog()
+            .parked
+            .get(&identity)
+            .copied()
+            .unwrap_or(0);
+        let result = MemberLoadResult::of(
+            &identity,
+            progress.as_ref(),
+            parked,
+            handle.member_admission_limits(),
+        );
+        Self::encode_result(call, json!(result))
+    }
+
     async fn dispatch_mob_list_members(
         &self,
         call: ToolCallView<'_>,
@@ -4051,6 +4091,7 @@ impl AgentMobToolSurface {
     boxed_agent_dispatch!(dispatch_mob_retire_member_boxed, dispatch_mob_retire_member);
     boxed_agent_dispatch!(dispatch_mob_check_member_boxed, dispatch_mob_check_member);
     boxed_agent_dispatch!(dispatch_mob_member_inbox_boxed, dispatch_mob_member_inbox);
+    boxed_agent_dispatch!(dispatch_mob_member_load_boxed, dispatch_mob_member_load);
     boxed_agent_dispatch!(dispatch_mob_list_members_boxed, dispatch_mob_list_members);
     boxed_agent_dispatch!(dispatch_mob_list_boxed, dispatch_mob_list);
     boxed_agent_dispatch!(dispatch_mob_wire_boxed, dispatch_mob_wire);
@@ -4118,6 +4159,7 @@ impl AgentMobToolSurface {
             TOOL_MOB_RETIRE_MEMBER => self.dispatch_mob_retire_member_boxed(call).await,
             TOOL_MOB_CHECK_MEMBER => self.dispatch_mob_check_member_boxed(call).await,
             TOOL_MOB_MEMBER_INBOX => self.dispatch_mob_member_inbox_boxed(call).await,
+            TOOL_MOB_MEMBER_LOAD => self.dispatch_mob_member_load_boxed(call).await,
             TOOL_MOB_LIST_MEMBERS => self.dispatch_mob_list_members_boxed(call).await,
             TOOL_MOB_LIST => self.dispatch_mob_list_boxed(call).await,
             TOOL_MOB_WIRE => self.dispatch_mob_wire_boxed(call).await,
@@ -4668,6 +4710,26 @@ fn build_tool_defs_with_profile_support(
              To see whether a member has work queued or running before you send it more, or \
              why it has not answered yet. It reads local state, sends nothing to the member \
              and does not wake it.",
+            typed_schema::<MemberArgs>(),
+        ),
+        tool_def(
+            TOOL_MOB_MEMBER_LOAD,
+            "See how loaded a member is: its work in flight, the deliveries parked behind \
+             its admission, its health, and the limit that bounds the parked deliveries.\n\n\
+             Returns, for one member you own or manage: `queue` (`in_flight`: the member's \
+             open run, pending tool calls and pending operations; `parked`: deliveries \
+             waiting behind its admission), `health` (healthy, degraded, wedged or unknown) \
+             and `limits.admission_lane_capacity`, the most deliveries one member's lane \
+             parks; one more is refused. The limit is the same for every mob.\n\n\
+             HOW TO READ A FACT:\n\
+             Each fact is {\"state\": \"observed\", \"value\": ...} or {\"state\": \
+             \"not_observed\", \"cause\": \"never_observed\"}. An observed 0 is a zero; a \
+             fact that was not read is never a zero. `in_flight` and `health` are as of the \
+             member's last status read: call mob_check_member on the member to read them \
+             again. `parked` is read as this call is answered.\n\n\
+             WHEN TO USE:\n\
+             Before you send a member more work, or to see whether a member is backed up or \
+             wedged. It reads local state, sends nothing to the member and does not wake it.",
             typed_schema::<MemberArgs>(),
         ),
         tool_def(
@@ -5271,6 +5333,85 @@ struct ForkOffResult {
     /// completion; says why in typed form.
     #[serde(skip_serializing_if = "Option::is_none")]
     blocked_because: Option<crate::detached_delivery::DetachedDeliveryUnavailable>,
+}
+
+/// `mob_member_load` result: how loaded one member is. It holds this
+/// member's facts and the build's limit, and nothing of any other member.
+#[derive(Serialize)]
+struct MemberLoadResult {
+    member_id: String,
+    queue: MemberLoadQueue,
+    health: meerkat_core::Observed<meerkat_mob::MemberHealthClass, &'static str>,
+    limits: MemberLoadLimits,
+}
+
+#[derive(Serialize)]
+struct MemberLoadQueue {
+    /// The member's open run, its pending tool calls and its pending
+    /// operations, as the mob last recorded them.
+    in_flight: meerkat_core::Observed<u64, &'static str>,
+    /// Deliveries waiting behind the member's admission, read as the call
+    /// is answered.
+    parked: meerkat_core::Observed<usize, &'static str>,
+}
+
+/// The limits in force on the mob's member lanes. The capacity is a
+/// constant of the build (`meerkat_mob::MEMBER_ADMISSION_LANE_CAPACITY`),
+/// the same for every mob and every caller, so it tells a caller nothing
+/// of the mob it asked about.
+#[derive(Serialize)]
+struct MemberLoadLimits {
+    /// The most deliveries one member's lane parks; a delivery past it is
+    /// refused.
+    admission_lane_capacity: usize,
+}
+
+/// Why a fact of a `mob_member_load` answer was not read: the mob holds no
+/// observation of the member's run yet (its status was never read).
+const MEMBER_LOAD_NEVER_OBSERVED: &str = "never_observed";
+
+impl MemberLoadResult {
+    /// The answer for `member`. `progress` is the mob's last record of the
+    /// member's run; without one, the two facts it holds read
+    /// `not_observed` and never a zero or a health class. `parked` is the
+    /// lane's depth as it was read.
+    fn of(
+        member: &AgentIdentity,
+        progress: Option<&meerkat_mob::MemberProgressSnapshot>,
+        parked: usize,
+        limits: meerkat_mob::MemberAdmissionLimits,
+    ) -> Self {
+        use meerkat_core::Observed;
+        let (in_flight, health) = match progress {
+            Some(progress) => (
+                Observed::Observed {
+                    value: progress.in_flight_work,
+                },
+                Observed::Observed {
+                    value: progress.health,
+                },
+            ),
+            None => (
+                Observed::NotObserved {
+                    cause: MEMBER_LOAD_NEVER_OBSERVED,
+                },
+                Observed::NotObserved {
+                    cause: MEMBER_LOAD_NEVER_OBSERVED,
+                },
+            ),
+        };
+        Self {
+            member_id: member.to_string(),
+            queue: MemberLoadQueue {
+                in_flight,
+                parked: Observed::Observed { value: parked },
+            },
+            health,
+            limits: MemberLoadLimits {
+                admission_lane_capacity: limits.lane_capacity,
+            },
+        }
+    }
 }
 
 /// How many of the most recently ended inputs `mob_member_inbox` reads for a
@@ -7055,6 +7196,7 @@ mod tests {
                 "mob_retire_member",
                 "mob_check_member",
                 "mob_member_inbox",
+                "mob_member_load",
                 "mob_list_members",
                 "mob_list",
                 "mob_wire",
@@ -7083,6 +7225,7 @@ mod tests {
                 "mob_retire_member",
                 "mob_check_member",
                 "mob_member_inbox",
+                "mob_member_load",
                 "mob_list_members",
                 "mob_list",
                 "mob_wire",
@@ -7684,6 +7827,10 @@ mod tests {
             ("dispatch_mob_member_inbox", "Self::map_mob_refusal(", 1),
             ("dispatch_mob_member_inbox", "Self::map_mob_error(", 0),
             ("dispatch_mob_member_inbox", ".map_err(", 2),
+            // Its admission answers every refusal; the three reads after it
+            // cannot be refused.
+            ("dispatch_mob_member_load", "Self::map_mob_error(", 0),
+            ("dispatch_mob_member_load", ".map_err(", 1),
             ("dispatch_mob_list_members", "Self::map_mob_refusal(", 2),
             ("dispatch_mob_list_members", "Self::map_mob_error(", 0),
             ("dispatch_mob_list_members", ".map_err(", 4),
@@ -9322,9 +9469,10 @@ mod tests {
     #[test]
     fn test_all_tool_definitions_present() {
         let defs = build_tool_defs();
-        assert_eq!(defs.len(), 14);
+        assert_eq!(defs.len(), 15);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert!(names.contains(&"mob_member_inbox"));
+        assert!(names.contains(&"mob_member_load"));
         assert!(names.contains(&"delegate"));
         assert!(names.contains(&"fork_off"));
         assert!(names.contains(&"council"));
@@ -13187,6 +13335,10 @@ mod tests {
         }
         .replace(name, "<member>")
     }
+
+    /// Rows for `mob_member_load`: who is answered a member's load, and how
+    /// a fact that was not read is written.
+    mod member_load_rows;
 
     /// `council` asks the host's member tool audience about each participant
     /// it names: a member the audience hides from the convener answers

@@ -36709,6 +36709,7 @@ mod tests {
             ("mob_list_members", json!({ "mob_id": mob_id })),
             ("mob_check_member", member.clone()),
             ("mob_member_inbox", member.clone()),
+            ("mob_member_load", member.clone()),
             ("mob_retire_member", member),
             ("mob_wire", edge.clone()),
             ("mob_unwire", edge),

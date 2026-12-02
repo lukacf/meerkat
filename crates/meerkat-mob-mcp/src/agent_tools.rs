@@ -1271,6 +1271,57 @@ impl AgentMobToolSurface {
         ))
     }
 
+    /// Whether this surface's caller may view the mob `handle` serves, for
+    /// a standing it asked for: the question a composed standing asks of
+    /// every mob it would read (the mob that was asked about and the mobs
+    /// below it), before the mob is observed.
+    ///
+    /// The caller may view a mob it could read with its own tools: it
+    /// manages the mob as it runs now (the admission `mob_list` and
+    /// `mob_list_members` apply: [`Self::authority_over`] and MobMachine's
+    /// verdict), and the mob's host hides none of the mob's members from
+    /// the caller's member tools. Nothing is granted here and nothing is
+    /// kept; a refusal of either read answers `false`.
+    ///
+    /// The mob's actor is asked nothing for it. MobMachine's verdict is
+    /// taken from its stateless classification
+    /// ([`meerkat_mob::mob_machine_current_mob_admission`]), which is the
+    /// verdict the mob's own machine gives in every phase, and the rest is
+    /// read from the caller's authority, the mob's creation record and its
+    /// roster. So a mob the caller may not view is never waited on: how
+    /// long its actor takes to answer, or whether it answers at all,
+    /// cannot show in the caller's answer.
+    pub(crate) async fn may_view_for_standing(&self, mob_id: &MobId, handle: &MobHandle) -> bool {
+        let handle = handle.clone().with_command_authority(
+            meerkat_mob::CommandAuthority::principal_for_agent(self.control_principal.clone()),
+        );
+        let can_manage_mob = self
+            .authority_over(mob_id, &handle)
+            .await
+            .can_manage_mob(mob_id.as_str(), handle.incarnation());
+        if !matches!(
+            meerkat_mob::mob_machine_current_mob_admission(can_manage_mob),
+            Ok(meerkat_mob::CurrentMobAdmission::Allowed)
+        ) {
+            return false;
+        }
+        if !handle.has_member_tool_audience() {
+            return true;
+        }
+        let roster = handle.roster().await;
+        let caller = roster
+            .find_by_bridge_session_id(&self.owner_bridge_session_id)
+            .map(|entry| entry.agent_identity.clone());
+        let members: Vec<AgentIdentity> = roster
+            .list()
+            .map(|entry| entry.agent_identity.clone())
+            .collect();
+        handle
+            .members_hidden_from(caller.as_ref(), &members)
+            .await
+            .is_empty()
+    }
+
     /// Answers the handle the spawn was admitted against: the spawn acts
     /// through it and never resolves the mob id again.
     async fn ensure_spawn_member_scope(
@@ -3587,16 +3638,28 @@ impl AgentMobToolSurface {
 
         // The list does not observe the mob: it reads the roster. Only a
         // caller with manage scope that ASKS for it (`include_standing`)
-        // also gets the mob's own standing: the typed observation of the
-        // mob the list was read from, in the words every surface renders.
-        // That costs one command on the mob's actor loop, so it is not done
-        // on every list. A caller without manage scope sees its own members
-        // only and is not told the standing of the whole mob, asked or not.
-        // An actor that refuses the read or does not answer within the
-        // bound reads `unknown` with that cause; nothing of an error's text
-        // is given.
+        // also gets the mob's standing: the typed observation of the mob
+        // the list was read from, in the words every surface renders, and
+        // the answer `mob/standing` gives, composed over the mobs the
+        // mob's members own by the same rule through the same path, over
+        // the mobs below that the caller may view itself; a mob below it
+        // may not view is left out as if it were absent. That costs one
+        // command
+        // on the mob's actor loop (and, for a composed answer, on the loop
+        // of each mob below), so it is not done on every list. A caller
+        // without manage scope sees its own members only and is not told
+        // the standing of the whole mob, asked or not. An actor that
+        // refuses the read or does not answer within the bound reads
+        // `unknown` with that cause; nothing of an error's text is given.
         if manage && include_standing {
-            let standing = crate::MobStandingView::ask(&handle).await;
+            let standing = self
+                .state
+                .mob_standing_for_agent(&mob_id, &handle, self)
+                .await;
+            let standing = ListedMobStanding {
+                standing,
+                covers: MOB_STANDING_COVERS,
+            };
             return Self::encode_result(call, json!({"members": members, "standing": standing}));
         }
         Self::encode_result(call, json!({"members": members}))
@@ -4605,23 +4668,48 @@ fn build_tool_defs_with_profile_support(
         ),
         tool_def(
             TOOL_MOB_LIST_MEMBERS,
-            "List all members of a mob with their status and session info.\n\n\
+            &format!(
+                "List all members of a mob with their status and session info.\n\n\
              Returns each member's id, profile, status (active, retiring, broken, completed \
              or unknown), runtime_mode, \
              and session metadata. More efficient than calling mob_check_member on each member \
              individually when you need a status overview of the whole mob.\n\n\
              The list reads the roster only. To learn where the mob as a whole stands, pass \
              include_standing: true (it needs manage scope over the mob): the result then also \
-             carries `standing`, one word with a sentence: busy, finished (completed or \
+             carries `standing`, one word with a sentence: busy, idle, finished (completed or \
              destroyed), closed (with the reason), stopped, or unknown with `causes`, each \
-             piece of evidence the read did not have (observation_timed_out when the mob did \
-             not answer in time). It never says idle: a quiet mob reads unknown. Asking costs \
-             the mob one step of its own work loop, so ask when you need the answer, not on \
-             every list. Without manage scope the result has no `standing`, asked or not: \
-             you are told about your own members, not about the mob as a whole.\n\n\
+             piece of evidence the read could not read or validate (observation_timed_out \
+             when the mob did not answer in time). It says idle only when nothing is in \
+             flight and every piece of evidence was read and held still; a quiet mob it \
+             could not read completely reads unknown, which is not idle. Idle is the mob's \
+             own work only, at that moment: it may be busy again when you next act. While a \
+             member of the mob owns a mob of its own with members, the mob by itself reads \
+             unknown with the cause owned_mob_members_unread. The host reads the mob \
+             together with the mobs below it that you manage too, and answers for all of \
+             those: idle when they are all quiet and nothing moved while they were read, \
+             busy when one of them is working. Such an answer \
+             carries `composed`, with what the mob said by itself (own_standing, \
+             own_causes), and its counts are still the mob's own. A mob below that you do \
+             not manage, that keeps a member from your member tools, or that is not loaded, \
+             is left out as if it were not there: the \
+             answer says nothing of it, not that it exists and not what it is doing. If a \
+             mob below that was read can be called neither idle nor busy, the answer is \
+             unknown with that cause. Every `standing` carries `covers`, always in the same \
+             words, whatever was read: \"{MOB_STANDING_COVERS}\". You may view a mob that \
+             you manage and whose host keeps none of its members from your member tools. \
+             So idle here is never a statement about a mob below that you may not view or \
+             that is not loaded. If a member of this mob itself is kept from your member \
+             tools, or this host cannot look below the mob for you, nothing below is read \
+             and the answer is never idle: where the mob itself is quiet it is unknown \
+             with that cause. \
+             Asking costs the mob one step of its own work loop, in which it reads its \
+             members, so ask when you need the answer, not on every list. Without manage \
+             scope the result has no `standing`, asked or not: you are told about your own \
+             members, not about the mob as a whole.\n\n\
              Without manage scope over the mob, you see only the members you own: the members \
              you forked and, transitively, the members they forked. A member the mob's host \
-             keeps from your member tools is not listed, with manage scope too.",
+             keeps from your member tools is not listed, with manage scope too."
+            ),
             typed_schema::<ListMembersArgs>(),
         ),
         tool_def(
@@ -6051,6 +6139,24 @@ struct ListMembersArgs {
     include_standing: bool,
 }
 
+/// What the standing an agent's mob tool carries covers, in the words
+/// every such standing carries as its member `covers`. They are the same
+/// in every answer, whatever the standing and whether or not a mob below
+/// was left out of the read: the statement is the tool's contract, never a
+/// sign of what one read met. The tool's description holds the same words.
+pub(crate) const MOB_STANDING_COVERS: &str = "this mob and the mobs below it that you may view \
+     and that are loaded; it says nothing of any other mob below, not even whether one exists";
+
+/// The standing `mob_list_members` carries when it is asked for: the mob's
+/// standing as the surface composed it under the caller's view, and what
+/// that standing covers ([`MOB_STANDING_COVERS`]).
+#[derive(serde::Serialize)]
+struct ListedMobStanding {
+    #[serde(flatten)]
+    standing: crate::MobStandingView,
+    covers: &'static str,
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct SpawnMemberArgs {
     /// Mob identifier (from mob_create response).
@@ -6560,6 +6666,45 @@ mod tests {
         );
     }
 
+    /// Every cause an observation can give for an unknown standing goes out
+    /// under its own word: the wire's word is the word the observation's
+    /// own type gives the cause, and none is dropped or sent as a word this
+    /// version does not name.
+    #[test]
+    fn every_cause_of_an_unknown_standing_has_its_wire_word() {
+        let mut unread = meerkat_mob::MobUnread::default();
+        unread.no_runtime_adapter = true;
+        unread.members_placed = 1;
+        unread.sessions_not_readable = 1;
+        unread.member_inbox_unread = 1;
+        unread.peer_delivery_unconfirmed = 1;
+        unread.unstable = true;
+        unread.member_work_unvalidated = 1;
+        unread.detached_work_lost = true;
+        unread.aborted_task_left_work = 1;
+        unread.session_exit_unread = true;
+        unread.live_channel_unread = 1;
+        unread.remote_turn_intents_unread = true;
+        unread.previous_attachment_cleanup = 1;
+        unread.inputs_owed_to_no_registration = 1;
+        unread.owned_mob_members_unread = 1;
+        unread.member_operation_missing = 1;
+        unread.scan_not_run = true;
+        let causes: Vec<meerkat_mob::MobUnknownCause> = unread.causes().collect();
+        assert_eq!(causes.len(), 17, "{causes:?}");
+        for cause in causes {
+            let wire = crate::wire_mob_unknown_cause(cause);
+            assert!(
+                !matches!(
+                    wire,
+                    meerkat_contracts::WireMobUnknownCause::Unrecognized(_)
+                ),
+                "{cause:?} has no wire word of its own"
+            );
+            assert_eq!(wire.as_str(), cause.as_str(), "{cause:?}");
+        }
+    }
+
     /// The standing read of a hosted mob is bounded. An observation that
     /// does not come back within the bound reads `unknown` with the cause
     /// `observation_timed_out` and no counts, as a typed answer and not an
@@ -6603,7 +6748,8 @@ mod tests {
                 .await
                 .expect("the next read is answered")
         );
-        assert_eq!(answered["standing"], json!("unknown"), "{answered}");
+        // What the actor observed, whichever word it is: its counts are
+        // there, and the bound's cause is not.
         assert!(answered["counts"].is_object(), "{answered}");
         assert!(
             !answered["causes"]
@@ -12175,31 +12321,77 @@ mod tests {
             json!({ "mob_id": mob_id, "include_standing": true }).to_string(),
         )
         .unwrap();
-        let asked_result = surface
-            .dispatch(ToolCallView {
-                id: "members-2",
-                name: "mob_list_members",
-                args: &asked_args,
-            })
-            .await
-            .expect("in-scope operator read should succeed");
-        let listed: serde_json::Value =
-            serde_json::from_str(&asked_result.result.text_content()).unwrap();
-        assert_eq!(listed["members"], json!([]));
-        // Asked with manage scope, the list carries the mob's own standing:
-        // a quiet mob reads unknown, never idle, and names what was not read.
-        assert_eq!(listed["standing"]["standing"], json!("unknown"), "{listed}");
-        let causes = listed["standing"]["causes"]
-            .as_array()
-            .expect("an unknown standing names its causes");
-        assert!(causes.contains(&json!("handoffs_not_tracked")), "{listed}");
+        // Asked with manage scope, the list carries the mob's own standing.
+        // What the create left behind drains on the actor's own loop, so the
+        // word is asked for until it settles, within a bound. A mob with no
+        // member whose evidence is all read stands idle; an unknown on the
+        // way names its cause.
+        let handle = state.handle_for(&mob_id).await.expect("the mob's handle");
+        let guards_before = handle.open_work_guard_labels_for_test();
+        let first = state.mob_idle_observation(&mob_id).await;
+        let guards_after = handle.open_work_guard_labels_for_test();
+        eprintln!("ROW the quiet mob's first observation after its create: {first:?}");
+        eprintln!(
+            "ROW the quiet mob's open work guards around that observation: before \
+             {guards_before:?}, after {guards_after:?}"
+        );
+        let listed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let asked_result = surface
+                    .dispatch(ToolCallView {
+                        id: "members-2",
+                        name: "mob_list_members",
+                        args: &asked_args,
+                    })
+                    .await
+                    .expect("in-scope operator read should succeed");
+                let listed: serde_json::Value =
+                    serde_json::from_str(&asked_result.result.text_content()).unwrap();
+                assert_eq!(listed["members"], json!([]));
+                if listed["standing"]["standing"] == json!("unknown") {
+                    assert!(
+                        listed["standing"]["causes"]
+                            .as_array()
+                            .is_some_and(|causes| !causes.is_empty()),
+                        "an unknown standing names its cause: {listed}"
+                    );
+                }
+                if listed["standing"]["standing"] == json!("idle") {
+                    break listed;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the quiet mob's standing settles within the bound");
+        eprintln!("ROW the quiet mob's standing as the list carries it: {listed}");
+        // The quiet mob stands idle on the wire: no cause, its counts, and
+        // a sentence that says so and says it is a reading of this moment.
+        assert!(listed["standing"].get("causes").is_none(), "{listed}");
         assert!(
             listed["standing"]["sentence"]
                 .as_str()
-                .is_some_and(|sentence| sentence.contains("cannot say that the mob is idle")),
+                .is_some_and(|sentence| sentence.contains("the mob is idle now")),
             "{listed}"
         );
         assert!(listed["standing"]["counts"].is_object(), "{listed}");
+        // The standing says what it covers, in the words the tool's
+        // description holds: the same constant in every answer.
+        assert_eq!(
+            listed["standing"]["covers"],
+            json!(MOB_STANDING_COVERS),
+            "{listed}"
+        );
+        let described = build_tool_defs()
+            .iter()
+            .find(|tool| tool.name == TOOL_MOB_LIST_MEMBERS)
+            .map(|tool| tool.description.clone())
+            .expect("the list tool is defined");
+        assert!(
+            described.contains(MOB_STANDING_COVERS),
+            "the description of mob_list_members does not hold what a standing covers: \
+             {described}"
+        );
     }
 
     #[tokio::test]

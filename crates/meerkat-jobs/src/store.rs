@@ -81,9 +81,17 @@ pub struct StoredJob {
 /// over the same store reaches the same observers. The signal is in-process
 /// only: an entry committed by another process is found by reading the
 /// pending outbox ([`DetachedJobStore::list_pending_outbox`]).
+///
+/// A second channel carries what this process did not commit: the owner of
+/// a shared store's cross-process watch records that another process may
+/// have written the store ([`Self::record_store_change`]), and an observer
+/// that waits on another process's jobs, a capacity limit for one, judges
+/// again ([`Self::subscribe_store_changes`]). It carries no outbox entry
+/// and does not tick the commit channel.
 #[derive(Debug, Clone)]
 pub struct JobOutboxCommitSignal {
     commits: Arc<watch::Sender<u64>>,
+    store_changes: Arc<watch::Sender<u64>>,
 }
 
 impl Default for JobOutboxCommitSignal {
@@ -95,8 +103,10 @@ impl Default for JobOutboxCommitSignal {
 impl JobOutboxCommitSignal {
     pub fn new() -> Self {
         let (commits, _) = watch::channel(0);
+        let (store_changes, _) = watch::channel(0);
         Self {
             commits: Arc::new(commits),
+            store_changes: Arc::new(store_changes),
         }
     }
 
@@ -108,6 +118,21 @@ impl JobOutboxCommitSignal {
     /// Whether `other` is this signal (or a clone of it).
     pub fn shares_signal_with(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.commits, &other.commits)
+    }
+
+    /// Observe changes of the store that another process may have made,
+    /// as the owner of the store's cross-process watch records them.
+    pub fn subscribe_store_changes(&self) -> watch::Receiver<u64> {
+        self.store_changes.subscribe()
+    }
+
+    /// Record that another process may have written the store. Called by
+    /// the owner of a shared store's cross-process watch, when the watch
+    /// says so; nothing is read here and nothing is claimed about what
+    /// changed.
+    pub fn record_store_change(&self) {
+        self.store_changes
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     pub(crate) fn record_commit(&self) {
@@ -134,6 +159,153 @@ pub enum PredicateDeliveryCommitOutcome {
         job: StoredJob,
         receipt: PredicateDeliveryReceipt,
     },
+}
+
+/// The jobs one capacity limit counts, among the jobs of one store.
+///
+/// A limit is not narrowed to the realm id of the job being claimed. A host
+/// binds one job store to one realm, and the members of that realm's mobs
+/// submit their jobs under realm ids of their own in the same store; a count
+/// by realm id would leave them out of the host realm's limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JobCapacityScope {
+    /// Every counted job in the store.
+    Store,
+    /// The counted jobs in the store whose origin member id begins with this
+    /// text. A host that runs mobs passes the part of its own member delivery
+    /// address that names the mob, so the scope is one mob's members. The
+    /// text is a host fact, never an argument of an agent's call.
+    OriginMemberPrefix(String),
+}
+
+/// One limit on the jobs of a scope that run at once.
+///
+/// Non-exhaustive: build it with [`Self::new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct JobCapacityLimit {
+    pub scope: JobCapacityScope,
+    /// The most counted jobs of the scope that may run at once.
+    pub limit: u64,
+}
+
+impl JobCapacityLimit {
+    /// At most `limit` counted jobs of `scope` at once.
+    pub fn new(scope: JobCapacityScope, limit: u64) -> Self {
+        Self { scope, limit }
+    }
+}
+
+/// What a capacity-judged claim counts, and the limits it must stay within.
+///
+/// A job counts while an attempt holds it (claimed, running or waiting on
+/// something external), its runner is one of `counted_runners`, and its
+/// attempt lease has not run out by the store's own clock: a worker that
+/// stopped renewing its lease holds no place, so a process that died gives
+/// its places back when its leases run out. The store reads the time; a
+/// caller names none. The job being claimed is never counted against
+/// itself.
+///
+/// Non-exhaustive: build it with [`Self::new`], or start from [`Default`]
+/// (nothing counted, no limit) and assign.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct JobCapacityRequest {
+    /// Runner names whose jobs count toward every limit.
+    pub counted_runners: Vec<String>,
+    /// The limits, judged in this order; the first without room is answered.
+    pub limits: Vec<JobCapacityLimit>,
+}
+
+impl JobCapacityRequest {
+    /// Count the jobs of `counted_runners` against `limits`, judged in that
+    /// order.
+    pub fn new(counted_runners: Vec<String>, limits: Vec<JobCapacityLimit>) -> Self {
+        Self {
+            counted_runners,
+            limits,
+        }
+    }
+}
+
+/// A store's answer to [`DetachedJobStore::compare_and_swap_within_capacity`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CapacityClaimOutcome {
+    /// Every limit had room and the replacement is committed.
+    Committed(StoredJob),
+    /// A limit had no room. Nothing was written.
+    Held {
+        scope: JobCapacityScope,
+        limit: u64,
+        running: u64,
+        /// The earliest instant at which the attempt lease of a job counted
+        /// against this limit runs out, in Unix milliseconds. Unless one of
+        /// them ends first, the limit has no room before it.
+        next_lease_expiry_ms: Option<u64>,
+    },
+}
+
+/// Whether `job` holds a place under a capacity limit: an attempt holds it.
+pub(crate) const fn phase_holds_capacity(phase: DetachedJobPhase) -> bool {
+    matches!(
+        phase,
+        DetachedJobPhase::Claimed | DetachedJobPhase::Running | DetachedJobPhase::WaitingExternal
+    )
+}
+
+/// The store's own clock for capacity judgements, in Unix milliseconds: the
+/// time base in which workers write their attempt leases.
+pub(crate) fn capacity_clock_unix_ms() -> u64 {
+    meerkat_core::time_compat::SystemTime::now()
+        .duration_since(meerkat_core::time_compat::SystemTime::UNIX_EPOCH)
+        .map_or(0, |since_epoch| {
+            u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// The first limit of `capacity` that `others`, the store's other live jobs,
+/// leave no room under at the instant `now_ms` of the store's clock. `None`
+/// when every limit has room.
+pub(crate) fn first_full_capacity_limit<'a>(
+    capacity: &JobCapacityRequest,
+    now_ms: u64,
+    others: impl Iterator<Item = &'a StoredJob> + Clone,
+) -> Option<CapacityClaimOutcome> {
+    let counted = others.filter(|job| {
+        phase_holds_capacity(job.machine_state.lifecycle_phase)
+            && job
+                .machine_state
+                .lease_expires_at_ms
+                .is_none_or(|lease_expires_at_ms| now_ms <= lease_expires_at_ms)
+            && capacity
+                .counted_runners
+                .iter()
+                .any(|runner| runner == job.spec.runner.name())
+    });
+    for limit in &capacity.limits {
+        let in_scope = counted.clone().filter(|job| match &limit.scope {
+            JobCapacityScope::Store => true,
+            JobCapacityScope::OriginMemberPrefix(prefix) => job
+                .spec
+                .origin_member_id
+                .as_ref()
+                .is_some_and(|member| member.as_str().starts_with(prefix.as_str())),
+        });
+        let running = u64::try_from(in_scope.clone().count()).unwrap_or(u64::MAX);
+        if running >= limit.limit {
+            return Some(CapacityClaimOutcome::Held {
+                scope: limit.scope.clone(),
+                limit: limit.limit,
+                running,
+                next_lease_expiry_ms: in_scope
+                    .filter_map(|job| job.machine_state.lease_expires_at_ms)
+                    .min(),
+            });
+        }
+    }
+    None
 }
 
 #[async_trait]
@@ -167,6 +339,33 @@ pub trait DetachedJobStore: Send + Sync {
         expected_revision: u64,
         replacement: StoredJob,
     ) -> Result<StoredJob, DetachedJobError>;
+
+    /// Whether this store judges capacity limits atomically with a
+    /// replacement ([`Self::compare_and_swap_within_capacity`]). The default
+    /// is no: a caller that needs a limit across sessions then knows, before
+    /// it stores anything, that this store cannot give it one.
+    fn judges_capacity(&self) -> bool {
+        false
+    }
+
+    /// Replace a job as [`Self::compare_and_swap`] does, but only while every
+    /// limit of `capacity` has room among the other jobs of the store. The
+    /// count and the write are one atomic step, also against
+    /// other processes on the same store, so two claims cannot both take the
+    /// last place.
+    ///
+    /// The default fails closed. A store that implements this also answers
+    /// `true` from [`Self::judges_capacity`]; a wrapping store forwards both.
+    async fn compare_and_swap_within_capacity(
+        &self,
+        _expected_revision: u64,
+        _replacement: StoredJob,
+        _capacity: &JobCapacityRequest,
+    ) -> Result<CapacityClaimOutcome, DetachedJobError> {
+        Err(DetachedJobError::Store(
+            "detached-job store does not support capacity-judged claims".into(),
+        ))
+    }
 
     /// Read the immutable result for one exact predicate delivery identity.
     ///
@@ -437,6 +636,37 @@ impl DetachedJobStore for MemoryDetachedJobStore {
             .jobs
             .insert(replacement.job_id.clone(), replacement.clone());
         Ok(replacement)
+    }
+
+    fn judges_capacity(&self) -> bool {
+        true
+    }
+
+    async fn compare_and_swap_within_capacity(
+        &self,
+        expected_revision: u64,
+        mut replacement: StoredJob,
+        capacity: &JobCapacityRequest,
+    ) -> Result<CapacityClaimOutcome, DetachedJobError> {
+        // One write guard spans the count and the write.
+        let mut guard = self.inner.write().await;
+        let current = guard
+            .jobs
+            .get(&replacement.job_id)
+            .ok_or_else(|| DetachedJobError::NotFound(replacement.job_id.clone()))?;
+        validate_job_replacement(current, expected_revision, &replacement)?;
+        let others = guard
+            .jobs
+            .values()
+            .filter(|job| job.job_id != replacement.job_id);
+        if let Some(held) = first_full_capacity_limit(capacity, capacity_clock_unix_ms(), others) {
+            return Ok(held);
+        }
+        replacement.revision = next_revision(expected_revision)?;
+        guard
+            .jobs
+            .insert(replacement.job_id.clone(), replacement.clone());
+        Ok(CapacityClaimOutcome::Committed(replacement))
     }
 
     async fn predicate_delivery_receipt(

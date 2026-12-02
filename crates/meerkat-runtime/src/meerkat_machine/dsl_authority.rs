@@ -266,8 +266,11 @@ enum SupervisorRotationRecoveryKind {
     TerminalReceipt,
 }
 
+/// `quiescence` is the counter that belongs to `authority`: the caller
+/// passes it, this function never makes one.
 fn recover_supervisor_rotation_receipt(
     authority: &mut mm_dsl::MeerkatMachineAuthority,
+    quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
     rotation: &crate::store::SupervisorRotationReceipt,
     kind: SupervisorRotationRecoveryKind,
 ) -> Result<(), mm_dsl::MeerkatMachineTransitionError> {
@@ -344,26 +347,32 @@ fn recover_supervisor_rotation_receipt(
             }
         }
     };
-    mm_dsl::MeerkatMachineMutator::apply(authority, input).map(|_| ())
+    crate::session_quiescence::doors::counted_apply(authority, quiescence, input).map(|_| ())
 }
 
+/// `quiescence` is the counter that belongs to `authority`.
 pub(crate) fn recover_supervisor_rotation_operation(
     authority: &mut mm_dsl::MeerkatMachineAuthority,
+    quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
     rotation: &crate::store::SupervisorRotationReceipt,
 ) -> Result<(), mm_dsl::MeerkatMachineTransitionError> {
     recover_supervisor_rotation_receipt(
         authority,
+        quiescence,
         rotation,
         SupervisorRotationRecoveryKind::CurrentOperation,
     )
 }
 
+/// `quiescence` is the counter that belongs to `authority`.
 pub(crate) fn recover_supervisor_rotation_terminal_receipt(
     authority: &mut mm_dsl::MeerkatMachineAuthority,
+    quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
     rotation: &crate::store::SupervisorRotationReceipt,
 ) -> Result<(), mm_dsl::MeerkatMachineTransitionError> {
     recover_supervisor_rotation_receipt(
         authority,
+        quiescence,
         rotation,
         SupervisorRotationRecoveryKind::TerminalReceipt,
     )
@@ -371,8 +380,15 @@ pub(crate) fn recover_supervisor_rotation_terminal_receipt(
 
 /// Recover supervisor custody independently after the runtime lifecycle row
 /// has converged to the clean cold-start fixed point.
+///
+/// `quiescence` is the counter that belongs to `authority`. It is a
+/// parameter and never made here: every door of this recovery is counted,
+/// so a caller that holds an authority a session entry shares has to pass
+/// that entry's counter. The cold registration, whose authority is not yet
+/// behind any entry, passes a counter of its own.
 pub(crate) fn recover_supervisor_authority_snapshot(
     authority: &mut mm_dsl::MeerkatMachineAuthority,
+    quiescence: &crate::session_quiescence::SessionQuiescenceCounter,
     snapshot: crate::store::SupervisorAuthoritySnapshot,
 ) -> Result<(), mm_dsl::MeerkatMachineTransitionError> {
     let (current, terminal_receipts) = match snapshot {
@@ -403,7 +419,7 @@ pub(crate) fn recover_supervisor_authority_snapshot(
             },
         ),
         crate::store::SupervisorAuthoritySnapshot::RotationOperation(rotation) => {
-            recover_supervisor_rotation_operation(authority, &rotation)?;
+            recover_supervisor_rotation_operation(authority, quiescence, &rotation)?;
             None
         }
         crate::store::SupervisorAuthoritySnapshot::RevokedReceipt(receipt) => Some(
@@ -416,10 +432,10 @@ pub(crate) fn recover_supervisor_authority_snapshot(
         crate::store::SupervisorAuthoritySnapshot::WithRotationHistory { .. } => unreachable!(),
     };
     if let Some(input) = input {
-        mm_dsl::MeerkatMachineMutator::apply(authority, input)?;
+        crate::session_quiescence::doors::counted_apply(authority, quiescence, input)?;
     }
     for rotation in terminal_receipts.into_values() {
-        recover_supervisor_rotation_terminal_receipt(authority, &rotation)?;
+        recover_supervisor_rotation_terminal_receipt(authority, quiescence, &rotation)?;
     }
     Ok(())
 }

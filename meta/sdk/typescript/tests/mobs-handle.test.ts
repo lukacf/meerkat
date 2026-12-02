@@ -2185,3 +2185,247 @@ describe("the mob of an event query", () => {
     ]);
   });
 });
+
+// -- Where a mob of the host stands ---------------------------------------------
+//
+// `meta/mobs/standing` takes `{mob_id}` and answers Meerkat's own standing of
+// the mob: its word, and beside it only what applies.
+
+const MOB_STANDING = "mob_standing";
+const ZERO_COUNTS = { roster_transitions: 0, runs: 0, parked_admission: 0, foreground_owners: 0 };
+const IDLE_ANSWER = { mob_id: "mob-b", standing: "idle", counts: ZERO_COUNTS };
+const standingAnswers = (answer: unknown) => ({ "meta/mobs/standing": { result: answer } });
+
+describe("where a mob of the host stands", () => {
+  it("standing asks the gateway each time and types the answer", async () => {
+    const run = newRun();
+    const rt = newRuntime(run, {
+      features: [HOSTED_MOBS, MOB_STANDING],
+      answers: standingAnswers(IDLE_ANSWER),
+    });
+
+    const stood = await rt.mobs.standing("mob-b");
+    await rt.mobs.standing("mob-b");
+
+    // One capability read, then every call is a request: nothing is remembered.
+    assert.deepEqual(run.transport, [
+      CAPABILITY_READ,
+      { method: "meta/mobs/standing", params: { mob_id: "mob-b" } },
+      { method: "meta/mobs/standing", params: { mob_id: "mob-b" } },
+    ]);
+    assert.deepEqual(stood, {
+      mobId: "mob-b",
+      standing: "idle",
+      isIdle: true,
+      knownStanding: true,
+      reason: null,
+      causes: [],
+      counts: { rosterTransitions: 0, runs: 0, parkedAdmission: 0, foregroundOwners: 0 },
+      composed: null,
+    });
+  });
+
+  it("a standing reads idle for the word idle and no other", () => {
+    const read = sdk.parseMobStanding;
+
+    const busy = read({ mob_id: "mob-b", standing: "busy", counts: { ...ZERO_COUNTS, runs: 2 } });
+    assert.deepEqual([busy.isIdle, busy.standing, busy.counts?.runs], [false, "busy", 2]);
+
+    const unknown = read({
+      mob_id: "mob-b",
+      standing: "unknown",
+      causes: ["owned_mob_members_unread", "a_later_cause"],
+      counts: ZERO_COUNTS,
+    });
+    // Nothing counted in flight is not idle: the word says, and the causes
+    // are kept as they came, one this SDK does not list too.
+    assert.equal(unknown.isIdle, false);
+    assert.deepEqual(unknown.causes, ["owned_mob_members_unread", "a_later_cause"]);
+    assert.equal(sdk.MOB_UNKNOWN_CAUSES.has(unknown.causes[0]), true);
+    assert.equal(sdk.MOB_UNKNOWN_CAUSES.has(unknown.causes[1]), false);
+
+    const finished = read({ mob_id: "mob-b", standing: "finished", reason: "completed" });
+    assert.deepEqual([finished.isIdle, finished.reason, finished.counts], [false, "completed", null]);
+    assert.equal(sdk.MOB_STANDING_REASONS.has("completed"), true);
+
+    // A mob with no actor to ask: its word, and no counts.
+    const dormant = read({ mob_id: "mob-b", standing: "dormant" });
+    assert.deepEqual([dormant.isIdle, dormant.counts, dormant.causes], [false, null, []]);
+
+    // The answer to a caller the gateway does not show every member: the
+    // word, the one cause, no reason and no counts. It is never idle.
+    const withheld = read({
+      mob_id: "mob-b",
+      standing: "unknown",
+      causes: ["members_not_visible"],
+    });
+    assert.deepEqual(withheld, {
+      mobId: "mob-b",
+      standing: "unknown",
+      isIdle: false,
+      knownStanding: true,
+      reason: null,
+      causes: ["members_not_visible"],
+      counts: null,
+      composed: null,
+    });
+    assert.equal(sdk.MOB_UNKNOWN_CAUSES.has("members_not_visible"), true);
+
+    // An answer the host composed over the mobs the mob's members own: the
+    // word, no causes, the mob's own counts, and the mark with what the mob
+    // said by itself. The mark's causes are not causes of the answer.
+    const mark = { own_standing: "unknown", own_causes: ["owned_mob_members_unread"] };
+    const composed = read({
+      mob_id: "mob-b",
+      standing: "idle",
+      counts: ZERO_COUNTS,
+      composed: mark,
+    });
+    assert.deepEqual([composed.isIdle, composed.causes], [true, []]);
+    assert.deepEqual(composed.composed, {
+      ownStanding: "unknown",
+      ownCauses: ["owned_mob_members_unread"],
+    });
+    const working = read({
+      mob_id: "mob-b",
+      standing: "busy",
+      counts: ZERO_COUNTS,
+      composed: mark,
+    });
+    assert.deepEqual([working.isIdle, working.causes], [false, []]);
+    assert.deepEqual(working.composed, composed.composed);
+    // An answer that is the mob's own carries no mark.
+    assert.deepEqual([busy.composed, unknown.composed, dormant.composed], [null, null, null]);
+    // A word newer than this SDK is never idle beside the mark either, and
+    // the mark keeps words this SDK does not list.
+    const newer = read({
+      mob_id: "mob-b",
+      standing: "resting",
+      composed: { own_standing: "dozing", own_causes: ["a_later_cause"] },
+    });
+    assert.deepEqual([newer.isIdle, newer.knownStanding], [false, false]);
+    assert.deepEqual(newer.composed, { ownStanding: "dozing", ownCauses: ["a_later_cause"] });
+    assert.deepEqual(
+      read({ mob_id: "mob-b", standing: "idle", composed: { own_standing: "unknown" } }).composed,
+      { ownStanding: "unknown", ownCauses: [] },
+    );
+
+    // A word newer than this SDK is kept as its text and is never idle.
+    const later = read({ mob_id: "mob-b", standing: "resting", counts: ZERO_COUNTS, later: 1 });
+    assert.deepEqual(
+      [later.standing, later.knownStanding, later.isIdle],
+      ["resting", false, false],
+    );
+
+    for (const word of sdk.MOB_STANDING_TOKENS) {
+      assert.equal(read({ mob_id: "mob-b", standing: word }).isIdle, word === "idle", word);
+    }
+  });
+
+  it("standing takes text, or sends nothing", async () => {
+    const run = newRun();
+    const rt = newRuntime(run, {
+      features: [HOSTED_MOBS, MOB_STANDING],
+      answers: standingAnswers(IDLE_ANSWER),
+    });
+    const mobs = rt.mobs as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+
+    for (const notText of [undefined, null, 7, { id: "mob-b" }]) {
+      await assert.rejects(mobs.standing(notText), TypeError);
+    }
+
+    assert.deepEqual(run.transport, []);
+  });
+
+  for (const [title, features, missing] of [
+    // A gateway that hosts no other mob.
+    ["hosted_mobs", [MOB_ADDRESSING], HOSTED_MOBS],
+    // A gateway that serves the hosting calls and not yet this one.
+    ["mob_standing", [MOB_ADDRESSING, HOSTED_MOBS], MOB_STANDING],
+  ] as const) {
+    it(`without its capability the standing call refuses locally: ${title}`, async () => {
+      const run = newRun();
+      const rt = newRuntime(run, { features, answers: standingAnswers(IDLE_ANSWER) });
+
+      await assert.rejects(rt.mobs.standing("mob-b"), (error: unknown) => {
+        assert.ok(error instanceof CapabilityUnavailableError);
+        assert.deepEqual(error.data, { capability: missing });
+        assert.equal(error.method, "meta/mobs/standing");
+        return true;
+      });
+      assert.deepEqual(run.transport, [CAPABILITY_READ]);
+    });
+  }
+
+  for (const [title, answer] of [
+    ["null", null],
+    ["a word alone", "idle"],
+    ["an empty object", {}],
+    ["no mob", { standing: "idle" }],
+    ["no word", { mob_id: "mob-b" }],
+    ["a word that is no text", { mob_id: "mob-b", standing: 7 }],
+    ["a reason that is no text", { mob_id: "mob-b", standing: "closed", reason: 7 }],
+    ["causes that are no list", { mob_id: "mob-b", standing: "unknown", causes: "unstable" }],
+    ["a cause that is no text", { mob_id: "mob-b", standing: "unknown", causes: ["unstable", 7] }],
+    ["counts that are no object", { mob_id: "mob-b", standing: "idle", counts: "none" }],
+    ["counts without a member", { mob_id: "mob-b", standing: "idle", counts: { runs: 0 } }],
+    [
+      "a count that is text",
+      { mob_id: "mob-b", standing: "idle", counts: { ...ZERO_COUNTS, runs: "0" } },
+    ],
+    [
+      "a count below zero",
+      { mob_id: "mob-b", standing: "idle", counts: { ...ZERO_COUNTS, runs: -1 } },
+    ],
+    [
+      "a count that is no whole number",
+      { mob_id: "mob-b", standing: "idle", counts: { ...ZERO_COUNTS, runs: 0.5 } },
+    ],
+    ["a mark that is no object", { mob_id: "mob-b", standing: "idle", composed: "unknown" }],
+    ["a mark without its word", { mob_id: "mob-b", standing: "idle", composed: {} }],
+    [
+      "a mark whose word is no text",
+      { mob_id: "mob-b", standing: "idle", composed: { own_standing: 7 } },
+    ],
+    [
+      "a mark whose causes are no list",
+      {
+        mob_id: "mob-b",
+        standing: "idle",
+        composed: { own_standing: "unknown", own_causes: "unstable" },
+      },
+    ],
+    [
+      "a mark with a cause that is no text",
+      {
+        mob_id: "mob-b",
+        standing: "idle",
+        composed: { own_standing: "unknown", own_causes: ["unstable", 7] },
+      },
+    ],
+  ] as const) {
+    it(`a standing the SDK cannot read is not the caller's mistake: ${title}`, async () => {
+      const run = newRun();
+      const rt = newRuntime(run, {
+        features: [HOSTED_MOBS, MOB_STANDING],
+        answers: standingAnswers(answer),
+      });
+
+      await assert.rejects(rt.mobs.standing("mob-b"), (error: unknown) => {
+        assert.ok(error instanceof ContractMismatchError, String(error));
+        assert.ok(!(error instanceof TypeError));
+        return true;
+      });
+      assert.deepEqual(
+        run.transport.map((sent) => sent.method),
+        ["meta/capabilities", "meta/mobs/standing"],
+      );
+    });
+  }
+
+  it("the capability predicate reads a result or a list", () => {
+    assert.equal(sdk.MOB_STANDING, MOB_STANDING);
+    assert.equal(sdk.supportsMobStanding([HOSTED_MOBS]), false);
+    assert.equal(sdk.supportsMobStanding([HOSTED_MOBS, MOB_STANDING]), true);
+  });
+});

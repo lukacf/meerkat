@@ -581,8 +581,18 @@ Lifecycle and identity:
 
 - `mob/create`, `mob/list`, `mob/status`, `mob/lifecycle`, `mob/destroy`, `mob/snapshot`,
   `mob/restore_retry` (`mob/list` names quarantined mobs under `quarantined`),
-  `mob/standing` (where a mob stands: `busy`, `finished`, `closed`, `stopped` or
-  `unknown` with `causes`, or why it is not served; never idle; console owner)
+  `mob/standing` (where a mob stands: `busy`, `idle`, `finished`, `closed`, `stopped`
+  or `unknown` with `causes`, or why it is not served; `idle` only when every piece of
+  evidence was read; console owner). For a mob whose members own or created mobs on
+  the same host, the host reads those mobs too (also after the mob was loaded again)
+  and, when it read every one of them and their members
+  account for exactly what the mob did not match, answers `idle` (all quiet, and nothing
+  moved while they were read) or `busy`
+  (one of them working) in place of the mob's own `unknown` with
+  `owned_mob_members_unread` or `idle`; that answer carries `composed` (the mob's own
+  `own_standing` and `own_causes`), still the mob's own `counts`, and no `causes` of its
+  own. Otherwise, and without `composed`, the answer is the mob's own, or `unknown` with
+  `owned_mob_members_unread` where a mob below could not be read (not loaded, for one)
 - `mob/members`, `mob/list_members_matching`, `mob/member_status`
 - `mob/spawn`, `mob/spawn_many`, `mob/spawn_helper`, `mob/fork_helper`
 - `mob/ensure_member`, `mob/reconcile`
@@ -818,7 +828,7 @@ Client methods:
 - `create_mob(*, definition)` → `Mob` — call `await client.create_mob(definition=definition)`
 - `list_mobs()` → `list[dict[str, Any]]`
 - `list_quarantined_mobs()` → `list[dict[str, Any]]` / `mob_restore_retry(mob_id)`; `mob_quarantined(error)` reads the refusal
-- `mob_standing(mob_id)` → `MobStandingResult` (`standing`, and where they apply `reason`, `causes`, `counts`); a word this SDK does not know is kept as sent
+- `mob_standing(mob_id)` → `MobStandingResult` (`standing`, and where they apply `reason`, `causes`, `counts`, and `composed` on an answer the host composed over the mobs the mob's members own); a word this SDK does not know is kept as sent
 - `get_config()` / `set_config(...)` / `patch_config(...)`
 - `mcp_add(session_id, server_config, *, persisted=False)`
 - `mcp_remove(session_id, server_name, *, persisted=False)`
@@ -963,7 +973,7 @@ Client methods:
 - `createMob({ definition })` → `Mob` — call `await client.createMob({ definition })`; neither mob creation nor a mob role `Profile` declares an initial auth binding. Configure host/realm credentials, or select a preconfigured realm binding through supported per-member spawn/helper auth options.
 - `listMobs()` → `MobSummary[]`
 - `listQuarantinedMobs()` → `QuarantinedMobSummary[]` / `mobRestoreRetry(mobId)`; `mobQuarantined(err)` reads the refusal
-- `mobStanding(mobId)` → `MobStandingResult` (`standing`, and where they apply `reason`, `causes`, `counts`); a word this SDK does not know is kept as sent
+- `mobStanding(mobId)` → `MobStandingResult` (`standing`, and where they apply `reason`, `causes`, `counts`, and `composed` on an answer the host composed over the mobs the mob's members own); a word this SDK does not know is kept as sent
 - `getConfig()` / `setConfig(...)` / `patchConfig(...)`
 - `mcpAdd(params)` / `mcpRemove(params)` / `mcpReload(params)`
 - `listSkills()`
@@ -1284,7 +1294,7 @@ objective/durable-fork prerequisites:
 | `mob_retire_member` | Archive a member and its session; manage scope, or the caller owns the member (retiring a fork child also retires its own forks) |
 | `mob_check_member` | Check a member's execution status and output; `standing` says where the member stands in one word (`finished`, `running`, `retiring`, `broken`, `no_run_open`, `run_state_unread`, `unknown`), never idle; manage scope, or the caller owns the member |
 | `mob_member_inbox` | Read what a member was sent that is queued, waiting for a run or taken by one, with each row's sender and clocks and the counts per sender; no row holds content. A caller the host does not entitle to see every member is answered `may_be_incomplete` and is not shown the hand-off history or the ended inputs; manage scope, or the caller owns the member |
-| `mob_list_members` | List members of a mob; without manage scope, only the caller's own descendants. With manage scope and `include_standing: true` the result also carries the mob's own `standing` (`busy`, `finished`, `closed`, `stopped`, `unknown` with `causes`), never idle |
+| `mob_list_members` | List members of a mob; without manage scope, only the caller's own descendants. With manage scope and `include_standing: true` the result also carries the mob's `standing` (`busy`, `idle`, `finished`, `closed`, `stopped`, or `unknown` with `causes`); for a mob whose members own mobs it is the composed answer of `mob/standing`, with `composed`, as far as the caller's own view goes (it manages every mob that would be read and no host hides a member of those mobs from it) and when the host could read them all; the mob's own otherwise |
 | `mob_list` | List all mobs |
 | `mob_wire` | Wire a local mob member to a local or typed external peer |
 | `mob_unwire` | Remove a mob wiring relationship |

@@ -27,6 +27,64 @@ pub fn schema() -> meerkat_machine_schema::MachineSchema {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum DetachedJobCapacityWait {
+    #[default]
+    #[serde(rename = "NotWaiting")]
+    NotWaiting,
+    #[serde(rename = "Session")]
+    Session,
+    #[serde(rename = "Mob")]
+    Mob,
+    #[serde(rename = "Realm")]
+    Realm,
+}
+impl DetachedJobCapacityWait {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotWaiting => "NotWaiting",
+            Self::Session => "Session",
+            Self::Mob => "Mob",
+            Self::Realm => "Realm",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for DetachedJobCapacityWait {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotWaiting" => Ok(Self::NotWaiting),
+            "Session" => Ok(Self::Session),
+            "Mob" => Ok(Self::Mob),
+            "Realm" => Ok(Self::Realm),
+            other => Err(format!("invalid DetachedJobCapacityWait value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for DetachedJobCapacityWait {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for DetachedJobCapacityWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum DetachedJobRestartClass {
     #[default]
     #[serde(rename = "Adoptable")]
@@ -182,6 +240,7 @@ pub struct State {
     pub terminal_kind: Option<DetachedJobTerminalKind>,
     pub terminal_delivery_sequence: u64,
     pub terminal_delivery_applied: bool,
+    pub capacity_wait: DetachedJobCapacityWait,
 }
 impl Default for State {
     fn default() -> Self {
@@ -290,6 +349,10 @@ pub mod inputs {
         pub delivery_id: String,
         pub delivery_sequence: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct HoldForCapacity {
+        pub scope: DetachedJobCapacityWait,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -311,6 +374,7 @@ pub enum Input {
     ClassifyWorkerLoss(inputs::ClassifyWorkerLoss),
     MarkNeedsAttention(inputs::MarkNeedsAttention),
     MarkDeliveryApplied(inputs::MarkDeliveryApplied),
+    HoldForCapacity(inputs::HoldForCapacity),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -332,6 +396,7 @@ impl Input {
             Self::ClassifyWorkerLoss(_) => InputKind::ClassifyWorkerLoss,
             Self::MarkNeedsAttention(_) => InputKind::MarkNeedsAttention,
             Self::MarkDeliveryApplied(_) => InputKind::MarkDeliveryApplied,
+            Self::HoldForCapacity(_) => InputKind::HoldForCapacity,
         }
     }
 }
@@ -354,6 +419,7 @@ pub enum InputKind {
     ClassifyWorkerLoss,
     MarkNeedsAttention,
     MarkDeliveryApplied,
+    HoldForCapacity,
 }
 
 pub mod effects {
@@ -420,6 +486,10 @@ pub mod effects {
         pub delivery_id: String,
         pub delivery_sequence: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct CapacityHoldRecorded {
+        pub scope: DetachedJobCapacityWait,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -438,6 +508,7 @@ pub enum Effect {
     RetryScheduled(effects::RetryScheduled),
     TerminalCommitted(effects::TerminalCommitted),
     DeliveryApplied(effects::DeliveryApplied),
+    CapacityHoldRecorded(effects::CapacityHoldRecorded),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -455,6 +526,7 @@ pub enum EffectKind {
     RetryScheduled,
     TerminalCommitted,
     DeliveryApplied,
+    CapacityHoldRecorded,
 }
 
 #[allow(non_camel_case_types)]
@@ -526,6 +598,7 @@ pub enum TransitionId {
     ObserveCancelledNotificationDeliveryAlreadyApplied,
     ObserveWorkerLostNotificationDeliveryAlreadyApplied,
     ObserveNeedsAttentionNotificationDeliveryAlreadyApplied,
+    HoldQueuedForCapacity,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -622,5 +695,6 @@ pub fn initial_state() -> State {
         terminal_kind: None,
         terminal_delivery_sequence: 0,
         terminal_delivery_applied: false,
+        capacity_wait: DetachedJobCapacityWait::NotWaiting,
     }
 }

@@ -1,4 +1,4 @@
-#![recursion_limit = "2048"]
+#![recursion_limit = "4096"]
 
 //! Meerkat contracts — canonical wire types, surface schemas, and error contracts.
 //!
@@ -649,6 +649,7 @@ pub use wire::{
     WireMobRunUsageAttribution,
     WireMobRuntimeMode,
     WireMobStanding,
+    WireMobStandingComposed,
     WireMobStandingCounts,
     WireMobStandingReason,
     WireMobToolConfig,

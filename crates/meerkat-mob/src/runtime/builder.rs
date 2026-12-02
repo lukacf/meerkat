@@ -396,6 +396,12 @@ impl OrchestratorResumeNotification {
         self.placed_turn_context.is_none()
             && self.runtime_mode == crate::MobRuntimeMode::AutonomousHost
     }
+
+    /// The orchestrator's session the notification is injected into or run
+    /// on.
+    pub(super) fn session_id(&self) -> &meerkat_core::SessionId {
+        &self.bridge_session_id
+    }
 }
 
 /// A resume notification that runs the orchestrator's turn, as the actor's
@@ -8454,6 +8460,13 @@ struct RuntimeWiring {
     /// by the handles ([`MobHandle::boot_set_basis`]) and the actor (the
     /// clean-stop lift plans again).
     boot_set_basis: super::boot_plan::MobBootSetBasisCell,
+    /// The actor's shared work guard (see `work_guard`), made before the
+    /// provisioner and the signal receiver so both count into the one the
+    /// actor reads.
+    work_guards: super::work_guard::WorkGuardCounter,
+    /// The actor's marks for the idle scan, shared by the handles and the
+    /// actor (see `idle_marks`).
+    idle_marks: Arc<super::idle_marks::IdleScanMarks>,
 }
 
 /// Owns the supervisor bridge until actor publication succeeds. Builder
@@ -10001,8 +10014,15 @@ impl MobBuilder {
                 &placed_recovery,
             )?;
             let (command_tx, command_rx) = mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY);
+            // The actor's shared work guard: one counter, handed to the
+            // signal receiver, the provisioner, the handles and the actor.
+            let work_guards = super::work_guard::WorkGuardCounter::new();
             let (composition_binding, composition_signal_dispatcher) =
-                super::composition::binding_for_actor(&runtime_adapter, command_tx.clone());
+                super::composition::binding_for_actor(
+                    &runtime_adapter,
+                    command_tx.clone(),
+                    work_guards.clone(),
+                );
             // One provisioner owns the exact attachment sidecars for the whole
             // recovered runtime. Placed-carrier cleanup, Running reconciliation,
             // and the eventual actor must never materialize through temporary
@@ -10015,7 +10035,8 @@ impl MobBuilder {
                 Arc::clone(&supervisor_bridge),
             )
             .with_binding_persistence(definition.id.clone(), storage.runtime_metadata.clone())
-            .with_composition_signal_dispatcher(composition_signal_dispatcher);
+            .with_composition_signal_dispatcher(composition_signal_dispatcher)
+            .with_work_guards(work_guards.clone());
             let runtime_provisioner = match member_runtime_registration_hook.clone() {
                 Some(hook) => runtime_provisioner.with_member_runtime_registration_hook(hook),
                 None => runtime_provisioner,
@@ -10282,6 +10303,8 @@ impl MobBuilder {
                 member_residency,
                 boot_plan: super::boot_plan::BootPlanOutcome::none(),
                 boot_set_basis: super::boot_plan::MobBootSetBasisCell::default(),
+                work_guards,
+                idle_marks: Arc::default(),
             };
             let per_spawn_external_tools: super::handle::PerSpawnExternalTools = Arc::default();
             let preview_handle = MobHandle {
@@ -10339,6 +10362,9 @@ impl MobBuilder {
                 member_grant_mint: wiring.member_residency.member_grant_mint.clone(),
                 member_tool_audience: wiring.member_residency.member_tool_audience.clone(),
                 member_build_preparer: wiring.member_residency.build_preparer.clone(),
+                // The preview's own tasks count into the actor's guard too.
+                work_guards: wiring.work_guards.clone(),
+                idle_marks: Arc::clone(&wiring.idle_marks),
             };
             // An identity a replayed respawn abandonment ended loses its
             // scoped tool grants, and those of the sessions MobMachine held
@@ -11797,12 +11823,34 @@ impl MobBuilder {
                     continue;
                 };
                 if plan.realizes_without_a_turn() {
-                    realize_planned_orchestrator_resume_notification(
+                    // The notification is injected into the orchestrator's
+                    // inbox before the actor exists. The marks this build
+                    // hands to its actor are already made (the preview
+                    // handle carries them): the session's object is marked
+                    // for the idle scan before and after, as the actor's own
+                    // resume step marks it (see `idle_marks`).
+                    let notified_session = plan.session_id().clone();
+                    super::idle_marks::note_session_inbox_handover(
+                        &tool_handle.idle_marks,
+                        provisioner,
+                        &notified_session,
+                        super::idle_marks::HandoverSite::ResumeNotification,
+                    )
+                    .await;
+                    let realized = realize_planned_orchestrator_resume_notification(
                         plan,
                         session_service.as_ref(),
                         provisioner,
                     )
-                    .await?;
+                    .await;
+                    super::idle_marks::note_session_inbox_handover(
+                        &tool_handle.idle_marks,
+                        provisioner,
+                        &notified_session,
+                        super::idle_marks::HandoverSite::ResumeNotification,
+                    )
+                    .await;
+                    realized?;
                 } else {
                     deferred_orchestrator_resume_notifications.push(plan);
                 }
@@ -11884,8 +11932,15 @@ impl MobBuilder {
             let (phase_watch_tx, _) =
                 tokio::sync::watch::channel(seeded_mob_public_phase(dsl_authority.state()));
             let (command_tx, command_rx) = mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY);
+            // The actor's shared work guard: one counter, handed to the
+            // signal receiver, the provisioner, the handles and the actor.
+            let work_guards = super::work_guard::WorkGuardCounter::new();
             let (composition_binding, composition_signal_dispatcher) =
-                super::composition::binding_for_actor(&runtime_adapter, command_tx.clone());
+                super::composition::binding_for_actor(
+                    &runtime_adapter,
+                    command_tx.clone(),
+                    work_guards.clone(),
+                );
             let provisioner = MultiBackendProvisioner::new(
                 session_service.clone(),
                 runtime_adapter.clone(),
@@ -11894,7 +11949,8 @@ impl MobBuilder {
                 Arc::clone(&supervisor_bridge),
             )
             .with_binding_persistence(definition.id.clone(), runtime_metadata.clone())
-            .with_composition_signal_dispatcher(composition_signal_dispatcher);
+            .with_composition_signal_dispatcher(composition_signal_dispatcher)
+            .with_work_guards(work_guards.clone());
             let provisioner = match member_runtime_registration_hook {
                 Some(hook) => provisioner.with_member_runtime_registration_hook(hook),
                 None => provisioner,
@@ -11930,6 +11986,8 @@ impl MobBuilder {
                 // A created mob has no member to plan.
                 boot_plan: super::boot_plan::BootPlanOutcome::none(),
                 boot_set_basis: super::boot_plan::MobBootSetBasisCell::default(),
+                work_guards,
+                idle_marks: Arc::default(),
             };
             let flow_target_provisioner = Arc::new(std::sync::RwLock::new(None));
             let explicit_resume_operations =
@@ -12088,6 +12146,8 @@ impl MobBuilder {
                 member_residency,
                 boot_plan,
                 boot_set_basis,
+                work_guards,
+                idle_marks,
             } = wiring;
             let handle_session_service = session_service.clone();
             let wiring_public_phase = seeded_mob_public_phase(dsl_authority.state());
@@ -12163,6 +12223,8 @@ impl MobBuilder {
                 member_grant_mint: member_residency.member_grant_mint.clone(),
                 member_tool_audience: member_residency.member_tool_audience.clone(),
                 member_build_preparer: member_residency.build_preparer.clone(),
+                work_guards: work_guards.clone(),
+                idle_marks: Arc::clone(&idle_marks),
             };
             if let Some(hook) = before_activation {
                 hook(handle.read_handle()).await?;
@@ -12307,6 +12369,7 @@ impl MobBuilder {
                 // a boot restore do.
                 handle.read_handle(),
             )?;
+            let actor_task_sets_mob_id = definition.id.clone();
             let mut actor = MobActor {
                 definition,
                 incarnation: handle.live_incarnation(),
@@ -12385,7 +12448,11 @@ impl MobBuilder {
                 edge_locks: Arc::new(super::edge_locks::EdgeLockRegistry::new()),
                 lifecycle_tasks: tokio::task::JoinSet::new(),
                 pending_lifecycle_delivery_error: None,
-                actor_io_tasks: tokio::task::JoinSet::new(),
+                actor_tasks: super::actor_task_sets::ActorTaskSets::new(actor_task_sets_mob_id),
+                work_guards,
+                #[cfg(feature = "runtime-adapter")]
+                idle_scan_state: Default::default(),
+                idle_marks,
                 member_status_observations: BTreeMap::new(),
                 member_status_observation_capacity: Arc::new(tokio::sync::Semaphore::new(
                     super::actor::member_status_lane::MAX_CONCURRENT_MEMBER_STATUS_OBSERVATIONS,
@@ -12661,7 +12728,7 @@ impl MobBuilder {
             // terminal path can abort and join them before command-channel closure.
             if !recovered_obligations.is_empty() {
                 let pump_handle = handle.non_owning();
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_work("recovered_remote_turn_obligation_pumps", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     for identity in recovered_obligations {
@@ -12679,7 +12746,7 @@ impl MobBuilder {
             if !resume_destroy_cleanup {
                 for host_id in recovered_host_revocations {
                     let revoke_handle = handle.non_owning();
-                    actor.actor_io_tasks.spawn(async move {
+                    actor.spawn_work("recovered_host_revocation", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     let mut retry_delay = std::time::Duration::from_millis(25);
@@ -12707,7 +12774,7 @@ impl MobBuilder {
             }
             for identity in recovered_retirements {
                 let retire_handle = handle.non_owning();
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_work("recovered_member_retirement", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     recover_durable_member_retirement(&retire_handle, identity).await;
@@ -12715,7 +12782,7 @@ impl MobBuilder {
             }
             if resume_destroy_cleanup {
                 let destroy_handle = handle.non_owning();
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_work("recovered_destroy_cleanup", async move {
                 #[cfg(test)]
                 let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                 // A destroy admitted before start is driven by its caller
@@ -12759,7 +12826,7 @@ impl MobBuilder {
                 } else {
                     None
                 };
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_work("recovered_placed_lifecycle_intent", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     drive_recovered_placed_lifecycle_intent(
@@ -12783,7 +12850,7 @@ impl MobBuilder {
                         handle.non_owning(),
                         Arc::clone(&operator_instruction_delivery),
                     );
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_service("operator_instruction_delivery_loop", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     delivery_task.await;
@@ -12796,7 +12863,7 @@ impl MobBuilder {
                         handle.non_owning(),
                         completion_reconciler_provisioner,
                     );
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_service("placed_completion_reconciler_loop", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     completion_reconciler_task.await;
@@ -12808,7 +12875,7 @@ impl MobBuilder {
                         kickoff_reconciler_provisioner,
                         kickoff_reconciler_metadata,
                     );
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_service("placed_kickoff_reconciler_loop", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     kickoff_reconciler_task.await;
@@ -12832,8 +12899,11 @@ impl MobBuilder {
                         intent_reconciler_tickets,
                         recovered_remote_intent_runs,
                         remote_turn_event_seed,
+                        // Taken here, before the loop is handed to its task.
+                        actor.work_guards.take("remote_turn_intent_reconciler"),
+                        Arc::clone(&actor.idle_marks),
                     );
-                actor.actor_io_tasks.spawn(async move {
+                actor.spawn_service("remote_turn_intent_reconciler_loop", async move {
                     #[cfg(test)]
                     let _startup_worker_guard = ActorOwnedStartupWorkerGuard::new(actor_runtime_id);
                     reconciler_task.await;
@@ -16625,6 +16695,7 @@ mod tests {
                 &super::super::composition::binding_for_actor(
                     &Some(runtime.clone()),
                     mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY).0,
+                    crate::runtime::work_guard::WorkGuardCounter::new(),
                 )
                 .0,
             )
@@ -16666,6 +16737,7 @@ mod tests {
                 &super::super::composition::binding_for_actor(
                     &Some(runtime.clone()),
                     mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY).0,
+                    crate::runtime::work_guard::WorkGuardCounter::new(),
                 )
                 .0,
             )
@@ -16692,6 +16764,7 @@ mod tests {
                 &super::super::composition::binding_for_actor(
                     &Some(runtime.clone()),
                     mpsc::channel(MOB_COMMAND_CHANNEL_CAPACITY).0,
+                    crate::runtime::work_guard::WorkGuardCounter::new(),
                 )
                 .0,
             )

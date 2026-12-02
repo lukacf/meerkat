@@ -665,6 +665,8 @@ async def test_every_wire_method_leaves_through_the_one_seam(
 # a gateway that serves the mobs of its host.
 MOB_ADDRESSING = "mob_addressing"
 HOSTED_MOBS = "hosted_mobs"
+# The one of a gateway whose hosting calls include a mob's standing.
+MOB_STANDING = "mob_standing"
 # The capability read: the host's own answer, so it names no mob.
 CAPABILITY_READ = ("meta/capabilities", {})
 
@@ -1371,6 +1373,9 @@ def test_the_capability_predicates_read_a_result_or_a_list() -> None:
     assert types_module.supports_hosted_mobs(result) is False
     assert types_module.supports_hosted_mobs([HOSTED_MOBS]) is True
     assert types_module.supports_mob_addressing([]) is False
+    assert types_module.MOB_STANDING == MOB_STANDING
+    assert types_module.supports_mob_standing(result) is False
+    assert types_module.supports_mob_standing([HOSTED_MOBS, MOB_STANDING]) is True
 
 
 # -- The refusal of the hosting calls ------------------------------------------
@@ -1427,6 +1432,13 @@ def test_the_hosting_refusal_is_one_error_with_its_kind() -> None:
         "HOSTED_MOBS",
         "supports_mob_addressing",
         "supports_hosted_mobs",
+        "MOB_STANDING",
+        "MOB_STANDINGS",
+        "MOB_STANDING_REASONS",
+        "MOB_UNKNOWN_CAUSES",
+        "MobStanding",
+        "MobStandingCounts",
+        "supports_mob_standing",
     ):
         assert name in meerkat_meta.__all__, name
         assert getattr(meerkat_meta, name) is not None
@@ -2136,3 +2148,223 @@ async def test_an_event_query_of_the_launchs_handle_that_names_no_mob_reads_no_c
     await runtime.mob_handle().query_events(member_id="worker-1")
 
     assert transport.sent() == [("meta/query_events", {"member_id": "worker-1"})]
+
+
+# -- Where a mob of the host stands ---------------------------------------------
+#
+# ``meta/mobs/standing`` takes ``{"mob_id"}`` and answers Meerkat's own
+# standing of the mob: its word, and beside it only what applies.
+
+ZERO_COUNTS = {"roster_transitions": 0, "runs": 0, "parked_admission": 0, "foreground_owners": 0}
+IDLE_ANSWER = {"mob_id": "mob-b", "standing": "idle", "counts": ZERO_COUNTS}
+
+
+def _standing_answers(answer: Any) -> dict[str, dict[str, Any]]:
+    return {"meta/mobs/standing": {"result": answer}}
+
+
+@pytest.mark.asyncio
+async def test_mobs_standing_asks_the_gateway_each_time_and_types_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _Run()
+    runtime, transport = _runtime_over(
+        monkeypatch, run, (HOSTED_MOBS, MOB_STANDING), _standing_answers(IDLE_ANSWER)
+    )
+
+    stood = await runtime.mobs.standing("mob-b")
+    await runtime.mobs.standing("mob-b")
+
+    # One capability read, then every call is a request: nothing is remembered.
+    assert _params_as_sent(transport) == [
+        ("meta/capabilities", "{}"),
+        ("meta/mobs/standing", '{"mob_id": "mob-b"}'),
+        ("meta/mobs/standing", '{"mob_id": "mob-b"}'),
+    ]
+    assert type(stood) is meerkat_meta.MobStanding
+    assert (stood.mob_id, stood.standing, stood.reason, stood.causes) == ("mob-b", "idle", None, ())
+    assert stood.is_idle is True and stood.known_standing is True
+    assert type(stood.counts) is meerkat_meta.MobStandingCounts
+    assert dataclasses.asdict(stood.counts) == ZERO_COUNTS
+
+
+def test_a_standing_reads_idle_for_the_word_idle_and_no_other() -> None:
+    read = meerkat_meta.MobStanding.from_dict
+
+    busy = read({"mob_id": "mob-b", "standing": "busy", "counts": {**ZERO_COUNTS, "runs": 2}})
+    assert (busy.is_idle, busy.standing) == (False, "busy")
+    assert busy.counts is not None and busy.counts.runs == 2
+
+    unknown = read(
+        {
+            "mob_id": "mob-b",
+            "standing": "unknown",
+            "causes": ["owned_mob_members_unread", "a_later_cause"],
+            "counts": ZERO_COUNTS,
+        }
+    )
+    # Nothing counted in flight is not idle: the word says, and the causes
+    # are kept as they came, one this SDK does not list too.
+    assert unknown.is_idle is False
+    assert unknown.causes == ("owned_mob_members_unread", "a_later_cause")
+    assert unknown.causes[0] in meerkat_meta.MOB_UNKNOWN_CAUSES
+    assert unknown.causes[1] not in meerkat_meta.MOB_UNKNOWN_CAUSES
+
+    finished = read({"mob_id": "mob-b", "standing": "finished", "reason": "completed"})
+    assert (finished.is_idle, finished.reason, finished.counts) == (False, "completed", None)
+    assert finished.reason in meerkat_meta.MOB_STANDING_REASONS
+
+    # A mob with no actor to ask: its word, and no counts.
+    dormant = read({"mob_id": "mob-b", "standing": "dormant"})
+    assert (dormant.is_idle, dormant.counts, dormant.causes) == (False, None, ())
+
+    # The answer to a caller the gateway does not show every member: the
+    # word, the one cause, no reason and no counts. It is never idle.
+    withheld = read({"mob_id": "mob-b", "standing": "unknown", "causes": ["members_not_visible"]})
+    assert (withheld.standing, withheld.known_standing, withheld.is_idle) == ("unknown", True, False)
+    assert (withheld.causes, withheld.reason, withheld.counts) == (("members_not_visible",), None, None)
+    assert "members_not_visible" in meerkat_meta.MOB_UNKNOWN_CAUSES
+
+    # An answer the host composed over the mobs the mob's members own: the
+    # word, no causes, the mob's own counts, and the mark with what the mob
+    # said by itself. The mark's causes are not causes of the answer.
+    mark = {"own_standing": "unknown", "own_causes": ["owned_mob_members_unread"]}
+    composed = read({"mob_id": "mob-b", "standing": "idle", "counts": ZERO_COUNTS, "composed": mark})
+    assert (composed.is_idle, composed.causes) == (True, ())
+    assert type(composed.composed) is meerkat_meta.MobStandingComposed
+    assert composed.composed.own_standing == "unknown"
+    assert composed.composed.own_causes == ("owned_mob_members_unread",)
+    working = read({"mob_id": "mob-b", "standing": "busy", "counts": ZERO_COUNTS, "composed": mark})
+    assert (working.is_idle, working.causes, working.composed) == (False, (), composed.composed)
+    # An answer that is the mob's own carries no mark.
+    assert busy.composed is None and unknown.composed is None and withheld.composed is None
+    # A word newer than this SDK is never idle beside the mark either, and
+    # the mark keeps words this SDK does not list.
+    newer = read(
+        {
+            "mob_id": "mob-b",
+            "standing": "resting",
+            "composed": {"own_standing": "dozing", "own_causes": ["a_later_cause"]},
+        }
+    )
+    assert (newer.is_idle, newer.known_standing) == (False, False)
+    assert newer.composed == meerkat_meta.MobStandingComposed("dozing", ("a_later_cause",))
+    assert read({"mob_id": "mob-b", "standing": "idle", "composed": {"own_standing": "unknown"}}).composed == (
+        meerkat_meta.MobStandingComposed("unknown", ())
+    )
+
+    # A word newer than this SDK is kept as its text and is never idle.
+    later = read({"mob_id": "mob-b", "standing": "resting", "counts": ZERO_COUNTS, "later": 1})
+    assert (later.standing, later.known_standing, later.is_idle) == ("resting", False, False)
+
+    for word in meerkat_meta.MOB_STANDINGS:
+        assert read({"mob_id": "mob-b", "standing": word}).is_idle is (word == "idle"), word
+
+
+@pytest.mark.asyncio
+async def test_standing_takes_text_or_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    run = _Run()
+    runtime, transport = _runtime_over(
+        monkeypatch, run, (HOSTED_MOBS, MOB_STANDING), _standing_answers(IDLE_ANSWER)
+    )
+    mobs: Any = runtime.mobs
+
+    for not_text in (None, 7, b"mob-b", {"id": "mob-b"}):
+        with pytest.raises(TypeError):
+            await mobs.standing(not_text)
+
+    assert transport.sent() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("features", "missing"),
+    [
+        # A gateway that hosts no other mob.
+        ((MOB_ADDRESSING,), HOSTED_MOBS),
+        # A gateway that serves the hosting calls and not yet this one.
+        ((MOB_ADDRESSING, HOSTED_MOBS), MOB_STANDING),
+    ],
+)
+async def test_without_its_capability_the_standing_call_refuses_locally(
+    monkeypatch: pytest.MonkeyPatch, features: tuple[str, ...], missing: str
+) -> None:
+    run = _Run()
+    runtime, transport = _runtime_over(monkeypatch, run, features, _standing_answers(IDLE_ANSWER))
+
+    with pytest.raises(CapabilityUnavailableError) as refused:
+        await runtime.mobs.standing("mob-b")
+
+    assert refused.value.data == {"capability": missing}
+    assert refused.value.method == "meta/mobs/standing"
+    assert transport.sent() == [CAPABILITY_READ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        "idle",
+        {},
+        {"standing": "idle"},
+        {"mob_id": "mob-b"},
+        {"mob_id": "mob-b", "standing": 7},
+        {"mob_id": "mob-b", "standing": "closed", "reason": 7},
+        {"mob_id": "mob-b", "standing": "unknown", "causes": "unstable"},
+        {"mob_id": "mob-b", "standing": "unknown", "causes": ["unstable", 7]},
+        {"mob_id": "mob-b", "standing": "idle", "counts": "none"},
+        {"mob_id": "mob-b", "standing": "idle", "counts": {"runs": 0}},
+        {"mob_id": "mob-b", "standing": "idle", "counts": {**ZERO_COUNTS, "runs": "0"}},
+        {"mob_id": "mob-b", "standing": "idle", "counts": {**ZERO_COUNTS, "runs": True}},
+        {"mob_id": "mob-b", "standing": "idle", "counts": {**ZERO_COUNTS, "runs": -1}},
+        {"mob_id": "mob-b", "standing": "idle", "composed": "unknown"},
+        {"mob_id": "mob-b", "standing": "idle", "composed": {}},
+        {"mob_id": "mob-b", "standing": "idle", "composed": {"own_standing": 7}},
+        {
+            "mob_id": "mob-b",
+            "standing": "idle",
+            "composed": {"own_standing": "unknown", "own_causes": "unstable"},
+        },
+        {
+            "mob_id": "mob-b",
+            "standing": "idle",
+            "composed": {"own_standing": "unknown", "own_causes": ["unstable", 7]},
+        },
+    ],
+)
+async def test_a_standing_the_sdk_cannot_read_is_not_the_callers_mistake(
+    monkeypatch: pytest.MonkeyPatch, answer: Any
+) -> None:
+    run = _Run()
+    runtime, transport = _runtime_over(
+        monkeypatch, run, (HOSTED_MOBS, MOB_STANDING), _standing_answers(answer)
+    )
+
+    with pytest.raises(ContractMismatchError) as raised:
+        await runtime.mobs.standing("mob-b")
+
+    assert not isinstance(raised.value, (TypeError, ValueError))
+    assert [method for method, _ in transport.sent()] == ["meta/capabilities", "meta/mobs/standing"]
+
+
+@pytest.mark.asyncio
+async def test_the_standing_of_a_mob_the_host_does_not_have_is_a_plain_rpc_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    refusal = {
+        "code": -32602,
+        "message": "mob_id 'mob-z' does not name a mob this gateway serves",
+        "data": {"kind": "foreign_mob_target", "requested_mob_id": "mob-z"},
+    }
+    run = _Run()
+    runtime, _ = _runtime_over(
+        monkeypatch, run, (HOSTED_MOBS, MOB_STANDING), {"meta/mobs/standing": {"error": refusal}}
+    )
+
+    with pytest.raises(RpcError) as raised:
+        await runtime.mobs.standing("mob-z")
+
+    assert type(raised.value) is RpcError
+    assert raised.value.code == -32602
+    assert raised.value.data == refusal["data"]

@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -13,7 +13,7 @@ use meerkat_workgraph::{
     AttentionListRequest, MemoryWorkGraphStore, WorkAttentionBinding, WorkAttentionBindingId,
     WorkEdge, WorkGraphError, WorkGraphEvent, WorkGraphEventFilter, WorkGraphNamespaceRead,
     WorkGraphStore, WorkGraphStoreKind, WorkItem, WorkItemFilter, WorkItemId, WorkItemRef,
-    WorkItemTargets, WorkNamespace,
+    WorkItemTargets, WorkItemTargetsUpdate, WorkNamespace,
 };
 
 /// A store that implements what the trait requires and nothing more: the
@@ -132,10 +132,17 @@ pub type WriteBetween = Pin<Box<dyn Future<Output = ()> + Send>>;
 ///
 /// A view that the store answers from one read never asks that second read,
 /// so nothing can land between its item and its targets.
+///
+/// It also forwards the two writes of an item's update (the released one
+/// and the one that applies targets in the same write), and it can be told
+/// to fail the read of targets alone: a write that answers from itself is
+/// then answered, and one that reads the targets after its commit is not.
 pub struct HeldSecondRead {
     inner: Arc<dyn WorkGraphStore>,
     between: tokio::sync::Mutex<Option<WriteBetween>>,
+    before_update: tokio::sync::Mutex<Option<WriteBetween>>,
     second_reads: AtomicUsize,
+    second_reads_fail: AtomicBool,
 }
 
 impl HeldSecondRead {
@@ -143,13 +150,34 @@ impl HeldSecondRead {
         Arc::new(Self {
             inner,
             between: tokio::sync::Mutex::new(None),
+            before_update: tokio::sync::Mutex::new(None),
             second_reads: AtomicUsize::new(0),
+            second_reads_fail: AtomicBool::new(false),
         })
     }
 
     /// The write that lands when the next read of targets alone is asked.
     pub async fn land_between(&self, write: WriteBetween) {
         *self.between.lock().await = Some(write);
+    }
+
+    /// The write that lands when the next update of an item is asked of the
+    /// store, before that update reaches it: after the service read the item
+    /// and before its own write.
+    pub async fn land_before_update(&self, write: WriteBetween) {
+        *self.before_update.lock().await = Some(write);
+    }
+
+    async fn landed_before_update(&self) {
+        let write = self.before_update.lock().await.take();
+        if let Some(write) = write {
+            write.await;
+        }
+    }
+
+    /// From now on a read of targets alone is counted and then fails.
+    pub fn fail_second_reads(&self) {
+        self.second_reads_fail.store(true, Ordering::SeqCst);
     }
 
     /// How many reads of targets alone were asked.
@@ -182,6 +210,7 @@ impl WorkGraphStore for HeldSecondRead {
         expected_previous_revision: u64,
         event: WorkGraphEvent,
     ) -> Result<WorkItem, WorkGraphError> {
+        self.landed_before_update().await;
         self.inner
             .update_item_cas(item, expected_previous_revision, event)
             .await
@@ -300,7 +329,25 @@ impl WorkGraphStore for HeldSecondRead {
         if let Some(write) = between {
             write.await;
         }
+        if self.second_reads_fail.load(Ordering::SeqCst) {
+            return Err(WorkGraphError::Store(
+                "this view cannot read targets alone".to_string(),
+            ));
+        }
         self.inner.read_item_targets(items).await
+    }
+
+    async fn update_item_with_targets_cas(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        event: WorkGraphEvent,
+        targets: WorkItemTargetsUpdate,
+    ) -> Result<(WorkItem, WorkItemTargets), WorkGraphError> {
+        self.landed_before_update().await;
+        self.inner
+            .update_item_with_targets_cas(item, expected_previous_revision, event, targets)
+            .await
     }
 
     async fn get_item_with_targets(

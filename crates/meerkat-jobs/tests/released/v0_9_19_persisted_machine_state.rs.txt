@@ -1,0 +1,71 @@
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedRestartClass {
+    Adoptable,
+    CheckpointResumable,
+    Replayable,
+    NonResumable,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedPhase {
+    Unsubmitted,
+    Queued,
+    Claimed,
+    Running,
+    WaitingExternal,
+    LossObserved,
+    RetryScheduled,
+    Succeeded,
+    Failed,
+    Cancelled,
+    WorkerLost,
+    NeedsAttention,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedTerminalKind {
+    Succeeded,
+    Failed,
+    Cancelled,
+    WorkerLost,
+    NeedsAttention,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedMachineState {
+    lifecycle_phase: PersistedPhase,
+    job_id: String,
+    restart_class: PersistedRestartClass,
+    attempt_count: u64,
+    current_attempt_id: Option<String>,
+    current_fence: u64,
+    current_worker_id: Option<String>,
+    lease_expires_at_ms: Option<u64>,
+    heartbeat_at_ms: Option<u64>,
+    checkpoint_ref: Option<String>,
+    runner_handle: Option<String>,
+    progress_cursor: u64,
+    lease_expired: bool,
+    retry_due_at_ms: Option<u64>,
+    cancel_requested: bool,
+    #[serde(default)]
+    delivery_sequence: u64,
+    #[serde(default)]
+    notification_ids: BTreeSet<String>,
+    #[serde(default)]
+    notification_idempotency_keys: BTreeSet<String>,
+    #[serde(default)]
+    notification_id_by_key: BTreeMap<String, String>,
+    #[serde(default)]
+    notification_delivery_ids: BTreeMap<String, String>,
+    #[serde(default)]
+    notification_sequences: BTreeMap<String, u64>,
+    #[serde(default)]
+    notification_applied: BTreeSet<String>,
+    terminal_kind: Option<PersistedTerminalKind>,
+    terminal_delivery_sequence: u64,
+    terminal_delivery_applied: bool,
+}

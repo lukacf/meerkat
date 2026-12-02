@@ -1579,6 +1579,8 @@ mod builtin_owner_tests;
 
 #[cfg(all(test, unix))]
 mod shell_beside_file_tools_tests;
+#[cfg(all(test, unix))]
+mod shell_job_limits_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

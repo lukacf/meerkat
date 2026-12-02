@@ -128,12 +128,15 @@ store and from the same rows of one transaction on the SQLite store, so a read
 never shows an item beside the target of another revision, and never shows a
 created or updated item without the target that write gave it.
 
-The answer of a write that names no target (a claim, a release, a block, a
-close, added evidence, a policy escalation, an update that keeps the target,
-a goal's close request or confirmation) is the item as that write left it,
-with its target read after the write. A set or a clear that lands between the
-two is the target that answer shows. A create and an update that name a
-target answer the target they wrote.
+The answer of a write that is no create and no update (a claim, a release, a
+block, a close, added evidence, a policy escalation, a goal's close request or
+confirmation) is the item as that write left it, with its target read after
+the write. A set or a clear that lands between the two is the target that
+answer shows. A create and an update that name a target answer the target
+they wrote. An update that names no target, made through the service's
+`update_with_targets`, answers from its own write as well: the item with the
+target it keeps. Nothing is read after such a write, so its answer never
+fails for a later read.
 
 #### Rust
 
@@ -784,6 +787,111 @@ was committed and the call may be made again. `CommitNotKnown` (tool code
 committed is not known. It is not safe to retry: read the item first, and
 make the write again only if the item shows it was not made.
 
+### Attention Weighing Read
+
+The goal status read on the wire (`workgraph/goal/status`,
+`POST /workgraph/goal/status`) also answers four attention members. In Rust
+they are answered by `WorkGraphService::goal_attention_status`, as a
+`GoalAttentionStatus`; `WorkGraphService::goal_status` and its
+`GoalStatusResult` answer the item and the binding, as before. The
+read has the goal status read's authorization and no other, writes nothing,
+creates no ledger and never fails the goal status.
+
+`attention_turn_starts` is the lifecycle machine's answer to the host's
+switch for the binding: `opted_out` while the host has not opted in to
+starting attention turns (nothing starts, whatever the record says),
+`opted_in`, `not_active` (the binding is not active, which the machine
+answers before the switch) or `unanswered`. It is answered whether or not
+the store has a ledger. The read hands the lifecycle machine the opt-in the
+host put on its service (`WorkGraphService::with_attention_ledger_host`); a
+service whose host put nothing there answers as a host that has not opted
+in.
+
+`attention_weighing` is what the attention weighing ledger holds for the
+binding. The ledger is a record per binding of whether an attention turn is
+owed and what was started. The answer is tagged by `ledger`: `no_ledger`
+(the store has none), `unknown_ledger_version` (a ledger of a `version` this
+binary does not know), `earlier_ledger_version` (a ledger of an earlier
+`version`, which a host's start migrates), `unreadable_ledger`, `no_row` (the binding has no
+row), `unreadable_row`, `unanswered` (the store gave no answer) or `row`.
+Each is an answer of its own: none of
+them is an empty result or an error. A `row` carries the record's value
+(`baselined`, `never_weighed`, `started`, `weighed`, `unresolved`,
+`ended_incomplete`), the count
+of turn `starts`, the `item_revision` it was baselined, weighed or started
+at, `started_claimed_at_utc_ms` (the claim the latest start was made under),
+the `row_revision`, `evidence` (`carried`, `not_carried`, `not_judged`) and
+the lifecycle machine's `verdict` for the row at the read, asked with the
+host's switch on, and `reconciliations`: the receipts of the attributed acts
+that took this binding's record out of an attempt nobody could account for
+(which attempt, from which value, at which item revision, by whom and why).
+`started` says a
+start was attempted; whether the turn ran is not recorded.
+`ended_incomplete` says a started turn's run ended without completing after
+a model request was staged: what it did is not known and its request is
+never sent again. The row then also says what is known since:
+`incomplete_end_starts` (the marker of unknown effects, kept until an
+operator's act acknowledges that end), `marked_item_revision` (the
+revision of a write by another than the pursuer, `0` for none) and
+`marked_by` (who made that write, by name: a member's owner key or the
+host operator's principal). With no
+marked write the verdict is `ended_incomplete` and the goal waits, whether
+or not the item moved (`item.revision` against the row's `item_revision`);
+with one, a single turn is `owed`. This costs availability after a host is
+stopped or killed in the middle of a model request: the goal waits for a
+write by another or for an operator's reconciliation. An acknowledgment
+(`acknowledged_incomplete_end_starts` on a receipt) means seen by its
+principal, never that the effects are known or safe. In Rust,
+`WorkGraphService::attention_incomplete_ends` lists the records of the
+service's realm and namespace that still carry that marker, whatever their
+record says now, so an operator finds them without knowing a binding; no
+JSON-RPC or REST method carries the list. The
+[JSON-RPC reference](/api/rpc) lists every member under
+`workgraph/goal/status`.
+
+`attention_continuity` says whether a turn can start in the store at all:
+the ledger's epoch and its counts of committed starts and resolutions, what
+the host's continuity witness holds (`not_held`, or its own epoch and
+counts as stored; while it names nothing the counts read `0` and are not
+its stored counts), and the lifecycle machine's `verdict` over the two
+(`carried`, `not_carried`). While it is `not_carried` nothing starts in the
+store until a declared restore. `announcement_outstanding` is the witness's
+own word in the place of that verdict: it was told of a resolution it has
+not counted yet, so the answer is not settled. Read again: the store's next
+attention decision (the host's next start pass, or the next offered turn
+start) counts the resolution, and nothing needs a restore. A store with no ledger this
+binary reads answers `no_head`.
+
+`attention_start_pass` says where the host's newest start-time recovery
+pass stands for the binding, tagged by `pass`: `not_run` (with a `reason`:
+`no_pass_began` or `host_does_not_act`), `in_progress` (with the pass's
+`pass_id`; no decision), `complete` (with the `pass_id` and that pass's
+`decision` for this binding, tagged by `kind`: `opted_out`, `not_asked`,
+`handed_over`, `up_to_date` and the other answers of a turn start) or
+`unanswered` (the host reports no passes). A host that runs such passes
+installs an `AttentionStartPassSource` on its service
+(`WorkGraphService::with_attention_start_pass_source`).
+
+A host that has not opted in, whose store has no weighing ledger and that
+reports no pass is answered `"attention_turn_starts": "opted_out"` beside
+`"attention_weighing": {"ledger": "no_ledger"}`,
+`"attention_continuity": {"continuity": "no_head"}` and
+`"attention_start_pass": {"pass": "unanswered"}`: each of the four is
+present, and none is a number or an empty value.
+
+What a host answers: no host puts an opt-in or a source of start-time
+passes on its service yet, and a mob's own copy of the host's service (the
+one a mob member's goals are read through) carries neither. So
+`attention_turn_starts` is `opted_out` (or `not_active`) and
+`attention_start_pass` is `unanswered` on every surface. A Rust host that
+puts both on a service reads them through
+`WorkGraphService::goal_attention_status` of that service. No wire
+method reads a mob realm's work graph: no Core host wire method does, so on
+a Core host `workgraph/goal/status` and `POST /workgraph/goal/status` answer
+for the host realm's goals only, and Meta's mob-addressed
+`meta/workgraph/goal/status` answers the goal status without the four
+attention members.
+
 ## Flow Execution Bindings
 
 `WorkExecutionBinding` durably associates one item with one exact Mob Flow
@@ -1025,8 +1133,9 @@ presence as the fact and reads past a `cause` it does not know. A create and an 
 clears the target answer the target from their own write and never answer
 this. A receipt reads no targets.
 
-On a host that opted in to attention turn starts, an agent's
-`workgraph_update` that names a target can also end as a tool error and
+On a host that opted in to attention turn starts, an agent's call of a
+WorkGraph tool that changes an item (claim, release, update, policy
+escalation, block, close, add evidence) can also end as a tool error and
 answer no receipt: `attention_mark_not_made` (the write was not made and may
 be asked again) or `commit_not_known` (whether the write was committed is not
 known: read the item with `workgraph_get` before asking again).

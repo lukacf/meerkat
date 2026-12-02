@@ -1494,62 +1494,113 @@ async fn an_idle_observation_reads_native_accepted_work() {
     );
 }
 
-/// The standing of a quiet running mob is unknown, never idle, and it names
-/// the evidence the observation did not read; the released `is_idle()` of
-/// the same observation keeps its meaning.
+/// Observe the mob until its standing satisfies `settled`, within the step
+/// bound: what a start, a spawn or a turn leaves behind (a task not yet
+/// joined, a guard not yet settled) reads busy until the actor has taken it
+/// back.
+async fn observed_standing(
+    handle: &MobHandle,
+    what: &str,
+    settled: impl Fn(&crate::MobStanding) -> bool,
+) -> crate::MobIdleObservation {
+    let waited = tokio::time::timeout(STEP, async {
+        loop {
+            let observed = handle.observe_idle().await.expect("observe");
+            if settled(&observed.standing()) {
+                break observed;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let Ok(observed) = waited else {
+        panic!(
+            "the mob did not stand {what}: {:?}",
+            handle.observe_idle().await
+        );
+    };
+    observed
+}
+
+/// A quiet running mob with no member stands idle on the plain fixture: the
+/// actor's own accounting is empty, there is no member to read, and the
+/// fixture's session service answers that no removed session actor is
+/// exiting. The released `is_idle()` of the same observation keeps its
+/// meaning, and nothing is closed.
 #[tokio::test]
-async fn a_quiet_running_mob_stands_unknown_and_names_what_was_not_read() {
-    use crate::{MobStanding, MobUnknownCause};
+async fn a_quiet_running_mob_with_no_member_stands_idle() {
+    use crate::MobStanding;
 
     let (handle, _service) = create_test_mob(sample_definition()).await;
-    let quiet = handle.observe_idle().await.expect("observe a quiet mob");
+    let quiet = observed_standing(&handle, "idle", |standing| {
+        matches!(standing, MobStanding::Idle)
+    })
+    .await;
+    eprintln!("ROW plain fixture, no member: {quiet:?}");
     assert!(quiet.is_idle(), "the released read is unchanged: {quiet:?}");
     assert_eq!(quiet.phase, MobState::Running, "{quiet:?}");
     assert!(quiet.machine_held.is_none(), "{quiet:?}");
-
-    let MobStanding::Unknown(unread) = quiet.standing() else {
-        panic!("a quiet running mob stands unknown: {quiet:?}");
-    };
-    assert_eq!(unread, quiet.unread);
-    let causes: Vec<MobUnknownCause> = unread.causes().collect();
-    assert!(
-        causes.contains(&MobUnknownCause::HandoffsNotTracked)
-            && causes.contains(&MobUnknownCause::PeerDeliveryNotTraced),
-        "no observation of this release reads these two: {causes:?}"
-    );
-    assert_eq!(
-        unread.no_runtime_adapter,
-        causes.contains(&MobUnknownCause::NoRuntimeAdapter),
-        "the missing-adapter cause stands exactly when the adapter is missing: {unread:?}"
-    );
-    assert_eq!(quiet.standing().as_str(), "unknown");
+    assert!(quiet.accounted.is_none(), "{quiet:?}");
+    assert!(quiet.unread.is_none(), "{quiet:?}");
+    assert!(!quiet.unread.no_runtime_adapter, "{quiet:?}");
+    assert_eq!(quiet.standing().as_str(), "idle");
     assert!(
         handle.admission_closed().borrow().is_none(),
         "the observation closed nothing"
     );
 }
 
-/// A mob with a runtime adapter does not carry the missing-adapter cause;
-/// its quiet standing is still unknown, for the evidence no observation of
-/// this release reads.
+/// On the plain fixture a member's comms runtime is a double that answers
+/// no inbox snapshot: a quiet mob with such a member stands unknown, never
+/// idle, and names the member's unread inbox; the released `is_idle()` of
+/// the same observation is true as before.
+#[tokio::test]
+async fn a_member_whose_inbox_cannot_be_read_keeps_a_quiet_mob_unknown() {
+    use crate::{MobStanding, MobUnknownCause};
+
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    handle
+        .spawn_spec(worker_spec("standing-unread-inbox"))
+        .await
+        .expect("seat a member");
+    let quiet = observed_standing(&handle, "unknown", |standing| {
+        matches!(standing, MobStanding::Unknown(_))
+    })
+    .await;
+    eprintln!("ROW plain fixture, one member: {quiet:?}");
+    assert!(quiet.is_idle(), "the released read is unchanged: {quiet:?}");
+    let MobStanding::Unknown(unread) = quiet.standing() else {
+        panic!("a mob whose member's inbox is unread stands unknown: {quiet:?}");
+    };
+    assert_eq!(unread, quiet.unread);
+    let causes: Vec<MobUnknownCause> = unread.causes().collect();
+    assert!(
+        causes.contains(&MobUnknownCause::MemberInboxUnread),
+        "the member's inbox was not read: {causes:?}"
+    );
+    assert!(
+        !causes.contains(&MobUnknownCause::NoRuntimeAdapter),
+        "the fixture has a runtime adapter: {causes:?}"
+    );
+    assert_eq!(quiet.standing().as_str(), "unknown");
+}
+
+/// A quiet mob over the runtime-backed fixture, with no member, stands
+/// idle: it carries neither the missing-adapter cause nor any other.
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 #[tokio::test]
-async fn a_quiet_mob_with_a_runtime_adapter_stands_unknown_without_that_cause() {
-    use crate::{MobStanding, MobUnknownCause};
+async fn a_quiet_mob_with_a_runtime_adapter_stands_idle() {
+    use crate::MobStanding;
 
     let (handle, _service) =
         create_test_mob_with_runtime_backed_real_comms(sample_definition()).await;
-    let quiet = observed_idle(&handle).await;
-    let MobStanding::Unknown(unread) = quiet.standing() else {
-        panic!("a quiet running mob stands unknown: {quiet:?}");
-    };
-    assert!(!unread.no_runtime_adapter, "{unread:?}");
-    let causes: Vec<MobUnknownCause> = unread.causes().collect();
-    assert!(
-        !causes.contains(&MobUnknownCause::NoRuntimeAdapter)
-            && causes.contains(&MobUnknownCause::HandoffsNotTracked),
-        "{causes:?}"
-    );
+    let quiet = observed_standing(&handle, "idle", |standing| {
+        matches!(standing, MobStanding::Idle)
+    })
+    .await;
+    assert!(quiet.is_idle(), "{quiet:?}");
+    assert!(quiet.unread.is_none(), "{quiet:?}");
+    assert!(quiet.accounted.is_none(), "{quiet:?}");
 }
 
 /// A completed mob stands finished. The released `is_idle()` of the same
@@ -1578,8 +1629,8 @@ async fn a_completed_mob_stands_finished_where_the_released_read_says_idle() {
     assert_eq!(completed.standing().as_str(), "finished");
 }
 
-/// A stopped mob stands stopped, and unknown again once it is resumed: a
-/// pause is neither finished nor idle.
+/// A stopped mob stands stopped, and idle again once it is resumed and
+/// quiet: a pause is neither finished nor idle.
 #[tokio::test]
 async fn a_stopped_mob_stands_stopped_until_it_is_resumed() {
     use crate::MobStanding;
@@ -1591,11 +1642,12 @@ async fn a_stopped_mob_stands_stopped_until_it_is_resumed() {
     assert_eq!(stopped.standing(), MobStanding::Stopped, "{stopped:?}");
 
     handle.resume().await.expect("resume");
-    let resumed = observed_idle(&handle).await;
-    assert!(
-        matches!(resumed.standing(), MobStanding::Unknown(_)),
-        "a resumed quiet mob stands unknown again: {resumed:?}"
-    );
+    let resumed = observed_standing(&handle, "idle", |standing| {
+        matches!(standing, MobStanding::Idle)
+    })
+    .await;
+    assert_eq!(resumed.phase, MobState::Running, "{resumed:?}");
+    assert!(resumed.is_idle(), "{resumed:?}");
 }
 
 /// A mob whose admission was closed because it was idle stands closed with
@@ -1618,8 +1670,10 @@ async fn a_mob_closed_idle_stands_closed_with_its_reason() {
     );
 }
 
-/// A spawn in flight stands busy, and the mob stands unknown again once the
-/// spawn has completed.
+/// A spawn in flight stands busy. Once the spawn has completed the mob is
+/// not busy any more; on the plain fixture it then stands unknown, because
+/// the seated member's comms runtime is a double whose inbox cannot be
+/// read.
 #[tokio::test]
 async fn a_spawn_in_flight_stands_busy() {
     use crate::MobStanding;
@@ -1635,30 +1689,203 @@ async fn a_spawn_in_flight_stands_busy() {
 
     release.add_permits(1);
     reply(spawn).await.expect("the held spawn completes");
-    let after = observed_idle(&handle).await;
-    assert!(
-        matches!(after.standing(), MobStanding::Unknown(_)),
-        "{after:?}"
-    );
+    let after = observed_standing(&handle, "unknown", |standing| {
+        matches!(standing, MobStanding::Unknown(_))
+    })
+    .await;
+    assert!(after.is_idle(), "{after:?}");
 }
 
-/// The typed standing never contradicts the released `is_idle()`, over
-/// every phase, with and without counted work, machine-held work and a
-/// close: counted or machine-held work is busy; a quiet running mob with
-/// admission open is unknown; an ended lifecycle is finished; nothing is
-/// ever both idle by the released read and busy by the standing.
+/// The pure table of the typed standing. Each unread fact stands as its
+/// own cause and only as its own; each accounted count is work. Over every
+/// phase, with and without counted work, machine-held work, accounted work,
+/// unread evidence and a close: any work is busy; an ended lifecycle is
+/// finished; a quiet running mob with admission open is idle exactly when
+/// nothing is unread, and unknown with what is unread otherwise. The
+/// standing never contradicts the released `is_idle()`: idle by the
+/// standing is idle by the released read.
 #[test]
 fn the_standing_agrees_with_the_released_idle_read() {
     use crate::MobUnknownCause;
-    use crate::{MobBusy, MobFinished, MobIdleObservation, MobMachineHeld, MobStanding, MobUnread};
+    use crate::{
+        MobAccountedWork, MobBusy, MobFinished, MobIdleObservation, MobMachineHeld, MobStanding,
+        MobUnread,
+    };
 
     // Each unread fact stands as its own cause, and only as its own.
+    let none = MobUnread::default();
+    assert!(none.is_none());
+    assert_eq!(none.causes().count(), 0);
+    let each_cause = [
+        (
+            MobUnread {
+                no_runtime_adapter: true,
+                ..none
+            },
+            MobUnknownCause::NoRuntimeAdapter,
+            "no_runtime_adapter",
+        ),
+        (
+            MobUnread {
+                members_placed: 2,
+                ..none
+            },
+            MobUnknownCause::MembersPlaced,
+            "members_placed",
+        ),
+        (
+            MobUnread {
+                sessions_not_readable: 1,
+                ..none
+            },
+            MobUnknownCause::SessionsNotReadable,
+            "sessions_not_readable",
+        ),
+        (
+            MobUnread {
+                member_inbox_unread: 1,
+                ..none
+            },
+            MobUnknownCause::MemberInboxUnread,
+            "member_inbox_unread",
+        ),
+        (
+            MobUnread {
+                peer_delivery_unconfirmed: 1,
+                ..none
+            },
+            MobUnknownCause::PeerDeliveryUnconfirmed,
+            "peer_delivery_unconfirmed",
+        ),
+        (
+            MobUnread {
+                unstable: true,
+                ..none
+            },
+            MobUnknownCause::Unstable,
+            "unstable",
+        ),
+        (
+            MobUnread {
+                member_work_unvalidated: 1,
+                ..none
+            },
+            MobUnknownCause::MemberWorkUnvalidated,
+            "member_work_unvalidated",
+        ),
+        (
+            MobUnread {
+                detached_work_lost: true,
+                ..none
+            },
+            MobUnknownCause::DetachedWorkLost,
+            "detached_work_lost",
+        ),
+        (
+            MobUnread {
+                aborted_task_left_work: 1,
+                ..none
+            },
+            MobUnknownCause::AbortedTaskLeftWork,
+            "aborted_task_left_work",
+        ),
+        (
+            MobUnread {
+                session_exit_unread: true,
+                ..none
+            },
+            MobUnknownCause::SessionExitUnread,
+            "session_exit_unread",
+        ),
+        (
+            MobUnread {
+                exits_pending_unbound: 1,
+                ..none
+            },
+            MobUnknownCause::SessionExitUnread,
+            "session_exit_unread",
+        ),
+        (
+            MobUnread {
+                live_channel_unread: 1,
+                ..none
+            },
+            MobUnknownCause::LiveChannelUnread,
+            "live_channel_unread",
+        ),
+        (
+            MobUnread {
+                remote_turn_intents_unread: true,
+                ..none
+            },
+            MobUnknownCause::RemoteTurnIntentsUnread,
+            "remote_turn_intents_unread",
+        ),
+        (
+            MobUnread {
+                previous_attachment_cleanup: 1,
+                ..none
+            },
+            MobUnknownCause::PreviousAttachmentCleanup,
+            "previous_attachment_cleanup",
+        ),
+        (
+            MobUnread {
+                inputs_owed_to_no_registration: 1,
+                ..none
+            },
+            MobUnknownCause::InputsOwedToNoRegistration,
+            "inputs_owed_to_no_registration",
+        ),
+        (
+            MobUnread {
+                owned_mob_members_unread: 1,
+                ..none
+            },
+            MobUnknownCause::OwnedMobMembersUnread,
+            "owned_mob_members_unread",
+        ),
+        (
+            MobUnread {
+                member_operation_missing: 1,
+                ..none
+            },
+            MobUnknownCause::MemberOperationMissing,
+            "member_operation_missing",
+        ),
+        (
+            MobUnread {
+                scan_not_run: true,
+                ..none
+            },
+            MobUnknownCause::ScanNotRun,
+            "scan_not_run",
+        ),
+    ];
+    for (unread, cause, word) in each_cause {
+        assert_eq!(unread.causes().collect::<Vec<_>>(), [cause], "{unread:?}");
+        assert_eq!(cause.as_str(), word);
+        assert!(!unread.is_none(), "{unread:?}");
+    }
     let everything_unread = MobUnread {
         no_runtime_adapter: true,
         members_placed: 2,
         sessions_not_readable: 1,
-        peer_delivery_not_traced: true,
-        handoffs_not_tracked: true,
+        member_inbox_unread: 1,
+        peer_delivery_unconfirmed: 1,
+        unstable: true,
+        member_work_unvalidated: 1,
+        detached_work_lost: true,
+        aborted_task_left_work: 1,
+        session_exit_unread: true,
+        exits_pending_unbound: 1,
+        live_channel_unread: 1,
+        remote_turn_intents_unread: true,
+        previous_attachment_cleanup: 1,
+        inputs_owed_to_no_registration: 1,
+        owned_mob_members_unread: 1,
+        member_operation_missing: 1,
+        scan_not_run: true,
     };
     assert_eq!(
         everything_unread.causes().collect::<Vec<_>>(),
@@ -1666,32 +1893,63 @@ fn the_standing_agrees_with_the_released_idle_read() {
             MobUnknownCause::NoRuntimeAdapter,
             MobUnknownCause::MembersPlaced,
             MobUnknownCause::SessionsNotReadable,
-            MobUnknownCause::PeerDeliveryNotTraced,
-            MobUnknownCause::HandoffsNotTracked,
+            MobUnknownCause::MemberInboxUnread,
+            MobUnknownCause::PeerDeliveryUnconfirmed,
+            MobUnknownCause::Unstable,
+            MobUnknownCause::MemberWorkUnvalidated,
+            MobUnknownCause::DetachedWorkLost,
+            MobUnknownCause::AbortedTaskLeftWork,
+            MobUnknownCause::SessionExitUnread,
+            MobUnknownCause::LiveChannelUnread,
+            MobUnknownCause::RemoteTurnIntentsUnread,
+            MobUnknownCause::PreviousAttachmentCleanup,
+            MobUnknownCause::InputsOwedToNoRegistration,
+            MobUnknownCause::OwnedMobMembersUnread,
+            MobUnknownCause::MemberOperationMissing,
+            MobUnknownCause::ScanNotRun,
         ]
     );
-    let only_the_adapter = MobUnread {
-        no_runtime_adapter: true,
-        members_placed: 0,
-        sessions_not_readable: 0,
-        peer_delivery_not_traced: false,
-        handoffs_not_tracked: false,
-    };
-    assert_eq!(
-        only_the_adapter.causes().collect::<Vec<_>>(),
-        [MobUnknownCause::NoRuntimeAdapter]
-    );
-    assert_eq!(
-        MobUnknownCause::NoRuntimeAdapter.as_str(),
-        "no_runtime_adapter"
-    );
 
-    let unread = MobUnread {
-        no_runtime_adapter: false,
-        members_placed: 0,
-        sessions_not_readable: 0,
-        peer_delivery_not_traced: true,
-        handoffs_not_tracked: true,
+    // Each accounted count is work, and only the default accounts for none.
+    let nothing_accounted = MobAccountedWork::default();
+    assert!(nothing_accounted.is_none());
+    let each_account = [
+        MobAccountedWork {
+            work_tasks: 1,
+            ..nothing_accounted
+        },
+        MobAccountedWork {
+            guarded_work: 1,
+            ..nothing_accounted
+        },
+        MobAccountedWork {
+            actor_tables: 1,
+            ..nothing_accounted
+        },
+        MobAccountedWork {
+            member_work: 1,
+            ..nothing_accounted
+        },
+        MobAccountedWork {
+            session_exits_pending: 1,
+            ..nothing_accounted
+        },
+        MobAccountedWork {
+            durable_unregistered_work: 1,
+            ..nothing_accounted
+        },
+        MobAccountedWork {
+            queued_commands: 1,
+            ..nothing_accounted
+        },
+    ];
+    for accounted in each_account {
+        assert!(!accounted.is_none(), "{accounted:?}");
+    }
+
+    let unread_inbox = MobUnread {
+        member_inbox_unread: 1,
+        ..none
     };
     let working = MobBusy {
         runs: 1,
@@ -1701,6 +1959,8 @@ fn the_standing_agrees_with_the_released_idle_read() {
         boot_work_owed: 1,
         ..MobMachineHeld::default()
     };
+    let mut accounts = vec![nothing_accounted];
+    accounts.extend(each_account);
     for phase in [
         MobState::Creating,
         MobState::Running,
@@ -1710,47 +1970,214 @@ fn the_standing_agrees_with_the_released_idle_read() {
     ] {
         for busy in [MobBusy::default(), working] {
             for machine_held in [MobMachineHeld::default(), owing] {
-                for admission_closed in [None, Some(MobAdmissionCloseReason::StandDown)] {
-                    let observed = MobIdleObservation {
-                        busy,
-                        admission_closed,
-                        phase,
-                        machine_held,
-                        unread,
-                    };
-                    let standing = observed.standing();
-                    let quiet = busy.is_idle() && machine_held.is_none();
-                    let expected = if !quiet || phase == MobState::Creating {
-                        MobStanding::Busy
-                    } else {
-                        match (phase, admission_closed) {
-                            (MobState::Completed, _) => {
-                                MobStanding::Finished(MobFinished::Completed)
+                for accounted in &accounts {
+                    for unread in [none, unread_inbox, everything_unread] {
+                        for admission_closed in [None, Some(MobAdmissionCloseReason::StandDown)] {
+                            let observed = MobIdleObservation {
+                                busy,
+                                admission_closed,
+                                phase,
+                                machine_held,
+                                accounted: *accounted,
+                                unread,
+                            };
+                            let standing = observed.standing();
+                            let quiet =
+                                busy.is_idle() && machine_held.is_none() && accounted.is_none();
+                            let expected = if !quiet || phase == MobState::Creating {
+                                MobStanding::Busy
+                            } else {
+                                match (phase, admission_closed) {
+                                    (MobState::Completed, _) => {
+                                        MobStanding::Finished(MobFinished::Completed)
+                                    }
+                                    (MobState::Destroyed, _) => {
+                                        MobStanding::Finished(MobFinished::Destroyed)
+                                    }
+                                    (_, Some(reason)) => MobStanding::Closed(reason),
+                                    (MobState::Stopped, None) => MobStanding::Stopped,
+                                    _ if unread.is_none() => MobStanding::Idle,
+                                    _ => MobStanding::Unknown(unread),
+                                }
+                            };
+                            assert_eq!(standing, expected, "{observed:?}");
+                            if !busy.is_idle() {
+                                assert!(!observed.is_idle(), "{observed:?}");
+                                assert_eq!(standing, MobStanding::Busy, "{observed:?}");
                             }
-                            (MobState::Destroyed, _) => {
-                                MobStanding::Finished(MobFinished::Destroyed)
+                            if standing == MobStanding::Idle {
+                                assert!(
+                                    observed.is_idle(),
+                                    "idle by the standing is idle by the released read: \
+                                     {observed:?}"
+                                );
+                                assert_eq!(phase, MobState::Running, "{observed:?}");
                             }
-                            (_, Some(reason)) => MobStanding::Closed(reason),
-                            (MobState::Stopped, None) => MobStanding::Stopped,
-                            _ => MobStanding::Unknown(unread),
+                            if observed.is_idle() {
+                                assert!(
+                                    !matches!(standing, MobStanding::Closed(_)),
+                                    "an observation the released read calls idle has \
+                                     admission open: {observed:?}"
+                                );
+                            }
                         }
-                    };
-                    assert_eq!(standing, expected, "{observed:?}");
-                    if !busy.is_idle() {
-                        assert!(!observed.is_idle(), "{observed:?}");
-                        assert_eq!(standing, MobStanding::Busy, "{observed:?}");
                     }
-                    if observed.is_idle() {
+                }
+            }
+        }
+    }
+    assert_eq!(MobStanding::Idle.as_str(), "idle");
+}
+
+/// THE ONE PLACE THAT BUILDS AN OBSERVATION, without a scan's result: the
+/// observation says itself that its scan did not run, and it never stands
+/// idle, whatever counts, phase, held work and cheap facts it is given and
+/// whatever the ownership reads (no lease, admission open). With a scan's
+/// result that found nothing, the same quiet running mob stands idle.
+#[cfg(feature = "runtime-adapter")]
+#[test]
+fn no_observation_whose_scan_did_not_run_stands_idle() {
+    use crate::runtime::actor::idle_scan::test_seam;
+    use crate::runtime::admission_close::{MobObservationCheapFacts, MobOwnership};
+    use crate::{
+        MobAccountedWork, MobBusy, MobMachineHeld, MobStanding, MobUnknownCause, MobUnread,
+    };
+
+    let ownership = MobOwnership::new();
+    let working = MobBusy {
+        runs: 1,
+        ..MobBusy::default()
+    };
+    let owing = MobMachineHeld {
+        boot_work_owed: 1,
+        ..MobMachineHeld::default()
+    };
+    let cheap_facts = [
+        MobObservationCheapFacts::default(),
+        MobObservationCheapFacts {
+            members_placed: 2,
+            no_runtime_adapter: false,
+        },
+        MobObservationCheapFacts {
+            members_placed: 0,
+            no_runtime_adapter: true,
+        },
+    ];
+    for phase in [
+        MobState::Creating,
+        MobState::Running,
+        MobState::Stopped,
+        MobState::Completed,
+        MobState::Destroyed,
+    ] {
+        for busy in [MobBusy::default(), working] {
+            for machine_held in [MobMachineHeld::default(), owing] {
+                for cheap in cheap_facts {
+                    let observed = ownership.observe(busy, phase, machine_held, None, cheap);
+                    assert!(observed.unread.scan_not_run, "{observed:?}");
+                    assert!(observed.accounted.is_none(), "{observed:?}");
+                    assert_eq!(
+                        observed.unread.members_placed, cheap.members_placed,
+                        "{observed:?}"
+                    );
+                    assert_eq!(
+                        observed.unread.no_runtime_adapter, cheap.no_runtime_adapter,
+                        "{observed:?}"
+                    );
+                    assert_ne!(
+                        observed.standing(),
+                        MobStanding::Idle,
+                        "an observation whose scan did not run never stands idle: {observed:?}"
+                    );
+                    if phase == MobState::Running && busy.is_idle() && machine_held.is_none() {
+                        let MobStanding::Unknown(unread) = observed.standing() else {
+                            panic!("a quiet running mob with no scan is unknown: {observed:?}");
+                        };
                         assert!(
-                            !matches!(standing, MobStanding::Closed(_)),
-                            "an observation the released read calls idle has admission open: \
-                             {observed:?}"
+                            unread
+                                .causes()
+                                .any(|cause| cause == MobUnknownCause::ScanNotRun),
+                            "{observed:?}"
                         );
                     }
                 }
             }
         }
     }
+
+    // The same quiet running mob with a scan's result that found nothing.
+    let scanned = ownership.observe(
+        MobBusy::default(),
+        MobState::Running,
+        MobMachineHeld::default(),
+        Some(test_seam::scan_result(
+            MobAccountedWork::default(),
+            MobUnread::default(),
+        )),
+        MobObservationCheapFacts {
+            members_placed: 2,
+            no_runtime_adapter: true,
+        },
+    );
+    assert!(!scanned.unread.scan_not_run, "{scanned:?}");
+    assert_eq!(scanned.standing(), MobStanding::Idle, "{scanned:?}");
+}
+
+/// A LEASE RELEASED BETWEEN THE GATE AND THE ANSWER. A foreground lease
+/// held when the observation decides whether to scan keeps the scan from
+/// running. Released before the observation reads the leases for its
+/// answer, it leaves every count zero: the answer still says that its scan
+/// did not run, unknown by `scan_not_run` alone, never idle. The next
+/// observation runs the scan and stands idle. The hold between the two
+/// reads is a seam of the observation, not a sleep.
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn a_lease_released_after_the_gate_does_not_make_the_answer_idle() {
+    use crate::runtime::actor::idle_scan::test_seam;
+    use crate::{MobStanding, MobUnknownCause};
+
+    let (handle, _service) =
+        create_test_mob_with_runtime_backed_real_comms(sample_definition()).await;
+    let quiet = observed_standing(&handle, "idle", |standing| {
+        matches!(standing, MobStanding::Idle)
+    })
+    .await;
+    assert!(quiet.unread.is_none(), "{quiet:?}");
+
+    let lease = Arc::new(std::sync::Mutex::new(Some(
+        handle.acquire_owner().expect("an owner lease"),
+    )));
+    let held = Arc::clone(&lease);
+    let hook = test_seam::before_answer(handle.mob_id(), move || {
+        // Inside the hold: the lease that kept the scan from running goes.
+        drop(
+            held.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
+    });
+    let observed = handle.observe_idle().await.expect("observe");
+    drop(hook);
+    eprintln!("ROW a lease was released between the gate and the answer: {observed:?}");
+    assert_eq!(
+        observed.busy.foreground_owners, 0,
+        "the answer's read finds no lease: {observed:?}"
+    );
+    assert!(observed.busy.is_idle(), "{observed:?}");
+    assert!(observed.accounted.is_none(), "{observed:?}");
+    let MobStanding::Unknown(unread) = observed.standing() else {
+        panic!("not idle, and not busy: unknown: {observed:?}");
+    };
+    assert_eq!(
+        unread.causes().collect::<Vec<_>>(),
+        [MobUnknownCause::ScanNotRun],
+        "{observed:?}"
+    );
+
+    let next = handle.observe_idle().await.expect("observe again");
+    eprintln!("ROW the next observation ran its scan: {next:?}");
+    assert_eq!(next.standing(), MobStanding::Idle, "{next:?}");
+    assert!(!next.unread.scan_not_run, "{next:?}");
 }
 
 /// The public member read keeps a finished member, a seated one and an
@@ -1789,6 +2216,58 @@ async fn a_member_reads_completed_active_or_unknown_from_the_machine() {
         .expect("a retired member");
     assert_eq!(retired.status, MobMemberStatus::Completed);
     assert!(retired.is_final);
+}
+
+/// THE OBSERVATION GATE (test support).
+/// `MobHandle::arm_idle_observation_test_gate` holds the next observation
+/// of one mob before its actor is asked. While it is held the mob's actor
+/// serves other commands and another mob's observation is not held;
+/// released, the held observation answers. The gate fires once.
+#[tokio::test]
+async fn the_observation_gate_holds_one_mobs_next_observation_and_no_other() {
+    let mut held_definition = sample_definition();
+    held_definition.id = MobId::from("observation-gate-held");
+    let mut free_definition = sample_definition();
+    free_definition.id = MobId::from("observation-gate-free");
+    let (handle, _service) = create_test_mob(held_definition).await;
+    let (other, _other_service) = create_test_mob(free_definition).await;
+
+    let (entered, release) = MobHandle::arm_idle_observation_test_gate(handle.mob_id().clone());
+    let held = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.observe_idle().await }
+    });
+    tokio::time::timeout(STEP, entered)
+        .await
+        .expect("an observation of the mob reaches the gate")
+        .expect("the gate was armed");
+
+    tokio::time::timeout(STEP, other.observe_idle())
+        .await
+        .expect("another mob's observation is not held")
+        .expect("observe the other mob");
+    tokio::time::timeout(STEP, actor_round_trip(&handle))
+        .await
+        .expect("the mob's actor serves other commands meanwhile");
+    assert!(
+        !held.is_finished(),
+        "the held observation has not been answered"
+    );
+
+    release
+        .send(())
+        .expect("the held observation still waits at the gate");
+    let observed = tokio::time::timeout(STEP, held)
+        .await
+        .expect("the released observation answers")
+        .expect("join")
+        .expect("observe");
+    assert!(observed.is_idle(), "{observed:?}");
+
+    tokio::time::timeout(STEP, handle.observe_idle())
+        .await
+        .expect("the gate fired once: the next observation is not held")
+        .expect("observe again");
 }
 
 #[test]

@@ -189,6 +189,18 @@ impl PendingProvision {
                 Ok(())
             }
             Err(error) => {
+                // The rollback did not settle, so the session this provision
+                // built may stand. A rebuild builds a socket member's session
+                // with the accept of its comms listeners held; they are not
+                // left bound and silent (a session built without the hold is
+                // left as it is). Only the first failure releases: a retry
+                // that fails later must not release a hold a newer rebuild of
+                // the same session asked for.
+                if !self.rollback_attempted
+                    && let Some(comms) = self.provisioner.comms_runtime(&member_ref).await
+                {
+                    comms.release_held_listeners();
+                }
                 self.rollback_attempted = true;
                 self.member_ref = Some(member_ref);
                 Err(error)
@@ -375,6 +387,8 @@ mod tests {
         /// Awaited by the owner-side cleanup work before it settles.
         cleanup_release: Arc<Notify>,
         barrier_cleanup: bool,
+        /// The comms runtime of the session this provisioner built.
+        comms: Option<Arc<dyn meerkat_core::agent::CommsRuntime>>,
     }
 
     impl MockProvisioner {
@@ -392,6 +406,7 @@ mod tests {
                 cleanup_entered: Arc::new(Notify::new()),
                 cleanup_release: Arc::new(Notify::new()),
                 barrier_cleanup: false,
+                comms: None,
             }
         }
 
@@ -633,7 +648,7 @@ mod tests {
             &self,
             _member_ref: &MemberRef,
         ) -> Option<Arc<dyn meerkat_core::agent::CommsRuntime>> {
-            None
+            self.comms.clone()
         }
 
         async fn trusted_peer_spec(
@@ -908,6 +923,84 @@ mod tests {
             .map_err(|custody| custody.abandon("test retry must settle"))
             .expect("retry against the retained custody must settle the cleanup");
         assert!(provisioner.retired.load(Ordering::Acquire));
+    }
+
+    /// A rollback that does not settle leaves the session it meant to end
+    /// standing. A rebuild builds a socket member's session with the accept
+    /// of its comms listeners held, and nothing else would release them
+    /// then (a respawn's spawn that fails after its provision, before the
+    /// roster names the session): the failed rollback releases them, and
+    /// the connection that waited is served.
+    ///
+    /// RED: let a failed rollback leave the listeners as they are. The
+    /// connection that waited is never served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rollback_that_does_not_settle_releases_the_listeners_of_the_session_it_leaves() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut runtime = meerkat_comms::CommsRuntime::inproc_only(&format!(
+            "unrolled-listener-{}",
+            uuid::Uuid::new_v4().simple()
+        ))
+        .expect("a comms runtime");
+        runtime
+            .set_listen_tcp_for_unstarted_runtime(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("configure the listener");
+        runtime
+            .hold_listener_accept_for_unstarted_runtime()
+            .expect("hold the listener's accept");
+        runtime
+            .start_listeners()
+            .await
+            .expect("the held listener is bound");
+        let address = runtime
+            .bound_tcp_listener_address()
+            .expect("the bound listener's address");
+        // The session keeps its comms runtime: only a release, never the end
+        // of the runtime, serves the connection below.
+        let runtime = Arc::new(runtime);
+        let mut waiting = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("a connection to the bound listener waits");
+        // One frame that is no envelope: a listener that serves it closes.
+        waiting
+            .write_all(&[0, 0, 0, 1, 0xff])
+            .await
+            .expect("write to the waiting connection");
+
+        let provisioner = Arc::new(MockProvisioner {
+            comms: Some(runtime.clone()),
+            ..MockProvisioner::failing_rollback_times(1)
+        });
+        let guard = PendingProvision::new(
+            MemberRef::from_bridge_session_id(SessionId::new()),
+            AgentIdentity::from("unrolled-member"),
+            provisioner.clone(),
+            OperationId::new(),
+            ProvisionSessionOrigin::Fresh,
+            None,
+            RollbackOrigin::SpawnRollback,
+        );
+        let retained = guard
+            .rollback_retaining_custody()
+            .await
+            .expect_err("the rollback does not settle");
+
+        let mut written = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            waiting.read_to_end(&mut written),
+        )
+        .await
+        .expect("the listener of the session the rollback left serves the connection that waited");
+        assert!(written.is_empty(), "nothing was written back: {written:?}");
+
+        retained
+            .retry()
+            .await
+            .map_err(|retained| retained.abandon("test retry must settle"))
+            .expect("the retry settles the cleanup");
+        drop(runtime);
     }
 
     #[tokio::test]

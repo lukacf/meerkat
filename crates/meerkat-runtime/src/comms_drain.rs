@@ -251,6 +251,10 @@ pub fn spawn_comms_drain(
                 // binder is offered only a sender the transport established.
                 let sender_authentication = claim.sender_authentication();
                 let governed_send_origin = claim.governed_send_origin().cloned();
+                // The delivery marks the claim holds for this item. A claim
+                // keeps them only for a sender whose authentication was
+                // established, so a mark read here is that sender's.
+                let message_marks = claim.message_marks().clone();
                 let (claim, candidate) = match claim.delivery_contract() {
                     meerkat_core::PeerIngressDeliveryContract::DurableRuntime => {
                         let candidate = claim.candidate().cloned();
@@ -824,7 +828,7 @@ pub fn spawn_comms_drain(
                         }
 
                         let subscriber = comms_runtime.interaction_subscriber(&interaction_id);
-                        let input = match classified_interaction_to_runtime_input(
+                        let mut input = match classified_interaction_to_runtime_input(
                             &candidate,
                             &runtime_id,
                         ) {
@@ -847,6 +851,17 @@ pub fn spawn_comms_drain(
                                 return;
                             }
                         };
+                        if candidate_class == PeerInputClass::ActionableMessage {
+                            // What the message attaches is shown to the
+                            // receiving agent by this host, as host context
+                            // before the message's own notice.
+                            crate::peer_attachments::attach_notice_lines(
+                                adapter.peer_attachment_blob_store(),
+                                &mut input,
+                                &message_marks,
+                            )
+                            .await;
+                        }
                         let governed = governed_comms_origin(
                             &candidate,
                             sender_authentication,
@@ -1035,6 +1050,11 @@ async fn accept_routed_peer_ingress(
                 raw_item_id: claim.raw_item_id(),
                 class: claim.class(),
             };
+            // The delivery marks the claim holds for this item. A claim
+            // keeps them only for a sender whose authentication was
+            // established, so a mark read here is that sender's. They are
+            // kept on the row of the input this accept admits.
+            let message_marks = claim.message_marks().clone();
             let result = match (custody, expected_member) {
                 (Some(custody), _) => {
                     adapter
@@ -1044,6 +1064,7 @@ async fn accept_routed_peer_ingress(
                             input,
                             residency(),
                             Some(custody),
+                            message_marks,
                         )
                         .await
                 }
@@ -1054,12 +1075,18 @@ async fn accept_routed_peer_ingress(
                             session_id,
                             input,
                             Some(expected_member),
+                            message_marks,
                         )
                         .await
                 }
                 (None, None) => {
                     adapter
-                        .accept_peer_ingress_with_completion(facts, session_id, input)
+                        .accept_peer_ingress_with_completion(
+                            facts,
+                            session_id,
+                            input,
+                            message_marks,
+                        )
                         .await
                 }
             };
@@ -8658,7 +8685,9 @@ mod tests {
     use uuid::Uuid;
 
     mod governed_peer_ingress;
+    mod peer_attachment_lines;
     mod peer_input_ended_unrun;
+    mod peer_message_marks;
 
     fn durable_direct_member_test_machine() -> Arc<MeerkatMachine> {
         Arc::new(
@@ -8714,6 +8743,10 @@ mod tests {
         sender_authentication: std::sync::Mutex<meerkat_core::PeerIngressSenderAuthentication>,
         /// The governed origin each claimed item carries, if any.
         governed_send_origin: std::sync::Mutex<Option<meerkat_core::GovernedSendOrigin>>,
+        /// The delivery marks the envelope of an item carried, by the item's
+        /// id.
+        message_marks:
+            std::sync::Mutex<HashMap<InteractionId, meerkat_core::comms::PeerMessageMarks>>,
     }
 
     impl TestPeerIngressQueue {
@@ -8726,7 +8759,18 @@ mod tests {
                     meerkat_core::PeerIngressSenderAuthentication::Unverified,
                 ),
                 governed_send_origin: std::sync::Mutex::new(None),
+                message_marks: std::sync::Mutex::new(HashMap::new()),
             })
+        }
+
+        /// Claim the item `id` as one whose envelope carried `marks`, as the
+        /// comms queue does for a peer message. The claim keeps them only
+        /// for a sender whose authentication was established.
+        fn carry_marks(&self, id: InteractionId, marks: meerkat_core::comms::PeerMessageMarks) {
+            self.message_marks
+                .lock()
+                .expect("message marks mutex")
+                .insert(id, marks);
         }
 
         /// Claim every later item as carrying `origin`, as an in-process
@@ -8814,6 +8858,13 @@ mod tests {
                 .lock()
                 .expect("governed origin mutex")
                 .clone();
+            let message_marks = self
+                .message_marks
+                .lock()
+                .expect("message marks mutex")
+                .get(&raw_item_id)
+                .cloned()
+                .unwrap_or_default();
             Some(
                 PeerIngressQueueClaim::from_comms_queue(
                     claim_id,
@@ -8824,7 +8875,8 @@ mod tests {
                     Arc::clone(self) as Arc<dyn PeerIngressClaimLease>,
                 )
                 .with_sender_authentication(sender_authentication)
-                .with_governed_send_origin(governed_send_origin),
+                .with_governed_send_origin(governed_send_origin)
+                .with_message_marks(message_marks),
             )
         }
     }

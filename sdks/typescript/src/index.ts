@@ -311,6 +311,7 @@ export type {
   WorkItemFilter,
   WorkItemOwner,
   WorkItemRef,
+  WorkItemView,
   WireControlScope,
   WireFlowFailureDetail,
   WireFlowTurnOutcome,
@@ -329,6 +330,7 @@ export {
   parseWorkGraphItemsResponse,
   parseWorkGraphSnapshot,
   parseWorkItem,
+  parseWorkItemView,
 } from "./types.js";
 
 export {

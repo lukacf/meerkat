@@ -888,6 +888,9 @@ pub(crate) enum MeerkatMachineCommand {
         admission_requirement: crate::accept::AdmissionRequirement,
         member_residency: MemberResidencyExpectation,
         expected_attachment: Option<RuntimeExecutorAttachmentWitness>,
+        /// The delivery marks the claim of a peer message held, kept on the
+        /// accepted input's row. Empty for every other input.
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     },
     AcceptWithoutWake {
         session_id: SessionId,

@@ -166,7 +166,7 @@ impl GatewayHostComposition for ObservedHost {
 
     // Every other hook of the trait is handed to the same Toolkit host too,
     // unobserved, so native is answered by the product host and not by the
-    // trait's default: the three it overrides today (the stop of admission,
+    // trait's default: the hooks it overrides today (the stop of admission,
     // the agent customizer, the host routes) and the ones it may override
     // later.
     fn provider_auth_persistence(

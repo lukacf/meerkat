@@ -145,7 +145,7 @@ impl GatewayHostComposition for Host {
 
     // Every other hook of the trait is handed to the product host as well,
     // so this driver runs what the product host answers and not the trait's
-    // default: the three it overrides today (the operation review, the stop
+    // default: the hooks it overrides today (the operation review, the stop
     // of admission, the agent customizer) and the ones it may override later.
     fn provider_auth_persistence(
         &self,

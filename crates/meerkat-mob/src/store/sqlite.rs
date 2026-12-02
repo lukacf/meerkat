@@ -766,9 +766,11 @@ where
 /// operation guard), with the count of that work behind it.
 ///
 /// The fields drop in this order: the hold first, the count after. Where
-/// the task that awaited the work was aborted, the runtime drops this
-/// answer on the blocking thread, so the hold is released before the
-/// work's owner stops counting it. A caller that is still there takes the
+/// the task that awaited the work was aborted, nobody takes this answer:
+/// the runtime drops it on the blocking thread, or, where the work had
+/// already returned, whoever drops the join handle does. On either thread
+/// the hold is released before the work's owner stops counting it. A
+/// caller that is still there takes the
 /// hold ([`Self::take`]) and the count falls then: the hold is the
 /// caller's from there on.
 struct HeldAnswer<T> {

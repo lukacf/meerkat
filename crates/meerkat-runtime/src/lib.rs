@@ -79,6 +79,7 @@ pub mod tokio {
 pub use ::tokio;
 
 pub mod accept;
+pub mod alert_user;
 #[cfg(all(feature = "local-authorization", not(target_arch = "wasm32")))]
 pub mod approval_grants;
 pub mod ask_user;

@@ -1,0 +1,28 @@
+/// One durable decision's row: its immutable descriptor, the state of its
+/// generated machine, and the records its owner service keeps beside it.
+/// Only the owner service writes rows, each write conditional on the
+/// revision it read. A hold builds one with [`Self::held`]; it may gain
+/// records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct StoredDecision {
+    pub decision_id: DecisionId,
+    pub descriptor: DecisionDescriptor,
+    pub state: DecisionMachineState,
+    /// The latest complete presentation per audience, at most
+    /// [`DECISION_PRESENTATIONS_MAX`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presentations: Vec<PresentationRecord>,
+    /// Set exactly when the decision was decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<DecisionOutcome>,
+    /// The owner's typed permanent refusal of an execution-refused decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_refusal: Option<DecisionReference>,
+    /// The receipt that settled the requester notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_receipt: Option<ApprovalConsentDeliveryState>,
+    /// The row's revision: 1 at the hold, one more at each write.
+    pub revision: u64,
+}

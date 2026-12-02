@@ -72,6 +72,7 @@ rust_library(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = glob(["src/**/*.rs"]),
@@ -135,6 +136,7 @@ rust_library(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = glob(["src/**/*.rs"]),
@@ -219,6 +221,7 @@ rust_library(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = glob(["src/**/*.rs"]),
@@ -284,6 +287,7 @@ rust_library(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = glob(["src/**/*.rs"]),
@@ -355,6 +359,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = glob(["src/**/*.rs"]),
@@ -371,9 +376,11 @@ rust_test(
     size = "large",
     data = [
         "//:test_fixtures",
+        "//crates/meerkat-core:package_runfiles",
         "//crates/meerkat-machine-kernels:package_runfiles",
         "//crates/meerkat-machine-schema:package_runfiles",
         "//crates/meerkat-mob:package_runfiles",
+        "//crates/meerkat-store:package_runfiles",
         "//tests/fixtures/machine-dsl-tests:package_runfiles",
         "//tests/fixtures/mcp-test-server:package_runfiles",
         "//tests/fixtures/surface-build-fixtures:package_runfiles",
@@ -446,6 +453,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -534,6 +542,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -619,6 +628,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -704,6 +714,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -791,6 +802,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -878,6 +890,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -965,6 +978,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -1058,6 +1072,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -1143,6 +1158,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -1228,6 +1244,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -1313,6 +1330,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -1398,6 +1416,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -1483,6 +1502,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -1568,6 +1588,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -1653,6 +1674,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -1740,6 +1762,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -1827,6 +1850,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -1914,6 +1938,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -1999,6 +2024,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -2084,6 +2110,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -2169,6 +2196,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -2256,6 +2284,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -2341,6 +2370,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -2426,6 +2456,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -2511,6 +2542,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -2598,6 +2630,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -2689,6 +2722,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -2780,6 +2814,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -2865,6 +2900,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -2952,6 +2988,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -3037,6 +3074,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -3122,6 +3160,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -3207,6 +3246,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -3292,6 +3332,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -3379,6 +3420,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -3464,6 +3506,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -3549,6 +3592,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -3636,6 +3680,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -3721,6 +3766,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -3809,6 +3855,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -3897,6 +3944,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -3984,6 +4032,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -4071,6 +4120,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -4158,6 +4208,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [
@@ -4243,6 +4294,7 @@ rust_test(
         "tests/fixtures/v0_9_15_inputs_of_a_turn_refused_for_its_level.json",
         "tests/fixtures/v0_9_19_input_state_serde.rs.txt",
         "tests/fixtures/v0_9_19_input_terminal_outcome.rs.txt",
+        "tests/fixtures/v0_9_19_stored_decision.rs.txt",
         "tests/fixtures/v0_9_4_input_terminal_outcome.rs.txt",
     ],
     srcs = [

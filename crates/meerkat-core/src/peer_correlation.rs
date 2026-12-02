@@ -524,11 +524,21 @@ impl PeerInputEndOutcome {
 /// ([`crate::handles::PeerInteractionHandle::end_answer_owed`]): the peer it
 /// is owed to, and how the input ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct OwedPeerEndAnswer {
     /// The peer the input came from, as its admission recorded it.
     pub addressee: crate::comms::PeerId,
     /// Which of the two ends it was.
     pub outcome: PeerInputEndOutcome,
+}
+
+impl OwedPeerEndAnswer {
+    /// The owed answer, member by member. The struct may gain members:
+    /// outside this crate it is built here, never by a literal.
+    #[must_use]
+    pub fn new(addressee: crate::comms::PeerId, outcome: PeerInputEndOutcome) -> Self {
+        Self { addressee, outcome }
+    }
 }
 
 /// Typed lifecycle state of an interaction stream reservation (U6 / dogma #5).

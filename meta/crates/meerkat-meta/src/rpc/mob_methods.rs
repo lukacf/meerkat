@@ -2354,6 +2354,34 @@ pub(super) async fn handle_cross_mob_peer_info(
                 {
                     fields.insert("dialable_address".to_string(), Value::String(dialable));
                 }
+                // The mob's wake contact, for a member with a socket
+                // endpoint: four text values, present together or not at
+                // all. `wire_local` on the peer's gateway takes them under
+                // the same names with a `remote_` prefix.
+                if let (Some(contact), Some(fields)) = (facts.wake_contact, result.as_object_mut())
+                {
+                    fields.insert(
+                        "wake_contact_name".to_string(),
+                        Value::String(contact.name.as_str().to_string()),
+                    );
+                    fields.insert(
+                        "wake_contact_peer_id".to_string(),
+                        Value::String(contact.peer_id.to_string()),
+                    );
+                    fields.insert(
+                        "wake_contact_address".to_string(),
+                        Value::String(contact.address.to_string()),
+                    );
+                    fields.insert(
+                        "wake_contact_pubkey_b64".to_string(),
+                        Value::String(
+                            meerkat_comms::PubKey::new(contact.pubkey)
+                                .to_pubkey_string()
+                                .trim_start_matches("ed25519:")
+                                .to_string(),
+                        ),
+                    );
+                }
                 JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: response_id,
@@ -3966,6 +3994,25 @@ pub(super) async fn handle_cross_mob_wire_local(
             let owned_addr = addr.to_string();
             let owned_identity_runtime = identity_runtime.cloned();
             let borrowed_identity_runtime = identity_runtime.cloned();
+            // The wake contact the peer gateway's `peer_info` gave with
+            // its member's endpoint: read as a typed descriptor here, or
+            // refused; an answer without one records none.
+            let remote_wake_contact = match parse_optional_wake_contact(params) {
+                Ok(value) => value,
+                Err(err) => {
+                    return JsonRpcResponse {
+                        jsonrpc: JSONRPC_VERSION.to_string(),
+                        id: response_id,
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32602,
+                            message: format!("Invalid params: {err}"),
+                            data: None,
+                        }),
+                    };
+                }
+            };
+            let owned_wake_contact = remote_wake_contact.clone();
             match run_cross_mob_local_member_operation(
                 runtime,
                 runtime_owner,
@@ -3988,7 +4035,19 @@ pub(super) async fn handle_cross_mob_wire_local(
                             owned_identity_runtime.as_ref(),
                         )
                         .await
-                        .map_err(|err| err.to_string())
+                        .map_err(|err| err.to_string())?;
+                    if let Some(contact) = owned_wake_contact {
+                        hosted
+                            .record_local_wire_wake_contact(
+                                &owned_local,
+                                &owned_comms_name,
+                                contact,
+                                owned_identity_runtime.as_ref(),
+                            )
+                            .await
+                            .map_err(|err| err.to_string())?;
+                    }
+                    Ok::<(), String>(())
                 },
                 || async move {
                     local_mob
@@ -4001,7 +4060,19 @@ pub(super) async fn handle_cross_mob_wire_local(
                             borrowed_identity_runtime.as_ref(),
                         )
                         .await
-                        .map_err(|err| err.to_string())
+                        .map_err(|err| err.to_string())?;
+                    if let Some(contact) = remote_wake_contact {
+                        local_mob
+                            .record_local_wire_wake_contact(
+                                local,
+                                comms_name,
+                                contact,
+                                borrowed_identity_runtime.as_ref(),
+                            )
+                            .await
+                            .map_err(|err| err.to_string())?;
+                    }
+                    Ok::<(), String>(())
                 },
             )
             .await
@@ -4103,6 +4174,53 @@ pub(super) async fn handle_label_method(
 // ---------------------------------------------------------------------------
 // Cross-mob peer trust — Ed25519 peer descriptor support
 // ---------------------------------------------------------------------------
+
+/// The wake contact a peer gateway's `peer_info` answer gave beside its
+/// member's endpoint (`wake_contact_name`, `wake_contact_peer_id`,
+/// `wake_contact_address`, `wake_contact_pubkey_b64`), as `wire_local`
+/// takes it under the same names with a `remote_` prefix: read at once as
+/// a typed descriptor. All four are given, or none; the address is a
+/// `tcp://` address, and the peer id is the one the key gives.
+fn parse_optional_wake_contact(
+    params: &Value,
+) -> Result<Option<meerkat_core::comms::TrustedPeerDescriptor>, String> {
+    let text = |field: &str| -> Result<Option<&str>, String> {
+        match params.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_str()
+                .map(|text| Some(text).filter(|text| !text.is_empty()))
+                .ok_or_else(|| format!("{field} must be a string")),
+        }
+    };
+    let name = text("remote_wake_contact_name")?;
+    let peer_id = text("remote_wake_contact_peer_id")?;
+    let address = text("remote_wake_contact_address")?;
+    let pubkey = parse_optional_pubkey(params, "remote_wake_contact_pubkey_b64")?;
+    match (name, peer_id, address, pubkey) {
+        (None, None, None, None) => Ok(None),
+        (Some(name), Some(peer_id), Some(address), Some(pubkey)) => {
+            if !address.starts_with("tcp://") {
+                return Err("remote_wake_contact_address must be a tcp:// address".to_string());
+            }
+            let contact = meerkat_core::comms::TrustedPeerDescriptor::unsigned_with_pubkey(
+                name, peer_id, pubkey, address,
+            )
+            .map_err(|err| format!("remote wake contact: {err}"))?;
+            meerkat_core::comms::TrustedPeerDescriptor::validate_pubkey_for_peer_id(
+                contact.peer_id,
+                &contact.pubkey,
+            )
+            .map_err(|err| format!("remote wake contact: {err}"))?;
+            Ok(Some(contact))
+        }
+        _ => Err(
+            "remote_wake_contact_name, remote_wake_contact_peer_id, remote_wake_contact_address \
+             and remote_wake_contact_pubkey_b64 are given together or not at all"
+                .to_string(),
+        ),
+    }
+}
 
 /// Parse an optional `<field>` (base64 Ed25519 pubkey) from a params object.
 ///

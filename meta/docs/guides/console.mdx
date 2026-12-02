@@ -881,6 +881,35 @@ log is: across restarts for `rpc_gateway` over a state directory or a host
 store realm and for `meta_gateway` with persistent sessions, and for the
 life of the process otherwise.
 
+### Inbox
+
+An agent's details pane has an **Inbox** section: what the agent was sent
+and has not finished. It lists what is queued for the agent, what waits for
+a run and what a run has taken, what was delivered and what ended recently,
+with the sender's name first and a count per sender. It shows no text of any
+message. Ids show with **Show technical IDs**.
+
+- You see what you may see. Unless you are a named access administrator the
+  section reads "May be incomplete" on every read and lists only what agents
+  you are shown have sent that is queued, waiting or running now. A message
+  a person sent from the console, a flow step, an event or the system's
+  own input, anything from a peer outside the team, a notice that one of
+  the agent's peers was added, retired or unwired, a row whose sender is not
+  known and anything sent by an agent you are not shown are left out, and
+  the section does not say whether there is any; the delivered and recently
+  ended parts read "Not shown to you". On a console with no named
+  administrator that holds for everyone: you do not see your own message to
+  an agent in its Inbox.
+- A part that could not be read reads "Not read" with the cause. It is never
+  shown as an empty list, and a sender's count that was not read is never
+  shown as a zero.
+- The section is there for the agents of the console's own team, of a team
+  hosted beside it, and of a team an agent of the console's own team made.
+  A sender is shown as the agent of the inbox's own team, never as another
+  team's agent of the same name. The section does not wake a team: for an
+  agent whose team is not loaded it is not shown. An agent of a team nested
+  under a hosted team has no Inbox section in this version.
+
 ### Schedules
 
 An agent's details pane (**Details** in the roster, or **Inspect agent** in
@@ -1691,6 +1720,11 @@ Primary RPC methods on `/console/rpc`:
   A named member the caller is shown no member under reads `hidden`, with no
   fact, and a fact that was not read is never spelled as a zero. See
   [`meta/mob_status`](/api/rpc#meta%2Fmob_status-console).
+- `meta/member_inbox` - what one agent of a mob the caller may address was
+  sent and has not finished, by sender, as the caller is shown it
+  (`agent.view`). A name
+  the caller is not shown is answered exactly as a name no member holds. See
+  [`meta/member_inbox`](/api/rpc#meta%2Fmember_inbox-console).
 - `meta/identity/warm` - builds one identity's member without a turn and
   writes its tool record, with the result and error codes of the stdio
   gateway's [`meta/identity/warm`](/api/rpc#meta%2Fidentity%2Fwarm). Gated by the

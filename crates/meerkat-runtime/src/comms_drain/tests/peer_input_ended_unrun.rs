@@ -1110,4 +1110,5 @@ async fn an_answer_the_observer_of_an_inputs_end_is_sending_is_counted_for_the_s
 }
 
 /// A loop that stops by itself, and the path of its watcher.
+mod latest_brief;
 mod loop_stops_by_itself;

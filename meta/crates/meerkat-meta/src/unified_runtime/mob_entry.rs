@@ -61,6 +61,11 @@ pub(super) struct MobEntry {
     /// closes it.
     pub(super) cross_mob_routes:
         std::sync::OnceLock<Arc<super::cross_mob_routes::CrossMobWakeRoutes>>,
+    /// Whether this entry handed its mob the wake contacts the gateway
+    /// recorded for its cross-gateway links
+    /// ([`Self::supply_recorded_wake_contacts`]): once, at the entry's first
+    /// load.
+    pub(super) recorded_wake_contacts_supplied: std::sync::atomic::AtomicBool,
     pub(super) mob_events_subscriber_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     /// Actor-loop liveness probe: a periodic O(1) round trip through the
     /// serialized mob command loop that pages (`ErrorEvent::ActorLoopStalled`)
@@ -912,6 +917,28 @@ impl<'rt> MobEntryRef<'rt> {
             remote_peer_id,
             remote_address,
             remote_pubkey,
+            identity_runtime,
+        )
+        .await
+    }
+
+    /// Record the wake contact that came with the endpoint of the peer
+    /// `remote_comms_name`, for the member `local_member_id` of the resolved
+    /// mob, which is wired to that peer
+    /// ([`Self::wire_local_with_identity_runtime`]): the mob takes it, and
+    /// the gateway records the link with it.
+    pub(crate) async fn record_local_wire_wake_contact(
+        &self,
+        local_member_id: &str,
+        remote_comms_name: &str,
+        contact: meerkat_core::comms::TrustedPeerDescriptor,
+        identity_runtime: Option<&Arc<crate::identity_first::IdentityRuntime>>,
+    ) -> Result<(), super::cross_mob::WakeContactRefusal> {
+        super::cross_mob::record_local_wire_wake_contact_in(
+            self,
+            local_member_id,
+            remote_comms_name,
+            contact,
             identity_runtime,
         )
         .await

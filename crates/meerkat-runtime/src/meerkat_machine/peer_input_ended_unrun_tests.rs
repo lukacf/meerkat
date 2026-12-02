@@ -35,19 +35,19 @@ const BOUND: Duration = Duration::from_secs(30);
 
 /// The answer owed to `peer` for an input that ended without a run.
 fn unrun(peer: PeerId) -> Option<OwedPeerEndAnswer> {
-    Some(OwedPeerEndAnswer {
-        addressee: peer,
-        outcome: PeerInputEndOutcome::EndedWithoutRun,
-    })
+    Some(OwedPeerEndAnswer::new(
+        peer,
+        PeerInputEndOutcome::EndedWithoutRun,
+    ))
 }
 
 /// The answer owed to `peer` for an input that was taken up and ended
 /// unfinished.
 fn unfinished(peer: PeerId) -> Option<OwedPeerEndAnswer> {
-    Some(OwedPeerEndAnswer {
-        addressee: peer,
-        outcome: PeerInputEndOutcome::EndedUnfinished,
-    })
+    Some(OwedPeerEndAnswer::new(
+        peer,
+        PeerInputEndOutcome::EndedUnfinished,
+    ))
 }
 
 /// The machine's key for a canonical peer id.

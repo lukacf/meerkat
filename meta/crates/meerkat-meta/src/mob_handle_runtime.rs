@@ -12324,6 +12324,11 @@ struct MobRuntimeProcessPart {
     member_model_config: Option<Arc<meerkat::Config>>,
     agent_mob_mcp_state: Option<Arc<meerkat_mob_mcp::MobMcpState>>,
     implicit_delegate_retirement_overrides: Option<ImplicitDelegateRetirementOverrides>,
+    /// The gateway's record of its members' links to members of other
+    /// gateways: one slot for every mob of the process, filled once where
+    /// the runtime is composed (see
+    /// [`crate::unified_runtime::cross_mob::CrossGatewayLinkRecords`]).
+    cross_gateway_links: crate::unified_runtime::cross_mob::CrossGatewayLinkRecords,
     binary_blob_store: Option<Arc<dyn BinaryBlobStore>>,
     /// Slot shared with the agent mob-tool dispatchers. A console-bearing
     /// runtime fills it so agent-tool spawns project into the console.
@@ -13960,6 +13965,7 @@ impl MobRuntime {
                 member_model_config,
                 agent_mob_mcp_state,
                 implicit_delegate_retirement_overrides,
+                cross_gateway_links: Default::default(),
                 binary_blob_store,
                 console_spawn_sink_slot,
                 composition_release: Some(spec.composition_release),
@@ -14058,6 +14064,7 @@ impl MobRuntime {
                 member_model_config: None,
                 agent_mob_mcp_state: None,
                 implicit_delegate_retirement_overrides: None,
+                cross_gateway_links: Default::default(),
                 binary_blob_store: None,
                 console_spawn_sink_slot: None,
                 composition_release: None,
@@ -14940,6 +14947,15 @@ impl MobRuntime {
         &self,
     ) -> Option<ImplicitDelegateRetirementOverrides> {
         self.process.implicit_delegate_retirement_overrides.clone()
+    }
+
+    /// The gateway's record of cross-gateway links: the process's one slot,
+    /// shared by every clone of this runtime and by the runtime of every
+    /// mob the process hosts.
+    pub(crate) fn cross_gateway_links(
+        &self,
+    ) -> &crate::unified_runtime::cross_mob::CrossGatewayLinkRecords {
+        &self.process.cross_gateway_links
     }
 
     pub async fn set_baseline_member_specs(&self, specs: Vec<SpawnMemberSpec>) {

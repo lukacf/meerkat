@@ -20,6 +20,16 @@ import { ROSTER_LISTING_SUPERSEDED_NOTE, type AgentIdentityControls } from "../l
 import type { IdentityChangesApi } from "../lib/use-identity-changes";
 import { AgentChangePanel, type OpenAgentChange } from "./IdentityChangePanels";
 import { useMeasuredWidth } from "../lib/use-element-width";
+import {
+  inboxCauseWords,
+  type InboxDeliveredRow,
+  type InboxInputRow,
+  type InboxPart,
+  type InboxQueuedRow,
+  type InboxSender,
+  type InboxSenderRow,
+  type MemberInbox,
+} from "../lib/member-inbox";
 import { CopyButton } from "../../../packages/console-components/src/copy-button";
 import {
   ActivityBars,
@@ -42,6 +52,7 @@ import {
   StatusMark,
   StatusPill,
   TechnicalDetails,
+  TechnicalId,
   agentDisplayName,
   formatClockTime,
   humanizeEnum,
@@ -49,6 +60,7 @@ import {
   statusTone,
   useAgentDirectory,
   useConsoleNavigation,
+  usePanelOptions,
   useShowTechnicalIds,
   type MenuEntry,
   type SummaryFact,
@@ -629,6 +641,236 @@ export function AgentDetailsPanel({
         {children}
       </PanelBody>
     </PanelShell>
+  );
+}
+
+/** A sender, named first: an agent by its name, a peer by the name it gave.
+ * Its id is secondary and shows with the pane's "Show technical IDs". An
+ * agent is shown from the roster under the key its row has there; an agent
+ * the roster has no row of is shown by its name alone and is no link, so
+ * that no agent of another team with the same name is shown in its place. */
+function InboxSenderName({ from, showIds }: { from: InboxSender; showIds: boolean }) {
+  if (from.kind === "member") {
+    if (from.rowKey === null) {
+      return (
+        <span className="agent-details__inbox-sender" title="This agent is not in the list">
+          {from.agentIdentity}
+        </span>
+      );
+    }
+    return <AgentName id={from.rowKey ?? from.agentIdentity} avatar={18} link />;
+  }
+  if (from.kind === "peer") {
+    return (
+      <span className="agent-details__inbox-sender" title={from.peerId}>
+        {from.displayName || "A peer outside this team"}
+        {showIds ? <TechnicalId value={from.peerId} label="Peer ID" /> : null}
+      </span>
+    );
+  }
+  if (from.kind === "no_peer") return <span className="agent-details__inbox-sender">Not from an agent</span>;
+  return <span className="agent-details__inbox-sender">Sender not known</span>;
+}
+
+/** A sender's count of one part: its number, or that it was not read. */
+function inboxCountWords(part: InboxPart<number>, word: string): string | null {
+  if (part.state === "observed") return part.value ? `${part.value} ${word}` : null;
+  if (part.state === "hidden") return null;
+  return `${word} not read`;
+}
+
+/**
+ * One part of the inbox. A part that was read lists its rows, or says that
+ * it holds none. A part that was not read says so with its cause, and a
+ * part that is not shown to this person says that: neither is ever drawn
+ * as an empty list.
+ */
+function InboxPartBlock<T>({
+  label,
+  part,
+  none,
+  testId,
+  row,
+}: {
+  label: string;
+  part: InboxPart<T[]>;
+  /** What an observed part with no row says. */
+  none: string;
+  testId: string;
+  row: (entry: T, index: number) => React.ReactNode;
+}) {
+  return (
+    <Part
+      label={label}
+      action={part.state === "observed" && part.value.length ? String(part.value.length) : undefined}
+      testId={testId}
+    >
+      {part.state === "observed" ? (
+        part.value.length ? (
+          <ol className="agent-details__inbox-rows">{part.value.map(row)}</ol>
+        ) : (
+          <p className="agent-details__muted" data-inbox-part="none">{none}</p>
+        )
+      ) : part.state === "not_observed" ? (
+        <p className="agent-details__muted" data-inbox-part="not-read">Not read: {inboxCauseWords(part.cause)}.</p>
+      ) : part.state === "hidden" ? (
+        <p className="agent-details__muted" data-inbox-part="hidden">Not shown to you.</p>
+      ) : (
+        <p className="agent-details__muted" data-inbox-part="not-read">
+          Not read: this console does not know the form of the gateway's answer.
+        </p>
+      )}
+    </Part>
+  );
+}
+
+/**
+ * The Inbox section of an agent's details: what the agent was sent and has
+ * not finished, by sender, with clocks. It shows what the gateway answered
+ * the person who asks and nothing else. The answer holds no message text.
+ */
+export function AgentInboxSection({
+  identity,
+  load,
+  refreshToken,
+}: {
+  identity: string;
+  /** Reads the agent's inbox. */
+  load: (identity: string) => Promise<MemberInbox>;
+  /** Reads the inbox again when it changes. */
+  refreshToken?: unknown;
+}): React.JSX.Element {
+  const { showTechnicalIds: showIds } = usePanelOptions();
+  const [state, setState] = React.useState<
+    { status: "loading" } | { status: "read"; inbox: MemberInbox } | { status: "failed"; words: string }
+  >({ status: "loading" });
+  const loadRef = React.useRef(load);
+  loadRef.current = load;
+  React.useEffect(() => {
+    let active = true;
+    loadRef.current(identity).then(
+      (inbox) => { if (active) setState({ status: "read", inbox }); },
+      (error: unknown) => {
+        if (!active) return;
+        const words = error instanceof Error && error.message ? error.message : "the gateway did not answer";
+        setState({ status: "failed", words });
+      },
+    );
+    return () => { active = false; };
+  }, [identity, refreshToken]);
+  const inbox = state.status === "read" ? state.inbox : null;
+  const inputRow = (clock: "admitted" | "updated") => (entry: InboxInputRow) => {
+    const at = clock === "admitted" ? entry.admittedAt : entry.updatedAt ?? entry.admittedAt;
+    return (
+      <li key={entry.inputId} className="agent-details__inbox-row" title={entry.inputId}>
+        <InboxSenderName from={entry.from} showIds={showIds} />
+        <span className="agent-details__inbox-words">
+          {humanizeEnum(entry.outcome ?? entry.phase)}
+          {entry.outcomeReason ? ` (${humanizeEnum(entry.outcomeReason).toLowerCase()})` : ""}
+        </span>
+        {at ? <RelativeTime value={at} prefix={clock} className="agent-details__inbox-clock" /> : null}
+        {showIds ? <TechnicalId value={entry.inputId} label="Input ID" /> : null}
+      </li>
+    );
+  };
+  return (
+    <PanelSection label="Inbox" headerAs="h3" padded testId={`inspect-inbox:${identity}`}>
+      {state.status === "loading" ? (
+        <p className="agent-details__muted" data-testid={`inspect-inbox-loading:${identity}`}>Reading the inbox.</p>
+      ) : state.status === "failed" ? (
+        <Notice tone="neutral" testId={`inspect-inbox-failed:${identity}`}>
+          The inbox was not read: {state.words}
+        </Notice>
+      ) : inbox ? (
+        <>
+          {inbox.complete ? null : (
+            <p className="agent-details__inbox-note" data-testid={`inspect-inbox-incomplete:${identity}`}>
+              May be incomplete. It lists only what agents you are shown have sent and that is queued, waiting or
+              running now. What a person, a flow, an event or the system sent, what a peer outside this team sent, a
+              notice that a peer of the agent was added, retired or unwired, anything whose sender is not known and
+              anything from an agent you are not shown are left out, and this list does not say whether there is any.
+            </p>
+          )}
+          <InboxPartBlock
+            label="By sender"
+            part={inbox.senders}
+            none="No sender has anything here."
+            testId={`inspect-inbox-senders:${identity}`}
+            row={(entry: InboxSenderRow, index) => {
+              const counts = [
+                inboxCountWords(entry.queued, "queued"),
+                inboxCountWords(entry.waiting, "waiting"),
+                inboxCountWords(entry.running, "running"),
+                inboxCountWords(entry.deliveredKept, "delivered"),
+              ].filter((words): words is string => words !== null);
+              return (
+                <li key={index} className="agent-details__inbox-row">
+                  <InboxSenderName from={entry.from} showIds={showIds} />
+                  <span className="agent-details__inbox-words">{counts.length ? counts.join(" · ") : "nothing now"}</span>
+                </li>
+              );
+            }}
+          />
+          <InboxPartBlock
+            label="Queued"
+            part={inbox.queued}
+            none="Nothing is queued."
+            testId={`inspect-inbox-queued:${identity}`}
+            row={(entry: InboxQueuedRow, index) => (
+              <li key={index} className="agent-details__inbox-row" title={entry.interactionId ?? undefined}>
+                <InboxSenderName from={entry.from} showIds={showIds} />
+                <span className="agent-details__inbox-words">{humanizeEnum(entry.kind)}</span>
+                {entry.queuedAt ? <RelativeTime value={entry.queuedAt} prefix="queued" className="agent-details__inbox-clock" /> : null}
+                {showIds && entry.interactionId ? <TechnicalId value={entry.interactionId} label="Interaction ID" /> : null}
+              </li>
+            )}
+          />
+          <InboxPartBlock
+            label="Waiting"
+            part={inbox.waiting}
+            none="Nothing is waiting."
+            testId={`inspect-inbox-waiting:${identity}`}
+            row={inputRow("admitted")}
+          />
+          <InboxPartBlock
+            label="Running"
+            part={inbox.running}
+            none="Nothing is running."
+            testId={`inspect-inbox-running:${identity}`}
+            row={inputRow("admitted")}
+          />
+          <InboxPartBlock
+            label="Delivered"
+            part={inbox.delivered}
+            none="No delivered item is kept."
+            testId={`inspect-inbox-delivered:${identity}`}
+            row={(entry: InboxDeliveredRow, index) => (
+              <li key={index} className="agent-details__inbox-row" title={entry.interactionId ?? undefined}>
+                <InboxSenderName from={entry.from} showIds={showIds} />
+                <span className="agent-details__inbox-words">
+                  {humanizeEnum(entry.kind)}
+                  {" · "}
+                  {entry.outcome.by === "runtime"
+                    ? humanizeEnum(entry.outcome.answer).toLowerCase()
+                    : entry.outcome.by === "control"
+                      ? "handed to control"
+                      : "outcome not known"}
+                </span>
+                {entry.deliveredAt ? <RelativeTime value={entry.deliveredAt} prefix="delivered" className="agent-details__inbox-clock" /> : null}
+                {showIds && entry.inputId ? <TechnicalId value={entry.inputId} label="Input ID" /> : null}
+              </li>
+            )}
+          />
+          <InboxPartBlock
+            label="Recently ended"
+            part={inbox.ended}
+            none="Nothing ended recently."
+            testId={`inspect-inbox-ended:${identity}`}
+            row={inputRow("updated")}
+          />
+        </>
+      ) : null}
+    </PanelSection>
   );
 }
 

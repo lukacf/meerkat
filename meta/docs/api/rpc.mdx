@@ -378,7 +378,10 @@ the member declaration and tool grant families) is
 served with the identity context of the mob the request names: that mob's
 own agents, their bindings and their memory. A mob of a host that composed
 no identity context is served without one, as the launch mob of that host
-is. Only where the launch composed an identity context and the named mob
+is (see
+[Methods that need an identity runtime](#methods-that-need-an-identity-runtime)
+for what such a mob answers). Only where the launch composed an identity
+context and the named mob
 holds none is such a method refused: with `-32602` and `data`
 `{"kind": "foreign_mob_target", "requested_mob_id": "...", "gateway_mob_id": "...", "hosted": true, "identity_context": false}`.
 It is not the `-32601` of a method the gateway does not have, so no client
@@ -478,6 +481,79 @@ refusal of a mob id is `-32602` with `data.kind = "foreign_mob_target"`,
 with `data.hosted` where the gateway hosts the mob and the request is not
 served for it, and with `data.identity_context = false` where that is
 because the mob has no identity context.
+
+### Methods that need an identity runtime
+
+A gateway composes an identity runtime for its launch mob when the host that
+starts it supplies a roster provider (the roster provider of the SDK
+builders). The methods below work with that runtime, and `meta/capabilities`
+lists them in `methods` only where the mob it is asked about has an identity
+context:
+
+- The sends to an agent and their waits: `meta/send`, `meta/send_status`,
+  `meta/interact`, `meta/dispatch`, `meta/recover_delivery`,
+  `meta/registered_spec`, `meta/subscribe`, `meta/turn_result`,
+  `meta/wait_for_turn`, `meta/wait_for_completion` and
+  `meta/completion_cursor`.
+- The life of an agent: `meta/status_identity`, `meta/inspect_identity`,
+  `meta/respawn`, `meta/retire`, `meta/reset`, `meta/delete_identity`,
+  `meta/reconcile_identity`, `meta/identity/warm`,
+  `meta/status_identity_bootstrap` and `meta/wait_identity_bootstrap`.
+- The operator instructions: `meta/set_instruction`,
+  `meta/revoke_instruction`, `meta/instruction_status`,
+  `meta/member_activate_instruction` and
+  `meta/member_instruction_activations`.
+- The operator transcript verbs: `meta/compact_member`,
+  `meta/bound_member_transcript` and `meta/prune_member_system_rows`.
+
+Where the request's mob is served without an identity context (the launch
+mob of a gateway that composed none, and a mob that gateway hosts beside it,
+which is served as its launch mob is),
+each of these methods answers a request with the error `-32601` and the
+message `identity-first runtime not configured`, with no `data`. A
+notification gets no answer. The method did nothing: it read no agent and
+changed nothing, and the same request gets the same answer until the gateway
+is started with a roster provider. The code is the one of a method the
+gateway does not have, so a client cannot tell the two apart by the code;
+read the `methods` of `meta/capabilities` before calling one of them.
+
+A check the gateway makes before a method's own step still answers first. A
+candidate launch refuses several of these methods (`meta/send`,
+`meta/retire` and `meta/set_instruction` among them) with `-32047`
+`candidate_launch` (see
+[Meta-specific error codes](#meta-specific-error-codes)), and
+`meta/wait_for_turn` answers `-32602` for an invalid `timeout_ms`.
+
+The agent memory methods (`meta/agent_memory/remember`, `forget`, `recall`,
+`update` and `manifest`) work with the identity runtime too. Without an
+identity context they answer `-32601` with the message
+`agent memory is not configured`.
+
+Two families are served with the identity runtime as well and are not among
+the methods above: the scoped tool grant methods (`meta/tool_grants/grant`,
+`revoke`, `list` and `audit`, see [Scoped tool grants](#scoped-tool-grants))
+and the family that creates, changes and lists a mob's long-term agents
+(`meta/identity/create`, `meta/identity/list` and the rest of the family of
+[Agent changes](#agent-changes); `meta/identity/warm` is one of the methods
+above and is not of that family). For a mob without an identity runtime
+each method of the two families answers `-32601` with the plain message
+`Method not found`, and `meta/capabilities` lists neither family.
+
+Two member methods need an identity runtime and say so with another answer.
+`meta/reload_member` and `meta/member_health` answer `-32000` with a message
+that says the method requires identity-first runtime authority, where
+neither the request's identity context nor the mob holds an identity
+runtime. `meta/capabilities` lists both on every launch, so its `methods`
+do not tell a client beforehand.
+
+The member declaration methods (`mob/adopt_member_identity_declaration`,
+`mob/apply_member_tool_declaration` and `mob/member_tool_declaration`) do
+not need an identity runtime.
+
+Where the launch composed an identity context and the mob a request names
+holds none, the refusal is the `-32602` with
+`data.identity_context = false` described under
+[Addressing a mob](#addressing-a-mob), not this `-32601`.
 
 ### Meta-specific error codes
 
@@ -4111,6 +4187,41 @@ Write an identity-scoped agent memory record for later per-turn and build-contex
 | `tags` | `string[]` | no | Optional labels for provider-side retrieval, max 32 entries and 64 bytes each |
 </Accordion>
 
+The result is the record as written: `memory_id`, `title`, `body`, `tags`,
+`created_at_ms`, `updated_at_ms` and, with the bundled store, `record_id`
+(see [Record ids](#record-ids)).
+
+#### Record ids
+
+With the bundled SQLite store an update writes a new version of a record and
+keeps the earlier ones. `memory_id` names one version: the id an update
+answers is a new one each time, and an earlier `memory_id` then names a
+version that is no longer active. `record_id` names the record: it is the id
+of the record's first version, it stays the same however often the record is
+updated, and it is the id the agent's own `memory` tool and the memory index
+in its context name the record by. So an id an agent wrote into a work item
+or a message is a `record_id`.
+
+- An answer of `remember`, `recall`, `manifest`, `update` and `forget`
+  that names a version carries the `record_id` of its record beside it. The
+  member is optional, so read it as one: a provider that keeps no record ids
+  does not answer it, neither does a `forget` that withdrew nothing, and an
+  answer is given without it when the store cannot name the record at that
+  moment (its other members are answered all the same).
+- `update`, `forget` and `recall` take an optional `record_id`. A request by
+  `record_id` reaches the record's active version, whichever version's id it
+  holds (the id of any version of a record is taken as its `record_id`).
+- `memory_id` keeps its meaning in every request and answer. A request that
+  names both must name one record with them and is then served as its
+  `memory_id` alone is; one that names two records is refused invalid params
+  (`-32602`) with `data.kind` `memory_target_mismatch`, and changes nothing.
+- Every id is read in the memory of the identity the request names. A
+  `record_id` of another identity's record is answered as an id no record
+  has, and so are two ids of such a record in one request, and its
+  `memory_id` in a `forget`.
+- A provider that keeps no record ids refuses a request by `record_id` as
+  unsupported (`-32601`).
+
 ### `meta/agent_memory/recall`
 
 Read identity-scoped agent memory records from the configured agent memory provider. This exposes the same durable record set used for per-turn and build-context injection. Unlike automatic injection, explicit recall reports provider errors to the caller.
@@ -4130,10 +4241,12 @@ use [`meta/agent_memory/manifest`](#meta%2Fagent_memory%2Fmanifest).
 | `query_text` | `string` | no | Raw query text for contextual providers, max 16 KiB |
 | `query_terms` | `string[]` | no | Additional deterministic terms for contextual providers |
 | `max_entries` | `integer` | no | Maximum records, default `8`, max `64` |
+| `record_id` | `string` | no | Read the one record this id names (see [Record ids](#record-ids)): its active version, or no record when it has none (unknown, forgotten, held for review, another identity's). The selection, the query and `max_entries` are then not consulted |
 </Accordion>
 
 The result is `{ "records": [...] }`; a record has `memory_id`, `title`,
-`body`, `tags`, `created_at_ms` and `updated_at_ms`.
+`body`, `tags`, `created_at_ms`, `updated_at_ms` and, with the bundled
+store, `record_id`.
 
 ### `meta/agent_memory/manifest`
 
@@ -4152,7 +4265,7 @@ bodies. The tier `full` returns every active record in one answer.
 <Accordion title="Result">
 | Field | Type | Description |
 |-------|------|-------------|
-| `records` | `object[]` | One entry per record: `id`, `kind`, `title`, `description`, `age_days` and, for a ranked record, `rank` |
+| `records` | `object[]` | One entry per record: `id` (the active version's id, the `memory_id` of the other methods), `kind`, `title`, `description`, `age_days`, for a ranked record `rank`, and with the bundled store `record_id` |
 </Accordion>
 
 ### `meta/agent_memory/update`
@@ -4160,15 +4273,25 @@ bodies. The tier `full` returns every active record in one answer.
 Replace an active agent memory record. The new title, body and tags become a
 new active record; the replaced one is no longer recalled or listed, and
 with the bundled store its text stays in the store like a forgotten
-record's. A
+record's. With the bundled store the new version keeps what the request
+cannot name: the record's kind and its description, the tag that records how
+an agent learned the fact (`epistemic:...`, kept beside the request's tags
+and not counted against their limit; a record holds at most 64 such tags,
+and an update cannot remove one),
+and, while the body is unchanged, the
+evidence and the verification claim that back it. A
 `memory_id` that is unknown, is not active (already replaced or forgotten)
-or belongs to another identity is refused invalid params (`-32602`).
+or belongs to another identity is refused invalid params (`-32602`). A
+request by `record_id` edits the record's active version instead, whichever
+version's id it holds, and is refused invalid params when the record has no
+active version (see [Record ids](#record-ids)).
 
 <Accordion title="Parameters">
 | Param | Type | Required | Description |
 |-------|------|----------|-------------|
 | `identity` | `string` | yes | Durable `AgentIdentity` that owns the memory |
-| `memory_id` | `string` | yes | The active record to replace |
+| `memory_id` | `string` | unless `record_id` | The active record to replace |
+| `record_id` | `string` | unless `memory_id` | The record to edit, by its record id |
 | `title` | `string` | yes | Short record title, max 200 bytes |
 | `body` | `string` | yes | Memory body, max 64 KiB |
 | `realm` | `string` | no | Memory realm, default `"default"` |
@@ -4179,7 +4302,8 @@ or belongs to another identity is refused invalid params (`-32602`).
 | Field | Type | Description |
 |-------|------|-------------|
 | `memory_id` | `string` | Id of the new active record |
-| `supersedes` | `string` | Id of the record it replaced |
+| `supersedes` | `string` | Id of the record it replaced: the `memory_id` the request named, or for a request by `record_id` the version that was active |
+| `record_id` | `string` | With the bundled store, the record's id, which the update leaves as it was |
 </Accordion>
 
 ### `meta/agent_memory/forget`
@@ -4211,13 +4335,15 @@ stays and how a realm's memory is removed.
 |-------|------|----------|-------------|
 | `identity` | `string` | yes | Durable `AgentIdentity` that owns the memory |
 | `realm` | `string` | no | Memory realm. Without one: `"default"` for the launch mob; for any other mob the request names with `mob_id` on the stdio gateway, that mob's own memory realm. A realm the request names is used as given |
-| `memory_id` | `string` | yes | Durable memory record id returned by `remember` or `recall` |
+| `memory_id` | `string` | unless `record_id` | Durable memory record id returned by `remember` or `recall`. With the bundled store it names one version: a `memory_id` whose version an update replaced withdraws that earlier version only, and the record stays recalled |
+| `record_id` | `string` | unless `memory_id` | The record to forget, by its record id (see [Record ids](#record-ids)): its active version is withdrawn, whichever version's id the request holds, or the named version itself while it is held for review |
 </Accordion>
 
 <Accordion title="Result">
 | Field | Type | Description |
 |-------|------|-------------|
-| `memory_id` | `string` | Requested memory id |
+| `memory_id` | `string` | Requested memory id; for a request by `record_id`, the id of the version that was withdrawn, or the requested `record_id` when nothing was withdrawn or the store cannot name the version |
+| `record_id` | `string` | With the bundled store and `deleted: true`, the id of the record the withdrawn version belongs to |
 | `deleted` | `boolean` | `true` when this call withdrew the record, `false` when there was nothing to withdraw: an unknown id, a record already forgotten, or a record of another identity. With the bundled store `true` means the record was marked tombstoned; its text stays in the store |
 </Accordion>
 
@@ -5932,9 +6058,8 @@ text), `trigger`, `phase`, `revision`, `created_at_utc`, `updated_at_utc`
 and `next_due_at_utc`. They are listed to read: the Console's create,
 update, pause, resume and delete act on console schedules only. Create,
 update, pause and resume answer the
-schedule as the change left it (a resume, as Core resumed it: a change
-another caller made between the resume's write and the resume shows in
-the answer); delete answers `{identity, schedule_id, deleted: true}`.
+schedule as the change left it; delete answers
+`{identity, schedule_id, deleted: true}`.
 
 **The sender.** A create records the caller as the schedule's sender: the
 principal the console's send would use for that caller (a verified
@@ -5949,8 +6074,9 @@ over: it needs `take_over_sender: true`, and without it the change is
 refused (`-32009`, `sender_takeover_required`, with `sender`, who it sends as
 now) and changes nothing. A takeover makes the caller the sender and adds
 the sender it replaced to `sender_history`. A pause or a delete leaves the
-sender as it is. A resume records its caller while the schedule is still
-paused, so no send goes out as the earlier sender. Only a caller who may
+sender as it is. A resume records its caller in the same write that resumes
+the schedule, so no send goes out as the earlier sender, and a resume that
+is refused leaves the schedule paused with the sender it had. Only a caller who may
 send to the agent sees who its schedules send as: a caller who may only
 view it gets `sender: null`, `sender_hidden: true` and an empty
 `sender_history`.

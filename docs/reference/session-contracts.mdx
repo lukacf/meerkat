@@ -946,7 +946,11 @@ the committed authority is preserved.
   its external side effect may already have fired, so recovery never closes
   it with synthetic results. A tail whose last turn stopped for a reason
   other than `EndTurn` or `ToolUse` (for example `MaxTokens` or `PauseTurn`)
-  is held the same way: that turn did not reach a natural end. Since 0.9.5
+  and made no call is held the same way: that turn did not reach a natural
+  end. A turn that made calls is a tool round of its run whatever reason it
+  was stored with, except under `Refusal`, `ContentFilter` and
+  `ContextWindowExceeded`: the agent commits no turn under those three, and a
+  tail that holds one is held. Since 0.9.5
   an operator can resolve a tail held as ambiguous:
   `rkat session resolve-held-tail` commits it as interrupted, keeps every
   row, and answers each call without a result with an `outcome_uncertain`
@@ -1092,7 +1096,12 @@ the run continues from its last committed round at the session's next start
 (see [Durable runs](/guides/durable-runs#graceful-stops-and-deploys)). A
 graceful shutdown that does not choose a disposition, a mob Shutdown
 included, uses this stop with a 15 minute max age for sessions that commit
-every round.
+every round. The runtime's own teardown uses it too in one case: when a
+start resumes a kept run and the run fails with the teardown answer that
+the session is unavailable, the run is kept again under a new stop with
+that default max age instead of ended, and the next start resumes it. A
+queued prompt that such a start runs as a new run still ends as stopped at
+that teardown.
 
 A store fence gap answers the same. When a host store realm's writer stays
 stopped through a run's whole dispatch wait, or through the wait of a round

@@ -182,6 +182,7 @@ RPC_PUBLIC_WRAPPERS: dict[str, tuple[type, str]] = {
     "mob/fork_member": (Mob, "fork_member"),
     "mob/force_cancel": (Mob, "force_cancel"),
     "mob/member_status": (Mob, "member_status"),
+    "mob/member_inbox": (Mob, "member_inbox"),
     "mob/grant_scopes": (Mob, "grant_scopes"),
     "mob/revoke_scopes": (Mob, "revoke_scopes"),
     "mob/grants": (Mob, "grants"),

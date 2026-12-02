@@ -27,6 +27,7 @@ may apply explicit presets of their own.
 | `shell_job_cancel` | Shell | No | -- | Cancel a background job |
 | `monitor_start` | Shell | No | durable job + blob stores | Start a framed script monitor |
 | `memory_search` | Memory | N/A | `memory-store-session` | Search semantic memory |
+| `memory_handover` | Memory | N/A | `session-compaction` | Write the agent's own handover across a compaction |
 | `datetime` | Utility | Yes | -- | Get current date/time |
 | `apply_patch` | Utility | Yes | -- | Apply structured file patches inside the project root |
 | `view_image` | Utility | Yes | `image_tool_results` | Read an image file and return base64 content |
@@ -1760,9 +1761,9 @@ terminal failure facts; there is no current `TimedOut` enum variant.
 **Source:** `crates/meerkat-tools/src/builtin/shell/types.rs`
 </Accordion>
 
-## Memory tool
+## Memory tools
 
-The memory search tool lives in the `meerkat-memory` crate and is composed into the tool dispatcher as a separate `MemorySearchDispatcher` (implementing `AgentToolDispatcher`). It is NOT part of `CompositeDispatcher` -- it is wired via `ToolGateway` when the `memory-store-session` feature is enabled and `enable_memory` is `true`.
+The memory search tool lives in the `meerkat-memory` crate and is composed into the tool dispatcher as a separate `MemorySearchDispatcher` (implementing `AgentToolDispatcher`). It is NOT part of `CompositeDispatcher` -- it is wired via `ToolGateway` when the `memory-store-session` feature is enabled and `enable_memory` is `true`. The handover tool lives beside the compactor in `meerkat-session` (`CompactionHandoverDispatcher`) and is wired the same way for every session that can be compacted (the `session-compaction` feature), with or without a memory store. A session whose host names the native tools the build keeps (`ToolSurfaceGate::mounted_native_tools`, or `select_member_native_tools` for a mob member) and does not name `memory_handover` is built without it.
 
 <Accordion title="memory_search">
 Search semantic memory for past conversation content. Memory contains text from earlier turns in the current session that were compacted away to save context space.
@@ -1782,18 +1783,55 @@ The `limit` is capped at 20 regardless of the requested value.
   {
     "content": "The project codename is AURORA-7",
     "score": 0.87,
-    "source_range": { "start": 3, "end": 4 }
+    "source_range": { "start": 3, "end": 4 },
+    "indexed_at": "2026-11-30T18:02:36.123456789+00:00"
   }
 ]
 ```
 
 `source_range` is the half-open `[start, end)` offset range of the source
-message(s) the entry was indexed from. Memory is scoped to a single session;
+message(s) the entry was indexed from. The offsets count in the transcript as
+it was at the compaction that indexed the entry, and `indexed_at` is the time
+of that compaction as the store holds it (RFC 3339, UTC): the pair names one
+message, and two results with the same range and different times are
+different messages. Memory is scoped to a single session;
 results do not carry a `session_id`, and there is no cross-session recall.
 
 Returns an empty array if no matches are found.
 
 **Source:** `crates/meerkat-memory/src/tool.rs`
+</Accordion>
+
+<Accordion title="memory_handover">
+Write down what the agent's next context must hold across a compaction: what it owes, what was decided, the ids it will need, and what it does next. A compaction carries the handover on its summary row as structured data, exactly as the tool recorded it; see [the memory guide](/guides/memory#the-memory_handover-tool).
+
+<ParamField body="obligations" type="String[]">
+  What the agent owes, to whom, and until when.
+</ParamField>
+
+<ParamField body="decisions" type="String[]">
+  What was decided, and by whom.
+</ParamField>
+
+<ParamField body="ids" type="Object[]">
+  The ids the agent will need again, each with a `label` and the `id`.
+</ParamField>
+
+<ParamField body="next_actions" type="String[]">
+  What the agent does next, in order.
+</ParamField>
+
+A call names at least one field; a field it names replaces that field, the others stay, and an empty list clears a field. Each field holds at most 32 entries and 4096 bytes.
+
+```json
+{
+  "recorded": {
+    "next_actions": ["Read the candidate's red leg, then run it again."]
+  }
+}
+```
+
+**Source:** `crates/meerkat-session/src/handover.rs`
 </Accordion>
 
 ## Utility tools

@@ -59,6 +59,9 @@ enum RunnerStep {
     /// Fail the run after the owning service reports the image discarded, as
     /// the persistent service does before returning a non-committing error.
     FailDiscardingImage,
+    /// Fail the run with a teardown whose reason is that the session is
+    /// unavailable. The run's image is kept.
+    FailSessionUnavailable,
     /// Cancel the run.
     Cancel,
     /// Cancel the run after the owning service reports the image discarded,
@@ -491,6 +494,7 @@ impl CoreExecutor for DurableSteerExecutor {
                 RunnerStep::Finish
                 | RunnerStep::FailKeepingImage
                 | RunnerStep::FailDiscardingImage
+                | RunnerStep::FailSessionUnavailable
                 | RunnerStep::Cancel
                 | RunnerStep::CancelDiscardingImage => {}
             }
@@ -499,6 +503,7 @@ impl CoreExecutor for DurableSteerExecutor {
                 RunnerStep::Finish
                     | RunnerStep::FailKeepingImage
                     | RunnerStep::FailDiscardingImage
+                    | RunnerStep::FailSessionUnavailable
                     | RunnerStep::Cancel
                     | RunnerStep::CancelDiscardingImage
             ) {
@@ -528,6 +533,11 @@ impl CoreExecutor for DurableSteerExecutor {
                     self.state.discard_uncommitted_durable_deliveries(&run_id);
                     break Err(CoreExecutorError::apply_failed_runtime_turn(
                         "scripted turn failure after an uncommitted image",
+                    ));
+                }
+                RunnerStep::FailSessionUnavailable => {
+                    break Err(CoreExecutorError::session_unavailable_requires_teardown(
+                        "scripted teardown: the session is unavailable",
                     ));
                 }
                 RunnerStep::Cancel => break Err(CoreExecutorError::Cancelled),

@@ -811,6 +811,7 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "MobCancelWorkParams": schema_for!(crate::wire::MobCancelWorkParams),
         "MobCancelAllWorkParams": schema_for!(crate::wire::MobCancelAllWorkParams),
         "MobMemberHistoryParams": schema_for!(crate::wire::MobMemberHistoryParams),
+        "MobMemberJobParams": schema_for!(crate::wire::MobMemberJobParams),
         "MobHardCancelParams": schema_for!(crate::wire::MobHardCancelParams),
         "MobBindHostParams": schema_for!(crate::wire::MobBindHostParams),
         "MobRevokeHostParams": schema_for!(crate::wire::MobRevokeHostParams),

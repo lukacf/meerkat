@@ -184,6 +184,7 @@ import type {
   MobMemberHistoryResult,
   MobMemberInboxParams,
   MobMemberInboxResult,
+  MobMemberJobParams,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenParams,
@@ -985,10 +986,6 @@ export interface RpcMethodContracts {
     params: MobIdParams;
     result: (MobRestoreRetryResult) & Record<string, unknown>;
   };
-  "mob/standing": {
-    params: MobIdParams;
-    result: (MobStandingResult) & Record<string, unknown>;
-  };
   "mob/claim_callback_route": {
     params: MobClaimCallbackRouteParams;
     result: (MobClaimCallbackRouteResult) & Record<string, unknown>;
@@ -1132,6 +1129,14 @@ export interface RpcMethodContracts {
   "session/no_action_record": {
     params: SessionNoActionRecordParams;
     result: (SessionNoActionRecordResult) & Record<string, unknown>;
+  };
+  "mob/standing": {
+    params: MobIdParams;
+    result: (MobStandingResult) & Record<string, unknown>;
+  };
+  "mob/member_job": {
+    params: MobMemberJobParams;
+    result: (JobsGetResult) & Record<string, unknown>;
   };
 }
 

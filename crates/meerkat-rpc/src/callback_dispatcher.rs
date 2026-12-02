@@ -979,30 +979,19 @@ impl CallbackToolDispatcher {
     /// A cancel request stands until the job ends. A job whose cancel was
     /// requested and whose worker is then lost ends cancelled here, with
     /// what that request recorded: in the pass that observes the loss, and
-    /// in any later pass for a job that is already lost with its request
-    /// standing. Such a job is neither classified as a lost worker nor
-    /// retried. A lost job with no cancel request is left as it is.
+    /// in any later pass for a job that is already lost, or that waits for
+    /// a retry, with its request standing. Such a job is neither classified
+    /// as a lost worker nor retried nor started again. A lost job with no
+    /// cancel request is left as it is.
     pub async fn reconcile_detached_jobs(&self) -> Result<(), String> {
         let Some(runtime) = self.detached_jobs.clone() else {
             return Ok(());
         };
+        self.end_detached_jobs_whose_cancel_request_stands(&runtime)
+            .await?;
         let jobs = runtime.store.list_all(10_000).await.map_err(|error| {
             format!("failed to enumerate detached callbacks for reconciliation: {error}")
         })?;
-        // A lost job has no live attempt to ask and is offered to no host,
-        // so no callback is sent for it: the plain cancel request ends it.
-        for job in jobs.iter().filter(|job| {
-            job.spec.realm_id == runtime.realm_id
-                && self.owns_detached_callback_spec(&job.spec)
-                && job.machine_state.lifecycle_phase == meerkat::JobPhase::LossObserved
-                && job.machine_state.cancel_requested
-        }) {
-            runtime
-                .service
-                .request_cancel(&job.job_id)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
         let active = jobs
             .into_iter()
             .filter(|job| {
@@ -1203,12 +1192,51 @@ impl CallbackToolDispatcher {
         self.start_due_detached_jobs().await
     }
 
+    /// End this route's jobs whose cancel request stands and that no worker
+    /// holds: a lost job, and a job that waits for a retry. A retry is
+    /// refused to a job whose cancel was requested, so only a record
+    /// written before that refusal existed waits for one with its request
+    /// set. Neither has a live attempt to ask and neither is offered to a
+    /// host, so no callback is sent: the plain cancel request ends it.
+    async fn end_detached_jobs_whose_cancel_request_stands(
+        &self,
+        runtime: &DetachedCallbackJobRuntime,
+    ) -> Result<(), String> {
+        let jobs = runtime.store.list_all(10_000).await.map_err(|error| {
+            format!(
+                "failed to enumerate detached callbacks with a standing cancel request: {error}"
+            )
+        })?;
+        for job in jobs.iter().filter(|job| {
+            job.spec.realm_id == runtime.realm_id
+                && self.owns_detached_callback_spec(&job.spec)
+                && job.machine_state.cancel_requested
+                && (job.machine_state.lifecycle_phase == meerkat::JobPhase::LossObserved
+                    || job.machine_state.lifecycle_phase == meerkat::JobPhase::RetryScheduled)
+        }) {
+            match runtime.service.request_cancel(&job.job_id).await {
+                Ok(_) => {}
+                // Another writer moved the record after it was listed: the
+                // next pass reads it again.
+                Err(meerkat::DetachedJobError::StaleRevision { .. })
+                | Err(meerkat::DetachedJobError::InvalidTransition { .. }) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(())
+    }
+
     /// Start queued or due-retry callback jobs owned by the current callback
     /// registration. Each start still commits an explicit machine claim.
+    ///
+    /// A job whose cancel request stands is ended first and is not started:
+    /// this pass also runs without a reconcile before it.
     pub async fn start_due_detached_jobs(&self) -> Result<(), String> {
         let Some(runtime) = self.detached_jobs.clone() else {
             return Ok(());
         };
+        self.end_detached_jobs_whose_cancel_request_stands(&runtime)
+            .await?;
         let now_ms = unix_time_ms()?;
         let jobs = runtime.store.list_all(10_000).await.map_err(|error| {
             format!("failed to enumerate detached callbacks for runnable work: {error}")
@@ -4720,6 +4748,7 @@ mod tests {
         meerkat::JobId,
         u64,
         meerkat::AttemptWriteAuthority,
+        Arc<meerkat::MemoryDetachedJobStore>,
     ) {
         let job_store = Arc::new(meerkat::MemoryDetachedJobStore::new());
         let service = meerkat::DetachedJobService::new(job_store.clone());
@@ -4769,7 +4798,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             vec![],
             "realm-a",
-            job_store,
+            job_store.clone(),
             blob_store,
         ));
         let write = meerkat::AttemptWriteAuthority {
@@ -4783,6 +4812,7 @@ mod tests {
             receipt.job_id,
             claim.attempt_count,
             write,
+            job_store,
         )
     }
 
@@ -4801,7 +4831,7 @@ mod tests {
                 "cancel-then-lost-replayable",
             ),
         ] {
-            let (service, dispatcher, mut callback_rx, job_id, attempt_count, _write) =
+            let (service, dispatcher, mut callback_rx, job_id, attempt_count, _write, _store) =
                 claimed_callback_job_with_an_expired_lease(restart_class, key).await;
             let asked = service.request_cancel(&job_id).await.unwrap();
             assert!(asked.cancel_requested && asked.terminal_result.is_none());
@@ -4861,7 +4891,7 @@ mod tests {
     /// the next reconcile. It has no live attempt, so no host is asked.
     #[tokio::test]
     async fn a_lost_job_with_a_standing_cancel_request_is_ended_by_the_next_reconcile() {
-        let (service, dispatcher, mut callback_rx, job_id, attempt_count, write) =
+        let (service, dispatcher, mut callback_rx, job_id, attempt_count, write, _store) =
             claimed_callback_job_with_an_expired_lease(
                 meerkat::RestartClass::Replayable,
                 "lost-with-standing-cancel",
@@ -4901,7 +4931,7 @@ mod tests {
     /// no retry is scheduled, and its record is not written.
     #[tokio::test]
     async fn a_lost_job_with_no_cancel_request_is_left_as_it_is_by_a_reconcile() {
-        let (service, dispatcher, mut callback_rx, job_id, _attempt_count, write) =
+        let (service, dispatcher, mut callback_rx, job_id, _attempt_count, write, _store) =
             claimed_callback_job_with_an_expired_lease(
                 meerkat::RestartClass::Replayable,
                 "lost-without-cancel",
@@ -4920,6 +4950,108 @@ mod tests {
         assert_eq!(
             after, lost,
             "a lost job with no cancel request is left exactly as it is"
+        );
+    }
+
+    /// A callback job that waits for a retry, already due, with its cancel
+    /// request still set. A retry is refused to a job whose cancel was
+    /// requested, so only a record written before that refusal existed has
+    /// this form: it is written here through the store.
+    async fn retry_scheduled_callback_job_with_a_standing_cancel_request(
+        key: &str,
+    ) -> (
+        meerkat::DetachedJobService,
+        Arc<CallbackToolDispatcher>,
+        mpsc::Receiver<CallbackRequestEnvelope>,
+        meerkat::JobId,
+        u64,
+    ) {
+        let (service, dispatcher, callback_rx, job_id, attempt_count, write, job_store) =
+            claimed_callback_job_with_an_expired_lease(meerkat::RestartClass::Replayable, key)
+                .await;
+        service
+            .observe_lease_expired(&job_id, write, 3)
+            .await
+            .unwrap();
+        service.schedule_retry(&job_id, 4).await.unwrap();
+        let mut stored = meerkat::DetachedJobStore::get(&*job_store, &job_id)
+            .await
+            .unwrap()
+            .unwrap();
+        stored.machine_state.cancel_requested = true;
+        let revision = stored.revision;
+        meerkat::DetachedJobStore::compare_and_swap(&*job_store, revision, stored)
+            .await
+            .unwrap();
+        let waiting = service.get(&job_id).await.unwrap().unwrap();
+        assert_eq!(waiting.phase, meerkat::JobPhase::RetryScheduled);
+        assert!(waiting.cancel_requested);
+        (service, dispatcher, callback_rx, job_id, attempt_count)
+    }
+
+    /// A job that waits for a retry with its cancel request standing is
+    /// ended cancelled by the reconcile, before the pass starts due jobs:
+    /// its retry, which is due, is not claimed, and no host is asked.
+    #[tokio::test]
+    async fn a_retry_scheduled_job_with_a_standing_cancel_request_is_ended_by_a_reconcile() {
+        let (service, dispatcher, mut callback_rx, job_id, attempt_count) =
+            retry_scheduled_callback_job_with_a_standing_cancel_request(
+                "retry-scheduled-with-standing-cancel",
+            )
+            .await;
+
+        dispatcher.reconcile_detached_jobs().await.unwrap();
+        let after = service.get(&job_id).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                after.phase,
+                after.terminal_result.clone(),
+                after.attempt_count
+            ),
+            (
+                meerkat::JobPhase::Cancelled,
+                Some(meerkat::JobTerminalResult::Cancelled),
+                attempt_count
+            ),
+            "a job that waits for a retry with its cancel request standing is ended \
+             cancelled, on the attempt it had"
+        );
+        assert!(
+            callback_rx.try_recv().is_err(),
+            "the due retry is not started: no host is asked"
+        );
+    }
+
+    /// The pass that starts due jobs runs without a reconcile too (a retry
+    /// scheduled for any job of the route runs it when that retry is due).
+    /// It ends such a job the same way, and does not start it.
+    #[tokio::test]
+    async fn a_retry_scheduled_job_with_a_standing_cancel_request_is_ended_not_started() {
+        let (service, dispatcher, mut callback_rx, job_id, attempt_count) =
+            retry_scheduled_callback_job_with_a_standing_cancel_request(
+                "due-retry-with-standing-cancel",
+            )
+            .await;
+
+        dispatcher.start_due_detached_jobs().await.unwrap();
+        let after = service.get(&job_id).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                after.phase,
+                after.terminal_result.clone(),
+                after.attempt_count
+            ),
+            (
+                meerkat::JobPhase::Cancelled,
+                Some(meerkat::JobTerminalResult::Cancelled),
+                attempt_count
+            ),
+            "the pass that starts due jobs ends a job whose cancel request stands, on the \
+             attempt it had"
+        );
+        assert!(
+            callback_rx.try_recv().is_err(),
+            "the due retry is not started: no host is asked"
         );
     }
 

@@ -851,7 +851,7 @@ job_ClassifyNonResumableWorkerLoss(arg_observed_at_ms) ==
        /\ packet.payload.observed_at_ms = arg_observed_at_ms
        /\ ~HigherPriorityReady("job_authority")
        /\ job_phase = "LossObserved"
-       /\ (job_lease_expired /\ (job_restart_class = "NonResumable") /\ (job_lease_expires_at_ms # None) /\ (packet.payload.observed_at_ms > (IF "value" \in DOMAIN job_lease_expires_at_ms THEN job_lease_expires_at_ms["value"] ELSE None)))
+       /\ (job_lease_expired /\ (job_cancel_requested = FALSE) /\ (job_restart_class = "NonResumable") /\ (job_lease_expires_at_ms # None) /\ (packet.payload.observed_at_ms > (IF "value" \in DOMAIN job_lease_expires_at_ms THEN job_lease_expires_at_ms["value"] ELSE None)))
        /\ job_phase' = "WorkerLost"
        /\ job_delivery_sequence' = (job_delivery_sequence) + 1
        /\ job_terminal_kind' = Some("WorkerLost")
@@ -1084,7 +1084,7 @@ job_MarkLossObservedNeedsAttention(arg_observed_at_ms) ==
        /\ packet.payload.observed_at_ms = arg_observed_at_ms
        /\ ~HigherPriorityReady("job_authority")
        /\ job_phase = "LossObserved"
-       /\ (packet.payload.observed_at_ms > 0)
+       /\ ((job_cancel_requested = FALSE) /\ (packet.payload.observed_at_ms > 0))
        /\ job_phase' = "NeedsAttention"
        /\ job_delivery_sequence' = (job_delivery_sequence) + 1
        /\ job_terminal_kind' = Some("NeedsAttention")
@@ -2478,7 +2478,7 @@ EntryPacketAdmissible_job(packet) ==
     \/ /\ (packet.variant = "LeaseExpired") /\ (job_phase = "Running") /\ (((job_current_attempt_id = Some(packet.payload.attempt_id)) /\ (job_current_fence = packet.payload.fence) /\ (job_lease_expired = FALSE) /\ (job_lease_expires_at_ms # None) /\ (packet.payload.observed_at_ms > (IF "value" \in DOMAIN job_lease_expires_at_ms THEN job_lease_expires_at_ms["value"] ELSE None))))
     \/ /\ (packet.variant = "LeaseExpired") /\ (job_phase = "WaitingExternal") /\ (((job_current_attempt_id = Some(packet.payload.attempt_id)) /\ (job_current_fence = packet.payload.fence) /\ (job_lease_expired = FALSE) /\ (job_lease_expires_at_ms # None) /\ (packet.payload.observed_at_ms > (IF "value" \in DOMAIN job_lease_expires_at_ms THEN job_lease_expires_at_ms["value"] ELSE None))))
     \/ /\ (packet.variant = "ScheduleRetry") /\ (job_phase = "LossObserved") /\ ((job_lease_expired /\ (job_cancel_requested = FALSE) /\ (job_restart_class # "NonResumable") /\ (IF (job_restart_class # "CheckpointResumable") THEN TRUE ELSE (job_checkpoint_ref # None)) /\ (job_lease_expires_at_ms # None) /\ (packet.payload.retry_due_at_ms > (IF "value" \in DOMAIN job_lease_expires_at_ms THEN job_lease_expires_at_ms["value"] ELSE None))))
-    \/ /\ (packet.variant = "ClassifyWorkerLoss") /\ (job_phase = "LossObserved") /\ ((job_lease_expired /\ (job_restart_class = "NonResumable") /\ (job_lease_expires_at_ms # None) /\ (packet.payload.observed_at_ms > (IF "value" \in DOMAIN job_lease_expires_at_ms THEN job_lease_expires_at_ms["value"] ELSE None))))
+    \/ /\ (packet.variant = "ClassifyWorkerLoss") /\ (job_phase = "LossObserved") /\ ((job_lease_expired /\ (job_cancel_requested = FALSE) /\ (job_restart_class = "NonResumable") /\ (job_lease_expires_at_ms # None) /\ (packet.payload.observed_at_ms > (IF "value" \in DOMAIN job_lease_expires_at_ms THEN job_lease_expires_at_ms["value"] ELSE None))))
     \/ /\ (packet.variant = "CompleteAttempt") /\ (job_phase = "Running") /\ (((job_cancel_requested = FALSE) /\ (job_current_attempt_id = Some(packet.payload.attempt_id)) /\ (job_current_fence = packet.payload.fence) /\ (job_lease_expired = FALSE) /\ (job_lease_expires_at_ms # None) /\ (packet.payload.completed_at_ms <= (IF "value" \in DOMAIN job_lease_expires_at_ms THEN job_lease_expires_at_ms["value"] ELSE None))))
     \/ /\ (packet.variant = "CompleteAttempt") /\ (job_phase = "WaitingExternal") /\ (((job_cancel_requested = FALSE) /\ (job_current_attempt_id = Some(packet.payload.attempt_id)) /\ (job_current_fence = packet.payload.fence) /\ (job_lease_expired = FALSE) /\ (job_lease_expires_at_ms # None) /\ (packet.payload.completed_at_ms <= (IF "value" \in DOMAIN job_lease_expires_at_ms THEN job_lease_expires_at_ms["value"] ELSE None))))
     \/ /\ (packet.variant = "FailAttempt") /\ (job_phase = "Running") /\ (((job_cancel_requested = FALSE) /\ (job_current_attempt_id = Some(packet.payload.attempt_id)) /\ (job_current_fence = packet.payload.fence) /\ (job_lease_expired = FALSE) /\ (job_lease_expires_at_ms # None) /\ (packet.payload.failed_at_ms <= (IF "value" \in DOMAIN job_lease_expires_at_ms THEN job_lease_expires_at_ms["value"] ELSE None))))
@@ -2488,7 +2488,7 @@ EntryPacketAdmissible_job(packet) ==
     \/ /\ (packet.variant = "MarkNeedsAttention") /\ (job_phase = "Queued") /\ ((packet.payload.observed_at_ms > 0))
     \/ /\ (packet.variant = "MarkNeedsAttention") /\ (job_phase = "Running") /\ ((packet.payload.observed_at_ms > 0))
     \/ /\ (packet.variant = "MarkNeedsAttention") /\ (job_phase = "WaitingExternal") /\ ((packet.payload.observed_at_ms > 0))
-    \/ /\ (packet.variant = "MarkNeedsAttention") /\ (job_phase = "LossObserved") /\ ((packet.payload.observed_at_ms > 0))
+    \/ /\ (packet.variant = "MarkNeedsAttention") /\ (job_phase = "LossObserved") /\ (((job_cancel_requested = FALSE) /\ (packet.payload.observed_at_ms > 0)))
     \/ /\ (packet.variant = "MarkNeedsAttention") /\ (job_phase = "RetryScheduled") /\ ((packet.payload.observed_at_ms > 0))
     \/ /\ (packet.variant = "MarkDeliveryApplied") /\ (job_phase = "Succeeded") /\ (((packet.payload.delivery_id = "terminal") /\ (job_terminal_delivery_applied = FALSE) /\ (packet.payload.delivery_sequence = job_terminal_delivery_sequence)))
     \/ /\ (packet.variant = "MarkDeliveryApplied") /\ (job_phase = "Failed") /\ (((packet.payload.delivery_id = "terminal") /\ (job_terminal_delivery_applied = FALSE) /\ (packet.payload.delivery_sequence = job_terminal_delivery_sequence)))

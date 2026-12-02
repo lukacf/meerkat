@@ -539,6 +539,117 @@ fn a_lost_job_whose_cancel_was_requested_is_refused_a_retry() {
     );
 }
 
+/// That a job whose cancel was requested ends as cancelled is the
+/// machine's own fact, not the order of its callers: once its worker is
+/// lost it is not classified as a lost worker and not marked as needing
+/// attention, and neither refusal changes it. Its cancel request ends it.
+/// A lost job with no cancel request is classified and marked as before.
+#[test]
+fn a_lost_job_whose_cancel_was_requested_ends_only_as_cancelled() {
+    let lost_job = |cancel_requested: bool| {
+        let mut authority = DetachedJobMachineAuthority::new();
+        DetachedJobMachineMutator::apply(
+            &mut authority,
+            DetachedJobInput::Submit {
+                job_id: "job-1".into(),
+                restart_class:
+                    meerkat_jobs::machines::detached_job::DetachedJobRestartClass::NonResumable,
+            },
+        )
+        .expect("submit");
+        claim(&mut authority, "attempt-1", 1);
+        if cancel_requested {
+            DetachedJobMachineMutator::apply(&mut authority, DetachedJobInput::RequestCancel {})
+                .expect("the cancel request");
+        }
+        DetachedJobMachineMutator::apply(
+            &mut authority,
+            DetachedJobInput::LeaseExpired {
+                attempt_id: "attempt-1".into(),
+                fence: 1,
+                observed_at_ms: 102,
+            },
+        )
+        .expect("the lease expires");
+        authority
+    };
+
+    let mut asked = lost_job(true);
+    let lost = asked.state().clone();
+    let mut refused = Vec::new();
+    for (name, input) in [
+        (
+            "ClassifyWorkerLoss",
+            DetachedJobInput::ClassifyWorkerLoss {
+                observed_at_ms: 103,
+            },
+        ),
+        (
+            "MarkNeedsAttention",
+            DetachedJobInput::MarkNeedsAttention {
+                observed_at_ms: 103,
+            },
+        ),
+    ] {
+        let mut probe = DetachedJobMachineAuthority::recover_from_state(lost.clone())
+            .expect("the lost job recovers");
+        let answer = DetachedJobMachineMutator::apply(&mut probe, input);
+        refused.push((
+            name,
+            answer.is_err(),
+            probe.state().lifecycle_phase,
+            probe.state() == &lost,
+        ));
+    }
+    assert_eq!(
+        refused,
+        vec![
+            (
+                "ClassifyWorkerLoss",
+                true,
+                DetachedJobPhase::LossObserved,
+                true
+            ),
+            (
+                "MarkNeedsAttention",
+                true,
+                DetachedJobPhase::LossObserved,
+                true
+            ),
+        ],
+        "a lost job whose cancel was requested is refused both, unchanged (input, refused, \
+         phase, state unchanged)"
+    );
+    DetachedJobMachineMutator::apply(&mut asked, DetachedJobInput::RequestCancel {})
+        .expect("the request ends the lost job");
+    assert_eq!(asked.state().lifecycle_phase, DetachedJobPhase::Cancelled);
+
+    let mut classified = lost_job(false);
+    DetachedJobMachineMutator::apply(
+        &mut classified,
+        DetachedJobInput::ClassifyWorkerLoss {
+            observed_at_ms: 103,
+        },
+    )
+    .expect("a lost job with no cancel request is classified");
+    assert_eq!(
+        classified.state().lifecycle_phase,
+        DetachedJobPhase::WorkerLost
+    );
+    let mut marked = lost_job(false);
+    DetachedJobMachineMutator::apply(
+        &mut marked,
+        DetachedJobInput::MarkNeedsAttention {
+            observed_at_ms: 103,
+        },
+    )
+    .expect("a lost job with no cancel request is marked");
+    assert_eq!(
+        marked.state().lifecycle_phase,
+        DetachedJobPhase::NeedsAttention
+    );
+}
+
 /// A claim starts an attempt with the record's cancel request cleared, and
 /// the cause goes with the request it named: after the claim no record
 /// holds a cause without a cancel request.

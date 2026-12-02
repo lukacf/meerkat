@@ -966,11 +966,14 @@ machine! {
             emit RetryScheduled { retry_due_at_ms: retry_due_at_ms }
         }
 
+        // A lost job whose cancel was requested ends as cancelled, by its
+        // request (`RequestCancelLossObserved`), and never as a lost worker.
         transition ClassifyNonResumableWorkerLoss {
             on input ClassifyWorkerLoss { observed_at_ms }
             guard {
                 self.lifecycle_phase == Phase::LossObserved
                 && self.lease_expired
+                && self.cancel_requested == false
                 && self.restart_class == DetachedJobRestartClass::NonResumable
                 && self.lease_expires_at_ms != None
                 && observed_at_ms > self.lease_expires_at_ms.get("value")
@@ -1190,10 +1193,14 @@ machine! {
             }
         }
 
+        // A lost job whose cancel was requested ends as cancelled, by its
+        // request (`RequestCancelLossObserved`), and is not marked as
+        // needing attention.
         transition MarkLossObservedNeedsAttention {
             on input MarkNeedsAttention { observed_at_ms }
             guard {
                 self.lifecycle_phase == Phase::LossObserved
+                && self.cancel_requested == false
                 && observed_at_ms > 0
             }
             update {

@@ -600,7 +600,8 @@ and a `WireLiveChannelCapabilities` advert describing modalities, continuity,
 and tool semantics. Optional positive `seed_max_chars` requests a core-owned
 whole-turn seed suffix; omission preserves the full canonical seed.
 
-The catalog also has public `gpt-live-1` and experimental `gpt-live-1-codex`.
+The catalog also has public `gpt-live-1.1` (the default since 0.9.20) and
+`gpt-live-1`, and experimental `gpt-live-1-codex`.
 Public GPT Live requires opt-in `openai-live` (including WebRTC and session-store
 dependencies), a supported OpenAI API backend with API-key material, WebRTC
 transport, and provider-managed turns (not explicit commit). The host must

@@ -19,11 +19,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - Each fact is `{"state": "observed", "value": ...}` or `{"state": "not_observed", "cause": "never_observed"}`, so an observed zero and a fact the read does not hold never read alike. The work in flight and the health class of a running member are what the mob recorded at the member's last status read (`meta/member_status`); a running member whose status was never read has none yet. A member that is seated and not running reads observed, with no work in flight and healthy.
   - `view` says whether the answer can have left members out: `complete` for an access administrator, `may_be_incomplete` for every other caller, whether or not a member was left out. The operator of a console with no access rules reads `may_be_incomplete` too, since a member private to a person is kept from that operator. An administrator reads `complete` only where it was counted (a row for every roster entry the read found, or for every name the request names), and `may_be_incomplete` when the listing left an entry out: a generated runtime id that is not its identity's current one, or an entry whose binding could not be read. No count of members left out and no total over members is given.
   - Reading the facts asks no actor, reads no session and wakes no member. The read is served on the Console only: the stdio gateway does not serve it, and the SDKs have no wrapper for it. The RPC reference describes it under `meta/mob_status`.
+- WorkGraph items in the Python and TypeScript SDKs carry an optional
+  informational finish-by target. Create and goal-create take a timestamp;
+  updates use explicit set/clear operations, with omission or null keeping
+  the target. TypeScript's `WorkGraphItem.finishBy` remains optional for
+  consumer-created items; decoding supplies a string or null. The Console
+  shows the target's day, in the viewer's own time zone, as "Finish by", with
+  "(passed)" after it on work that is not finished and whose target has
+  passed, beside the availability date, which keeps its labels
+  "Available from" / "From". The work item card now also shows its "From"
+  day and the day of its "updated" time in the viewer's own time zone; it
+  showed the UTC date. Finish-by changes no readiness, claim, ordering,
+  attention-authority, wake, or close rule.
 
 - `StdioDecisionConnection::notice_openings(owner)` (Rust): the task by which a stdio connection tells its host of open decisions without a list. A stdio gateway runs it in two steps: `DecisionOpeningsAtStart::read(owner)` before it reports that it is ready, and `StdioDecisionConnection::notice_openings_from(start)` once the connection serves. The gateway so lists its decision store before it is ready and not right after: a second process on the state directory that writes its first decision as soon as the gateway is ready meets no list of the gateway's. A connection that serves still reads the store of its own accord: once for each decision right before its notice (a decision that is no longer open by then is not noticed), and a list when its subscription fell behind the runtime's openings. Those reads record nothing, with one exception: a decision the connection is told its own runtime opened is read with the read that records an expiry it observes, as before. A decision it comes to by the list after a lag is read without recording, whoever opened it. An unsolicited notice of a decision another process opens after the gateway's reading is not supported; the list after a lag may happen to notice one.
 
 ### Changed
 
+- **Voice opens `gpt-live-1.1`.** Console voice and a gateway registered through `runtime_options.openai_live` fix the voice model to Core's `GPT_LIVE_PUBLIC_MODEL`, which is now `gpt-live-1.1`, OpenAI's current public Live model (better multilingual pronunciation, accent consistency and transcription); it was `gpt-live-1`. Nothing a host or a caller writes changes: the registration has the same fields, and the execution profile id (`OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID`, `openai.gpt-live-1.client-context.v1`) is the same, because it names the client-context profile and not the model revision. The registration has no model field, so a Meta host cannot keep `gpt-live-1`; a Rust host that composes Core's public Live authority itself can, by naming that model in its identity. The voice guidance and the timings of the voice path were measured against `gpt-live-1` and are unchanged; the paid console voice acceptance (`voice-e2e-live.cjs`) has not been run against `gpt-live-1.1` for this change.
 - Meta Python SDK: `DispatchInput.connector` accepts `idempotency_key` beside `correlation_id`, so a keyed connector input can be built with the helper. The helper builds what it is given; a dispatch that carries one of the two keys without the other is refused by the gateway, as before.
 - A retired member's journal row names its unended background jobs under a gateway too. Core's member lifecycle read now names, on a retirement, the background shell jobs of the retired session that had not ended when the retirement recorded its row (see Core's changelog). The stdio gateway's wrapping builder forwards the read Core added for that; without the forward the retirements of a gateway's members would record those jobs as not known (never as "none was left"). What does not end a session's jobs is unchanged, and it is five kinds: a successor seated on the kept session, a placed member released by its member host (that host's own archive ends them), a peer-only member, a session service that is not the persistent one, and the release of a long-term agent (`meta/retire` with an identity): a release is no retirement, nothing is archived, the identity keeps its session and its background jobs keep running. No Meta method, type or SDK changes.
 - Mob announcements, delivery handling: an item whose input was abandoned with the reason `resumed_run_failed` is held under `redeliver` and under `hold`, also when the run's failure receipt is present. The runtime stores that reason for an input bound by a run that resumed from its committed rounds after a restart, when the resumed run then fails in one of these ways (its dispatch refused before the session's turn started, an ordinary apply failure the executor answered, a request refused with nothing applied, or a turn the runtime could not prepare); the input's receipt is the failed run's own (`abandoned_with_error`, with the run's failure), and the public status of the input reads `abandoned` and carries neither the reason nor the failure. `handling.cause` is the receipt's completion type and does not name the reason; should the input have no receipt, it is `resumed_run_failed`. The reason does not say that the turn did not run: the run had committed at least one round with the input before it failed. Under `report` the item is recorded and counted only. A cancelled resumed run does not get this reason, nor does one whose failure the session service answers with a stop or whose failure requires the runtime's teardown (the last two read from the source, not run); what the runtime does here is stated from its own tests and source and has not been run end to end through a gateway. An input abandoned for a reason this Meta does not know, or ended with an outcome type it does not know, reads `unknown` whatever its receipt says of how the turn ended (completed or failed), and without a receipt: nothing of it is redelivered or held, and it never counts as handled. While its receipt waits on a callback, it reads `pending`. A receipt that says the outcome is unknown holds the item, whatever reason or outcome type stands beside it.
@@ -89,7 +102,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - A retired member's background shell jobs end with it under a gateway too. Core now ends the shell jobs and monitors of a session when that session is archived (see Core's changelog: a member's retirement, and the old session of a member respawned or reset onto a fresh one). The stdio gateway builds its members through a builder that wraps Core's, and that wrapper forwards the new step; without the forward a gateway's members would have kept their jobs running. A member or a helper that starts a background command and is then retired no longer leaves it running. No Meta method, type or SDK changes.
 
+- Docs: the RPC reference says which methods need the identity runtime and what a caller gets without it (`docs/api/rpc.mdx`, "Methods that need an identity runtime"). A gateway composes an identity runtime for its launch mob when its host supplies a roster provider. On a launch without one, 29 methods answer a request with `-32601`, the message `identity-first runtime not configured` and no `data`: the sends to an agent and their waits (`meta/send`, `meta/interact`, `meta/dispatch`, `meta/wait_for_turn` and the rest), the methods of an agent's life (`meta/status_identity`, `meta/reset`, `meta/delete_identity` and the rest), the operator instructions (`meta/instruction_status` among them) and the operator transcript verbs; the reference lists all of them. A notification gets no answer, and `meta/capabilities` lists none of the 29 for such a mob, so a client reads its `methods` to tell them from a method the gateway does not have, which answers the same code. A check that comes before a method's own step still answers first (a candidate launch's refusal of a change, an invalid `timeout_ms` of `meta/wait_for_turn`). The reference also states the other answers of a mob without an identity runtime: the five agent memory methods answer `-32601` with the message `agent memory is not configured`; the scoped tool grant methods and the methods that create, change and list a mob's long-term agents (`meta/identity/create`, `meta/identity/list` and the rest of that family) answer `-32601` `Method not found` and are not listed by `meta/capabilities`; and `meta/reload_member` and `meta/member_health`, which `meta/capabilities` lists on every launch, answer `-32000` with a message that says the method requires identity-first runtime authority. The methods answer as they did before: no behaviour, error code or SDK changes.
+
 ### Fixed
+
+- **Console voice: the startup summary reaches a Copilot-backed member, and a failed summary no longer silences delegated answers.** Two defects made a voice call on a standing member whose model runs through a GitHub Copilot account accept delegated work and never speak its result.
+  - The summary request was never sent. Console voice summarizes the member's earlier conversation with the member's own model. It sent that request through the client's plain `stream`, and a Copilot client routes every request: it binds each one to the account's route when it projects the request, and refuses a request that carries no such route ("Copilot routed requests require request-scoped route preparation"). Every Copilot-backed call therefore reported `context_preparation: failed` with reason `generation`. The summary is now projected by the client and dispatched in its prepared form, the way a turn sends its own request, and it is marked as the agent's own request (it commits no message of the user's). Every other provider receives the same request as before. A refused projection is logged with the provider's error and reported as a preparation failure; a failed stream and a provider error at the end of one are logged too, where all three were swallowed into the bare word `Provider` before.
+  - A failed summary held every result. With the Core release this one builds on, a failed summary settles: delegated results are spoken, and turns typed during the call and other members' answers still reach the voice. `meta/console/voice/context_status` keeps reporting `failed` with its reason for the rest of the call, so a degraded call is visible. See Core's changelog, "a failed startup summary".
+
+  Not measured in this change: a live Copilot call. The route preparation is checked against a client double with the Copilot client's contract (plain `stream` refuses, the projection carries the route, the prepared dispatch requires it); the acceptance on a real Copilot-backed member, `provider_acknowledged` and a spoken delegated fact, is still owed.
+  The memory steward, distiller and hygienist send their own model requests through the same plain `stream` and so have the same limit on a Copilot-routed profile; they are not changed here.
 
 - A gateway that loads its mobs on demand no longer loads a mob again
   that was just put to sleep, with no request naming it. Two reads listed
@@ -421,6 +443,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   answer of the method; and the gateway's request line on stdin, which has
   no size limit. See `docs/api/rpc.mdx`.
 
+- Console schedules: a `meta/schedule/update`, or the first write of a
+  `meta/schedule/resume`, that loses one race to a writer that made no new
+  revision (a rename, for one, or the schedule host's own planning) now
+  succeeds, where the entry above on an overtaken `meta/schedule/update`
+  answers `-32009` with `actual_revision`
+  equal to `expected_revision`. Core's schedule service now applies an
+  overtaken update again from a new read, with the revision the door read
+  checked again each time (the root changelog has the whole of it), so the
+  write is applied to the schedule as that writer left it and both changes
+  stand. `-32009` `schedule_revision_conflict` is still the answer when the
+  schedule moved to a new revision between the call's read and its write,
+  and when the write is overtaken at every one of the service's four
+  attempts (then with the revision the door reads after the last of them,
+  equal to the expected one unless the last of those writers made a new
+  revision). A write the store refuses although no other writer changed
+  the schedule (its rule of one occurrence for one due time, for one) no
+  longer answers `-32009`: the service answers it as its internal error
+  and the door passes that on (`-32000`), since reading the schedule again
+  does not cure it. The door's code is not changed, only its comments;
+  "Changes made meanwhile" in `docs/api/rpc.mdx` says what it now answers.
+
 ### Security
 
 - The dependency audit of Meta's feature sets passes again. `meta/deny.toml`
@@ -442,6 +485,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   be removed.
 
 ### Upgrade notes
+
+- Finish-by mutation helpers confirm by presence and type only (a string
+  target after create, goal-create or set; none after clear; they read no
+  timestamp) and raise the existing `ContractMismatchError` when the request
+  is not confirmed, including when an older gateway ignores the field. The
+  write may already have committed;
+  the helpers do not retry. When the returned item has a valid id and revision,
+  the error carries `returned_item_id` / `returned_item_revision` in Python and
+  `returnedItemId` / `returnedItemRevision` in TypeScript. Read that id with
+  `workgraph_get` / `workgraphGet` to inspect the possibly committed resource
+  instead of repeating create or goal-create. Malformed responses leave the
+  pair absent. Older readers accept an absent target, but older
+  writers can drop it when rewriting an item.
 
 - A host that speaks JSON-RPC to the stdio gateway itself, never calls `meta/decisions/list`, and treats a notification it does not expect as an error now receives a `meta/decisions/notice` for each durable decision the runtime opens and for each one already open when it connects: ignore the notification, or read it. The sentence "a host that never lists decisions receives no notices" no longer holds. Hosts on the SDKs see no change unless they registered a notice handler.
 

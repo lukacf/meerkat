@@ -10149,6 +10149,13 @@ pub(super) struct MobActor {
     /// The lift's member plan while it still has members to reach: they are
     /// dispatched at most the restore concurrency at a time (`boot_lift`).
     pub(super) explicit_resume_boot_dispatch: Option<boot_lift::ExplicitResumeBootDispatch>,
+    /// The listeners of the members the explicit Resume in flight rebuilt and
+    /// accepted. Their sessions were built with the accept of their comms
+    /// listeners held, and the Resume restores their trust rows in its own
+    /// topology step, after every member's rebuild: that step's completion
+    /// releases them, and so does every end of the attempt.
+    #[cfg(feature = "runtime-adapter")]
+    pub(super) explicit_resume_held_listeners: super::builder::RestoredMemberListeners,
     pub(super) pending_resume_controls: VecDeque<RoutedMobCommand>,
     pub(super) retained_resume_cleanup: Vec<RetainedExplicitResumeCleanup>,
     pub(super) unproven_resume_cleanup: Vec<UnprovenExplicitResumeCleanup>,
@@ -24711,6 +24718,10 @@ impl MobActor {
     ) -> Result<(), MobError> {
         // The lift's plan dispatches nothing after its attempt ends.
         self.explicit_resume_boot_dispatch = None;
+        // Nor does the attempt hold a rebuilt member's listeners past its
+        // end: an attempt that ends before its topology step releases them.
+        #[cfg(feature = "runtime-adapter")]
+        self.explicit_resume_held_listeners.release();
         let closed = self.close_explicit_resume_attempt(result.is_err());
         let settled = self.settle_committed_explicit_resume();
         closed.and(result).and(settled)
@@ -24807,6 +24818,11 @@ impl MobActor {
         // Re-enable checkpointer gates a host may have cancelled. The mob
         // itself leaves them armed while it is Stopped.
         self.provisioner.rearm_all_checkpointers().await;
+        // An earlier attempt that ended without its own end (a fail-stop, a
+        // lost continuation) holds no rebuilt member's listeners into this
+        // one.
+        #[cfg(feature = "runtime-adapter")]
+        self.explicit_resume_held_listeners.release();
         // The run starts its Stop held stay held through the preparation:
         // they are released once every member's attachment and binding
         // check settled (`resume_lifecycle_preparation_resolved`).
@@ -38258,6 +38274,16 @@ impl MobActor {
         }
         let preparation_context = spawn_preparation::LocalSpawnPreparationContext::from_actor(self);
         let preparation_identity = agent_identity.clone();
+        // A respawn's successor is built before the activation restores the
+        // predecessor's wiring: its provision says so, and its session's
+        // listeners accept only once that wiring is realized. The activation
+        // takes them on the same fact (a respawn origin), so a hold that is
+        // asked is always released.
+        let spawn_revival_intent = if respawn_origin.is_some() {
+            super::provisioner::RuntimeRevivalIntent::RespawnRestore
+        } else {
+            super::provisioner::RuntimeRevivalIntent::None
+        };
         let carry = spawn_preparation::SpawnPreparationCarry {
             requested_identity,
             spawn_source,
@@ -38689,8 +38715,7 @@ impl MobActor {
                         owner_bridge_session_id: owner_bridge_session_id.clone(),
                         ops_registry: ops_registry.clone(),
                         generated_self_owned_operation_owner: None,
-                        runtime_revival_intent:
-                            super::provisioner::RuntimeRevivalIntent::None,
+                        runtime_revival_intent: spawn_revival_intent,
                         direct_member_incarnation: None,
                         held_bound: None,
                         continuity_intent: continuity_intent.clone(),
@@ -38868,7 +38893,7 @@ impl MobActor {
                 owner_bridge_session_id: owner_bridge_session_id.clone(),
                 ops_registry: ops_registry.clone(),
                 generated_self_owned_operation_owner: None,
-                runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
+                runtime_revival_intent: spawn_revival_intent,
                 direct_member_incarnation: None,
                 held_bound: None,
                 continuity_intent: continuity_intent.clone(),

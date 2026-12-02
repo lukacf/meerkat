@@ -10,7 +10,7 @@ use crate::mcp::tools::{RuntimeCommsCommandHandle, ToolContext, handle_tools_cal
 use serde_json::json;
 
 /// The stream transport's frame limit, in bytes.
-const LIMIT: usize = crate::transport::MAX_PAYLOAD_SIZE as usize;
+pub(super) const LIMIT: usize = crate::transport::MAX_PAYLOAD_SIZE as usize;
 
 /// A blob id the rows store their image under.
 const IMAGE_BLOB_ID: &str = "sha256:send-size-image";
@@ -38,25 +38,32 @@ fn blob_store_holding(data: String) -> Arc<dyn BlobStore> {
 
 /// A sender, the tool context an agent of it calls `send_message` with, and
 /// a receiver the two trust each other with.
-struct Pair {
-    context: ToolContext,
+pub(super) struct Pair {
+    pub(super) context: ToolContext,
     sender: Arc<CommsRuntime>,
-    receiver: Arc<CommsRuntime>,
-    receiver_name: String,
-    finalizer: Arc<meerkat_runtime::TestPeerIngressRuntimeFinalizer>,
+    pub(super) receiver: Arc<CommsRuntime>,
+    pub(super) receiver_name: String,
+    pub(super) finalizer: Arc<meerkat_runtime::TestPeerIngressRuntimeFinalizer>,
 }
 
 impl Pair {
     /// `sender` and `receiver` trusting each other, the sender reaching the
-    /// receiver at `receiver_address`.
+    /// receiver at `receiver_address`. The receiver's runtime is a machine
+    /// with `receiver_host_store` as its own blob store, or one with none.
     async fn trusting(
         sender: CommsRuntime,
         receiver: CommsRuntime,
         receiver_address: &str,
+        receiver_host_store: Option<Arc<dyn BlobStore>>,
     ) -> Self {
         let sender_name = sender.participant_name().to_string();
         let receiver_name = receiver.participant_name().to_string();
-        let finalizer = install_test_peer_ingress_runtime(&receiver);
+        let finalizer = match receiver_host_store {
+            Some(blob_store) => {
+                install_test_peer_ingress_runtime_with_blob_store(&receiver, blob_store)
+            }
+            None => install_test_peer_ingress_runtime(&receiver),
+        };
         add_trusted_peer_with_generated_authority(
             &sender,
             trusted_descriptor(&receiver_name, receiver.public_key(), receiver_address),
@@ -85,12 +92,12 @@ impl Pair {
         }
     }
 
-    fn receiver_peer_id(&self) -> String {
+    pub(super) fn receiver_peer_id(&self) -> String {
         crate::router::peer_id_from_pubkey(&self.receiver.public_key()).to_string()
     }
 
     /// How many entries the receiver's ingress queue holds.
-    async fn receiver_queue_depth(&self) -> usize {
+    pub(super) async fn receiver_queue_depth(&self) -> usize {
         CoreCommsRuntime::peer_ingress_queue_snapshot(self.receiver.as_ref())
             .await
             .expect("the receiver's queue snapshot")
@@ -181,7 +188,16 @@ fn runtimes(blob_store: Option<Arc<dyn BlobStore>>) -> (CommsRuntime, CommsRunti
 
 /// A sender whose peer listens on a loopback TCP socket of its own: the
 /// message crosses the stream transport, and the peer is there to take it.
-async fn sender_and_listening_receiver(blob_store: Option<Arc<dyn BlobStore>>) -> Pair {
+pub(super) async fn sender_and_listening_receiver(blob_store: Option<Arc<dyn BlobStore>>) -> Pair {
+    sender_and_listening_receiver_on_a_host(blob_store, None).await
+}
+
+/// [`sender_and_listening_receiver`] whose receiving runtime is a machine
+/// with `receiver_host_store` as its own blob store, or one with none.
+pub(super) async fn sender_and_listening_receiver_on_a_host(
+    blob_store: Option<Arc<dyn BlobStore>>,
+    receiver_host_store: Option<Arc<dyn BlobStore>>,
+) -> Pair {
     let (sender, mut receiver) = runtimes(blob_store);
     receiver
         .set_listen_tcp_for_unstarted_runtime(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -193,20 +209,28 @@ async fn sender_and_listening_receiver(blob_store: Option<Arc<dyn BlobStore>>) -
     let listener = receiver
         .bound_tcp_listener_address()
         .expect("the receiver's TCP listener is bound");
-    Pair::trusting(sender, receiver, &format!("tcp://{listener}")).await
+    Pair::trusting(
+        sender,
+        receiver,
+        &format!("tcp://{listener}"),
+        receiver_host_store,
+    )
+    .await
 }
 
 /// A sender whose peer is in its own process.
-async fn sender_and_receiver_of_one_process(blob_store: Option<Arc<dyn BlobStore>>) -> Pair {
+pub(super) async fn sender_and_receiver_of_one_process(
+    blob_store: Option<Arc<dyn BlobStore>>,
+) -> Pair {
     let (sender, receiver) = runtimes(blob_store);
     let address = format!("inproc://{}", receiver.participant_name());
-    Pair::trusting(sender, receiver, &address).await
+    Pair::trusting(sender, receiver, &address, None).await
 }
 
 /// The refusal a send over the limit answers: its own code, the limit, and
 /// that nothing was sent. Never the answer of an uncertain delivery or of an
 /// unreachable peer, which tell the sender something else happened.
-fn assert_answered_as_too_large(answer: Result<serde_json::Value, String>) -> String {
+pub(super) fn assert_answered_as_too_large(answer: Result<serde_json::Value, String>) -> String {
     let refusal = answer.expect_err("a message over the limit is refused");
     assert!(
         refusal.starts_with("message_too_large:"),

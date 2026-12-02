@@ -1005,6 +1005,222 @@ mod live_context_mirror_tests {
         );
     }
 
+    /// One committed parent boundary: a row the summary's reserved prefix
+    /// covers, then one row typed during the call.
+    async fn commit_one_typed_row_after_the_reserved_prefix(
+        machine: &crate::MeerkatMachine,
+        session_id: &SessionId,
+        typed: &str,
+    ) {
+        let mut session = meerkat_core::Session::with_id(session_id.clone());
+        session.push(meerkat_core::Message::User(
+            meerkat_core::UserMessage::text("covered by the summary"),
+        ));
+        session.push(meerkat_core::Message::User(
+            meerkat_core::UserMessage::text(typed),
+        ));
+        let committed =
+            meerkat_core::lifecycle::core_executor::BoundSessionCommit::sealed(Arc::new(session))
+                .expect("committed session");
+        machine
+            .enqueue_committed_parent_session_boundary(session_id, &committed, "store-tail")
+            .await
+            .expect("queue the typed row");
+    }
+
+    /// A summary that fails for good settles the bootstrap. The result that
+    /// waited for it is released, the reserved history prefix is forgone,
+    /// and the row committed during the call reaches the provider without
+    /// any summary. Before, the failed state refused every result ("bootstrap
+    /// delivery barrier failed") and froze the context cursor at 0 for the
+    /// rest of the call: the delegated work ran, its answer reached the text
+    /// conversation, and the voice kept promising to report back.
+    #[tokio::test]
+    async fn a_failed_summary_releases_the_result_and_the_rows_queued_behind_it() {
+        use crate::live_execution::{LiveContextPreparationFailure, LiveContextPreparationStatus};
+        let (machine, session_id, channel_id) = prepared_experimental_live_machine().await;
+        stage_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+        let lease = machine
+            .begin_live_context_preparation(&session_id, &channel_id, 1)
+            .await
+            .expect("reserve");
+        machine
+            .mark_live_context_preparation_generating(&lease)
+            .await
+            .expect("generate");
+        let host = Arc::new(RecordingMirrorHost {
+            runtime: Some(machine.clone()),
+            ..Default::default()
+        });
+        machine.set_live_context_mirror_host(host.clone());
+        bind_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+        user_turn_completes_on(&machine, &session_id, &channel_id).await;
+        commit_one_typed_row_after_the_reserved_prefix(
+            &machine,
+            &session_id,
+            "typed during the call",
+        )
+        .await;
+        let mut result = spawn_result_waiting_behind_barrier(
+            &machine,
+            &session_id,
+            &channel_id,
+            host.events.clone(),
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut result)
+                .await
+                .is_err(),
+            "the result waits while the summary is still being generated"
+        );
+        {
+            let state = machine.session_dsl_state(&session_id).await.expect("state");
+            assert_eq!(state.live_context_cursor_by_channel[channel_id.as_str()], 0);
+            assert_eq!(state.live_context_queued_append_by_cursor.len(), 1);
+        }
+        assert!(host.appends.lock().expect("records").is_empty());
+
+        machine
+            .fail_live_context_preparation(&lease, LiveContextPreparationFailure::Generation)
+            .await
+            .expect("the generation failure is recorded");
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), result)
+            .await
+            .expect("a failed summary does not hold the result")
+            .expect("result task")
+            .expect("the barrier is settled");
+        assert_eq!(
+            machine
+                .live_context_preparation_status(&session_id, &channel_id)
+                .await
+                .expect("status"),
+            LiveContextPreparationStatus::Failed(LiveContextPreparationFailure::Generation),
+            "the failure stays visible: the call is degraded, not repaired"
+        );
+        machine
+            .drain_live_context_outbox(&session_id)
+            .await
+            .expect("the rows behind the forgone prefix drain");
+        {
+            let state = machine.session_dsl_state(&session_id).await.expect("state");
+            assert_eq!(
+                state.live_context_cursor_by_channel[channel_id.as_str()],
+                2,
+                "the cursor crossed the reserved prefix and the typed row"
+            );
+            assert!(state.live_context_queued_append_by_cursor.is_empty());
+        }
+        {
+            let records = host.appends.lock().expect("records");
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert!(records[0].1.contains("typed during the call"));
+            assert!(!records[0].1.contains("covered by the summary"));
+        }
+        assert_eq!(
+            *host.append_kinds.lock().expect("append kinds"),
+            [crate::live_execution::LiveContextAppendKind::Ordinary],
+            "no history bootstrap was ever sent"
+        );
+        assert_eq!(
+            *host.events.lock().expect("events"),
+            vec!["result released"],
+            "no summary was acknowledged before the result"
+        );
+        // The channel keeps working: a later typed row is delivered too.
+        let mut session = meerkat_core::Session::with_id(session_id.clone());
+        for text in [
+            "covered by the summary",
+            "typed during the call",
+            "typed after the failure",
+        ] {
+            session.push(meerkat_core::Message::User(
+                meerkat_core::UserMessage::text(text),
+            ));
+        }
+        let committed =
+            meerkat_core::lifecycle::core_executor::BoundSessionCommit::sealed(Arc::new(session))
+                .expect("committed follow-up");
+        machine
+            .enqueue_committed_parent_session_boundary(&session_id, &committed, "store-tail")
+            .await
+            .expect("queue follow-up");
+        machine
+            .drain_live_context_outbox(&session_id)
+            .await
+            .expect("follow-up delivered");
+        assert!(
+            host.appends
+                .lock()
+                .expect("records")
+                .last()
+                .is_some_and(|record| record.1.contains("typed after the failure"))
+        );
+    }
+
+    /// The summary can fail before the channel is bound (its capture or its
+    /// generation ends while the offer is still being answered). The failed
+    /// bootstrap is then forgone by the first drain after the binding, so a
+    /// row committed during the call is delivered and a result is never
+    /// held.
+    #[tokio::test]
+    async fn a_summary_that_failed_before_the_channel_was_bound_is_forgone_once_it_is() {
+        use crate::live_execution::{LiveContextPreparationFailure, LiveContextPreparationStatus};
+        let (machine, session_id, channel_id) = prepared_experimental_live_machine().await;
+        stage_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+        let lease = machine
+            .begin_live_context_preparation(&session_id, &channel_id, 1)
+            .await
+            .expect("reserve");
+        machine
+            .fail_live_context_preparation(&lease, LiveContextPreparationFailure::TimedOut)
+            .await
+            .expect("the capture failure is recorded before the channel is bound");
+        let host = Arc::new(RecordingMirrorHost {
+            runtime: Some(machine.clone()),
+            ..Default::default()
+        });
+        machine.set_live_context_mirror_host(host.clone());
+        bind_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
+        user_turn_completes_on(&machine, &session_id, &channel_id).await;
+        machine
+            .wait_live_context_ready_for_results(&session_id, &channel_id)
+            .await
+            .expect("a failed summary never holds a result");
+        commit_one_typed_row_after_the_reserved_prefix(
+            &machine,
+            &session_id,
+            "typed after an early failure",
+        )
+        .await;
+        machine
+            .drain_live_context_outbox(&session_id)
+            .await
+            .expect("the row drains behind the forgone prefix");
+        assert_eq!(
+            machine
+                .session_dsl_state(&session_id)
+                .await
+                .expect("state")
+                .live_context_cursor_by_channel[channel_id.as_str()],
+            2
+        );
+        assert!(
+            host.appends
+                .lock()
+                .expect("records")
+                .last()
+                .is_some_and(|record| record.1.contains("typed after an early failure"))
+        );
+        assert_eq!(
+            machine
+                .live_context_preparation_status(&session_id, &channel_id)
+                .await
+                .expect("status"),
+            LiveContextPreparationStatus::Failed(LiveContextPreparationFailure::TimedOut)
+        );
+    }
+
     #[tokio::test]
     async fn bootstrap_held_for_the_user_turn_is_cancelled_when_the_channel_closes_first() {
         use crate::live_execution::{LiveContextPreparationFailure, LiveContextPreparationStatus};
@@ -2288,8 +2504,11 @@ mod live_context_mirror_tests {
         assert!(appends[1].1.contains("new tail beyond capture"));
     }
 
+    /// An ambiguous summary append fails the preparation, and the call goes
+    /// on without relying on the summary: results are released and the
+    /// reserved prefix is forgone, exactly as for any other failure.
     #[tokio::test]
-    async fn bootstrap_owner_ambiguous_ack_is_failed_without_delivered_cursor() {
+    async fn bootstrap_owner_ambiguous_ack_is_failed_and_forgoes_the_reserved_prefix() {
         use crate::live_execution::{LiveContextPreparationFailure, LiveContextPreparationStatus};
         let (machine, session_id, channel_id) = prepared_experimental_live_machine().await;
         stage_experimental_live_machine(&machine, &session_id, &channel_id, 0).await;
@@ -2324,19 +2543,30 @@ mod live_context_mirror_tests {
                 .expect("status"),
             LiveContextPreparationStatus::Failed(LiveContextPreparationFailure::DeliveryAmbiguous)
         );
+        machine
+            .wait_live_context_ready_for_results(&session_id, &channel_id)
+            .await
+            .expect("an ambiguous summary does not hold results");
+        machine
+            .drain_live_context_outbox(&session_id)
+            .await
+            .expect("the failed bootstrap is forgone");
         assert_eq!(
             machine
                 .session_dsl_state(&session_id)
                 .await
                 .expect("state")
                 .live_context_cursor_by_channel[channel_id.as_str()],
-            0
+            4,
+            "the cursor crossed the reserved prefix without a delivered summary"
         );
-        assert!(
+        assert_eq!(
             machine
-                .wait_live_context_ready_for_results(&session_id, &channel_id)
+                .live_context_preparation_status(&session_id, &channel_id)
                 .await
-                .is_err()
+                .expect("status"),
+            LiveContextPreparationStatus::Failed(LiveContextPreparationFailure::DeliveryAmbiguous),
+            "forgoing the prefix does not rewrite the failure"
         );
     }
 
@@ -13601,11 +13831,34 @@ impl MeerkatMachine {
             )? {
                 return Ok(());
             }
-            if state.live_context_preparation_phase_by_channel.contains_key(channel_id.as_str())
-                && state.live_context_preparation_phase_by_channel.get(channel_id.as_str())
-                    != Some(&crate::meerkat_machine::dsl::LiveContextPreparationPhase::ProviderAcknowledged)
+            match state
+                .live_context_preparation_phase_by_channel
+                .get(channel_id.as_str())
             {
-                return Ok(());
+                None
+                | Some(
+                    crate::meerkat_machine::dsl::LiveContextPreparationPhase::ProviderAcknowledged,
+                ) => {}
+                // A failed bootstrap settles the outbox too: its reserved
+                // history prefix is forgone first, then the rows queued
+                // during the call are delivered without the summary.
+                Some(crate::meerkat_machine::dsl::LiveContextPreparationPhase::Failed) => {
+                    if super::live_context_preparation::live_context_bootstrap_prefix_is_uncrossed(
+                        &state,
+                        channel_id.as_str(),
+                    ) {
+                        if !self
+                            .forgo_failed_live_context_bootstrap(session_id, &channel_id)
+                            .await?
+                        {
+                            // Nothing was crossed (the channel was revoked
+                            // meanwhile): its rows are not owed here.
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                }
+                Some(_) => return Ok(()),
             }
             let binding = self
                 .live_delegation_runtime_binding(session_id, &channel_id)
@@ -17409,6 +17662,7 @@ impl MeerkatMachine {
                         admission_requirement: crate::accept::AdmissionRequirement::Any,
                         member_residency: MemberResidencyExpectation::Unfenced,
                         expected_attachment: None,
+                        peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
                     },
                     Some(custody),
                 )
@@ -17431,13 +17685,20 @@ impl MeerkatMachine {
         facts: meerkat_core::interaction::PeerIngressClaimCommitFacts,
         session_id: &SessionId,
         input: Input,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> super::PeerIngressAcceptFinalization {
         let submitted_input_id = input.id().clone();
         self.finalize_peer_ingress_accept(
             facts,
             submitted_input_id,
-            self.accept_input_with_completion_boxed(session_id, input)
-                .await,
+            self.accept_marked_peer_input(
+                session_id,
+                input,
+                MemberResidencyExpectation::Unfenced,
+                None,
+                peer_message_marks,
+            )
+            .await,
         )
     }
 
@@ -17449,10 +17710,23 @@ impl MeerkatMachine {
         expected_member: Option<
             &meerkat_contracts::wire::supervisor_bridge::BridgeMemberIncarnation,
         >,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> super::PeerIngressAcceptFinalization {
         let submitted_input_id = input.id().clone();
+        // The fence of `accept_input_with_completion_for_member_residency`:
+        // no expected member means true PeerOnly.
+        let member_residency = expected_member
+            .map_or(MemberResidencyExpectation::PeerOnly, |expected| {
+                MemberResidencyExpectation::Placed(expected.clone())
+            });
         let result = self
-            .accept_input_with_completion_for_member_residency(session_id, input, expected_member)
+            .accept_marked_peer_input(
+                session_id,
+                input,
+                member_residency,
+                None,
+                peer_message_marks,
+            )
             .await;
         // An exact member-residency mismatch is an authoritative rejection of
         // this addressed delivery, not an uncertain transport failure.  The
@@ -17496,30 +17770,59 @@ impl MeerkatMachine {
         custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
     ) -> Result<(AcceptOutcome, Option<crate::completion::CompletionHandle>), RuntimeDriverError>
     {
-        match self
-            .execute_meerkat_machine_ingress_command_with_custody(
-                MeerkatMachineCommand::AcceptWithCompletion {
-                    session_id: session_id.clone(),
-                    input,
-                    register_completion: true,
-                    replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
-                    admission_requirement: crate::accept::AdmissionRequirement::Any,
-                    member_residency,
-                    expected_attachment: None,
-                },
-                custody,
-            )
-            .await?
-        {
-            MeerkatMachineCommandResult::AcceptWithCompletion {
-                outcome,
-                handle,
-                admission_signal: _,
-            } => Ok((outcome, handle)),
-            other => Err(RuntimeDriverError::Internal(format!(
-                "unexpected governed peer accept result: {other:?}"
-            ))),
-        }
+        self.accept_marked_peer_input(
+            session_id,
+            input,
+            member_residency,
+            custody,
+            meerkat_core::comms::PeerMessageMarks::default(),
+        )
+        .await
+    }
+
+    /// Admit one peer delivery with the delivery marks its claim held: the
+    /// ordinary ingress command under the key-only replay contract, the
+    /// given member-residency fence and, for a governed delivery, the host's
+    /// custody of the original it enrolled. The accept keeps the marks on
+    /// the input's row; they decide nothing of the admission. The three
+    /// durable peer-ingress entries and the volatile governed one meet here.
+    /// Boxed, as the other accepts a drain awaits are.
+    fn accept_marked_peer_input<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        input: Input,
+        member_residency: MemberResidencyExpectation,
+        custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
+    ) -> AcceptInputWithCompletionFuture<'a> {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            match self
+                .execute_meerkat_machine_ingress_command_with_custody(
+                    MeerkatMachineCommand::AcceptWithCompletion {
+                        session_id,
+                        input,
+                        register_completion: true,
+                        replay_policy: crate::accept::InputReplayPolicy::KeyOnly,
+                        admission_requirement: crate::accept::AdmissionRequirement::Any,
+                        member_residency,
+                        expected_attachment: None,
+                        peer_message_marks,
+                    },
+                    custody,
+                )
+                .await?
+            {
+                MeerkatMachineCommandResult::AcceptWithCompletion {
+                    outcome,
+                    handle,
+                    admission_signal: _,
+                } => Ok((outcome, handle)),
+                other => Err(RuntimeDriverError::Internal(format!(
+                    "unexpected peer accept result: {other:?}"
+                ))),
+            }
+        })
     }
 
     /// [`Self::accept_governed_peer_input`] for a durable peer-ingress claim,
@@ -17535,11 +17838,18 @@ impl MeerkatMachine {
         input: Input,
         member_residency: MemberResidencyExpectation,
         custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     ) -> super::PeerIngressAcceptFinalization {
         let submitted_input_id = input.id().clone();
         let fenced = matches!(member_residency, MemberResidencyExpectation::Placed(_));
         let result = match self
-            .accept_governed_peer_input(session_id, input, member_residency, custody)
+            .accept_marked_peer_input(
+                session_id,
+                input,
+                member_residency,
+                custody,
+                peer_message_marks,
+            )
             .await
         {
             Err(RuntimeDriverError::InputIdempotencyConflict { existing_id }) => {
@@ -17692,6 +18002,7 @@ impl MeerkatMachine {
                     admission_requirement: crate::accept::AdmissionRequirement::Any,
                     member_residency: MemberResidencyExpectation::Unfenced,
                     expected_attachment: Some(witness.clone()),
+                    peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
                 },
                 admission_custody,
             )
@@ -17784,6 +18095,7 @@ impl MeerkatMachine {
                 admission_requirement,
                 member_residency,
                 expected_attachment: Some(witness.clone()),
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             })
             .await?
         {
@@ -17825,6 +18137,7 @@ impl MeerkatMachine {
                 admission_requirement: crate::accept::AdmissionRequirement::Any,
                 member_residency,
                 expected_attachment: None,
+                peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
             })
             .await?
         {
@@ -18603,6 +18916,7 @@ impl MeerkatMachine {
                         admission_requirement,
                         member_residency: MemberResidencyExpectation::Unfenced,
                         expected_attachment: None,
+                        peer_message_marks: meerkat_core::comms::PeerMessageMarks::default(),
                     },
                 )
                 .await?

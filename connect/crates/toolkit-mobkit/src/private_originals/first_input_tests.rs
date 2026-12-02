@@ -3,6 +3,13 @@
 use super::*;
 use meerkat_toolkit::host_lifetime::NativeHostLifetime;
 
+tokio::task_local! {
+    /// A row hands the runtime the installed registration inside the relay
+    /// the gateway's ordinary startup wraps it in, in place of the installed
+    /// registration itself. Read where the fixture hands the hook over.
+    static MEMBER_HOOK_THROUGH_THE_RELAY: bool;
+}
+
 pub(crate) struct FirstFixture<S = EphemeralSessionService<FactoryAgentBuilder>> {
     pub(crate) store: Arc<toolkit_store::SqliteStore>,
     pub(crate) source_path: std::path::PathBuf,
@@ -475,10 +482,27 @@ impl FirstFixture {
                 .push(crate::FIND_AND_INSTALL_BUNDLE.into());
         }
         let namespace = definition.id.to_string();
+        let member_hook: Arc<dyn meerkat_mob::MemberRuntimeRegistrationHook> =
+            if MEMBER_HOOK_THROUGH_THE_RELAY
+                .try_with(|relay| *relay)
+                .unwrap_or(false)
+            {
+                // As the gateway's ordinary startup hands the installed
+                // registration to native construction.
+                Arc::new(
+                    crate::installed_host::prepared_registration::PreparedMemberRegistration::from_installed(
+                        host.registration,
+                        host.tool_policy_registry.clone(),
+                        Arc::new(|_, _| Ok(())),
+                    ),
+                )
+            } else {
+                host.registration
+            };
         let mut spec = MobBootstrapSpec::new(definition, MobStorage::in_memory(), service.clone())
             .with_session_runtime_adapter(machine.clone())
             .unwrap()
-            .with_member_runtime_registration_hook(host.registration)
+            .with_member_runtime_registration_hook(member_hook)
             .with_tool_consequence_policy_registry(host.tool_policy_registry)
             .with_declared_ephemeral_mob_storage();
         if let Some(script) = &acquisition {
@@ -975,6 +999,189 @@ impl<S> FirstFixture<S> {
             )
             .map_err(|error| format!("{error:?}"))
     }
+}
+
+/// The comms tools among `visible`, by name, sorted.
+fn comms_names(visible: &[meerkat_core::ToolDef]) -> Vec<&str> {
+    let mut comms: Vec<&str> = visible
+        .iter()
+        .filter(|tool| {
+            tool.provenance
+                .as_ref()
+                .is_some_and(|provenance| provenance.kind == meerkat_core::ToolSourceKind::Comms)
+        })
+        .map(|tool| tool.name.as_str())
+        .collect();
+    comms.sort_unstable();
+    comms
+}
+
+/// The installed member's recorded surface names four of the five comms
+/// tools this runtime mounts, as the record of a host does whose bundle was
+/// completed on a runtime that mounted fewer. The completed bundle starts,
+/// the member is built through the installed registration, and the comms
+/// tools it holds are exactly the recorded four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surface_recorded_without_one_native_tool_starts_its_member_without_it() {
+    use crate::installed_host::controller_first_input_fixture::{
+        RECORDED_NATIVE_TOOLS_OF_THIS_HOST, recorded_comms_tool,
+    };
+    const RECORDED: [&str; 4] = [
+        "reply_to_peer",
+        "send_message",
+        "send_request",
+        "send_response",
+    ];
+    let fixture = RECORDED_NATIVE_TOOLS_OF_THIS_HOST
+        .scope(
+            RECORDED.into_iter().map(recorded_comms_tool).collect(),
+            FirstFixture::new(true),
+        )
+        .await;
+    let visible = fixture
+        .service
+        .live_visible_tool_defs(&fixture.session)
+        .await;
+    let cleanup = fixture.shutdown().await;
+    assert!(cleanup.is_ok(), "{cleanup:?}");
+    let visible = visible.expect("the member's session is live");
+    assert_eq!(comms_names(&visible), RECORDED);
+}
+
+/// The host's record is judged by name where the member is composed and by
+/// identity where the host checks it. A record that holds the name of a
+/// native tool for a tool of another kind keeps the native tool composed,
+/// and the installed host refuses the member as it always did: the record
+/// does not name that native tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surface_that_records_a_native_tools_name_for_another_kind_is_still_refused() {
+    use crate::installed_host::controller_first_input_fixture::{
+        RECORDED_NATIVE_TOOLS_OF_THIS_HOST, recorded_comms_tool,
+    };
+    let mut recorded: Vec<meerkat_core::ToolIdentity> = [
+        "reply_to_peer",
+        "send_message",
+        "send_request",
+        "send_response",
+    ]
+    .into_iter()
+    .map(recorded_comms_tool)
+    .collect();
+    recorded.push(meerkat_core::ToolIdentity {
+        name: "peers".into(),
+        provenance: Some(meerkat_core::ToolProvenance {
+            kind: meerkat_core::ToolSourceKind::Callback,
+            source_id: "host".into(),
+            artifact: None,
+        }),
+    });
+    let refused = std::panic::AssertUnwindSafe(
+        RECORDED_NATIVE_TOOLS_OF_THIS_HOST.scope(recorded, FirstFixture::new(true)),
+    )
+    .catch_unwind()
+    .await;
+    let payload = match refused {
+        Ok(fixture) => {
+            let cleanup = fixture.shutdown().await;
+            assert!(cleanup.is_ok(), "{cleanup:?}");
+            panic!("a member whose record names `peers` for another kind was built");
+        }
+        Err(payload) => payload,
+    };
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_string())
+        })
+        .unwrap_or_default();
+    assert!(
+        message.contains("no selected installed-artifact association"),
+        "the installed host's own refusal: {message}"
+    );
+}
+
+/// The installed member's recorded surface holds the five comms tools and
+/// leaves out the deferred catalog's two control tools, as the record of a
+/// host does whose bundle was completed on a runtime that did not compose
+/// them for this member. The completed bundle starts, the member is built
+/// through the installed registration and is offered the two controls, and
+/// it holds no other tool outside its record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surface_recorded_without_the_catalog_controls_starts_its_member_with_them() {
+    use crate::installed_host::controller_first_input_fixture::{
+        RECORD_OMITS_THE_CATALOG_CONTROLS, recorded_comms_tool,
+    };
+    let recorded: Vec<meerkat_core::ToolIdentity> = [
+        "peers",
+        "reply_to_peer",
+        "send_message",
+        "send_request",
+        "send_response",
+    ]
+    .into_iter()
+    .map(recorded_comms_tool)
+    .collect();
+    let fixture = RECORD_OMITS_THE_CATALOG_CONTROLS
+        .scope(true, FirstFixture::new(true))
+        .await;
+    let visible = fixture
+        .service
+        .live_visible_tool_defs(&fixture.session)
+        .await;
+    let cleanup = fixture.shutdown().await;
+    assert!(cleanup.is_ok(), "{cleanup:?}");
+    let visible = visible.expect("the member's session is live");
+    let mut outside_the_record: Vec<&str> = visible
+        .iter()
+        .filter(|tool| !recorded.contains(&tool.identity()))
+        .map(|tool| tool.name.as_str())
+        .collect();
+    outside_the_record.sort_unstable();
+    assert_eq!(
+        outside_the_record,
+        [
+            meerkat_core::tool_catalog::TOOL_CATALOG_LOAD_NAME,
+            meerkat_core::tool_catalog::TOOL_CATALOG_SEARCH_NAME,
+        ]
+    );
+    assert_eq!(comms_names(&visible).len(), recorded.len());
+}
+
+/// The gateway's ordinary startup hands native construction the installed
+/// registration inside its relay, not the registration itself. The relay
+/// passes the host's answer on: a record of four of the five comms tools
+/// starts its member with those four through the relay too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surface_recorded_without_one_native_tool_starts_its_member_through_the_relay() {
+    use crate::installed_host::controller_first_input_fixture::{
+        RECORDED_NATIVE_TOOLS_OF_THIS_HOST, recorded_comms_tool,
+    };
+    const RECORDED: [&str; 4] = [
+        "reply_to_peer",
+        "send_message",
+        "send_request",
+        "send_response",
+    ];
+    let fixture = MEMBER_HOOK_THROUGH_THE_RELAY
+        .scope(
+            true,
+            RECORDED_NATIVE_TOOLS_OF_THIS_HOST.scope(
+                RECORDED.into_iter().map(recorded_comms_tool).collect(),
+                FirstFixture::new(true),
+            ),
+        )
+        .await;
+    let visible = fixture
+        .service
+        .live_visible_tool_defs(&fixture.session)
+        .await;
+    let cleanup = fixture.shutdown().await;
+    assert!(cleanup.is_ok(), "{cleanup:?}");
+    let visible = visible.expect("the member's session is live");
+    assert_eq!(comms_names(&visible), RECORDED);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

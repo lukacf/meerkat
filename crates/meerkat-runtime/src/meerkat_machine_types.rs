@@ -888,6 +888,9 @@ pub(crate) enum MeerkatMachineCommand {
         admission_requirement: crate::accept::AdmissionRequirement,
         member_residency: MemberResidencyExpectation,
         expected_attachment: Option<RuntimeExecutorAttachmentWitness>,
+        /// The delivery marks the claim of a peer message held, kept on the
+        /// accepted input's row. Empty for every other input.
+        peer_message_marks: meerkat_core::comms::PeerMessageMarks,
     },
     AcceptWithoutWake {
         session_id: SessionId,
@@ -1670,6 +1673,12 @@ meerkat_machine_later_runtime_internal_inputs!(
         PeerEndAnswerClaimed,
         PeerMessageInputSettled,
         PeerMarkedInputSessionEnded,
+    ],
+    // A failed live-context bootstrap forgoes its reserved history prefix:
+    // the channel's context drain applies it before the rows queued during
+    // the call.
+    LiveExecutionLifecycle => [
+        ForgoLiveContextBootstrap,
     ],
 );
 

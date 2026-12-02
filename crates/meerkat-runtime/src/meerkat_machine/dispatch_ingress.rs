@@ -2249,6 +2249,7 @@ impl MeerkatMachine {
                 admission_requirement,
                 member_residency,
                 expected_attachment,
+                peer_message_marks,
             } => {
                 // Bound before every native guard of this admission so that it
                 // drops after them: a queued input this admission coalesces or
@@ -2534,7 +2535,8 @@ impl MeerkatMachine {
                     };
                     let resolved = resolved
                         .with_replay_policy(replay_policy)
-                        .with_admission_requirement(admission_requirement);
+                        .with_admission_requirement(admission_requirement)
+                        .with_peer_message_marks(peer_message_marks);
                     let flags = resolved.coarse_flags();
                     let stages_run_boundary = resolved.stages_run_boundary();
                     self.preview_session_dsl_input(

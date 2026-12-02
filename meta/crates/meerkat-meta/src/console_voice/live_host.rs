@@ -510,7 +510,7 @@ pub(crate) mod tests {
                 upgrade: WebSocketUpgrade,
             ) -> axum::response::Response {
                 upgrade.on_upgrade(move |mut socket| async move {
-                    let session = json!({"id":"console_voice_fixture","model":"gpt-live-1","status":"active","expires_at":12345.5});
+                    let session = json!({"id":"console_voice_fixture","model":"gpt-live-1.1","status":"active","expires_at":12345.5});
                     socket.send(SocketMessage::Text(json!({
                         "type":"session.started","event_id":"started","session":session
                     }).to_string().into())).await.expect("session started");

@@ -1853,7 +1853,10 @@ member the sight hides is answered exactly as a member the mob does not hold
 what is queued, waiting and running now of the senders it is shown, with
 `MemberInboxCompleteness::MayBeIncomplete` on every answer: the queue's
 hand-off history and the ended inputs read `Observed::Hidden`, and nothing in
-the answer says whether anything was left out.
+the answer says whether anything was left out. An agent reads the same for its
+own sight with the `mob_member_inbox` tool; see
+[What a member was sent](/reference/builtin-tools#what-a-member-was-sent) for
+its answer.
 
 Retiring a member also retires every member it spawned with `fork_off`,
 transitively and deepest first: `mob/retire` over JSON-RPC, `meerkat_mob_retire`

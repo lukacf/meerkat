@@ -11895,8 +11895,9 @@ impl MobHandle {
     /// `unwire_members`, `list_members`, `spawn_member` and
     /// `spawn_many_members` (the source of a fork launch, and the member a
     /// resumed session is bound to), and the mob tools' `mob_check_member`,
-    /// `mob_retire_member`, `mob_wire`, `mob_unwire`, `mob_list_members`,
-    /// `council` and `mob_destroy` (the members its report names).
+    /// `mob_member_inbox`, `mob_retire_member`, `mob_wire`, `mob_unwire`,
+    /// `mob_list_members`, `council` and `mob_destroy` (the members its
+    /// report names).
     ///
     /// A hidden member is one the caller's tools answer exactly as a member
     /// the mob does not hold: a tool that names it answers member not

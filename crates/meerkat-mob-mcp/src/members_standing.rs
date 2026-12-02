@@ -455,21 +455,25 @@ impl MobMcpState {
             // entry carries its host's session, which no runtime here
             // holds, and it goes on to the read below, which answers that
             // its session is not here. Whether a runtime here holds the
-            // session is asked for every listed member with a session and
-            // passed as it is: the three facts are combined in the
-            // decision alone.
-            let runtime_here = self
-                .session_service
-                .comms_runtime(session_id)
-                .await
-                .is_some();
-            if owed_kickoff_is_busy_here(*kickoff_owed, *unmaterialized, runtime_here) {
+            // session is asked once for every listed member with a
+            // session: the answer is passed to the decision as it is (the
+            // three facts are combined in the decision alone), and a
+            // member the decision does not answer is read from that same
+            // answer.
+            let comms = self.session_service.comms_runtime(session_id).await;
+            if owed_kickoff_is_busy_here(*kickoff_owed, *unmaterialized, comms.is_some()) {
                 readings.push(MemberReading::Busy);
                 continue;
             }
             readings.push(
-                self.member_reading(runtime, session_id, *unmaterialized, store_reads_until)
-                    .await,
+                self.member_reading(
+                    runtime,
+                    session_id,
+                    comms,
+                    *unmaterialized,
+                    store_reads_until,
+                )
+                .await,
             );
         }
         MembersStandingView::of_readings(&readings)
@@ -527,14 +531,15 @@ impl MobMcpState {
         {
             readings.push(match (&row.bridge_session_id, row.retirement_started) {
                 // A kickoff the journal holds owed is the member's own
-                // work, and no session holds it yet: a start would wake
-                // the member for it. The session is not asked.
+                // work, whatever its session has done with it: a start
+                // would wake the member for it. The session is not asked.
                 (Some(_), false) if row.kickoff_owed => MemberReading::Busy,
                 // A member of a mob that is not loaded was not woken since
                 // its mob was loaded: read as one, live where this process
                 // still holds its session.
                 (Some(session_id), false) => {
-                    self.member_reading(runtime, session_id, true, store_reads_until)
+                    let comms = self.session_service.comms_runtime(session_id).await;
+                    self.member_reading(runtime, session_id, comms, true, store_reads_until)
                         .await
                 }
                 // A retirement that started and has not ended, or a row
@@ -545,17 +550,19 @@ impl MobMcpState {
         MembersStandingView::of_readings(&readings)
     }
 
-    /// One named member's session, read once. `unmaterialized`: the mob
-    /// machine holds the member seated and not materialized in this
-    /// process.
+    /// One named member's session, read once. `comms`: the session
+    /// service's answer for the session's comms runtime, asked by the
+    /// caller, once for the member. `unmaterialized`: the mob machine holds
+    /// the member seated and not materialized in this process.
     async fn member_reading(
         &self,
         runtime: &meerkat_runtime::MeerkatMachine,
         session_id: &SessionId,
+        comms: Option<std::sync::Arc<dyn meerkat_core::agent::CommsRuntime>>,
         unmaterialized: bool,
         store_reads_until: Instant,
     ) -> MemberReading {
-        let Some(comms) = self.session_service.comms_runtime(session_id).await else {
+        let Some(comms) = comms else {
             if !unmaterialized {
                 // No session of the member lives in this process, and the
                 // mob does not hold it here waiting for a wake: another

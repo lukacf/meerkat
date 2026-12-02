@@ -22,6 +22,7 @@ import {
   hostListAgentWordsOf,
   hostListNameAmbiguous,
   memberMobId,
+  memberRowKeyOf,
   type ConsoleRequestBy,
   type ConsolePanelDefinition,
   type ConsolePanelContext,
@@ -261,7 +262,8 @@ import { RosterPanel } from "./panels/RosterPanel";
 import { agentIdentityControls, identityChangeFlags, parseAgentRecord, refusalDetail, refusalSentence } from "./lib/identity-changes";
 import { useIdentityChanges, type IdentityCommand } from "./lib/use-identity-changes";
 import { AgentRecordFacts } from "./panels/IdentityChangePanels";
-import { AgentDetailsPanel, type AgentWorkItem } from "./panels/AgentDetailsPanel";
+import { AgentDetailsPanel, AgentInboxSection, type AgentWorkItem } from "./panels/AgentDetailsPanel";
+import { inboxWithSenderKeys, memberInboxOffered, parseMemberInbox } from "./lib/member-inbox";
 import { HealthPanel } from "./panels/HealthPanel";
 import type { ConsoleHealthSnapshot, WorkGraphWireItem } from "./types";
 import { SchedulesSection } from "./panels/SchedulesSection";
@@ -1526,6 +1528,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // Console schedules: whether this gateway lists them and lets this
   // console change them (`meta/schedule/*` in `meta/capabilities`).
   const [scheduleOffer, setScheduleOffer] = React.useState<ConsoleScheduleOffer>(NO_CONSOLE_SCHEDULES);
+  // Whether the gateway serves the read of an agent's inbox
+  // (`meta/member_inbox` in `meta/capabilities`).
+  const [inboxOffered, setInboxOffered] = React.useState(false);
   // Whether the gateway serves the reads of the agents' records: the
   // details pane then shows who asked for an agent and when, and the roster
   // lists the archived agents, whether or not any change is offered.
@@ -3717,6 +3722,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.forkMember)),
         );
         setScheduleOffer(consoleScheduleOffer(capabilities.methods));
+        setInboxOffered(memberInboxOffered(capabilities.methods));
         setAgentRecordOffered(
           capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.getAgentRecord)),
         );
@@ -3729,6 +3735,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         capabilitiesFailedRef.current = true;
         setSideChatsOffered(false);
         setScheduleOffer(NO_CONSOLE_SCHEDULES);
+        setInboxOffered(false);
         setAgentRecordOffered(false);
         setAgentListOffered(false);
       });
@@ -3789,6 +3796,45 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     noteSuperseded(record?.rosterListingSuperseded === true);
     if (!record) throw new Error("The gateway's answer was not an agent's record.");
     return record;
+  }
+  // The Details pane's own read of an agent's inbox, when it opens and
+  // when the agent's details are read again: the console's own. The gateway
+  // reads the inbox of an agent of the mob the request is served for, by
+  // the name that mob's roster gives it, and of an agent of a team nested
+  // under the launch mob, by its team and its name there: the transport
+  // sends the agent's door and its name as that door knows it.
+  async function loadMemberInbox(identity: string) {
+    const inbox = parseMemberInbox(await executeHeadlessCommand(
+      CONSOLE_COMMAND_NAMES.readMemberInbox,
+      identityWorkbenchTarget(identity, "inspect"),
+      { identity },
+      AUTOMATIC,
+    ));
+    if (!inbox) throw new Error("the gateway's answer was not an inbox");
+    // The answer names each sender that is an agent by its name in the
+    // inbox's own team. The roster keys an agent of another team than the
+    // launch mob's by its team too: a sender is shown under that key, never
+    // under the bare name, which could be another team's agent.
+    const addressing = consoleTransport.mobAddressing;
+    if (!addressing?.table.addressing || !inbox.mobId) return inbox;
+    const table = addressing.table;
+    // The launch mob's agents are keyed by their names.
+    return inboxWithSenderKeys(inbox, (name) => (
+      inbox.mobId === table.launchMobId ? name : memberRowKeyOf(inbox.mobId, name, table)
+    ));
+  }
+  // The gateway serves the read for the agents of a door's own mob (the
+  // launch mob's, and those of a team hosted beside it) and for the agents
+  // of a team nested under the launch mob. An agent of a team nested under
+  // another hosted team has no Inbox section. The gateway loads no team
+  // for the read: the section is not shown for an agent whose team is held
+  // back because the list says it is not loaded.
+  function inboxServedFor(identity: string): boolean {
+    if (!inboxOffered) return false;
+    const addressing = consoleTransport.mobAddressing;
+    const ownMob = addressing ? memberMobId(identity, addressing.table) : null;
+    const door = memberDoorForRequest(identity).mobId;
+    return door === null || ownMob === door;
   }
   // The decision cards of this page's own requests offer their withdrawal:
   // the gateway answered each request with its decision, so the console
@@ -7260,6 +7306,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
               load={loadAgentRecord}
               name={target.identity}
               refreshToken={identityChanges?.revision ?? 0}
+            />
+          ) : null}
+          {inboxServedFor(target.identity) && !identityHeldBack(target.identity) ? (
+            <AgentInboxSection
+              key={`inbox:${target.identity}`}
+              identity={target.identity}
+              load={loadMemberInbox}
+              refreshToken={inspect}
             />
           ) : null}
           {scheduleOffer.list ? (

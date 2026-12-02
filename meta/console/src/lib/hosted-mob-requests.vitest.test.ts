@@ -238,6 +238,27 @@ describe.each(COPIES)("a command that names its member by another word, through 
     });
   });
 
+  it("reads the inbox of a hosted root's member by its door, and of a launch member with no mob named", async () => {
+    const gateway = createTwoRootGateway();
+    const transport = await connected(gateway, create);
+    await transport.executeCommand!({
+      command: CONSOLE_COMMAND_NAMES.readMemberInbox,
+      target: inspectTarget("support/reviewer") as never,
+      params: { identity: "support/reviewer" },
+    });
+    expect(last(gateway.calls("meta/member_inbox"))?.params).toEqual({
+      identity: "reviewer", mob_id: HOSTED_MOB, expected_caller_scope: "caller-operator",
+    });
+    await transport.executeCommand!({
+      command: CONSOLE_COMMAND_NAMES.readMemberInbox,
+      target: inspectTarget("reviewer") as never,
+      params: { identity: "reviewer" },
+    });
+    expect(last(gateway.calls("meta/member_inbox"))?.params).toEqual({
+      identity: "reviewer", expected_caller_scope: "caller-operator",
+    });
+  });
+
   it("forks a hosted root's member by its door, and keeps the answer under the console's keys", async () => {
     const gateway = createTwoRootGateway();
     const transport = await connected(gateway, create);

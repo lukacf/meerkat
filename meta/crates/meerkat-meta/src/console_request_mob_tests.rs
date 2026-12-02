@@ -3167,7 +3167,9 @@ const TOLD_APART_HERE: &[(&str, &str)] = &[
 /// registrations), the delivery history's own row, the row of the
 /// family of a mob's long-term
 /// agents (it needs a launch with an identity policy and a second mob the
-/// mob set created), the row of the schedule door (those rows need a frame
+/// mob set created), the read of a member's inbox (its row gives each of
+/// the two mobs a member of its own and asks for each in both), the row of
+/// the schedule door (those rows need a frame
 /// log, the host's module runtime and a schedule service), the status (its
 /// row needs a second mob that does not run), the stop of a member's run
 /// (its row asks for a member only one of the two mobs has), and the row
@@ -3245,6 +3247,10 @@ const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
     (
         "meta/identity/withdraw",
         "the_consoles_withdraw_of_a_held_change_tells_two_mobs_apart",
+    ),
+    (
+        "meta/member_inbox",
+        "a_hosted_mobs_member_is_answered_from_its_own_mob",
     ),
     (
         "meta/schedule/create",

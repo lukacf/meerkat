@@ -915,7 +915,7 @@ each. Three on a gateway:
 - `members_not_visible`: the Console's answer for a loaded mob to a caller
   who is no administrator of the access configuration, as the one cause and
   without counts (see
-  [A mob's standing on the Console](#a-mobs-standing-on-the-console)). The
+  [A mob's standing on the Console](#a-mob%E2%80%99s-standing-on-the-console)). The
   stdio gateway never answers it.
 
 `idle` speaks for the mob's own admission, in a composed answer also for
@@ -1103,7 +1103,7 @@ access rules a caller without the grant is refused each of the six with the
 Console's access refusal (`-32030`, `data.kind = "access_denied"`), and
 `meta/capabilities` lists neither `hosted_mobs` nor those six methods to
 that caller. The seventh, `meta/mobs/standing`, needs no grant
-([A mob's standing on the Console](#a-mobs-standing-on-the-console)):
+([A mob's standing on the Console](#a-mob%E2%80%99s-standing-on-the-console)):
 `meta/capabilities` lists it and `mob_standing` to every caller of a Console
 that serves the family.
 
@@ -1423,6 +1423,7 @@ not establish that no identities are registered.
 | `meta/reload_member` | `{member_id}` | `{reloaded, disposition, session_id?, generation?, identity, identity_first}`; non-destructive cold reload, same bound session and generation (identity-first only). A session bridge without Core's registration reload falls back to retiring the member and waking it onto the same session at a new generation; Core's retirement ends the member's wiring, so Meta then wires the identity's managed edges again, bounded, and a re-wire that fails is logged and the next reconcile retries it |
 | `meta/member_health` | `{member_id}` | `MemberHealthReport`: lifecycle state, materialization in flight, last delivery error class, actor-loop verdict and open `stall_id`; in-process reads only, so it answers during an actor stall |
 | `meta/mob_status` (Console only) | `{members?: string[]}` | for the members of one mob, each member's work in flight, the deliveries parked behind its admission and its health class, with the limit that bounds the parked deliveries; see [`meta/mob_status`](#meta%2Fmob_status-console) |
+| `meta/member_inbox` (Console only) | `{identity, member_mob_id?}` | what one member of one mob was sent and has not finished, by sender, as the caller is shown it; see [`meta/member_inbox`](#meta%2Fmember_inbox-console) |
 | `meta/reconcile_edges` | none | `UnifiedRuntimeReconcileEdgesReport`; the definition's wiring leaves out every member exempt from it, a Console side chat among them, and a host's own edge discovery policy is never handed one |
 | `meta/rediscover` (SDK/stdin only) | none | `RediscoverReport`, or `{status: "no_discovery_configured"}` |
 | `meta/reconcile_identity` (SDK/stdin only) | none | `{outcomes: {identity: {outcome, ...}}, managed_edges}` (identity-first runtimes only). `outcome` is `created` (with `agent_runtime_id` and `session_id`: the identity was seated, or created by a held pass, on a fresh session; `replaced_session_id` is always `null`), `resumed` (with `agent_runtime_id` and `session_id`: the identity is bound to its own committed session), `dormant`, or `refused` with an `error` object: the `code`, `message` and `data` the same refusal answers as a JSON-RPC error |
@@ -1507,6 +1508,96 @@ facts enters no actor queue, reads no session and wakes no member.
   roster entry that is a generated runtime id other than its identity's
   current one, or an entry whose binding could not be read. The answer
   carries no count of members left out and no total over members.
+
+### `meta/member_inbox` (Console)
+
+What one member was sent and has not finished: what its comms queue holds,
+what waits for a run, what a run has taken, what the queue handed on and
+still keeps a row of, and the inputs that ended most recently, with counts
+per sender. The answer holds no content of any message and no total. Served
+on `POST /console/rpc` only, per mob: `mob_id` selects a mob the caller may
+address, as on every Console method served per mob, and a mob the gateway
+does not serve to the caller is refused like an id no mob has. `identity`
+names a member as that mob's roster names it. On the launch mob's door it
+also names a member of a mob nested under the launch mob: by the one string
+`<nested mob id>/<name>`, or by `member_mob_id` and the member's bare name
+there. One string that two members spell is refused `-32602`
+`member_mob_id_required` to a caller who is answered for both, as on the
+other methods that take `member_mob_id`. A nested member is read in its own
+mob while that mob is loaded: the read loads no mob, and a member of a nested
+mob that is not loaded is answered as a name no member holds. For a member
+of a mob nested under another hosted mob nothing is promised in this
+version, and the Console does not ask for it. The
+answer's `mob_id` is the mob the member sits in and `agent_identity` its name
+there. For a mob whose identity plane is not attached yet the
+request is answered `-32004` before the member is read; the caller may ask
+again. The Console shows the answer in the Inbox section of an agent's
+details.
+
+What a caller is shown is stated from the access view of the caller the door
+bound to the request, in the member's mob, and from nothing
+the request carries.
+
+- `meta/member_inbox` answers a name the caller is not shown exactly as a
+  name no member holds: `-32001` (unknown identity, no `data`), the same
+  answer apart from the name the request gave, spelled as the request
+  spelled it. Where access rules are
+  enforced, a caller without `agent.view` on the member is refused as for
+  the member's status (`-32030`).
+- `completeness` is `complete` only for a named access administrator, whom
+  no member can be kept from. Every other caller reads `may_be_incomplete`
+  on every read, whether or not anything was left out, and is shown only
+  what members it may view have sent that is queued, waiting or running
+  now. Such a caller is shown no `delivered` and no `ended` part (both read
+  `hidden`), no input that no peer sent (a person's message from the
+  Console, a flow step, an external event, the system's own), nothing of a
+  peer that is no member of the mob, no peer lifecycle notice and no row
+  whose sender is not known. So on a console with no named administrator
+  that holds for every caller: a person who sends an agent a message and
+  reads its inbox is shown nothing of that message.
+- A row or a count of a sender the caller may not view is left out. The
+  answer carries no count, name or mark of what was left out.
+- `queued`, `waiting`, `running`, `delivered` and `ended` are each
+  `{"state": "observed", "value": [...]}`,
+  `{"state": "not_observed", "cause": ...}` or `{"state": "hidden"}`. A
+  part that was not read is never an empty list. The causes are
+  `member_not_built`, `no_comms_runtime`, `comms_read_failed`,
+  `no_runtime_adapter`, `runtime_read_failed` and `not_read`; a reader
+  shows a cause it does not know as not read.
+- `senders` is a plain list of the senders seen in the parts that were
+  read. Each row holds `from` and four counts, `queued`, `waiting`,
+  `running` and `delivered_kept`, each a part holding an integer; no count
+  is a bare number, so a count that was not read is never read as `0`. The
+  list is left out of the answer when none of `queued`, `waiting` and
+  `running` was read: an absent list is not an empty one.
+- `from` is `{"kind": "member", "agent_identity": ...}`,
+  `{"kind": "peer", "peer_id": ..., "display_name"?: ...}`,
+  `{"kind": "no_peer"}` (a person's message, a flow step, an event or the
+  system's own) or `{"kind": "not_known"}`. A caller who is not shown every
+  member reads `member` senders only.
+
+```json
+{
+  "mob_id": "support",
+  "agent_identity": "triage",
+  "completeness": "may_be_incomplete",
+  "queued": { "state": "observed", "value": [
+    { "from": { "kind": "member", "agent_identity": "reviewer" },
+      "kind": "request", "queued_at": "2026-12-01T08:00:00.000Z" }
+  ] },
+  "waiting": { "state": "observed", "value": [] },
+  "running": { "state": "not_observed", "cause": "runtime_read_failed" },
+  "delivered": { "state": "hidden" },
+  "ended": { "state": "hidden" },
+  "senders": [
+    { "from": { "kind": "member", "agent_identity": "reviewer" },
+      "queued": { "state": "observed", "value": 1 },
+      "waiting": { "state": "observed", "value": 0 },
+      "running": { "state": "not_observed", "cause": "runtime_read_failed" },
+      "delivered_kept": { "state": "hidden" } }
+  ]
+}
+```
 
 ### `meta/fork_member` (Console)
 

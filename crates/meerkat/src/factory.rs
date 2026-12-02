@@ -1875,7 +1875,11 @@ fn builtin_tool_vocabulary() -> Vec<(meerkat_core::ToolVocabularySource, Vec<&'s
         (family("memory"), MEMORY_TOOL_NAMES.to_vec()),
         (
             family("workgraph"),
-            meerkat_workgraph::workgraph_tool_names(),
+            // The released catalog, then the tools a host serves.
+            meerkat_workgraph::workgraph_tool_names()
+                .into_iter()
+                .chain(meerkat_workgraph::workgraph_hosted_tool_names())
+                .collect(),
         ),
         (
             family("schedule"),
@@ -2884,6 +2888,38 @@ fn refuse_resumed_entries_the_model_cannot_carry(
             session.id()
         ))),
     }
+}
+
+/// The WorkGraph tools of a session being built, bound to who waits when
+/// its agent opens a wait. The agent never names a waiter.
+///
+/// A mob member's session waits as the member, in owner form: the key its
+/// mob lowers the member to (`WorkOwnerKey::mob_agent` of the binding's mob
+/// and member identity), with no session id and no generation, so a wake
+/// goes to the session that is the member's current one when it is
+/// delivered. Any other session waits as itself. A member binding that
+/// lowers to no owner key builds no tools: the member is not bound to a
+/// session id that a respawn would leave behind.
+pub(crate) fn workgraph_tools_of_the_built_session(
+    tools: Arc<dyn AgentToolDispatcher>,
+    session_id: &meerkat_core::SessionId,
+    mob_member_binding: Option<&meerkat_core::MobMemberBinding>,
+) -> Result<meerkat_workgraph::CurrentSessionWorkGraphToolDispatcher, BuildAgentError> {
+    let Some(binding) = mob_member_binding else {
+        return Ok(
+            meerkat_workgraph::CurrentSessionWorkGraphToolDispatcher::new(
+                tools,
+                session_id.clone(),
+            ),
+        );
+    };
+    let member = meerkat_workgraph::WorkOwnerKey::mob_agent(&binding.mob_id, &binding.member)
+        .map_err(|error| {
+            BuildAgentError::Config(format!(
+                "the mob member binding of this session names no WorkGraph owner: {error}"
+            ))
+        })?;
+    Ok(meerkat_workgraph::CurrentSessionWorkGraphToolDispatcher::for_owner(tools, member))
 }
 
 /// Errors that can occur when building an agent via [`AgentFactory::build_agent()`].
@@ -10996,6 +11032,15 @@ impl AgentFactory {
                     }
                 }
             };
+            // The session being built is the waiter of every wait its agent
+            // opens, a mob member's as the member; the agent never names
+            // one.
+            let workgraph_dispatcher: Arc<dyn AgentToolDispatcher> =
+                Arc::new(workgraph_tools_of_the_built_session(
+                    workgraph_dispatcher,
+                    session.id(),
+                    build_config.mob_member_binding.as_ref(),
+                )?);
             tools = Arc::new(meerkat_core::DynamicToolComposite::new(vec![
                 tools,
                 workgraph_dispatcher,

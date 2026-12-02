@@ -8487,6 +8487,22 @@ async fn keep_resumed_run_for_the_next_start(
 /// store fence gap suspended it before its first round commit) keeps its
 /// batch's own kind: the session layer starts it again from its inputs, as
 /// at its first start.
+/// Append the request-only contexts the staged rows hold from their
+/// admissions (a scheduled event's wake facts) to the turn's appended
+/// request contexts: each distinct value once, after what the inputs
+/// themselves project, in the order given. The appended slot accumulates, so
+/// several contexts in one batch never conflict.
+fn append_admitted_turn_contexts(
+    metadata: &mut meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata,
+    contexts: Vec<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
+) {
+    for context in contexts {
+        if !metadata.transient_turn_context_appends.contains(&context) {
+            metadata.transient_turn_context_appends.push(context);
+        }
+    }
+}
+
 fn resumed_run_primitive(
     d: &crate::meerkat_machine::driver::DriverEntry,
     run_id: &RunId,
@@ -8543,6 +8559,10 @@ fn resumed_run_primitive(
     // resumed run carries none, even while this process still holds the
     // input, so it recalls nothing rather than replay a stale value.
     metadata.request_only_context.clear();
+    // What an admission handed the runtime beside its input is the row's
+    // own, kept while the input is not terminal: a resumed run reads it
+    // again, as its first start did.
+    append_admitted_turn_contexts(metadata, d.batch_admitted_turn_contexts(&staged_ids));
     if from_tail {
         mark_dispatch_resumed_from_tail(&mut primitive);
     }
@@ -9395,10 +9415,14 @@ async fn process_queue(
                         }
                     })?;
                 if let RunPrimitive::StagedInput(staged) = &mut primitive {
-                    staged
-                        .turn_metadata
-                        .get_or_insert_with(Default::default)
-                        .work_authorization = context;
+                    let metadata = staged.turn_metadata.get_or_insert_with(Default::default);
+                    metadata.work_authorization = context;
+                    // The rows' own request-only contexts, read where the
+                    // batch is staged: the driver holds the rows here.
+                    append_admitted_turn_contexts(
+                        metadata,
+                        d.batch_admitted_turn_contexts(&contributing_input_ids),
+                    );
                 }
                 Ok(primitive)
             });

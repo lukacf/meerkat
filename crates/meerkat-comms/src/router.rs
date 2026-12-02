@@ -31,8 +31,11 @@ use crate::trust::{TrustEntry, TrustError, TrustStore, TrustedPeersView};
 use crate::types::{Envelope, MessageKind};
 use meerkat_core::comms::{
     GeneratedCommsTrustAuthoritySourceKind, PeerId, PeerMessageMember, SendTaintOverride,
-    SenderContentTaint,
+    SenderContentTaint, TrustedPeerDescriptor,
 };
+// The wake ask is made over a socket, which wasm32 has none of.
+#[cfg(not(target_arch = "wasm32"))]
+use meerkat_core::comms::{PeerWakeAsk, SUPERVISOR_BRIDGE_INTENT};
 
 type TrustSourceSet = std::collections::BTreeSet<GeneratedCommsTrustAuthoritySourceKind>;
 type PeerIdSet = std::collections::BTreeSet<PeerId>;
@@ -386,6 +389,18 @@ fn map_inproc_send_error(err: InprocSendError, dest: PeerId, envelope_id: Uuid) 
     }
 }
 
+/// What came back for an envelope handed over on a socket.
+#[cfg(not(target_arch = "wasm32"))]
+enum HandOver {
+    /// The peer's acknowledgement of it; for a kind that takes none, the
+    /// write itself.
+    Acknowledged(SendOutcome),
+    /// A frame that is not its acknowledgement.
+    AnsweredOtherwise,
+    /// Nothing: the stream ended, failed or stayed silent for the wait.
+    Unanswered,
+}
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub struct Router {
     keypair: Arc<Keypair>,
@@ -440,6 +455,12 @@ pub struct Router {
     /// misrouting concurrent responses for the same identity.
     staged_correlated_reply_endpoints:
         RwLock<std::collections::BTreeMap<(PeerId, Uuid), DeclaredReplyEndpoint>>,
+    /// The wake contact of a trusted peer, by the peer's id: where the one
+    /// ask goes when nothing listens at that peer's own address (see
+    /// [`Router::set_peer_wake_contact`]). Host-set routing data for that
+    /// ask alone: a contact is no trusted peer of this router, so it gains
+    /// no admission, and nothing else is sent to it.
+    peer_wake_contacts: RwLock<std::collections::BTreeMap<PeerId, TrustedPeerDescriptor>>,
     config: CommsConfig,
     require_peer_auth: bool,
     inbox_sender: InboxSender,
@@ -486,11 +507,47 @@ impl Router {
             attachment_blob_store: RwLock::new(None),
             staged_reply_endpoints: RwLock::new(std::collections::BTreeMap::new()),
             staged_correlated_reply_endpoints: RwLock::new(std::collections::BTreeMap::new()),
+            peer_wake_contacts: RwLock::new(std::collections::BTreeMap::new()),
             config,
             require_peer_auth,
             inbox_sender,
             inproc_namespace: None,
         }
+    }
+
+    /// Record the wake contact of the trusted peer `peer`, or clear it with
+    /// `None`.
+    ///
+    /// A peer that is a member of a mob in another process listens at its own
+    /// address only while it is built. Its mob gives the peers it wired to
+    /// that member a wake contact: the mob's own always-served identity. A
+    /// send that finds nothing listening at `peer`'s address then asks the
+    /// contact once to make the member ready and hands the same envelope,
+    /// with the same id, to `peer`'s address again (see
+    /// [`PeerWakeAsk`]). The contact is
+    /// not a trusted peer of this router and does not become one: the ask
+    /// is the one thing this router sends it, signed like any envelope, and
+    /// a message the contact signs gains no admission here. Without a
+    /// contact a send to an address where nothing listens fails as before.
+    ///
+    /// The record is this router's alone and lasts as long as it does: its
+    /// host sets it again on a router that is built again, and clears it
+    /// when the peer's edge ends.
+    pub fn set_peer_wake_contact(&self, peer: PeerId, contact: Option<TrustedPeerDescriptor>) {
+        let mut contacts = self.peer_wake_contacts.write();
+        match contact {
+            Some(contact) => {
+                contacts.insert(peer, contact);
+            }
+            None => {
+                contacts.remove(&peer);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn peer_wake_contact(&self, peer: &PeerId) -> Option<TrustedPeerDescriptor> {
+        self.peer_wake_contacts.read().get(peer).cloned()
     }
 
     /// Install (or clear) the host-owned outbound content-taint declaration.
@@ -891,6 +948,31 @@ impl Router {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        match self
+            .hand_over_on_stream(stream, frame, wait_for_ack, took)
+            .await?
+        {
+            HandOver::Acknowledged(outcome) => Ok(outcome),
+            HandOver::Unanswered | HandOver::AnsweredOtherwise => Err(SendError::PeerOffline),
+        }
+    }
+
+    /// Write `frame` on `stream` and say what came back for it: its
+    /// acknowledgement, another frame, or nothing at all (the stream ended,
+    /// failed or stayed silent for the acknowledgement wait). `took` is
+    /// written as [`Self::send_on_stream`] says, and only by a verified
+    /// acknowledgement of this frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn hand_over_on_stream<S>(
+        &self,
+        stream: &mut S,
+        frame: EnvelopeFrame,
+        wait_for_ack: bool,
+        took: &mut Option<Vec<PeerMessageMember>>,
+    ) -> Result<HandOver, SendError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let sent_id = frame.envelope.id;
         let sent_to = frame.envelope.to;
 
@@ -908,43 +990,43 @@ impl Router {
                     if let MessageKind::Ack { in_reply_to } = frame.envelope.kind {
                         if self.require_peer_auth {
                             if !frame.verify_signature() {
-                                return Err(SendError::PeerOffline);
+                                return Ok(HandOver::AnsweredOtherwise);
                             }
                             if frame.envelope.from != sent_to {
-                                return Err(SendError::PeerOffline);
+                                return Ok(HandOver::AnsweredOtherwise);
                             }
                             // Verify ACK is addressed to us (prevents misrouted/injected ACKs)
                             if frame.envelope.to != self.keypair.public_key() {
-                                return Err(SendError::PeerOffline);
+                                return Ok(HandOver::AnsweredOtherwise);
                             }
                         } else if frame.envelope.to != self.keypair.public_key() {
-                            return Err(SendError::PeerOffline);
+                            return Ok(HandOver::AnsweredOtherwise);
                         }
                         if in_reply_to != sent_id {
-                            return Err(SendError::PeerOffline);
+                            return Ok(HandOver::AnsweredOtherwise);
                         }
                         // Read after the checks above: only a verified
                         // acknowledgement of this send names what was taken.
                         if self.require_peer_auth {
                             *took = SignedKindExtras::of_received(&frame).took;
                         }
-                        Ok(SendOutcome {
+                        Ok(HandOver::Acknowledged(SendOutcome {
                             envelope_id: sent_id,
                             delivery: meerkat_core::comms::PeerDeliveryOutcome::Acked,
-                        })
+                        }))
                     } else {
-                        Err(SendError::PeerOffline)
+                        Ok(HandOver::AnsweredOtherwise)
                     }
                 }
-                _ => Err(SendError::PeerOffline),
+                _ => Ok(HandOver::Unanswered),
             }
         } else {
             // Ack itself is the only non-acknowledged kind, preventing an
             // acknowledgement loop.
-            Ok(SendOutcome {
+            Ok(HandOver::Acknowledged(SendOutcome {
                 envelope_id: sent_id,
                 delivery: meerkat_core::comms::PeerDeliveryOutcome::Queued,
-            })
+            }))
         }
     }
 
@@ -1248,6 +1330,24 @@ impl Router {
         #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
         let mut took = None;
 
+        // A trusted peer with a wake contact: keep the signed frame (the
+        // envelope with whatever signed entries it is written with), so
+        // that it can be handed over again unchanged once the contact was
+        // asked (see `ask_wake_contact_and_redial`).
+        #[cfg(not(target_arch = "wasm32"))]
+        let wake_redial = match &dest_entry {
+            ResolvedDest::Trusted(_) if wake_contact_applies(&envelope.kind) => {
+                self.peer_wake_contact(&dest).map(|contact| {
+                    let frame = match &marked_frame {
+                        Some(frame) => frame.clone(),
+                        None => EnvelopeFrame::from_envelope(envelope.clone()),
+                    };
+                    (contact, frame)
+                })
+            }
+            _ => None,
+        };
+
         #[cfg(not(target_arch = "wasm32"))]
         let result = {
             let wait_for_ack = should_wait_for_ack(&envelope.kind);
@@ -1311,6 +1411,19 @@ impl Router {
             }
         };
 
+        // Nothing listened at the peer's own address (the connect was
+        // refused, so nothing was handed over): its wake contact is asked.
+        #[cfg(not(target_arch = "wasm32"))]
+        let result = match (result, wake_redial) {
+            (Err(SendError::Io(refused)), Some((contact, frame)))
+                if refused.kind() == std::io::ErrorKind::ConnectionRefused =>
+            {
+                self.ask_wake_contact_and_redial(dest, contact, frame, refused, &mut took)
+                    .await
+            }
+            (result, _) => result,
+        };
+
         #[cfg(target_arch = "wasm32")]
         let result = {
             match addr {
@@ -1366,6 +1479,199 @@ impl Router {
             _ => took,
         };
         result.map(|outcome| (outcome, took))
+    }
+
+    /// Nothing listened at the trusted peer `dest`'s own address. Ask its
+    /// wake contact once to make it ready, then hand the same signed
+    /// frame, with the same envelope id, to `dest`'s address again until
+    /// something listens there or the send's wait is used up. `took` is
+    /// written by the acknowledgement of a hand-over, as a first send's is.
+    ///
+    /// The ask is one signed request sent to the contact's own TCP address,
+    /// and carries only the peer's id and the envelope's id: the contact's
+    /// owner decides from its own state whether this sender may wake that
+    /// peer, and answers nothing. The contact is no trusted peer of this
+    /// router. A contact that cannot be reached, or does not admit the ask,
+    /// leaves the first refusal as the send's answer; so does a peer at
+    /// whose address nothing listens within the wait. One ask is made per
+    /// send, however often the address is tried afterwards. The ask and
+    /// every hand-over run under one deadline, taken at the refusal: the
+    /// send's acknowledgement wait.
+    ///
+    /// A hand-over the peer takes and closes without any answer is made
+    /// again, with the same envelope under the same id, until the wait is
+    /// used up: a peer that was just made ready can listen a moment before
+    /// it holds this sender's trust row again. A frame that is not the
+    /// envelope's acknowledgement is an answer, and final. A send whose
+    /// hand-overs all stayed unanswered ends as a send without an
+    /// acknowledgement does. The receiver admits one input per sender and
+    /// envelope id, so handing the envelope over again cannot deliver it
+    /// twice.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn ask_wake_contact_and_redial(
+        &self,
+        dest: PeerId,
+        contact: TrustedPeerDescriptor,
+        frame: EnvelopeFrame,
+        refused: std::io::Error,
+        took: &mut Option<Vec<PeerMessageMember>>,
+    ) -> Result<SendOutcome, SendError> {
+        let Ok(params) = serde_json::to_value(PeerWakeAsk::PeerWake {
+            recipient: dest,
+            envelope_id: frame.envelope.id,
+        }) else {
+            return Err(SendError::Io(refused));
+        };
+        let mut ask = Envelope {
+            id: Uuid::new_v4(),
+            from: self.keypair.public_key(),
+            to: crate::identity::PubKey::new(contact.pubkey),
+            kind: MessageKind::Request {
+                intent: SUPERVISOR_BRIDGE_INTENT.to_string(),
+                params,
+                blocks: None,
+                reply_endpoint: None,
+                content_taint: None,
+                handling_mode: None,
+                objective_id: None,
+            },
+            sig: crate::identity::Signature::new([0u8; 64]),
+        };
+        if self.require_peer_auth {
+            ask.sign(&self.keypair);
+        }
+        // A contact is a TCP address; any other form asks nobody.
+        let Ok(PeerAddr::Tcp(contact_address)) = PeerAddr::parse(&contact.address.to_string())
+        else {
+            return Err(SendError::Io(refused));
+        };
+        // The send's one wait begins here, at the refusal: the ask and
+        // every hand-over after it run under this deadline. The contact's
+        // address is whatever its recorder gave, so its connect is bounded
+        // too.
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(self.config.ack_timeout_secs);
+        let wait_for_ask_ack = should_wait_for_ack(&ask.kind);
+        // The ask carries no delivery marks; what its acknowledgement
+        // names is not the send's.
+        let mut ask_took = None;
+        let asked = tokio::time::timeout_at(deadline, async {
+            match TcpStream::connect(&contact_address).await {
+                Ok(mut stream) => {
+                    self.send_on_stream(
+                        &mut stream,
+                        EnvelopeFrame::from_envelope(ask),
+                        wait_for_ask_ack,
+                        &mut ask_took,
+                    )
+                    .await
+                }
+                Err(error) => Err(SendError::Io(error)),
+            }
+        })
+        .await;
+        if !matches!(asked, Ok(Ok(_))) {
+            return Err(SendError::Io(refused));
+        }
+
+        let wait_for_ack = should_wait_for_ack(&frame.envelope.kind);
+        let mut pause = PEER_WAKE_REDIAL_FIRST_PAUSE;
+        // Whether a hand-over was taken and closed without an answer. A peer
+        // that was just made ready can listen a moment before it holds this
+        // sender's trust row again, and closes such a hand-over unanswered.
+        let mut unanswered = false;
+        while tokio::time::Instant::now() + pause <= deadline {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(PEER_WAKE_REDIAL_LONGEST_PAUSE);
+            // The address is read again: the peer's trust row is the
+            // authority for where it listens now.
+            let Some(peer) = self.trusted_peer_by_peer_id(&dest) else {
+                break;
+            };
+            let peer_address = PeerAddr::parse(&peer.address.to_string())?;
+            let hand_over = async {
+                match peer_address {
+                    #[cfg(unix)]
+                    PeerAddr::Uds(path) => match UnixStream::connect(&path).await {
+                        Ok(mut stream) => self
+                            .hand_over_on_stream(
+                                &mut stream,
+                                frame.clone(),
+                                wait_for_ack,
+                                &mut *took,
+                            )
+                            .await
+                            .map(Some),
+                        Err(error) => Err(SendError::Io(error)),
+                    },
+                    #[cfg(not(unix))]
+                    PeerAddr::Uds(_path) => Ok(None),
+                    PeerAddr::Tcp(address) => match TcpStream::connect(&address).await {
+                        Ok(mut stream) => self
+                            .hand_over_on_stream(
+                                &mut stream,
+                                frame.clone(),
+                                wait_for_ack,
+                                &mut *took,
+                            )
+                            .await
+                            .map(Some),
+                        Err(error) => Err(SendError::Io(error)),
+                    },
+                    PeerAddr::Inproc(_) => Ok(None),
+                }
+            };
+            // A hand-over still in flight when the wait is used up got no
+            // answer within it; its outcome is not known.
+            let attempt: Result<Option<HandOver>, SendError> =
+                match tokio::time::timeout_at(deadline, hand_over).await {
+                    Ok(attempt) => attempt,
+                    Err(_) => {
+                        unanswered = true;
+                        break;
+                    }
+                };
+            match attempt {
+                // An address that is no socket address is not redialled.
+                Ok(None) => break,
+                Ok(Some(HandOver::Acknowledged(outcome))) => return Ok(outcome),
+                // An answer that is no acknowledgement is final.
+                Ok(Some(HandOver::AnsweredOtherwise)) => return Err(SendError::PeerOffline),
+                // The same envelope, under the same id, is handed over
+                // again: the receiver admits one input per sender and
+                // envelope id.
+                Ok(Some(HandOver::Unanswered)) => unanswered = true,
+                Err(SendError::Io(error))
+                    if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                Err(other) => return Err(other),
+            }
+        }
+        if unanswered {
+            // Handed over and never answered within the wait: the outcome
+            // is not known.
+            return Err(SendError::PeerOffline);
+        }
+        Err(SendError::Io(refused))
+    }
+}
+
+/// The first pause before a send that asked a wake contact tries the peer's
+/// own address again, and the longest one; each pause doubles the one before.
+#[cfg(not(target_arch = "wasm32"))]
+const PEER_WAKE_REDIAL_FIRST_PAUSE: Duration = Duration::from_millis(25);
+#[cfg(not(target_arch = "wasm32"))]
+const PEER_WAKE_REDIAL_LONGEST_PAUSE: Duration = Duration::from_millis(400);
+
+/// Whether a send of `kind` asks the destination's wake contact when nothing
+/// listens there. Only content does: a message, or a request other than a
+/// supervisor bridge request (control traffic, and the intent the ask itself
+/// is sent under). A lifecycle notice, a response and an ack wake nobody.
+#[cfg(not(target_arch = "wasm32"))]
+fn wake_contact_applies(kind: &MessageKind) -> bool {
+    match kind {
+        MessageKind::Message { .. } | MessageKind::IncarnationFencedMessage { .. } => true,
+        MessageKind::Request { intent, .. } => intent != SUPERVISOR_BRIDGE_INTENT,
+        _ => false,
     }
 }
 
@@ -1474,6 +1780,377 @@ mod tests {
                 "authenticating: {require_peer_auth}"
             );
         }
+    }
+
+    /// A send that asked the peer's wake contact hands the same signed frame
+    /// over again, with the delivery marks it was written with, and what
+    /// the acknowledgement of that hand-over names as taken reaches the
+    /// caller as a first send's does. The ask carries no marks, and what
+    /// the contact's acknowledgement names is not the send's: the contact
+    /// here names a mark on its acknowledgement, and the caller reads the
+    /// peer's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_redial_after_a_wake_ask_hands_the_marked_frame_over_and_reports_what_the_peer_took()
+    {
+        use meerkat_core::comms::{PeerBrief, PeerBriefTopic, PeerMessageMarks};
+
+        let router_kp = Keypair::generate();
+        let router_pubkey = router_kp.public_key();
+        let (_inbox, inbox_sender) = Inbox::new_transport_only();
+        let router = Router::new(router_kp, CommsConfig::default(), inbox_sender, true);
+
+        let peer_kp = Keypair::generate();
+        let peer_pubkey = peer_kp.public_key();
+        let dest = peer_pubkey.to_peer_id();
+        let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the peer's listener");
+        let peer_address = format!(
+            "tcp://{}",
+            peer_listener.local_addr().expect("the peer's address")
+        );
+        router
+            .add_trusted_peer_for_source(
+                peer("woken", peer_pubkey.0, &peer_address),
+                GeneratedCommsTrustAuthoritySourceKind::MeerkatMachinePeerProjection,
+                false,
+            )
+            .expect("trust add");
+
+        let contact_kp = Keypair::generate();
+        let contact_pubkey = contact_kp.public_key();
+        let contact_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the contact's listener");
+        let contact = TrustedPeerDescriptor {
+            peer_id: contact_pubkey.to_peer_id(),
+            name: meerkat_core::comms::PeerName::new("contact").expect("valid peer name"),
+            address: meerkat_core::comms::PeerAddress::parse(format!(
+                "tcp://{}",
+                contact_listener
+                    .local_addr()
+                    .expect("the contact's address")
+            ))
+            .expect("valid peer address"),
+            pubkey: contact_pubkey.0,
+        };
+
+        let marks = PeerMessageMarks::default().with_brief(PeerBrief::new(
+            PeerBriefTopic::parse("status").expect("a topic"),
+        ));
+        let frame = SignedKindExtras::marks(marks.clone())
+            .frame(
+                Envelope {
+                    id: Uuid::new_v4(),
+                    from: router_pubkey,
+                    to: peer_pubkey,
+                    kind: MessageKind::Message {
+                        objective_id: None,
+                        body: "to a member that was asleep".to_string(),
+                        blocks: None,
+                        content_taint: None,
+                        handling_mode: None,
+                        in_reply_to: None,
+                    },
+                    sig: crate::identity::Signature::new([0u8; 64]),
+                },
+                Some(&router.keypair),
+            )
+            .expect("the marks ride a peer message");
+        let sent_id = frame.envelope.id;
+
+        // The contact takes the ask and acknowledges it, naming a mark.
+        let contact_task = tokio::spawn(async move {
+            let (stream, _) = contact_listener
+                .accept()
+                .await
+                .expect("the ask's connection");
+            let mut framed = Framed::new(stream, TransportCodec::new(DEFAULT_MAX_MESSAGE_BYTES));
+            let ask = framed
+                .next()
+                .await
+                .expect("the contact receives a frame")
+                .expect("the ask decodes");
+            let ack = Envelope {
+                id: Uuid::new_v4(),
+                from: contact_pubkey,
+                to: router_pubkey,
+                kind: MessageKind::Ack {
+                    in_reply_to: ask.envelope.id,
+                },
+                sig: crate::identity::Signature::new([0u8; 64]),
+            };
+            let named = SignedKindExtras::took(Some(vec![PeerMessageMember::Attachments]))
+                .frame(ack, Some(&contact_kp))
+                .expect("the taken marks ride an acknowledgement");
+            framed.send(named).await.expect("the contact acknowledges");
+            SignedKindExtras::of_received(&ask).marks
+        });
+        // The peer takes the hand-over and acknowledges it, naming the brief.
+        let peer_task = tokio::spawn(async move {
+            let (stream, _) = peer_listener
+                .accept()
+                .await
+                .expect("the hand-over's connection");
+            let mut framed = Framed::new(stream, TransportCodec::new(DEFAULT_MAX_MESSAGE_BYTES));
+            let incoming = framed
+                .next()
+                .await
+                .expect("the peer receives a frame")
+                .expect("the hand-over decodes");
+            let ack = Envelope {
+                id: Uuid::new_v4(),
+                from: peer_pubkey,
+                to: router_pubkey,
+                kind: MessageKind::Ack {
+                    in_reply_to: incoming.envelope.id,
+                },
+                sig: crate::identity::Signature::new([0u8; 64]),
+            };
+            let named = SignedKindExtras::took(Some(vec![PeerMessageMember::Brief]))
+                .frame(ack, Some(&peer_kp))
+                .expect("the taken marks ride an acknowledgement");
+            framed.send(named).await.expect("the peer acknowledges");
+            (
+                incoming.envelope.id,
+                incoming.verify_signature(),
+                SignedKindExtras::of_received(&incoming).marks,
+            )
+        });
+
+        let mut took = None;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            router.ask_wake_contact_and_redial(
+                dest,
+                contact,
+                frame,
+                std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+                &mut took,
+            ),
+        )
+        .await
+        .expect("the ask and the hand-over end within the row's own wait")
+        .expect("the hand-over is acknowledged");
+        let ask_marks = contact_task.await.expect("the contact's task");
+        let (handed_id, handed_signed, handed_marks) = peer_task.await.expect("the peer's task");
+
+        assert_eq!(outcome.envelope_id, sent_id);
+        assert_eq!(
+            outcome.delivery,
+            meerkat_core::comms::PeerDeliveryOutcome::Acked
+        );
+        assert_eq!(handed_id, sent_id, "the same envelope id is handed over");
+        assert!(
+            handed_signed,
+            "the frame handed over verifies as its sender signed it"
+        );
+        assert_eq!(
+            handed_marks, marks,
+            "the frame handed over carries the marks it was written with"
+        );
+        assert_eq!(
+            ask_marks,
+            PeerMessageMarks::default(),
+            "the ask carries no marks"
+        );
+        assert_eq!(
+            took,
+            Some(vec![PeerMessageMember::Brief]),
+            "the caller reads what the peer's acknowledgement names, not the contact's"
+        );
+    }
+
+    /// The frame a send keeps for the redial is the frame it writes. A
+    /// message with delivery marks goes to a trusted peer at whose address
+    /// nothing listens and which has a wake contact. The contact takes the
+    /// ask; a listener comes up for the peer at a new address and the peer's
+    /// trust row is moved to it before the ask is acknowledged. The redial
+    /// reads the row and hands the message over there: the peer receives
+    /// the same envelope id, a frame that verifies as the sender signed it
+    /// and the marks, and the caller of the send reads what the peer's
+    /// acknowledgement names as taken.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_marked_send_that_asks_the_wake_contact_redials_with_its_marks() {
+        use meerkat_core::comms::{PeerBrief, PeerBriefTopic, PeerMessageMarks};
+
+        let router_kp = Keypair::generate();
+        let router_pubkey = router_kp.public_key();
+        let (_inbox, inbox_sender) = Inbox::new_transport_only();
+        let router = Arc::new(Router::new(
+            router_kp,
+            CommsConfig::default(),
+            inbox_sender,
+            true,
+        ));
+
+        let peer_kp = Keypair::generate();
+        let peer_pubkey = peer_kp.public_key();
+        let dest = peer_pubkey.to_peer_id();
+        // An address at which nothing listens: a listener is bound there and
+        // dropped before the send.
+        let refusing = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a loopback listener");
+            format!("tcp://{}", listener.local_addr().expect("its address"))
+        };
+        let source = GeneratedCommsTrustAuthoritySourceKind::MeerkatMachinePeerProjection;
+        router
+            .add_trusted_peer_for_source(peer("asleep", peer_pubkey.0, &refusing), source, false)
+            .expect("trust add");
+
+        let contact_kp = Keypair::generate();
+        let contact_pubkey = contact_kp.public_key();
+        let contact_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the contact's listener");
+        router.set_peer_wake_contact(
+            dest,
+            Some(TrustedPeerDescriptor {
+                peer_id: contact_pubkey.to_peer_id(),
+                name: meerkat_core::comms::PeerName::new("contact").expect("valid peer name"),
+                address: meerkat_core::comms::PeerAddress::parse(format!(
+                    "tcp://{}",
+                    contact_listener
+                        .local_addr()
+                        .expect("the contact's address")
+                ))
+                .expect("valid peer address"),
+                pubkey: contact_pubkey.0,
+            }),
+        );
+
+        let marks = PeerMessageMarks::default().with_brief(PeerBrief::new(
+            PeerBriefTopic::parse("status").expect("a topic"),
+        ));
+        let envelope_id = Uuid::new_v4();
+
+        let waker = Arc::clone(&router);
+        let woken = tokio::spawn(async move {
+            let (stream, _) = contact_listener
+                .accept()
+                .await
+                .expect("the ask's connection");
+            let mut framed = Framed::new(stream, TransportCodec::new(DEFAULT_MAX_MESSAGE_BYTES));
+            let ask = framed
+                .next()
+                .await
+                .expect("the contact receives a frame")
+                .expect("the ask decodes");
+            // The peer is made ready before the ask is acknowledged: a
+            // listener at a new address, and its trust row moved there.
+            let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("the peer's listener");
+            let peer_address = format!(
+                "tcp://{}",
+                peer_listener.local_addr().expect("the peer's address")
+            );
+            assert!(
+                waker.remove_trusted_peer_for_source(&dest, source),
+                "the row at the old address goes"
+            );
+            waker
+                .add_trusted_peer_for_source(
+                    peer("asleep", peer_pubkey.0, &peer_address),
+                    source,
+                    false,
+                )
+                .expect("the row at the new address");
+            let mut ack = Envelope {
+                id: Uuid::new_v4(),
+                from: contact_pubkey,
+                to: router_pubkey,
+                kind: MessageKind::Ack {
+                    in_reply_to: ask.envelope.id,
+                },
+                sig: crate::identity::Signature::new([0u8; 64]),
+            };
+            ack.sign(&contact_kp);
+            framed
+                .send(EnvelopeFrame::from_envelope(ack))
+                .await
+                .expect("the contact acknowledges");
+
+            // The hand-over at the peer's new address.
+            let (stream, _) = peer_listener
+                .accept()
+                .await
+                .expect("the hand-over's connection");
+            let mut framed = Framed::new(stream, TransportCodec::new(DEFAULT_MAX_MESSAGE_BYTES));
+            let incoming = framed
+                .next()
+                .await
+                .expect("the peer receives a frame")
+                .expect("the hand-over decodes");
+            let ack = Envelope {
+                id: Uuid::new_v4(),
+                from: peer_pubkey,
+                to: router_pubkey,
+                kind: MessageKind::Ack {
+                    in_reply_to: incoming.envelope.id,
+                },
+                sig: crate::identity::Signature::new([0u8; 64]),
+            };
+            let named = SignedKindExtras::took(Some(vec![PeerMessageMember::Brief]))
+                .frame(ack, Some(&peer_kp))
+                .expect("the taken marks ride an acknowledgement");
+            framed.send(named).await.expect("the peer acknowledges");
+            (
+                incoming.envelope.id,
+                incoming.verify_signature(),
+                SignedKindExtras::of_received(&incoming).marks,
+            )
+        });
+
+        let (outcome, took) = tokio::time::timeout(
+            Duration::from_secs(20),
+            router.send_with_extras(
+                dest,
+                envelope_id,
+                MessageKind::Message {
+                    objective_id: None,
+                    body: "to a member that was asleep".to_string(),
+                    blocks: None,
+                    content_taint: None,
+                    handling_mode: None,
+                    in_reply_to: None,
+                },
+                None,
+                None,
+                SignedKindExtras::marks(marks.clone()),
+            ),
+        )
+        .await
+        .expect("the send ends within the row's own wait")
+        .expect("the send is acknowledged after the redial");
+        let (handed_id, handed_signed, handed_marks) = woken.await.expect("the woken side's task");
+
+        assert_eq!(outcome.envelope_id, envelope_id);
+        assert_eq!(
+            outcome.delivery,
+            meerkat_core::comms::PeerDeliveryOutcome::Acked
+        );
+        assert_eq!(
+            handed_id, envelope_id,
+            "the same envelope id is handed over"
+        );
+        assert!(
+            handed_signed,
+            "the frame handed over verifies as its sender signed it"
+        );
+        assert_eq!(
+            handed_marks, marks,
+            "the redial hands the message over with its marks"
+        );
+        assert_eq!(
+            took,
+            Some(vec![PeerMessageMember::Brief]),
+            "the caller of the send reads what the peer took"
+        );
     }
 
     #[cfg(feature = "workspace-tests")]

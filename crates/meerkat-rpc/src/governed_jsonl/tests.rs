@@ -6772,6 +6772,343 @@ async fn stock_governed_host_refuses_a_scheduled_fire_before_materializing_its_s
     finish_scenario(result, cleanup_failures);
 }
 
+/// One stock host of a governed realm behind its JSONL connection: the
+/// realm, grant and host of
+/// [`stock_governed_host_refuses_a_scheduled_fire_before_materializing_its_session`],
+/// with the host's first session created, which arms its schedule host.
+#[cfg(feature = "mcp")]
+struct StockScheduleHost {
+    http: Server,
+    _root: tempfile::TempDir,
+    runtime: Arc<SessionRuntime>,
+    reader: BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+    writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    server_task: tokio::task::JoinHandle<Result<(), crate::server::ServerError>>,
+    /// The session the host's first `session/create` made.
+    session: SessionId,
+}
+
+#[cfg(feature = "mcp")]
+impl StockScheduleHost {
+    /// Start the host and create its first session. With `first_turn` the
+    /// session also runs one turn, so that it is a session the host has
+    /// served and holds durably, not only a staged one.
+    async fn start(realm_name: &str, first_turn: bool) -> Self {
+        use meerkat::governed_realm::stock::issuance::{
+            DEFAULT_STOCK_AGENT, StockGrantRequest, StockGrantTarget, grant_stock_agent,
+        };
+        use meerkat::governed_realm::stock::{
+            StockGovernance, StockPrincipals, govern_stock_realm,
+        };
+        use meerkat::governed_realm::{
+            RealmGovernance, open_governed_realm_persistence_with_provider,
+        };
+        let http = Server::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let open = |governance: RealmGovernance| {
+            open_governed_realm_persistence_with_provider(
+                &meerkat::DiskStorageProvider,
+                root.path(),
+                realm_name,
+                Some(meerkat_store::RealmBackend::Sqlite),
+                None,
+                None,
+                governance,
+            )
+        };
+        drop(open(RealmGovernance::Ungoverned).await.unwrap());
+        let realm = RealmId::parse(realm_name).unwrap();
+        let principals = StockPrincipals::for_user(&realm, 4242).unwrap();
+        govern_stock_realm(root.path(), realm_name, &principals)
+            .await
+            .expect("governed");
+        // The operator grants the agent its controller's actual route, so an
+        // interactive prompt would be served.
+        let client = http_client_in(&http, realm_name);
+        let selected = client.controller_model_selection().unwrap();
+        let pin = {
+            use meerkat_core::AgentLlmClient as _;
+            Arc::new(meerkat_llm_core::LlmClientAdapter::new(
+                Arc::clone(&client),
+                selected.model().to_string(),
+            ))
+            .pin_controller()
+            .expect("the controller pin")
+        };
+        let route = meerkat::governed_realm::stock::controller::controller_route_key(&pin)
+            .expect("the controller's actual route");
+        grant_stock_agent(
+            root.path(),
+            realm_name,
+            &principals,
+            &StockGrantRequest {
+                agent: DEFAULT_STOCK_AGENT.into(),
+                target: StockGrantTarget::Controller {
+                    routes: [route].into(),
+                },
+                expires_in_ms: None,
+            },
+        )
+        .await
+        .expect("issued and selected");
+
+        let governance = StockGovernance::new(realm.clone(), principals.clone());
+        let (_, bundle) = open(RealmGovernance::Stock(Arc::clone(&governance)))
+            .await
+            .unwrap();
+        let (config, _) = governed_client_config(&http, &selected, &bundle).await;
+        let setup =
+            stock::stock_governed_jsonl_setup(&governance, config, bundle, client, Vec::new())
+                .expect("the stock host's governed JSONL setup");
+        http.receiver.direct_answer.store(true, Ordering::SeqCst);
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let (r, w) = tokio::io::split(server_io);
+        let (mut server, runtime) = construct(BufReader::new(r), w, setup).unwrap();
+        let server_task = tokio::spawn(async move { server.run().await });
+        let (r, mut writer) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(r);
+        let effects: Arc<Mutex<Vec<String>>> = Arc::default();
+        // The host's first session arms its schedule host.
+        let created = tokio::time::timeout(Duration::from_secs(45), async {
+            send(
+                &mut writer,
+                json!({"jsonrpc":"2.0","id":395,"method":"session/create","params":{
+                    "prompt":"deferred-seed-wait", "initial_turn":"deferred"
+                }}),
+            )
+            .await;
+            response(&mut reader, &mut writer, 395, &effects).await
+        })
+        .await
+        .expect("the host answers its first session/create");
+        assert!(created.get("error").is_none(), "{created}");
+        let session = SessionId::parse(created["result"]["session_id"].as_str().unwrap()).unwrap();
+        if first_turn {
+            let turn = tokio::time::timeout(Duration::from_secs(45), async {
+                send(
+                    &mut writer,
+                    json!({"jsonrpc":"2.0","id":396,"method":"turn/start","params":{
+                        "session_id":session.to_string(), "prompt":"first-turn"
+                    }}),
+                )
+                .await;
+                response(&mut reader, &mut writer, 396, &effects).await
+            })
+            .await
+            .expect("the host answers the session's first turn");
+            assert!(turn.get("error").is_none(), "{turn}");
+        }
+        Self {
+            http,
+            _root: root,
+            runtime,
+            reader,
+            writer,
+            server_task,
+            session,
+        }
+    }
+
+    /// Stop the host and the model receiver, then settle the scenario.
+    async fn finish(
+        mut self,
+        result: std::thread::Result<Result<(), tokio::time::error::Elapsed>>,
+    ) {
+        let cleanup_failures = cleanup_jsonl(
+            self.reader,
+            &mut self.writer,
+            self.server_task,
+            &mut self.http,
+        )
+        .await;
+        finish_scenario(result, cleanup_failures);
+    }
+}
+
+/// A stock host fires no schedule its own service creates (the row above),
+/// so it lends its realm's WorkGraph store no wait timer: `workgraph_wait`
+/// is not among the tools offered over the host's WorkGraph service, a call
+/// that names it answers capability unavailable, and afterwards the store
+/// holds no wait and the schedule service no schedule.
+#[cfg(feature = "mcp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_governed_host_offers_no_workgraph_wait() {
+    let host = StockScheduleHost::start("stock-wait-offer", false).await;
+    let scenario = async {
+        let service = host
+            .runtime
+            .workgraph_service()
+            .expect("the realm's WorkGraph service");
+        let created = meerkat::handle_unscoped_workgraph_tools_call(
+            &service,
+            "workgraph_create",
+            &json!({ "title": "an item nobody may wait for here" }),
+        )
+        .await
+        .expect("the item is created");
+        let offered = meerkat::offered_workgraph_tools_list(&service)
+            .iter()
+            .any(|tool| tool["name"] == "workgraph_wait");
+        let called = match meerkat::handle_unscoped_workgraph_tools_call(
+            &service,
+            "workgraph_wait",
+            &json!({
+                "id": created["item"]["id"],
+                "until": "closed",
+                "deadline_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+                "waiter": { "kind": "session", "session_id": host.session.to_string() },
+            }),
+        )
+        .await
+        {
+            Ok(_) => "opened",
+            Err(error) => error.code.as_str(),
+        };
+        let waits = host
+            .runtime
+            .workgraph_store()
+            .list_due_waiting_waits_store_wide(
+                chrono::Utc::now() + chrono::Duration::days(365),
+                None,
+                16,
+            )
+            .await
+            .expect("the waiting waits")
+            .waits
+            .len();
+        let schedules = host
+            .runtime
+            .schedule_service()
+            .list()
+            .await
+            .expect("the schedules")
+            .len();
+        eprintln!(
+            "governed RPC wait offer: offered={offered} call={called} waits={waits} \
+             schedules={schedules}"
+        );
+        assert_eq!(
+            (offered, called, waits, schedules),
+            (false, "capability_unavailable", 0, 0),
+            "the wait is offered over the host's WorkGraph service, the call that names it, \
+             the waits stored, the schedules created"
+        );
+    };
+    let result =
+        std::panic::AssertUnwindSafe(tokio::time::timeout(Duration::from_mins(1), scenario))
+            .catch_unwind()
+            .await;
+    host.finish(result).await;
+}
+
+/// A wait is never a way around the mandate gate, on this host too.
+///
+/// A wait the realm's store holds on the stock host (recorded with host
+/// authority through the WorkGraph service, its waiter a session the host
+/// has served a turn of) ends when its item closes and owes that session a
+/// wake. Nothing is admitted into the session for it: no input under the
+/// wake's key, no further model request, and the wake stays owed in the
+/// store.
+///
+/// The refusal's typed reason is private to the facade, so this row reads
+/// only what the host admits and what the store keeps. The rows on the
+/// schedule mandate gate in the facade's wait host tests (`wait_host_tests`
+/// of `meerkat`'s schedule host) hold the refusal and its reason.
+#[cfg(feature = "mcp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_governed_host_admits_no_wait_wake_into_its_session() {
+    let host = StockScheduleHost::start("stock-wait-wake", true).await;
+    let scenario = async {
+        let first_turn_requests = host.http.receiver.bodies.lock().unwrap().len();
+        assert!(
+            first_turn_requests > 0,
+            "the session's first turn reached the model"
+        );
+        let service = host
+            .runtime
+            .workgraph_service()
+            .expect("the realm's WorkGraph service");
+        let created = meerkat::handle_unscoped_workgraph_tools_call(
+            &service,
+            "workgraph_create",
+            &json!({ "title": "an item that closes" }),
+        )
+        .await
+        .expect("the item is created");
+        let request: meerkat::OpenWorkWaitRequest = serde_json::from_value(json!({
+            "id": created["item"]["id"],
+            "until": "closed",
+            "deadline_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+            "waiter": { "kind": "session", "session_id": host.session.to_string() },
+        }))
+        .expect("the wait request");
+        let wait = service
+            .open_wait(request)
+            .await
+            .expect("the wait is recorded with host authority");
+        let key = format!("workgraph-wait:{}:waiter", wait.wait_id);
+        meerkat::handle_unscoped_workgraph_tools_call(
+            &service,
+            "workgraph_close",
+            &json!({
+                "id": created["item"]["id"],
+                "expected_revision": created["item"]["revision"],
+                "status": "completed",
+            }),
+        )
+        .await
+        .expect("the item is closed");
+
+        // Whatever the host does for the wake, it starts within this bound;
+        // once something happened, what it came to is read a moment later.
+        let waits = meerkat::WorkWaitHost::new(host.runtime.workgraph_store());
+        let machine = host.runtime.runtime_adapter();
+        let untouched = (vec![key.clone()], false, first_turn_requests);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut touched_at = None;
+        let observed = loop {
+            let owed: Vec<String> = waits
+                .owed_wakes(None, 16)
+                .await
+                .expect("the owed wakes")
+                .wakes
+                .into_iter()
+                .map(|owed| owed.wake.wake_key)
+                .collect();
+            let admitted = machine
+                .input_state_by_idempotency_key(&host.session, &key)
+                .await
+                .expect("the session's input under the wake's key")
+                .is_some();
+            let model_requests = host.http.receiver.bodies.lock().unwrap().len();
+            let observed = (owed, admitted, model_requests);
+            let now = tokio::time::Instant::now();
+            match touched_at {
+                Some(at) if now >= at + Duration::from_millis(800) => break observed,
+                Some(_) => {}
+                None if observed != untouched => touched_at = Some(now),
+                None if now >= deadline => break observed,
+                None => {}
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        eprintln!(
+            "governed RPC wait wake: owed={:?} input_admitted={} model_requests={}",
+            observed.0, observed.1, observed.2
+        );
+        assert_eq!(
+            observed, untouched,
+            "the wakes still owed, an input admitted into the session under the wake's key, \
+             the model requests"
+        );
+    };
+    let result =
+        std::panic::AssertUnwindSafe(tokio::time::timeout(Duration::from_mins(1), scenario))
+            .catch_unwind()
+            .await;
+    host.finish(result).await;
+}
+
 /// The control: an ordinary realm's RPC host fires the same due schedule.
 /// Its schedule service records no commissioning agent and no mandate gate
 /// refuses the fire: the host materializes the occurrence's session. What

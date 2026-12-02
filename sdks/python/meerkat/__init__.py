@@ -447,6 +447,12 @@ from .types import (
     WorkItemFilter,
     WorkItemOwner,
     WorkItemView,
+    WorkWaitCondition,
+    WorkWaitState,
+    WorkWaitStatusPage,
+    WorkWaitStatusRequest,
+    WorkWaitStatusRow,
+    WorkWaitWakeState,
 )
 
 # Error hierarchy

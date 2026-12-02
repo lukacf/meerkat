@@ -38,14 +38,33 @@ use tokio_with_wasm::alias::sync::{oneshot, watch};
 #[cfg(target_arch = "wasm32")]
 use tokio_with_wasm::alias::task::JoinHandle;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "wait_host.rs"]
+mod wait_host;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "wait_host_tests.rs"]
+mod wait_host_tests;
+#[cfg(not(target_arch = "wasm32"))]
+pub use wait_host::{WORKGRAPH_WAIT_CARRIER_RUNNABLE, WORKGRAPH_WAIT_RUNNABLE, WorkGraphWaitClock};
+
 pub struct ScheduleHostHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
     worker_shutdown: ScheduleHostWorkerShutdown,
     join: Option<JoinHandle<()>>,
+    /// The wait host this schedule host serves WorkGraph waits with, if its
+    /// adapter composed one.
+    #[cfg(not(target_arch = "wasm32"))]
+    workgraph_waits: Option<wait_host::RunningWorkGraphWaits>,
 }
 
 impl ScheduleHostHandle {
     fn request_shutdown(&mut self) {
+        // A host that stops fires no deadline: its timer leaves the store
+        // first, so no wait is opened that nothing would fire.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(waits) = &self.workgraph_waits {
+            waits.take_timer_back();
+        }
         if let Some(shutdown_tx) = self.shutdown_tx.take() {
             let _ = shutdown_tx.send(());
         }
@@ -71,6 +90,10 @@ impl ScheduleHostHandle {
             tracing::error!(%error, "schedule host supervisor task terminated");
         }
         drop(self.join.take());
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(waits) = self.workgraph_waits.as_mut() {
+            waits.ended().await;
+        }
     }
 }
 
@@ -205,6 +228,80 @@ pub struct ScheduledEventDispatch {
     pub materialized_session_id: Option<SessionId>,
 }
 
+/// The request-only context of the turn a fired occurrence wakes. This is the
+/// one writer of [`ScheduledPromptDispatch::transient_turn_context`] and of
+/// the context a schedule host admits a scheduled event beside
+/// (`MeerkatMachine::accept_queued_external_event_with_turn_context`): its
+/// first line is the wake's typed facts
+/// ([`meerkat_schedule::ScheduleWake::turn_context_line`]), written from the
+/// occurrence and never from the authored prompt or the event. It is the
+/// same text for every delivery of the same occurrence.
+pub fn scheduled_turn_context(
+    occurrence: &Occurrence,
+) -> Result<meerkat_core::lifecycle::run_primitive::TurnRequestContext, ScheduleDomainError> {
+    let line = meerkat_schedule::ScheduleWake::for_occurrence(occurrence)
+        .turn_context_line()
+        .map_err(|error| {
+            ScheduleDomainError::Internal(format!(
+                "wake facts of occurrence {} could not be written: {error}",
+                occurrence.occurrence_id
+            ))
+        })?;
+    meerkat_core::lifecycle::run_primitive::TurnRequestContext::new(line)
+        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))
+}
+
+/// The label of the line a WorkGraph wait's wake puts into the request-only
+/// context of the turn it wakes.
+#[cfg(not(target_arch = "wasm32"))]
+const WORK_WAIT_WAKE_TURN_CONTEXT_LABEL: &str = "Work wait wake: ";
+
+/// The typed facts of one wake a WorkGraph wait owes, as the woken turn
+/// reads them.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Serialize)]
+struct WorkWaitWakeFacts<'a> {
+    wait_id: &'a meerkat_workgraph::WorkWaitId,
+    item_id: &'a meerkat_workgraph::WorkItemId,
+    realm_id: &'a str,
+    namespace: &'a meerkat_workgraph::WorkNamespace,
+    reason: meerkat_workgraph::WorkWaitWakeReason,
+    recipient: meerkat_workgraph::WorkWaitWakeRecipientKind,
+    deadline_at: chrono::DateTime<chrono::Utc>,
+    ended_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The request-only context of the turn a WorkGraph wait's wake wakes: one
+/// line, the label and one JSON object of the wake's typed facts, written
+/// from the store's own record of the wait. It is the same text for every
+/// delivery of the same wake. The facts are for the model to read; nothing
+/// reads them back.
+#[cfg(not(target_arch = "wasm32"))]
+fn work_wait_wake_turn_context(
+    owed: &meerkat_workgraph::WorkWaitOwedWake,
+) -> Result<meerkat_core::lifecycle::run_primitive::TurnRequestContext, ScheduleDomainError> {
+    let facts = serde_json::to_string(&WorkWaitWakeFacts {
+        wait_id: &owed.wake.wait_id,
+        item_id: &owed.wake.item_id,
+        realm_id: &owed.realm_id,
+        namespace: &owed.namespace,
+        reason: owed.wake.reason,
+        recipient: owed.wake.recipient.kind(),
+        deadline_at: owed.deadline_at,
+        ended_at: owed.ended_at,
+    })
+    .map_err(|error| {
+        ScheduleDomainError::Internal(format!(
+            "wake facts of {} could not be written: {error}",
+            owed.wake.wake_key
+        ))
+    })?;
+    meerkat_core::lifecycle::run_primitive::TurnRequestContext::new(format!(
+        "{WORK_WAIT_WAKE_TURN_CONTEXT_LABEL}{facts}"
+    ))
+    .map_err(|error| ScheduleDomainError::Internal(error.to_string()))
+}
+
 #[derive(Serialize)]
 struct MobMemberScheduleIdentityKey<'a> {
     schema: &'static str,
@@ -304,12 +401,104 @@ pub fn recover_mob_member_identity_from_session_target(
     ))
 }
 
+/// What a session host states about a session a wake is owed to
+/// ([`SurfaceScheduleSessionHost::wake_session_standing`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WakeSessionStanding {
+    /// The session is durably gone: its archive is committed, or its
+    /// runtime is retired or destroyed. The wake can never be delivered.
+    Ended { detail: String },
+    /// The session is stored or live: a wake is delivered to it as a
+    /// scheduled prompt is.
+    Present,
+    /// The session is stored and this host will never deliver a wake to it,
+    /// by a typed fact this host holds about the session's record. It is a
+    /// statement about this host alone: another host that serves the same
+    /// store may still deliver the wake, and nothing says the session ended.
+    /// A session that cannot be woken right now, and one this host cannot
+    /// find, are not this case.
+    ///
+    /// The wait host asks no delivery for such a wake. The wake stays owed,
+    /// and the wait is told at every pass, with the time the pass observes:
+    /// once the wait's deadline plus its fixed age has passed the wait ends
+    /// the wake as undeliverable, and the wait's carrier is armed for that
+    /// time.
+    ///
+    /// A host whose schedule mandate gate refuses the wake does none of
+    /// that: there the wake stays owed for the refusal, the wait is told
+    /// nothing and the wake does not age.
+    NeverDeliveredHere { detail: String },
+    /// This host states no such fact about the session.
+    Unclassified,
+}
+
+/// What a session host answers a wake it was asked to deliver
+/// ([`SurfaceScheduleSessionHost::deliver_wake_prompt`]).
+///
+/// Build a value through [`Self::admitted`] and
+/// [`Self::never_delivered_here`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WakePromptDelivery {
+    /// The wake's input was admitted under the wake's key: accepted now, or
+    /// found as the admission an earlier delivery under the same key made.
+    Admitted(ScheduleAdmissionOutcome),
+    /// This host does not deliver the wake to this session: the delivery's
+    /// own readying of the session found so, and nothing was admitted. It is
+    /// the fact [`WakeSessionStanding::NeverDeliveredHere`] names, learned by
+    /// asking the delivery where the standing states it before one is
+    /// asked: a statement about this host alone. Another host that serves
+    /// the same store may still deliver the wake, and nothing says the
+    /// session ended. A session that cannot be readied right now is not this
+    /// case (that is an error of the delivery, and the wake is asked for
+    /// again), and neither is a session this host cannot find.
+    ///
+    /// The wait host leaves such a wake owed and tells the wait at every
+    /// pass, with the time the pass observes: once the wait's deadline plus
+    /// its fixed age has passed the wait ends the wake as undeliverable, and
+    /// the wait's carrier is armed for that time. Until then the delivery is
+    /// asked again at every pass, so a host that delivers after all (the
+    /// session's other owner let go of it, a hold on it was lifted) delivers
+    /// the wake before it ends.
+    NeverDeliveredHere { detail: String },
+}
+
+impl WakePromptDelivery {
+    /// The wake's input was admitted, with what the admission answered.
+    pub fn admitted(outcome: ScheduleAdmissionOutcome) -> Self {
+        Self::Admitted(outcome)
+    }
+
+    /// This host does not deliver the wake to this session; `detail` says
+    /// why, in the host's words.
+    pub fn never_delivered_here(detail: impl Into<String>) -> Self {
+        Self::NeverDeliveredHere {
+            detail: detail.into(),
+        }
+    }
+}
+
 #[async_trait]
 pub trait SurfaceScheduleSessionHost: Send + Sync {
     async fn probe_session_target(
         &self,
         binding: &SessionTargetBinding,
     ) -> Result<TargetProbeOutcome, ScheduleDomainError>;
+
+    /// Whether the session a wake is owed to is durably gone, as this host's
+    /// session service states it. Only a positive fact answers
+    /// [`WakeSessionStanding::Ended`]: a session this host merely cannot
+    /// find is not ended.
+    ///
+    /// The default states no fact.
+    async fn wake_session_standing(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<WakeSessionStanding, ScheduleDomainError> {
+        let _ = session_id;
+        Ok(WakeSessionStanding::Unclassified)
+    }
 
     async fn probe_identity_target(
         &self,
@@ -401,6 +590,58 @@ pub trait SurfaceScheduleSessionHost: Send + Sync {
         identity: &ScheduleDeliveryIdentity,
         dispatch: ScheduledEventDispatch,
     ) -> Result<DeliveryDispatch, ScheduleDomainError>;
+
+    /// Admit a wake the host itself writes, outside any fired occurrence
+    /// (the wake a WorkGraph wait owes its waiter or the item's owner),
+    /// under `identity.idempotency_key` before returning. It is the session
+    /// delivery [`Self::deliver_prompt`] makes, without an occurrence: an
+    /// exact replay answers the first admission
+    /// ([`ScheduleAdmissionOutcome::Deduplicated`]) and admits no second
+    /// input, so a caller that repeats a wake under its key wakes the
+    /// session at most once.
+    ///
+    /// The answer is a [`WakePromptDelivery`]: the admission, or the typed
+    /// statement that this host does not deliver the wake to this session.
+    /// A session that cannot be readied right now is an error
+    /// ([`ScheduleDomainError::DeliveryRepairDeferred`]): the wake is asked
+    /// for again under its key.
+    ///
+    /// The default refuses: a session host that delivers no such wake leaves
+    /// each one owed.
+    async fn deliver_wake_prompt(
+        &self,
+        session_id: &SessionId,
+        identity: &ScheduleDeliveryIdentity,
+        dispatch: ScheduledPromptDispatch,
+    ) -> Result<WakePromptDelivery, ScheduleDomainError> {
+        let _ = (session_id, identity, dispatch);
+        Err(ScheduleDomainError::InvalidSchedule(
+            "this session host delivers no wake outside a fired occurrence".to_string(),
+        ))
+    }
+}
+
+/// What a mob host states about the mob of a member's identity
+/// ([`SurfaceScheduleMobHost::identity_holding`]). It is a fact for the
+/// host's own composition, asked around a delivery: no caller, tool or
+/// wire answer carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MobIdentityHolding {
+    /// This host answers for the identity's mob: it holds the mob, running
+    /// or stopped, loaded or stored and not loaded, or it holds the record
+    /// that it destroyed the mob. The delivery is asked and decides: what
+    /// became of a member of a destroyed mob is the delivery's to say, on
+    /// that record.
+    HeldHere,
+    /// This host holds no mob of that id and no record that it destroyed
+    /// one, and no mob it has yet to learn of can turn up. Nothing says the
+    /// member ended.
+    NotHeldHere,
+    /// This host states no such fact: it has not yet learned every mob it
+    /// holds, the identity is no mob member's, or it does not answer this
+    /// question. The delivery is asked exactly as without the question.
+    CannotSay,
 }
 
 #[async_trait]
@@ -450,6 +691,30 @@ pub trait SurfaceScheduleMobHost: Send + Sync {
     ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
         let _ = (occurrence, identity, binding);
         Ok(None)
+    }
+
+    /// Whether this host holds the mob of the member `binding` names: held
+    /// includes a mob this host holds stored and has not loaded, and the
+    /// record that it destroyed the mob
+    /// ([`MobIdentityHolding::HeldHere`]).
+    ///
+    /// Answering loads nothing and starts nothing: it reads what the host
+    /// already knows. A host that wraps another answers from its own set
+    /// first and asks the host it wraps only about a mob it does not know.
+    /// A host that wraps several answers `HeldHere` when any of them does,
+    /// `NotHeldHere` only when every one does, and `CannotSay` otherwise.
+    ///
+    /// The host's own composition asks this before a delivery, and once more
+    /// after a delivery that took nothing for the member: what that
+    /// delivery read may let a host say what it could not say before. It is
+    /// not a way to learn whether a mob exists: an implementation writes no
+    /// log line that names the mob or the member beside its answer, and no
+    /// caller is answered with it.
+    ///
+    /// The default states no fact.
+    async fn identity_holding(&self, binding: &IdentityTargetBinding) -> MobIdentityHolding {
+        let _ = binding;
+        MobIdentityHolding::CannotSay
     }
 
     /// Redeliver a mob target whose earlier attempt recorded its dispatch,
@@ -586,6 +851,108 @@ pub trait ScheduledSessionAgentBinding: Send + Sync {
     ) -> Result<(), ScheduleDomainError>;
 }
 
+/// The schedule mandate gate of one host: whether it may fire a schedule,
+/// from the agent its session host binds onto scheduled sessions (if any)
+/// and the agent its schedule service commissions schedules for (if any).
+///
+/// It is the one place the rule is written. The adapter asks it for every
+/// occurrence it is given, and the wait host asks it before it lends its
+/// timer and before it delivers a session's wake, so a wait is never a way
+/// around it.
+struct ScheduleMandateGate<'a> {
+    session_agent_binding: Option<Arc<dyn ScheduledSessionAgentBinding>>,
+    schedule_service: &'a ScheduleService,
+}
+
+impl ScheduleMandateGate<'_> {
+    /// Why this host does not fire `schedule`, which records
+    /// `commissioned_by` as its commissioning agent; `None` when it fires
+    /// it. A host that binds no agent fires every schedule when its service
+    /// commissions for none (an ungoverned realm) and none when it does: it
+    /// cannot bind that agent, whatever the schedule records. A host that
+    /// binds an agent fires exactly the schedules that record that agent.
+    fn refusal(
+        &self,
+        schedule: &dyn std::fmt::Display,
+        commissioned_by: Option<&meerkat_core::PrincipalRef>,
+    ) -> Option<String> {
+        match (
+            &self.session_agent_binding,
+            self.schedule_service.commissioning_agent(),
+        ) {
+            (None, None) => None,
+            (None, Some(commissioning)) => Some(format!(
+                "{schedule} cannot fire: this host cannot bind agent {} onto its sessions",
+                commissioning.id
+            )),
+            (Some(binding), _) => {
+                let agent = binding.agent();
+                match commissioned_by {
+                    Some(commissioning) if commissioning == agent => None,
+                    Some(commissioning) => Some(format!(
+                        "{schedule} was commissioned by agent {} and this host acts as agent {}",
+                        commissioning.id, agent.id
+                    )),
+                    None => Some(format!(
+                        "{schedule} records no commissioning agent and this host acts as agent {}",
+                        agent.id
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Whether the answer for a schedule depends on what that schedule
+    /// records: only a host that binds an agent reads it. For every other
+    /// host the answer is the same for every schedule, the one it gives for
+    /// a schedule of its own service.
+    fn judges_by_the_schedules_record(&self) -> bool {
+        self.session_agent_binding.is_some()
+    }
+
+    /// Why this host would not fire a schedule its own service creates now
+    /// (such a schedule records the agent the service commissions for);
+    /// `None` when it would.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refuses_own_schedules(&self) -> Option<String> {
+        self.refusal(
+            &"a schedule this host's own service creates",
+            self.schedule_service.commissioning_agent(),
+        )
+    }
+
+    /// Why this host does not fire `schedule`, as it is stored; `None` when
+    /// it fires it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refuses_stored(&self, schedule: &meerkat_schedule::Schedule) -> Option<String> {
+        self.refusal(
+            &format_args!("schedule {}", schedule.schedule_id),
+            schedule.config.commissioning_agent.as_ref(),
+        )
+    }
+
+    /// Why this host does not fire the schedule `schedule_id`; `None` when
+    /// it fires it. The schedule is read only where its record decides.
+    async fn refuses_schedule(
+        &self,
+        schedule_id: &meerkat_schedule::ScheduleId,
+    ) -> Result<Option<String>, ScheduleDomainError> {
+        let commissioned_by = if self.judges_by_the_schedules_record() {
+            self.schedule_service
+                .get(schedule_id)
+                .await?
+                .config
+                .commissioning_agent
+        } else {
+            None
+        };
+        Ok(self.refusal(
+            &format_args!("schedule {schedule_id}"),
+            commissioned_by.as_ref(),
+        ))
+    }
+}
+
 pub struct SharedScheduleTargetAdapter {
     /// The governed agent this host fires schedules for, if any; see
     /// [`ScheduledSessionAgentBinding`].
@@ -594,6 +961,10 @@ pub struct SharedScheduleTargetAdapter {
     session_host: Arc<dyn SurfaceScheduleSessionHost>,
     mob_host: Arc<dyn SurfaceScheduleMobHost>,
     runnable_host: Option<Arc<dyn ScheduleRunnableHost>>,
+    /// The wait host of the WorkGraph store this adapter serves, if one is
+    /// composed; see [`Self::with_workgraph_waits`].
+    #[cfg(not(target_arch = "wasm32"))]
+    workgraph_waits: Option<Arc<wait_host::WorkGraphWaitHost>>,
     /// The create-time identity-target probe attached to `schedule_service`.
     /// The service holds it weakly, so it judges for as long as this adapter
     /// (and with it the schedule host that delivers through it) lives.
@@ -683,7 +1054,135 @@ impl SharedScheduleTargetAdapter {
             session_host,
             mob_host,
             runnable_host: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            workgraph_waits: None,
             _identity_target_probe: identity_target_probe,
+        }
+    }
+
+    /// Serve the waits of `store`: the schedule host this adapter delivers
+    /// for becomes the timer and the deliverer of every wait opened over
+    /// that store.
+    ///
+    /// While that host runs, its timer sits in the store's
+    /// [`meerkat_workgraph::WorkWaitTimerSlot`], so `workgraph_wait` is
+    /// offered by every tool surface over the same store handle, each
+    /// deadline is armed as a one-off schedule on
+    /// [`WORKGRAPH_WAIT_RUNNABLE`] in this adapter's schedule service, and
+    /// each wake a wait owes is delivered once under the wake's own key:
+    /// to a session through this adapter's session host, to a mob member
+    /// through this adapter's mob host, by its identity delivery
+    /// ([`SurfaceScheduleMobHost::deliver_identity_target`]) inside a fired
+    /// occurrence of that runnable. When the host stops, its timer
+    /// leaves the slot. An adapter built without this step serves no waits,
+    /// and the slot of its store stays as it was.
+    ///
+    /// A wait is never a way around the schedule mandate gate (see
+    /// [`Self::with_session_agent_binding`]). A host that would refuse the
+    /// fire of a schedule its own service creates lends no timer, so
+    /// `workgraph_wait` is not offered over the store and no wait is opened
+    /// through it; it arms no carrier either. A session's wake is judged
+    /// before it is delivered, as an occurrence of the wait's own timer
+    /// schedule is judged; a refused wake readies and admits nothing and
+    /// stays owed in the store. A host that binds an agent judges a mob
+    /// member's wake by the same timer, so it arms no carrier for a wake
+    /// the gate refuses and asks no mob host for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_workgraph_waits(self, store: Arc<dyn meerkat_workgraph::WorkGraphStore>) -> Self {
+        self.with_workgraph_waits_observed_by(store, Arc::new(chrono::Utc::now))
+    }
+
+    /// [`Self::with_workgraph_waits`] with the time source the wait host's
+    /// passes observe the waits at. A host has no use for it: it reads the
+    /// system clock. A test supplies a time of its own, to reach what
+    /// depends on a wait's age without waiting for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_workgraph_waits_observed_by(
+        mut self,
+        store: Arc<dyn meerkat_workgraph::WorkGraphStore>,
+        clock: WorkGraphWaitClock,
+    ) -> Self {
+        // The wait runnable is the host's own: a caller's schedule on it
+        // would be read as a wait's deadline. A carrier is the host's own
+        // object altogether: a caller neither makes one nor sees one. The
+        // names are kept before the wait host exists, and a host that
+        // cannot keep them serves no waits.
+        let names = meerkat_schedule::HostRunnableName::parse(wait_host::WORKGRAPH_WAIT_RUNNABLE)
+            .and_then(|timer| {
+                meerkat_schedule::HostRunnableName::parse(
+                    wait_host::WORKGRAPH_WAIT_CARRIER_RUNNABLE,
+                )
+                .map(|carrier| (timer, carrier))
+            });
+        let (timer, carrier) = match names {
+            Ok(names) => names,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "the wait runnables' names cannot be kept; this schedule host serves no waits"
+                );
+                self.workgraph_waits = None;
+                return self;
+            }
+        };
+        self.workgraph_waits = wait_host::WorkGraphWaitHost::compose(
+            store,
+            self.schedule_service.clone(),
+            Arc::clone(&self.session_host),
+            Arc::clone(&self.mob_host),
+            clock,
+        );
+        if let Some(waits) = &self.workgraph_waits {
+            // A timer stays an ordinary schedule a caller reads, pauses and
+            // deletes; a carrier is not a caller's to see or write.
+            self.schedule_service.reserve_host_runnable(timer);
+            self.schedule_service.reserve_host_owned_runnable(carrier);
+            // The wait host asks this adapter's mandate gate.
+            waits.session_host_binds(self.session_agent_binding.clone());
+        }
+        self
+    }
+
+    /// One delivery pass over the wakes the served store owes, as the host
+    /// runs it; `None` when this adapter serves no waits.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) async fn deliver_owed_workgraph_wakes(
+        &self,
+    ) -> Option<wait_host::WorkWaitDeliveryPass> {
+        match &self.workgraph_waits {
+            Some(waits) => Some(waits.deliver_owed().await),
+            None => None,
+        }
+    }
+
+    /// One delivery pass as a run of the reserved runnable makes it, inside
+    /// the fired occurrence `occurrence`; `None` when this adapter serves no
+    /// waits.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) async fn deliver_owed_workgraph_wakes_within(
+        &self,
+        occurrence: &Occurrence,
+    ) -> Option<wait_host::WorkWaitDeliveryPass> {
+        match &self.workgraph_waits {
+            Some(waits) => Some(waits.deliver_owed_within(occurrence).await),
+            None => None,
+        }
+    }
+
+    /// One pass as a timer's run makes it: observe the waits due at
+    /// `observed_at`, then deliver what the store owes; `None` when this
+    /// adapter serves no waits.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) async fn observe_and_deliver_workgraph_wakes(
+        &self,
+        observed_at: chrono::DateTime<chrono::Utc>,
+    ) -> Option<wait_host::WorkWaitDeliveryPass> {
+        match &self.workgraph_waits {
+            Some(waits) => Some(waits.observe_and_deliver(observed_at).await),
+            None => None,
         }
     }
 
@@ -721,8 +1220,21 @@ impl SharedScheduleTargetAdapter {
         mut self,
         binding: Arc<dyn ScheduledSessionAgentBinding>,
     ) -> Self {
+        // The wait host asks this adapter's mandate gate.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(waits) = &self.workgraph_waits {
+            waits.session_host_binds(Some(Arc::clone(&binding)));
+        }
         self.session_agent_binding = Some(binding);
         self
+    }
+
+    /// This host's schedule mandate gate.
+    fn mandate_gate(&self) -> ScheduleMandateGate<'_> {
+        ScheduleMandateGate {
+            session_agent_binding: self.session_agent_binding.clone(),
+            schedule_service: &self.schedule_service,
+        }
     }
 
     /// The occurrence's failure when its schedule may not fire under this
@@ -733,30 +1245,12 @@ impl SharedScheduleTargetAdapter {
         occurrence: &Occurrence,
         identity: &ScheduleDeliveryIdentity,
     ) -> Result<Option<DeliveryDispatch>, ScheduleDomainError> {
-        let detail = match (
-            &self.session_agent_binding,
-            self.schedule_service.commissioning_agent(),
-        ) {
-            (None, None) => return Ok(None),
-            (None, Some(commissioning)) => format!(
-                "schedule {} cannot fire: this host cannot bind agent {} onto its sessions",
-                occurrence.schedule_id, commissioning.id
-            ),
-            (Some(binding), _) => {
-                let agent = binding.agent();
-                let schedule = self.schedule_service.get(&occurrence.schedule_id).await?;
-                match schedule.config.commissioning_agent.as_ref() {
-                    Some(commissioning) if commissioning == agent => return Ok(None),
-                    Some(commissioning) => format!(
-                        "schedule {} was commissioned by agent {} and this host acts as agent {}",
-                        occurrence.schedule_id, commissioning.id, agent.id
-                    ),
-                    None => format!(
-                        "schedule {} records no commissioning agent and this host acts as agent {}",
-                        occurrence.schedule_id, agent.id
-                    ),
-                }
-            }
+        let Some(detail) = self
+            .mandate_gate()
+            .refuses_schedule(&occurrence.schedule_id)
+            .await?
+        else {
+            return Ok(None);
         };
         // The driver requires every dispatch for the occurrence, a refusal
         // included, to name the session an earlier fire bound to its target.
@@ -1023,6 +1517,7 @@ impl SharedScheduleTargetAdapter {
                 skill_refs,
                 additional_instructions,
             } => {
+                let transient_turn_context = Some(scheduled_turn_context(occurrence)?);
                 self.session_host
                     .deliver_prompt(
                         &resolved.session_id,
@@ -1030,7 +1525,7 @@ impl SharedScheduleTargetAdapter {
                         identity,
                         ScheduledPromptDispatch {
                             prompt: prompt.clone(),
-                            transient_turn_context: None,
+                            transient_turn_context,
                             system_prompt: system_prompt.clone(),
                             render_metadata: render_metadata.clone(),
                             skill_refs: skill_refs.clone(),
@@ -1081,6 +1576,16 @@ impl SharedScheduleTargetAdapter {
         identity: &ScheduleDeliveryIdentity,
         binding: &HostRunnableTargetBinding,
     ) -> DeliveryDispatch {
+        // A wait deadline and a wait's carrier are this adapter's own
+        // runnables, handled before the host's registry so that no registry
+        // can shadow them. Without a wait host each name is a runnable like
+        // any other.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(waits) = &self.workgraph_waits
+            && wait_host::WorkGraphWaitHost::is_wait_runnable(&binding.runnable)
+        {
+            return waits.deliver_reserved_occurrence(occurrence, identity, binding);
+        }
         let Some(runnable_host) = &self.runnable_host else {
             return immediate_delivery_failure(
                 occurrence,
@@ -1167,6 +1672,15 @@ impl ScheduleTargetProbe for SharedScheduleTargetAdapter {
             }
             TargetBinding::Mob(binding) => self.mob_host.probe_mob_target(binding).await,
             TargetBinding::HostRunnable(binding) => {
+                // The runnables of wait deadlines and of carriers are this
+                // adapter's own: they are answered before the host's
+                // registry is looked at.
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.workgraph_waits.is_some()
+                    && wait_host::WorkGraphWaitHost::is_wait_runnable(&binding.runnable)
+                {
+                    return Ok(TargetProbeOutcome::Ready);
+                }
                 let Some(runnable_host) = &self.runnable_host else {
                     return Ok(TargetProbeOutcome::Missing {
                         detail: Some(format!(
@@ -1326,10 +1840,21 @@ impl ScheduleTargetDelivery for SharedScheduleTargetAdapter {
             }
             // An in-process callback keeps no admission record: an admitted
             // one runs as before, an unproven late one is never run fresh.
+            // A wait deadline and a carrier are the exception: such a run only
+            // observes the store at the host's own time and delivers each
+            // owed wake under the wake's own key, so running it again,
+            // however late, wakes nobody twice.
             TargetBinding::HostRunnable(binding) => match existing {
                 ExistingDelivery::Admitted => Ok(ExistingDeliveryAnswer::Dispatch(
                     self.deliver_host_runnable(occurrence, identity, binding),
                 )),
+                _ if self.workgraph_waits.is_some()
+                    && wait_host::WorkGraphWaitHost::is_wait_runnable(&binding.runnable) =>
+                {
+                    Ok(ExistingDeliveryAnswer::Dispatch(
+                        self.deliver_host_runnable(occurrence, identity, binding),
+                    ))
+                }
                 _ => Ok(ExistingDeliveryAnswer::NotAdmittedPastDeadline),
             },
         }
@@ -2296,6 +2821,14 @@ pub fn spawn_schedule_host(
     adapter: Arc<SharedScheduleTargetAdapter>,
     owner_id: impl Into<String>,
 ) -> ScheduleHostHandle {
+    let worker_shutdown = ScheduleHostWorkerShutdown::default();
+    // A host that serves WorkGraph waits lends its timer from now until it
+    // stops, and runs its start-up pass over what the store already owes.
+    #[cfg(not(target_arch = "wasm32"))]
+    let workgraph_waits = adapter
+        .workgraph_waits
+        .as_ref()
+        .map(|waits| waits.start(worker_shutdown.subscribe()));
     let driver = Arc::new(ScheduleDriver::new(
         schedule_service.clone(),
         schedule_service.store(),
@@ -2332,7 +2865,6 @@ pub fn spawn_schedule_host(
         stable_window,
     };
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let worker_shutdown = ScheduleHostWorkerShutdown::default();
     let join = schedule_host_tokio::task::spawn(supervise_schedule_host(
         schedule_service,
         driver,
@@ -2345,6 +2877,8 @@ pub fn spawn_schedule_host(
         shutdown_tx: Some(shutdown_tx),
         worker_shutdown,
         join: Some(join),
+        #[cfg(not(target_arch = "wasm32"))]
+        workgraph_waits,
     }
 }
 
@@ -3642,6 +4176,7 @@ mod tests {
             shutdown_tx: Some(shutdown_tx),
             worker_shutdown: ScheduleHostWorkerShutdown::default(),
             join: Some(join),
+            workgraph_waits: None,
         };
 
         let shutdown = handle.shutdown();
@@ -3693,6 +4228,7 @@ mod tests {
             shutdown_tx: Some(shutdown_tx),
             worker_shutdown,
             join: Some(join),
+            workgraph_waits: None,
         };
 
         let shutdown_task = schedule_host_tokio::task::spawn(handle.shutdown());
@@ -6845,6 +7381,183 @@ mod tests {
                 .expect("dispatch prompt lock")
                 .as_deref(),
             Some("ordinary scheduled system")
+        );
+    }
+
+    /// What one scheduled prompt delivery hands the session host: the
+    /// authored prompt and the host's request-only context for the turn.
+    struct RecordingWakeHost {
+        deliveries: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    }
+
+    #[async_trait]
+    impl SurfaceScheduleSessionHost for RecordingWakeHost {
+        async fn probe_session_target(
+            &self,
+            _binding: &SessionTargetBinding,
+        ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+            Ok(TargetProbeOutcome::Ready)
+        }
+
+        async fn materialize_session(
+            &self,
+            occurrence: &Occurrence,
+            _create: &SessionMaterializationSpec,
+        ) -> Result<SessionId, ScheduleDomainError> {
+            Ok(occurrence.materialized_session_id())
+        }
+
+        async fn deliver_prompt(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            dispatch: ScheduledPromptDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            let prompt = match dispatch.prompt {
+                ContentInput::Text(text) => text,
+                ContentInput::Blocks(_) => panic!("the scheduled prompt of this row is text"),
+            };
+            self.deliveries.lock().expect("deliveries lock").push((
+                prompt,
+                dispatch
+                    .transient_turn_context
+                    .map(|context| context.as_str().to_string()),
+            ));
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+
+        async fn deliver_event(
+            &self,
+            _session_id: &SessionId,
+            occurrence: &Occurrence,
+            identity: &ScheduleDeliveryIdentity,
+            _dispatch: ScheduledEventDispatch,
+        ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+            Ok(immediate_completed_dispatch(
+                occurrence,
+                Some(identity.correlation_id.clone()),
+            ))
+        }
+    }
+
+    /// A fired occurrence tells the turn which trigger woke it: the schedule,
+    /// the revision the occurrence was planned under, its ordinal and its due
+    /// time. The host says it, from the occurrence's own typed fields, in the
+    /// turn's request-only context; the authored prompt stays as written, so
+    /// an agent never has to put an id into its own schedule text to tell two
+    /// wakes apart.
+    #[tokio::test]
+    async fn a_fired_occurrence_tells_the_turn_its_schedule_revision_ordinal_and_due_time() {
+        let store =
+            Arc::new(meerkat_schedule::MemoryScheduleStore::new()) as Arc<dyn ScheduleStore>;
+        let service = ScheduleService::new(store);
+        let created = service
+            .create(meerkat_schedule::CreateScheduleRequest {
+                name: Some("wake-names-its-trigger".to_string()),
+                description: None,
+                trigger: meerkat_schedule::TriggerSpec::Interval(
+                    meerkat_schedule::IntervalTriggerSpec {
+                        start_at_utc: chrono::Utc::now(),
+                        every_seconds: 60,
+                        end_at_utc: None,
+                    },
+                ),
+                target: materialize_on_demand_target(),
+                misfire_policy: meerkat_schedule::MisfirePolicy::Skip,
+                overlap_policy: meerkat_schedule::OverlapPolicy::AllowConcurrent,
+                missing_target_policy: meerkat_schedule::MissingTargetPolicy::Skip,
+                labels: BTreeMap::new(),
+                planning_horizon_days: Some(1),
+                planning_horizon_occurrences: Some(2),
+            })
+            .await
+            .expect("schedule create");
+        // A redefinition, so the occurrences that fire belong to a later
+        // revision than the first and the row cannot pass on a constant.
+        let redefined = service
+            .update(
+                &created.schedule_id,
+                UpdateScheduleRequest {
+                    expected_revision: Some(created.revision),
+                    trigger: Some(meerkat_schedule::TriggerSpec::Interval(
+                        meerkat_schedule::IntervalTriggerSpec {
+                            start_at_utc: chrono::Utc::now(),
+                            every_seconds: 120,
+                            end_at_utc: None,
+                        },
+                    )),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("schedule update");
+        assert_ne!(
+            redefined.revision, created.revision,
+            "the redefinition is a new revision"
+        );
+        let mut current: Vec<Occurrence> = service
+            .list_occurrences(&created.schedule_id)
+            .await
+            .expect("list occurrences")
+            .into_iter()
+            .filter(|occurrence| occurrence.schedule_revision == redefined.revision)
+            .collect();
+        current.sort_by_key(|occurrence| occurrence.due_at_utc);
+        assert_eq!(
+            current.len(),
+            2,
+            "the redefinition planned its own two occurrences"
+        );
+        let occurrence = current.remove(1);
+
+        let deliveries = Arc::new(Mutex::new(Vec::new()));
+        let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(RecordingWakeHost {
+            deliveries: Arc::clone(&deliveries),
+        });
+        let mob_host: Arc<dyn SurfaceScheduleMobHost> = Arc::new(NoopScheduleMobHost::new(
+            "mob targets unsupported in this test",
+        ));
+        let adapter = SharedScheduleTargetAdapter::new(service, session_host, mob_host);
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let dispatch = adapter
+            .deliver_occurrence(&occurrence, &identity)
+            .await
+            .expect("delivery dispatch");
+        dispatch.completion.await.expect("delivery completion");
+
+        let deliveries = deliveries.lock().expect("deliveries lock").clone();
+        assert_eq!(deliveries.len(), 1, "one occurrence is one delivery");
+        let (prompt, turn_context) = &deliveries[0];
+        assert_eq!(
+            prompt, "scheduled prompt",
+            "the authored prompt is delivered as written"
+        );
+        let turn_context = turn_context
+            .as_deref()
+            .expect("a fired occurrence carries the host's wake facts in the turn's context");
+        // The wake facts are one JSON object after a short label, written from
+        // the occurrence's typed fields in the form the schedule tools print
+        // them, so an agent can match a wake against what it reads there.
+        let facts_start = turn_context
+            .find('{')
+            .expect("the wake context holds its facts as one JSON object");
+        let facts: serde_json::Value = serde_json::from_str(&turn_context[facts_start..])
+            .expect("the wake facts are one JSON object to the end of the context");
+        assert_eq!(
+            facts,
+            serde_json::json!({
+                "schedule_id": occurrence.schedule_id,
+                "schedule_revision": occurrence.schedule_revision,
+                "occurrence_id": occurrence.occurrence_id,
+                "occurrence_ordinal": occurrence.occurrence_ordinal,
+                "due_at_utc": occurrence.due_at_utc,
+            }),
+            "the wake names its schedule, revision, occurrence, ordinal and due time: \
+             {turn_context}"
         );
     }
 

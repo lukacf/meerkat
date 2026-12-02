@@ -638,8 +638,9 @@ presence as the fact and reads past a `cause` it does not know. A create and an 
 clears the target answer the target from their own write and never answer
 this. A receipt reads no targets.
 
-On a host that opted in to attention turn starts, an agent's
-`workgraph_update` that names a target can also end as a tool error and
+On a host that opted in to attention turn starts, an agent's call of a
+WorkGraph tool that changes an item (claim, release, update, policy
+escalation, block, close, add evidence) can also end as a tool error and
 answer no receipt: `attention_mark_not_made` (the write was not made and may
 be asked again) or `commit_not_known` (whether the write was committed is not
 known: read the item with `workgraph_get` before asking again).

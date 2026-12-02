@@ -1078,6 +1078,7 @@ test_suite(
         "//crates/meerkat:mcp_oauth_host_canary_test",
         "//crates/meerkat:meerkat_host_store_fence_unit_test",
         "//crates/meerkat:meerkat_unit_test",
+        "//crates/meerkat:no_action_terminal_test",
         "//crates/meerkat:openai_stop_reasons_test",
         "//crates/meerkat:persistence_contract_test",
         "//crates/meerkat:predicate_schedule_test",

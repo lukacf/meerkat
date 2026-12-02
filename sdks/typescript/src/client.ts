@@ -237,6 +237,7 @@ import type {
   SessionInputStateResult as RpcSessionInputStateResult,
   MobMemberInboxParams as RpcMobMemberInboxParams,
   MobMemberInboxResult,
+  SessionNoActionRecordParams as RpcSessionNoActionRecordParams,
   ListSessionsParams as RpcListSessionsParams,
   ListSessionsResult as RpcListSessionsResult,
   ListToolGrantsParams as RpcListToolGrantsParams,
@@ -265,6 +266,7 @@ import type {
   MobIdParams as RpcMobIdParams,
   MobMemberHistoryParams as RpcMobMemberHistoryParams,
   MobMemberHistoryResult as RpcMobMemberHistoryResult,
+  MobMemberJobParams as RpcMobMemberJobParams,
   MobMemberLiveChannelParams as RpcMobMemberLiveChannelParams,
   MobMemberLiveControlParams as RpcMobMemberLiveControlParams,
   MobMemberLiveOpenParams as RpcMobMemberLiveOpenParams,
@@ -470,6 +472,7 @@ import { EventStream, AsyncQueue } from "./streaming.js";
 import { parseUsage } from "./events.js";
 import { parseReasoningEffortReport } from "./reasoning-effort.js";
 import { parseMemberInbox } from "./member-inbox.js";
+import { parseNoActionRecord } from "./no-action.js";
 import type { RealtimeMessageOrigin } from "./events.js";
 import { EventSubscription, type SubscriptionEvent, type SubscriptionItem } from "./subscription.js";
 import type {
@@ -573,6 +576,7 @@ import type {
   ToolCallRequester,
   Usage,
   ReadyWorkFilter,
+  WireNoActionRecord,
   WorkGraphEventFilter,
   WorkGraphIdParams,
   WorkGraphItemLookupOptions,
@@ -1950,6 +1954,44 @@ export class MeerkatClient {
     };
     const result = await this.request("session/input_status", params);
     return (result.state as Record<string, unknown> | undefined) ?? null;
+  }
+
+  /**
+   * Read the session's record of a run that ended by declaring no action.
+   *
+   * The answer is the record, with the id of its run (`run_id`) beside the
+   * declared `reason`, or `null`. With `runId` given, the record is answered
+   * only if it is that run's; another run's record is never answered in its
+   * place. Without it, the answer is the one record the session's stored
+   * document holds, and its `run_id` says which run that is: compare it
+   * with the run you mean. A later run that has stored nothing and that
+   * the answering server does not host is not known to the read, so the
+   * record can name an earlier run than the session's newest.
+   *
+   * `null` means that nothing is on record for the question asked: the run
+   * did not declare, or the session holds no record for that run. The
+   * answer does not tell the two apart. A session whose first turn has not
+   * run answers `null`; an unknown session is refused as any other read of
+   * it.
+   *
+   * `reason` is the word the server sent, unchanged. The words this SDK
+   * knows are `NO_ACTION_REASONS` (`isKnownNoActionReason` narrows to
+   * them); a word outside them is a reason a later server added, not an
+   * error. The record shows the session's stored document; it does not say
+   * who wrote it.
+   */
+  async noActionRecord(
+    sessionId: string,
+    options?: { runId?: string },
+  ): Promise<WireNoActionRecord | null> {
+    const params: RpcSessionNoActionRecordParams = { session_id: sessionId };
+    // A run id that is `undefined` or `null` names no run.
+    const runId = options?.runId;
+    if (runId !== undefined && runId !== null) {
+      params.run_id = runId;
+    }
+    const result = await this.request("session/no_action_record", params);
+    return parseNoActionRecord(result.record, "Invalid session/no_action_record response");
   }
 
   async readSessionHistory(
@@ -3826,6 +3868,30 @@ export class MeerkatClient {
       );
     }
     return result as unknown as RpcMobMemberHistoryResult;
+  }
+
+  /**
+   * Read one durable job of a mob member by member (`mob/member_job`).
+   *
+   * `memberRef` is the opaque handle returned by spawn and member-list
+   * responses. A mob member's background shell jobs are recorded under its
+   * mob's realm tag, which {@link jobsGet} does not read; this call reads
+   * one such job, also after the member is retired. It answers only a job
+   * whose origin session the mob's own records hold for that member. Every
+   * other case (an unknown job, a job of another member or another mob, a
+   * member or a mob that does not exist, a caller the mob does not let read
+   * the member's history) rejects with the same `MeerkatError` that
+   * {@link jobsGet} rejects with for an unknown job id. The caller's
+   * principal must hold the mob's `ReadHistory` and `SubscribeEvents`
+   * scopes. A server of an
+   * earlier release answers it as an unknown method.
+   */
+  async mobMemberJob(memberRef: MobMemberRef, jobId: string): Promise<JobsGetResult> {
+    const params: RpcMobMemberJobParams = {
+      member_ref: memberRef,
+      job_id: jobId,
+    };
+    return this.request("mob/member_job", params) as Promise<JobsGetResult>;
   }
 
   /** List tracked member hosts with bind phase and declared capabilities. */

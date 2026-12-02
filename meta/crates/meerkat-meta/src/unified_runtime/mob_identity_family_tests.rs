@@ -2110,6 +2110,336 @@ async fn an_unload_and_a_load_of_a_second_mob_keep_the_agents_created_in_it() {
         "the loaded second mob's agent takes a turn: {turn:?}"
     );
 }
+// ---- An archive of an agent whose own mob is not loaded ----
+//
+// A mob an agent created is owned by the agent's session and ends with that
+// session's archive, so the family refuses the archive of an agent that
+// still owns one (`owns_mobs`). A launch over a state directory loads its
+// mobs on demand: a mob that is idle is unloaded and kept as its store only,
+// and after a restart a mob is not loaded until something addresses it. The
+// agent owns such a mob all the same.
+
+/// The session the member of the launch mob's agent [`SCOUT`] holds.
+async fn the_scouts_session(host: &UnifiedRuntime) -> Result<meerkat_core::SessionId, String> {
+    let mob = host
+        .resolve_mob(None)
+        .await
+        .map_err(|error| format!("the launch mob is not served: {error:?}"))?;
+    let member = crate::identity_creation::core_member_name(SCOUT)
+        .ok_or_else(|| "the agent's name is no member name".to_string())?;
+    mob.mob_runtime()
+        .handle()
+        .resolve_bridge_session_id(&member)
+        .await
+        .ok_or_else(|| "the agent's member holds no session".to_string())
+}
+
+/// The launch's mob set creates a mob for the session `owner`, recorded as
+/// an agent's own `mob_create` records it: owned by the session, and ended
+/// with the session's archive.
+async fn a_mob_owned_by(host: &UnifiedRuntime, owner: &meerkat_core::SessionId) -> MobId {
+    a_mob_tagged_owned_by(host, owner, "owned").await
+}
+
+/// [`a_mob_owned_by`], with `tag` in the mob's id: the id is
+/// `mob-family-<tag>-<random>`, so the tag decides where the mob sorts among
+/// the mobs of the set.
+async fn a_mob_tagged_owned_by(
+    host: &UnifiedRuntime,
+    owner: &meerkat_core::SessionId,
+    tag: &str,
+) -> MobId {
+    Box::pin(
+        set_of(host).mob_create_definition_with_owner_bridge_session(
+            definition(tag),
+            owner.clone(),
+            true,
+            false,
+        ),
+    )
+    .await
+    .expect("the mob set creates a mob for its owner")
+}
+
+/// Have the mob set unload the mob `mob_id` once it is idle: its unload pass
+/// is asked, with no quiet period, until the set knows the mob as not
+/// loaded. `Err` says what the last pass unloaded and what the mob's own
+/// idle observation, which closes nothing, reads.
+async fn unloaded_once_idle(host: &UnifiedRuntime, mob_id: &MobId) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut unloaded = set_of(host).unload_idle_mobs_for_tests().await;
+    while !not_loaded(host, mob_id).await && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        unloaded = set_of(host).unload_idle_mobs_for_tests().await;
+    }
+    if not_loaded(host, mob_id).await {
+        return Ok(());
+    }
+    let kept_by = match set_of(host).handle_for(mob_id).await {
+        Ok(handle) => format!("{:?}", handle.observe_idle().await),
+        Err(error) => format!("no handle: {error}"),
+    };
+    Err(format!(
+        "the last pass unloaded {unloaded:?}; the mob's idle observation: {kept_by}"
+    ))
+}
+
+/// The stdio host's archive of the launch mob's agent [`SCOUT`], asked with
+/// the digest a get answers now: `{"done": ..}` with the result when the
+/// archive was made, `{"refused": ..}` with the refusal's kind, count and
+/// mobs when it was refused, and `{"error": ..}` when the family gave
+/// neither.
+async fn the_scouts_archive(host: &UnifiedRuntime) -> serde_json::Value {
+    let mob = match host.resolve_mob(None).await {
+        Ok(mob) => mob,
+        Err(error) => {
+            return serde_json::json!({"error": format!("the launch mob is not served: {error:?}")});
+        }
+    };
+    let Some(family) = mob
+        .identity_runtime_ref()
+        .and_then(|identities| identities.identity_family())
+    else {
+        return serde_json::json!({"error": "the launch mob has no family"});
+    };
+    let handle = mob.mob_runtime().handle();
+    let surface = crate::rpc::identity_methods::IdentityFamilySurface {
+        mob: &handle,
+        family: family.as_ref(),
+        requester: crate::rpc::identity_methods::stdio_requester(),
+        access: None,
+    };
+    let read = crate::rpc::identity_methods::handle_identity_family_rpc(
+        &surface,
+        "meta/identity/get",
+        serde_json::json!(1),
+        &serde_json::json!({"name": SCOUT}),
+    )
+    .await
+    .and_then(|answer| answer.result);
+    let Some(read) = read else {
+        return serde_json::json!({"error": "the agent is not read"});
+    };
+    let answer = crate::rpc::identity_methods::handle_identity_family_rpc(
+        &surface,
+        "meta/identity/archive",
+        serde_json::json!(2),
+        &serde_json::json!({
+            "request_id": "archive-the-scout",
+            "name": SCOUT,
+            "expected_spec_digest": read["spec_digest"],
+        }),
+    )
+    .await;
+    match answer.map(|answer| (answer.result, answer.error)) {
+        Some((Some(result), _)) => serde_json::json!({"done": result["outcome"]}),
+        Some((None, Some(error))) => {
+            let data = error.data.unwrap_or_default();
+            serde_json::json!({"refused": {
+                "kind": data["kind"],
+                "count": data["count"],
+                "mobs": data["mobs"],
+            }})
+        }
+        _ => serde_json::json!({"error": "the family answered neither a result nor a refusal"}),
+    }
+}
+
+/// Wait until the start's sweep over the stored mobs has reached the mob
+/// `mob_id`: the set's inventory then lists who created the mob (the sweep
+/// read its store), or lists the mob as managed. That sweep is the one pass
+/// of a start that loads a stored mob nothing addressed. It takes the
+/// stored mobs one at a time, in the order of their ids, and ends its turn
+/// for one, the load it decides included, before it reads the next. So once
+/// it has reached `mob_id`, its turn for every stored mob whose id sorts
+/// before `mob_id` has ended: whatever the start does to such a mob is
+/// done. `false` when the inventory says neither within the bound.
+async fn reached_by_the_starts_sweep(host: &UnifiedRuntime, mob_id: &MobId) -> bool {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let settled = set_of(host).mob_inventory().await.is_ok_and(|inventory| {
+            inventory.dormant_creation.contains_key(mob_id)
+                || inventory.managed.iter().any(|(id, _)| id == mob_id)
+        });
+        if settled || tokio::time::Instant::now() >= deadline {
+            return settled;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// What the archive of [`SCOUT`] answers while its session owns the mob
+/// `owned`: refused `owns_mobs`, one mob, named to the host.
+fn refused_for(owned: &MobId) -> serde_json::Value {
+    refused_for_each(&[owned])
+}
+
+/// What the archive of [`SCOUT`] answers while its session owns the mobs
+/// `owned`, given in the order of their ids: refused `owns_mobs`, with how
+/// many they are, each named to the host.
+fn refused_for_each(owned: &[&MobId]) -> serde_json::Value {
+    let mobs: Vec<&str> = owned.iter().map(|mob_id| mob_id.as_str()).collect();
+    serde_json::json!({"refused": {"kind": "owns_mobs", "count": mobs.len(), "mobs": mobs}})
+}
+
+/// An agent of the launch mob owns a mob. The mob goes idle and the mob set
+/// unloads it: the set keeps its store only. The host's archive of the
+/// agent is refused `owns_mobs` with the mob named, as it is while the mob
+/// is loaded, and the answer loads nothing: the mob is still not loaded
+/// after it, and the agent is not archived.
+#[tokio::test]
+async fn an_archive_of_an_agent_whose_own_mob_was_unloaded_idle_is_refused_owns_mobs() {
+    let stored = super::mob_entries::lazy_start_tests::StoredHost::new();
+    let roster = Arc::new(LaunchRoster::default());
+    let (host, _sessions) = stored_launch_with_identities(&stored, &roster).await;
+    let created = scout_created_in(&host, None).await;
+    let owner = the_scouts_session(&host).await;
+    let owned = match &owner {
+        Ok(owner) => Some(a_mob_owned_by(&host, owner).await),
+        Err(_) => None,
+    };
+    let (while_loaded, unloaded, asked, still_not_loaded) = match &owned {
+        Some(owned) => (
+            the_scouts_archive(&host).await,
+            unloaded_once_idle(&host, owned).await,
+            the_scouts_archive(&host).await,
+            not_loaded(&host, owned).await,
+        ),
+        None => (
+            serde_json::Value::Null,
+            Err("no mob".to_string()),
+            serde_json::Value::Null,
+            false,
+        ),
+    };
+    let archived = scout_archived_in(&host, None).await;
+    shut_down(&host, &[]).await;
+
+    assert!(created.is_ok(), "the agent is created: {created:?}");
+    let owned = owned.expect("the agent's session owns a mob");
+    assert_eq!(
+        while_loaded,
+        refused_for(&owned),
+        "while the mob is loaded the archive is refused"
+    );
+    assert_eq!(unloaded, Ok(()), "the mob set unloads the idle mob");
+    assert_eq!(
+        (asked, still_not_loaded, archived),
+        (refused_for(&owned), true, Ok(Some(false))),
+        "the archive asked while the mob is not loaded: its answer, whether the mob is still \
+         not loaded, and whether the agent is archived"
+    );
+}
+
+/// After a restart the mob an agent owns is known and not loaded until
+/// something addresses it. The host's archive of the agent, asked before
+/// anything did, is refused `owns_mobs` with the mob named, and the answer
+/// loads nothing.
+///
+/// The agent owns a second mob whose id sorts after the first one's. The
+/// row waits until the start's sweep has reached that second mob: the
+/// sweep's turn for the first, a load of it included, has then ended, so
+/// what the row reads of the first mob is what the start left of it.
+#[tokio::test]
+async fn an_archive_of_an_agent_whose_own_mob_is_not_loaded_since_the_start_is_refused_owns_mobs() {
+    let stored = super::mob_entries::lazy_start_tests::StoredHost::new();
+    let roster = Arc::new(LaunchRoster::default());
+    let (first, _sessions) = stored_launch_with_identities(&stored, &roster).await;
+    let created = scout_created_in(&first, None).await;
+    let owner = the_scouts_session(&first).await;
+    let owned = match &owner {
+        Ok(owner) => Some((
+            a_mob_owned_by(&first, owner).await,
+            a_mob_tagged_owned_by(&first, owner, "swept-after-the-owned").await,
+        )),
+        Err(_) => None,
+    };
+    shut_down(&first, &[]).await;
+    drop(first);
+
+    let (host, _sessions) = stored_launch_with_identities(&stored, &roster).await;
+    let (swept_past, not_loaded_after_the_launch, asked, still_not_loaded) = match &owned {
+        Some((owned, swept_after)) => (
+            reached_by_the_starts_sweep(&host, swept_after).await,
+            not_loaded(&host, owned).await,
+            the_scouts_archive(&host).await,
+            not_loaded(&host, owned).await,
+        ),
+        None => (false, false, serde_json::Value::Null, false),
+    };
+    let archived = scout_archived_in(&host, None).await;
+    shut_down(&host, &[]).await;
+
+    assert!(created.is_ok(), "the agent is created: {created:?}");
+    let (owned, swept_after) = owned.expect("the agent's session owns two mobs");
+    assert!(
+        owned < swept_after,
+        "the sweep takes the first mob before the second: {owned} and {swept_after}"
+    );
+    assert!(
+        swept_past,
+        "the start's sweep reaches the second mob, so its turn for the first has ended"
+    );
+    assert!(
+        not_loaded_after_the_launch,
+        "the launch does not load the mob its agent owns"
+    );
+    assert_eq!(
+        (asked, still_not_loaded, archived),
+        (
+            refused_for_each(&[&owned, &swept_after]),
+            true,
+            Ok(Some(false))
+        ),
+        "the archive asked while the mob is not loaded since the start: its answer, whether \
+         the mob is still not loaded, and whether the agent is archived"
+    );
+}
+
+/// What becomes of the mob: it was unloaded idle, its owner's archive was
+/// asked, and then the mob is addressed, which loads it. It is served, by
+/// the mob set that still hosts it for the agent that still owns it.
+#[tokio::test]
+async fn a_mob_unloaded_idle_is_served_at_its_next_load_after_its_owners_archive_was_asked() {
+    let stored = super::mob_entries::lazy_start_tests::StoredHost::new();
+    let roster = Arc::new(LaunchRoster::default());
+    let (host, _sessions) = stored_launch_with_identities(&stored, &roster).await;
+    let created = scout_created_in(&host, None).await;
+    let owner = the_scouts_session(&host).await;
+    let owned = match &owner {
+        Ok(owner) => Some(a_mob_owned_by(&host, owner).await),
+        Err(_) => None,
+    };
+    let (unloaded, asked, at_its_next_load) = match &owned {
+        Some(owned) => {
+            let unloaded = unloaded_once_idle(&host, owned).await;
+            let asked = the_scouts_archive(&host).await;
+            // The next lookup of the mob loads it.
+            let at_its_next_load = match set_of(&host).handle_for(owned).await {
+                Ok(_) => "served".to_string(),
+                Err(error) => format!("no mob: {error}"),
+            };
+            (unloaded, asked, at_its_next_load)
+        }
+        None => (
+            Err("no mob".to_string()),
+            serde_json::Value::Null,
+            String::new(),
+        ),
+    };
+    let archived = scout_archived_in(&host, None).await;
+    shut_down(&host, &[]).await;
+
+    assert!(created.is_ok(), "the agent is created: {created:?}");
+    let owned = owned.expect("the agent's session owns a mob");
+    assert_eq!(unloaded, Ok(()), "the mob set unloads the idle mob");
+    assert_eq!(
+        (asked, archived, at_its_next_load),
+        (refused_for(&owned), Ok(Some(false)), "served".to_string()),
+        "the archive's answer, whether the agent is archived, and the mob at its next load"
+    );
+}
+
 // ---- The Console's withdraw of a held change ----
 
 /// The Console's withdraw of a held change tells two mobs apart. A

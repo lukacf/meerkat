@@ -101,6 +101,7 @@ import type {
   MobHostsResult,
   MobMemberHistoryParams,
   MobMemberHistoryResult,
+  MobMemberJobParams,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenOptions,
@@ -467,6 +468,7 @@ type PublicMultiHostContractSurface = [
   MobHostsResult,
   MobMemberHistoryParams,
   MobMemberHistoryResult,
+  MobMemberJobParams,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenParams,
@@ -587,6 +589,23 @@ void clientGrantResult;
 void clientGrantList;
 void mobGrantResult;
 void mobGrantList;
+
+// `mob/member_job` reads one job of a member and answers as `jobs/get` does:
+// both wrappers return the `jobs/get` wrapper's own result type.
+const publicMemberJobParams: MobMemberJobParams = {
+  member_ref: "member-ref-1",
+  job_id: "job-1",
+};
+// @ts-expect-error the job id is required beside the member ref.
+const invalidMemberJobParams: MobMemberJobParams = { member_ref: "member-ref-1" };
+const clientMemberJobResult: ReturnType<MeerkatClient["jobsGet"]> =
+  publicClient.mobMemberJob("member-ref-1", "job-1");
+const mobMemberJobResult: ReturnType<MeerkatClient["jobsGet"]> =
+  publicMob.memberJob("member-ref-1", "job-1");
+void publicMemberJobParams;
+void invalidMemberJobParams;
+void clientMemberJobResult;
+void mobMemberJobResult;
 
 const memberLiveOpenOptions: MobMemberLiveOpenOptions = {
   turningMode: "explicit_commit",

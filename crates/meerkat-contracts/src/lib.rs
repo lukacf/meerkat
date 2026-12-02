@@ -301,6 +301,7 @@ pub use wire::{
     MobMemberFilterWire,
     MobMemberHistoryParams,
     MobMemberHistoryResult,
+    MobMemberJobParams,
     MobMemberListEntryWire,
     MobMemberLiveChannelParams,
     MobMemberLiveControlParams,
@@ -767,3 +768,5 @@ pub use wire::{
     WireMemberInboxQueuedRow, WireMemberInboxSender, WireMemberInboxSenderCounts,
     WireMemberInboxUnreadCause,
 };
+// The no-action record read: its request, its result and the record.
+pub use wire::{SessionNoActionRecordParams, SessionNoActionRecordResult, WireNoActionRecord};

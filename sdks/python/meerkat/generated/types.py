@@ -2732,6 +2732,31 @@ documents and never wakes or materializes a member."""
 
 
 @dataclass
+class WireNoActionRecord:
+    """The record a session keeps of a run that ended by declaring no action:
+which run, and the reason its agent declared. It is answered while that
+run is the last thing the session holds.
+
+A later server may add members; a reader ignores a member it does not
+know."""
+    reason: str
+    run_id: str
+
+
+@dataclass
+class SessionNoActionRecordParams:
+    """Request payload for `session/no_action_record`."""
+    session_id: str
+    run_id: Optional[str] = None
+
+
+@dataclass
+class SessionNoActionRecordResult:
+    """Response payload for `session/no_action_record`."""
+    record: Optional[WireNoActionRecord] = None
+
+
+@dataclass
 class WireCanonicalPart:
     """One canonical part of a rendering: consecutive byte ranges on character
 boundaries of at most the presenter's part size, each with its own
@@ -4553,6 +4578,23 @@ only the controlling host knows."""
     page: WireMemberHistoryPageBody
     provenance: WireProjectionProvenance
     placement: Optional[WireHostRef] = None
+
+
+@dataclass
+class MobMemberJobParams:
+    """Request payload for `mob/member_job`: one durable job of one mob member,
+read by member.
+
+`member_ref` is the opaque [`WireMemberRef`] of the member (its mob and
+its identity) and `job_id` the job's id, as a retirement names it or a
+job read returned it. The answer is the result of `jobs/get`. A job is
+answered only when the mob's own records hold its origin session as a
+session of that member; every other case (an unknown job, a job of
+another member or another mob, a member or a mob that does not exist, a
+caller the mob does not let read the member's history) is answered
+exactly as `jobs/get` answers an unknown job id."""
+    job_id: str
+    member_ref: WireMemberRef
 
 
 @dataclass

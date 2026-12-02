@@ -18,6 +18,7 @@ mod live;
 mod mcp_live;
 mod mob;
 mod models;
+mod no_action;
 mod operator_instruction;
 mod params;
 mod portable_spec;
@@ -104,6 +105,7 @@ pub use decision::{
     WireDecisionTier, WirePresentationAudience, WirePresentationLink, WirePresentationRecord,
     WireUnreadableDecision,
 };
+pub use no_action::{SessionNoActionRecordParams, SessionNoActionRecordResult, WireNoActionRecord};
 pub use operator_instruction::{
     InstructionSetErrorData, MobInstructionStatusParams, MobInstructionStatusResult,
     MobInstructionWriteResult, MobRevokeInstructionParams, MobSetInstructionParams,
@@ -208,7 +210,7 @@ pub use mob::{
     MobIngressInteractionParams, MobIngressInteractionResult, MobLifecycleParams,
     MobLifecycleResult, MobLimitsSpecInput, MobListMembersMatchingParams,
     MobListMembersMatchingResult, MobListResult, MobMemberFilterWire, MobMemberHistoryParams,
-    MobMemberHistoryResult, MobMemberListEntryWire, MobMemberLiveChannelParams,
+    MobMemberHistoryResult, MobMemberJobParams, MobMemberListEntryWire, MobMemberLiveChannelParams,
     MobMemberLiveControlParams, MobMemberLiveOpenParams, MobMemberLiveStatusParams,
     MobMemberParams, MobMemberSendParams, MobMemberSendResult, MobMemberSpecWire,
     MobMemberStatusResult, MobMemberToolDeclarationParams, MobMemberToolDeclarationResult,

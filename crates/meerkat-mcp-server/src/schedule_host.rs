@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use async_trait::async_trait;
 #[cfg(not(feature = "mob"))]
@@ -40,6 +41,300 @@ fn materialized_preload_skills(
     (!preload_skills.is_empty()).then(|| preload_skills.to_vec())
 }
 
+/// The gates of the stored sessions the schedule host makes live, one per
+/// session: two due deliveries for one stored session make one build, and
+/// the builds of different sessions do not wait for each other. An entry
+/// lives while a delivery holds or waits for its gate.
+type StoredSessionGates = Arc<StdMutex<HashMap<SessionId, Weak<tokio::sync::Mutex<()>>>>>;
+
+/// Whether `error` is the ingress's typed answer that the session has to be
+/// resumed before it takes an input (`kind` `session_resume_required`).
+fn session_resume_required(error: &meerkat_core::service::SessionError) -> bool {
+    matches!(
+        error,
+        meerkat_core::service::SessionError::FailedWithData { data, .. }
+            if data
+                .get("session_resume_required")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+    )
+}
+
+/// Why the session of a due delivery is not ready for it.
+enum ScheduledSessionUnready {
+    /// This server does not make the stored session live: a help session, a
+    /// mob member's session that no mob here owns, a record with no session
+    /// metadata, a session another runtime owner serves, or one whose
+    /// durable run is withheld from resume. The delivery fails as a target
+    /// that could not be materialized, with the reason in words, and no
+    /// input is admitted.
+    NotMadeLive { detail: String },
+    /// The session cannot be readied now and may be later: the occurrence
+    /// stays owed and is driven again with the same identity.
+    NotNow { detail: String },
+    /// Readying it failed in another way.
+    Failed(ScheduleDomainError),
+}
+
+impl From<ScheduleDomainError> for ScheduledSessionUnready {
+    fn from(error: ScheduleDomainError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl ScheduledSessionUnready {
+    /// What the fired occurrence ends as.
+    fn into_delivery(
+        self,
+        occurrence: &Occurrence,
+        identity: &ScheduleDeliveryIdentity,
+        materialized_session_id: Option<SessionId>,
+    ) -> Result<DeliveryDispatch, ScheduleDomainError> {
+        match self {
+            Self::NotMadeLive { detail } => Ok(meerkat::surface::immediate_delivery_failure(
+                occurrence,
+                detail,
+                meerkat::DeliveryFailureReason::TargetMaterializationFailed,
+                Some(identity.correlation_id.clone()),
+                materialized_session_id,
+            )),
+            Self::NotNow { detail } => Err(ScheduleDomainError::DeliveryRepairDeferred { detail }),
+            Self::Failed(error) => Err(error),
+        }
+    }
+
+    /// An untyped failure of making `session_id` live.
+    fn internal(session_id: &SessionId, error: impl std::fmt::Display) -> Self {
+        Self::Failed(ScheduleDomainError::Internal(format!(
+            "failed to make the stored session {session_id} live for a scheduled delivery: {error}"
+        )))
+    }
+
+    /// A session error of the hosting claim, the cold attach, the admission
+    /// reserve or the build, by its typed class alone. An error with no
+    /// typed class stays an internal failure of the delivery.
+    fn from_session_error(
+        session_id: &SessionId,
+        error: &meerkat_core::service::SessionError,
+    ) -> Self {
+        use meerkat_core::service::SessionError;
+        if error.is_runtime_teardown_in_progress() {
+            return Self::NotNow {
+                detail: format!(
+                    "the runtime of session {session_id} is being torn down: the stored session is not made live for the delivery now"
+                ),
+            };
+        }
+        if error.durable_resume_hold().is_some() {
+            return Self::NotMadeLive {
+                detail: format!(
+                    "the stored session {session_id} is not made live for a scheduled delivery: its durable run is withheld from resume: {error}"
+                ),
+            };
+        }
+        match error.primary_error() {
+            SessionError::NotFound { .. } => Self::Failed(ScheduleDomainError::InvalidSchedule(
+                format!("session not found: {session_id}"),
+            )),
+            SessionError::ServedElsewhere { .. } => Self::NotMadeLive {
+                detail: format!(
+                    "session {session_id} is served by another runtime owner on this realm: this server makes no second live copy of it for a scheduled delivery"
+                ),
+            },
+            SessionError::HostingUnavailable { .. } => Self::NotNow {
+                detail: format!(
+                    "session {session_id} cannot be hosted now: its hosting claim is unavailable on this realm"
+                ),
+            },
+            SessionError::Busy { .. } | SessionError::RuntimeUnavailable { .. } => Self::NotNow {
+                detail: format!(
+                    "session {session_id} cannot be made live for the delivery now: {error}"
+                ),
+            },
+            _ => Self::internal(session_id, error),
+        }
+    }
+
+    /// A failed step of the rebuild's own transaction
+    /// ([`crate::materialize_mcp_actor_transaction_typed`]), by the typed
+    /// fact the runtime gave for it, read from the variant and never from
+    /// the error's text. A claim of the session that the runtime refuses as
+    /// owned (another materialization holds it, as a `meerkat_resume` that
+    /// is rebuilding the session does, or the claim is not vacant) and a
+    /// teardown of its runtime that is still in progress leave the
+    /// occurrence owed: nothing is admitted, and the schedule's rule for an
+    /// occurrence whose dispatch was started and not admitted decides its
+    /// next drive. The states of a refused claim are not told apart
+    /// here. A hosting refusal is classed as the session error it is. A step
+    /// that failed with no typed fact stays an internal failure of the
+    /// delivery.
+    fn from_materialization_error(
+        session_id: &SessionId,
+        error: crate::McpActorMaterializationError,
+    ) -> Self {
+        use crate::McpActorMaterializationRefusal as Refusal;
+        match error.refusal {
+            Some(Refusal::ClaimOwned) => Self::NotNow {
+                detail: format!(
+                    "the runtime's claim of session {session_id} is held by another materialization of it or is not vacant: the stored session is not made live for the delivery now"
+                ),
+            },
+            Some(Refusal::TeardownInProgress) => Self::NotNow {
+                detail: format!(
+                    "the runtime of session {session_id} is being torn down: the stored session is not made live for the delivery now"
+                ),
+            },
+            Some(Refusal::Hosting(cause)) => Self::from_session_error(session_id, &cause),
+            None => Self::internal(session_id, error.tool_error.message),
+        }
+    }
+
+    /// A refusal of the load every resume of this server begins with
+    /// ([`crate::load_session_for_mcp_resume`]), as a due delivery ends for
+    /// it. A session the store no longer holds, or holds archived, is not
+    /// found, as the presence check before the load answers it.
+    fn from_resume_refusal(session_id: &SessionId, refusal: crate::McpResumeRefusal) -> Self {
+        use crate::McpResumeRefusal as Refusal;
+        use meerkat_core::service::SessionError;
+        match refusal {
+            // A retryable refusal admitted nothing: the occurrence stays
+            // owed and is driven again with the same identity. A final one
+            // fails the delivery.
+            Refusal::OwnerWake(error @ SessionError::Busy { .. }) => Self::NotNow {
+                detail: format!(
+                    "the member owning session {session_id} could not be woken: {error}"
+                ),
+            },
+            Refusal::OwnerWake(error) => Self::Failed(ScheduleDomainError::Internal(format!(
+                "the member owning session {session_id} could not be woken: {error}"
+            ))),
+            Refusal::Prepare(error) => Self::from_session_error(session_id, &error),
+            // An unreadable record carries no typed class here: internal.
+            Refusal::RecordUnreadable(error) | Refusal::ArchiveStateUnreadable(error) => {
+                Self::internal(session_id, error)
+            }
+            Refusal::NotStored | Refusal::Archived => Self::Failed(
+                ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}")),
+            ),
+            Refusal::MemberOfAMobNotHostedHere(binding) => Self::NotMadeLive {
+                detail: format!(
+                    "session {session_id} belongs to member '{}' of mob '{}', which no mob of this server owns: a scheduled delivery does not build the member outside its mob",
+                    binding.member, binding.mob_id
+                ),
+            },
+            Refusal::HelpSession(refusal) => Self::NotMadeLive {
+                detail: format!(
+                    "the stored session is not made live for a scheduled delivery: {refusal}"
+                ),
+            },
+            Refusal::NoSessionMetadata => Self::NotMadeLive {
+                detail: format!(
+                    "the stored session {session_id} is not made live for a scheduled delivery: its record holds no session metadata to build from"
+                ),
+            },
+        }
+    }
+}
+
+/// How many stored sessions this process made live for a due delivery, by
+/// session (tests only).
+#[cfg(test)]
+static STORED_SESSION_BUILDS: StdMutex<Option<HashMap<SessionId, usize>>> = StdMutex::new(None);
+
+#[cfg(test)]
+fn note_stored_session_build(session_id: &SessionId) {
+    *STORED_SESSION_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .entry(session_id.clone())
+        .or_default() += 1;
+}
+
+/// How many times this process made the stored session `session_id` live for
+/// a due delivery (tests only).
+#[cfg(test)]
+pub(crate) fn stored_session_builds(session_id: &SessionId) -> usize {
+    STORED_SESSION_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|builds| builds.get(session_id).copied())
+        .unwrap_or(0)
+}
+
+/// Two prompt deliveries for the exact session `session_id`, run at once
+/// through one schedule context of `state`: each admission's runtime outcome
+/// in words, or the delivery's error (tests only).
+#[cfg(test)]
+pub(crate) async fn deliver_two_prompts_at_once(
+    state: &MeerkatMcpState,
+    session_id: &SessionId,
+) -> (Result<String, String>, Result<String, String>) {
+    use meerkat::ScheduleTargetDelivery as _;
+
+    let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(
+        McpScheduleTargetAdapter::new(McpScheduleContext::from_state(state)),
+    );
+    let adapter = SharedScheduleTargetAdapter::new(
+        state.schedule_service.clone(),
+        session_host,
+        mcp_schedule_mob_host(state),
+    );
+    let deliver = |ordinal: u64| {
+        let adapter = &adapter;
+        async move {
+            let occurrence = tests::exact_session_occurrence(session_id, ordinal);
+            adapter
+                .deliver_occurrence(
+                    &occurrence,
+                    &ScheduleDeliveryIdentity::for_occurrence(&occurrence),
+                )
+                .await
+                .map(|dispatch| format!("{:?}", dispatch.receipt.runtime_outcome))
+                .map_err(|error| error.to_string())
+        }
+    };
+    tokio::join!(deliver(0), deliver(1))
+}
+
+/// A planned first attempt whose target is the exact session `session_id`
+/// (tests only).
+#[cfg(test)]
+pub(crate) fn exact_session_occurrence_for_rows(
+    session_id: &SessionId,
+    ordinal: u64,
+) -> Occurrence {
+    tests::exact_session_occurrence(session_id, ordinal)
+}
+
+/// One prompt delivery of `occurrence` through a schedule context of
+/// `state`: the admission's runtime outcome in words, or the delivery's
+/// error (tests only).
+#[cfg(test)]
+pub(crate) async fn deliver_prompt_once(
+    state: &MeerkatMcpState,
+    occurrence: &Occurrence,
+) -> Result<String, ScheduleDomainError> {
+    use meerkat::ScheduleTargetDelivery as _;
+
+    let session_host: Arc<dyn SurfaceScheduleSessionHost> = Arc::new(
+        McpScheduleTargetAdapter::new(McpScheduleContext::from_state(state)),
+    );
+    let adapter = SharedScheduleTargetAdapter::new(
+        state.schedule_service.clone(),
+        session_host,
+        mcp_schedule_mob_host(state),
+    );
+    adapter
+        .deliver_occurrence(
+            occurrence,
+            &ScheduleDeliveryIdentity::for_occurrence(occurrence),
+        )
+        .await
+        .map(|dispatch| format!("{:?}", dispatch.receipt.runtime_outcome))
+}
+
 #[derive(Clone)]
 struct McpScheduleContext {
     service: Arc<meerkat::PersistentSessionService<meerkat::FactoryAgentBuilder>>,
@@ -56,6 +351,9 @@ struct McpScheduleContext {
     mcp_stdio_launch_profile: meerkat_mcp::McpStdioLaunchProfile,
     /// The state's MCP attempt guards, installed by seeded routers.
     mcp_attempt_guards: Option<meerkat_mcp::McpAttemptGuards>,
+    /// The gates of the stored sessions this host makes live for a due
+    /// delivery, one per session.
+    stored_session_gates: StoredSessionGates,
     #[cfg(test)]
     test_llm_client_override: Option<Arc<dyn meerkat_client::LlmClient>>,
     #[cfg(test)]
@@ -77,6 +375,7 @@ impl McpScheduleContext {
             workgraph_service: state.workgraph_service.clone(),
             mcp_stdio_launch_profile: state.mcp_stdio_launch_profile.clone(),
             mcp_attempt_guards: state.mcp_attempt_guards.clone(),
+            stored_session_gates: Arc::new(StdMutex::new(HashMap::new())),
             #[cfg(test)]
             test_llm_client_override: None,
             #[cfg(test)]
@@ -146,6 +445,195 @@ impl McpScheduleContext {
                 "failed to read session target {session_id}: {error}"
             ))),
         }
+    }
+
+    /// The gate of the stored session `session_id`, held: the one a delivery
+    /// that makes the session live holds from its second look at the session
+    /// until its input is admitted.
+    async fn hold_stored_session_gate(
+        &self,
+        session_id: &SessionId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self
+                .stored_session_gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            gates.retain(|_, gate| gate.strong_count() > 0);
+            match gates.get(session_id).and_then(Weak::upgrade) {
+                Some(gate) => gate,
+                None => {
+                    let gate = Arc::new(tokio::sync::Mutex::new(()));
+                    gates.insert(session_id.clone(), Arc::downgrade(&gate));
+                    gate
+                }
+            }
+        };
+        gate.lock_owned().await
+    }
+
+    /// Whether the ingress takes an input for `session_id` now: yes, or no
+    /// because this process holds no live actor of the session, which the
+    /// ingress answers with its typed `session_resume_required`. Every other
+    /// failure is the delivery's internal failure, as before: also that
+    /// typed answer for a session whose actor is live here (its actor, its
+    /// runtime attachment and its MCP sidecar are not one incarnation),
+    /// which a delivery does not replace.
+    async fn session_takes_input(
+        &self,
+        ingress: &runtime_ingress::McpRuntimeIngressContext,
+        session_id: &SessionId,
+    ) -> Result<bool, ScheduleDomainError> {
+        let error = match ingress.ensure_session(session_id).await {
+            Ok(_) => return Ok(true),
+            Err(error) => error,
+        };
+        if !session_resume_required(&error) {
+            return Err(ScheduleDomainError::Internal(error.to_string()));
+        }
+        match self.service.has_live_session(session_id).await {
+            Ok(false) => Ok(false),
+            Ok(true) => Err(ScheduleDomainError::Internal(error.to_string())),
+            Err(liveness) => Err(ScheduleDomainError::Internal(format!(
+                "failed to read whether session {session_id} is live: {liveness}"
+            ))),
+        }
+    }
+
+    /// Ready the session of a due delivery for its input.
+    ///
+    /// A session the ingress takes an input for is ready, as before. A
+    /// session it answers `session_resume_required` for (a stored session
+    /// with no live actor in this process, after a restart) is made live
+    /// first, under the session's gate and only then: the session is looked
+    /// at again under the gate, so of two deliveries for one stored session
+    /// one builds it and the other finds it live. Nothing is authored for
+    /// it: the rebuilt session runs no turn of its own, and the due
+    /// delivery's input is admitted afterwards by the caller, which holds
+    /// the returned gate until then.
+    async fn ready_session_for_delivery(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, ScheduledSessionUnready> {
+        self.ensure_session_target_exists(session_id).await?;
+        let ingress = self.ingress_context();
+        if self.session_takes_input(&ingress, session_id).await? {
+            return Ok(None);
+        }
+        let gate = self.hold_stored_session_gate(session_id).await;
+        if !self.session_takes_input(&ingress, session_id).await? {
+            self.make_stored_session_live(&ingress, session_id).await?;
+        }
+        Ok(Some(gate))
+    }
+
+    /// Make a session this server only stores live for a due delivery, by
+    /// the composition `meerkat_resume` rebuilds a session with: the same
+    /// load and refusals ([`crate::load_session_for_mcp_resume`]), the same
+    /// plan ([`crate::mcp_resume_plan`]) from the stored record and a resume
+    /// that names nothing, inside the same transaction
+    /// ([`crate::materialize_mcp_actor_transaction_typed`], mode `Resume`),
+    /// whose refused steps are classed by their typed fact. The first turn
+    /// is deferred: the caller admits the due input.
+    async fn make_stored_session_live(
+        &self,
+        ingress: &runtime_ingress::McpRuntimeIngressContext,
+        session_id: &SessionId,
+    ) -> Result<(), ScheduledSessionUnready> {
+        let record = crate::load_session_for_mcp_resume(&self.service, session_id)
+            .await
+            .map_err(|refusal| ScheduledSessionUnready::from_resume_refusal(session_id, refusal))?;
+        // The load asks the owner of a dormant mob member's session to wake
+        // it. A session its owner made live is its owner's: it is not
+        // rebuilt here.
+        if self.session_takes_input(ingress, session_id).await? {
+            return Ok(());
+        }
+        #[cfg(test)]
+        crate::wait_at_materialization_hold(
+            session_id,
+            crate::MaterializationHoldPoint::FireBeforeRebuild,
+        )
+        .await;
+        let (session, stored_metadata) = record
+            .for_rebuild()
+            .map_err(|refusal| ScheduledSessionUnready::from_resume_refusal(session_id, refusal))?;
+
+        // What `meerkat_resume` resolves from its input and the stored
+        // record, for an input that names nothing: every setting is the
+        // stored one. A refusal here carries no typed class.
+        let input = crate::resume_input_naming_nothing(session_id);
+        let untyped = |error: crate::ToolCallError| {
+            ScheduledSessionUnready::internal(session_id, error.message)
+        };
+        let provider_params = crate::resume_build_provider_params(&input).map_err(untyped)?;
+        let (keep_alive, keep_alive_named) =
+            crate::resume_keep_alive(&input, &stored_metadata).map_err(untyped)?;
+        let llm_binding = meerkat_core::session_recovery::resolve_resume_llm_binding(
+            stored_metadata.provider,
+            stored_metadata.self_hosted_server_id.clone(),
+            None,
+            None,
+        )
+        .map_err(|error| ScheduledSessionUnready::internal(session_id, error))?;
+        let config_generation = self
+            .config_runtime
+            .get()
+            .await
+            .ok()
+            .map(|snapshot| snapshot.generation);
+
+        let admission = self
+            .service
+            .reserve_runtime_turn_admission(session_id)
+            .await
+            .map_err(|error| ScheduledSessionUnready::from_session_error(session_id, &error))?;
+        let plan_inputs = crate::McpResumePlanInputs {
+            host: crate::McpResumeHost {
+                realm_id: &self.realm_id,
+                instance_id: self.instance_id.as_ref(),
+                backend: &self.backend,
+                mcp_stdio_launch_profile: &self.mcp_stdio_launch_profile,
+                mcp_attempt_guards: self.mcp_attempt_guards.as_ref(),
+            },
+            session_id,
+            session: &session,
+            stored_metadata: &stored_metadata,
+            input: &input,
+            prompt: "",
+            model: &stored_metadata.model,
+            max_tokens: Some(stored_metadata.max_tokens),
+            keep_alive,
+            keep_alive_named: keep_alive_named.is_some(),
+            llm_binding: &llm_binding,
+            output_schema: None,
+            provider_params: provider_params.as_ref(),
+            skill_references: None,
+            config_generation,
+            callback_tools: crate::McpResumeCallbackTools::Keep,
+            event_tx: None,
+            initial_turn: InitialTurnPolicy::Defer,
+        };
+        let plan_inputs = &plan_inputs;
+        let materialization = crate::materialize_mcp_actor_transaction_typed(
+            &self.service,
+            &self.runtime_adapter,
+            ingress,
+            session_id,
+            crate::McpActorMaterializationMode::Resume,
+            Some(admission),
+            |resume_bindings, exact_config| async move {
+                crate::mcp_resume_plan(plan_inputs, resume_bindings, exact_config)
+            },
+        )
+        .await
+        .map_err(|error| ScheduledSessionUnready::from_materialization_error(session_id, error))?;
+        materialization
+            .result
+            .map_err(|error| ScheduledSessionUnready::from_session_error(session_id, &error))?;
+        #[cfg(test)]
+        note_stored_session_build(session_id);
+        Ok(())
     }
 
     async fn materialize_scheduled_session(
@@ -695,12 +1183,14 @@ async fn deliver_scheduled_prompt(
     identity: &ScheduleDeliveryIdentity,
     dispatch: ScheduledPromptDispatch,
 ) -> Result<DeliveryDispatch, ScheduleDomainError> {
-    context.ensure_session_target_exists(session_id).await?;
-    context
-        .ingress_context()
-        .ensure_session(session_id)
-        .await
-        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+    // Held, where the delivery waited for or made a stored session live,
+    // until the input below is admitted.
+    let _gate = match context.ready_session_for_delivery(session_id).await {
+        Ok(gate) => gate,
+        Err(unready) => {
+            return unready.into_delivery(occurrence, identity, dispatch.materialized_session_id);
+        }
+    };
     update_peer_ingress_context(context, session_id).await?;
 
     let turn_metadata = meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata {
@@ -781,12 +1271,14 @@ async fn deliver_scheduled_event(
     identity: &ScheduleDeliveryIdentity,
     dispatch: ScheduledEventDispatch,
 ) -> Result<DeliveryDispatch, ScheduleDomainError> {
-    context.ensure_session_target_exists(session_id).await?;
-    context
-        .ingress_context()
-        .ensure_session(session_id)
-        .await
-        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+    // Held, where the delivery waited for or made a stored session live,
+    // until the input below is admitted.
+    let _gate = match context.ready_session_for_delivery(session_id).await {
+        Ok(gate) => gate,
+        Err(unready) => {
+            return unready.into_delivery(occurrence, identity, dispatch.materialized_session_id);
+        }
+    };
     update_peer_ingress_context(context, session_id).await?;
 
     let input = Input::ExternalEvent(meerkat_runtime::ExternalEventInput {
@@ -961,7 +1453,7 @@ mod tests {
 
     /// A planned first attempt (ordinal `ordinal`) whose target is the exact
     /// session `session_id`.
-    fn exact_session_occurrence(session_id: &SessionId, ordinal: u64) -> Occurrence {
+    pub(super) fn exact_session_occurrence(session_id: &SessionId, ordinal: u64) -> Occurrence {
         let schedule = meerkat::Schedule::new(meerkat::CreateScheduleRequest {
             name: Some("mcp-existing-admission".to_string()),
             description: None,

@@ -337,6 +337,18 @@ impl AlertUserResult {
         }
     }
 
+    /// The same result with `note` in place of the stock note: the host's
+    /// own words for what the outcome means on this host, where the stock
+    /// words would not be true (a pending alert on a host whose human
+    /// surface admits nobody as it is configured, for one). The outcome,
+    /// the id and the times are unchanged. A note is words for the agent
+    /// about the alert: it names no person.
+    #[must_use]
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.note = note.into();
+        self
+    }
+
     /// Where the alert stands.
     #[must_use]
     pub fn outcome(&self) -> AlertUserOutcome {

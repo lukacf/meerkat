@@ -613,6 +613,32 @@ fn the_schema_is_closed_and_carries_the_bounds() {
 }
 
 #[test]
+fn a_hosts_own_note_replaces_the_stock_words_and_nothing_else() {
+    let stock = AlertUserResult::raised("alert-1", 1_800_000_000_000);
+    let noted = stock
+        .clone()
+        .with_note("The host holds this alert. Nobody can see it here as configured.");
+    assert_eq!(
+        noted.note(),
+        "The host holds this alert. Nobody can see it here as configured."
+    );
+    assert_ne!(noted, stock);
+    assert_eq!(noted.outcome(), stock.outcome());
+    assert_eq!(noted.alert_id(), stock.alert_id());
+    assert_eq!(noted.acknowledge_by(), stock.acknowledge_by());
+    assert_eq!(noted.acknowledged_at(), None);
+    // It is still in the form of its outcome: it writes the same members
+    // and reads back as itself.
+    let written = serde_json::to_value(&noted).unwrap();
+    assert_eq!(
+        members(&written),
+        vec!["acknowledge_by", "alert_id", "note", "outcome"]
+    );
+    let read: AlertUserResult = serde_json::from_value(written).expect("the typed result");
+    assert_eq!(read, noted);
+}
+
+#[test]
 fn the_timeout_is_ask_users_range_and_default() {
     assert_eq!(
         (

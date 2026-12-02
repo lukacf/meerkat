@@ -825,7 +825,10 @@ where
 /// The work is also counted by the calling task's store work owner, if the
 /// task chose one ([`crate::store_work::with_store_work_owner`]), from this
 /// call until the closure has returned and the claims it held are released:
-/// whoever drops or aborts the calling task can wait for the work.
+/// whoever drops or aborts the calling task can wait for the work. The
+/// closure's answer is handed back as it is and is not counted: where
+/// nobody awaits it any more, an answer that holds something open is
+/// dropped after the count has fallen.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_blocking_holding_claim<F, T>(blocking: F) -> tokio::task::JoinHandle<T>
 where

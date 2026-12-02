@@ -1140,7 +1140,9 @@ class IdentitiesHandle:
         conversation and memory stay, messages to it are refused, and
         :meth:`unarchive` brings it back. An agent that still owns mobs it
         created is not archived: the call is refused ``owns_mobs``
-        (``details["count"]``, and ``details["mobs"]`` for the host), and
+        (``details["count"]``, and ``details["mobs"]`` for the host, or
+        ``details["may_be_incomplete"]`` for a caller that is not given the
+        mobs), and
         nothing is changed; have the agent destroy its mobs first, or keep
         the agent. Like any agent that leaves, it is
         owed the harvest and distillation of its last conversation, an exit

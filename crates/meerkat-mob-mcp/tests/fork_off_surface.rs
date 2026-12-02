@@ -5336,9 +5336,14 @@ async fn a_later_run_that_committed_a_round_ends_the_answer_for_every_service() 
 /// The answer of `mob/standing` for the fixture's source mob, as the wire
 /// carries it: the surface's bounded ask of the mob's actor.
 async fn wire_standing(fixture: &CouncilFixture) -> Value {
-    let answered = fixture
-        .state
-        .mob_standing(&fixture.source_mob_id())
+    wire_standing_of(&fixture.state, &fixture.source_mob_id()).await
+}
+
+/// The answer of `mob/standing` for the mob `mob_id` of `state`, as the wire
+/// carries it.
+async fn wire_standing_of(state: &MobMcpState, mob_id: &meerkat_mob::MobId) -> Value {
+    let answered = state
+        .mob_standing(mob_id)
         .await
         .expect("the surface answers the mob's standing");
     serde_json::to_value(&answered).expect("the standing as the wire carries it")
@@ -5349,10 +5354,20 @@ async fn wire_standing(fixture: &CouncilFixture) -> Value {
 /// `busy` until then. An `unknown` on the way is a correct answer only with
 /// its cause: one without a cause fails the row.
 async fn idle_wire_standing(fixture: &CouncilFixture, when: &str) -> Value {
+    idle_wire_standing_of(&fixture.state, &fixture.source_mob_id(), when).await
+}
+
+/// [`wire_standing_of`], asked until it says `idle`, by the rule of
+/// [`idle_wire_standing`].
+async fn idle_wire_standing_of(
+    state: &MobMcpState,
+    mob_id: &meerkat_mob::MobId,
+    when: &str,
+) -> Value {
     let mut last = Value::Null;
     let waited = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let answered = wire_standing(fixture).await;
+            let answered = wire_standing_of(state, mob_id).await;
             if answered["standing"] == json!("idle") {
                 break answered;
             }
@@ -5454,4 +5469,120 @@ async fn a_populated_mob_stands_idle_through_the_surface_and_busy_while_a_member
     assert!(after.get("causes").is_none(), "{after}");
     assert_eq!(after["counts"], zero_counts, "{after}");
     fixture.teardown().await;
+}
+
+/// A POPULATED MOB OVER THE EPHEMERAL SESSION SERVICE STANDS IDLE, AND BUSY
+/// WHILE A MEMBER WORKS. The scene of
+/// `a_populated_mob_stands_idle_through_the_surface_and_busy_while_a_member_works`
+/// over the ephemeral session service instead of the persistent one: two
+/// members seated through the surface, the standing asked through the
+/// surface's bounded ask. A mob is observed idle only if its session service
+/// answers which removed session actors are still exiting
+/// (`MobSessionService::removed_actor_exits_read`; "cannot say" reads
+/// `unknown` with `session_exit_unread`), so this row holds the ephemeral
+/// service's answer to that read: idle at rest and after a turn, busy while
+/// a member's turn is held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_populated_mob_over_the_ephemeral_service_stands_idle_and_busy_while_a_member_works() {
+    const HELD_TASK: &str = "hold this turn for the ephemeral standing row";
+    const HELD_REPLY: &str = "EPHEMERAL-STANDING-ROW-REPLY";
+    let zero_counts = json!({
+        "roster_transitions": 0,
+        "runs": 0,
+        "parked_admission": 0,
+        "foreground_owners": 0,
+    });
+    let log = RequestLog::default();
+    let gate = TurnGate::new();
+    let _open_on_unwind = OpenOnDrop(gate.clone());
+    let temp = tempfile::tempdir().expect("temp dir");
+    let mut builder = meerkat::FactoryAgentBuilder::new(
+        meerkat::AgentFactory::new(temp.path().join("sessions")).builtins(false),
+        meerkat::Config::default(),
+    );
+    builder.default_llm_client = Some(Arc::new(support::ScriptedCouncilClient::new(
+        routed_script(
+            log.clone(),
+            vec![(HELD_TASK, ChildReply::Gated(gate.clone(), HELD_REPLY))],
+        ),
+    )));
+    let service = Arc::new(meerkat_session::EphemeralSessionService::new(builder, 8));
+    let state = MobMcpState::new_with_runtime_adapter(
+        service,
+        None,
+        meerkat_mob::MobControlPrincipal::Owner,
+    )
+    .expect("the ephemeral service supplies its runtime")
+    .into_shared();
+    let mob_id = meerkat_mob::MobId::from(format!(
+        "ephemeral-standing-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    state
+        .mob_create_definition(council_definition(mob_id.as_str()))
+        .await
+        .expect("create the mob over the ephemeral service");
+    for member in ["first", "second"] {
+        state
+            .mob_spawn(
+                &mob_id,
+                meerkat_mob::ProfileName::from("participant"),
+                AgentIdentity::from(member),
+                // Turn-driven: no kickoff turn of its own.
+                Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+                Some(meerkat_mob::MobBackendKind::Session),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("spawn member {member}: {error}"));
+    }
+
+    let at_rest = idle_wire_standing_of(&state, &mob_id, "at rest before any turn").await;
+    eprintln!("ROW a populated mob over the ephemeral service, at rest before any turn: {at_rest}");
+    assert!(at_rest.get("causes").is_none(), "{at_rest}");
+    assert!(at_rest.get("reason").is_none(), "{at_rest}");
+    assert_eq!(at_rest["counts"], zero_counts, "{at_rest}");
+
+    // One member's turn, held open by the script.
+    let handle = state.handle_for(&mob_id).await.expect("the mob's handle");
+    let spec = BoundedResultSpec::new("ephemeral-standing-row", 4096).expect("bounded result spec");
+    let work = handle
+        .start_work_for_identity_bounded(
+            AgentIdentity::from("first"),
+            WorkSpec::new(
+                ContentInput::Text(HELD_TASK.to_string()),
+                WorkOrigin::Internal,
+            ),
+            HandlingMode::Queue,
+            spec.clone(),
+        )
+        .await
+        .expect("start the held turn");
+    gate.wait_entered(1).await;
+    let held = wire_standing_of(&state, &mob_id).await;
+    eprintln!("ROW a populated mob over the ephemeral service, a member's turn held: {held}");
+    assert_eq!(
+        held["standing"],
+        json!("busy"),
+        "a mob whose member runs a turn stands busy on the wire: {held}"
+    );
+    assert!(held.get("causes").is_none(), "{held}");
+    assert_ne!(
+        held["counts"]["runs"],
+        json!(0),
+        "the idle close's count of runs reads the member's accepted input: {held}"
+    );
+
+    gate.open();
+    tokio::time::timeout(Duration::from_mins(1), work.wait_bounded(spec))
+        .await
+        .expect("the held turn ends in time")
+        .expect("the held turn ends with its reply");
+    let after = idle_wire_standing_of(&state, &mob_id, "after the turn ended").await;
+    eprintln!("ROW a populated mob over the ephemeral service, after the turn ended: {after}");
+    assert!(after.get("causes").is_none(), "{after}");
+    assert_eq!(after["counts"], zero_counts, "{after}");
+    if state.mob_destroy(&mob_id).await.is_err() {
+        let _ = handle.shutdown().await;
+    }
 }

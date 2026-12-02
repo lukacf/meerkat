@@ -5560,6 +5560,12 @@ pub(super) static SPAWN_PROVISIONED_COMMAND_DELAYS_MS: std::sync::Mutex<Vec<(Mob
 pub(super) static SPAWN_PROVISIONED_COMPLETIONS_HELD: std::sync::Mutex<
     Vec<meerkat_core::types::SessionId>,
 > = std::sync::Mutex::new(Vec::new());
+/// The members whose pending spawn's cleanup a row asked to fail, once each:
+/// the anchor's cleanup cleans nothing and answers an error, so the session
+/// the spawn built stands.
+#[cfg(test)]
+pub(super) static PENDING_SPAWN_CLEANUP_FAULTS: std::sync::Mutex<Vec<AgentIdentity>> =
+    std::sync::Mutex::new(Vec::new());
 /// When set, the pending spawn the retire fixture stages names a session it
 /// resumed, as a resume-mode spawn's slot does, instead of none.
 #[cfg(test)]
@@ -8271,6 +8277,22 @@ impl PendingSpawnCleanupAnchor {
         &self,
         provisioner: &Arc<dyn MobProvisioner>,
     ) -> Result<(), MobError> {
+        #[cfg(test)]
+        {
+            let mut faults = PENDING_SPAWN_CLEANUP_FAULTS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(index) = faults
+                .iter()
+                .position(|armed| *armed == self.agent_identity)
+            {
+                faults.remove(index);
+                return Err(MobError::Internal(format!(
+                    "injected failure of the pending spawn cleanup of '{}'",
+                    self.agent_identity
+                )));
+            }
+        }
         let member_ref = MemberRef::from_bridge_session_id(self.session_id.clone());
         let releases_existing_session = self.retire_incarnation.is_none()
             && self.session_origin != super::provisioner::ProvisionSessionOrigin::Fresh;
@@ -19893,16 +19915,28 @@ impl MobActor {
     /// returned. A session the spawn resumed or revived existed before it and
     /// never became a member's: it is released exactly as a failed spawn's
     /// rollback releases it and stays as it was (`None`).
-    async fn dispose_unsettled_provision(
+    pub(super) async fn dispose_unsettled_provision(
         provisioner: &Arc<dyn MobProvisioner>,
         agent_identity: &AgentIdentity,
         receipt: &super::handle::MemberSpawnReceipt,
     ) -> Result<Option<crate::machines::mob_machine::MemberSessionDisposal>, MobError> {
         match receipt.session_origin {
-            super::provisioner::ProvisionSessionOrigin::Fresh => provisioner
-                .retire_member(&receipt.member_ref)
-                .await
-                .map(Some),
+            super::provisioner::ProvisionSessionOrigin::Fresh => {
+                match provisioner.retire_member(&receipt.member_ref).await {
+                    Ok(disposal) => Ok(Some(disposal)),
+                    Err(error) => {
+                        // The session the spawn built stands, and no step of
+                        // the spawn is left to release its listeners. This
+                        // disposal runs once, so its failure is the first.
+                        super::provision_guard::release_listeners_left_by_unsettled_cleanup(
+                            provisioner.as_ref(),
+                            &receipt.member_ref,
+                        )
+                        .await;
+                        Err(error)
+                    }
+                }
+            }
             super::provisioner::ProvisionSessionOrigin::ResumedDurable
             | super::provisioner::ProvisionSessionOrigin::RevivedRetired => PendingProvision::new(
                 receipt.member_ref.clone(),
@@ -37544,6 +37578,21 @@ impl MobActor {
         anchor: PendingSpawnCleanupAnchor,
     ) -> Result<(), MobError> {
         if let Err(error) = self.cleanup_pending_spawn_anchor(&anchor).await {
+            // The session the spawn built stands until this cleanup is
+            // retried, and no step of the spawn is left to release its
+            // listeners. Only the first failure releases: an anchor that is
+            // already kept failed before, and a retry that fails later must
+            // not release a hold a newer rebuild of the session asked for.
+            if !self
+                .pending_spawn_cleanup_anchors
+                .contains_key(&anchor.spawn_ticket)
+            {
+                super::provision_guard::release_listeners_left_by_unsettled_cleanup(
+                    self.provisioner.as_ref(),
+                    &MemberRef::from_bridge_session_id(anchor.session_id.clone()),
+                )
+                .await;
+            }
             self.pending_spawn_cleanup_anchors
                 .insert(anchor.spawn_ticket, anchor.clone());
             tracing::warn!(

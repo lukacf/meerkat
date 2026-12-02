@@ -348,10 +348,13 @@ fn views(items: Vec<WorkItem>, targets: Vec<WorkItemTargets>) -> Vec<WorkItemVie
         .collect()
 }
 
-/// The stored row of a work item: the released item and, beside it in the
-/// same object, its targets. Both built-in stores write an item only through
-/// this form, so a rewrite of the item by any verb keeps the targets the row
-/// held.
+/// The stored row of a work item in the SQLite store: the released item
+/// and, beside it in the same object, its targets. That store writes an
+/// item only through this form, so a rewrite of the item by any verb keeps
+/// the targets the row held. The in-memory store keeps an item's targets in
+/// a map of its own and serializes no row, so the type exists only where
+/// the SQLite store is built.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Serialize)]
 pub(crate) struct StoredItemRow<'a> {
     #[serde(flatten)]

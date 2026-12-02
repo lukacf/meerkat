@@ -3560,6 +3560,13 @@ impl MethodRouter {
                 routed_arm(|| handlers::mob::handle_grants(id, params, &self.mob_state)).await
             }
             #[cfg(feature = "mob")]
+            "mob/member_job" => {
+                routed_arm(|| {
+                    handlers::jobs::handle_member_job(id, params, &self.mob_state, &self.runtime)
+                })
+                .await
+            }
+            #[cfg(feature = "mob")]
             "mob/member_history" => {
                 routed_arm(|| handlers::mob::handle_member_history(id, params, &self.mob_state))
                     .await
@@ -17424,6 +17431,602 @@ mod tests {
             1,
             "the job recorded under the mob's realm tag is counted"
         );
+    }
+
+    /// A member's job under its mob's realm tag is read by member, with the
+    /// result `jobs/get` gives a job, and stays readable by member once the
+    /// member is retired (its retirement's row names the session).
+    /// `jobs/get`, which reads the host's own realm tag, does not hold it.
+    ///
+    /// RED (before the method): `mob/member_job` is answered as any unknown
+    /// method.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_job_reads_a_members_job_by_member() {
+        let (router, _notif_rx, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-job-read", Some("realm-a")).await;
+        let service = router.runtime.detached_job_service();
+        let job_id = service
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &session_id,
+                "member-job",
+            ))
+            .await
+            .unwrap()
+            .job_id
+            .to_string();
+        let by_job_id = router
+            .dispatch(make_request(
+                "jobs/get",
+                serde_json::json!({ "job_id": job_id }),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            by_job_id.error.is_some(),
+            "staging: jobs/get reads the host's realm tag and does not hold the member's job"
+        );
+        let expected = serde_json::to_value(meerkat_contracts::JobsGetResult {
+            job: meerkat::project_job_description(
+                service
+                    .describe_for_realm(mob_realm.as_str(), &meerkat::JobId::new(&job_id).unwrap())
+                    .await
+                    .unwrap()
+                    .expect("staging: the job is recorded under the mob's realm tag"),
+            ),
+        })
+        .unwrap();
+        assert_eq!(
+            result_value(&member_job(&router, "mob-member-job-read", "worker-1", &job_id).await),
+            expected,
+            "the member's job is answered with the result jobs/get gives a job"
+        );
+
+        let retired = router
+            .dispatch(make_request(
+                "mob/retire",
+                serde_json::json!({
+                    "mob_id": "mob-member-job-read",
+                    "agent_identity": "worker-1"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            retired.error.is_none(),
+            "staging: the member retires: {retired:?}"
+        );
+        assert_eq!(
+            result_value(&member_job(&router, "mob-member-job-read", "worker-1", &job_id).await)["job"]
+                ["job_id"],
+            job_id.as_str(),
+            "the job of a retired member's session is still read by member"
+        );
+    }
+
+    /// Every miss of the member read is one answer: the bytes `jobs/get`
+    /// answers for a job id it does not hold. An unknown job, a job of
+    /// another session, a member that never existed, a mob that does not
+    /// exist, another mob's member of the same name and a job under the
+    /// host's own realm tag cannot be told apart by the answer.
+    ///
+    /// RED (before the method): each is answered as an unknown method.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_job_answers_every_miss_as_jobs_get_answers_an_unknown_job() {
+        let (router, _notif_rx, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-job-miss", Some("realm-a")).await;
+        let service = router.runtime.detached_job_service();
+        let submit = |spec: meerkat::JobSpec| {
+            let service = service.clone();
+            async move { service.submit(spec).await.unwrap().job_id.to_string() }
+        };
+        let members_job = submit(a_member_status_job(
+            mob_realm.as_str(),
+            &session_id,
+            "member-job",
+        ))
+        .await;
+        let another_sessions_job = submit(a_member_status_job(
+            mob_realm.as_str(),
+            &meerkat_core::SessionId::new(),
+            "another-session-job",
+        ))
+        .await;
+        let host_realm_job = submit(a_member_status_job(
+            "realm-a",
+            &session_id,
+            "host-realm-job",
+        ))
+        .await;
+        // A second mob with a member of the same name.
+        let create_other = router
+            .dispatch(make_request(
+                "mob/create",
+                serde_json::json!({
+                    "definition": {
+                        "id": "mob-member-job-miss-other",
+                        "profiles": {
+                            "worker": {
+                                "model": "claude-sonnet-4-5",
+                                "external_addressable": true,
+                                "tools": { "comms": true }
+                            }
+                        }
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(create_other.error.is_none(), "staging: {create_other:?}");
+        let spawn_other = router
+            .dispatch(make_request(
+                "mob/spawn",
+                serde_json::json!({
+                    "mob_id": "mob-member-job-miss-other",
+                    "profile": "worker",
+                    "agent_identity": "worker-1",
+                    "runtime_mode": "turn_driven"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert!(spawn_other.error.is_none(), "staging: {spawn_other:?}");
+
+        assert!(
+            member_job(&router, "mob-member-job-miss", "worker-1", &members_job)
+                .await
+                .error
+                .is_none(),
+            "staging: the member's own job is answered"
+        );
+
+        // What jobs/get answers for a job id it does not hold, as bytes.
+        let unknown = |job_id: &str| {
+            let request = make_request("jobs/get", serde_json::json!({ "job_id": job_id }));
+            let router = &router;
+            async move {
+                let response = router.dispatch(request).await.unwrap();
+                assert!(
+                    response.error.is_some(),
+                    "staging: jobs/get does not hold this job id"
+                );
+                serde_json::to_string(&response).unwrap()
+            }
+        };
+        let never_submitted = "job-nobody-submitted".to_string();
+        for (case, mob_id, identity, job_id) in [
+            (
+                "a job id no job holds",
+                "mob-member-job-miss",
+                "worker-1",
+                never_submitted.as_str(),
+            ),
+            (
+                "a job of another session under the mob's realm tag",
+                "mob-member-job-miss",
+                "worker-1",
+                another_sessions_job.as_str(),
+            ),
+            (
+                "a member that never existed",
+                "mob-member-job-miss",
+                "ghost",
+                members_job.as_str(),
+            ),
+            (
+                "a mob that does not exist",
+                "mob-member-job-no-such-mob",
+                "worker-1",
+                members_job.as_str(),
+            ),
+            (
+                "another mob's member of the same name",
+                "mob-member-job-miss-other",
+                "worker-1",
+                members_job.as_str(),
+            ),
+            (
+                "a job id that is no job id",
+                "mob-member-job-miss",
+                "worker-1",
+                "",
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&member_job(&router, mob_id, identity, job_id).await)
+                    .unwrap(),
+                unknown(job_id).await,
+                "{case}: the answer is the one jobs/get gives a job id it does not hold"
+            );
+        }
+
+        // A job of the member's session under the host's own realm tag is
+        // read by jobs/get, as before, and is a miss of the member read: the
+        // same bytes, for its own id.
+        assert_eq!(
+            serde_json::to_string(
+                &member_job(&router, "mob-member-job-miss", "worker-1", &host_realm_job).await
+            )
+            .unwrap(),
+            unknown(&never_submitted)
+                .await
+                .replace(&never_submitted, &host_realm_job),
+            "a job under the host's own realm tag is not answered by member"
+        );
+    }
+
+    /// The misses of the member read are one in the host's log too. Every
+    /// line any layer writes while the read misses (the handler, the mob
+    /// surface, the mob's actor, the journal read, the job store) is
+    /// captured for each miss: an unknown job id, a job of another session,
+    /// a member that never existed, a mob that does not exist, and a caller
+    /// the mob's gate refuses. The captures are equal line for line, are not
+    /// empty, and name nothing of the request (no job id, no mob, no
+    /// member, no principal). One case cannot be equal at every layer: a
+    /// mob that does not exist has no actor, so the mob handle's generic
+    /// command lines are not written for it; its handler lines are the
+    /// same and its capture names nothing either. A line that carried an id
+    /// beside a reason would tell a reader of the log what the answer keeps
+    /// from the caller.
+    ///
+    /// RED (while each miss wrote its own line with the job id and the
+    /// reason): an unknown job wrote no line and the others wrote lines of
+    /// their own.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_job_logs_every_miss_with_one_line_that_names_nothing() {
+        #[derive(Clone, Default)]
+        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (router, _notif_rx, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-job-log", Some("realm-a")).await;
+        let service = router.runtime.detached_job_service();
+        let members_job = service
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &session_id,
+                "member-job",
+            ))
+            .await
+            .unwrap()
+            .job_id
+            .to_string();
+        let another_sessions_job = service
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &meerkat_core::SessionId::new(),
+                "another-session-job",
+            ))
+            .await
+            .unwrap()
+            .job_id
+            .to_string();
+        // A second principal on the same mob that holds List and nothing the
+        // read needs.
+        let mob_id = meerkat_mob::MobId::from("mob-member-job-log");
+        let viewer_id = meerkat_core::auth::PrincipalId::new("viewer-of-logs").unwrap();
+        router
+            .mob_state()
+            .mob_grant_scopes(
+                &mob_id,
+                viewer_id.clone(),
+                std::collections::BTreeSet::from([meerkat_mob::ControlScope::List]),
+                None,
+            )
+            .await
+            .unwrap();
+        let viewer = meerkat_mob_mcp::MobMcpState::new_in_memory_as(
+            meerkat_mob::MobControlPrincipal::External(viewer_id),
+        );
+        viewer
+            .mob_insert_handle(
+                mob_id.clone(),
+                router.mob_state().handle_for(&mob_id).await.unwrap(),
+            )
+            .await;
+
+        // Every line any layer writes on this thread while one call misses.
+        // The test's runtime is single-threaded, so the mob's actor and the
+        // stores write on this thread too.
+        let lines_of = |state: Arc<meerkat_mob_mcp::MobMcpState>,
+                        mob_id: &'static str,
+                        identity: &'static str,
+                        job_id: String| {
+            let router = &router;
+            async move {
+                let params = serde_json::value::RawValue::from_string(
+                    serde_json::json!({
+                        "member_ref": meerkat_contracts::WireMemberRef::encode(mob_id, identity),
+                        "job_id": job_id,
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                let capture = Capture::default();
+                let writer = capture.clone();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::TRACE)
+                    .with_ansi(false)
+                    .without_time()
+                    .with_writer(move || writer.clone())
+                    .finish();
+                let guard = tracing::subscriber::set_default(subscriber);
+                let response = handlers::jobs::handle_member_job(
+                    Some(RpcId::Num(1)),
+                    Some(&params),
+                    &state,
+                    &router.runtime,
+                )
+                .await;
+                drop(guard);
+                assert!(response.error.is_some(), "staging: the call misses");
+                let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+                text.lines().map(str::to_string).collect::<Vec<String>>()
+            }
+        };
+        let owner = router.mob_state().clone();
+        // A warm-up, so that no case is the first call on the mob.
+        let _ = lines_of(
+            owner.clone(),
+            "mob-member-job-log",
+            "worker-1",
+            "job-nobody-submitted".to_string(),
+        )
+        .await;
+        let unknown_job = lines_of(
+            owner.clone(),
+            "mob-member-job-log",
+            "worker-1",
+            "job-nobody-submitted".to_string(),
+        )
+        .await;
+        assert!(
+            !unknown_job.is_empty(),
+            "a miss is logged (and the capture reads the lines)"
+        );
+        for (case, lines) in [
+            (
+                "a job of another session under the mob's realm tag",
+                lines_of(
+                    owner.clone(),
+                    "mob-member-job-log",
+                    "worker-1",
+                    another_sessions_job.clone(),
+                )
+                .await,
+            ),
+            (
+                "a member that never existed",
+                lines_of(
+                    owner.clone(),
+                    "mob-member-job-log",
+                    "ghost",
+                    members_job.clone(),
+                )
+                .await,
+            ),
+            (
+                "a caller the mob's gate refuses",
+                lines_of(
+                    viewer.clone(),
+                    "mob-member-job-log",
+                    "worker-1",
+                    members_job.clone(),
+                )
+                .await,
+            ),
+        ] {
+            assert_eq!(
+                lines, unknown_job,
+                "{case}: every layer's log lines are those of an unknown job id"
+            );
+        }
+        // A mob that does not exist has no actor to ask, so the mob handle's
+        // generic command lines (which name the command kind and nothing of
+        // the request) are not written for it. The handler's own lines are
+        // the same, and the whole capture names nothing.
+        let no_such_mob = lines_of(
+            owner.clone(),
+            "mob-member-job-no-such-mob",
+            "worker-1",
+            members_job.clone(),
+        )
+        .await;
+        let of_the_handler = |lines: &[String]| {
+            lines
+                .iter()
+                .filter(|line| line.contains("meerkat_rpc::handlers::jobs"))
+                .cloned()
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(
+            of_the_handler(&no_such_mob),
+            of_the_handler(&unknown_job),
+            "a mob that does not exist: the handler's lines are those of an unknown job id"
+        );
+        assert!(
+            !of_the_handler(&unknown_job).is_empty(),
+            "the handler itself logs the miss"
+        );
+        for name in [
+            members_job.as_str(),
+            another_sessions_job.as_str(),
+            "job-nobody-submitted",
+            "mob-member-job-log",
+            "mob-member-job-no-such-mob",
+            "worker-1",
+            "ghost",
+            "viewer-of-logs",
+        ] {
+            for (case, lines) in [
+                ("an unknown job id", &unknown_job),
+                ("a mob that does not exist", &no_such_mob),
+            ] {
+                assert!(
+                    lines.iter().all(|line| !line.contains(name)),
+                    "{case}: no layer's line names anything of the request, found {name}: {lines:?}"
+                );
+            }
+        }
+    }
+
+    /// A caller the mob's gate refuses causes no job store read: every scope
+    /// the member read needs (ReadHistory and SubscribeEvents) is asked
+    /// before any store is read. The job store reads are counted through
+    /// the handler's own seam.
+    ///
+    /// RED (while the first gate call asked ReadHistory alone): a caller
+    /// that holds ReadHistory and not SubscribeEvents reads the job store
+    /// once before the journal read refuses it.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn mob_member_job_reads_no_job_store_for_a_caller_the_gate_refuses() {
+        struct CountingReads {
+            inner: meerkat::DetachedJobService,
+            reads: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl handlers::jobs::MemberJobReads for CountingReads {
+            async fn describe_for_realm(
+                &self,
+                realm_id: &str,
+                job_id: &meerkat::JobId,
+            ) -> Result<Option<meerkat::JobDescription>, meerkat::DetachedJobError> {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                handlers::jobs::MemberJobReads::describe_for_realm(&self.inner, realm_id, job_id)
+                    .await
+            }
+            async fn started_by(
+                &self,
+                reference: &meerkat::JobReference,
+                session_id: &meerkat_core::SessionId,
+            ) -> Result<bool, meerkat::DetachedJobError> {
+                self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                handlers::jobs::MemberJobReads::started_by(&self.inner, reference, session_id).await
+            }
+        }
+
+        let (router, _notif_rx, session_id, mob_realm) =
+            a_member_whose_status_counts_its_jobs("mob-member-job-gate", Some("realm-a")).await;
+        let service = router.runtime.detached_job_service();
+        let job_id = service
+            .submit(a_member_status_job(
+                mob_realm.as_str(),
+                &session_id,
+                "member-job",
+            ))
+            .await
+            .unwrap()
+            .job_id;
+        let member_ref =
+            meerkat_contracts::WireMemberRef::encode("mob-member-job-gate", "worker-1");
+        let mob_id = meerkat_mob::MobId::from("mob-member-job-gate");
+        let owner = router.mob_state().clone();
+        let viewer_id = meerkat_core::auth::PrincipalId::new("viewer").unwrap();
+        let viewer = meerkat_mob_mcp::MobMcpState::new_in_memory_as(
+            meerkat_mob::MobControlPrincipal::External(viewer_id.clone()),
+        );
+        viewer
+            .mob_insert_handle(mob_id.clone(), owner.handle_for(&mob_id).await.unwrap())
+            .await;
+        let reads = CountingReads {
+            inner: service.clone(),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let count = || reads.reads.swap(0, std::sync::atomic::Ordering::SeqCst);
+
+        assert!(
+            handlers::jobs::member_job(&member_ref, &job_id, &owner, &reads)
+                .await
+                .is_some(),
+            "staging: the owner is answered"
+        );
+        assert!(count() > 0, "staging: the answer read the job store");
+
+        use meerkat_mob::ControlScope;
+        for (case, scopes) in [
+            ("no grant", Vec::new()),
+            ("List alone", vec![ControlScope::List]),
+            (
+                "ReadHistory without SubscribeEvents",
+                vec![ControlScope::List, ControlScope::ReadHistory],
+            ),
+            (
+                "SubscribeEvents without ReadHistory",
+                vec![ControlScope::List, ControlScope::SubscribeEvents],
+            ),
+        ] {
+            if !scopes.is_empty() {
+                owner
+                    .mob_grant_scopes(
+                        &mob_id,
+                        viewer_id.clone(),
+                        scopes.into_iter().collect(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                handlers::jobs::member_job(&member_ref, &job_id, &viewer, &reads)
+                    .await
+                    .is_none(),
+                "{case}: the caller is not answered"
+            );
+            assert_eq!(count(), 0, "{case}: no job store read was made");
+        }
+
+        owner
+            .mob_grant_scopes(
+                &mob_id,
+                viewer_id,
+                std::collections::BTreeSet::from([
+                    ControlScope::List,
+                    ControlScope::ReadHistory,
+                    ControlScope::SubscribeEvents,
+                ]),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            handlers::jobs::member_job(&member_ref, &job_id, &viewer, &reads)
+                .await
+                .is_some(),
+            "a caller that holds both scopes is answered"
+        );
+        assert!(count() > 0, "and its answer read the job store");
+    }
+
+    /// The `mob/member_job` answer for `job_id` of `identity` in `mob_id`.
+    #[cfg(feature = "mob")]
+    async fn member_job(
+        router: &MethodRouter,
+        mob_id: &str,
+        identity: &str,
+        job_id: &str,
+    ) -> RpcResponse {
+        router
+            .dispatch(make_request(
+                "mob/member_job",
+                serde_json::json!({
+                    "member_ref": meerkat_contracts::WireMemberRef::encode(mob_id, identity),
+                    "job_id": job_id,
+                }),
+            ))
+            .await
+            .unwrap()
     }
 
     /// The `mob/member_status` answer for `worker-1` of `mob_id`.

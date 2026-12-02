@@ -210,7 +210,7 @@ pub use mob::{
     MobIngressInteractionParams, MobIngressInteractionResult, MobLifecycleParams,
     MobLifecycleResult, MobLimitsSpecInput, MobListMembersMatchingParams,
     MobListMembersMatchingResult, MobListResult, MobMemberFilterWire, MobMemberHistoryParams,
-    MobMemberHistoryResult, MobMemberListEntryWire, MobMemberLiveChannelParams,
+    MobMemberHistoryResult, MobMemberJobParams, MobMemberListEntryWire, MobMemberLiveChannelParams,
     MobMemberLiveControlParams, MobMemberLiveOpenParams, MobMemberLiveStatusParams,
     MobMemberParams, MobMemberSendParams, MobMemberSendResult, MobMemberSpecWire,
     MobMemberStatusResult, MobMemberToolDeclarationParams, MobMemberToolDeclarationResult,

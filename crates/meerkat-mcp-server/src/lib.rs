@@ -124,16 +124,58 @@ impl std::ops::DerefMut for McpPreparedActorMaterialization {
     }
 }
 
+/// The typed fact behind a refused step of an MCP actor materialization,
+/// where the runtime or the session service gave one. A caller that classes
+/// the refusal reads the variant, never the tool error's text.
+#[derive(Debug)]
+pub(crate) enum McpActorMaterializationRefusal {
+    /// The runtime refused the claim of the session as owned: another
+    /// materialization of the session holds the claim, or the claim is not
+    /// vacant (a materialization is being rolled back, or the runtime still
+    /// retains an actor of one).
+    ClaimOwned,
+    /// The session's hosting refused the claim: another runtime owner serves
+    /// the session, or its hosting claim cannot be taken.
+    Hosting(SessionError),
+    /// A teardown of the session's runtime is still in progress.
+    TeardownInProgress,
+}
+
+/// A failed step of an MCP actor materialization: the tool error the
+/// transaction answers for it, as before, and the typed fact behind it when
+/// there is one.
+#[derive(Debug)]
+pub(crate) struct McpActorMaterializationError {
+    pub(crate) tool_error: ToolCallError,
+    pub(crate) refusal: Option<McpActorMaterializationRefusal>,
+}
+
+impl From<ToolCallError> for McpActorMaterializationError {
+    fn from(tool_error: ToolCallError) -> Self {
+        Self {
+            tool_error,
+            refusal: None,
+        }
+    }
+}
+
+impl From<McpActorMaterializationError> for ToolCallError {
+    fn from(error: McpActorMaterializationError) -> Self {
+        error.tool_error
+    }
+}
+
 /// Explicitly replace the current MCP actor/executor incarnation.
 ///
 /// Replacement uses the machine's exact unregister seam. The old actor is
-/// discarded only through the witness captured before retirement; a
+/// discarded only through the witness captured before retirement, and only
+/// once this rebuild holds the runtime's claim of the session; a
 /// same-session successor is never removed by this operation.
 async fn prepare_mcp_actor_materialization(
     service: &Arc<PersistentSessionService<FactoryAgentBuilder>>,
     runtime_adapter: &Arc<meerkat_runtime::MeerkatMachine>,
     session_id: &meerkat::SessionId,
-) -> Result<McpPreparedActorMaterialization, ToolCallError> {
+) -> Result<McpPreparedActorMaterialization, McpActorMaterializationError> {
     let old_actor = match service
         .acquire_live_session_actor_turn_boundary_lease(session_id)
         .await
@@ -143,7 +185,8 @@ async fn prepare_mcp_actor_materialization(
         Err(error) => {
             return Err(ToolCallError::internal(format!(
                 "failed to inspect exact live actor before resuming {session_id}: {error}"
-            )));
+            ))
+            .into());
         }
     };
 
@@ -160,16 +203,22 @@ async fn prepare_mcp_actor_materialization(
         let retired = runtime_adapter
             .unregister_executor_attachment_if_current(&witness)
             .await
-            .map_err(|error| {
-                ToolCallError::internal(format!(
+            .map_err(|error| McpActorMaterializationError {
+                refusal: error
+                    .teardown_in_progress_session_error()
+                    .map(|_| McpActorMaterializationRefusal::TeardownInProgress),
+                tool_error: ToolCallError::internal(format!(
                     "failed to retire exact runtime attachment before resuming {session_id}: {error}"
-                ))
+                )),
             })?;
         if !retired {
             return Err(ToolCallError::internal(format!(
                 "runtime attachment changed before explicit resume of {session_id}; retry resume"
-            )));
+            ))
+            .into());
         }
+        #[cfg(test)]
+        wait_at_materialization_hold(session_id, MaterializationHoldPoint::AfterRetire).await;
     } else if runtime_adapter
         .session_has_executor(session_id)
         .await
@@ -178,28 +227,44 @@ async fn prepare_mcp_actor_materialization(
         return Err(runtime_ingress::resume_required_tool_error(
             session_id,
             "runtime executor is transitional and has no exact attachment witness",
-        ));
+        )
+        .into());
     }
 
-    if let Some(old_actor) = old_actor
-        && let Some(lease) = service
-            .acquire_live_session_actor_turn_boundary_lease_exact(&old_actor)
-            .await
-            .map_err(|error| ToolCallError::internal(error.to_string()))?
-    {
-        service
-            .discard_live_session_actor(&lease)
-            .await
-            .map_err(|error| ToolCallError::internal(error.to_string()))?;
-    }
-
-    prepare_mcp_actor_materialization_claim(
+    let mut prepared = prepare_mcp_actor_materialization_claim(
         service,
         runtime_adapter,
         session_id,
         replaces_predecessor,
     )
-    .await
+    .await?;
+
+    // The earlier actor is discarded only under this rebuild's own claim.
+    // The runtime grants the claim to one materialization at a time and to
+    // none while an attachment is live, so a rebuild that is refused the
+    // claim has discarded no actor: neither one that another rebuild
+    // created and has not committed, nor one whose attachment was committed
+    // after this rebuild's lease.
+    if let Some(old_actor) = old_actor {
+        let discarded = async {
+            if let Some(lease) = service
+                .acquire_live_session_actor_turn_boundary_lease_exact(&old_actor)
+                .await?
+            {
+                service.discard_live_session_actor(&lease).await?;
+            }
+            Ok::<(), SessionError>(())
+        }
+        .await;
+        if let Err(error) = discarded {
+            let rollback = prepared.rollback_now().await.err();
+            let rollback = rollback
+                .map(|error| format!("; exact rollback also failed: {error}"))
+                .unwrap_or_default();
+            return Err(ToolCallError::internal(format!("{error}{rollback}")).into());
+        }
+    }
+    Ok(prepared)
 }
 
 async fn prepare_new_mcp_actor_materialization(
@@ -234,22 +299,41 @@ async fn prepare_new_mcp_actor_materialization(
             "new materialization raced an existing live incarnation",
         ));
     }
-    prepare_mcp_actor_materialization_claim(service, runtime_adapter, session_id, false).await
+    prepare_mcp_actor_materialization_claim(service, runtime_adapter, session_id, false)
+        .await
+        .map_err(ToolCallError::from)
 }
 
+/// Take the runtime's claim of `session_id` for one materialization. The
+/// tool error of a refused claim is the one this step has always answered;
+/// the runtime's typed refusal (another owner holds the claim, or the
+/// session's hosting refused it) is carried beside it.
 async fn prepare_mcp_actor_materialization_claim(
     service: &Arc<PersistentSessionService<FactoryAgentBuilder>>,
     runtime_adapter: &Arc<meerkat_runtime::MeerkatMachine>,
     session_id: &meerkat::SessionId,
     replaces_predecessor: bool,
-) -> Result<McpPreparedActorMaterialization, ToolCallError> {
+) -> Result<McpPreparedActorMaterialization, McpActorMaterializationError> {
     let mut prepared = runtime_adapter
         .prepare_session_materialization(session_id.clone())
         .await
         .map_err(|error| {
-            ToolCallError::internal(format!(
+            let tool_error = ToolCallError::internal(format!(
                 "failed to prepare exact actor materialization for {session_id}: {error}"
-            ))
+            ));
+            let refusal = match error {
+                meerkat_runtime::RuntimeBindingsError::RegistrationOwned(_) => {
+                    Some(McpActorMaterializationRefusal::ClaimOwned)
+                }
+                meerkat_runtime::RuntimeBindingsError::Hosting(_, cause) => {
+                    Some(McpActorMaterializationRefusal::Hosting(cause))
+                }
+                _ => None,
+            };
+            McpActorMaterializationError {
+                tool_error,
+                refusal,
+            }
         })?;
     let actor_witness_slot = meerkat::LiveSessionActorWitnessSlot::default();
     if let Err(error) = install_prepared_runtime_interrupt_handle_for_actor_slot(
@@ -270,7 +354,8 @@ async fn prepare_mcp_actor_materialization_claim(
             .unwrap_or_default();
         return Err(ToolCallError::internal(format!(
             "failed to install prepared runtime handles for {session_id}: {error}{rollback}"
-        )));
+        ))
+        .into());
     }
     Ok(McpPreparedActorMaterialization::new(
         prepared,
@@ -487,6 +572,125 @@ where
     ) -> Fut,
     Fut: Future<Output = Result<McpActorMaterializationPlan, ToolCallError>>,
 {
+    materialize_mcp_actor_transaction_typed(
+        service,
+        runtime_adapter,
+        ingress,
+        session_id,
+        mode,
+        admission,
+        build_plan,
+    )
+    .await
+    .map_err(ToolCallError::from)
+}
+
+/// Where a test holds a rebuild of a session (tests only).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MaterializationHoldPoint {
+    /// A schedule fire has looked at its stored session for the last time,
+    /// found no live actor, and has not begun its rebuild.
+    FireBeforeRebuild,
+    /// A rebuild has retired the session's committed attachment and has not
+    /// asked for the claim.
+    AfterRetire,
+    /// A materialization transaction has created its actor and has not
+    /// committed its attachment.
+    BeforeCommit,
+}
+
+/// A hold of the next rebuild of one session that reaches one point (tests
+/// only).
+#[cfg(test)]
+pub(crate) struct MaterializationHold {
+    reached: Arc<tokio::sync::Semaphore>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(test)]
+impl MaterializationHold {
+    /// Wait until a rebuild stands at the hold.
+    pub(crate) async fn reached(&self) {
+        if let Ok(permit) = self.reached.acquire().await {
+            permit.forget();
+        }
+    }
+
+    /// Let the held rebuild go on.
+    pub(crate) fn release(&self) {
+        self.release.add_permits(1);
+    }
+}
+
+#[cfg(test)]
+type MaterializationHolds = HashMap<
+    (meerkat::SessionId, MaterializationHoldPoint),
+    (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>),
+>;
+
+#[cfg(test)]
+static MATERIALIZATION_HOLDS: StdMutex<Option<MaterializationHolds>> = StdMutex::new(None);
+
+/// Hold the next rebuild of `session_id` that reaches `point` (tests only).
+#[cfg(test)]
+pub(crate) fn hold_materialization_at(
+    session_id: &meerkat::SessionId,
+    point: MaterializationHoldPoint,
+) -> MaterializationHold {
+    let reached = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    MATERIALIZATION_HOLDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .insert(
+            (session_id.clone(), point),
+            (Arc::clone(&reached), Arc::clone(&release)),
+        );
+    MaterializationHold { reached, release }
+}
+
+/// Stand at `point` for as long as a test holds the rebuild of `session_id`
+/// there (tests only).
+#[cfg(test)]
+pub(crate) async fn wait_at_materialization_hold(
+    session_id: &meerkat::SessionId,
+    point: MaterializationHoldPoint,
+) {
+    let hold = MATERIALIZATION_HOLDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+        .and_then(|holds| holds.remove(&(session_id.clone(), point)));
+    if let Some((reached, release)) = hold {
+        reached.add_permits(1);
+        if let Ok(permit) = release.acquire().await {
+            permit.forget();
+        }
+    }
+}
+
+/// [`materialize_mcp_actor_transaction`] for a caller that classes a failed
+/// step: the same transaction and the same tool error for each failure, with
+/// the typed fact behind a refused step carried beside it
+/// ([`McpActorMaterializationError`]).
+pub(crate) async fn materialize_mcp_actor_transaction_typed<F, Fut>(
+    service: &Arc<PersistentSessionService<FactoryAgentBuilder>>,
+    runtime_adapter: &Arc<meerkat_runtime::MeerkatMachine>,
+    ingress: &runtime_ingress::McpRuntimeIngressContext,
+    session_id: &meerkat::SessionId,
+    mode: McpActorMaterializationMode,
+    admission: Option<meerkat::RuntimeContextAdmissionGuard>,
+    build_plan: F,
+) -> Result<McpActorMaterializationOutcome, McpActorMaterializationError>
+where
+    F: FnOnce(
+        meerkat_core::SessionRuntimeBindings,
+        runtime_ingress::McpLogicalConfigSnapshot,
+    ) -> Fut,
+    Fut: Future<Output = Result<McpActorMaterializationPlan, ToolCallError>>,
+{
     let prepared = match mode {
         McpActorMaterializationMode::Fresh => {
             prepare_new_mcp_actor_materialization(service, runtime_adapter, session_id).await?
@@ -513,7 +717,7 @@ where
                 "exact MCP configuration snapshot failed",
             )
             .await?;
-            return Err(error);
+            return Err(error.into());
         }
     };
     let plan = match build_plan(prepared.bindings_clone(), logical_config.clone()).await {
@@ -526,7 +730,7 @@ where
                 "MCP materialization plan failed",
             )
             .await?;
-            return Err(error);
+            return Err(error.into());
         }
     };
     let McpActorMaterializationPlan {
@@ -561,7 +765,7 @@ where
                 "MCP materialization returned a mismatched session identity",
             )
             .await?;
-            return Err(ToolCallError::internal(format!("Agent error: {error}")));
+            return Err(ToolCallError::internal(format!("Agent error: {error}")).into());
         }
         Err(McpRuntimeBackedCreateError::InitialTurnIdentityMismatch(error)) => {
             let mut prepared = Some(transaction);
@@ -571,7 +775,7 @@ where
                 "MCP materialization initial turn returned a mismatched session identity",
             )
             .await?;
-            return Err(ToolCallError::internal(format!("Agent error: {error}")));
+            return Err(ToolCallError::internal(format!("Agent error: {error}")).into());
         }
     };
 
@@ -589,14 +793,20 @@ where
         });
     }
 
+    #[cfg(test)]
+    wait_at_materialization_hold(session_id, MaterializationHoldPoint::BeforeCommit).await;
+
     ingress
         .commit_prepared_session(session_id, transaction, callback_config, router_to_publish)
         .await
-        .map_err(|error| {
-            runtime_ingress::session_error_to_tool_error(
+        .map_err(|error| McpActorMaterializationError {
+            refusal: error
+                .is_runtime_teardown_in_progress()
+                .then_some(McpActorMaterializationRefusal::TeardownInProgress),
+            tool_error: runtime_ingress::session_error_to_tool_error(
                 error,
                 format!("failed to commit exact MCP materialization for {session_id}"),
-            )
+            ),
         })?;
     Ok(McpActorMaterializationOutcome {
         result,
@@ -5851,9 +6061,499 @@ fn live_turn_failure<A>(error: SessionError, returned_admission: Option<A>) -> L
     }
 }
 
+/// Why a stored session is not resumed, read before anything of it is built.
+/// `meerkat_resume` answers each as the tool error it has always answered
+/// ([`mcp_resume_refusal_tool_error`]); the schedule host answers each as a
+/// class of a due delivery.
+pub(crate) enum McpResumeRefusal {
+    /// The owner of a dormant mob member's session refused to wake it.
+    OwnerWake(SessionError),
+    /// The hosting claim or the cold attach was refused.
+    Prepare(SessionError),
+    /// The committed record could not be read.
+    RecordUnreadable(SessionError),
+    /// The store holds no such session.
+    NotStored,
+    /// A mob member's session that no mob in this process owns: its mob
+    /// materializes it.
+    MemberOfAMobNotHostedHere(meerkat_core::MobMemberBinding),
+    /// The archive state of the session could not be read.
+    ArchiveStateUnreadable(SessionError),
+    /// The session is archived.
+    Archived,
+    /// A help session: it continues only on the live session its help entry
+    /// point built, and is not rebuilt from storage.
+    HelpSession(meerkat::help::HelpSessionNotResumable),
+    /// The stored record holds no session metadata to build from.
+    NoSessionMetadata,
+}
+
+/// A stored session read for a resume: its committed record, and the refusal
+/// of a rebuild when it is a help session.
+pub(crate) struct McpResumeRecord {
+    pub(crate) session: meerkat::Session,
+    pub(crate) help_session: Option<meerkat::help::HelpSessionNotResumable>,
+}
+
+impl McpResumeRecord {
+    /// The settings the session was stored with, which a resume builds from.
+    pub(crate) fn stored_metadata(
+        &self,
+    ) -> Result<meerkat_core::SessionMetadata, McpResumeRefusal> {
+        self.session
+            .session_metadata()
+            .ok_or(McpResumeRefusal::NoSessionMetadata)
+    }
+
+    /// The record and its stored settings for a caller that rebuilds the
+    /// session from storage, or why it is not rebuilt: no stored settings,
+    /// then a help session, in the order `meerkat_resume` meets them.
+    pub(crate) fn for_rebuild(
+        self,
+    ) -> Result<(meerkat::Session, meerkat_core::SessionMetadata), McpResumeRefusal> {
+        let stored_metadata = self.stored_metadata()?;
+        match self.help_session {
+            Some(refusal) => Err(McpResumeRefusal::HelpSession(refusal)),
+            None => Ok((self.session, stored_metadata)),
+        }
+    }
+}
+
+/// Read a stored session for a resume, as `meerkat_resume` and the schedule
+/// host both do before either builds anything: a dormant mob member's
+/// session is woken by its owner (a mob this process hosts); the hosting
+/// claim is taken and a crash-window provisional tail is resolved (a resume
+/// is an attach); the committed record is read; and a session this server
+/// does not resume is refused: a mob member's session that no mob here owns,
+/// and an archived one. Whether the record is a help session is read with
+/// it, and decided by the caller, which knows whether it would rebuild.
+pub(crate) async fn load_session_for_mcp_resume(
+    service: &Arc<PersistentSessionService<FactoryAgentBuilder>>,
+    session_id: &meerkat::SessionId,
+) -> Result<McpResumeRecord, McpResumeRefusal> {
+    // A dormant mob member's session is woken by its owner (a mob this
+    // process hosts) before this surface would attach the session itself.
+    if let Some(Err(error)) = meerkat_core::session_owner_wake::SessionOwnerWakeRegistry::global()
+        .wake(session_id)
+        .await
+    {
+        return Err(McpResumeRefusal::OwnerWake(error));
+    }
+    // Resume is an attach: resolve a crash-window provisional tail first.
+    let claim = service
+        .grant_session_hosting(session_id)
+        .map_err(McpResumeRefusal::Prepare)?;
+    service
+        .prepare_cold_attach(session_id, claim)
+        .await
+        .map_err(McpResumeRefusal::Prepare)?;
+    // A resume of a running session queues behind its durable run, whose
+    // provisional tail stands ahead of the committed snapshot: the archive and
+    // help checks and the stored settings read that snapshot.
+    let session = service
+        .load_committed_session_tolerating_tail(session_id)
+        .await
+        .map_err(McpResumeRefusal::RecordUnreadable)?
+        .ok_or(McpResumeRefusal::NotStored)?;
+    // A mob member's session that no mob in this process owns is its mob's to
+    // materialize: a standalone resume would build the member outside its
+    // mob, bypassing its wake. Refused typed; deliver through the mob.
+    if let Some(binding) = session
+        .session_metadata()
+        .and_then(|metadata| metadata.mob_member_binding)
+        && !meerkat_core::session_owner_wake::SessionOwnerWakeRegistry::global().owned(session_id)
+    {
+        return Err(McpResumeRefusal::MemberOfAMobNotHostedHere(binding));
+    }
+    if service
+        .session_archived_by_authority(session_id, &session)
+        .await
+        .map_err(McpResumeRefusal::ArchiveStateUnreadable)?
+    {
+        return Err(McpResumeRefusal::Archived);
+    }
+    // A help session continues only on the live session its help entry
+    // point built, where its help tools are.
+    let help_session = meerkat::help::HelpSessionNotResumable::check(&session).err();
+    Ok(McpResumeRecord {
+        session,
+        help_session,
+    })
+}
+
+/// The tool error `meerkat_resume` answers a refused load with. `named` is
+/// the session id as the request spelled it.
+fn mcp_resume_refusal_tool_error(
+    session_id: &meerkat::SessionId,
+    named: &str,
+    refusal: McpResumeRefusal,
+) -> ToolCallError {
+    match refusal {
+        McpResumeRefusal::OwnerWake(error) => session_owner_wake_tool_error(error),
+        McpResumeRefusal::Prepare(error) => prepare_session_tool_error(error),
+        McpResumeRefusal::RecordUnreadable(error) => {
+            ToolCallError::internal(format!("Failed to load session: {error}"))
+        }
+        McpResumeRefusal::NotStored | McpResumeRefusal::Archived => {
+            ToolCallError::new(-32004, format!("Session not found: {named}"), None)
+        }
+        McpResumeRefusal::MemberOfAMobNotHostedHere(binding) => {
+            mob_member_session_tool_error(session_id, &binding)
+        }
+        McpResumeRefusal::ArchiveStateUnreadable(error) => {
+            ToolCallError::internal(format!("Failed to load session archive state: {error}"))
+        }
+        McpResumeRefusal::HelpSession(refusal) => help_session_not_resumable_tool_error(&refusal),
+        McpResumeRefusal::NoSessionMetadata => ToolCallError::internal(format!(
+            "persisted session {session_id} is missing session metadata"
+        )),
+    }
+}
+
+/// What the server states for the build of a session it resumes.
+pub(crate) struct McpResumeHost<'a> {
+    pub(crate) realm_id: &'a meerkat_core::connection::RealmId,
+    pub(crate) instance_id: Option<&'a String>,
+    pub(crate) backend: &'a str,
+    /// The server's local MCP launch boundary, for a router built here.
+    pub(crate) mcp_stdio_launch_profile: &'a meerkat_mcp::McpStdioLaunchProfile,
+    /// The server's MCP attempt guards, for a router built here.
+    pub(crate) mcp_attempt_guards: Option<&'a meerkat_mcp::McpAttemptGuards>,
+}
+
+/// The callback tools of a resumed session.
+pub(crate) enum McpResumeCallbackTools {
+    /// The resume names none: the session keeps the ones this process holds
+    /// for it.
+    Keep,
+    /// The resume names its own, which replace them.
+    Replace(Option<Arc<dyn AgentToolDispatcher>>),
+}
+
+/// What a resume's rebuild is planned from: the stored record, the resume's
+/// input, and what its caller resolved from the two in its own order (each
+/// with its own refusal) before the plan.
+pub(crate) struct McpResumePlanInputs<'a> {
+    pub(crate) host: McpResumeHost<'a>,
+    pub(crate) session_id: &'a meerkat::SessionId,
+    pub(crate) session: &'a meerkat::Session,
+    pub(crate) stored_metadata: &'a meerkat_core::SessionMetadata,
+    pub(crate) input: &'a MeerkatResumeInput,
+    /// The prompt of the rebuilt session's first turn.
+    pub(crate) prompt: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) max_tokens: Option<u32>,
+    pub(crate) keep_alive: bool,
+    /// Whether the resume itself named `keep_alive`.
+    pub(crate) keep_alive_named: bool,
+    pub(crate) llm_binding: &'a meerkat_core::session_recovery::ResumeLlmBinding,
+    pub(crate) output_schema: Option<&'a OutputSchema>,
+    pub(crate) provider_params:
+        Option<&'a meerkat_core::lifecycle::run_primitive::ProviderParamsOverride>,
+    pub(crate) skill_references: Option<&'a [meerkat_core::skills::SkillKey]>,
+    pub(crate) config_generation: Option<u64>,
+    pub(crate) callback_tools: McpResumeCallbackTools,
+    /// The channel the first turn's events go to, cloned into the create
+    /// request: the plan holds no sender of its own.
+    pub(crate) event_tx: Option<&'a EventEnvelopeSender>,
+    /// Whether the rebuilt session runs the resume's turn at once
+    /// (`meerkat_resume`), or is built with no turn (a caller that admits its
+    /// input afterwards).
+    pub(crate) initial_turn: InitialTurnPolicy,
+}
+
+/// The plan of a resumed session's rebuild: its build options from the stored
+/// record with the resume's overrides, its router (the one this process
+/// holds for the session, or an empty one inside the server's launch
+/// boundary), and its create request. `meerkat_resume` and the schedule host
+/// both build through it, inside [`materialize_mcp_actor_transaction`].
+pub(crate) fn mcp_resume_plan(
+    inputs: &McpResumePlanInputs<'_>,
+    resume_bindings: meerkat_core::SessionRuntimeBindings,
+    exact_config: runtime_ingress::McpLogicalConfigSnapshot,
+) -> Result<McpActorMaterializationPlan, ToolCallError> {
+    let input = inputs.input;
+    let stored_metadata = inputs.stored_metadata;
+    let (exact_callback_tools, replace_callback_tools) = match &inputs.callback_tools {
+        McpResumeCallbackTools::Replace(requested) => (requested.clone(), true),
+        McpResumeCallbackTools::Keep => (exact_config.callback_tools.clone(), false),
+    };
+    // A missing router is rebuilt inside the host's launch
+    // boundary, as the fresh path builds it. A resumed mob member's guards
+    // are scoped to its member, as its factory-built routers' are (the
+    // build adopts the same binding).
+    let adapter = exact_config.router.clone().unwrap_or_else(|| {
+        Arc::new(meerkat_mcp::McpRouterAdapter::new(guarded_router(
+            McpRouter::new_with_surface_handle_and_stdio_profile(
+                Arc::clone(resume_bindings.external_tool_surface()),
+                inputs.host.mcp_stdio_launch_profile.clone(),
+            ),
+            inputs.host.mcp_attempt_guards,
+            inputs.session_id,
+            stored_metadata.mob_member_binding.clone(),
+        )))
+    });
+    let mcp_tools: Arc<dyn AgentToolDispatcher> = adapter.clone();
+    let external_tools =
+        compose_external_tool_dispatchers(exact_callback_tools.clone(), Some(mcp_tools))
+            .map_err(ToolCallError::internal)?;
+    let runs_its_turn_at_once = inputs.initial_turn == InitialTurnPolicy::RunImmediately;
+    let mut build = SessionBuildOptions {
+        model_fallback: None,
+        tool_access_policy: None,
+        declared_tool_restriction: None,
+        tool_dispatch_admission: None,
+        application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
+        tool_consequence_policy_registry: None,
+        custom_models: std::collections::BTreeMap::new(),
+        image_generation_provider: None,
+        auto_compact_threshold_override: None,
+        compaction_curator_override: None,
+        provider: inputs.llm_binding.provider,
+        override_comms: Default::default(),
+        self_hosted_server_id: inputs.llm_binding.self_hosted_server_id.clone(),
+        output_schema: inputs.output_schema.cloned(),
+        structured_output_retries: input.structured_output_retries,
+        hooks_override: input.hooks_override.clone().unwrap_or_default(),
+        comms_name: input.comms_name.clone(),
+        resume_session: Some(inputs.session.clone()),
+        resume_session_intent: meerkat_core::SessionBuildIntent::Resume,
+        budget_limits: input.budget_limits.clone().map(Into::into),
+        provider_params: inputs.provider_params.cloned(),
+        call_timeout_override: meerkat_core::CallTimeoutOverride::Inherit,
+        external_tools,
+        // The session service decides hosting when it creates the actor.
+        hosting: meerkat_core::session_hosting::SessionHostingIntent::default(),
+        mcp_servers: Vec::new(),
+        refused_mcp_servers: Vec::new(),
+        recoverable_tool_defs: (!input.tools.is_empty())
+            .then(|| recoverable_callback_tool_defs(&input.tools)),
+        llm_client_override: None,
+        mcp_auth_resolver_override: None,
+        session_comms_runtime_override: None,
+        prepared_controller: None,
+        host_prompt_sections: Default::default(),
+        agent_llm_client_decorator: None,
+        runtime_build_mode: meerkat_core::RuntimeBuildMode::SessionOwned(resume_bindings),
+        initial_work_authorization: None,
+        // The metadata of the turn the rebuild runs at once. A session
+        // built with no turn carries none: its first turn is its caller's
+        // own admission.
+        initial_turn_metadata: runs_its_turn_at_once
+            .then(|| meerkat_runtime::runtime_stamped_prompt_turn_metadata(None)),
+        override_builtins: ToolCategoryOverride::from_override(input.enable_builtins),
+        override_shell: ToolCategoryOverride::from_override(
+            input
+                .builtin_config
+                .as_ref()
+                .and_then(|cfg| cfg.enable_shell),
+        ),
+        override_memory: ToolCategoryOverride::from_override(input.enable_memory),
+        override_schedule: ToolCategoryOverride::from_override(input.enable_schedule),
+        override_workgraph: ToolCategoryOverride::from_override(input.enable_workgraph),
+        override_mob: ToolCategoryOverride::Inherit,
+        override_image_generation: ToolCategoryOverride::Inherit,
+        override_web_search: ToolCategoryOverride::from_override(input.enable_web_search),
+        schedule_tools: None,
+        workgraph_tools: None,
+        workgraph_namespace_grant: None,
+        host_tools: None,
+        mob_tool_authority_context: None,
+        preload_skills: input.preload_skills.clone(),
+        peer_meta: input.peer_meta.clone(),
+        realm_id: stored_metadata
+            .realm_id
+            .clone()
+            .or_else(|| Some(inputs.host.realm_id.clone())),
+        instance_id: stored_metadata
+            .instance_id
+            .clone()
+            .or_else(|| inputs.host.instance_id.cloned()),
+        backend: stored_metadata
+            .backend
+            .as_deref()
+            .and_then(meerkat_core::RecoveryBackendKind::parse)
+            .or_else(|| meerkat_core::RecoveryBackendKind::parse(inputs.host.backend)),
+        config_generation: inputs.config_generation,
+        auth_binding: None,
+        mob_member_binding: stored_metadata.mob_member_binding.clone(),
+        mob_incarnation: None,
+        keep_alive: inputs.keep_alive,
+        checkpointer: None,
+        silent_comms_intents: Vec::new(),
+        max_inline_peer_notifications: None,
+        app_context: None,
+        fork_source: None,
+        prompt_context_fork_source: None,
+        additional_instructions: input.additional_instructions.clone(),
+        initial_metadata_entries: std::collections::BTreeMap::new(),
+        initial_tool_filter: None,
+        initial_tool_visibility_state: None,
+        shell_env: None,
+        // A rebuild keeps the session's recorded timeout unless the
+        // resume asks for another.
+        shell_timeout_secs: requested_shell_timeout(input.builtin_config.as_ref()).or_else(|| {
+            inputs
+                .session
+                .build_state()
+                .and_then(|state| state.shell_timeout_secs)
+        }),
+        resume_override_mask: ResumeOverrideMask {
+            model: input.model.is_some(),
+            provider: inputs.llm_binding.provider_overridden,
+            max_tokens: input.max_tokens.is_some(),
+            structured_output_retries: input.structured_output_retries.is_some(),
+            provider_params: input.provider_params.is_some(),
+            reasoning_effort: input.reasoning_effort.is_some(),
+            preload_skills: input.preload_skills.is_some(),
+            keep_alive: inputs.keep_alive_named,
+            comms_name: input.comms_name.is_some(),
+            peer_meta: input.peer_meta.is_some(),
+            override_schedule: input.enable_schedule.is_some(),
+            override_workgraph: input.enable_workgraph.is_some(),
+            override_web_search: input.enable_web_search.is_some(),
+            ..Default::default()
+        },
+        blob_store_override: None,
+        mob_tools: None,
+        grant_gated_tools: None,
+        grant_gated_tools_where_mounted: None,
+    };
+    build.apply_generated_create_only_mob_operator_access(ToolCategoryOverride::from_override(
+        input.enable_mob,
+    ));
+    if let Some(refs) = inputs.skill_references {
+        build
+            .initial_turn_metadata
+            .get_or_insert_with(Default::default)
+            .skill_references
+            .get_or_insert_with(Vec::new)
+            .extend(refs.iter().cloned());
+    }
+    if let Some(system_prompt) = input.system_prompt.clone() {
+        build
+            .initial_turn_metadata
+            .get_or_insert_with(Default::default)
+            .system_prompts
+            .push(system_prompt);
+    }
+    if let Some(context) = input.transient_turn_context.clone() {
+        build
+            .initial_turn_metadata
+            .get_or_insert_with(Default::default)
+            .transient_turn_context = Some(context);
+    }
+    // The rebuilt agent's first turn is this resume's turn: it
+    // carries the per-turn overlay as the live path does.
+    if let Some(overlay) = input.turn_tool_overlay.clone() {
+        build
+            .initial_turn_metadata
+            .get_or_insert_with(Default::default)
+            .turn_tool_overlay = Some(overlay.into());
+    }
+    let request = CreateSessionRequest {
+        injected_context: Vec::new(),
+        model: inputs.model.to_string(),
+        prompt: inputs.prompt.to_string().into(),
+        // A resume input's `system_prompt` is an ordinary System
+        // message for this admitted turn. Recovery restores the
+        // durable build configuration unchanged; the initial-turn
+        // metadata above appends the explicit System after claim.
+        system_prompt: meerkat::SystemPromptOverride::Inherit,
+        max_tokens: inputs.max_tokens,
+        event_tx: inputs.event_tx.cloned(),
+        initial_turn: inputs.initial_turn,
+        deferred_prompt_policy: DeferredPromptPolicy::Discard,
+        build: Some(build),
+        labels: None,
+    };
+    Ok(McpActorMaterializationPlan {
+        request,
+        callback_config: if replace_callback_tools {
+            runtime_ingress::McpCallbackConfig::Replace(exact_callback_tools)
+        } else {
+            runtime_ingress::McpCallbackConfig::Preserve
+        },
+        router_to_publish: exact_config.router.is_none().then(|| Arc::clone(&adapter)),
+    })
+}
+
+/// The keep-alive a resume builds its session with, and the one the resume
+/// itself named (none: the stored one is kept), refused as `meerkat_resume`
+/// refuses it: a keep-alive this build cannot serve, and one without a comms
+/// name.
+pub(crate) fn resume_keep_alive(
+    input: &MeerkatResumeInput,
+    stored_metadata: &meerkat_core::SessionMetadata,
+) -> Result<(bool, Option<bool>), ToolCallError> {
+    // §10: inherit, disable, and set are different facts.
+    // None = inherit persisted session intent, Some(true) = enable, Some(false) = disable.
+    let keep_alive_override =
+        resolve_keep_alive(input.keep_alive).map_err(ToolCallError::invalid_params)?;
+    let keep_alive = match keep_alive_override {
+        Some(val) => val,
+        None => stored_metadata.keep_alive,
+    };
+    validate_effective_keep_alive(keep_alive).map_err(ToolCallError::invalid_params)?;
+    let comms_name = input
+        .comms_name
+        .clone()
+        .or_else(|| stored_metadata.comms_name.clone());
+    if keep_alive
+        && comms_name
+            .as_ref()
+            .is_none_or(|name| name.trim().is_empty())
+    {
+        return Err(ToolCallError::invalid_params(
+            "keep_alive requires comms_name",
+        ));
+    }
+    Ok((keep_alive, keep_alive_override))
+}
+
+/// A resume of `session_id` that names nothing: no prompt, no tool, no
+/// override. The schedule host resumes a stored session with it, so every
+/// setting of the rebuilt session is the stored one.
+pub(crate) fn resume_input_naming_nothing(session_id: &meerkat::SessionId) -> MeerkatResumeInput {
+    MeerkatResumeInput {
+        session_id: session_id.to_string(),
+        prompt: String::new(),
+        transient_turn_context: None,
+        system_prompt: None,
+        stream: false,
+        verbose: false,
+        tools: Vec::new(),
+        tool_results: Vec::new(),
+        enable_builtins: None,
+        builtin_config: None,
+        keep_alive: None,
+        comms_name: None,
+        peer_meta: None,
+        model: None,
+        max_tokens: None,
+        provider: None,
+        output_schema: None,
+        structured_output_retries: None,
+        hooks_override: None,
+        enable_memory: None,
+        enable_schedule: None,
+        enable_workgraph: None,
+        enable_mob: None,
+        enable_web_search: None,
+        provider_params: None,
+        reasoning_effort: None,
+        budget_limits: None,
+        preload_skills: None,
+        skill_refs: None,
+        skill_references: None,
+        turn_tool_overlay: None,
+        additional_instructions: None,
+    }
+}
+
 async fn handle_meerkat_resume(
     state: &MeerkatMcpState,
-    input: MeerkatResumeInput,
+    mut input: MeerkatResumeInput,
     notifier: Option<EventNotifier>,
     request_context: Option<RequestContext>,
 ) -> Result<Value, ToolCallError> {
@@ -5885,77 +6585,40 @@ async fn handle_meerkat_resume(
         }
     }
 
-    // A dormant mob member's session is woken by its owner (a mob this
-    // process hosts) before this surface would attach the session itself.
-    if let Some(Err(error)) = meerkat_core::session_owner_wake::SessionOwnerWakeRegistry::global()
-        .wake(&session_id)
-        .await
-    {
-        return Err(session_owner_wake_tool_error(error));
-    }
-    // Resume is an attach: resolve a crash-window provisional tail first.
-    let claim = state
-        .service
-        .grant_session_hosting(&session_id)
-        .map_err(prepare_session_tool_error)?;
-    state
-        .service
-        .prepare_cold_attach(&session_id, claim)
-        .await
-        .map_err(prepare_session_tool_error)?;
-    // A resume of a running session queues behind its durable run, whose
-    // provisional tail stands ahead of the committed snapshot: the archive and
-    // help checks and the stored settings read that snapshot.
-    let session = state
-        .service
-        .load_committed_session_tolerating_tail(&session_id)
-        .await
-        .map_err(|e| ToolCallError::internal(format!("Failed to load session: {e}")))?
-        .ok_or_else(|| {
-            ToolCallError::new(
-                -32004,
-                format!("Session not found: {}", input.session_id),
-                None,
-            )
-        })?;
-    // A mob member's session that no mob in this process owns is its mob's to
-    // materialize: a standalone resume would build the member outside its
-    // mob, bypassing its wake. Refused typed; deliver through the mob.
-    if let Some(binding) = session
-        .session_metadata()
-        .and_then(|metadata| metadata.mob_member_binding)
-        && !meerkat_core::session_owner_wake::SessionOwnerWakeRegistry::global().owned(&session_id)
-    {
-        return Err(mob_member_session_tool_error(&session_id, &binding));
-    }
-    if state
-        .service
-        .session_archived_by_authority(&session_id, &session)
-        .await
-        .map_err(|e| {
-            ToolCallError::internal(format!("Failed to load session archive state: {e}"))
-        })?
-    {
-        state
-            .cleanup_archived_session_runtime(&session_id)
-            .await
-            .map_err(archive_session_error_to_tool_error)?;
-        return Err(ToolCallError::new(
-            -32004,
-            format!("Session not found: {}", input.session_id),
-            None,
-        ));
-    }
+    // The stored session, read as every resume of this server reads it: a
+    // dormant mob member's session is woken by its owner; the hosting claim
+    // and the cold attach resolve a crash-window provisional tail (a resume
+    // of a running session queues behind its durable run, whose provisional
+    // tail stands ahead of the committed snapshot, which the archive and
+    // help checks and the stored settings read); a mob member's session no
+    // mob here owns and an archived session are refused.
+    let record = match load_session_for_mcp_resume(&state.service, &session_id).await {
+        Ok(record) => record,
+        Err(refusal) => {
+            if matches!(refusal, McpResumeRefusal::Archived) {
+                state
+                    .cleanup_archived_session_runtime(&session_id)
+                    .await
+                    .map_err(archive_session_error_to_tool_error)?;
+            }
+            return Err(mcp_resume_refusal_tool_error(
+                &session_id,
+                &input.session_id,
+                refusal,
+            ));
+        }
+    };
 
     // A help session continues only on the live session its help entry
     // point built, where its help tools are: any rebuild from storage is
     // refused before a turn is admitted or a tool is composed.
-    let help_session = meerkat::help::HelpSessionNotResumable::check(&session).err();
-    if let Some(refusal) = help_session.as_ref()
+    let help_session = record.help_session.as_ref();
+    if let Some(refusal) = help_session
         && mcp_resume_requires_rebuild(&input)
     {
         return Err(help_session_not_resumable_tool_error(refusal));
     }
+    let session = &record.session;
 
     // A resume that names the provider-neutral reasoning effort level
     // rebuilds the session, and the rebuild replaces the session's runtime
@@ -6001,39 +6664,11 @@ async fn handle_meerkat_resume(
 
     // Resolve settings from stored metadata, failing closed when the durable
     // session identity is absent.
-    let stored_metadata = session.session_metadata().ok_or_else(|| {
-        ToolCallError::internal(format!(
-            "persisted session {session_id} is missing session metadata"
-        ))
+    let stored_metadata = record.stored_metadata().map_err(|refusal| {
+        mcp_resume_refusal_tool_error(&session_id, &input.session_id, refusal)
     })?;
 
-    let enable_builtins_override = input.enable_builtins;
-    let enable_shell_override = input
-        .builtin_config
-        .as_ref()
-        .and_then(|cfg| cfg.enable_shell);
-    // §10: inherit, disable, and set are different facts.
-    // None = inherit persisted session intent, Some(true) = enable, Some(false) = disable.
-    let keep_alive_override =
-        resolve_keep_alive(input.keep_alive).map_err(ToolCallError::invalid_params)?;
-    let keep_alive = match keep_alive_override {
-        Some(val) => val,
-        None => stored_metadata.keep_alive,
-    };
-    validate_effective_keep_alive(keep_alive).map_err(ToolCallError::invalid_params)?;
-    let comms_name = input
-        .comms_name
-        .clone()
-        .or_else(|| stored_metadata.comms_name.clone());
-    if keep_alive
-        && comms_name
-            .as_ref()
-            .is_none_or(|name| name.trim().is_empty())
-    {
-        return Err(ToolCallError::invalid_params(
-            "keep_alive requires comms_name",
-        ));
-    }
+    let (keep_alive, keep_alive_override) = resume_keep_alive(&input, &stored_metadata)?;
     let model = input
         .model
         .as_ref()
@@ -6113,7 +6748,7 @@ async fn handle_meerkat_resume(
         || !exact_live_attachment
         || mcp_resume_requires_rebuild(&input);
     drop(live_actor_lease);
-    if let Some(refusal) = help_session.as_ref()
+    if let Some(refusal) = help_session
         && needs_rebuild
     {
         return Err(help_session_not_resumable_tool_error(refusal));
@@ -6136,9 +6771,8 @@ async fn handle_meerkat_resume(
     let prompt = if input.prompt.is_empty() && !input.tool_results.is_empty() {
         String::new()
     } else {
-        input.prompt
+        std::mem::take(&mut input.prompt)
     };
-    let preload_skills = input.preload_skills.clone();
     let skill_references = match canonical_skill_keys(
         &config,
         input.skill_refs.clone(),
@@ -6176,149 +6810,44 @@ async fn handle_meerkat_resume(
         provider,
     )
     .map_err(|error| ToolCallError::invalid_params(error.to_string()))?;
-    let build_session_options = |runtime_bindings, external_tools| {
-        let mut build = SessionBuildOptions {
-            model_fallback: None,
-            tool_access_policy: None,
-            declared_tool_restriction: None,
-            tool_dispatch_admission: None,
-            application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
-            tool_consequence_policy_registry: None,
-            custom_models: std::collections::BTreeMap::new(),
-            image_generation_provider: None,
-            auto_compact_threshold_override: None,
-            compaction_curator_override: None,
-            provider: llm_binding.provider,
-            override_comms: Default::default(),
-            self_hosted_server_id: llm_binding.self_hosted_server_id.clone(),
-            output_schema: output_schema.clone(),
-            structured_output_retries: input.structured_output_retries,
-            hooks_override: input.hooks_override.clone().unwrap_or_default(),
-            comms_name: input.comms_name.clone(),
-            resume_session: Some(session.clone()),
-            resume_session_intent: meerkat_core::SessionBuildIntent::Resume,
-            budget_limits: input.budget_limits.clone().map(Into::into),
-            provider_params: resume_provider_params.clone(),
-            call_timeout_override: meerkat_core::CallTimeoutOverride::Inherit,
-            external_tools,
-            // The session service decides hosting when it creates the actor.
-            hosting: meerkat_core::session_hosting::SessionHostingIntent::default(),
-            mcp_servers: Vec::new(),
-            refused_mcp_servers: Vec::new(),
-            recoverable_tool_defs: (!input.tools.is_empty())
-                .then(|| recoverable_callback_tool_defs(&input.tools)),
-            llm_client_override: None,
-            mcp_auth_resolver_override: None,
-            session_comms_runtime_override: None,
-            prepared_controller: None,
-            host_prompt_sections: Default::default(),
-            agent_llm_client_decorator: None,
-            runtime_build_mode: meerkat_core::RuntimeBuildMode::SessionOwned(runtime_bindings),
-            initial_work_authorization: None,
-            initial_turn_metadata: Some(meerkat_runtime::runtime_stamped_prompt_turn_metadata(
-                None,
-            )),
-            override_builtins: ToolCategoryOverride::from_override(enable_builtins_override),
-            override_shell: ToolCategoryOverride::from_override(enable_shell_override),
-            override_memory: ToolCategoryOverride::from_override(input.enable_memory),
-            override_schedule: ToolCategoryOverride::from_override(input.enable_schedule),
-            override_workgraph: ToolCategoryOverride::from_override(input.enable_workgraph),
-            override_mob: ToolCategoryOverride::Inherit,
-            override_image_generation: ToolCategoryOverride::Inherit,
-            override_web_search: ToolCategoryOverride::from_override(input.enable_web_search),
-            schedule_tools: None,
-            workgraph_tools: None,
-            workgraph_namespace_grant: None,
-            host_tools: None,
-            mob_tool_authority_context: None,
-            preload_skills: preload_skills.clone(),
-            peer_meta: input.peer_meta.clone(),
-            realm_id: stored_metadata
-                .realm_id
-                .clone()
-                .or_else(|| Some(state.realm_id.clone())),
-            instance_id: stored_metadata
-                .instance_id
-                .clone()
-                .or_else(|| state.instance_id.clone()),
-            backend: stored_metadata
-                .backend
-                .as_deref()
-                .and_then(meerkat_core::RecoveryBackendKind::parse)
-                .or_else(|| meerkat_core::RecoveryBackendKind::parse(&state.backend)),
-            config_generation: current_generation,
-            auth_binding: None,
-            mob_member_binding: stored_metadata.mob_member_binding.clone(),
-            mob_incarnation: None,
-            keep_alive,
-            checkpointer: None,
-            silent_comms_intents: Vec::new(),
-            max_inline_peer_notifications: None,
-            app_context: None,
-            fork_source: None,
-            prompt_context_fork_source: None,
-            additional_instructions: input.additional_instructions.clone(),
-            initial_metadata_entries: std::collections::BTreeMap::new(),
-            initial_tool_filter: None,
-            initial_tool_visibility_state: None,
-            shell_env: None,
-            // A rebuild keeps the session's recorded timeout unless the
-            // resume asks for another.
-            shell_timeout_secs: requested_shell_timeout(input.builtin_config.as_ref()).or_else(
-                || {
-                    session
-                        .build_state()
-                        .and_then(|state| state.shell_timeout_secs)
-                },
-            ),
-            resume_override_mask: ResumeOverrideMask {
-                model: input.model.is_some(),
-                provider: llm_binding.provider_overridden,
-                max_tokens: input.max_tokens.is_some(),
-                structured_output_retries: input.structured_output_retries.is_some(),
-                provider_params: input.provider_params.is_some(),
-                reasoning_effort: input.reasoning_effort.is_some(),
-                preload_skills: input.preload_skills.is_some(),
-                keep_alive: keep_alive_override.is_some(),
-                comms_name: input.comms_name.is_some(),
-                peer_meta: input.peer_meta.is_some(),
-                override_schedule: input.enable_schedule.is_some(),
-                override_workgraph: input.enable_workgraph.is_some(),
-                override_web_search: input.enable_web_search.is_some(),
-                ..Default::default()
-            },
-            blob_store_override: None,
-            mob_tools: None,
-            grant_gated_tools: None,
-            grant_gated_tools_where_mounted: None,
-        };
-        build.apply_generated_create_only_mob_operator_access(ToolCategoryOverride::from_override(
-            input.enable_mob,
-        ));
-        build
-    };
-
     // Both the initially-missing actor path and the live-turn disappearance
     // race use this same explicit resume transaction. The caller supplies only
     // the recovered admission; prepare, exact config snapshot, actor creation,
-    // and attachment commit remain owned by one seam.
+    // and attachment commit remain owned by one seam. The plan is the one
+    // every resume of this server builds from ([`mcp_resume_plan`]).
+    let plan_inputs = McpResumePlanInputs {
+        host: McpResumeHost {
+            realm_id: &state.realm_id,
+            instance_id: state.instance_id.as_ref(),
+            backend: &state.backend,
+            mcp_stdio_launch_profile: &state.mcp_stdio_launch_profile,
+            mcp_attempt_guards: state.mcp_attempt_guards.as_ref(),
+        },
+        session_id: &session_id,
+        session,
+        stored_metadata: &stored_metadata,
+        input: &input,
+        prompt: &prompt,
+        model: &model,
+        max_tokens,
+        keep_alive,
+        keep_alive_named: keep_alive_override.is_some(),
+        llm_binding: &llm_binding,
+        output_schema: output_schema.as_ref(),
+        provider_params: resume_provider_params.as_ref(),
+        skill_references: skill_references.as_deref(),
+        config_generation: current_generation,
+        callback_tools: if replace_callback_tools {
+            McpResumeCallbackTools::Replace(requested_callback_tools.clone())
+        } else {
+            McpResumeCallbackTools::Keep
+        },
+        event_tx: event_tx.as_ref(),
+        initial_turn: InitialTurnPolicy::RunImmediately,
+    };
     let materialize_resume = |admission: Option<meerkat::RuntimeContextAdmissionGuard>| {
-        let build_session_options = &build_session_options;
-        let model_for_plan = model.clone();
-        let prompt_for_plan = prompt.clone();
-        let system_prompt_for_plan = input.system_prompt.clone();
-        let transient_turn_context_for_plan = input.transient_turn_context.clone();
-        let turn_tool_overlay_for_plan = input.turn_tool_overlay.clone();
-        let event_tx_for_plan = event_tx.clone();
-        let skill_references_for_plan = skill_references.clone();
-        let requested_callback_tools_for_plan = requested_callback_tools.clone();
+        let plan_inputs = &plan_inputs;
         let request_context_for_plan = request_context.clone();
-        let stdio_profile_for_plan = state.mcp_stdio_launch_profile.clone();
-        let attempt_guards_for_plan = state.mcp_attempt_guards.clone();
-        let session_for_plan = session_id.clone();
-        // A resumed mob member's guards are scoped to its member, as its
-        // factory-built routers' are (the build adopts the same binding).
-        let member_for_plan = stored_metadata.mob_member_binding.clone();
         materialize_mcp_actor_transaction(
             &state.service,
             &state.runtime_adapter,
@@ -6333,85 +6862,7 @@ async fn handle_meerkat_resume(
                 {
                     return Err(request_cancelled_tool_error());
                 }
-                let exact_callback_tools = if replace_callback_tools {
-                    requested_callback_tools_for_plan
-                } else {
-                    exact_config.callback_tools.clone()
-                };
-                // A missing router is rebuilt inside the host's launch
-                // boundary, as the fresh path builds it.
-                let adapter = exact_config.router.clone().unwrap_or_else(|| {
-                    Arc::new(meerkat_mcp::McpRouterAdapter::new(guarded_router(
-                        McpRouter::new_with_surface_handle_and_stdio_profile(
-                            Arc::clone(resume_bindings.external_tool_surface()),
-                            stdio_profile_for_plan,
-                        ),
-                        attempt_guards_for_plan.as_ref(),
-                        &session_for_plan,
-                        member_for_plan,
-                    )))
-                });
-                let mcp_tools: Arc<dyn AgentToolDispatcher> = adapter.clone();
-                let external_tools = compose_external_tool_dispatchers(
-                    exact_callback_tools.clone(),
-                    Some(mcp_tools),
-                )
-                .map_err(ToolCallError::internal)?;
-                let mut build = build_session_options(resume_bindings, external_tools);
-                if let Some(refs) = skill_references_for_plan {
-                    build
-                        .initial_turn_metadata
-                        .get_or_insert_with(Default::default)
-                        .skill_references
-                        .get_or_insert_with(Vec::new)
-                        .extend(refs);
-                }
-                if let Some(system_prompt) = system_prompt_for_plan {
-                    build
-                        .initial_turn_metadata
-                        .get_or_insert_with(Default::default)
-                        .system_prompts
-                        .push(system_prompt);
-                }
-                if let Some(context) = transient_turn_context_for_plan {
-                    build
-                        .initial_turn_metadata
-                        .get_or_insert_with(Default::default)
-                        .transient_turn_context = Some(context);
-                }
-                // The rebuilt agent's first turn is this resume's turn: it
-                // carries the per-turn overlay as the live path does.
-                if let Some(overlay) = turn_tool_overlay_for_plan {
-                    build
-                        .initial_turn_metadata
-                        .get_or_insert_with(Default::default)
-                        .turn_tool_overlay = Some(overlay.into());
-                }
-                let request = CreateSessionRequest {
-                    injected_context: Vec::new(),
-                    model: model_for_plan,
-                    prompt: prompt_for_plan.into(),
-                    // A resume input's `system_prompt` is an ordinary System
-                    // message for this admitted turn. Recovery restores the
-                    // durable build configuration unchanged; the initial-turn
-                    // metadata above appends the explicit System after claim.
-                    system_prompt: meerkat::SystemPromptOverride::Inherit,
-                    max_tokens,
-                    event_tx: event_tx_for_plan,
-                    initial_turn: InitialTurnPolicy::RunImmediately,
-                    deferred_prompt_policy: DeferredPromptPolicy::Discard,
-                    build: Some(build),
-                    labels: None,
-                };
-                Ok(McpActorMaterializationPlan {
-                    request,
-                    callback_config: if replace_callback_tools {
-                        runtime_ingress::McpCallbackConfig::Replace(exact_callback_tools)
-                    } else {
-                        runtime_ingress::McpCallbackConfig::Preserve
-                    },
-                    router_to_publish: exact_config.router.is_none().then(|| Arc::clone(&adapter)),
-                })
+                mcp_resume_plan(plan_inputs, resume_bindings, exact_config)
             },
         )
     };
@@ -6512,7 +6963,7 @@ async fn handle_meerkat_resume(
                 // The live session ended under the turn: a help session is
                 // not rebuilt.
                 if matches!(error, SessionError::NotFound { .. })
-                    && let Some(refusal) = help_session.as_ref()
+                    && let Some(refusal) = help_session
                 {
                     return Err(help_session_not_resumable_tool_error(refusal));
                 }
@@ -6803,6 +7254,7 @@ mod tests {
 
     pub(crate) mod committed_reads_tests;
     mod live_turn_failure_tests;
+    mod schedule_stored_session_rows;
     use meerkat::surface::{
         CancelActionInstallOutcome, SurfaceRequestExecutor, noop_request_action,
     };

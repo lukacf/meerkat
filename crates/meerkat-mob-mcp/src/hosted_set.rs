@@ -613,6 +613,31 @@ pub(crate) enum CreationSource<'a> {
     Closed,
 }
 
+/// Where the owner of a hosted mob is read without loading the mob
+/// ([`HostedStores::owner_sources`]).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) enum OwnerSource {
+    /// An actor of the mob runs: the mob is managed, or its admitted idle
+    /// unload is not answered yet. The machine state behind its handle says
+    /// whose the mob is. The handle is read by the set and handed to no
+    /// caller.
+    Actor(MobHandle),
+    /// The mob is held before activation: its hold names its owner.
+    Held(meerkat_core::SessionId),
+    /// No actor runs for the mob (it is not loaded, its one load is in
+    /// flight, or its store is quarantined): the file of its store, and the
+    /// class of its quarantine when it is quarantined.
+    Stored {
+        path: PathBuf,
+        quarantined: Option<meerkat_mob::MobQuarantineClass>,
+    },
+    /// The record names nothing the owner could be read from: the class of
+    /// its quarantine when it is quarantined.
+    Unread {
+        quarantined: Option<meerkat_mob::MobQuarantineClass>,
+    },
+}
+
 /// The records, behind the hosted set's lock.
 pub(crate) struct HostedStores {
     by_id: BTreeMap<MobId, Vec<HostedStore>>,
@@ -822,6 +847,76 @@ impl HostedStores {
             Hosted::Dormant => stored_in(Phase::Dormant),
             Hosted::Held(_) | Hosted::Quarantined(_) | Hosted::Absent => CreationSource::Closed,
         }
+    }
+
+    /// Where the owner of each mob this set knows is read without loading
+    /// the mob, one source per mob id, in id order: the set the id is in
+    /// ([`Self::hosted`]) decides, so a mob id two stores name is answered
+    /// from the same record a lookup is. An id that no live record serves,
+    /// holds or stores has none: a create in flight, a destroyed mob, a
+    /// declared store that holds no mob. Only a record's phase, handle,
+    /// hold, class and path are read; no input is applied.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn owner_sources(&self) -> Vec<(MobId, OwnerSource)> {
+        let stored_in = |mob_id: &MobId, phase: Phase| {
+            self.stores_of(mob_id)
+                .find(move |store| {
+                    store.phase() == phase
+                        && !(phase == Phase::Dormant && store.holds_nothing_to_serve())
+                })
+                .and_then(HostedStore::storage_path)
+                .map_or(OwnerSource::Unread { quarantined: None }, |path| {
+                    OwnerSource::Stored {
+                        path: path.to_path_buf(),
+                        quarantined: None,
+                    }
+                })
+        };
+        let actor = |handle: Option<&MobHandle>| {
+            handle.cloned().map_or(
+                OwnerSource::Unread { quarantined: None },
+                OwnerSource::Actor,
+            )
+        };
+        self.by_id
+            .keys()
+            .filter_map(|mob_id| {
+                let source = match self.hosted(mob_id) {
+                    Hosted::Managed(store) => actor(store.loaded_handle()),
+                    Hosted::Unloading => actor(
+                        self.stores_of(mob_id)
+                            .find(|store| store.phase() == Phase::Unloading)
+                            .and_then(HostedStore::loaded_handle),
+                    ),
+                    Hosted::Held(store) => store
+                        .held()
+                        .map_or(OwnerSource::Unread { quarantined: None }, |held| {
+                            OwnerSource::Held(held.owner.clone())
+                        }),
+                    Hosted::Quarantined(store) => {
+                        let quarantined = Some(store.record.state().class);
+                        match store.storage_path() {
+                            Some(path) => OwnerSource::Stored {
+                                path: path.to_path_buf(),
+                                quarantined,
+                            },
+                            None => OwnerSource::Unread { quarantined },
+                        }
+                    }
+                    Hosted::Loading => stored_in(mob_id, Phase::Loading),
+                    Hosted::Dormant => stored_in(mob_id, Phase::Dormant),
+                    Hosted::Absent => return None,
+                };
+                Some((mob_id.clone(), source))
+            })
+            .collect()
+    }
+
+    /// Whether a live (not Gone) record names the store file at `path`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_live_store_at(&self, path: &Path) -> bool {
+        self.stores()
+            .any(|store| store.phase() != Phase::Gone && store.path.as_deref() == Some(path))
     }
 
     /// The record of the managed mob `mob_id`.

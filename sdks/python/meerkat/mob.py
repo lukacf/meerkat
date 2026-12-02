@@ -12,6 +12,7 @@ else:
 from .generated.types import (
     BridgeLiveControlOutcome,
     BridgeLiveControlVerb,
+    JobsGetResult,
     LiveCloseResult,
     LiveOpenResult,
     LiveStatusResult,
@@ -594,6 +595,17 @@ class Mob:
         return await self._client.mob_member_history(
             self.id, agent_identity, from_index=from_index, limit=limit
         )
+
+    async def member_job(self, member_ref: MobMemberRef, job_id: str) -> JobsGetResult:
+        """Read one durable job of a member by member.
+
+        ``member_ref`` is the opaque handle returned by spawn and member-list
+        responses; the server resolves the mob from it. The call reads a
+        member's background shell job, also after the member is retired.
+        Every miss raises the same error ``jobs_get`` raises for an unknown
+        job id.
+        """
+        return await self._client.mob_member_job(member_ref, job_id)
 
     async def hosts(self) -> list[MobHostStatus]:
         """List tracked member hosts with bind phase and capabilities."""

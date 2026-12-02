@@ -2484,7 +2484,8 @@ pub(crate) fn mob_refusal_for_agent(
     // A provider authentication failure is answered as the refusal
     // rebuilt from its typed fields alone: the failure's kind, the
     // provider, the realm and the binding name a credential, not a
-    // member.
+    // member, and what the failure adds to its kind (its detail) is one of
+    // a closed set of names.
     let rebuilt = matches!(
         &error,
         MobError::SessionError(session) if session.provider_auth_failure_data().is_some()
@@ -2502,10 +2503,10 @@ pub(crate) fn mob_refusal_for_agent(
          which may name a member the agent is not shown, is not passed on as it stands"
     );
     if let MobError::SessionError(session) = &error
-        && let Some(failure) = session.provider_auth_failure_data()
+        && let Some(detailed) = session.detailed_provider_auth_failure_data()
     {
         return AgentMobRefusal::Whole(MobError::SessionError(
-            SessionError::provider_auth_failure(failure),
+            SessionError::provider_auth_failure_with_detail(detailed.failure, detailed.detail),
         ));
     }
     AgentMobRefusal::NotShown {
@@ -37709,6 +37710,59 @@ mod tests {
         assert!(log.is_empty(), "a mob with no audience: {log:?}");
         let (_, log) = logged(true, MobError::MemberNotFound(id("named-worker")));
         assert!(log.is_empty(), "a refusal answered whole: {log:?}");
+    }
+
+    /// A provider authentication failure that carries a detail is answered
+    /// an agent with that detail from a mob with a member tool audience, as
+    /// from a mob without one: the refusal rebuilt from its typed fields
+    /// keeps the detail's name beside the failure's kind, provider, realm
+    /// and binding, and none of the text that came with it.
+    #[test]
+    fn a_provider_auth_failure_keeps_its_detail_under_a_member_tool_audience() {
+        let mob_id = MobId::from("guarded-mob");
+        let named = AgentIdentity::from("named-worker");
+        let detail = Some(meerkat_core::AuthFailureDetail::TokenExchangeRefused);
+        let failure = meerkat_core::service::SessionProviderAuthFailure {
+            kind: meerkat_core::AuthErrorKind::SourceUnavailable,
+            provider: meerkat_core::Provider::OpenAI,
+            realm_id: Some(meerkat_core::RealmId::parse("project").expect("realm")),
+            binding_id: Some(meerkat_core::BindingId::parse("openai").expect("binding")),
+        };
+        let canonical = MobError::SessionError(SessionError::provider_auth_failure_with_detail(
+            failure, detail,
+        ));
+        let canonical_forms = mob_error_forms(&canonical);
+        let data = canonical.structured_data().expect("typed data");
+        assert_eq!(data["detail"], "token_exchange_refused", "{data}");
+        let carried = || {
+            MobError::SessionError(SessionError::FailedWithData {
+                message: "the exchange was refused while other-worker held the session".into(),
+                data: data.clone(),
+            })
+        };
+        let detail_of = |answered: &AgentMobRefusal| match answered {
+            AgentMobRefusal::Whole(MobError::SessionError(session)) => {
+                session.provider_auth_failure_detail()
+            }
+            _ => None,
+        };
+
+        let with_audience =
+            mob_refusal_for_agent("mob_retire_member", &mob_id, true, &[&named], carried());
+        assert_eq!(
+            detail_of(&with_audience),
+            detail,
+            "the rebuilt refusal keeps the detail: {with_audience:?}"
+        );
+        assert_eq!(whole_forms(&with_audience), canonical_forms);
+        assert!(
+            !whole_forms(&with_audience).contains("other-worker"),
+            "{with_audience:?}"
+        );
+
+        let without_audience =
+            mob_refusal_for_agent("mob_retire_member", &mob_id, false, &[&named], carried());
+        assert_eq!(detail_of(&without_audience), detail, "{without_audience:?}");
     }
 
     /// The classes an agent of a mob with a member tool audience is told

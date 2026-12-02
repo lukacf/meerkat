@@ -1099,6 +1099,13 @@ impl CoreExecutor for SessionRuntimeExecutor {
         run_id: meerkat_core::lifecycle::RunId,
         primitive: RunPrimitive,
     ) -> Result<CoreApplyOutput, CoreExecutorError> {
+        // The inputs this apply is the FIRST apply of. Only their record may
+        // later hold the typed provider-auth failure of this apply; an input
+        // the runtime replays has its record already, whatever way its
+        // first apply left (see `SessionRuntime::begin_turn_first_apply`).
+        let first_apply_inputs = self
+            .runtime
+            .begin_turn_first_apply(&self.session_id, primitive.contributing_input_ids());
         if self
             .runtime
             .archived_persisted_session_without_live_by_authority(&self.session_id)
@@ -1204,7 +1211,30 @@ impl CoreExecutor for SessionRuntimeExecutor {
 
         match result {
             Ok(output) => Ok(output),
-            Err(rpc_err) => Err(core_executor_error_from_rpc(rpc_err)),
+            Err(rpc_err) => {
+                // A build that provider authentication prevented (the
+                // session's build, or the client of the reconfiguration
+                // before the turn) fails the apply like any other build
+                // failure: the cause and the turn error the runtime makes
+                // from it keep their released members and carry the
+                // failure's sentence only. Its typed data is known here: it
+                // is put on the record of the inputs this apply was the
+                // first apply of, and the request that admitted one of them
+                // answers the typed failure as the session error is
+                // answered (`SessionRuntime::turn_completion_to_rpc_result`).
+                if let Some(failure) = rpc_err
+                    .data
+                    .as_ref()
+                    .and_then(SessionError::detailed_provider_auth_failure_from_data)
+                {
+                    self.runtime.record_turn_first_apply_provider_auth_failure(
+                        &self.session_id,
+                        &first_apply_inputs,
+                        &failure,
+                    );
+                }
+                Err(core_executor_error_from_rpc(rpc_err))
+            }
         }
     }
 

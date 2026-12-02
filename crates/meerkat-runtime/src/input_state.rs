@@ -592,11 +592,15 @@ pub(crate) struct InputTerminalCompletion {
     /// earlier release, with no step that repairs it. A change that adds
     /// one decides how the row stays readable: left out of the digests,
     /// as the run result's reasoning effort report is (see
-    /// [`InteractionTerminalDigestPayload`]), or not stored in this form.
+    /// [`InteractionTerminalDigestPayload`]), or not stored in this form,
+    /// as a failed turn's typed provider-auth failure is not (the error of
+    /// such a turn is stored as the previous release wrote it).
     /// It also adds a rollback row: a stored row, read the way the
     /// previous release's shape decodes it, still verifies
     /// (`a_finished_level_turns_stored_row_verifies_without_its_report`
-    /// is the model).
+    /// and
+    /// `a_provider_auth_failed_turns_stored_rows_verify_with_the_released_v0_9_19_types`
+    /// are the models).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) outcome: Option<crate::completion::CompletionOutcome>,
     pub(crate) phase: InputTerminalCompletionPhase,

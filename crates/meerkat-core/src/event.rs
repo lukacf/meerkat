@@ -5881,6 +5881,262 @@ mod tests {
         );
     }
 
+    // Copies of the released v0.9.19 failure reason and turn error metadata
+    // (tag v0.9.19, crates/meerkat-core/src/event.rs, lines 296-411 and
+    // 638-667, re-indented): the types a 0.9.19 process decodes a failed
+    // turn's error with. The types they name are this tree's.
+    #[allow(dead_code)]
+    mod released_v0_9_19_turn_error {
+        use crate::error::{LlmProviderErrorKind, LlmProviderErrorRetryability};
+        use crate::hooks::{HookFailureReason, HookId, HookPoint, HookReasonCode};
+        use crate::turn_execution_authority::{TurnTerminalCauseKind, TurnTerminalOutcome};
+        use serde::{Deserialize, Serialize};
+        use serde_json::Value;
+
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(tag = "reason_type", rename_all = "snake_case")]
+        pub enum AgentErrorReason {
+            LlmRateLimited {
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                retry_after_ms: Option<u64>,
+            },
+            LlmContextExceeded {
+                /// The context limit the failure reported, in tokens: the model's
+                /// window or input ceiling, or 0 when a provider error named none.
+                max: u32,
+                /// The token count the failure reported. A refusal before dispatch
+                /// reports the request's estimate, above `max`. After dispatch it is
+                /// the provider's count and can be at or below `max`: a response the
+                /// provider stopped because the window filled reports the call's own
+                /// tokens. Do not compute an overflow from `max` and `requested`.
+                requested: u32,
+            },
+            LlmAuthError,
+            LlmInvalidModel {
+                model: String,
+            },
+            LlmProviderError {
+                provider_error_kind: LlmProviderErrorKind,
+                provider_error_retryability: LlmProviderErrorRetryability,
+                provider_error: Value,
+            },
+            LlmNetworkTimeout {
+                duration_ms: u64,
+            },
+            LlmCallTimeout {
+                duration_ms: u64,
+            },
+            HookDenied {
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                hook_id: Option<HookId>,
+                point: HookPoint,
+                reason_code: HookReasonCode,
+            },
+            HookTimeout {
+                hook_id: HookId,
+                timeout_ms: u64,
+            },
+            HookExecutionFailed {
+                hook_id: HookId,
+                reason: String,
+            },
+            HookConfigInvalid {
+                reason: String,
+            },
+            StructuredOutputValidationFailed {
+                attempts: u32,
+                reason: String,
+            },
+            InvalidOutputSchema {
+                reason: String,
+            },
+            AuthReauthRequired {
+                binding_key: String,
+                message: String,
+            },
+            CallbackPending {
+                /// Empty on pre-durable-callback (v0.8.7) event-log lines, which
+                /// predate the field; live producers always populate it.
+                #[serde(default, skip_serializing_if = "String::is_empty")]
+                tool_use_id: String,
+                tool_name: String,
+                args: Value,
+            },
+            TurnTerminalCause {
+                outcome: TurnTerminalOutcome,
+                cause_kind: TurnTerminalCauseKind,
+            },
+            ModelFallbackResumeHeld {
+                provider: crate::Provider,
+                model: String,
+                reason: crate::model_fallback::ModelFallbackSkipReason,
+            },
+            HookLaunchRefused {
+                hook_id: HookId,
+                reason: HookFailureReason,
+            },
+            /// The provider refused or filtered the response: every
+            /// [`AgentError::ContentFiltered`] failure, with the provider's own
+            /// account when it gave one.
+            ContentFiltered {
+                /// Which refusing stop the provider ended the response with.
+                stop: crate::types::ContentFilteredStop,
+                /// The provider's tagged evidence, absent when it sent none. An
+                /// unknown provider or a malformed detail decodes as absent.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::types::deserialize_lenient_provider_stop_detail"
+                )]
+                detail: Option<crate::types::ProviderStopDetail>,
+            },
+            /// The session's build refused its scoped tool grant gate
+            /// ([`AgentError::ToolGrantGateRefused`]): no grant could honour it. A
+            /// turn whose build was refused carries it, so a surface answers the
+            /// turn with the refusal it answers the session error with.
+            ToolGrantGateRefused {
+                refusal: crate::tool_grant::GrantGateRefusal,
+            },
+            // The requested `reasoning_effort` level was refused for the model and
+            // route (`AgentError::ReasoningEffortRefused`): at a build, at a
+            // reconfiguration or before a provider request. A turn that failed for
+            // it carries the refusal, so a surface answers the turn with the
+            // refusal it answers the session error with. Boxed to keep the reason,
+            // and every error that carries one, small; the wire form is the
+            // refusal's own.
+            ReasoningEffortRefused {
+                refusal: Box<crate::ReasoningEffortRefusal>,
+            },
+        }
+
+        /// Stable machine-readable metadata for a turn failure.
+        ///
+        /// Human-readable diagnostics remain in `detail`; consumers should key
+        /// behavior off `kind`/`terminal` instead of parsing display strings.
+        #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct TurnErrorMetadata {
+            /// Closed failure classifier, serialized as `llm_failure`,
+            /// `runtime_apply_failure`, etc.
+            pub kind: TurnTerminalCauseKind,
+            /// Whether this error terminated the turn/runtime boundary.
+            #[serde(default)]
+            pub terminal: bool,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub outcome: Option<TurnTerminalOutcome>,
+            /// Original operator-facing diagnostic text.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub detail: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub provider: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub model: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub retryable: Option<bool>,
+            /// Exact typed failure reason retained from the terminal producer.
+            /// Health and recovery projections consume this instead of parsing
+            /// `detail` or re-observing an ephemeral actor failure.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            pub reason: Option<AgentErrorReason>,
+        }
+    }
+
+    /// The error of a turn whose apply failed for `cause`, as the runtime
+    /// stages it on the failed run: the runtime apply failure over the
+    /// cause's message, with the typed reason the cause keeps.
+    fn failed_turn_error_of(cause: &crate::lifecycle::CoreApplyFailureCause) -> TurnErrorMetadata {
+        let mut error = TurnErrorMetadata::runtime_apply_failure(cause.message());
+        error.reason = cause.reason().cloned();
+        error
+    }
+
+    /// Whether `value` holds `part` anywhere under it.
+    fn holds_value(value: &Value, part: &Value) -> bool {
+        value == part
+            || match value {
+                Value::Object(members) => members.values().any(|member| holds_value(member, part)),
+                Value::Array(items) => items.iter().any(|item| holds_value(item, part)),
+                _ => false,
+            }
+    }
+
+    /// The error of a turn whose build provider authentication prevented is
+    /// read by a process of the previous release: a 0.9.19 process that
+    /// receives it (a reply across mixed versions, a stored value after a
+    /// step back) decodes it with its own types. It must decode there, with
+    /// no typed reason, which is what 0.9.19 itself wrote for this failure,
+    /// and with every member 0.9.19 knows unchanged. The error as this
+    /// release writes it is byte for byte what the released type writes: it
+    /// holds no member the released type lacks, and the typed failure is
+    /// not in it.
+    #[test]
+    fn a_provider_auth_failed_turns_error_decodes_with_the_released_v0_9_19_types() {
+        use released_v0_9_19_turn_error as released;
+
+        let failure = crate::service::SessionProviderAuthFailure {
+            kind: crate::AuthErrorKind::UserReauthRequired,
+            provider: crate::Provider::OpenAI,
+            realm_id: Some(crate::RealmId::parse("global").expect("a realm id")),
+            binding_id: Some(crate::BindingId::parse("copilot_openai").expect("a binding id")),
+        };
+        let cause = crate::lifecycle::CoreApplyFailureCause::from_session_error(
+            &crate::service::SessionError::provider_auth_failure(failure.clone()),
+        );
+        let error = failed_turn_error_of(&cause);
+        let wire = serde_json::to_string(&error).expect("serialize");
+        let written: Value = serde_json::from_str(&wire).expect("the error is JSON");
+        assert!(
+            !holds_value(
+                &written,
+                &serde_json::to_value(&failure).expect("the failure encodes")
+            ),
+            "the turn's error does not hold the typed failure: {wire}"
+        );
+
+        let decoded: released::TurnErrorMetadata = serde_json::from_str(&wire)
+            .unwrap_or_else(|error| panic!("the released types decode the error: {error}: {wire}"));
+        assert_eq!(
+            serde_json::to_string(&decoded).expect("the released value encodes"),
+            wire,
+            "the error as written is byte for byte what the released type writes"
+        );
+        let released::TurnErrorMetadata {
+            kind,
+            terminal,
+            outcome,
+            detail,
+            provider,
+            model,
+            retryable,
+            reason,
+        } = decoded.clone();
+        assert_eq!(
+            reason, None,
+            "0.9.19 wrote no typed reason for this failure"
+        );
+        assert_eq!(
+            (kind, terminal, outcome, detail, provider, model, retryable),
+            (
+                error.kind,
+                error.terminal,
+                error.outcome,
+                error.detail.clone(),
+                error.provider.clone(),
+                error.model.clone(),
+                error.retryable,
+            ),
+            "every member the released type knows is unchanged"
+        );
+        // What the released process holds is what 0.9.19 wrote for this
+        // failure: the runtime apply failure over the message, nothing more.
+        assert_eq!(
+            serde_json::to_value(&decoded).expect("the released value encodes"),
+            serde_json::to_value(TurnErrorMetadata::runtime_apply_failure(cause.message()))
+                .expect("the error encodes"),
+        );
+    }
+
     /// A refused scoped tool grant gate is a typed reason: the agent error's
     /// report carries it, and its wire form is the refusal under the
     /// `tool_grant_gate_refused` tag, which reads back to the same reason.

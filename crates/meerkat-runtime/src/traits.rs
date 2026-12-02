@@ -264,6 +264,16 @@ pub enum RuntimeDriverError {
     /// refusal's fields. Boxed to keep the error small.
     #[error("{0}")]
     ReasoningEffortRefused(Box<meerkat_core::ReasoningEffortRefusal>),
+
+    /// Provider authentication prevented the build of the client a
+    /// session's LLM reconfiguration, or the judgment of its target, asked
+    /// for: for example a sign-in that requires a new sign-in. Nothing was
+    /// applied: the session keeps its identity, its client and its stored
+    /// params. The message is the failure's public text, which holds typed
+    /// routing facts only (and what to do, when the provider runtime stated
+    /// a detail); read the failure's fields. Boxed to keep the error small.
+    #[error("{}", .0.public_message())]
+    ProviderAuthFailed(Box<meerkat_core::service::DetailedProviderAuthFailure>),
 }
 
 impl RuntimeDriverError {
@@ -277,6 +287,23 @@ impl RuntimeDriverError {
             Self::ReasoningEffortRefused(refusal) => Some(meerkat_core::SessionError::Agent(
                 meerkat_core::AgentError::ReasoningEffortRefused(refusal.clone()),
             )),
+            _ => None,
+        }
+    }
+
+    /// The typed session error for a reconfiguration whose client build
+    /// provider authentication prevented ([`Self::ProviderAuthFailed`]), or
+    /// `None` for any other error. Surfaces use it so the failure keeps the
+    /// wire form a session build's provider-auth failure has, instead of
+    /// becoming an internal error.
+    pub fn provider_auth_session_error(&self) -> Option<meerkat_core::SessionError> {
+        match self {
+            Self::ProviderAuthFailed(detailed) => Some(
+                meerkat_core::SessionError::provider_auth_failure_with_detail(
+                    detailed.failure.clone(),
+                    detailed.detail,
+                ),
+            ),
             _ => None,
         }
     }
@@ -607,6 +634,63 @@ mod tests {
             .reasoning_effort_refused_session_error()
             .is_none()
         );
+        assert!(error.hosting_session_error().is_none());
+        assert!(error.teardown_in_progress_session_error().is_none());
+    }
+
+    /// A reconfiguration whose client build provider authentication
+    /// prevented projects the session error a session build has: the same
+    /// typed data, and the failure's public text. No other error projects
+    /// it, and it projects no other typed session error.
+    #[test]
+    fn a_reconfiguration_without_provider_auth_projects_the_builds_session_error() {
+        let failure = meerkat_core::service::SessionProviderAuthFailure {
+            kind: meerkat_core::AuthErrorKind::UserReauthRequired,
+            provider: meerkat_core::Provider::OpenAI,
+            realm_id: Some(meerkat_core::RealmId::parse("global").unwrap()),
+            binding_id: Some(meerkat_core::BindingId::parse("copilot_openai").unwrap()),
+        };
+        // A detail the provider runtime stated rides beside the failure and
+        // reaches the session error's data and text.
+        let refused = Some(meerkat_core::AuthFailureDetail::TokenExchangeRefused);
+        let detailed = RuntimeDriverError::ProviderAuthFailed(Box::new(
+            meerkat_core::service::DetailedProviderAuthFailure::new(failure.clone(), refused),
+        ));
+        let detailed_session_error = detailed
+            .provider_auth_session_error()
+            .expect("a provider-auth failure has a typed session error");
+        assert_eq!(
+            detailed_session_error.provider_auth_failure_detail(),
+            refused
+        );
+        assert_eq!(
+            detailed_session_error.provider_auth_failure_data(),
+            Some(failure.clone())
+        );
+        assert_eq!(detailed.to_string(), detailed_session_error.to_string());
+
+        let error = RuntimeDriverError::ProviderAuthFailed(Box::new(
+            meerkat_core::service::DetailedProviderAuthFailure::new(failure.clone(), None),
+        ));
+        assert_eq!(error.to_string(), failure.public_message());
+
+        let session_error = error
+            .provider_auth_session_error()
+            .expect("a provider-auth failure has a typed session error");
+        assert_eq!(
+            session_error.provider_auth_failure_data(),
+            Some(failure.clone())
+        );
+        assert_eq!(
+            session_error.structured_data(),
+            meerkat_core::SessionError::provider_auth_failure(failure).structured_data()
+        );
+        assert!(
+            RuntimeDriverError::Internal("another failure".to_string())
+                .provider_auth_session_error()
+                .is_none()
+        );
+        assert!(error.reasoning_effort_refused_session_error().is_none());
         assert!(error.hosting_session_error().is_none());
         assert!(error.teardown_in_progress_session_error().is_none());
     }

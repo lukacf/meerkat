@@ -321,15 +321,18 @@ pub enum InboundIdClaim {
 /// bound of a pass is counted from where the pass starts to wait for the
 /// session's gate. Every one of these ends
 /// answers its caller at the bound of its pass (where the runtime's
-/// cleanup runtime could not be started at all, the sends run in the
-/// caller, to their end), and a caller that is
-/// about to take the wire to the session's peers away waits for the
+/// cleanup runtime could not be started at all, the sends of a pass run in
+/// its caller, to their end, and the exact cancel, which needs that
+/// runtime, fails before any pass), and a caller that is
+/// about to take the wire to the session's peers away has the runtime send
+/// what the session still owes and waits for the
 /// session's sends in flight first, under a bound of its own: a mob's
 /// retirement of a member whose runtime the retiring process itself holds
 /// cancels the member's queued inputs this way, detaches the member's
-/// ingress, cancels what the member accepted in between,
-/// waits once for a bound of its own (a third of a retire's budget), and
-/// then
+/// ingress, cancels what the member accepted in between, has the runtime
+/// send what the session still owes,
+/// waits once, both for one bound of its own (a third of a retire's
+/// budget), and then
 /// removes it from its peers' trust. So an answer is handed to its
 /// transport while its sender still accepts the member's frames, unless its
 /// send outlasts that wait: it may then meet a peer that drops it, and it
@@ -337,12 +340,23 @@ pub enum InboundIdClaim {
 /// not yet covered: its queued inputs are ended only when its host releases
 /// it at the archive, after the trust is removed, and their answers can
 /// still reach nobody. The observer of an input's own
-/// end is a task nothing waits for, and it claims before it sends. Where it
-/// is the first to claim and the wire to the sender is taken away before
-/// its send, the claimed answer reaches nobody and is not sent again. Two
-/// ends are still claimed by that observer first: an input that a run had
-/// only staged when a retirement cancelled the run, and an input recalled
-/// just before a retirement.
+/// end is a task nothing waits for, and it claims before it sends. Its send
+/// is counted for the session from before its claim until it returns, as
+/// the sends of a pass are, so a caller's wait for the sends in flight
+/// covers it. It is the only sender for an input that a run had taken when
+/// that run was cancelled and for a recalled input (the run's terminal and
+/// the recall end them, no pass does), and it may not have got to them when
+/// a caller is about to take the wire away. Such a caller therefore has the
+/// runtime send what the session still owes first, through the session's
+/// comms runtime, which the caller hands it: the pass of an exact cancel and
+/// of a retire sends through the comms runtime the session's comms drain
+/// serves, and that drain serves none once the session's peer ingress is
+/// detached, so after a detach such a pass sends nothing. What the observer
+/// has not claimed is claimed and sent by the caller's pass, and what it
+/// has claimed is waited for. The same call first ends the session for the
+/// records held marked, so that their answers are owed and sent while the
+/// wire stands; it is for a caller that ends the session, and the retire
+/// that follows finds no marked record left to end.
 ///
 /// - The pass of a stop, of an unregister, of a destroy and of the sweep of
 ///   a retired runtime sends in work the runtime owns as well, and its

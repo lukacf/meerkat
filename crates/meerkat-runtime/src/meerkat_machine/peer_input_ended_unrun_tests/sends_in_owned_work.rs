@@ -260,6 +260,123 @@ async fn a_send_the_transport_refuses_after_the_retire_answered_is_not_sent_agai
          retire's answer, answers sent once the transport had answered, the answer still owed)"
     );
 }
+
+/// A MARKED MESSAGE, BEFORE THE WIRE GOES. The session's machine holds a
+/// marked record. A caller that ends the session and is about to take the
+/// wire to its peers away has the runtime send what the session still owes,
+/// through the comms runtime it hands it, before any retire; then the
+/// session is retired.
+///
+/// - The call ends the session for the marked record: its answer is sent
+///   before any retire, as unfinished, and after it nothing is owed and no
+///   mark stands.
+/// - The retire that follows finds nothing left to end: it answers, and no
+///   further answer is claimed or sent.
+#[tokio::test]
+async fn a_marked_message_is_answered_before_the_wire_goes_and_the_retire_after_it_ends_nothing() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle, runtime, interaction, sender) =
+        session_with_a_marked_message(&machine).await;
+    let authority = authority_of(&machine, &session_id).await;
+    let comms: Arc<dyn meerkat_core::agent::CommsRuntime> = runtime.clone();
+    // The transport answers the one send as soon as it is handed over.
+    runtime.answer();
+
+    tokio::time::timeout(BOUND, async {
+        machine
+            .send_owed_peer_end_answers_before_wire_removal(&session_id, &comms)
+            .await;
+        machine.wait_owed_peer_end_answer_sends(&session_id).await;
+    })
+    .await
+    .expect("the send before the wire goes ends");
+    let before_any_retire = (
+        runtime.sent(),
+        handle.end_answer_owed(interaction).is_some(),
+        is_marked(&authority, interaction),
+    );
+
+    let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
+    let retired = tokio::time::timeout(
+        BOUND,
+        crate::traits::RuntimeControlPlane::retire(machine.as_ref(), &runtime_id),
+    )
+    .await
+    .expect("the retire answers")
+    .map(|_| ())
+    .map_err(|error| error.to_string());
+    tokio::time::timeout(BOUND, machine.wait_owed_peer_end_answer_sends(&session_id))
+        .await
+        .expect("no send is in flight after the retire");
+    assert_eq!(
+        (
+            before_any_retire,
+            retired,
+            runtime.claimed(),
+            runtime.sent().len()
+        ),
+        (
+            (
+                vec![(interaction, sender, PeerInputEndOutcome::EndedUnfinished)],
+                false,
+                false
+            ),
+            Ok(()),
+            1,
+            1
+        ),
+        "((answers sent before any retire, an answer still owed then, the record still \
+         marked then), the retire's answer, answers claimed in all, answers sent in all)"
+    );
+}
+
+/// A COMMS RUNTIME THAT IS NOT THE SESSION'S. The session's machine holds a
+/// marked record; its caller hands the send before the wire goes the comms
+/// runtime of another session of the same machine. Both runtimes here claim
+/// an owed answer as the comms runtime does: through their own session's
+/// peer interaction handle, before any transport.
+///
+/// - Nothing is claimed and nothing is sent, through either runtime: the
+///   handed runtime's own session owes no answer under the id.
+/// - The session is ended for its marked record all the same, and the
+///   answer stays owed in the session it belongs to.
+#[tokio::test]
+async fn a_comms_runtime_of_another_session_sends_nothing_before_the_wire_goes() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, handle, runtime, interaction, sender) =
+        session_with_a_marked_message(&machine).await;
+    let authority = authority_of(&machine, &session_id).await;
+    let (other_session, other_handle) = idle_session(&machine).await;
+    let other_runtime = ParkedTransport::installed(&machine, &other_session, &other_handle).await;
+    let other_comms: Arc<dyn meerkat_core::agent::CommsRuntime> = other_runtime.clone();
+    // Either transport would answer a send as soon as it is handed over.
+    runtime.answer();
+    other_runtime.answer();
+
+    tokio::time::timeout(BOUND, async {
+        machine
+            .send_owed_peer_end_answers_before_wire_removal(&session_id, &other_comms)
+            .await;
+        machine.wait_owed_peer_end_answer_sends(&session_id).await;
+    })
+    .await
+    .expect("the send before the wire goes ends");
+    assert_eq!(
+        (
+            other_runtime.claimed(),
+            other_runtime.sent(),
+            runtime.claimed(),
+            runtime.sent(),
+            handle.end_answer_owed(interaction),
+            is_marked(&authority, interaction),
+        ),
+        (0, Vec::new(), 0, Vec::new(), unfinished(sender), false),
+        "(answers claimed through the handed runtime, answers it sent, answers claimed through \
+         the session's own runtime, answers that one sent, the answer owed in the session, the \
+         record still marked)"
+    );
+}
+
 /// A REGISTRATION REMOVED WHILE A SEND IS IN FLIGHT. The exact cancel of a
 /// queued peer message claims its answer and goes on at the bound of its
 /// pass while the transport has not answered; the session is then

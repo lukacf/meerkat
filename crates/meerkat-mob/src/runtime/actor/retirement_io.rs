@@ -499,6 +499,13 @@ enum RetirementQuiesce {
 /// member's comms runtime: the ingress detach ended the session's drain,
 /// and with it the runtime's own hold of the comms runtime it served.
 ///
+/// That call of the runtime first ends the session for the records it
+/// holds marked (an input abandoned with its effect in the session's
+/// history while the session lived on), so that their answers are owed and
+/// sent here and not at the runtime's retire, which the archive runs after
+/// the member is gone from its peers' trust. It is therefore made only for
+/// a retirement that ends the session.
+///
 /// It is private to the retirement's stages and has one call, in the quiesce
 /// after the detach, for a retirement that ends the session: the earlier
 /// quiesces do not wait (nothing between them and that one takes the wire

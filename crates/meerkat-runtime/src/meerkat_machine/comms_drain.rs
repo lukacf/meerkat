@@ -575,11 +575,21 @@ impl MeerkatMachine {
     }
 
     /// Send, through `runtime`, what `session_id` still owes for peer inputs
-    /// that ended before a run finished with them, for a caller that is
-    /// about to take the wire to the session's peers away and has already
-    /// ended the session's work (its runs cancelled, its queued inputs
-    /// cancelled). `runtime` is the session's own comms runtime, which the
+    /// that ended before a run finished with them, for a retirement that
+    /// ends the session: a caller that is about to take the wire to the
+    /// session's peers away, has already ended the session's work (its runs
+    /// cancelled, its queued inputs cancelled) and retires the session
+    /// afterwards. `runtime` is the session's own comms runtime, which the
     /// caller holds.
+    ///
+    /// It first ends the session for the records the machine holds marked
+    /// (an input abandoned with its effect already in the session's history
+    /// while the session lived on): such a record's answer becomes owed only
+    /// when the session ends, and the retire, which runs after the wire is
+    /// gone, would make it owed too late to be sent. The step is made under
+    /// the session's mutation gate, as every end makes its answers owed;
+    /// the retire that follows finds no marked record left to end. A caller
+    /// that keeps the session must not call this.
     ///
     /// An input a run had taken is ended by that run's terminal, and a
     /// recalled input by its recall: no pass of an end sends those answers,
@@ -601,21 +611,66 @@ impl MeerkatMachine {
     /// (a mob retirement does, before it removes the member from its peers'
     /// trust) has ended that drain. Every send claims its entry through the
     /// runtime's own machine first, so a runtime that is not this session's
-    /// finds nothing owed under the ids and sends nothing.
+    /// finds nothing owed under the ids and sends nothing: nothing is
+    /// refused, the session is ended for its marked records all the same,
+    /// and every answer stays owed in this session.
     ///
-    /// With nothing owed it takes no gate and waits for nothing. Its caller
-    /// goes on after the bound of a pass at the latest, where the cleanup
-    /// runtime runs the sends.
+    /// With no marked record and nothing owed it takes no gate and waits
+    /// for nothing. It has no bound of its own for the gate of the marked
+    /// records' step: its caller bounds the call. The pass goes on after its
+    /// own bound at the latest, where the cleanup runtime runs the sends.
     pub async fn send_owed_peer_end_answers_before_wire_removal(
         &self,
         session_id: &SessionId,
         runtime: &Arc<dyn meerkat_core::agent::CommsRuntime>,
     ) {
+        self.end_session_for_marked_peer_inputs_ahead_of_retire(session_id)
+            .await;
         if !self.owes_a_peer_end_answer(session_id).await {
             return;
         }
         self.send_owed_peer_end_answers(session_id, Some(runtime))
             .await;
+    }
+
+    /// End the session of `session_id`, for the records its machine holds
+    /// marked, ahead of its retire: each becomes the owed unfinished answer,
+    /// as at a retire. With no marked record no gate is taken. On a session
+    /// that needs a durability reload under another holder of its gate
+    /// nothing is ended: the claims of its answers would be refused.
+    async fn end_session_for_marked_peer_inputs_ahead_of_retire(&self, session_id: &SessionId) {
+        let holds_a_mark = {
+            let sessions = self.sessions.read().await;
+            sessions.get(session_id).is_some_and(|entry| {
+                !entry
+                    .dsl_authority
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .state()
+                    .peer_inputs_ended_in_history
+                    .is_empty()
+            })
+        };
+        if !holds_a_mark {
+            return;
+        }
+        let Ok(Some(_gate)) = self
+            .lock_current_live_session_mutation_gate(session_id)
+            .await
+        else {
+            return;
+        };
+        let driver = {
+            let sessions = self.sessions.read().await;
+            let Some(entry) = sessions.get(session_id) else {
+                return;
+            };
+            entry.driver.clone()
+        };
+        driver
+            .lock()
+            .await
+            .end_session_for_marked_peer_inputs_ahead_of_retire();
     }
 
     /// [`Self::send_owed_peer_end_answers_through_drain_runtime`] for the

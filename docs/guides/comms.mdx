@@ -1003,7 +1003,8 @@ learned nothing about its input.
   holds does that: it cancels the member's queued
   inputs by the exact cancel of each and its active turn, detaches the
   member's ingress, cancels in the same way what the member accepted in
-  between, then waits until
+  between, then has the runtime send what the session still owes and waits
+  until
   none of the session's owed answers has its send in flight, for at most 10
   seconds (a third of the 30 seconds a retire gives its caller), and then
   removes the member from its peers' trust. A retirement
@@ -1021,8 +1022,9 @@ learned nothing about its input.
   the member accepts before its ingress is detached, while the retirement's
   first cancels run or after them, is ended by the cancels that follow the
   detach and is answered while the wire stands. One that had already started
-  a run is cancelled with its run and is among the ends not yet cured
-  (below). A frame that reaches the member after the detach is never
+  a run is cancelled with its run and is answered the same way, by the
+  retirement's own send of what the session still owes. A frame that reaches
+  the member after the detach is never
   admitted, and nothing is owed for it. The cancels run one
   after another and each can take up to the bound of its pass, so over
   several queued inputs the cancels and the wait can outlast those 30
@@ -1031,11 +1033,33 @@ learned nothing about its input.
   and runs on to its end without another retire, the sends go on, and a
   retire made while it runs is answered its stage at once.
   The observer of an input's own end is a task nothing waits for, and it
-  claims before it sends. Where it is the first to claim and the wire to
-  the sender is taken away before its send, the claimed answer reaches
-  nobody and is not sent again. Two ends are still claimed by that observer
-  first: an input that a run had only staged when a retirement cancelled the
-  run, and an input recalled just before a retirement.
+  claims before it sends. Its send is counted for the session from before
+  its claim until it returns, as the sends of a pass are, so the
+  retirement's wait covers it. An input that a run had taken when the
+  retirement cancelled the run, and an input recalled just before a
+  retirement, are ended by the run's terminal and by the recall, and that
+  observer sends their answers, when it gets to them. So after the
+  detach and the cancels that follow it the retirement has the runtime send
+  what the session still owes
+  (`MeerkatMachine::send_owed_peer_end_answers_before_wire_removal`) before
+  it waits, both within those 10 seconds: an answer the observer has not
+  claimed is claimed and sent by that pass, and one it has claimed is waited
+  for. The retirement hands that function the member's comms runtime. The
+  runtime holds none by then: a session's comms drain serves a comms runtime
+  only while the session's peer ingress is attached, and the pass of an
+  exact cancel and of a retire sends through the runtime that drain serves,
+  so after the ingress detach such a pass sends nothing. A comms runtime that
+  is not the session's sends nothing through the function, since every send
+  claims its answer through the runtime's own session first. The function
+  first ends the session for the records the runtime holds marked (a request
+  or a message whose input was abandoned with its effect already in the
+  session's history while the session lived on), so that their answers are
+  owed and sent while the wire stands; the retire that follows finds no
+  marked record left to end. It is for a retirement that ends the session: a
+  retirement that keeps the member's session for its next incarnation runs
+  neither it nor the wait. A host that detaches a session's peer ingress
+  itself, ends the session and then takes the wire away is to call it the
+  same way, with the session's comms runtime, and then wait.
 - The pass of a stop, of an unregister, of a destroy and of the sweep of a
   retired runtime sends in work the runtime owns as well, and its sends are
   not cut. The end waits for them for up to 5 seconds and goes on; the 5

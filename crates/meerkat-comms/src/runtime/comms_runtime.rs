@@ -1706,6 +1706,41 @@ impl CoreCommsRuntime for CommsRuntime {
         self.subscriber_registry.lock().remove(&id.0)
     }
 
+    fn return_interaction_subscriber(
+        &self,
+        id: &meerkat_core::InteractionId,
+        subscriber: tokio::sync::mpsc::Sender<meerkat_core::AgentEvent>,
+    ) {
+        // A reserved stream's sender goes back only while its stream still
+        // stands: a stream whose registry entry is gone gets nothing back,
+        // and the sender is dropped here. The stream registry's lock is held
+        // across the insert, so an end that removes the entry and then the
+        // sender removes this sender too.
+        let streams = self.interaction_stream_registry.lock();
+        if streams.contains_key(&id.0) {
+            self.subscriber_registry.lock().insert(id.0, subscriber);
+            return;
+        }
+        // No stream entry. That is the standing state of a subscription this
+        // runtime's own event injector made, which reserves no stream, and
+        // also the state of a reserved stream that has ended. Only the
+        // former goes back, and it is told by its recorded id, never by the
+        // missing entry: a reserved stream's id is not among the injector's,
+        // so a stream that ended, however it ended, gets nothing back.
+        if subscriber.is_closed() {
+            // The subscription's receiver is gone: nobody reads it.
+            return;
+        }
+        if !self.injected_subscription_ids.lock().contains(&id.0) {
+            return;
+        }
+        // Never over a sender that is registered under the id.
+        self.subscriber_registry
+            .lock()
+            .entry(id.0)
+            .or_insert(subscriber);
+    }
+
     fn mark_interaction_complete(&self, id: &meerkat_core::InteractionId) {
         self.mark_interaction_complete(id.0);
     }
@@ -1989,6 +2024,10 @@ pub struct CommsRuntime {
     bridge_bootstrap_token: String,
     require_peer_auth: bool,
     subscriber_registry: crate::event_injector::SubscriberRegistry,
+    /// The ids of the subscriptions this runtime's own event injector made
+    /// without a stream reservation (bounded, oldest out). Read only by the
+    /// give-back of a subscription's sender that has no stream entry.
+    injected_subscription_ids: crate::event_injector::SharedInjectedSubscriptionIds,
     interaction_stream_registry: InteractionStreamRegistry,
     /// Bounded, short-lived projection of machine-owned abandoned terminals.
     /// It lets a two-step caller observe a typed reason when abandonment wins
@@ -2233,6 +2272,7 @@ impl CommsRuntime {
             keypair: Arc::new(keypair),
             require_peer_auth: config.require_peer_auth,
             subscriber_registry: crate::event_injector::new_subscriber_registry(),
+            injected_subscription_ids: crate::event_injector::new_injected_subscription_ids(),
             interaction_stream_registry: Arc::new(Mutex::new(HashMap::new())),
             interaction_stream_abandonments: Arc::new(Mutex::new(HashMap::new())),
             peer_comms_handle,
@@ -2419,6 +2459,7 @@ impl CommsRuntime {
             keypair: Arc::new(keypair),
             require_peer_auth: true,
             subscriber_registry: crate::event_injector::new_subscriber_registry(),
+            injected_subscription_ids: crate::event_injector::new_injected_subscription_ids(),
             interaction_stream_registry: Arc::new(Mutex::new(HashMap::new())),
             interaction_stream_abandonments: Arc::new(Mutex::new(HashMap::new())),
             peer_comms_handle,
@@ -2555,6 +2596,7 @@ impl CommsRuntime {
             keypair: Arc::new(keypair),
             require_peer_auth: true,
             subscriber_registry: crate::event_injector::new_subscriber_registry(),
+            injected_subscription_ids: crate::event_injector::new_injected_subscription_ids(),
             interaction_stream_registry: Arc::new(Mutex::new(HashMap::new())),
             interaction_stream_abandonments: Arc::new(Mutex::new(HashMap::new())),
             peer_comms_handle,
@@ -3967,10 +4009,15 @@ impl CommsRuntime {
                 // Transport-only local stream: drop the channel and
                 // subscriber entries directly. Without a DSL twin there's no
                 // CAS, so double-completion is a benign no-op against the maps.
-                self.subscriber_registry.lock().remove(&interaction_id);
+                // The stream's entry goes before the subscriber's: a reserved
+                // stream's sender is given back only under the stream
+                // registry's lock and only while the entry stands, so one
+                // given back before this end is removed by the subscriber
+                // removal that follows.
                 self.interaction_stream_registry
                     .lock()
                     .remove(&interaction_id);
+                self.subscriber_registry.lock().remove(&interaction_id);
             }
         }
     }
@@ -4157,9 +4204,10 @@ impl CommsRuntime {
     /// inherent methods (e.g. `inject_with_interaction_id`) that are not part of
     /// the cross-crate `EventInjector` trait surface.
     fn event_injector_concrete(&self) -> crate::CommsEventInjector {
-        crate::CommsEventInjector::new(
+        crate::CommsEventInjector::for_runtime(
             self.router.inbox_sender().clone(),
             self.subscriber_registry.clone(),
+            self.injected_subscription_ids.clone(),
         )
     }
 
@@ -4167,9 +4215,10 @@ impl CommsRuntime {
     pub fn interaction_event_injector(
         &self,
     ) -> Arc<dyn meerkat_core::event_injector::SubscribableInjector> {
-        Arc::new(crate::CommsEventInjector::new(
+        Arc::new(crate::CommsEventInjector::for_runtime(
             self.router.inbox_sender().clone(),
             self.subscriber_registry.clone(),
+            self.injected_subscription_ids.clone(),
         ))
     }
 
@@ -4412,8 +4461,12 @@ impl meerkat_core::handles::InteractionStreamCleanupObserver for CommsRuntime {
         if let Some(reason) = abandon_reason {
             self.record_interaction_stream_abandonment(id, reason);
         }
-        self.subscriber_registry.lock().remove(&id);
+        // The stream's entry goes before the subscriber's: a reserved
+        // stream's sender is given back only under the stream registry's
+        // lock and only while the entry stands, so one given back before
+        // this end is removed by the subscriber removal that follows.
         self.interaction_stream_registry.lock().remove(&id);
+        self.subscriber_registry.lock().remove(&id);
     }
 }
 
@@ -5022,6 +5075,10 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[path = "inbox_read_rows.rs"]
     mod inbox_read_rows;
+    // The sender of an injected subscription, taken and given back.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "injected_subscription_rows.rs"]
+    mod injected_subscription_rows;
     // What a send answers when the message is larger than the stream
     // transport carries.
     #[cfg(feature = "workspace-tests")]
@@ -12375,6 +12432,85 @@ mod tests {
             matches!(result, Err(StreamError::NotReserved(_))),
             "attach after completed should return NotReserved"
         );
+    }
+
+    /// A sender taken by the lookup and given back is found by a lookup
+    /// while its stream still stands, and it is the stream's own sender. A
+    /// stream that ended meanwhile gets nothing back: once its consumer is
+    /// dropped, or the stream is completed or abandoned, a give-back leaves
+    /// the lookup empty.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_sender_given_back_is_found_only_while_its_stream_stands() {
+        #[derive(Debug, Clone, Copy)]
+        enum End {
+            ConsumerDropped,
+            Completed,
+            Abandoned,
+        }
+
+        async fn reserved_stream(
+            runtime: &CommsRuntime,
+        ) -> (meerkat_core::InteractionId, EventStream) {
+            let (receipt, stream) = CoreCommsRuntime::send_and_stream(
+                runtime,
+                CommsCommand::Input {
+                    blocks: None,
+                    session_id: meerkat_core::SessionId::new(),
+                    body: "hello".to_string(),
+                    handling_mode: meerkat_core::types::HandlingMode::Queue,
+                    source: meerkat_core::InputSource::Rpc,
+                    stream: InputStreamMode::ReserveInteraction,
+                    allow_self_session: true,
+                },
+            )
+            .await
+            .expect("the input is queued with its stream reserved");
+            match receipt {
+                SendReceipt::InputAccepted {
+                    interaction_id,
+                    stream_reserved: true,
+                } => (interaction_id, stream),
+                other => panic!("expected InputAccepted with a reserved stream, got: {other:?}"),
+            }
+        }
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let runtime = inproc_only_with_test_peer_authority(&format!("give-back-{suffix}"));
+
+        let (standing, _consumer) = reserved_stream(&runtime).await;
+        let taken = CoreCommsRuntime::interaction_subscriber(&runtime, &standing)
+            .expect("the stream's sender is found by the lookup");
+        assert!(
+            CoreCommsRuntime::interaction_subscriber(&runtime, &standing).is_none(),
+            "the lookup removes the sender"
+        );
+        CoreCommsRuntime::return_interaction_subscriber(&runtime, &standing, taken.clone());
+        let found = CoreCommsRuntime::interaction_subscriber(&runtime, &standing)
+            .expect("a sender given back while its stream stands is found by a lookup");
+        assert!(
+            found.same_channel(&taken),
+            "the sender found is the one that was given back"
+        );
+
+        for end in [End::ConsumerDropped, End::Completed, End::Abandoned] {
+            let (ended, consumer) = reserved_stream(&runtime).await;
+            let taken = CoreCommsRuntime::interaction_subscriber(&runtime, &ended)
+                .expect("the stream's sender is found by the lookup");
+            match end {
+                End::ConsumerDropped => drop(consumer),
+                End::Completed => runtime.mark_interaction_complete(ended.0),
+                End::Abandoned => runtime.abandon_interaction_stream(
+                    ended.0,
+                    meerkat_core::InteractionStreamAbandonReason::TerminalDeliveryFailed,
+                ),
+            }
+            CoreCommsRuntime::return_interaction_subscriber(&runtime, &ended, taken);
+            assert!(
+                CoreCommsRuntime::interaction_subscriber(&runtime, &ended).is_none(),
+                "{end:?}: a stream that ended gets nothing back"
+            );
+        }
     }
 
     #[tokio::test]

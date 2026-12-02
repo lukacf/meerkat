@@ -297,3 +297,168 @@ async fn a_requeue_stop_of_an_in_flight_job_end_turn_keeps_nothing_for_the_next_
          close and runs nothing"
     );
 }
+
+/// What a job's end is left as when it arrives while a resumed run is in
+/// flight and that run's executor then answers that the session is
+/// unavailable.
+#[derive(Debug, PartialEq, Eq)]
+struct BesideAResumedRun {
+    /// Whether the machine admitted the job-end turn while the resumed run
+    /// was in flight, and the input its refusal names.
+    admitted: bool,
+    refusal_names_the_job_end_plan: bool,
+    /// Whether the store holds a row for the refused continuation.
+    job_end_row_after_the_refusal: bool,
+    /// What the store holds for the resumed run's own input after the
+    /// teardown: its phase, its terminal, whether it names the run as its
+    /// last run, and whether it carries the stop's requeue mark.
+    run_input_after_the_teardown: Option<(InputLifecycleState, String, bool, bool)>,
+    /// How many dispatches the torn-down registration's executor received,
+    /// and whether any of them carried the continuation.
+    dispatched_before_the_teardown: (usize, bool),
+    /// Whether the resumed run's tail stands after the teardown.
+    tail_stands_after_the_teardown: bool,
+    /// The next start's dispatches, in order: the kind of each, whether it
+    /// carries the resumed run's input, and whether it carries the
+    /// continuation.
+    dispatched_at_the_next_start: Vec<(Option<RuntimeExecutionKind>, bool, bool)>,
+    /// Whether the store holds a row for the continuation once the next
+    /// start's resumed run has ended.
+    job_end_row_after_the_next_start: bool,
+}
+
+/// A job's end arrives while a resumed run is in flight. The machine admits
+/// a job-end turn only while no turn is active, so the continuation is
+/// refused there and nothing of it is stored: its producer keeps the
+/// completion and asks again. The executor then answers the resumed run
+/// that the session is unavailable, and the teardown keeps that run for the
+/// next start (see
+/// `a_resumed_dispatch_answered_session_unavailable_is_kept_for_the_next_start`
+/// in the resumed run's rows). So no job-end turn is ever queued behind the
+/// kept run: the run's input stays staged for it with the stop's mark, the
+/// next start resumes that run with its own input alone, and no dispatch of
+/// either registration carries the continuation.
+///
+/// What this row does not show: the producer asking again after the next
+/// start (it is not in this rig; the completion's own rows hold it), and a
+/// job's end past the chain's bound, which is admitted as an ordinary
+/// continuation whatever the phase.
+#[tokio::test]
+async fn a_job_end_beside_a_resumed_run_is_not_queued_and_the_run_is_kept_alone() {
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let restarted =
+        super::waits_across_a_restart::restart_with_waiting_steers(Arc::clone(&store), &[], true)
+            .await;
+    let session_id = restarted.rig.session_id.clone();
+    let batch = restarted.batch.clone();
+    let crashed_run = restarted.crashed_run.clone();
+
+    // The job's end, while the resumed run is in flight.
+    let job_end = job_end_turn();
+    let job_end_id = job_end.id().clone();
+    let admission = tokio::time::timeout(
+        Duration::from_secs(5),
+        restarted
+            .rig
+            .adapter
+            .accept_input_with_completion(&session_id, job_end),
+    )
+    .await
+    .expect("the admission answers");
+    let (admitted, refusal) = match admission {
+        Ok((outcome, _completion)) => (outcome.is_accepted(), String::new()),
+        Err(error) => (false, format!("{error:?}")),
+    };
+    let job_end_row_after_the_refusal =
+        stored_row(&store, &session_id, &job_end_id).await.is_some();
+
+    // The executor answers the resumed run that the session is unavailable.
+    restarted
+        .rig
+        .script
+        .step(RunnerStep::FailSessionUnavailable);
+    let registration_ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while restarted.rig.adapter.contains_session(&session_id).await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(registration_ended, "the teardown ends the registration");
+    let run_input_after_the_teardown =
+        stored_row(&store, &session_id, &batch).await.map(|stored| {
+            (
+                stored.seed.phase,
+                format!("{:?}", stored.seed.terminal_outcome),
+                stored.seed.last_run_id.as_ref() == Some(&crashed_run),
+                stored.state.stop_requeue.is_some(),
+            )
+        });
+    let before = dispatches(&restarted.rig);
+    let dispatched_before_the_teardown = (
+        before.len(),
+        before
+            .iter()
+            .any(|(_, inputs)| inputs.contains(&job_end_id)),
+    );
+    let tail_stands_after_the_teardown =
+        standing_tail_run(&store, &session_id).await == Some(crashed_run.clone());
+
+    // The next start, in a new process, over the same store.
+    let next = DurableSteerRig::with_adapter_for_session(
+        Arc::new(
+            MeerkatMachine::persistent_without_blobs(Arc::clone(&store))
+                .expect("persistent machine"),
+        ),
+        session_id.clone(),
+    )
+    .await;
+    next.wait_for_apply_calls(1).await;
+    next.script.step(RunnerStep::Finish);
+    next.wait_for_phase(&batch, InputLifecycleState::Consumed)
+        .await;
+    // Room for a turn that would follow the resumed run.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let read = BesideAResumedRun {
+        admitted,
+        refusal_names_the_job_end_plan: refusal.contains("ResolveStarterJobEndAdmissionPlan"),
+        job_end_row_after_the_refusal,
+        run_input_after_the_teardown,
+        dispatched_before_the_teardown,
+        tail_stands_after_the_teardown,
+        dispatched_at_the_next_start: dispatches(&next)
+            .into_iter()
+            .map(|(kind, inputs)| (kind, inputs.contains(&batch), inputs.contains(&job_end_id)))
+            .collect(),
+        job_end_row_after_the_next_start: stored_row(&store, &session_id, &job_end_id)
+            .await
+            .is_some(),
+    };
+    assert_eq!(
+        read,
+        BesideAResumedRun {
+            admitted: false,
+            refusal_names_the_job_end_plan: true,
+            job_end_row_after_the_refusal: false,
+            run_input_after_the_teardown: Some((
+                InputLifecycleState::Staged,
+                "None".to_string(),
+                true,
+                true
+            )),
+            dispatched_before_the_teardown: (1, false),
+            tail_stands_after_the_teardown: true,
+            dispatched_at_the_next_start: vec![(
+                Some(RuntimeExecutionKind::ResumeRun),
+                true,
+                false
+            )],
+            job_end_row_after_the_next_start: false,
+        },
+        "the job-end turn is refused while the resumed run is in flight and leaves no row; the \
+         teardown keeps the run with its own input alone; the next start resumes that run and \
+         runs nothing for the job's end (refusal: {refusal})"
+    );
+}

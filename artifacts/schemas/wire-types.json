@@ -232800,7 +232800,7 @@
                 "type": "null"
               }
             ],
-            "description": "The host's key of the caller whose call wrote this event: a mob\nmember's key for a member's session, a session key for a session that\nis no member's. It comes from the caller the host bound to the\nwriting service, never from a request. Absent on an event written\nwith no caller bound, on every event an earlier release wrote and on\nevery event of a store with no attributed face: such an event is\nnobody's own."
+            "description": "The host's key of whoever wrote this event. For a write that\ncarries no mark it is the caller the host bound to the writing\nservice: a mob member's key for a member's session, a session key\nfor a session that is no member's. For an item write that carries a\nmark for the attention weighing ledger it is the writer the host\nnamed in the mark: a member's key, or the host operator's principal\nas a key of the kind principal. It is never taken from a request.\nAbsent on an event written with no caller bound and no writer\nnamed, on a marked write whose principal is no valid owner key, on\nevery event an earlier release wrote and on every event of a store\nwith no attributed face: such an event is nobody's own."
           },
           "at": {
             "format": "date-time",

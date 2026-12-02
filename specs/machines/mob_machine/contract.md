@@ -386,9 +386,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `Shutdown`
 - `ForceCancel`(agent_identity: AgentIdentity)
 - `ConcludeObjective`(member_id: AgentIdentity, objective_id: String, outcome: String)
-- `BeginMemberReleaseClose`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken)
-- `ResolveMemberReleaseClosed`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId)
-- `EndMemberReleaseClose`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId)
 
 ## Surface-only Inputs
 - `FlowStatus`
@@ -626,6 +623,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecordMemberInstructionLineage`(agent_identity: AgentIdentity, root_identity: AgentIdentity)
 - `AuthorizeExternalPeerReciprocalTrustRemoval`(key: ExternalPeerKey, agent_identity: AgentIdentity)
 - `ResolvePeerWakeAdmission`(agent_identity: AgentIdentity, signer_peer_id: PeerId)
+- `BeginMemberReleaseClose`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId, fence_token: FenceToken)
+- `ResolveMemberReleaseClosed`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId)
+- `EndMemberReleaseClose`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId)
 
 ## Signals
 - `ObserveRuntimeReady`(agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, runtime_epoch_id: Option<RuntimeEpochId>)

@@ -8194,6 +8194,31 @@ where
             }
 
             if delivery_authority_ok {
+                // A job whose durable completion record this transcript
+                // already holds has been reported to the agent: the record
+                // names the job, its status and its result. Its end still
+                // counts as delivered (the event is emitted, the cursor
+                // moves); only the refresh notice, which would tell the same
+                // end a second time, is left out. The record names the job
+                // by the id of the registry's starter fact; the notice names
+                // it by the process-local enrichment's id, or by the
+                // operation id without one. Both are matched, so a missing
+                // enrichment does not tell the end twice.
+                let recorded_jobs: std::collections::HashSet<String> =
+                    if prepared_entries.is_empty() {
+                        std::collections::HashSet::new()
+                    } else {
+                        self.session
+                            .messages()
+                            .iter()
+                            .filter_map(|message| match message {
+                                Message::SystemNotice(notice) => {
+                                    notice.persisted_background_job_id().map(str::to_string)
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    };
                 for (entry, enrichment) in prepared_entries {
                     let job_id = enrichment
                         .as_ref()
@@ -8214,6 +8239,16 @@ where
                         terminal_status,
                         detail.clone(),
                     ));
+                    let recorded = recorded_jobs.contains(&job_id)
+                        || (!recorded_jobs.is_empty()
+                            && registry
+                                .classify_operation_starter_continuation(&entry.operation_id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|job| recorded_jobs.contains(&job.job_id)));
+                    if recorded {
+                        continue;
+                    }
 
                     let notice = background_job_completion_notice(
                         &entry.display_name,
@@ -12398,16 +12433,7 @@ struct CallingLlmToolAdmission {
 
 /// The owner-facing detail carried by a terminal operation outcome.
 fn terminal_outcome_detail(outcome: &crate::ops_lifecycle::OperationTerminalOutcome) -> String {
-    use crate::ops_lifecycle::OperationTerminalOutcome as Outcome;
-    match outcome {
-        Outcome::Completed(result) => result.content.clone(),
-        Outcome::Failed { error } => error.clone(),
-        Outcome::Aborted { reason } | Outcome::Cancelled { reason } => {
-            reason.clone().unwrap_or_default()
-        }
-        Outcome::Terminated { reason } => reason.clone(),
-        Outcome::Retired => String::new(),
-    }
+    outcome.owner_detail()
 }
 
 fn background_job_completion_notice(
@@ -41192,9 +41218,164 @@ mod tests {
         );
     }
 
+    /// An end whose durable completion record the transcript already holds
+    /// is not told a second time by a refresh notice, and still counts as
+    /// delivered: its event is emitted and the cursor passes it. Another end
+    /// of the same batch gets its notice.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_recorded_job_end_gets_no_refresh_notice_and_still_counts_as_delivered() {
+        use crate::completion_feed::tests::MockCompletionFeed;
+        use crate::types::{SystemNoticeBlock, SystemNoticeKind, SystemNoticeMessage};
+
+        struct RecordingClient {
+            first_request: Arc<std::sync::Mutex<Option<Vec<Message>>>>,
+        }
+
+        #[async_trait]
+        impl AgentLlmClient for RecordingClient {
+            async fn stream_response(
+                &self,
+                messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                _provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+            ) -> Result<super::LlmStreamResult, AgentError> {
+                self.first_request
+                    .lock()
+                    .expect("request lock")
+                    .get_or_insert_with(|| messages.to_vec());
+                Ok(super::LlmStreamResult::new(
+                    vec![AssistantBlock::Text {
+                        text: "ok".to_string(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                    normalized_test_usage(self, Usage::default()),
+                ))
+            }
+
+            fn provider(&self) -> crate::provider::Provider {
+                crate::provider::Provider::Other
+            }
+
+            fn model(&self) -> &'static str {
+                "recording-model"
+            }
+        }
+
+        let recorded = crate::ops::OperationId::new();
+        let unrecorded = crate::ops::OperationId::new();
+        let feed = Arc::new(MockCompletionFeed::new());
+        for (seq, id, content) in [
+            (1, &recorded, "RECORDED-RESULT"),
+            (2, &unrecorded, "OTHER-RESULT"),
+        ] {
+            feed.push(crate::completion_feed::CompletionEntry {
+                seq,
+                operation_id: id.clone(),
+                kind: crate::ops_lifecycle::OperationKind::BackgroundToolOp,
+                display_name: "shell".to_string(),
+                terminal_outcome: crate::ops_lifecycle::OperationTerminalOutcome::Completed(
+                    crate::ops::OperationResult {
+                        id: id.clone(),
+                        content: content.to_string(),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                ),
+                completed_at_ms: Some(1),
+            });
+        }
+        // Without process-local enrichment the notice would name the job by
+        // its operation id; the record names it by the id of the registry's
+        // starter fact. The two differ, and the end is still told once.
+        let registry = Arc::new(CompletionCursorRegistry::new());
+        registry
+            .starter_jobs
+            .lock()
+            .expect("starter jobs lock")
+            .insert(recorded.clone(), "job-recorded".to_string());
+        let mut session = crate::Session::new();
+        session.push(Message::SystemNotice(
+            SystemNoticeMessage::persisted_background_job(
+                "shell",
+                "job-recorded",
+                crate::event::BackgroundJobTerminalStatus::Completed,
+                "RECORDED-RESULT".to_string(),
+            ),
+        ));
+        let first_request = Arc::new(std::sync::Mutex::new(None));
+        let mut agent = with_test_turn_state_handle_for_session(
+            AgentBuilder::new()
+                .with_ops_lifecycle(registry.clone())
+                .with_completion_feed(feed),
+            session,
+        )
+        .build_standalone(
+            Arc::new(RecordingClient {
+                first_request: Arc::clone(&first_request),
+            }),
+            Arc::new(NoTools),
+            Arc::new(NoopStore),
+        )
+        .await;
+        let (tx, mut rx) = mpsc::channel(32);
+        agent
+            .run_with_events("go on".to_string().into(), tx)
+            .await
+            .expect("the run completes");
+
+        assert_eq!(registry.cursor(), 2, "both ends count as delivered");
+        let completion_events = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::event::AgentEvent::BackgroundJobCompleted { .. }
+                )
+            })
+            .count();
+        assert_eq!(completion_events, 2, "each end emits its event");
+
+        let request = first_request
+            .lock()
+            .expect("request lock")
+            .clone()
+            .expect("the model was asked");
+        let told: Vec<(String, bool)> = request
+            .iter()
+            .filter_map(|message| match message {
+                Message::SystemNotice(notice) if notice.kind == SystemNoticeKind::BackgroundJob => {
+                    Some(notice)
+                }
+                _ => None,
+            })
+            .flat_map(|notice| notice.blocks.iter())
+            .filter_map(|block| match block {
+                SystemNoticeBlock::BackgroundJob {
+                    job_id, persisted, ..
+                } => Some((job_id.clone(), *persisted)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            told,
+            vec![
+                ("job-recorded".to_string(), true),
+                (unrecorded.to_string(), false)
+            ],
+            "the recorded end is told by its record alone, the other by its notice"
+        );
+    }
+
     struct CompletionCursorRegistry {
         cursor: std::sync::atomic::AtomicU64,
         advance_failures_remaining: std::sync::atomic::AtomicUsize,
+        /// The starter fact's job id per operation, as the starter
+        /// classifier answers it for an ended operation.
+        starter_jobs: std::sync::Mutex<std::collections::HashMap<crate::ops::OperationId, String>>,
     }
 
     impl CompletionCursorRegistry {
@@ -41202,6 +41383,7 @@ mod tests {
             Self {
                 cursor: std::sync::atomic::AtomicU64::new(0),
                 advance_failures_remaining: std::sync::atomic::AtomicUsize::new(0),
+                starter_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
             }
         }
 
@@ -41209,6 +41391,7 @@ mod tests {
             Self {
                 cursor: std::sync::atomic::AtomicU64::new(0),
                 advance_failures_remaining: std::sync::atomic::AtomicUsize::new(advance_failures),
+                starter_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
             }
         }
 
@@ -41347,6 +41530,27 @@ mod tests {
             crate::ops_lifecycle::OpsLifecycleError,
         > {
             Ok(crate::ops_lifecycle::OperationCompletionWakeClass::Wake)
+        }
+
+        fn classify_operation_starter_continuation(
+            &self,
+            id: &crate::ops::OperationId,
+        ) -> Result<
+            Option<crate::ops_lifecycle::OperationStarterJob>,
+            crate::ops_lifecycle::OpsLifecycleError,
+        > {
+            Ok(self
+                .starter_jobs
+                .lock()
+                .map_err(|_| {
+                    crate::ops_lifecycle::OpsLifecycleError::Internal(
+                        "starter jobs lock poisoned".to_string(),
+                    )
+                })?
+                .get(id)
+                .map(|job_id| crate::ops_lifecycle::OperationStarterJob {
+                    job_id: job_id.clone(),
+                }))
         }
 
         fn completion_cursor(

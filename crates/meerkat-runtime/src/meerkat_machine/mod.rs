@@ -3732,6 +3732,68 @@ impl MeerkatMachine {
         Ok(())
     }
 
+    /// Install the carrier that delivers the end of a background job whose
+    /// starting run holds retained work (a governed starter): the feed wake
+    /// hands such an end to it instead of admitting a continuation, and the
+    /// carrier commits it as a delivery that is admitted as a resume of that
+    /// work ([`Self::accept_retained_resume`]). Installed once by the
+    /// composition. Without one such an end starts no turn.
+    pub fn install_starter_job_end_carrier(
+        &self,
+        carrier: Arc<dyn crate::starter_job_end::StarterJobEndCarrier>,
+    ) -> Result<(), crate::starter_job_end::StarterJobEndCarrierInstallRefused> {
+        self.starter_job_end_carrier.set(carrier).map_err(|_| {
+            crate::starter_job_end::StarterJobEndCarrierInstallRefused::AlreadyInstalled
+        })
+    }
+
+    /// The installed starter job end carrier, if any.
+    pub(crate) fn starter_job_end_carrier(
+        &self,
+    ) -> Option<Arc<dyn crate::starter_job_end::StarterJobEndCarrier>> {
+        self.starter_job_end_carrier.get().cloned()
+    }
+
+    /// The end of `session_id`'s starter job `job_id` as its carrier delivers
+    /// it, when the session's LIVE registration says the job's turn may
+    /// still be asked as a resume of the starting run's retained work: the
+    /// registration holds the starter fact with retained work, the stored
+    /// end is one the job's own attempt observed, and no turn of the agent
+    /// has taken it. `None` for every other job: after a restart, on a
+    /// replaced registration, for a withdrawn fact or an unbound starter,
+    /// and once a turn has been told the end. The committed owner of a
+    /// starter job's delivery answers from this and from nothing else.
+    pub async fn starter_job_end_for_resume(
+        &self,
+        session_id: &SessionId,
+        job_id: &str,
+    ) -> Result<Option<crate::starter_job_end::StarterJobEnd>, String> {
+        let Some(registry) = self.ops_lifecycle_registry(session_id).await else {
+            return Ok(None);
+        };
+        registry
+            .starter_job_end_for_resume(job_id)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The committed owner of a starter job's delivery refused the delivery
+    /// of `session_id`'s job `job_id` for good. The session's live
+    /// registration no longer keeps the job's end for that delivery (see
+    /// [`crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::release_starter_job_end_delivery`]).
+    /// A session with no live registration holds nothing to release.
+    pub async fn release_starter_job_end_delivery(
+        &self,
+        session_id: &SessionId,
+        job_id: &str,
+    ) -> Result<(), String> {
+        let Some(registry) = self.ops_lifecycle_registry(session_id).await else {
+            return Ok(());
+        };
+        registry
+            .release_starter_job_end_delivery(job_id)
+            .map_err(|error| error.to_string())
+    }
+
     /// Whether the issuing consent owner's owner-loss settlement was
     /// installed. A composition observation, never a permission decision.
     pub fn has_consent_owner_loss_settlement(&self) -> bool {
@@ -12449,6 +12511,10 @@ pub struct MeerkatMachineShared {
     /// settled and nothing is recorded as settled.
     consent_owner_loss_settlement:
         std::sync::OnceLock<Arc<dyn meerkat_core::approval::ConsentOwnerLossSettlement>>,
+    /// The carrier a governed starter's job end is handed to, installed by
+    /// the composition. Empty: such an end starts no turn and stays a notice.
+    starter_job_end_carrier:
+        std::sync::OnceLock<Arc<dyn crate::starter_job_end::StarterJobEndCarrier>>,
     /// The trusted host's binder of governed peer deliveries, installed by
     /// the composition before any session is registered. Empty: no peer
     /// delivery is bound, and a governed runtime refuses them as before.
@@ -14733,6 +14799,7 @@ impl MeerkatMachine {
                 #[cfg(feature = "local-authorization")]
                 realm_grant_custody: std::sync::OnceLock::new(),
                 consent_owner_loss_settlement: std::sync::OnceLock::new(),
+                starter_job_end_carrier: std::sync::OnceLock::new(),
                 peer_ingress_binder: std::sync::OnceLock::new(),
                 registration_use_sequence: std::sync::atomic::AtomicU64::new(0),
                 hosting_owner: meerkat_core::session_hosting::HostingOwner::mint(),
@@ -15025,6 +15092,7 @@ impl MeerkatMachine {
                 #[cfg(feature = "local-authorization")]
                 realm_grant_custody: std::sync::OnceLock::new(),
                 consent_owner_loss_settlement: std::sync::OnceLock::new(),
+                starter_job_end_carrier: std::sync::OnceLock::new(),
                 peer_ingress_binder: std::sync::OnceLock::new(),
                 registration_use_sequence: std::sync::atomic::AtomicU64::new(0),
                 hosting_owner: meerkat_core::session_hosting::HostingOwner::mint(),

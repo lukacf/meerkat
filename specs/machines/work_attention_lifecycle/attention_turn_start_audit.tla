@@ -105,7 +105,20 @@
 \*     (the target holds a live claim, or the record was never bound and
 \*     nobody holds the item), the target offered is the one the start was
 \*     recorded for, and the caller states a de-duplication; the ask
-\*     writes nothing.
+\*     writes nothing; for that standing attempt it answers "claim lost"
+\*     exactly when the record's claim is lost and, while it is not, "do
+\*     not resubmit" for the recorded target when no de-duplication is
+\*     stated and "another target" for any other target;
+\*   - a binding that is not Active (paused, replaced or stopped) takes no
+\*     start, no unweighed mark and no claim bind: its record changes only
+\*     by a first record (unresolved), by the completion or the withdrawal
+\*     of its outstanding start, by a reconciliation or, while it is
+\*     paused, by the write of the binding's own target or by the mark of
+\*     another's write; a replaced or a stopped
+\*     binding stays so; and no step writes both the record and the binding
+\*     (its phase, its revision, its pause time, its successor, its end
+\*     time): a pause, a resume, a replacement and a stop leave the record,
+\*     and every weighing write leaves the binding.
 \*
 \* Which origin a first record is given (baselined or unresolved) is
 \* derived by the store, from the item's rows, the ledger's boundary and
@@ -139,11 +152,29 @@
 \* read one revision older), the host's (the switch turned on or off), the
 \* ledger's (the epoch raised, the row naming another binding) and the
 \* machine's (the first record under either origin and in any phase, the
-\* unweighed mark, the claim binding, the start under any offered count and
-\* a projection at or one behind the item, the completion and the
+\* unweighed mark, the claim binding, a pursuer's write for any written
+\* revision, the start under any offered count and a projection at or one
+\* behind the item, the completion (handed one value for how far its
+\* caller says the turn wrote, which no completion arm names) and the
 \* withdrawal for any revision and offered count in any phase, the
 \* reconciliation under either grant with any fence and for any count, a
-\* pause, a resume and a supersede). The start, the completion, the
+\* pause of an Active and of a paused binding, a resume, and a
+\* replacement and a stop of an Active and of a paused binding: every
+\* lifecycle arm the machine has, so the binding reaches each of its four
+\* phases, Stopped included, by each way in). A replacement and a stop are
+\* handed one fixed end time, not the clock's reading: the end time is
+\* written by those four arms and read by no arm of the generated model
+\* (no guard and no other write names it; the generated invariant on it
+\* asks only whether it is set), so every property here holds or fails
+\* alike for any value of it, and a replaced or stopped binding is not
+\* explored once per reading of the clock. The clock itself has two
+\* readings, before the lease end and at it: the arms this audit composes
+\* read the clock in one comparison only (a lease end against it, in the
+\* machine's own "the claim is live"), and the audit knows one lease end,
+\* so the readings before that end are one class for every such arm and
+\* the readings from it on are the other; the machine's two arms that
+\* read the clock against the pause time are the eligibility
+\* classification, which is not composed. The start, the completion, the
 \* withdrawal and the reconciliation are offered in every state, whatever a
 \* shell would have asked first: the properties are the machine's own.
 \*
@@ -243,6 +274,31 @@
 \*   AuditReconciliationOnlyOfTheNamedAttempt: it named the record's count,
 \*     or, as an acknowledgment, the count of the start that ended
 \*     incomplete, and it leaves the count.
+\*   AuditTerminalPhasesLatch: no step takes a replaced or a stopped binding
+\*     to another phase.
+\*   AuditNoStepWritesBothTheRecordAndTheBinding: a step that changes a
+\*     member of the record leaves the binding's phase, revision, pause
+\*     time, successor and end time, and a step that changes one of those
+\*     leaves the record.
+\*   AuditWeighedOnlyByACompletion: a step that takes the record to Weighed
+\*     takes it there from Started.
+\*   AuditOffActiveOnlyAFirstRecordOrAnEndWrites: a step that changes the
+\*     record of a binding that is not Active is its first record, a
+\*     completion, a withdrawal, a reconciliation or, in a paused binding,
+\*     the write of the binding's own target (on a record that stands at
+\*     a revision, or on a started one, where it moves the member that
+\*     holds the turn's own writes and nothing else) or the mark of
+\*     another's write, which moves the mark and nothing else. As worded
+\*     it refuses a start, an unweighed mark and a claim bind there, and
+\*     that write and that mark in a replaced or stopped binding.
+\*   AuditAttemptAnswerFollowsTheTable (invariant): for the standing attempt
+\*     (the binding Active, the host opted in, continuity carried, a trusted
+\*     record started at that count) "claim lost" is answered exactly when
+\*     the record's claim is lost, and while it is not "hand over
+\*     again" exactly for the recorded target with a stated de-duplication,
+\*     "do not resubmit" exactly for the recorded target with none stated,
+\*     and "another target" exactly for a target that is not the recorded
+\*     one.
 \*
 \* A start whose run ended without completing (the end's arms, the marks
 \* of another's write, the starts and the verdicts under the marker, the
@@ -329,6 +385,182 @@
 \*     revision it stands at; a started record whose mark is the one its
 \*     start was made for, at or before the started revision, takes it.
 \*
+\* The copies of an arm for the phases of a binding that is not Active come
+\* from one catalog arm each, so a wrong copy is the generator's defect. The
+\* properties are stated over every step, whatever the phase: the runner
+\* seeds at least one defect into each of these copies the audit composes
+\* (the first record, the completion that clears a mark of a turn with no
+\* own write recorded, the withdrawal, the reconciliation,
+\* the two acknowledgments that keep no mark, the continuity answer and
+\* both classifications, each for Paused, Superseded and Stopped, and the
+\* write of the binding's own target on a baselined, on a weighed and on
+\* a started record for Paused) and
+\* into every lifecycle arm of a paused binding, and
+\* requires each refused. No seeded defect edits the text of the other
+\* twenty-one copies for those three phases: the nine of the three other
+\* completions, the three of the withdrawal under the marker, the six of
+\* the two acknowledgments that keep another's mark and the three of the
+\* answer to an acknowledgment asked beside a later start. The eligibility
+\* and authority classifications of
+\* the machine are not composed here: they read nothing of the weighing
+\* record.
+\*
+\* NotAuditStepWitness* operators are reachability goals stated over a
+\* step (an action property that says the step is never taken), checked as
+\* expected violations like the others: a first record, a completion, a
+\* withdrawal, a reconciliation and each of the two acknowledgments that
+\* keep no mark taken while the binding is paused, replaced and stopped,
+\* each lifecycle step into and inside those
+\* phases, the write of the binding's own target taken on a
+\* baselined, on a weighed and on a started record of an Active and of a
+\* paused binding (each of that arm's six copies), and the mark of
+\* another's write taken in a paused binding by each of its three arms
+\* there. A state alone cannot
+\* tell that such a step was taken in that
+\* phase (a completed record of a stopped binding may have been completed
+\* before the stop), and a step goal needs no history variable.
+\*
+\* Cost. The machine's continuity answer is asked of its own arms with
+\* ENABLED; an enabled arm costs TLC a whole successor, and TLC evaluates
+\* an argument of an ENABLED arm again at every use. Most of this audit's
+\* time went into asking that one answer again and again, so it is asked
+\* in two places only. The machine's step asks it once per state, for
+\* every reading an act is offered under (AuditMachineAnswers), and hands
+\* each act the answers as values: an act is offered once per answer and
+\* records any reading that got that answer, so every pair of a reading
+\* and the machine's answer for it is offered. And one invariant,
+\* AuditContinuityAnswersTheComparison, ties each reading to its answer.
+\* Every other invariant is stated over the answer itself, for both
+\* answers the machine can give: together with that one invariant this
+\* says what the per-reading form said, and alone it says a little more
+\* (an answer no reading gets is covered too).
+\*
+\* The view. The audit keeps what the acts were handed and what was taken
+\* before in variables of its own, for two readers: the action properties,
+\* which read an act's arguments in the step that takes it (primed), and
+\* the witnesses, which ask a later state what was taken on the way. No
+\* guard, no invariant and no state constraint reads them. An act's
+\* arguments are recorded for that one step: every other step clears them
+\* (argumentVars), so what a property reads in a step is what that step
+\* was handed and never an earlier step's. The whole-space run therefore
+\* explores the space under a view (AuditWholeSpaceView) that leaves out
+\* the arguments and what only the witnesses read: which claim the last
+\* start was under, the record before the last reconciliation and
+\* whether that reconciliation said it acknowledges an incomplete end,
+\* and the three counts of reconciliations, of withdrawals and of ends
+\* of a run that did not complete (of a count the properties read only
+\* whether a step raised it). It keeps, with the revisions a start was
+\* committed for, the two sets of marks the audit keeps itself (the
+\* marks of another's write that are still owed, and the ones the
+\* outstanding start was made for): properties and invariants read
+\* them before a step. Two states with one
+\* view take the same steps with the same arguments to states with one
+\* view again, satisfy the same invariants and the same constraint, and
+\* every step of theirs satisfies the same action properties; and every
+\* step changes a variable of the view (a machine step the model's step
+\* count, any other step the one thing it moves), so none is taken for a
+\* stutter. Checking one state per view therefore checks them all: the
+\* view loses nothing. The witness runs and the seeded defects run
+\* without it: a witness reads what the view leaves out, and a seeded
+\* defect is another model, of which none of this is claimed. The runner
+\* refuses the whole-space run when a definition outside the witnesses
+\* reads a variable the view leaves out in any other way than these.
+\*
+\* The first record. A first record is handed who made the binding, in
+\* which mode, and the record and revision of the binding it replaces:
+\* 288 combinations with the origin, for each of seven arms. Every one
+\* of those arms asks first that there is no record: that conjunct stands
+\* in each arm's generated text, a flat conjunction, and the runner reads
+\* it there before any run and refuses a model without it. So in a state
+\* with a record no first-record arm is enabled, whatever it is handed,
+\* and the audit offers the first record, and asks which first-record
+\* arms are enabled, only where there is none (AuditNoRecordYet): the
+\* same steps and the same answers as asking in every state, without
+\* enumerating the combinations where nothing can come of them.
+\*
+\* The copies, the marker and the word. Three more cuts of the same
+\* kind, each on the word of a conjunct that stands in the generated
+\* text of every arm it names, a flat conjunction, which the runner
+\* reads there before any run, in the model and in every seeded
+\* defect's copy, and refuses a model without it. Eleven families of
+\* arms have one copy for each phase of a binding (the four
+\* completions: of a turn with and without own writes recorded, each
+\* clearing a mark or keeping another's; the withdrawal, the
+\* reconciliation, the four acknowledging reconciliations and the
+\* answer to an acknowledgment asked beside a later start), and the
+\* withdrawal under the marker has one for each phase that is not
+\* Active; every copy asks first that the binding is in its phase: the
+\* audit offers a copy only in its phase. Thirty arms ask that
+\* the marker of an incomplete end stands (the twenty that take only an
+\* acknowledging reconciliation or answer one beside a later start, and
+\* ten that withdraw, end, start or mark under the marker; no
+\* completion asks for it): the audit offers them only where one stands
+\* (AuditMarkerStands). And the four ordinary arms of the
+\* reconciliation ask that it does not say it acknowledges an
+\* incomplete end: the audit offers them only without the word. In all
+\* three cuts the steps are the same as offering every arm everywhere:
+\* an arm that is not offered is one its own conjunct disables whatever
+\* it is handed. What is saved is the calling of arms where nothing can
+\* come of it: of the reconciliation's twenty-four arms, over the 144
+\* combinations of its arguments and each answer on continuity, one is
+\* offered where no marker stands, and only without the word.
+\*
+\* The end. One more cut of that kind. The end of a run that did not
+\* complete has five arms, each offered over the 108 combinations of the
+\* revision, the count and the receipt's three words, for each answer on
+\* continuity. Four of them (the end that staged nothing, its two forms
+\* under the marker, and the incomplete end over its own mark) ask that
+\* the binding is Active and that the record is started; the runner
+\* reads both conjuncts in each of the four, in the model and in every
+\* seeded defect's copy, and the audit offers the four only there
+\* (AuditStartedInAnActiveBinding). The fifth, the end with effects
+\* unknown, is offered in every state: the runner seeds a defect into
+\* each of its guards, those two among them, so nothing rests on its
+\* text. Where an invariant asks which of these arms are enabled (which
+\* end a start can take, whether the answer beside a later start is
+\* given), it asks them as the acts offer them. The
+\* machine's two answers on continuity have one arm for each phase too,
+\* each asking first that the binding is in its phase, and the audit
+\* asks the answer of the arm of the binding's phase.
+\*
+\* Arguments an arm never reads. One more cut, on the word of the arm's
+\* text again. The four first-record arms that leave an unresolved
+\* record for an earlier start (one for each phase) name, of what a
+\* first record is handed, only the origin and the item's revision: who
+\* made the binding, its mode and the record and revision it replaces
+\* stand nowhere in their text, so each of the 168 combinations of those
+\* gives the same step. The runner reads that in each of the four, in
+\* the model and in every seeded defect's copy, and the audit hands
+\* them one value there (AuditNotRead) instead of every combination.
+\* The attempt verdict is counted the same way: seven of its twelve
+\* arms name neither the count, the target's observation nor the stated
+\* de-duplication, two name the count alone, one the count and the
+\* target, and AuditAttemptVerdictExactlyOne asks each arm once for
+\* every value of what it names; the runner reads the arms' text in the
+\* model and in the copy of every seeded defect that invariant is
+\* checked on. And a completion is handed, with the revision and the
+\* count, how far its caller says the turn wrote: none of the sixteen
+\* completion arms names that argument, so each of the three revisions
+\* gives the same step; the runner reads that in each arm's text in the
+\* model, and the audit hands every arm one revision
+\* (AuditCallersWord). A seeded defect's copy may name it: the defect
+\* that weighs a record at its caller's word does, and is refused on
+\* that one value.
+\*
+\* Three runs. The whole space is checked in three runs, each over the
+\* whole bounded space and each under the view. The first checks every
+\* action property and three of the invariants on what the machine
+\* answers when it is asked (AuditVerdictExactlyOne,
+\* AuditHandOverAgainOnlyForTheStandingAttempt and
+\* AuditAttemptAnswerFollowsTheTable); the third checks the other two
+\* of those (AuditAttemptVerdictExactlyOne and
+\* AuditContinuityAnswersTheComparison); the second checks every other
+\* invariant, the twelve on what the machine takes. What one run checks
+\* the others do not, and nothing is checked in none: the runner's lists
+\* say which.
+\* The run one machine step past the bound inside AuditQuietWorld checks
+\* every property and every invariant in one run, without the view.
+\*
 \* AuditWitness* operators are reachability goals the runner checks as
 \* expected violations, so the properties are not vacuous. The runner's
 \* --mutants mode seeds its defects, each into a copy of the generated model,
@@ -380,29 +612,32 @@ VARIABLES
     audit_ledger_epoch,      \* the ledger's epoch
     audit_row_epoch,         \* the epoch the record's row was written in
     audit_row_names_binding, \* the row names this binding's item and target
-    audit_offered,           \* the count the last start was offered under
-    audit_completed,         \* the revision the last completion carried
-    audit_completion_offered, \* the count the last completion was offered under
+    \* What this step was handed (cleared by every step that is not that act):
+    audit_offered,           \* the count this step's start was offered under
+    audit_projected,         \* the projection this step's start carried
+    audit_start_continuity,  \* the continuity this step's start was taken under
+    audit_completed,         \* the revision this step's completion carried
+    audit_completion_offered, \* the count this step's completion was offered under
+    audit_withdrawn_revision, \* the revision this step's withdrawal named
+    audit_withdrawal_offered, \* the count this step's withdrawal named
+    audit_reconcile_grant,   \* the grant this step's reconciliation carried
+    audit_reconcile_fence,   \* the item revision this step's reconciliation named
+    audit_reconcile_offered, \* the count this step's reconciliation named
+    audit_reconcile_acknowledges, \* whether this step's reconciliation said it acknowledges an incomplete end
+    audit_end_revision,      \* the revision this step's end of a run named
+    audit_end_offered,       \* the count this step's end of a run named
+    audit_end_terminal,      \* how the receipt of this step's end said the run ended
+    audit_end_staged,        \* the stage attempts the receipt of this step's end counted
+    audit_end_receipt,       \* whether the receipt of this step's end named the start
+    audit_resolution_continuity, \* the continuity this step's resolution was taken under
+    \* What was taken before (kept):
     audit_started_under,     \* "none", or what the last start was taken under
-    audit_projected,         \* the projection the last start carried
     audit_started_revisions, \* the item revisions a start was committed for
     audit_reconciled,        \* how many reconciliations were taken
-    audit_reconcile_grant,   \* the grant the last reconciliation carried
-    audit_reconcile_fence,   \* the item revision the last reconciliation named
-    audit_reconcile_offered, \* the count the last reconciliation named
     audit_reconciled_from,   \* the record's value before the last reconciliation
+    audit_last_reconcile_acknowledged, \* whether the last reconciliation said it acknowledges an incomplete end
     audit_withdrawn,         \* how many withdrawals were taken
-    audit_withdrawn_revision, \* the revision the last withdrawal named
-    audit_withdrawal_offered, \* the count the last withdrawal named
-    audit_start_continuity,  \* "none", or the continuity the last start was taken under
-    audit_resolution_continuity, \* "none", or the continuity the last resolution was taken under
-    audit_reconcile_acknowledges, \* the last reconciliation said it acknowledges an incomplete end
     audit_ended,             \* how many ends of a run that did not complete were taken
-    audit_end_revision,      \* the revision the last such end named
-    audit_end_offered,       \* the count the last such end named
-    audit_end_terminal,      \* how the receipt of the last such end said the run ended
-    audit_end_staged,        \* the stage attempts the receipt of the last such end counted
-    audit_end_receipt,       \* whether the receipt of the last such end named the start
     audit_marks_of_another,  \* the item revisions marked for a named writer, not the target, and still owed
     audit_marks_served       \* the marks the outstanding start was made for
 
@@ -410,17 +645,23 @@ itemVars == <<audit_item_revision, audit_item_claim, audit_claimed_at, audit_lea
               audit_clock, audit_claims_made>>
 hostVars == <<audit_enabled>>
 ledgerVars == <<audit_ledger_epoch, audit_row_epoch, audit_row_names_binding>>
-turnVars == <<audit_offered, audit_completed, audit_completion_offered, audit_started_under,
-              audit_projected, audit_started_revisions>>
-reconcileVars == <<audit_reconciled, audit_reconcile_grant, audit_reconcile_fence,
-                   audit_reconcile_offered, audit_reconciled_from,
-                   audit_reconcile_acknowledges>>
-withdrawVars == <<audit_withdrawn, audit_withdrawn_revision, audit_withdrawal_offered>>
-continuityVars == <<audit_start_continuity, audit_resolution_continuity>>
-endVars == <<audit_ended, audit_end_revision, audit_end_offered, audit_end_terminal,
-             audit_end_staged, audit_end_receipt>>
+argumentVars == <<audit_offered, audit_projected, audit_start_continuity,
+                  audit_completed, audit_completion_offered,
+                  audit_withdrawn_revision, audit_withdrawal_offered,
+                  audit_reconcile_grant, audit_reconcile_fence, audit_reconcile_offered,
+                  audit_reconcile_acknowledges,
+                  audit_end_revision, audit_end_offered, audit_end_terminal,
+                  audit_end_staged, audit_end_receipt,
+                  audit_resolution_continuity>>
+\* What was taken before: what the witnesses and the step counts read
+\* (takenVars), and the two sets of marks, which properties read before
+\* a step.
+takenVars == <<audit_started_under, audit_started_revisions, audit_reconciled,
+               audit_reconciled_from, audit_last_reconcile_acknowledged,
+               audit_withdrawn, audit_ended>>
 markVars == <<audit_marks_of_another, audit_marks_served>>
-historyVars == <<turnVars, reconcileVars, withdrawVars, continuityVars, endVars, markVars>>
+keptVars == <<takenVars, markVars>>
+historyVars == <<argumentVars, keptVars>>
 auditVars == <<itemVars, hostVars, ledgerVars, historyVars>>
 
 \* The ten members of the weighing record.
@@ -428,6 +669,56 @@ recordVars == <<weighing_record, weighed_item_revision, bound_claimed_at_utc_ms,
                 started_claimed_at_utc_ms, incomplete_end_starts, marked_item_revision,
                 started_over_record, started_over_item_revision,
                 own_writes_through_item_revision>>
+
+\* An act's arguments are recorded for the one step that takes it. Every
+\* other step clears them, to a number that no count and no revision
+\* takes and that is one below no count, or to "none": a property that
+\* reads an argument in a step that was not handed one fails on it. The
+\* two arguments that are true or false (whether a reconciliation says
+\* it acknowledges an incomplete end, whether an end's receipt names the
+\* start) are cleared to FALSE; each is read only in a step of its own
+\* act, which a count of the audit's names (AuditReconciliationStep,
+\* AuditEndStep). A witness that asks a later state whether the last
+\* reconciliation said the word reads what is kept of it
+\* (audit_last_reconcile_acknowledged), never the argument.
+AuditNotInThisStep == 99
+AuditNoStartArguments ==
+    /\ audit_offered' = AuditNotInThisStep
+    /\ audit_projected' = AuditNotInThisStep
+    /\ audit_start_continuity' = "none"
+AuditNoCompletionArguments ==
+    /\ audit_completed' = AuditNotInThisStep
+    /\ audit_completion_offered' = AuditNotInThisStep
+AuditNoWithdrawalArguments ==
+    /\ audit_withdrawn_revision' = AuditNotInThisStep
+    /\ audit_withdrawal_offered' = AuditNotInThisStep
+AuditNoReconciliationArguments ==
+    /\ audit_reconcile_grant' = "none"
+    /\ audit_reconcile_fence' = AuditNotInThisStep
+    /\ audit_reconcile_offered' = AuditNotInThisStep
+    /\ audit_reconcile_acknowledges' = FALSE
+AuditNoEndArguments ==
+    /\ audit_end_revision' = AuditNotInThisStep
+    /\ audit_end_offered' = AuditNotInThisStep
+    /\ audit_end_terminal' = "none"
+    /\ audit_end_staged' = AuditNotInThisStep
+    /\ audit_end_receipt' = FALSE
+AuditNoResolutionContinuity == audit_resolution_continuity' = "none"
+AuditNoArguments ==
+    /\ AuditNoStartArguments
+    /\ AuditNoCompletionArguments
+    /\ AuditNoWithdrawalArguments
+    /\ AuditNoReconciliationArguments
+    /\ AuditNoEndArguments
+    /\ AuditNoResolutionContinuity
+
+\* What an arm is handed for an argument its text never names (see
+\* "Arguments an arm never reads" in the head).
+AuditNotRead == "not read"
+\* What every completion arm is handed for how far its caller says the
+\* turn wrote: a revision, the last one. No completion arm names that
+\* argument (see "Arguments an arm never reads" in the head).
+AuditCallersWord == 3
 
 AuditBindingKey == "workattentionbindingkey_1"
 AuditItemRevisions == 1..3
@@ -452,7 +743,6 @@ AuditReplacedRevisions == 0..3
 AuditReplacedOwes(rrec, rrev) ==
     \/ rrec = "NeverWeighed"
     \/ (rrec \in {"Baselined", "Weighed"} /\ rrev < audit_item_revision)
-AuditClockMax == 6
 AuditLeaseEnd == 4
 AuditMaxClaims == 2
 AuditMaxEpoch == 2
@@ -461,8 +751,8 @@ AuditMaxEpoch == 2
 \* not model the witness or the ledger's counts: for every act it hands the
 \* machine's continuity input the six raw values of one of these five
 \* readings, and hands the machine's answer back with the act's own input.
-\* The machine owns the comparison. The ledger's own two
-\* counts are 0 throughout; a reading that differs in a count says 1.
+\* The machine owns the comparison. In these five readings the ledger's own
+\* two counts are 0; a reading that differs in a count says 1.
 AuditContinuities ==
     {"carried", "names_nothing", "other_epoch", "starts_differ", "resolutions_differ"}
 ObsWitnessNames(continuity) == continuity # "names_nothing"
@@ -471,26 +761,52 @@ ObsWitnessEpoch(continuity) ==
 ObsWitnessStarts(continuity) == IF continuity = "starts_differ" THEN 1 ELSE 0
 ObsWitnessResolutions(continuity) == IF continuity = "resolutions_differ" THEN 1 ELSE 0
 
+\* In the five readings above a count that differs is the witness's: it
+\* announces a start or a resolution the ledger does not hold. Every act
+\* is also offered under the two readings of the other direction, in which
+\* the ledger holds a start or a resolution the witness was never told of
+\* (the ledger's count 1, the witness's 0), so a comparison that is closed
+\* in one direction only is refused in the other. The classifications
+\* read the five readings.
+AuditActReadings ==
+    AuditContinuities \cup {"ledger_starts_ahead", "ledger_resolutions_ahead"}
+ObsLedgerStarts(continuity) == IF continuity = "ledger_starts_ahead" THEN 1 ELSE 0
+ObsLedgerResolutions(continuity) ==
+    IF continuity = "ledger_resolutions_ahead" THEN 1 ELSE 0
+
 \* The machine's own answer whether a reading of the witness carries the
 \* ledger. The audit asks it of the continuity arm of the binding's phase and
 \* hands it back with every other input, as the store does.
 AuditCarried(continuity) ==
-    \/ ENABLED ObserveContinuityCarriedActive(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0)
-    \/ ENABLED ObserveContinuityCarriedPaused(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0)
-    \/ ENABLED ObserveContinuityCarriedSuperseded(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0)
-    \/ ENABLED ObserveContinuityCarriedStopped(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0)
+    \/ (phase = "Active" /\ ENABLED ObserveContinuityCarriedActive(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
+    \/ (phase = "Paused" /\ ENABLED ObserveContinuityCarriedPaused(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
+    \/ (phase = "Superseded" /\ ENABLED ObserveContinuityCarriedSuperseded(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
+    \/ (phase = "Stopped" /\ ENABLED ObserveContinuityCarriedStopped(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
 AuditNotCarried(continuity) ==
-    \/ ENABLED ObserveContinuityNotCarriedActive(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0)
-    \/ ENABLED ObserveContinuityNotCarriedPaused(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0)
-    \/ ENABLED ObserveContinuityNotCarriedSuperseded(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0)
-    \/ ENABLED ObserveContinuityNotCarriedStopped(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), 0, ObsWitnessResolutions(continuity), 0)
+    \/ (phase = "Active" /\ ENABLED ObserveContinuityNotCarriedActive(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
+    \/ (phase = "Paused" /\ ENABLED ObserveContinuityNotCarriedPaused(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
+    \/ (phase = "Superseded" /\ ENABLED ObserveContinuityNotCarriedSuperseded(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
+    \/ (phase = "Stopped" /\ ENABLED ObserveContinuityNotCarriedStopped(ObsWitnessNames(continuity), ObsWitnessEpoch(continuity), audit_ledger_epoch, ObsWitnessStarts(continuity), ObsLedgerStarts(continuity), ObsWitnessResolutions(continuity), ObsLedgerResolutions(continuity)))
 
 \* The answer is the comparison: carried for the reading that names the
 \* ledger, is of its epoch and is level in both counts, and for no other.
 AuditContinuityAnswersTheComparison ==
-    \A continuity \in AuditContinuities :
+    \A continuity \in AuditActReadings :
       /\ AuditCarried(continuity) <=> continuity = "carried"
       /\ AuditNotCarried(continuity) <=> continuity # "carried"
+
+\* The machine's answer for every reading an act is offered under, as the
+\* set of the pairs of a reading and its answer. The machine's step asks
+\* it once and binds it; the acts read the pairs (see "Cost" in the
+\* head). An act is offered once per answer and records any reading that
+\* got that answer, so every pair of a reading and the machine's answer
+\* for it is offered.
+AuditMachineAnswers ==
+    {<<continuity, AuditCarried(continuity)>> : continuity \in AuditActReadings}
+AuditAnswersIn(answers, readings) ==
+    {pair[2] : pair \in {given \in answers : given[1] \in readings}}
+AuditReadingsGiven(answers, carried) ==
+    {pair[1] : pair \in {given \in answers : given[2] = carried}}
 
 \* The observations a store hands the machine, read from the item.
 ObsClaimedAt == IF audit_item_claim = "target" THEN audit_claimed_at ELSE 0
@@ -569,10 +885,13 @@ AuditItemReadOlder ==
     /\ UNCHANGED <<audit_item_claim, audit_claimed_at, audit_lease, audit_clock,
                    audit_claims_made>>
 
-\* The clock moves forward. A lease can lapse with no write.
+\* The clock moves forward, from before the lease end to the lease end. A
+\* lease can lapse with no write. The clock has these two readings only
+\* (see the head): every reading before the one lease end gives each
+\* composed arm the same answers, and so does every reading from it on.
 AuditTick ==
-    /\ audit_clock < AuditClockMax
-    /\ audit_clock' = audit_clock + 1
+    /\ audit_clock < AuditLeaseEnd
+    /\ audit_clock' = AuditLeaseEnd
     /\ UNCHANGED <<audit_item_revision, audit_item_claim, audit_claimed_at, audit_lease,
                    audit_claims_made>>
 
@@ -580,7 +899,8 @@ AuditItemStep ==
     /\ UNCHANGED vars
     /\ UNCHANGED hostVars
     /\ UNCHANGED ledgerVars
-    /\ UNCHANGED historyVars
+    /\ AuditNoArguments
+    /\ UNCHANGED keptVars
     /\ \/ AuditClaimUnderTheTargetsKey
        \/ AuditRelease
        \/ AuditClaimUnderAnotherKey
@@ -593,7 +913,8 @@ AuditHostStep ==
     /\ UNCHANGED vars
     /\ UNCHANGED itemVars
     /\ UNCHANGED ledgerVars
-    /\ UNCHANGED historyVars
+    /\ AuditNoArguments
+    /\ UNCHANGED keptVars
     /\ audit_enabled' = ~audit_enabled
 
 \* The ledger's steps. None of them is a machine step.
@@ -615,31 +936,54 @@ AuditLedgerStep ==
     /\ UNCHANGED vars
     /\ UNCHANGED itemVars
     /\ UNCHANGED hostVars
-    /\ UNCHANGED historyVars
+    /\ AuditNoArguments
+    /\ UNCHANGED keptVars
     /\ \/ AuditDeclareRestored
        \/ AuditRowNamesAnother
 
 \* The machine's steps, each handed the observations read from the item, the
 \* host and the ledger.
 
+\* There is no record yet: where the first record is offered and where
+\* its arms are asked (see "The first record" in the head).
+AuditNoRecordYet == weighing_record = "NoRecord"
+
+\* A marker of an incomplete end stands: where every arm that asks for
+\* one is offered (see "The copies, the marker and the word" in the
+\* head).
+AuditMarkerStands == incomplete_end_starts # 0
+
 \* The first record, under either origin, at the item's revision, in the
 \* binding's phase. Its row is written in the ledger's epoch and names this
 \* binding.
 AuditInitialize ==
-    /\ \E origin \in AuditOrigins : \E creator \in AuditCreators : \E mode \in AuditModes :
-       \E rrec \in AuditReplacedRecords : \E rrev \in AuditReplacedRevisions :
-         \/ InitializeWeighingAtCreation(origin, audit_item_revision, creator, mode, rrec, rrev)
-         \/ InitializeWeighingOwed(origin, audit_item_revision, creator, mode, rrec, rrev)
-         \/ InitializeWeighingUnresolvedOverOwedWork(origin, audit_item_revision, creator, mode, rrec, rrev)
-         \/ InitializeWeighingUnresolved(origin, audit_item_revision, creator, mode, rrec, rrev)
-         \/ InitializeWeighingUnresolvedNotActivePaused(origin, audit_item_revision, creator, mode, rrec, rrev)
-         \/ InitializeWeighingUnresolvedNotActiveSuperseded(origin, audit_item_revision, creator, mode, rrec, rrev)
-         \/ InitializeWeighingUnresolvedNotActiveStopped(origin, audit_item_revision, creator, mode, rrec, rrev)
+    /\ AuditNoRecordYet
+    /\ \E origin \in AuditOrigins :
+         \/ \E creator \in AuditCreators : \E mode \in AuditModes :
+            \E rrec \in AuditReplacedRecords : \E rrev \in AuditReplacedRevisions :
+              \/ InitializeWeighingAtCreation(origin, audit_item_revision, creator, mode, rrec, rrev)
+              \/ InitializeWeighingOwed(origin, audit_item_revision, creator, mode, rrec, rrev)
+              \/ InitializeWeighingUnresolvedOverOwedWork(origin, audit_item_revision, creator, mode, rrec, rrev)
+         \* These four name only the origin and the item's revision.
+         \/ InitializeWeighingUnresolved(origin, audit_item_revision, AuditNotRead, AuditNotRead, AuditNotRead, AuditNotRead)
+         \/ InitializeWeighingUnresolvedNotActivePaused(origin, audit_item_revision, AuditNotRead, AuditNotRead, AuditNotRead, AuditNotRead)
+         \/ InitializeWeighingUnresolvedNotActiveSuperseded(origin, audit_item_revision, AuditNotRead, AuditNotRead, AuditNotRead, AuditNotRead)
+         \/ InitializeWeighingUnresolvedNotActiveStopped(origin, audit_item_revision, AuditNotRead, AuditNotRead, AuditNotRead, AuditNotRead)
     /\ audit_row_epoch' = audit_ledger_epoch
     /\ audit_row_names_binding' = TRUE
     /\ UNCHANGED audit_ledger_epoch
-    /\ UNCHANGED historyVars
+    /\ AuditNoArguments
+    /\ UNCHANGED keptVars
 
+\* The unweighed mark's two arms, handed the item's revision as a store
+\* reads it and who the mark says made the write (they do not ask who
+\* wrote).
+AuditMarkArms ==
+    \E writer \in AuditWriters : \E target \in BOOLEAN :
+      \/ MarkUnweighedClaimed(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+           audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
+      \/ MarkUnweighedUnclaimed(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+           audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
 \* The mark, handed the item's revision as a store reads it and who the
 \* mark says made the write: the unweighed mark, which does not ask who
 \* wrote, or, on a record at "started" or "ended incomplete", the mark of
@@ -649,33 +993,29 @@ AuditInitialize ==
 \* record empty, and what then starts or reads as owed is refused by the
 \* properties that ask that record.
 AuditMark ==
-    \/ /\ \E writer \in AuditWriters : \E target \in BOOLEAN :
-            \/ MarkUnweighedClaimed(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
-                 audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
-            \/ MarkUnweighedUnclaimed(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
-                 audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
-       /\ UNCHANGED historyVars
-    \/ /\ \E writer \in AuditWriters : \E target \in BOOLEAN :
-            /\ \/ MarkAnothersWriteWhileStarted(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
-                 audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
-               \/ MarkAnothersWriteAfterIncompleteEnd(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
-                 audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
-               \/ MarkAnothersWriteWhileTheMarkerStands(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
-                 audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
-               \/ MarkAnothersWriteWhileStartedPaused(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
-                 audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
-               \/ MarkAnothersWriteAfterIncompleteEndPaused(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
-                 audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
-               \/ MarkAnothersWriteWhileTheMarkerStandsPaused(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
-                 audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
-            \* The audit keeps a mark only when it names a writer that is
-            \* not the binding's target.
-            /\ audit_marks_of_another' =
-                 IF writer = "AnotherThanAPursuer" /\ ~target
-                   THEN audit_marks_of_another \cup {audit_item_revision}
-                   ELSE audit_marks_of_another
-       /\ UNCHANGED <<turnVars, reconcileVars, withdrawVars, continuityVars, endVars,
-                      audit_marks_served>>
+    /\ \/ /\ AuditMarkArms
+          /\ UNCHANGED audit_marks_of_another
+       \/ /\ \E writer \in AuditWriters : \E target \in BOOLEAN :
+               /\ \/ MarkAnothersWriteWhileStarted(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+                    audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
+                  \/ MarkAnothersWriteAfterIncompleteEnd(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+                    audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
+                  \/ AuditMarkerStands /\ MarkAnothersWriteWhileTheMarkerStands(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+                    audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
+                  \/ MarkAnothersWriteWhileStartedPaused(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+                    audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
+                  \/ MarkAnothersWriteAfterIncompleteEndPaused(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+                    audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
+                  \/ AuditMarkerStands /\ MarkAnothersWriteWhileTheMarkerStandsPaused(revision, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+                    audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, writer, target)
+               \* The audit keeps a mark only when it names a writer that is
+               \* not the binding's target.
+               /\ audit_marks_of_another' =
+                    IF writer = "AnotherThanAPursuer" /\ ~target
+                      THEN audit_marks_of_another \cup {audit_item_revision}
+                      ELSE audit_marks_of_another
+    /\ AuditNoArguments
+    /\ UNCHANGED <<takenVars, audit_marks_served>>
 
 \* When a creation owes a turn, stated on the arms themselves: no history
 \* of who made the binding is kept. The owed first record is enabled only
@@ -683,6 +1023,7 @@ AuditMark ==
 \* its target in the pursuing mode. That it is taken only in an Active
 \* binding is AuditFirstRecordOffActiveIsUnresolved's to say.
 AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit ==
+    AuditNoRecordYet =>
     \A origin \in AuditOrigins : \A creator \in AuditCreators : \A mode \in AuditModes :
     \A rrec \in AuditReplacedRecords : \A rrev \in AuditReplacedRevisions :
       ENABLED InitializeWeighingOwed(origin, audit_item_revision, creator, mode, rrec, rrev) =>
@@ -691,6 +1032,7 @@ AuditCreationOwesOnlyForAnotherThanTheTargetInPursuit ==
         /\ mode = "Pursue"
 \* And the baselined first record is never enabled where the owed one is.
 AuditCreationBaselinesOnlyWhenItOwesNothing ==
+    AuditNoRecordYet =>
     \A origin \in AuditOrigins : \A creator \in AuditCreators : \A mode \in AuditModes :
     \A rrec \in AuditReplacedRecords : \A rrev \in AuditReplacedRevisions :
       ENABLED InitializeWeighingAtCreation(origin, audit_item_revision, creator, mode, rrec, rrev) =>
@@ -703,6 +1045,7 @@ AuditCreationBaselinesOnlyWhenItOwesNothing ==
 \* reconciliation opens it is AuditUnresolvedLeavesOnlyByAReconciliation's
 \* to say.
 AuditUnstatedReplacementOfOwedWorkIsUnresolved ==
+    AuditNoRecordYet =>
     \A origin \in AuditOrigins : \A creator \in AuditCreators : \A mode \in AuditModes :
     \A rrec \in AuditReplacedRecords : \A rrev \in AuditReplacedRevisions :
       ENABLED InitializeWeighingUnresolvedOverOwedWork(origin, audit_item_revision, creator, mode, rrec, rrev) =>
@@ -711,12 +1054,13 @@ AuditUnstatedReplacementOfOwedWorkIsUnresolved ==
         /\ AuditReplacedOwes(rrec, rrev)
 
 \* The claim binding.
-AuditBind ==
-    /\ \E continuity \in AuditContinuities :
+AuditBind(answers) ==
+    /\ \E carried \in AuditAnswersIn(answers, AuditContinuities) :
          BindClaimActive(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
-                         AuditCarried(continuity),
+                         carried,
                          audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-    /\ UNCHANGED historyVars
+    /\ AuditNoArguments
+    /\ UNCHANGED keptVars
 
 \* The write of the binding's own target told to the ledger, for any written
 \* revision, in the binding's phase: on a record that stands at a revision,
@@ -729,7 +1073,8 @@ AuditWeighPursuerWrite ==
          \/ WeighPursuerWriteWeighedPaused(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          \/ WeighPursuerWriteStartedActive(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          \/ WeighPursuerWriteStartedPaused(revision, audit_item_revision, written, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-    /\ UNCHANGED historyVars
+    /\ AuditNoArguments
+    /\ UNCHANGED keptVars
 
 \* Such a write that left the item at `written` is taken now.
 AuditPursuerWriteEnabled(written) ==
@@ -742,71 +1087,74 @@ AuditPursuerWriteEnabled(written) ==
 
 \* The committed start, under any offered count, for a projection at or one
 \* behind the item.
-AuditStart ==
-    /\ \E offered \in AuditOfferedCounts :
-         \E projected \in {audit_item_revision, audit_item_revision - 1} :
-           \E continuity \in AuditContinuities :
-             /\ \/ TurnStartFirst(revision, projected, audit_item_revision, offered,
-                                  ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
-                                  audit_enabled, AuditCarried(continuity),
-                                  audit_row_epoch, audit_ledger_epoch,
-                                  audit_row_names_binding, 0)
-                \/ TurnStartAfterIncompleteEnd(revision, projected, audit_item_revision, offered,
-                                               ObsClaimedAt, ObsLease, audit_clock,
-                                               ObsHeldElsewhere, audit_enabled,
-                                               AuditCarried(continuity), audit_row_epoch,
-                                               audit_ledger_epoch, audit_row_names_binding, 0)
-                \/ TurnStartWhileTheMarkerStands(revision, projected, audit_item_revision, offered,
-                                                 ObsClaimedAt, ObsLease, audit_clock,
-                                                 ObsHeldElsewhere, audit_enabled,
-                                                 AuditCarried(continuity), audit_row_epoch,
-                                                 audit_ledger_epoch, audit_row_names_binding, 0)
-             /\ audit_offered' = offered
-             /\ audit_projected' = projected
-             /\ audit_start_continuity' = continuity
+AuditStart(answers) ==
+    /\ \E carried \in AuditAnswersIn(answers, AuditActReadings) :
+         /\ \E offered \in AuditOfferedCounts :
+              \E projected \in {audit_item_revision, audit_item_revision - 1} :
+                /\ \/ TurnStartFirst(revision, projected, audit_item_revision, offered,
+                                     ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
+                                     audit_enabled, carried,
+                                     audit_row_epoch, audit_ledger_epoch,
+                                     audit_row_names_binding, 0)
+                   \/ TurnStartAfterIncompleteEnd(revision, projected, audit_item_revision, offered,
+                                                  ObsClaimedAt, ObsLease, audit_clock,
+                                                  ObsHeldElsewhere, audit_enabled,
+                                                  carried, audit_row_epoch,
+                                                  audit_ledger_epoch, audit_row_names_binding, 0)
+                   \/ AuditMarkerStands /\ TurnStartWhileTheMarkerStands(revision, projected, audit_item_revision, offered,
+                                                    ObsClaimedAt, ObsLease, audit_clock,
+                                                    ObsHeldElsewhere, audit_enabled,
+                                                    carried, audit_row_epoch,
+                                                    audit_ledger_epoch, audit_row_names_binding, 0)
+                /\ audit_offered' = offered
+                /\ audit_projected' = projected
+         /\ audit_start_continuity' \in AuditReadingsGiven(answers, carried)
     /\ audit_started_under' = IF AuditClaimLive THEN "live" ELSE "unclaimed"
     /\ audit_started_revisions' = audit_started_revisions \cup {audit_item_revision}
-    /\ UNCHANGED <<audit_completed, audit_completion_offered>>
-    /\ UNCHANGED reconcileVars
-    /\ UNCHANGED withdrawVars
-    /\ UNCHANGED endVars
     \* The marks that stand are the ones this start is made for.
     /\ audit_marks_served' = audit_marks_of_another
     /\ audit_marks_of_another' = {}
+    /\ AuditNoCompletionArguments
+    /\ AuditNoWithdrawalArguments
+    /\ AuditNoReconciliationArguments
+    /\ AuditNoEndArguments
+    /\ AuditNoResolutionContinuity
+    /\ UNCHANGED <<audit_reconciled, audit_reconciled_from, audit_last_reconcile_acknowledged,
+                   audit_withdrawn, audit_ended>>
 
 \* The completion, for any revision and offered count, in the binding's
 \* phase, under any reading of the witness.
-AuditComplete ==
-    /\ \E completed \in AuditItemRevisions :
-         \E offered \in AuditOfferedCounts :
-           \E continuity \in AuditContinuities : \E through \in AuditItemRevisions :
-             /\ \/ TurnCompletedActive(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedPaused(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedSuperseded(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedStopped(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedKeepingAnothersMarkActive(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedKeepingAnothersMarkPaused(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedKeepingAnothersMarkSuperseded(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedKeepingAnothersMarkStopped(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedOverItsOwnWritesActive(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedOverItsOwnWritesPaused(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedOverItsOwnWritesSuperseded(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedOverItsOwnWritesStopped(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-                \/ TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped(completed, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-             /\ audit_completed' = completed
-             /\ audit_completion_offered' = offered
-             /\ audit_resolution_continuity' = continuity
-    /\ UNCHANGED <<audit_offered, audit_started_under, audit_projected,
-                   audit_started_revisions>>
-    /\ UNCHANGED reconcileVars
-    /\ UNCHANGED withdrawVars
-    /\ UNCHANGED endVars
+AuditComplete(answers) ==
+    /\ \E carried \in AuditAnswersIn(answers, AuditActReadings) :
+         /\ \E completed \in AuditItemRevisions :
+              \E offered \in AuditOfferedCounts :
+                  /\ \/ (phase = "Active" /\ TurnCompletedActive(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Paused" /\ TurnCompletedPaused(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Superseded" /\ TurnCompletedSuperseded(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Stopped" /\ TurnCompletedStopped(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Active" /\ TurnCompletedKeepingAnothersMarkActive(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Paused" /\ TurnCompletedKeepingAnothersMarkPaused(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Superseded" /\ TurnCompletedKeepingAnothersMarkSuperseded(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Stopped" /\ TurnCompletedKeepingAnothersMarkStopped(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Active" /\ TurnCompletedOverItsOwnWritesActive(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Paused" /\ TurnCompletedOverItsOwnWritesPaused(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Superseded" /\ TurnCompletedOverItsOwnWritesSuperseded(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Stopped" /\ TurnCompletedOverItsOwnWritesStopped(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Active" /\ TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Paused" /\ TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Superseded" /\ TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                     \/ (phase = "Stopped" /\ TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped(completed, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+                  /\ audit_completed' = completed
+                  /\ audit_completion_offered' = offered
+         /\ audit_resolution_continuity' \in AuditReadingsGiven(answers, carried)
+    /\ AuditNoStartArguments
+    /\ AuditNoWithdrawalArguments
+    /\ AuditNoReconciliationArguments
+    /\ AuditNoEndArguments
     /\ audit_marks_served' = {}
     /\ audit_marks_of_another' =
          {marked \in audit_marks_of_another : marked > weighed_item_revision'}
+    /\ UNCHANGED takenVars
 
 \* What the audit keeps of the marks when a start proves to have started
 \* nothing (its withdrawal, or its end with no stage attempt), in this
@@ -825,66 +1173,71 @@ AuditMarksAfterAStartThatStartedNothing ==
 \* The withdrawal, for any revision and offered count, in the binding's
 \* phase, under any reading of the witness. A withdrawn start started
 \* nothing: its revision may be started again.
-AuditWithdraw ==
-    /\ \E withdrawn \in AuditItemRevisions :
-         \E offered \in AuditOfferedCounts :
-           \E continuity \in AuditContinuities :
-             /\ \/ WithdrawTurnStartActive(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-                \/ WithdrawTurnStartPaused(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-                \/ WithdrawTurnStartSuperseded(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-                \/ WithdrawTurnStartStopped(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-                \/ WithdrawTurnStartRestoringTheMark(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-                \/ WithdrawTurnStartUnderTheMarker(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-                \/ WithdrawTurnStartUnderTheMarkerNotActivePaused(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-                \/ WithdrawTurnStartUnderTheMarkerNotActiveSuperseded(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-                \/ WithdrawTurnStartUnderTheMarkerNotActiveStopped(withdrawn, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-             /\ audit_withdrawn_revision' = withdrawn
-             /\ audit_withdrawal_offered' = offered
-             /\ audit_resolution_continuity' = continuity
+AuditWithdraw(answers) ==
+    /\ \E carried \in AuditAnswersIn(answers, AuditActReadings) :
+         /\ \E withdrawn \in AuditItemRevisions :
+              \E offered \in AuditOfferedCounts :
+                /\ \/ (phase = "Active" /\ WithdrawTurnStartActive(withdrawn, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+                   \/ (phase = "Paused" /\ WithdrawTurnStartPaused(withdrawn, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+                   \/ (phase = "Superseded" /\ WithdrawTurnStartSuperseded(withdrawn, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+                   \/ (phase = "Stopped" /\ WithdrawTurnStartStopped(withdrawn, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+                   \/ (AuditMarkerStands /\ WithdrawTurnStartRestoringTheMark(withdrawn, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+                   \/ (AuditMarkerStands /\ WithdrawTurnStartUnderTheMarker(withdrawn, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+                   \/ (AuditMarkerStands /\ phase = "Paused" /\ WithdrawTurnStartUnderTheMarkerNotActivePaused(withdrawn, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+                   \/ (AuditMarkerStands /\ phase = "Superseded" /\ WithdrawTurnStartUnderTheMarkerNotActiveSuperseded(withdrawn, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+                   \/ (AuditMarkerStands /\ phase = "Stopped" /\ WithdrawTurnStartUnderTheMarkerNotActiveStopped(withdrawn, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+                /\ audit_withdrawn_revision' = withdrawn
+                /\ audit_withdrawal_offered' = offered
+         /\ audit_resolution_continuity' \in AuditReadingsGiven(answers, carried)
     /\ audit_withdrawn' = audit_withdrawn + 1
     /\ audit_started_revisions' = audit_started_revisions \ {weighed_item_revision}
-    /\ UNCHANGED <<audit_offered, audit_completed, audit_completion_offered, audit_started_under,
-                   audit_projected>>
-    /\ UNCHANGED reconcileVars
-    /\ UNCHANGED endVars
     /\ audit_marks_served' = {}
     /\ audit_marks_of_another' = AuditMarksAfterAStartThatStartedNothing
+    /\ AuditNoStartArguments
+    /\ AuditNoCompletionArguments
+    /\ AuditNoReconciliationArguments
+    /\ AuditNoEndArguments
+    /\ UNCHANGED <<audit_started_under, audit_reconciled, audit_reconciled_from,
+                   audit_last_reconcile_acknowledged, audit_ended>>
 
 \* The reconciliation, in the binding's phase, under either grant, with any
 \* fence, for any count, under any reading of the witness, and with or
 \* without the word that it acknowledges an incomplete end. Its row is
 \* written in the ledger's epoch.
-AuditReconcile ==
-    /\ \E grant \in AuditGrants :
-         \E fence \in AuditItemRevisions :
-           \E offered \in AuditOfferedCounts :
-             \E continuity \in AuditContinuities : \E scope \in AuditScopes :
-               \E acknowledges \in BOOLEAN :
-                 /\ \/ ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ ReconcileWeighingPaused(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ ReconcileWeighingSuperseded(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ ReconcileWeighingStopped(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ ReconcileAcknowledgingIncompleteEndActive(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ ReconcileAcknowledgingIncompleteEndPaused(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ ReconcileAcknowledgingIncompleteEndSuperseded(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ ReconcileAcknowledgingIncompleteEndStopped(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ AcknowledgeIncompleteEndActive(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ AcknowledgeIncompleteEndPaused(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ AcknowledgeIncompleteEndSuperseded(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ AcknowledgeIncompleteEndStopped(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ AcknowledgeIncompleteEndKeepingAnothersMarkActive(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ AcknowledgeIncompleteEndKeepingAnothersMarkPaused(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ AcknowledgeIncompleteEndKeepingAnothersMarkSuperseded(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                    \/ AcknowledgeIncompleteEndKeepingAnothersMarkStopped(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-                 /\ audit_reconcile_grant' = grant
-                 /\ audit_reconcile_fence' = fence
-                 /\ audit_reconcile_offered' = offered
-                 /\ audit_reconcile_acknowledges' = acknowledges
-                 /\ audit_resolution_continuity' = continuity
+AuditReconcile(answers) ==
+    /\ \E carried \in AuditAnswersIn(answers, AuditActReadings) :
+         /\ \E grant \in AuditGrants :
+              \E fence \in AuditItemRevisions :
+                \E offered \in AuditOfferedCounts :
+                  \E scope \in AuditScopes :
+                    \E acknowledges \in BOOLEAN :
+                      /\ \/ (~acknowledges /\ phase = "Active" /\ ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                         \/ (~acknowledges /\ phase = "Paused" /\ ReconcileWeighingPaused(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                         \/ (~acknowledges /\ phase = "Superseded" /\ ReconcileWeighingSuperseded(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                         \/ (~acknowledges /\ phase = "Stopped" /\ ReconcileWeighingStopped(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                         \/ /\ AuditMarkerStands
+                            /\ \/ (phase = "Active" /\ ReconcileAcknowledgingIncompleteEndActive(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Paused" /\ ReconcileAcknowledgingIncompleteEndPaused(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Superseded" /\ ReconcileAcknowledgingIncompleteEndSuperseded(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Stopped" /\ ReconcileAcknowledgingIncompleteEndStopped(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Active" /\ AcknowledgeIncompleteEndActive(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Paused" /\ AcknowledgeIncompleteEndPaused(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Superseded" /\ AcknowledgeIncompleteEndSuperseded(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Stopped" /\ AcknowledgeIncompleteEndStopped(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Active" /\ ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkActive(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Paused" /\ ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkPaused(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Superseded" /\ ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkSuperseded(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Stopped" /\ ReconcileAcknowledgingIncompleteEndKeepingAnothersMarkStopped(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Active" /\ AcknowledgeIncompleteEndKeepingAnothersMarkActive(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Paused" /\ AcknowledgeIncompleteEndKeepingAnothersMarkPaused(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Superseded" /\ AcknowledgeIncompleteEndKeepingAnothersMarkSuperseded(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                               \/ (phase = "Stopped" /\ AcknowledgeIncompleteEndKeepingAnothersMarkStopped(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                      /\ audit_reconcile_grant' = grant
+                      /\ audit_reconcile_fence' = fence
+                      /\ audit_reconcile_offered' = offered
+                      /\ audit_reconcile_acknowledges' = acknowledges
+                      /\ audit_last_reconcile_acknowledged' = acknowledges
+         /\ audit_resolution_continuity' \in AuditReadingsGiven(answers, carried)
     /\ audit_reconciled' = audit_reconciled + 1
     /\ audit_reconciled_from' = weighing_record
     /\ audit_row_epoch' = audit_ledger_epoch
@@ -900,15 +1253,20 @@ AuditReconcile ==
           /\ audit_marks_of_another' =
                IF keeps_a_mark THEN audit_marks_of_another ELSE {}
     /\ audit_marks_served' = {}
-    /\ UNCHANGED <<audit_offered, audit_completed, audit_completion_offered, audit_started_under,
-                   audit_projected>>
-    /\ UNCHANGED withdrawVars
-    /\ UNCHANGED endVars
+    /\ AuditNoStartArguments
+    /\ AuditNoCompletionArguments
+    /\ AuditNoWithdrawalArguments
+    /\ AuditNoEndArguments
+    /\ UNCHANGED <<audit_started_under, audit_withdrawn, audit_ended>>
 
 \* How the receipt of a run can say it ended, and its count of stage
 \* attempts: none, or one.
 AuditTerminals == {"NoneOnRecord", "Completed", "EndedWithoutCompleting"}
 AuditStageAttempts == 0..1
+
+\* A started record of an Active binding: where four of the end's five
+\* arms are offered (see "The end" in the head).
+AuditStartedInAnActiveBinding == phase = "Active" /\ weighing_record = "Started"
 
 \* The end of a run that did not complete, for any revision and offered
 \* count, any word of the receipt (whether it names the start, how the run
@@ -916,22 +1274,24 @@ AuditStageAttempts == 0..1
 \* witness. An end with effects unknown keeps its revision started: nothing
 \* is started for it again. An end that staged nothing started nothing: its
 \* revision may be started again, as after a withdrawal.
-AuditEnd ==
-    /\ \E ended \in AuditItemRevisions :
-         \E offered \in AuditOfferedCounts :
-           \E terminal \in AuditTerminals : \E staged \in AuditStageAttempts :
-             \E receipt \in BOOLEAN : \E continuity \in AuditContinuities :
-               /\ \/ TurnEndedIncomplete(ended, offered, audit_item_revision, terminal, staged, receipt, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-                  \/ TurnEndedNeverStaged(ended, offered, audit_item_revision, terminal, staged, receipt, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-                  \/ TurnEndedNeverStagedRestoringTheMark(ended, offered, audit_item_revision, terminal, staged, receipt, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-                  \/ TurnEndedNeverStagedUnderTheMarker(ended, offered, audit_item_revision, terminal, staged, receipt, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-                  \/ TurnEndedIncompleteOverItsOwnMark(ended, offered, audit_item_revision, terminal, staged, receipt, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-               /\ audit_end_revision' = ended
-               /\ audit_end_offered' = offered
-               /\ audit_end_terminal' = terminal
-               /\ audit_end_staged' = staged
-               /\ audit_end_receipt' = receipt
-               /\ audit_resolution_continuity' = continuity
+AuditEnd(answers) ==
+    /\ \E carried \in AuditAnswersIn(answers, AuditActReadings) :
+         /\ \E ended \in AuditItemRevisions :
+              \E offered \in AuditOfferedCounts :
+                \E terminal \in AuditTerminals : \E staged \in AuditStageAttempts :
+                  \E receipt \in BOOLEAN :
+                    /\ \/ TurnEndedIncomplete(ended, offered, audit_item_revision, terminal, staged, receipt, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
+                       \/ /\ AuditStartedInAnActiveBinding
+                          /\ \/ TurnEndedNeverStaged(ended, offered, audit_item_revision, terminal, staged, receipt, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
+                             \/ (AuditMarkerStands /\ TurnEndedNeverStagedRestoringTheMark(ended, offered, audit_item_revision, terminal, staged, receipt, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+                             \/ (AuditMarkerStands /\ TurnEndedNeverStagedUnderTheMarker(ended, offered, audit_item_revision, terminal, staged, receipt, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+                             \/ TurnEndedIncompleteOverItsOwnMark(ended, offered, audit_item_revision, terminal, staged, receipt, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
+                    /\ audit_end_revision' = ended
+                    /\ audit_end_offered' = offered
+                    /\ audit_end_terminal' = terminal
+                    /\ audit_end_staged' = staged
+                    /\ audit_end_receipt' = receipt
+         /\ audit_resolution_continuity' \in AuditReadingsGiven(answers, carried)
     /\ audit_ended' = audit_ended + 1
     /\ audit_started_revisions' =
          IF audit_end_staged' = 0
@@ -942,51 +1302,65 @@ AuditEnd ==
          IF audit_end_staged' = 0
            THEN AuditMarksAfterAStartThatStartedNothing
            ELSE audit_marks_of_another
-    /\ UNCHANGED <<audit_offered, audit_completed, audit_completion_offered, audit_started_under,
-                   audit_projected>>
-    /\ UNCHANGED reconcileVars
-    /\ UNCHANGED withdrawVars
+    /\ AuditNoStartArguments
+    /\ AuditNoCompletionArguments
+    /\ AuditNoWithdrawalArguments
+    /\ AuditNoReconciliationArguments
+    /\ UNCHANGED <<audit_started_under, audit_reconciled, audit_reconciled_from,
+                   audit_last_reconcile_acknowledged, audit_withdrawn>>
 
 \* The acknowledgment asked while a later start is outstanding: the arm
 \* that answers it changes nothing, so the audit keeps nothing of it.
-AuditAcknowledgeBesideAStart ==
-    /\ \E fence \in AuditItemRevisions :
-         \E offered \in AuditOfferedCounts :
-           \E grant \in AuditGrants : \E scope \in AuditScopes :
-             \E continuity \in AuditContinuities : \E acknowledges \in BOOLEAN :
-               \/ AcknowledgeIncompleteEndAwaitsTheLaterStartActive(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-               \/ AcknowledgeIncompleteEndAwaitsTheLaterStartPaused(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-               \/ AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-               \/ AcknowledgeIncompleteEndAwaitsTheLaterStartStopped(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges)
-    /\ UNCHANGED historyVars
+AuditAcknowledgeBesideAStart(answers) ==
+    /\ AuditMarkerStands
+    /\ \E carried \in AuditAnswersIn(answers, AuditActReadings) :
+         \E fence \in AuditItemRevisions :
+           \E offered \in AuditOfferedCounts :
+             \E grant \in AuditGrants : \E scope \in AuditScopes :
+               \E acknowledges \in BOOLEAN :
+                 \/ (phase = "Active" /\ AcknowledgeIncompleteEndAwaitsTheLaterStartActive(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                 \/ (phase = "Paused" /\ AcknowledgeIncompleteEndAwaitsTheLaterStartPaused(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                 \/ (phase = "Superseded" /\ AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+                 \/ (phase = "Stopped" /\ AcknowledgeIncompleteEndAwaitsTheLaterStartStopped(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, acknowledges))
+    /\ AuditNoArguments
+    /\ UNCHANGED keptVars
 
-\* The binding's own lifecycle.
+\* The time a binding ends at. No arm of the generated model reads it (see
+\* the head), so one fixed value keeps a replaced or stopped binding from
+\* being copied once per reading of the clock.
+AuditEndedAt == 0
+
+\* The binding's own lifecycle: every lifecycle arm of the machine. A
+\* replaced and a stopped binding have none.
 AuditLifecycle ==
     /\ \/ PauseActive(revision, None)
+       \/ PausePaused(revision, None)
        \/ ResumePaused(revision)
-       \/ SupersedeActive(revision, AuditBindingKey, audit_clock)
-    /\ UNCHANGED historyVars
+       \/ SupersedeActive(revision, AuditBindingKey, AuditEndedAt)
+       \/ SupersedePaused(revision, AuditBindingKey, AuditEndedAt)
+       \/ StopActive(revision, AuditEndedAt)
+       \/ StopPaused(revision, AuditEndedAt)
+    /\ AuditNoArguments
+    /\ UNCHANGED keptVars
 
+\* The machine's answers on continuity are asked once here and handed to
+\* the seven acts that take one.
 AuditMachineStep ==
     /\ UNCHANGED itemVars
     /\ UNCHANGED hostVars
-    /\ \/ /\ UNCHANGED continuityVars
-          /\ \/ AuditInitialize
-             \/ /\ UNCHANGED ledgerVars
-                /\ \/ AuditMark
-                   \/ AuditBind
-                   \/ AuditWeighPursuerWrite
-                   \/ AuditLifecycle
-                   \/ AuditAcknowledgeBesideAStart
-       \/ /\ UNCHANGED audit_start_continuity
-          /\ \/ AuditReconcile
-             \/ /\ UNCHANGED ledgerVars
-                /\ \/ AuditComplete
-                   \/ AuditWithdraw
-                   \/ AuditEnd
-       \/ /\ UNCHANGED ledgerVars
-          /\ UNCHANGED audit_resolution_continuity
-          /\ AuditStart
+    /\ \E answers \in {AuditMachineAnswers} :
+         \/ AuditInitialize
+         \/ AuditReconcile(answers)
+         \/ /\ UNCHANGED ledgerVars
+            /\ \/ AuditMark
+               \/ AuditBind(answers)
+               \/ AuditWeighPursuerWrite
+               \/ AuditLifecycle
+               \/ AuditStart(answers)
+               \/ AuditComplete(answers)
+               \/ AuditWithdraw(answers)
+               \/ AuditEnd(answers)
+               \/ AuditAcknowledgeBesideAStart(answers)
 
 AuditNext ==
     \/ AuditItemStep
@@ -1006,35 +1380,44 @@ AuditInit ==
     /\ audit_ledger_epoch = 1
     /\ audit_row_epoch = 1
     /\ audit_row_names_binding = TRUE
-    /\ audit_offered = 0
-    /\ audit_completed = 0
-    /\ audit_completion_offered = 0
+    /\ audit_offered = AuditNotInThisStep
+    /\ audit_projected = AuditNotInThisStep
+    /\ audit_start_continuity = "none"
+    /\ audit_completed = AuditNotInThisStep
+    /\ audit_completion_offered = AuditNotInThisStep
+    /\ audit_withdrawn_revision = AuditNotInThisStep
+    /\ audit_withdrawal_offered = AuditNotInThisStep
+    /\ audit_reconcile_grant = "none"
+    /\ audit_reconcile_fence = AuditNotInThisStep
+    /\ audit_reconcile_offered = AuditNotInThisStep
+    /\ audit_reconcile_acknowledges = FALSE
+    /\ audit_end_revision = AuditNotInThisStep
+    /\ audit_end_offered = AuditNotInThisStep
+    /\ audit_end_terminal = "none"
+    /\ audit_end_staged = AuditNotInThisStep
+    /\ audit_end_receipt = FALSE
+    /\ audit_resolution_continuity = "none"
     /\ audit_started_under = "none"
-    /\ audit_projected = 0
     /\ audit_started_revisions = {}
     /\ audit_reconciled = 0
-    /\ audit_reconcile_grant = "NotGranted"
-    /\ audit_reconcile_fence = 0
-    /\ audit_reconcile_offered = 0
     /\ audit_reconciled_from = "NoRecord"
+    /\ audit_last_reconcile_acknowledged = FALSE
     /\ audit_withdrawn = 0
-    /\ audit_withdrawn_revision = 0
-    /\ audit_withdrawal_offered = 0
-    /\ audit_start_continuity = "none"
-    /\ audit_resolution_continuity = "none"
-    /\ audit_reconcile_acknowledges = FALSE
     /\ audit_ended = 0
-    /\ audit_end_revision = 0
-    /\ audit_end_offered = 0
-    /\ audit_end_terminal = "NoneOnRecord"
-    /\ audit_end_staged = 0
-    /\ audit_end_receipt = FALSE
     /\ audit_marks_of_another = {}
     /\ audit_marks_served = {}
 
 AuditSpec == AuditInit /\ [][AuditNext]_<<vars, auditVars>>
 
 AuditStateConstraint == model_step_count <= AuditMaxSteps
+
+\* The view of the whole-space runs (see "The view" in the head): the
+\* machine's variables, the item, the host, the ledger, the revisions a
+\* start was committed for and the two sets of marks the audit keeps,
+\* all of which a property reads before a step. It leaves out the acts'
+\* arguments and what only the witnesses and the step counts read.
+AuditWholeSpaceView ==
+    <<vars, itemVars, hostVars, ledgerVars, audit_started_revisions, markVars>>
 
 \* A quieter world, for the runs whose violation lies eight states or more
 \* from the initial state and comes after an incomplete end (the runner
@@ -1139,8 +1522,10 @@ AuditCompletionWeighsFromItsStartToTheItem ==
 
 \* And only at what the store recorded: the last own write of the turn it
 \* holds, or the started revision when it holds none. The value the
-\* completion's caller passes for how far the turn wrote (the audit draws
-\* it freely) decides nothing, and the member is spent.
+\* completion's caller passes for how far the turn wrote decides nothing
+\* (no completion arm names it, which the runner reads in each arm's
+\* text; the audit hands every arm one value, AuditCallersWord), and the
+\* member is spent.
 AuditACompletionWeighsOnlyWhatTheStoreRecorded ==
     [][AuditCompletionStep =>
          /\ weighed_item_revision' =
@@ -1260,9 +1645,11 @@ AuditFirstRecordOffActiveIsUnresolved ==
 \* A mark never brings a record into being: no step of the mark starts from
 \* "no record". The step is named by the mark's own arms, not by the state
 \* it reaches: an unclaimed mark on a missing record would land where the
-\* first record of a creation that owes its turn lands.
+\* first record of a creation that owes its turn lands. (The two generated
+\* arms alone, without the audit's own frame around them: the property
+\* reads nothing the whole-space view leaves out.)
 AuditMarkNeverBringsARecordIntoBeing ==
-    [][AuditMark => weighing_record # "NoRecord"]_<<vars, auditVars>>
+    [][AuditMarkArms => weighing_record # "NoRecord"]_<<vars, auditVars>>
 
 AuditUnresolvedLeavesOnlyByAReconciliation ==
     [][weighing_record = "Unresolved" =>
@@ -1311,50 +1698,104 @@ AuditReconciliationOnlyOfTheNamedAttempt ==
               IF audit_reconcile_acknowledges' THEN incomplete_end_starts ELSE weighing_starts
          /\ weighing_starts' = weighing_starts]_<<vars, auditVars>>
 
-\* How many classification arms are enabled for the current observation
-\* under one reading of the witness.
-AuditEnabledClassifications(continuity) ==
-    (IF ENABLED ClassifyWeighingContinuityNotCarried(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+\* The binding's own members: what a pause, a resume, a replacement and a
+\* stop write.
+bindingVars == <<phase, revision, paused_until_utc_ms, superseded_by_binding_key,
+                 terminal_at_utc_ms>>
+
+\* A step that brings the first record.
+AuditFirstRecordStep == weighing_record = "NoRecord" /\ weighing_record' # "NoRecord"
+
+AuditTerminalPhasesLatch ==
+    [][(phase \in {"Superseded", "Stopped"}) => phase' = phase]_<<vars, auditVars>>
+
+AuditNoStepWritesBothTheRecordAndTheBinding ==
+    [][UNCHANGED recordVars \/ UNCHANGED bindingVars]_<<vars, auditVars>>
+
+AuditWeighedOnlyByACompletion ==
+    [][(weighing_record # "Weighed" /\ weighing_record' = "Weighed") =>
+         weighing_record = "Started"]_<<vars, auditVars>>
+
+\* The write of the binding's own target taken on a started record: the
+\* member that holds the turn's own writes moves, the record stays
+\* started and nothing else of it changes.
+AuditOwnWriteOnAStartedRecordStep ==
+    /\ weighing_record = "Started"
+    /\ weighing_record' = "Started"
+    /\ own_writes_through_item_revision' # own_writes_through_item_revision
+    /\ UNCHANGED <<weighed_item_revision, bound_claimed_at_utc_ms, weighing_starts,
+                   started_claimed_at_utc_ms, incomplete_end_starts,
+                   marked_item_revision, started_over_record,
+                   started_over_item_revision>>
+
+\* The mark of another's write taken: the mark moves to a revision and
+\* nothing else of the record changes. (The unweighed mark and every step
+\* that clears a mark leave it at nothing.)
+AuditMarkOfAnothersWriteStep ==
+    /\ marked_item_revision' # marked_item_revision
+    /\ marked_item_revision' # 0
+    /\ UNCHANGED <<weighing_record, weighed_item_revision, bound_claimed_at_utc_ms,
+                   weighing_starts, started_claimed_at_utc_ms, incomplete_end_starts,
+                   started_over_record, started_over_item_revision,
+                   own_writes_through_item_revision>>
+
+AuditOffActiveOnlyAFirstRecordOrAnEndWrites ==
+    [][(phase # "Active" /\ ~UNCHANGED recordVars) =>
+         \/ AuditFirstRecordStep
+         \/ AuditCompletionStep
+         \/ AuditWithdrawalStep
+         \/ AuditReconciliationStep
+         \/ (phase = "Paused" /\ AuditRevisionMovesUnderTheSameRecord)
+         \/ (phase = "Paused" /\ AuditOwnWriteOnAStartedRecordStep)
+         \/ (phase = "Paused" /\ AuditMarkOfAnothersWriteStep)]_<<vars, auditVars>>
+
+\* How many classification arms are enabled for the current observation,
+\* given the machine's answer for one reading of the witness.
+AuditEnabledClassificationsGiven(carried) ==
+    (IF ENABLED ClassifyWeighingContinuityNotCarried(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
        THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingOptedOut(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingOptedOut(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNoRecord(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingNoRecord(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingUntrusted(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingUntrusted(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingUnresolved(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingUnresolved(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingClaimLost(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingClaimLost(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingClaimChanged(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingClaimChanged(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNeverWeighed(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingNeverWeighed(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingStartedBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingStartedBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingStartedCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingStartedCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingCurrent(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNotActivePaused(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingNotActivePaused(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNotActiveSuperseded(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingNotActiveSuperseded(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingNotActiveStopped(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingNotActiveStopped(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingEndedIncomplete(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingEndedIncomplete(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingOwedAfterIncompleteEnd(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingOwedAfterIncompleteEnd(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingClosedWhileTheMarkerStands(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingClosedWhileTheMarkerStands(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyWeighingOwedWhileTheMarkerStands(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+    + (IF ENABLED ClassifyWeighingOwedWhileTheMarkerStands(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
          THEN 1 ELSE 0)
 
+\* Whatever the machine answers on continuity, and so under every reading
+\* of the witness.
 AuditVerdictExactlyOne ==
-    \A continuity \in AuditContinuities : AuditEnabledClassifications(continuity) = 1
+    \A carried \in BOOLEAN :
+      AuditEnabledClassificationsGiven(carried) = 1
 
 \* The verdict for the current observation is OptedOut, ClaimLost, Untrusted,
 \* Unresolved, or Started.
@@ -1376,24 +1817,26 @@ AuditReadsContinuityNotCarriedUnder(continuity) ==
 AuditReadsOptedOutUnder(continuity) ==
     ENABLED ClassifyWeighingOptedOut(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 
-\* A start at the item's revision is enabled now under some offered count
-\* and the reading `continuity`.
-AuditSomeStartEnabledWith(continuity) ==
+\* A start at the item's revision is enabled now under some offered count,
+\* given the machine's answer on continuity, and under the reading
+\* `continuity`.
+AuditSomeStartEnabledGiven(carried) ==
     \E offered \in AuditOfferedCounts :
       \/ ENABLED TurnStartFirst(revision, audit_item_revision, audit_item_revision, offered,
                                 ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
-                                audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch,
+                                audit_enabled, carried, audit_row_epoch, audit_ledger_epoch,
                                 audit_row_names_binding, 0)
       \/ ENABLED TurnStartAfterIncompleteEnd(revision, audit_item_revision, audit_item_revision,
                                              offered, ObsClaimedAt, ObsLease, audit_clock,
                                              ObsHeldElsewhere, audit_enabled,
-                                             AuditCarried(continuity), audit_row_epoch,
+                                             carried, audit_row_epoch,
                                              audit_ledger_epoch, audit_row_names_binding, 0)
       \/ ENABLED TurnStartWhileTheMarkerStands(revision, audit_item_revision, audit_item_revision,
                                                offered, ObsClaimedAt, ObsLease, audit_clock,
                                                ObsHeldElsewhere, audit_enabled,
-                                               AuditCarried(continuity), audit_row_epoch,
+                                               carried, audit_row_epoch,
                                                audit_ledger_epoch, audit_row_names_binding, 0)
+AuditSomeStartEnabledWith(continuity) == AuditSomeStartEnabledGiven(AuditCarried(continuity))
 
 \* The attempt classification. The audit hands its arms an attempt count, the
 \* store's observation whether the target offered is the recorded one, the
@@ -1420,49 +1863,113 @@ AuditAttemptReadsClosed(attempt, recorded, deduplication, continuity) ==
     \/ ENABLED ClassifyAttemptNotActiveSuperseded(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
     \/ ENABLED ClassifyAttemptNotActiveStopped(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 
-AuditEnabledAttemptClassifications(attempt, recorded, deduplication, continuity) ==
-    (IF ENABLED ClassifyAttemptHandOverAgain(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyAttemptDoNotResubmit(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyAttemptAnotherTarget(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyAttemptClaimLost(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyAttemptOptedOut(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyAttemptContinuityNotCarried(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyAttemptUntrusted(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyAttemptNotTheStandingStart(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyAttemptNotActivePaused(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyAttemptNotActiveSuperseded(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyAttemptNotActiveStopped(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
-    + (IF ENABLED ClassifyAttemptEndedIncomplete(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+\* The attempt verdicts whose arms name nothing of the ask (the count,
+\* whether the target is the recorded one, the stated de-duplication):
+\* how many are enabled, given the machine's answer on continuity.
+AuditAttemptVerdictsReadingNoAsk(carried) ==
+    (IF ENABLED ClassifyAttemptOptedOut(AuditNotRead, AuditNotRead, AuditNotRead, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptContinuityNotCarried(AuditNotRead, AuditNotRead, AuditNotRead, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptUntrusted(AuditNotRead, AuditNotRead, AuditNotRead, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptNotActivePaused(AuditNotRead, AuditNotRead, AuditNotRead, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptNotActiveSuperseded(AuditNotRead, AuditNotRead, AuditNotRead, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptNotActiveStopped(AuditNotRead, AuditNotRead, AuditNotRead, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptEndedIncomplete(AuditNotRead, AuditNotRead, AuditNotRead, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+\* Those whose arms name the count alone.
+AuditAttemptVerdictsReadingTheCount(attempt, carried) ==
+    (IF ENABLED ClassifyAttemptNotTheStandingStart(attempt, AuditNotRead, AuditNotRead, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptClaimLost(attempt, AuditNotRead, AuditNotRead, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+\* The one whose arm names the count and the target.
+AuditAttemptVerdictsReadingTheTarget(attempt, recorded, carried) ==
+    (IF ENABLED ClassifyAttemptAnotherTarget(attempt, recorded, AuditNotRead, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+\* The two whose arms name the whole ask.
+AuditAttemptVerdictsReadingTheWholeAsk(attempt, recorded, deduplication, carried) ==
+    (IF ENABLED ClassifyAttemptHandOverAgain(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
+    + (IF ENABLED ClassifyAttemptDoNotResubmit(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) THEN 1 ELSE 0)
 
 \* Exactly one attempt verdict holds for every ask: the record's count and
 \* the next, either observation of the target, either statement, and a
 \* witness that carries the ledger or names nothing.
+\* Each arm is asked once for every value of what its text names (see
+\* "Arguments an arm never reads" in the head): the count of the arms
+\* that name less is taken before the quantifier over what they do not
+\* name, as the one member of a set.
 AuditAttemptVerdictExactlyOne ==
-    \A attempt \in AuditAttemptCounts :
-      \A recorded \in BOOLEAN :
-        \A deduplication \in AuditDeduplications :
-          \A continuity \in {"carried", "names_nothing"} :
-            AuditEnabledAttemptClassifications(attempt, recorded, deduplication, continuity) = 1
+    \A carried \in BOOLEAN :
+      \E no_ask \in {AuditAttemptVerdictsReadingNoAsk(carried)} :
+        \A attempt \in AuditAttemptCounts :
+          \E by_count \in {AuditAttemptVerdictsReadingTheCount(attempt, carried)} :
+            \A recorded \in BOOLEAN :
+              \E by_target \in {AuditAttemptVerdictsReadingTheTarget(attempt, recorded, carried)} :
+                \A deduplication \in AuditDeduplications :
+                  no_ask + by_count + by_target
+                    + AuditAttemptVerdictsReadingTheWholeAsk(attempt, recorded, deduplication, carried) = 1
+
+\* The four answers a standing attempt can get, given the machine's answer
+\* on continuity.
+AuditAttemptHandOverAgainGiven(attempt, recorded, deduplication, carried) ==
+    ENABLED ClassifyAttemptHandOverAgain(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+AuditAttemptDoNotResubmitGiven(attempt, recorded, deduplication, carried) ==
+    ENABLED ClassifyAttemptDoNotResubmit(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+AuditAttemptAnotherTargetGiven(attempt, recorded, deduplication, carried) ==
+    ENABLED ClassifyAttemptAnotherTarget(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+AuditAttemptClaimLostGiven(attempt, recorded, deduplication, carried) ==
+    ENABLED ClassifyAttemptClaimLost(attempt, recorded, deduplication, audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
 
 \* "Hand over again" is answered only for the standing attempt: an Active
 \* binding whose host has opted in, continuity carried, a trusted record
 \* started at that very count, the record's claim still standing, the
 \* recorded target, a stated de-duplication.
+\* "Continuity carried" is the machine's answer here; that the machine
+\* gives it for the one reading that carries the ledger is
+\* AuditContinuityAnswersTheComparison.
 AuditHandOverAgainOnlyForTheStandingAttempt ==
-    \A attempt \in AuditAttemptCounts :
-      \A recorded \in BOOLEAN :
-        \A deduplication \in AuditDeduplications :
-          \A continuity \in AuditContinuities :
-            AuditAttemptReadsHandOverAgain(attempt, recorded, deduplication, continuity) =>
+    \A carried \in BOOLEAN :
+      \A attempt \in AuditAttemptCounts :
+        \A recorded \in BOOLEAN :
+          \A deduplication \in AuditDeduplications :
+            AuditAttemptHandOverAgainGiven(attempt, recorded, deduplication, carried) =>
               /\ phase = "Active"
               /\ audit_enabled
-              /\ continuity = "carried"
+              /\ carried
               /\ weighing_record = "Started"
               /\ weighing_starts = attempt
               /\ AuditRecordTrusted
               /\ AuditClaimNotLost
               /\ recorded
               /\ deduplication = "DurableForTheTarget"
+
+\* The standing attempt, in this module's own words: the binding Active,
+\* the host opted in, a trusted record started at that very count. Its
+\* answers are read with the machine's answer for a witness that carries
+\* the ledger (TRUE: AuditContinuityAnswersTheComparison holds that).
+AuditStandingAttempt(attempt) ==
+    /\ phase = "Active"
+    /\ audit_enabled
+    /\ AuditRecordTrusted
+    /\ weighing_record = "Started"
+    /\ weighing_starts = attempt
+
+\* For the standing attempt each of its four answers is given exactly
+\* where the table says: "claim lost" when the record's claim is
+\* lost, whatever is offered and stated; while it is not, "hand over
+\* again" for the recorded target with a stated de-duplication, "do not
+\* resubmit" for the recorded target with none stated, "another target"
+\* for a target that is not the recorded one, whatever is stated. With
+\* AuditAttemptVerdictExactlyOne it pins the whole table: two answers
+\* exchanged leave exactly one verdict and are refused here.
+AuditAttemptAnswerFollowsTheTable ==
+    \A attempt \in AuditAttemptCounts :
+      AuditStandingAttempt(attempt) =>
+        \A recorded \in BOOLEAN :
+          \A deduplication \in AuditDeduplications :
+            /\ AuditAttemptClaimLostGiven(attempt, recorded, deduplication, TRUE)
+                 <=> ~AuditClaimNotLost
+            /\ AuditAttemptHandOverAgainGiven(attempt, recorded, deduplication, TRUE)
+                 <=> (AuditClaimNotLost /\ recorded /\ deduplication = "DurableForTheTarget")
+            /\ AuditAttemptDoNotResubmitGiven(attempt, recorded, deduplication, TRUE)
+                 <=> (AuditClaimNotLost /\ recorded /\ deduplication = "NotStated")
+            /\ AuditAttemptAnotherTargetGiven(attempt, recorded, deduplication, TRUE)
+                 <=> (AuditClaimNotLost /\ ~recorded)
 
 \* A start at the item's revision under `offered` is enabled now.
 AuditStartEnabledUnder(offered) ==
@@ -1495,6 +2002,9 @@ AuditNoStartEnabled == \A offered \in AuditOfferedCounts : ~AuditStartEnabledUnd
 \* the guard never refuses: the space is the one it was. What the guard
 \* does is read here, in every state, with ENABLED over the three start
 \* arms at the item's revision under the carried reading.
+\* (That a start handed depth 0 is no start lost rests on each start arm
+\* reading the depth in its one guard line and nowhere else: the runner
+\* reads that in the generated text of the three arms.)
 AuditExchangeLimit == 4
 
 \* A start under `offered` is enabled now at the depth `depth` of a chain.
@@ -1561,9 +2071,14 @@ AuditBindEnabled == AuditBindEnabledWith("carried")
 
 \* A record is bound to a claim only under the reading that carries the
 \* ledger.
-AuditBindOnlyWhileContinuityIsCarried ==
-    \A continuity \in AuditContinuities :
-      AuditBindEnabledWith(continuity) => continuity = "carried"
+AuditBindEnabledGiven(carried) ==
+    ENABLED BindClaimActive(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock,
+                            carried,
+                            audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+\* Stated over the machine's answer: no bind on the answer "not carried"
+\* (the answer every reading but the carried one gets, by
+\* AuditContinuityAnswersTheComparison).
+AuditBindOnlyWhileContinuityIsCarried == ~AuditBindEnabledGiven(FALSE)
 
 \* A reconciliation of an Active binding's record is enabled now under
 \* `grant`, with `fence` and for `offered`.
@@ -1575,14 +2090,14 @@ AuditReconcileEnabled(grant, fence, offered) ==
 \* A reconciliation behind the boundary is enabled now, in some phase, under
 \* some grant, fence, count and reading of the witness.
 AuditBoundaryReconcileEnabled ==
-    \E grant \in AuditGrants :
-      \E fence \in AuditItemRevisions :
-        \E offered \in AuditOfferedCounts :
-          \E continuity \in AuditContinuities :
-            \/ ENABLED ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
-            \/ ENABLED ReconcileWeighingPaused(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
-            \/ ENABLED ReconcileWeighingSuperseded(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
-            \/ ENABLED ReconcileWeighingStopped(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
+    \E carried \in BOOLEAN :
+      \E grant \in AuditGrants :
+        \E fence \in AuditItemRevisions :
+          \E offered \in AuditOfferedCounts :
+            \/ ENABLED ReconcileWeighingActive(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
+            \/ ENABLED ReconcileWeighingPaused(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
+            \/ ENABLED ReconcileWeighingSuperseded(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
+            \/ ENABLED ReconcileWeighingStopped(revision, audit_item_revision, fence, offered, grant, "RecordsBehindTheBoundary", carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
 
 \* A record started in the ledger's current epoch, or whose start ended
 \* incomplete in it, is never reconciled behind the boundary, in any phase
@@ -1715,43 +2230,45 @@ AuditAMarkOfAnothersWriteKeepsTheRecord ==
 
 \* Some end of the record's start is enabled now: a completion, a
 \* withdrawal or an end of a run that did not complete, in any phase, for
-\* any revision, count and reading of the witness.
+\* any revision, count and reading of the witness. The arms are asked as
+\* the acts offer them: a copy for a phase in its phase, an arm that asks
+\* for a marker where one stands, and four of the end's five arms on a
+\* started record of an Active binding.
 AuditSomeEndOfTheStartEnabled ==
     \E named \in AuditItemRevisions :
       \E offered \in AuditOfferedCounts :
-        \E continuity \in AuditContinuities :
-          \/ \E through \in AuditItemRevisions :
-               \/ ENABLED TurnCompletedActive(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedPaused(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedSuperseded(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedStopped(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedKeepingAnothersMarkActive(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedKeepingAnothersMarkPaused(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedKeepingAnothersMarkSuperseded(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedKeepingAnothersMarkStopped(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedOverItsOwnWritesActive(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedOverItsOwnWritesPaused(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedOverItsOwnWritesSuperseded(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedOverItsOwnWritesStopped(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-               \/ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped(named, offered, audit_item_revision, through, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
-          \/ ENABLED WithdrawTurnStartActive(named, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-          \/ ENABLED WithdrawTurnStartPaused(named, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-          \/ ENABLED WithdrawTurnStartSuperseded(named, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-          \/ ENABLED WithdrawTurnStartStopped(named, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-          \/ ENABLED WithdrawTurnStartRestoringTheMark(named, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-          \/ ENABLED WithdrawTurnStartUnderTheMarker(named, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-          \/ ENABLED WithdrawTurnStartUnderTheMarkerNotActivePaused(named, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-          \/ ENABLED WithdrawTurnStartUnderTheMarkerNotActiveSuperseded(named, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-          \/ ENABLED WithdrawTurnStartUnderTheMarkerNotActiveStopped(named, offered, audit_item_revision, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
+        \E carried \in BOOLEAN :
+          \/ (phase = "Active" /\ ENABLED TurnCompletedActive(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Paused" /\ ENABLED TurnCompletedPaused(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Superseded" /\ ENABLED TurnCompletedSuperseded(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Stopped" /\ ENABLED TurnCompletedStopped(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Active" /\ ENABLED TurnCompletedKeepingAnothersMarkActive(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Paused" /\ ENABLED TurnCompletedKeepingAnothersMarkPaused(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Superseded" /\ ENABLED TurnCompletedKeepingAnothersMarkSuperseded(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Stopped" /\ ENABLED TurnCompletedKeepingAnothersMarkStopped(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Active" /\ ENABLED TurnCompletedOverItsOwnWritesActive(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Paused" /\ ENABLED TurnCompletedOverItsOwnWritesPaused(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Superseded" /\ ENABLED TurnCompletedOverItsOwnWritesSuperseded(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Stopped" /\ ENABLED TurnCompletedOverItsOwnWritesStopped(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Active" /\ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkActive(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Paused" /\ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkPaused(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Superseded" /\ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkSuperseded(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Stopped" /\ ENABLED TurnCompletedOverItsOwnWritesKeepingAnothersMarkStopped(named, offered, audit_item_revision, AuditCallersWord, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding))
+          \/ (phase = "Active" /\ ENABLED WithdrawTurnStartActive(named, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+          \/ (phase = "Paused" /\ ENABLED WithdrawTurnStartPaused(named, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+          \/ (phase = "Superseded" /\ ENABLED WithdrawTurnStartSuperseded(named, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+          \/ (phase = "Stopped" /\ ENABLED WithdrawTurnStartStopped(named, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+          \/ (AuditMarkerStands /\ ENABLED WithdrawTurnStartRestoringTheMark(named, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+          \/ (AuditMarkerStands /\ ENABLED WithdrawTurnStartUnderTheMarker(named, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+          \/ (AuditMarkerStands /\ phase = "Paused" /\ ENABLED WithdrawTurnStartUnderTheMarkerNotActivePaused(named, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+          \/ (AuditMarkerStands /\ phase = "Superseded" /\ ENABLED WithdrawTurnStartUnderTheMarkerNotActiveSuperseded(named, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+          \/ (AuditMarkerStands /\ phase = "Stopped" /\ ENABLED WithdrawTurnStartUnderTheMarkerNotActiveStopped(named, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
           \/ \E terminal \in AuditTerminals : \E staged \in AuditStageAttempts : \E receipt \in BOOLEAN :
-               \/ ENABLED TurnEndedIncomplete(named, offered, audit_item_revision, terminal, staged, receipt, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-               \/ ENABLED TurnEndedNeverStaged(named, offered, audit_item_revision, terminal, staged, receipt, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-               \/ ENABLED TurnEndedNeverStagedRestoringTheMark(named, offered, audit_item_revision, terminal, staged, receipt, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-               \/ ENABLED TurnEndedNeverStagedUnderTheMarker(named, offered, audit_item_revision, terminal, staged, receipt, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
-               \/ ENABLED TurnEndedIncompleteOverItsOwnMark(named, offered, audit_item_revision, terminal, staged, receipt, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
+               \/ ENABLED TurnEndedIncomplete(named, offered, audit_item_revision, terminal, staged, receipt, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
+               \/ (AuditStartedInAnActiveBinding /\ ENABLED TurnEndedNeverStaged(named, offered, audit_item_revision, terminal, staged, receipt, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+               \/ (AuditStartedInAnActiveBinding /\ AuditMarkerStands /\ ENABLED TurnEndedNeverStagedRestoringTheMark(named, offered, audit_item_revision, terminal, staged, receipt, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+               \/ (AuditStartedInAnActiveBinding /\ AuditMarkerStands /\ ENABLED TurnEndedNeverStagedUnderTheMarker(named, offered, audit_item_revision, terminal, staged, receipt, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
+               \/ (AuditStartedInAnActiveBinding /\ ENABLED TurnEndedIncompleteOverItsOwnMark(named, offered, audit_item_revision, terminal, staged, receipt, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere))
 
 \* After an incomplete end the old start is over: it takes no completion,
 \* no withdrawal and no second end, whatever they name.
@@ -1764,25 +2281,25 @@ AuditAnEndedStartTakesNoOtherEnd ==
 \* record's state.
 AuditNothingStartsUnderTheMarkerWithoutANamedMark ==
     (AuditUnderTheMarker /\ ~AuditOwedUnderTheMarker) =>
-      \A continuity \in AuditContinuities : ~AuditSomeStartEnabledWith(continuity)
+      \A carried \in BOOLEAN : ~AuditSomeStartEnabledGiven(carried)
 
 \* The verdicts under the marker: "owed" only for a marked write that is
 \* still owed, the closed answer only when none is; and the ordinary
 \* "behind" verdict is never read under the marker.
 AuditUnderTheMarkerReadsOwedOnlyForANamedMark ==
-    \A continuity \in AuditContinuities :
-      /\ ENABLED ClassifyWeighingOwedAfterIncompleteEnd(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) =>
+    \A carried \in BOOLEAN :
+      /\ ENABLED ClassifyWeighingOwedAfterIncompleteEnd(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) =>
            (weighing_record = "EndedIncomplete" /\ AuditOwedUnderTheMarker)
-      /\ ENABLED ClassifyWeighingEndedIncomplete(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) =>
+      /\ ENABLED ClassifyWeighingEndedIncomplete(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) =>
            (weighing_record = "EndedIncomplete" /\ ~AuditOwedUnderTheMarker)
-      /\ ENABLED ClassifyWeighingOwedWhileTheMarkerStands(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) =>
+      /\ ENABLED ClassifyWeighingOwedWhileTheMarkerStands(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) =>
            (weighing_record \in {"Baselined", "Weighed"} /\ AuditOwedUnderTheMarker)
-      /\ ENABLED ClassifyWeighingClosedWhileTheMarkerStands(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) =>
+      /\ ENABLED ClassifyWeighingClosedWhileTheMarkerStands(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) =>
            /\ weighing_record \in {"Baselined", "Weighed"}
            /\ AuditUnderTheMarker
            /\ AuditStandsBehindTheItem
            /\ ~AuditOwedUnderTheMarker
-      /\ ENABLED ClassifyWeighingBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) => ~AuditUnderTheMarker
+      /\ ENABLED ClassifyWeighingBehind(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding) => ~AuditUnderTheMarker
 
 \* No start is made under the marker without a write marked for a named
 \* writer past the revision the record stands at, and the start is made at
@@ -1851,15 +2368,17 @@ AuditAnAcknowledgmentKeepsAMarkedWriteOwed ==
 
 \* The arm that answers an acknowledgment asked beside an outstanding
 \* start is enabled now, in some phase, with some fence, count, grant,
-\* scope and reading of the witness.
+\* scope and reading of the witness. The arms are asked as the act offers
+\* them: only where a marker stands, a copy for a phase in its phase.
 AuditAcknowledgmentDeferredEnabled ==
-    \E fence \in AuditItemRevisions : \E offered \in AuditOfferedCounts :
-      \E grant \in AuditGrants : \E scope \in AuditScopes :
-        \E continuity \in AuditContinuities :
-          \/ ENABLED AcknowledgeIncompleteEndAwaitsTheLaterStartActive(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, TRUE)
-          \/ ENABLED AcknowledgeIncompleteEndAwaitsTheLaterStartPaused(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, TRUE)
-          \/ ENABLED AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, TRUE)
-          \/ ENABLED AcknowledgeIncompleteEndAwaitsTheLaterStartStopped(revision, audit_item_revision, fence, offered, grant, scope, AuditCarried(continuity), audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, TRUE)
+    /\ AuditMarkerStands
+    /\ \E fence \in AuditItemRevisions : \E offered \in AuditOfferedCounts :
+         \E grant \in AuditGrants : \E scope \in AuditScopes :
+           \E carried \in BOOLEAN :
+             \/ (phase = "Active" /\ ENABLED AcknowledgeIncompleteEndAwaitsTheLaterStartActive(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, TRUE))
+             \/ (phase = "Paused" /\ ENABLED AcknowledgeIncompleteEndAwaitsTheLaterStartPaused(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, TRUE))
+             \/ (phase = "Superseded" /\ ENABLED AcknowledgeIncompleteEndAwaitsTheLaterStartSuperseded(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, TRUE))
+             \/ (phase = "Stopped" /\ ENABLED AcknowledgeIncompleteEndAwaitsTheLaterStartStopped(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, TRUE))
 \* It is enabled only on a started record under the marker.
 AuditAcknowledgmentIsDeferredOnlyBesideAStart ==
     AuditAcknowledgmentDeferredEnabled =>
@@ -2265,6 +2784,126 @@ NotAuditWitnessStandingStartIsReconciledOnlyByName ==
 NotAuditWitnessStartOfAnotherEpochIsBehindTheBoundary ==
     ~AuditWitnessStartOfAnotherEpochIsBehindTheBoundary
 NotAuditWitnessBindOnlyUnderTheCarriedReading == ~AuditWitnessBindOnlyUnderTheCarriedReading
+\* The arms of a binding that is not Active, by the phase asked for: each
+\* names the generated copy of that phase, so a copy enabled in another
+\* phase is not read as this one. `carried` is the machine's answer on
+\* continuity handed to the arm.
+AuditCompletionEnabledWhile(p, offered, carried) ==
+    CASE p = "Paused" -> ENABLED TurnCompletedPaused(weighed_item_revision, offered, audit_item_revision, weighed_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+      [] p = "Superseded" -> ENABLED TurnCompletedSuperseded(weighed_item_revision, offered, audit_item_revision, weighed_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+      [] p = "Stopped" -> ENABLED TurnCompletedStopped(weighed_item_revision, offered, audit_item_revision, weighed_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+
+AuditWithdrawalEnabledWhile(p, offered, carried) ==
+    CASE p = "Paused" -> ENABLED WithdrawTurnStartPaused(weighed_item_revision, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
+      [] p = "Superseded" -> ENABLED WithdrawTurnStartSuperseded(weighed_item_revision, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
+      [] p = "Stopped" -> ENABLED WithdrawTurnStartStopped(weighed_item_revision, offered, audit_item_revision, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere)
+
+AuditReconcileEnabledWhile(p, grant, scope, fence, offered, carried) ==
+    CASE p = "Paused" -> ENABLED ReconcileWeighingPaused(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
+      [] p = "Superseded" -> ENABLED ReconcileWeighingSuperseded(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
+      [] p = "Stopped" -> ENABLED ReconcileWeighingStopped(revision, audit_item_revision, fence, offered, grant, scope, carried, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, FALSE)
+
+\* The weighing verdict is the "not active" arm of phase p, and the attempt
+\* verdict for `attempt`, the recorded target and a stated de-duplication
+\* is the "not active" arm of phase p: both given a carried ledger.
+AuditReadsNotActiveOf(p) ==
+    CASE p = "Paused" -> ENABLED ClassifyWeighingNotActivePaused(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, TRUE, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+      [] p = "Superseded" -> ENABLED ClassifyWeighingNotActiveSuperseded(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, TRUE, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+      [] p = "Stopped" -> ENABLED ClassifyWeighingNotActiveStopped(audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, TRUE, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+
+AuditAttemptReadsNotActiveOf(p, attempt) ==
+    CASE p = "Paused" -> ENABLED ClassifyAttemptNotActivePaused(attempt, TRUE, "DurableForTheTarget", audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, TRUE, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+      [] p = "Superseded" -> ENABLED ClassifyAttemptNotActiveSuperseded(attempt, TRUE, "DurableForTheTarget", audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, TRUE, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+      [] p = "Stopped" -> ENABLED ClassifyAttemptNotActiveStopped(attempt, TRUE, "DurableForTheTarget", audit_item_revision, ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere, audit_enabled, TRUE, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding)
+
+\* No start at the item's revision is enabled under any offered count,
+\* whatever the machine answers on continuity.
+AuditNoStartEnabledUnderAnyAnswer ==
+    \A carried \in BOOLEAN :
+      \A offered \in AuditOfferedCounts :
+        ~ENABLED TurnStartFirst(revision, audit_item_revision, audit_item_revision, offered,
+                                ObsClaimedAt, ObsLease, audit_clock, ObsHeldElsewhere,
+                                audit_enabled, carried, audit_row_epoch, audit_ledger_epoch,
+                                audit_row_names_binding, 0)
+
+\* A turn is outstanding on a binding in phase p (not Active), on a trusted
+\* record whose claim stands, the host opted in. Only its end is offered,
+\* and only while continuity is carried: the completion and the withdrawal
+\* of that very start (the count it was offered under, no other) and the
+\* reconciliation with the host's grant (never without, and by name only:
+\* a reconciliation behind the boundary does not take a standing start),
+\* none of them on
+\* a ledger the witness does not carry; no unweighed mark, no claim bind
+\* and no start under any count, whatever the answer on continuity (a
+\* paused binding takes the mark of another's write: the owner's
+\* witnesses and the step witnesses below show it); the weighing
+\* verdict and the attempt verdict are the "not active" arms of that
+\* phase, and the attempt is handed over again for no target and no
+\* statement.
+AuditOutstandingTurnWhile(p) ==
+    /\ phase = p
+    /\ weighing_record = "Started"
+    /\ weighing_starts = 1
+    /\ AuditRecordTrusted
+    /\ AuditClaimStands
+    /\ audit_enabled
+    /\ AuditCompletionEnabledWhile(p, 0, TRUE)
+    /\ ~AuditCompletionEnabledWhile(p, 1, TRUE)
+    /\ ~AuditCompletionEnabledWhile(p, 0, FALSE)
+    /\ AuditWithdrawalEnabledWhile(p, 0, TRUE)
+    /\ ~AuditWithdrawalEnabledWhile(p, 1, TRUE)
+    /\ ~AuditWithdrawalEnabledWhile(p, 0, FALSE)
+    /\ AuditReconcileEnabledWhile(p, "HostOperator", "NamedRecord", audit_item_revision, 1, TRUE)
+    /\ ~AuditReconcileEnabledWhile(p, "HostOperator", "NamedRecord", audit_item_revision, 1, FALSE)
+    /\ \A fence \in AuditItemRevisions :
+         \A offered \in AuditOfferedCounts :
+           /\ ~AuditReconcileEnabledWhile(p, "NotGranted", "NamedRecord", fence, offered, TRUE)
+           /\ ~AuditReconcileEnabledWhile(p, "HostOperator", "RecordsBehindTheBoundary", fence,
+                                          offered, TRUE)
+    /\ ~AuditMarkEnabled
+    /\ ~AuditBindEnabled
+    /\ AuditNoStartEnabledUnderAnyAnswer
+    /\ AuditReadsNotActiveOf(p)
+    /\ AuditAttemptReadsNotActiveOf(p, 1)
+    /\ \A recorded \in BOOLEAN :
+         \A deduplication \in AuditDeduplications :
+           ~AuditAttemptHandOverAgainGiven(1, recorded, deduplication, TRUE)
+AuditWitnessOutstandingTurnWhilePaused == AuditOutstandingTurnWhile("Paused")
+AuditWitnessOutstandingTurnWhileSuperseded == AuditOutstandingTurnWhile("Superseded")
+AuditWitnessOutstandingTurnWhileStopped == AuditOutstandingTurnWhile("Stopped")
+
+\* A turn is owed on a binding in phase p (not Active) with everything but
+\* the phase in a start's favour (a trusted record whose claim stands, the
+\* host opted in): no start is enabled under any count, whatever the
+\* answer on continuity, no unweighed mark and no claim bind either, and
+\* the verdict
+\* is the "not active" arm of that phase.
+AuditOwedTurnWhile(p) ==
+    /\ phase = p
+    /\ AuditOwed
+    /\ AuditRecordTrusted
+    /\ AuditClaimStands
+    /\ audit_enabled
+    /\ AuditNoStartEnabledUnderAnyAnswer
+    /\ ~AuditMarkEnabled
+    /\ ~AuditBindEnabled
+    /\ AuditReadsNotActiveOf(p)
+AuditWitnessOwedTurnWhilePausedStartsNothing == AuditOwedTurnWhile("Paused")
+AuditWitnessOwedTurnWhileSupersededStartsNothing == AuditOwedTurnWhile("Superseded")
+AuditWitnessOwedTurnWhileStoppedStartsNothing == AuditOwedTurnWhile("Stopped")
+
+\* Opted out with no ledger: the host's switch is off and the store has no
+\* ledger to read (continuity not carried, every epoch reads 0, no row
+\* names the binding, nobody holds the item). After a machine step an
+\* Active binding still answers the weighing ask by its opted-out arm and
+\* the attempt ask by its opted-out arm: neither asks for a ledger.
+AuditWitnessOptedOutWithNoLedger ==
+    /\ ~audit_enabled
+    /\ phase = "Active"
+    /\ model_step_count >= 1
+    /\ ENABLED ClassifyWeighingOptedOut(audit_item_revision, 0, 0, audit_clock, FALSE, audit_enabled, FALSE, 0, 0, FALSE)
+    /\ ENABLED ClassifyAttemptOptedOut(0, FALSE, "NotStated", audit_item_revision, 0, 0, audit_clock, FALSE, audit_enabled, FALSE, 0, 0, FALSE)
+
 \* A turn that wrote its own item ended; the store had recorded that write
 \* and the completion weighed the record there: the record stands past the
 \* revision the turn was started at, at the item's, and no start is
@@ -2457,6 +3096,121 @@ NotAuditWitnessPausedAttemptIsNotHandedOverAgain ==
 NotAuditWitnessAttemptBesideALostClaim == ~AuditWitnessAttemptBesideALostClaim
 NotAuditWitnessUncarriedLedgerTakesNoCompletion ==
     ~AuditWitnessUncarriedLedgerTakesNoCompletion
+NotAuditWitnessOutstandingTurnWhilePaused == ~AuditWitnessOutstandingTurnWhilePaused
+NotAuditWitnessOutstandingTurnWhileSuperseded == ~AuditWitnessOutstandingTurnWhileSuperseded
+NotAuditWitnessOutstandingTurnWhileStopped == ~AuditWitnessOutstandingTurnWhileStopped
+NotAuditWitnessOwedTurnWhilePausedStartsNothing ==
+    ~AuditWitnessOwedTurnWhilePausedStartsNothing
+NotAuditWitnessOwedTurnWhileSupersededStartsNothing ==
+    ~AuditWitnessOwedTurnWhileSupersededStartsNothing
+NotAuditWitnessOwedTurnWhileStoppedStartsNothing ==
+    ~AuditWitnessOwedTurnWhileStoppedStartsNothing
+NotAuditWitnessOptedOutWithNoLedger == ~AuditWitnessOptedOutWithNoLedger
+
+\* Reachability goals over a step: each says its step is never taken, and
+\* the runner requires TLC to refute it with a trace that ends in the step.
+\* The first record, the completion, the withdrawal and the reconciliation
+\* taken while the binding is paused, replaced and stopped.
+NotAuditStepWitnessFirstRecordWhilePaused ==
+    [][~(phase = "Paused" /\ AuditFirstRecordStep)]_<<vars, auditVars>>
+NotAuditStepWitnessFirstRecordWhileSuperseded ==
+    [][~(phase = "Superseded" /\ AuditFirstRecordStep)]_<<vars, auditVars>>
+NotAuditStepWitnessFirstRecordWhileStopped ==
+    [][~(phase = "Stopped" /\ AuditFirstRecordStep)]_<<vars, auditVars>>
+NotAuditStepWitnessCompletionWhilePaused ==
+    [][~(phase = "Paused" /\ AuditCompletionStep)]_<<vars, auditVars>>
+NotAuditStepWitnessCompletionWhileSuperseded ==
+    [][~(phase = "Superseded" /\ AuditCompletionStep)]_<<vars, auditVars>>
+NotAuditStepWitnessCompletionWhileStopped ==
+    [][~(phase = "Stopped" /\ AuditCompletionStep)]_<<vars, auditVars>>
+NotAuditStepWitnessWithdrawalWhilePaused ==
+    [][~(phase = "Paused" /\ AuditWithdrawalStep)]_<<vars, auditVars>>
+NotAuditStepWitnessWithdrawalWhileSuperseded ==
+    [][~(phase = "Superseded" /\ AuditWithdrawalStep)]_<<vars, auditVars>>
+NotAuditStepWitnessWithdrawalWhileStopped ==
+    [][~(phase = "Stopped" /\ AuditWithdrawalStep)]_<<vars, auditVars>>
+NotAuditStepWitnessReconciliationWhilePaused ==
+    [][~(phase = "Paused" /\ AuditReconciliationStep)]_<<vars, auditVars>>
+NotAuditStepWitnessReconciliationWhileSuperseded ==
+    [][~(phase = "Superseded" /\ AuditReconciliationStep)]_<<vars, auditVars>>
+NotAuditStepWitnessReconciliationWhileStopped ==
+    [][~(phase = "Stopped" /\ AuditReconciliationStep)]_<<vars, auditVars>>
+\* The two acknowledgments that keep no mark, taken while the binding is
+\* paused, replaced and stopped: the one of an ended record and the one
+\* of an end the record has moved on from. Each clears the marker.
+AuditAcknowledgmentOfAnEndedRecordStep ==
+    /\ AuditReconciliationStep
+    /\ weighing_record = "EndedIncomplete"
+    /\ marked_item_revision = 0
+    /\ incomplete_end_starts # 0
+    /\ incomplete_end_starts' = 0
+AuditAcknowledgmentOfAPastEndStep ==
+    /\ AuditReconciliationStep
+    /\ weighing_record # "EndedIncomplete"
+    /\ marked_item_revision = 0
+    /\ incomplete_end_starts # 0
+    /\ incomplete_end_starts' = 0
+NotAuditStepWitnessAcknowledgmentOfAnEndedRecordWhilePaused ==
+    [][~(phase = "Paused" /\ AuditAcknowledgmentOfAnEndedRecordStep)]_<<vars, auditVars>>
+NotAuditStepWitnessAcknowledgmentOfAnEndedRecordWhileSuperseded ==
+    [][~(phase = "Superseded" /\ AuditAcknowledgmentOfAnEndedRecordStep)]_<<vars, auditVars>>
+NotAuditStepWitnessAcknowledgmentOfAnEndedRecordWhileStopped ==
+    [][~(phase = "Stopped" /\ AuditAcknowledgmentOfAnEndedRecordStep)]_<<vars, auditVars>>
+NotAuditStepWitnessAcknowledgmentOfAPastEndWhilePaused ==
+    [][~(phase = "Paused" /\ AuditAcknowledgmentOfAPastEndStep)]_<<vars, auditVars>>
+NotAuditStepWitnessAcknowledgmentOfAPastEndWhileSuperseded ==
+    [][~(phase = "Superseded" /\ AuditAcknowledgmentOfAPastEndStep)]_<<vars, auditVars>>
+NotAuditStepWitnessAcknowledgmentOfAPastEndWhileStopped ==
+    [][~(phase = "Stopped" /\ AuditAcknowledgmentOfAPastEndStep)]_<<vars, auditVars>>
+\* The lifecycle steps into and inside the phases: a paused binding paused
+\* again, a paused binding replaced, and a stop of an Active and of a paused
+\* binding (the two ways into Stopped).
+NotAuditStepWitnessPauseOfAPausedBinding ==
+    [][~(phase = "Paused" /\ phase' = "Paused" /\ revision' # revision)]_<<vars, auditVars>>
+NotAuditStepWitnessReplacementOfAPausedBinding ==
+    [][~(phase = "Paused" /\ phase' = "Superseded")]_<<vars, auditVars>>
+NotAuditStepWitnessStopOfAnActiveBinding ==
+    [][~(phase = "Active" /\ phase' = "Stopped")]_<<vars, auditVars>>
+NotAuditStepWitnessStopOfAPausedBinding ==
+    [][~(phase = "Paused" /\ phase' = "Stopped")]_<<vars, auditVars>>
+\* A pursuer's write taken on a baselined and on a weighed record, of an
+\* Active and of a paused binding: one step for each of the arm's four
+\* generated copies.
+AuditPursuerWriteStepOf(p, record) ==
+    /\ phase = p
+    /\ weighing_record = record
+    /\ AuditRevisionMovesUnderTheSameRecord
+NotAuditStepWitnessPursuerWriteOfABaselinedRecord ==
+    [][~AuditPursuerWriteStepOf("Active", "Baselined")]_<<vars, auditVars>>
+NotAuditStepWitnessPursuerWriteOfAWeighedRecord ==
+    [][~AuditPursuerWriteStepOf("Active", "Weighed")]_<<vars, auditVars>>
+NotAuditStepWitnessPursuerWriteOfABaselinedRecordWhilePaused ==
+    [][~AuditPursuerWriteStepOf("Paused", "Baselined")]_<<vars, auditVars>>
+NotAuditStepWitnessPursuerWriteOfAWeighedRecordWhilePaused ==
+    [][~AuditPursuerWriteStepOf("Paused", "Weighed")]_<<vars, auditVars>>
+\* And taken on a started record, of an Active and of a paused binding:
+\* one step for each of the two copies of that arm.
+AuditOwnWriteStepOf(p) ==
+    /\ phase = p
+    /\ AuditOwnWriteOnAStartedRecordStep
+NotAuditStepWitnessOwnWriteOfAStartedRecord ==
+    [][~AuditOwnWriteStepOf("Active")]_<<vars, auditVars>>
+NotAuditStepWitnessOwnWriteOfAStartedRecordWhilePaused ==
+    [][~AuditOwnWriteStepOf("Paused")]_<<vars, auditVars>>
+\* The mark of another's write taken in a paused binding: on a started
+\* record, on a record whose start ended incomplete and on a record that
+\* stands at a revision (which only the arm under the marker takes): one
+\* step for each of the three arms of a paused binding.
+AuditMarkOfAnothersWriteStepWhilePausedOn(records) ==
+    /\ phase = "Paused"
+    /\ weighing_record \in records
+    /\ AuditMarkOfAnothersWriteStep
+NotAuditStepWitnessAnothersMarkOfAStartedRecordWhilePaused ==
+    [][~AuditMarkOfAnothersWriteStepWhilePausedOn({"Started"})]_<<vars, auditVars>>
+NotAuditStepWitnessAnothersMarkOfAnEndedRecordWhilePaused ==
+    [][~AuditMarkOfAnothersWriteStepWhilePausedOn({"EndedIncomplete"})]_<<vars, auditVars>>
+NotAuditStepWitnessAnothersMarkUnderTheMarkerWhilePaused ==
+    [][~AuditMarkOfAnothersWriteStepWhilePausedOn({"Baselined", "Weighed"})]_<<vars, auditVars>>
 
 \* A run ended incomplete and the item moved since: the verdict is "ended
 \* incomplete", no start is enabled, the unweighed mark is refused, and
@@ -2506,7 +3260,7 @@ AuditWitnessOrdinaryReconciliationKeepsTheMarker ==
     /\ incomplete_end_starts = 1
     /\ audit_reconciled = 1
     /\ audit_reconciled_from = "EndedIncomplete"
-    /\ ~audit_reconcile_acknowledges
+    /\ ~audit_last_reconcile_acknowledged
 \* The acknowledging reconciliation of an ended record baselines it and
 \* clears the marker.
 AuditWitnessAcknowledgmentBaselinesAndClearsTheMarker ==
@@ -2515,7 +3269,7 @@ AuditWitnessAcknowledgmentBaselinesAndClearsTheMarker ==
     /\ audit_ended = 1
     /\ audit_reconciled = 1
     /\ audit_reconciled_from = "EndedIncomplete"
-    /\ audit_reconcile_acknowledges
+    /\ audit_last_reconcile_acknowledged
 \* The acknowledgment of an end the record has moved on from (here by an
 \* ordinary reconciliation) clears the marker and nothing else.
 AuditWitnessAcknowledgmentOfAnEndTheRecordMovedOnFrom ==
@@ -2524,7 +3278,7 @@ AuditWitnessAcknowledgmentOfAnEndTheRecordMovedOnFrom ==
     /\ audit_ended = 1
     /\ audit_reconciled = 2
     /\ audit_reconciled_from = "Baselined"
-    /\ audit_reconcile_acknowledges
+    /\ audit_last_reconcile_acknowledged
 \* The ended start is never handed over again, whatever is stated, and
 \* takes no completion, no withdrawal and no second end.
 AuditWitnessEndedStartIsNeverHandedOverAgain ==
@@ -2619,7 +3373,7 @@ AuditWitnessSecondIncompleteEndClearsItsOwnMark ==
 \* mark stands, and a start is enabled by the ordinary rule.
 AuditWitnessAcknowledgmentKeepsANamedMark ==
     /\ ~AuditUnderTheMarker
-    /\ audit_reconcile_acknowledges
+    /\ audit_last_reconcile_acknowledged
     /\ audit_reconciled = 1
     /\ weighing_record = "Baselined"
     /\ marked_item_revision # 0
@@ -2632,7 +3386,7 @@ AuditWitnessKeptMarkOwesOneTurn ==
     /\ weighing_starts = 2
     /\ incomplete_end_starts = 0
     /\ marked_item_revision = 0
-    /\ audit_reconcile_acknowledges
+    /\ audit_last_reconcile_acknowledged
     /\ audit_reconciled = 1
     /\ audit_ended = 1
     /\ audit_marks_served # {}

@@ -375,7 +375,7 @@ const ALLOWLIST: &[Listed] = &[
     ),
     listed(
         "policy_table.rs",
-        "let transition = mm_dsl::MeerkatMachineMutator::apply(",
+        "let transition = mm_dsl::MeerkatMachineMutator::apply(authority, question).map_err(|err| {",
         0,
         Reason::LocalAuthority(
             "projection_authority: a scratch authority for one admission projection",

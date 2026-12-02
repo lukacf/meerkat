@@ -41,6 +41,18 @@
   where it
   serves the hosting calls; without either the call rejects with
   `CapabilityUnavailableError` and sends nothing.
+- `WorkGraphTargetsNotRead`: the `targets_not_read` member of a WorkGraph
+  write's answer, typed. `workgraphClaim`, `workgraphRelease`,
+  `workgraphClose`, `workgraphBlock`, `workgraphAddEvidence` and
+  `workgraphEscalatePolicy` return a `WorkGraphItem` whose new optional
+  `targetsNotRead` is set when the write committed and the item's finish-by
+  target could not be read after it; `workgraphGoalConfirm` and
+  `workgraphGoalRequestClose` carry it on `WorkGraphGoalResult`. The item
+  then has no `finishBy`, and that does not say it has none: read it with
+  `workgraphGet`, and do not repeat the write. A gateway that does not
+  answer the member leaves the property absent, and an item that is read
+  never carries it. `parseWrittenWorkGraphItem` and
+  `parseWorkGraphTargetsNotRead` are exported beside the other readers.
 
 ### Changed
 

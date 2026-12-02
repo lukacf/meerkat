@@ -163,6 +163,7 @@ pub mod session_inputs;
 pub(crate) mod session_quiescence;
 pub(crate) mod silent_intent;
 pub mod stack_relief;
+pub mod starter_job_end;
 pub mod store;
 pub mod terminal_status;
 pub mod tool_grant;

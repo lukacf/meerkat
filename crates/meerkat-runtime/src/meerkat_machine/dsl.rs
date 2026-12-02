@@ -3976,6 +3976,61 @@ pub enum AdmissionInputOriginKind {
     External,
 }
 
+/// What the run that started a background job holds for its work
+/// (`DeclareOperationStarterJob`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterWorkKind {
+    #[default]
+    Unbound,
+    Retained,
+}
+
+/// The kind of end a background job's producer is about to apply to the
+/// job's operation (`SettleOperationStarterJob`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterJobEndKind {
+    #[default]
+    Completed,
+    Failed,
+    Cancelled,
+    WorkerLost,
+    NeedsAttention,
+}
+
+impl From<meerkat_core::ops_lifecycle::StarterJobEndKind> for StarterJobEndKind {
+    fn from(kind: meerkat_core::ops_lifecycle::StarterJobEndKind) -> Self {
+        match kind {
+            meerkat_core::ops_lifecycle::StarterJobEndKind::Completed => Self::Completed,
+            meerkat_core::ops_lifecycle::StarterJobEndKind::Failed => Self::Failed,
+            meerkat_core::ops_lifecycle::StarterJobEndKind::Cancelled => Self::Cancelled,
+            meerkat_core::ops_lifecycle::StarterJobEndKind::WorkerLost => Self::WorkerLost,
+            meerkat_core::ops_lifecycle::StarterJobEndKind::NeedsAttention => Self::NeedsAttention,
+        }
+    }
+}
+
+/// Who applies a background job's end to the job's operation
+/// (`SettleOperationStarterJob`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum StarterJobEndApplier {
+    #[default]
+    LiveAttempt,
+    RecoveryPass,
+    CancelEntry,
+    StartCall,
+}
+
+impl From<meerkat_core::ops_lifecycle::StarterJobEndApplier> for StarterJobEndApplier {
+    fn from(applier: meerkat_core::ops_lifecycle::StarterJobEndApplier) -> Self {
+        match applier {
+            meerkat_core::ops_lifecycle::StarterJobEndApplier::LiveAttempt => Self::LiveAttempt,
+            meerkat_core::ops_lifecycle::StarterJobEndApplier::RecoveryPass => Self::RecoveryPass,
+            meerkat_core::ops_lifecycle::StarterJobEndApplier::CancelEntry => Self::CancelEntry,
+            meerkat_core::ops_lifecycle::StarterJobEndApplier::StartCall => Self::StartCall,
+        }
+    }
+}
+
 impl From<&crate::input::InputOrigin> for AdmissionInputOriginKind {
     fn from(origin: &crate::input::InputOrigin) -> Self {
         match origin {

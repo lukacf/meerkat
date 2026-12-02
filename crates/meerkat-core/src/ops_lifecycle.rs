@@ -183,6 +183,24 @@ pub enum OperationTerminalOutcome {
     },
 }
 
+impl OperationTerminalOutcome {
+    /// The owner-facing detail this outcome carries: a completed operation's
+    /// result content, a failure's error, or the reason of an aborted,
+    /// cancelled or terminated one.
+    #[must_use]
+    pub fn owner_detail(&self) -> String {
+        match self {
+            Self::Completed(result) => result.content.clone(),
+            Self::Failed { error } => error.clone(),
+            Self::Aborted { reason } | Self::Cancelled { reason } => {
+                reason.clone().unwrap_or_default()
+            }
+            Self::Terminated { reason } => reason.clone(),
+            Self::Retired => String::new(),
+        }
+    }
+}
+
 /// Current lifecycle status for an operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -255,6 +273,43 @@ impl OperationPublicResultClass {
             Self::Cancelled => "Cancelled",
         }
     }
+}
+
+/// The kind of end a background job's producer is about to apply to the
+/// job's operation, as the job's own record states it
+/// ([`OpsLifecycleRegistry::settle_operation_starter_job`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StarterJobEndKind {
+    Completed,
+    Failed,
+    Cancelled,
+    /// The job's worker was lost; nobody watched the job end.
+    WorkerLost,
+    /// The job needs attention; nobody watched it end.
+    NeedsAttention,
+}
+
+/// Who applies a background job's end to the job's operation
+/// ([`OpsLifecycleRegistry::settle_operation_starter_job`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StarterJobEndApplier {
+    /// The attempt that ran the job, at its own settlement.
+    LiveAttempt,
+    /// A recovery pass that found the job ended in the job store.
+    RecoveryPass,
+    /// A cancel entry that ended a job no attempt was running.
+    CancelEntry,
+    /// The start call whose process could not be started; that call itself
+    /// returns the failure.
+    StartCall,
+}
+
+/// The job an ended operation was started for by the session's own agent, as
+/// the registry's generated classifier answers it
+/// ([`OpsLifecycleRegistry::classify_operation_starter_continuation`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationStarterJob {
+    pub job_id: String,
 }
 
 /// Generated classification for completion-feed entries that should wake the
@@ -587,6 +642,104 @@ pub trait OpsLifecycleRegistry: Send + Sync {
         ))
     }
 
+    /// Declare that the session's own agent started this operation for
+    /// `job_id`: the producer calls it right after it registered the
+    /// operation for the agent's own fresh start of a background job, and for
+    /// no other registration. The fact is held by this registry instance
+    /// only (recovery never restores it) and is what
+    /// [`Self::classify_operation_starter_continuation`] answers from. This
+    /// call is the only way an operation comes to give its owner a turn at
+    /// its end: nothing in an operation's registration spec does.
+    ///
+    /// The provided answer is `Unsupported`: a registry that cannot hold the
+    /// fact continues no starter.
+    fn declare_operation_starter_job(
+        &self,
+        _id: &OperationId,
+        _job_id: &str,
+    ) -> Result<(), OpsLifecycleError> {
+        Err(OpsLifecycleError::Unsupported(
+            "declare_operation_starter_job".into(),
+        ))
+    }
+
+    /// [`Self::declare_operation_starter_job`] for a start whose run holds
+    /// retained work (`ToolDispatchContext::retained_work`, a governed run):
+    /// the registry keeps the identity beside the fact, in this registration
+    /// only. The identity is passive data: it names the staged run and
+    /// grants nothing. A job-end turn for such a starter is never admitted
+    /// on its own; it is asked as a resume of exactly that work, which the
+    /// runtime's native owner checks against the current original
+    /// invocation, grant and ceilings ([`Self::classify_operation_starter_resume`]).
+    ///
+    /// The provided answer is `Unsupported`.
+    fn declare_operation_starter_job_with_retained_work(
+        &self,
+        _id: &OperationId,
+        _job_id: &str,
+        _retained_work: crate::retained_work::RetainedWorkIdentity,
+    ) -> Result<(), OpsLifecycleError> {
+        Err(OpsLifecycleError::Unsupported(
+            "declare_operation_starter_job_with_retained_work".into(),
+        ))
+    }
+
+    /// The retained work an ended starter job's turn may be asked to resume,
+    /// if any.
+    ///
+    /// `Some` only when the registry's generated classifier says so from
+    /// what this registry instance holds: the starter fact with retained
+    /// work, a stored end the job's own attempt observed, and no turn of the
+    /// agent that has taken that end yet. An unbound starter, a withdrawn
+    /// fact, a record read back after a restart and an end already told
+    /// answer `None`.
+    ///
+    /// The provided answer is `None`.
+    fn classify_operation_starter_resume(
+        &self,
+        _id: &OperationId,
+    ) -> Result<Option<crate::retained_work::RetainedWorkIdentity>, OpsLifecycleError> {
+        Ok(None)
+    }
+
+    /// Tell the registry which end is about to be applied to an operation
+    /// and who applies it. The producer calls it before every end it applies
+    /// and states only what it read: the kind of end and the applier. The
+    /// registry's generated machine decides: an end the job's own attempt
+    /// observed keeps the starter fact; any other end withdraws it while the
+    /// operation has not ended. An operation that has already ended keeps
+    /// what it holds, so a late settlement cannot change the answer for that
+    /// end.
+    ///
+    /// The provided answer is `Ok`: a registry that holds no starter fact has
+    /// nothing to settle.
+    fn settle_operation_starter_job(
+        &self,
+        _id: &OperationId,
+        _end_kind: StarterJobEndKind,
+        _applied_by: StarterJobEndApplier,
+    ) -> Result<(), OpsLifecycleError> {
+        Ok(())
+    }
+
+    /// Whether an ended operation continues the agent that started it with a
+    /// turn of its own, and for which job.
+    ///
+    /// `Some` only when the registry's generated classifier says so from what
+    /// this registry instance holds for the operation: the starter fact
+    /// ([`Self::declare_operation_starter_job`], not withdrawn) and a stored
+    /// end that is completed, failed or cancelled. Every other operation, a
+    /// record read back after a restart, an end applied after a withdrawal
+    /// and an end the registry made itself answer `None`.
+    fn classify_operation_starter_continuation(
+        &self,
+        _id: &OperationId,
+    ) -> Result<Option<OperationStarterJob>, OpsLifecycleError> {
+        Err(OpsLifecycleError::Unsupported(
+            "classify_operation_starter_continuation".into(),
+        ))
+    }
+
     /// Classify whether a generated invalid-transition rejection is an
     /// idempotent success for the requested lifecycle action.
     fn classify_operation_transition_idempotence(
@@ -611,7 +764,23 @@ pub trait OpsLifecycleRegistry: Send + Sync {
         ))
     }
 
-    /// Drain all completed operations from the registry, returning their outcomes.
+    /// Drain the completed operations from the registry, returning their
+    /// outcomes.
+    ///
+    /// A registry may keep an ended operation in place and leave it out of
+    /// the answer: the runtime's registry does so for a background job the
+    /// session's own agent started whose end still owes the resume of the
+    /// starting run's retained work (the same operations it keeps past its
+    /// retention bound). Such an operation is drained by a later call, once
+    /// its end has been taken or its delivery was refused.
+    ///
+    /// A drained operation's record is gone, and with it what the registry
+    /// knew of the job the agent started on it. So an end that nothing holds
+    /// (the starting run's work is not retained, or its delivery was
+    /// refused) and that the runtime's wake has not yet taken is, after a
+    /// drain, told as a notice only: it no longer continues the agent that
+    /// started the job. The completion feed keeps the drained operation's
+    /// entry.
     fn collect_completed(
         &self,
     ) -> Result<Vec<(OperationId, OperationTerminalOutcome)>, OpsLifecycleError> {

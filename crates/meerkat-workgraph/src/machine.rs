@@ -1490,6 +1490,10 @@ fn work_graph_error_kind(error: &WorkGraphError) -> wg_dsl::WorkGraphErrorKind {
             wg_dsl::WorkGraphErrorKind::UnpairedAdmissionIdentity
         }
         WorkGraphError::SchemaMismatch { .. } => wg_dsl::WorkGraphErrorKind::SchemaMismatch,
+        WorkGraphError::AttentionMarkNotMade { .. } => {
+            wg_dsl::WorkGraphErrorKind::AttentionMarkNotMade
+        }
+        WorkGraphError::CommitNotKnown { .. } => wg_dsl::WorkGraphErrorKind::CommitNotKnown,
     }
 }
 
@@ -2015,7 +2019,9 @@ fn validate_item_machine_projection(item: &WorkItem) -> Result<(), WorkGraphErro
     Ok(())
 }
 
-fn work_owner_key(owner: &crate::types::WorkOwner) -> Result<wg_dsl::WorkOwnerKey, WorkGraphError> {
+pub(crate) fn work_owner_key(
+    owner: &crate::types::WorkOwner,
+) -> Result<wg_dsl::WorkOwnerKey, WorkGraphError> {
     let kind = match owner.key.kind {
         crate::types::WorkOwnerKind::Principal => wg_dsl::WorkOwnerKind::Principal,
         crate::types::WorkOwnerKind::Agent => wg_dsl::WorkOwnerKind::Agent,
@@ -2173,7 +2179,7 @@ fn edge_kind_key(kind: WorkEdgeKind) -> &'static str {
     }
 }
 
-fn datetime_to_millis(dt: DateTime<Utc>) -> u64 {
+pub(crate) fn datetime_to_millis(dt: DateTime<Utc>) -> u64 {
     u64::try_from(dt.timestamp_millis()).unwrap_or(0)
 }
 
@@ -3003,6 +3009,19 @@ mod tests {
             (
                 WorkGraphError::UnsupportedBackend("backend".to_string()),
                 WorkGraphPublicErrorClass::CapabilityUnavailable,
+            ),
+            (
+                WorkGraphError::AttentionMarkNotMade {
+                    binding_id: Some("binding".to_string()),
+                    detail: "the record does not read".to_string(),
+                },
+                WorkGraphPublicErrorClass::StoreError,
+            ),
+            (
+                WorkGraphError::CommitNotKnown {
+                    detail: "the commit call failed".to_string(),
+                },
+                WorkGraphPublicErrorClass::StoreError,
             ),
         ];
 

@@ -236,6 +236,12 @@ When suspension succeeds and the run resumes within the configured maximum age:
 - **The run continues at the next start**, when its session is opened again
   or its mob rebuilds the member, before the kept queued prompts run.
   Meerkat does not look for such runs at start-up.
+- **A run with no committed round starts again.** A stop that meets a run
+  before its first round is committed, for instance while it waits for the
+  model's first answer, keeps the run's input all the same, and stores
+  nothing of the run. At the next start that input runs again with no caller asking, as
+  a new run under the same input id, and the model receives the request
+  again. A process that ends at that point with no stop leaves the same.
 
 **The max age applies to a successfully suspended run.** If the next start
 finds that run more than `max_age` after the stop, the run's inputs end as

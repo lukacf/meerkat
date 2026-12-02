@@ -19861,6 +19861,8 @@ mod tests {
 
     /// THE KICKOFF MARK OF A COLD ROW IS THE START'S OWN FACT. Each journal
     /// is replayed into MobMachine as a start replays it, and read cold.
+    /// The journals end at each kickoff phase, and two go on to a reset row
+    /// of an older store, at which a start drops the kickoff it held.
     /// The cold row says a kickoff is owed exactly when the machine then
     /// holds the member's kickoff pending or starting: the two it counts as
     /// work of the mob and wakes the member for.
@@ -19890,6 +19892,13 @@ mod tests {
                 error: (phase == Phase::Failed).then(|| "refused".to_string()),
                 updated_at: UNIX_EPOCH,
             },
+        };
+        let reset = MobEventKind::MemberReset {
+            agent_identity: identity.clone(),
+            previous_generation: Generation::INITIAL,
+            new_generation: Generation::new(1),
+            fence_token: FenceToken::new(2),
+            agent_runtime_id: AgentRuntimeId::new(identity.clone(), Generation::new(1)),
         };
         let journals: Vec<(&str, Vec<MobEventKind>)> = vec![
             ("no kickoff row", vec![]),
@@ -19925,6 +19934,21 @@ mod tests {
             (
                 "cancelled",
                 vec![kickoff(Phase::Pending), kickoff(Phase::Cancelled)],
+            ),
+            // A reset row of an older store (no path writes it now): a
+            // start's replay of it clears every kickoff it held for the
+            // member.
+            (
+                "pending, then a reset",
+                vec![kickoff(Phase::Pending), reset.clone()],
+            ),
+            (
+                "starting, then a reset",
+                vec![
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    reset.clone(),
+                ],
             ),
         ];
         let dsl_identity = crate::machines::mob_machine::AgentIdentity::from_domain(&identity);
@@ -19965,7 +19989,7 @@ mod tests {
                 .iter()
                 .map(|(_, held, _)| *held)
                 .collect::<Vec<_>>(),
-            [false, true, true, false, false, false, false],
+            [false, true, true, false, false, false, false, false, false],
             "what a start holds, the control: {readings:?}"
         );
     }

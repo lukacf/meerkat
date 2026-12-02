@@ -308,12 +308,12 @@ pub struct StoredRosterMember {
     /// a member seated since.
     pub retirement_started: bool,
     /// Whether a start of the mob would hold a kickoff of this member as
-    /// owed: the journal's last kickoff row of the incarnation it holds
-    /// seated is at `pending` or `starting` (the kickoff was recorded, and
-    /// no later row says its input was admitted or that it ended). A
-    /// start recovers such a kickoff and wakes the member to run it.
-    /// Until then the work is held by the mob's store alone: the store of
-    /// the member's session holds nothing of it.
+    /// owed: the member's last kickoff row since its seat row (and since a
+    /// reset row of it, where an older store holds one) is at `pending` or
+    /// `starting`, so no later row records the kickoff's outcome. A start
+    /// recovers such a kickoff and wakes the member to run it. Until then
+    /// the work is held by the mob's store: the store of the member's
+    /// session need not hold any of it.
     pub kickoff_owed: bool,
 }
 

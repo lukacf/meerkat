@@ -406,8 +406,9 @@ impl Roster {
     ///   ended, say nothing of the member seated now.
     /// - `kickoff_owed` marks the member whose kickoff a start would hold
     ///   as owed ([`kickoff_row_is_owed`]): the entry's last kickoff row is
-    ///   the one a start replays last for it, and a seat row of a later
-    ///   incarnation starts the entry with none.
+    ///   the one a start replays last for it. A seat row of a later
+    ///   incarnation starts the entry with none, and a reset row (an older
+    ///   store's) leaves it none, as a start's replay of each does.
     pub(crate) fn stored_members(
         events: &[MobEvent],
         label_rows: &[(AgentIdentity, crate::identity::SeatLabelRow<'_>)],
@@ -633,6 +634,12 @@ impl Roster {
                     entry.generation = *new_generation;
                     entry.fence_token = *fence_token;
                     entry.agent_runtime_id = agent_runtime_id.clone();
+                    // A start's replay of this row clears every kickoff the
+                    // machine held for the member
+                    // (`RecoverRosterMemberResetRunning`): the entry's
+                    // kickoff goes with it, so that it stays the one a
+                    // start replays last for the member.
+                    entry.kickoff = None;
                 }
             }
             MobEventKind::MemberSessionBindingRecovered(recovered) => {
@@ -2582,7 +2589,9 @@ mod tests {
     /// pending or starting, and no longer once a later row records its
     /// outcome. A seat row of a later incarnation starts with none: the
     /// earlier incarnation's kickoff is not the later one's, and a kickoff
-    /// row written after the later seat row is.
+    /// row written after the later seat row is. A reset row (an older
+    /// store's; no path writes it now) carries the member on under the next
+    /// generation and leaves none either, as a start's replay of it does.
     #[test]
     fn a_cold_read_marks_a_kickoff_owed_until_a_row_records_its_outcome() {
         use MobMemberKickoffPhase as Phase;
@@ -2599,6 +2608,13 @@ mod tests {
         };
         let first = |fence: u64| seat_row(&desk, Generation::INITIAL, fence, &session);
         let second = |fence: u64| seat_row(&desk, Generation::new(1), fence, &session);
+        let reset = |fence: u64| MobEventKind::MemberReset {
+            agent_identity: desk.clone(),
+            previous_generation: Generation::INITIAL,
+            new_generation: Generation::new(1),
+            fence_token: FenceToken::new(fence),
+            agent_runtime_id: AgentRuntimeId::new(desk.clone(), Generation::new(1)),
+        };
         let mark = |kinds: Vec<MobEventKind>| {
             let events: Vec<MobEvent> = kinds
                 .into_iter()
@@ -2676,14 +2692,41 @@ mod tests {
                     kickoff(Phase::Pending),
                 ]),
             ),
+            // A reset row of an older store: a start's replay of it clears
+            // every kickoff it held for the member, and the row carries the
+            // member on under the next generation.
+            (
+                "pending, then a reset",
+                mark(vec![first(1), kickoff(Phase::Pending), reset(2)]),
+            ),
+            (
+                "starting, then a reset",
+                mark(vec![
+                    first(1),
+                    kickoff(Phase::Pending),
+                    kickoff(Phase::Starting),
+                    reset(2),
+                ]),
+            ),
+            (
+                "a reset, then pending",
+                mark(vec![first(1), reset(2), kickoff(Phase::Pending)]),
+            ),
         ];
         println!("ROW the cold row's kickoff mark by journal: {readings:?}");
-        let expected = [false, true, true, false, false, false, false, false, true];
+        let expected = [
+            false, true, true, false, false, false, false, false, true, false, false, true,
+        ];
         for ((journal, (_, owed)), expected) in readings.iter().zip(expected) {
             assert_eq!(*owed, expected, "{journal}: {readings:?}");
         }
-        assert_eq!(readings[7].1.0, Generation::new(1), "{readings:?}");
-        assert_eq!(readings[8].1.0, Generation::new(1), "{readings:?}");
+        for after_a_later_seat_or_reset in 7..12 {
+            assert_eq!(
+                readings[after_a_later_seat_or_reset].1.0,
+                Generation::new(1),
+                "{readings:?}"
+            );
+        }
     }
 
     #[test]

@@ -33,16 +33,37 @@
 //! way. A member with no session in this process that the mob does not
 //! hold so (another host serves it, or it is broken) is not read.
 //!
-//! AN OWED KICKOFF. A kickoff the mob holds owed to a member (recorded, or
-//! marked starting, and its input not yet admitted on the member's session)
-//! is work of that member that no session holds yet: the mob's journal
-//! holds it, the mob's machine recovers it at a start and wakes the member
-//! for it, and the mob's own observation counts it. A named member with
-//! one is `busy`, and its session is not asked. A loaded mob says so from
-//! the kickoff phase its machine publishes for the member, a mob that is
-//! not loaded from the stored row (`StoredRosterMember::kickoff_owed`):
-//! one rule, so a member does not read idle between its mob's load and
-//! the kickoff's admission, nor for as long as nobody loads the mob.
+//! AN OWED KICKOFF. A kickoff the mob holds owed to a member is one it
+//! recorded (pending) or marked starting. The mark is made before the
+//! kickoff's input is admitted on the member's session and stands until
+//! the kickoff's outcome is recorded, so a kickoff at starting may be one
+//! whose input is not admitted yet, is running or has ended; the mob holds
+//! it owed all the same. It is work of that member that the member's
+//! session need not hold: the mob's journal holds it, the mob's machine
+//! recovers it at a start and wakes the member for it, and the mob's own
+//! observation counts it. A named member with one is `busy`, and its
+//! session is not asked. A loaded mob says so from the kickoff phase its
+//! machine publishes for the member, a mob that is not loaded from the
+//! stored row (`StoredRosterMember::kickoff_owed`): one rule, so a member
+//! does not read idle between its mob's load and the kickoff's admission,
+//! nor for as long as nobody loads the mob. Where the two forms differ:
+//!
+//! - the loaded form applies the rule to a member this process holds,
+//!   live or seated waiting for a wake. A member another host serves is
+//!   not read for it in either form (the stored row of such a member has
+//!   no session; the loaded entry carries its host's session, which no
+//!   runtime here holds);
+//! - a member whose retirement has started is not read by the stored form
+//!   at all. The loaded form has no retirement check: between the start of
+//!   a retirement and the step that disposes of the member, such a member
+//!   with a kickoff the machine still holds reads `busy`. It ends with the
+//!   retirement;
+//! - a kickoff at starting whose input already ended reads `busy` until
+//!   the mob records its outcome, which a mob that is not loaded does at
+//!   its next load.
+//!
+//! Not established by a row: what a start holds of a kickoff row in a
+//! stopped or a completed mob, and the kickoff of a placed member.
 //!
 //! WHAT IS LEFT OUT. The mob's own observation is not asked. No member
 //! outside the list is read, no mob below, and none of the mob's own work.
@@ -406,16 +427,32 @@ impl MobMcpState {
         let store_reads_until = Instant::now() + MEMBER_STORE_READ_BOUND;
         let mut readings = Vec::with_capacity(asked.len());
         for (session_id, unmaterialized, kickoff_owed) in &asked {
-            readings.push(match session_id {
-                // A kickoff the mob holds owed is the member's own work,
-                // and no session holds it yet: the session is not asked.
-                Some(_) if *kickoff_owed => MemberReading::Busy,
-                Some(session_id) => {
-                    self.member_reading(runtime, session_id, *unmaterialized, store_reads_until)
+            let Some(session_id) = session_id else {
+                readings.push(MemberReading::NoSessionHere);
+                continue;
+            };
+            // A kickoff the mob holds owed is the member's own work, and
+            // no session holds it yet: the session is not asked. The rule
+            // is for a member this process holds, live or seated waiting
+            // for a wake. A member another host serves is not read for it:
+            // its listed entry carries its host's session, which no
+            // runtime here holds, and it goes on to the read below, which
+            // answers that its session is not here.
+            if *kickoff_owed
+                && (*unmaterialized
+                    || self
+                        .session_service
+                        .comms_runtime(session_id)
                         .await
-                }
-                None => MemberReading::NoSessionHere,
-            });
+                        .is_some())
+            {
+                readings.push(MemberReading::Busy);
+                continue;
+            }
+            readings.push(
+                self.member_reading(runtime, session_id, *unmaterialized, store_reads_until)
+                    .await,
+            );
         }
         MembersStandingView::of_readings(&readings)
     }

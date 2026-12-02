@@ -766,4 +766,5 @@ async fn a_placed_members_listed_entry_carries_a_session_nothing_here_holds() {
         !runtime_here,
         "no runtime of the controlling host holds the placed member's session"
     );
+    fixture.shutdown().await;
 }

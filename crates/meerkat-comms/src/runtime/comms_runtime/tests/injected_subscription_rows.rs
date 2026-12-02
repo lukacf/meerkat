@@ -110,3 +110,44 @@ async fn a_give_back_never_replaces_a_sender_registered_under_the_id() {
         "the sender found is the registered one, not the one given back"
     );
 }
+
+/// The runtime remembers a bounded number of its injector's subscriptions.
+/// A subscription whose id newer ones pushed out loses the give-back and
+/// nothing else: the lookup still finds its sender, and when the sender is
+/// given back it is dropped, so the subscription reads its stream as closed.
+/// A subscription the runtime still remembers is given back.
+#[tokio::test]
+async fn a_subscription_pushed_out_of_the_runtimes_record_loses_only_the_give_back() {
+    let runtime = inproc_runtime("injected-bound");
+    *runtime.injected_subscription_ids.lock() =
+        crate::event_injector::InjectedSubscriptionIds::with_capacity(2);
+    let mut oldest = subscribe(&runtime);
+    let _second = subscribe(&runtime);
+    let mut newest = subscribe(&runtime);
+
+    let taken = CoreCommsRuntime::interaction_subscriber(&runtime, &oldest.id)
+        .expect("the lookup finds the sender of a subscription whose id was pushed out");
+    assert!(
+        matches!(oldest.events.try_recv(), Err(TryRecvError::Empty)),
+        "the subscription is open while its sender is held"
+    );
+    CoreCommsRuntime::return_interaction_subscriber(&runtime, &oldest.id, taken);
+    assert!(
+        CoreCommsRuntime::interaction_subscriber(&runtime, &oldest.id).is_none(),
+        "a subscription whose id was pushed out gets nothing back"
+    );
+    assert!(
+        matches!(oldest.events.try_recv(), Err(TryRecvError::Disconnected)),
+        "its receiver reads the stream as closed"
+    );
+
+    let taken = CoreCommsRuntime::interaction_subscriber(&runtime, &newest.id)
+        .expect("the newest subscription's sender is found by the lookup");
+    CoreCommsRuntime::return_interaction_subscriber(&runtime, &newest.id, taken);
+    let _found = CoreCommsRuntime::interaction_subscriber(&runtime, &newest.id)
+        .expect("a subscription the runtime still remembers is given back");
+    assert!(
+        matches!(newest.events.try_recv(), Err(TryRecvError::Empty)),
+        "and it is still open"
+    );
+}

@@ -1711,7 +1711,7 @@ impl CoreCommsRuntime for CommsRuntime {
         id: &meerkat_core::InteractionId,
         subscriber: tokio::sync::mpsc::Sender<meerkat_core::AgentEvent>,
     ) {
-        // The sender goes back only while the stream it belongs to still
+        // A reserved stream's sender goes back only while its stream still
         // stands: a stream whose registry entry is gone gets nothing back,
         // and the sender is dropped here. The stream registry's lock is held
         // across the insert, so an end that removes the entry and then the
@@ -1719,7 +1719,26 @@ impl CoreCommsRuntime for CommsRuntime {
         let streams = self.interaction_stream_registry.lock();
         if streams.contains_key(&id.0) {
             self.subscriber_registry.lock().insert(id.0, subscriber);
+            return;
         }
+        // No stream entry. That is the standing state of a subscription this
+        // runtime's own event injector made, which reserves no stream, and
+        // also the state of a reserved stream that has ended. Only the
+        // former goes back, and it is told by its recorded id, never by the
+        // missing entry: a reserved stream's id is not among the injector's,
+        // so a stream that ended, however it ended, gets nothing back.
+        if subscriber.is_closed() {
+            // The subscription's receiver is gone: nobody reads it.
+            return;
+        }
+        if !self.injected_subscription_ids.lock().contains(&id.0) {
+            return;
+        }
+        // Never over a sender that is registered under the id.
+        self.subscriber_registry
+            .lock()
+            .entry(id.0)
+            .or_insert(subscriber);
     }
 
     fn mark_interaction_complete(&self, id: &meerkat_core::InteractionId) {
@@ -2005,6 +2024,10 @@ pub struct CommsRuntime {
     bridge_bootstrap_token: String,
     require_peer_auth: bool,
     subscriber_registry: crate::event_injector::SubscriberRegistry,
+    /// The ids of the subscriptions this runtime's own event injector made
+    /// without a stream reservation (bounded, oldest out). Read only by the
+    /// give-back of a subscription's sender that has no stream entry.
+    injected_subscription_ids: crate::event_injector::SharedInjectedSubscriptionIds,
     interaction_stream_registry: InteractionStreamRegistry,
     /// Bounded, short-lived projection of machine-owned abandoned terminals.
     /// It lets a two-step caller observe a typed reason when abandonment wins
@@ -2249,6 +2272,7 @@ impl CommsRuntime {
             keypair: Arc::new(keypair),
             require_peer_auth: config.require_peer_auth,
             subscriber_registry: crate::event_injector::new_subscriber_registry(),
+            injected_subscription_ids: crate::event_injector::new_injected_subscription_ids(),
             interaction_stream_registry: Arc::new(Mutex::new(HashMap::new())),
             interaction_stream_abandonments: Arc::new(Mutex::new(HashMap::new())),
             peer_comms_handle,
@@ -2435,6 +2459,7 @@ impl CommsRuntime {
             keypair: Arc::new(keypair),
             require_peer_auth: true,
             subscriber_registry: crate::event_injector::new_subscriber_registry(),
+            injected_subscription_ids: crate::event_injector::new_injected_subscription_ids(),
             interaction_stream_registry: Arc::new(Mutex::new(HashMap::new())),
             interaction_stream_abandonments: Arc::new(Mutex::new(HashMap::new())),
             peer_comms_handle,
@@ -2571,6 +2596,7 @@ impl CommsRuntime {
             keypair: Arc::new(keypair),
             require_peer_auth: true,
             subscriber_registry: crate::event_injector::new_subscriber_registry(),
+            injected_subscription_ids: crate::event_injector::new_injected_subscription_ids(),
             interaction_stream_registry: Arc::new(Mutex::new(HashMap::new())),
             interaction_stream_abandonments: Arc::new(Mutex::new(HashMap::new())),
             peer_comms_handle,
@@ -3983,10 +4009,11 @@ impl CommsRuntime {
                 // Transport-only local stream: drop the channel and
                 // subscriber entries directly. Without a DSL twin there's no
                 // CAS, so double-completion is a benign no-op against the maps.
-                // The stream's entry goes before the subscriber's: a sender
-                // is given back only under the stream registry's lock and
-                // only while the entry stands, so one given back before this
-                // end is removed by the subscriber removal that follows.
+                // The stream's entry goes before the subscriber's: a reserved
+                // stream's sender is given back only under the stream
+                // registry's lock and only while the entry stands, so one
+                // given back before this end is removed by the subscriber
+                // removal that follows.
                 self.interaction_stream_registry
                     .lock()
                     .remove(&interaction_id);
@@ -4177,9 +4204,10 @@ impl CommsRuntime {
     /// inherent methods (e.g. `inject_with_interaction_id`) that are not part of
     /// the cross-crate `EventInjector` trait surface.
     fn event_injector_concrete(&self) -> crate::CommsEventInjector {
-        crate::CommsEventInjector::new(
+        crate::CommsEventInjector::for_runtime(
             self.router.inbox_sender().clone(),
             self.subscriber_registry.clone(),
+            self.injected_subscription_ids.clone(),
         )
     }
 
@@ -4187,9 +4215,10 @@ impl CommsRuntime {
     pub fn interaction_event_injector(
         &self,
     ) -> Arc<dyn meerkat_core::event_injector::SubscribableInjector> {
-        Arc::new(crate::CommsEventInjector::new(
+        Arc::new(crate::CommsEventInjector::for_runtime(
             self.router.inbox_sender().clone(),
             self.subscriber_registry.clone(),
+            self.injected_subscription_ids.clone(),
         ))
     }
 
@@ -4432,10 +4461,10 @@ impl meerkat_core::handles::InteractionStreamCleanupObserver for CommsRuntime {
         if let Some(reason) = abandon_reason {
             self.record_interaction_stream_abandonment(id, reason);
         }
-        // The stream's entry goes before the subscriber's: a sender is given
-        // back only under the stream registry's lock and only while the
-        // entry stands, so one given back before this end is removed by the
-        // subscriber removal that follows.
+        // The stream's entry goes before the subscriber's: a reserved
+        // stream's sender is given back only under the stream registry's
+        // lock and only while the entry stands, so one given back before
+        // this end is removed by the subscriber removal that follows.
         self.interaction_stream_registry.lock().remove(&id);
         self.subscriber_registry.lock().remove(&id);
     }

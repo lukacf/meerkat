@@ -1010,18 +1010,26 @@ impl JobManager {
         // about to be run again.
         let mut monitor_rerun_answer: Option<MonitorRerunAnswer> = None;
         for job in &loss_observed {
-            if job.machine_state.lifecycle_phase != JobPhase::LossObserved {
-                continue;
-            }
-            // A cancellation accepted before the worker lease expired remains
-            // the durable lifecycle intent. Let the generated
-            // RequestCancelLossObserved arm terminalize it before considering
-            // replay, checkpoint resume, or worker-loss classification.
-            if job.machine_state.cancel_requested {
+            let lost = job.machine_state.lifecycle_phase == JobPhase::LossObserved;
+            // A cancel request stands until the job ends. A cancellation
+            // accepted before the worker lease expired remains the durable
+            // lifecycle intent: the generated RequestCancelLossObserved arm
+            // terminalizes the lost job before replay, checkpoint resume or
+            // worker-loss classification is considered. A job that waits
+            // for a retry with its request set ends the same way
+            // (RequestCancelRetryScheduled) and is not started again below;
+            // a retry is refused to a job whose cancel was requested, so
+            // only a record written before that refusal existed waits so.
+            if job.machine_state.cancel_requested
+                && (lost || job.machine_state.lifecycle_phase == JobPhase::RetryScheduled)
+            {
                 service
                     .request_cancel(&job.job_id)
                     .await
                     .map_err(shell_job_error)?;
+                continue;
+            }
+            if !lost {
                 continue;
             }
             // A resumable monitor is run again only while its session may
@@ -7906,6 +7914,95 @@ mod durable_tests {
             .expect("read stored job")
             .expect("stored job");
         assert_eq!(stored.machine_state.retry_due_at_ms, Some(retry_due_at_ms));
+    }
+
+    /// A cancel request stands until the job ends. A monitor that waits for
+    /// a retry, already due, with its cancel request set is ended cancelled
+    /// by the recovery and is not started again. A retry is refused to a
+    /// job whose cancel was requested, so only a record written before that
+    /// refusal existed has this form: it is written here through the store.
+    #[tokio::test]
+    async fn recovery_ends_a_due_retry_whose_cancel_request_stands_without_starting_it() {
+        let temp = TempDir::new().expect("tempdir");
+        let session_id = SessionId::new();
+        let (runtime, job_store, config) = durable_fixture(&temp, session_id.clone());
+        let service = DetachedJobService::new(job_store.clone());
+        let receipt = service
+            .submit(
+                test_monitor_job_spec(&runtime, session_id, "due-retry-with-standing-cancel").await,
+            )
+            .await
+            .expect("submit");
+        let first = service
+            .claim_attempt(
+                &receipt.job_id,
+                AttemptClaim::new(
+                    WorkerId::new("worker-before-cancelled-retry").expect("worker"),
+                    1,
+                    2,
+                    RunnerHandleRef::new("monitor-before-cancelled-retry").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        service
+            .record_checkpoint(
+                &receipt.job_id,
+                (&first).into(),
+                meerkat_jobs::CheckpointRef::new("checkpoint:v1").expect("checkpoint"),
+                2,
+            )
+            .await
+            .expect("checkpoint");
+        service
+            .observe_lease_expired(&receipt.job_id, (&first).into(), 3)
+            .await
+            .expect("observe loss");
+        service
+            .schedule_retry(&receipt.job_id, 4)
+            .await
+            .expect("schedule a retry that is due");
+        let mut stored = job_store
+            .get(&receipt.job_id)
+            .await
+            .expect("read stored job")
+            .expect("stored job");
+        stored.machine_state.cancel_requested = true;
+        let revision = stored.revision;
+        job_store
+            .compare_and_swap(revision, stored)
+            .await
+            .expect("write the record with its cancel request set");
+        let waiting = service
+            .get(&receipt.job_id)
+            .await
+            .expect("read")
+            .expect("job");
+        assert_eq!(waiting.phase, JobPhase::RetryScheduled);
+        assert!(waiting.cancel_requested);
+
+        let manager = JobManager::new(config).with_durable_job_runtime(runtime);
+        manager
+            .ensure_recovered()
+            .await
+            .expect("the standing cancel request ends the job");
+
+        let recovered = service
+            .get(&receipt.job_id)
+            .await
+            .expect("read")
+            .expect("job");
+        assert_eq!(
+            (
+                recovered.phase,
+                recovered.terminal_result.clone(),
+                recovered.attempt_count
+            ),
+            (JobPhase::Cancelled, Some(JobTerminalResult::Cancelled), 1),
+            "a job that waits for a retry with its cancel request standing is ended \
+             cancelled, on the attempt it had"
+        );
+        assert_eq!(recovered.current_fence, first.fence);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -4,7 +4,7 @@ description: "Durable schedule ownership, occurrence claims, firing, and target 
 icon: "clock"
 ---
 
-*Mirrored from Meerkat Meta main at [0a8447061627](https://github.com/lukacf/meerkat/commit/0a8447061627baf29171617a69c2dc294760308f) on 2026-12-02; Meta version 0.9.19 at that commit.*
+*Mirrored from Meerkat Meta main at [23c0c0c436b7](https://github.com/lukacf/meerkat/commit/23c0c0c436b7eecd7071b321d9817e86af51805e) on 2026-12-02; Meta version 0.9.19 at that commit.*
 
 Meta uses Meerkat's durable `ScheduleService` as its only scheduling
 authority. Schedule definitions live in the schedule store, every firing is
@@ -146,6 +146,39 @@ earlier version holds no schedule with the label: the first start after an
 upgrade deletes the schedules that name the runnable and creates the
 gateway's own, so the steward's first pass after an upgrade comes one
 interval after that start.
+
+## Work item waits
+
+A wait a member opens on a work item (`workgraph_wait`, see
+[WorkGraph](/meta/reference/configuration#workgraph)) is served by the gateway's
+schedule host with two schedules, on two host runnables Meerkat keeps for the
+host. An agent's schedule tools cannot create a schedule on either name or
+retarget one to it.
+
+- `meerkat.workgraph.wait.v1` is the timer: one schedule per wait, named
+  `workgraph wait <wait id>`, due once at the wait's deadline. It is an
+  ordinary schedule of the wait's own mob, the mob in whose WorkGraph realm
+  the wait is: the schedule tools of that mob's members list it and read it,
+  and may pause or delete it. Neither ends the wait or loses a wake; the wait
+  is then timed out later than its deadline, when the host next observes the
+  store's waits. A member of that mob that is private to a person is shown
+  the timer too, although it has no WorkGraph tools: a timer is aimed at no
+  person's member, and the schedule tools show such a schedule to every
+  member of its mob. A member of another mob the host serves is shown
+  nothing of it: its schedule tools do not list the timer and answer its id
+  as an id no schedule holds. A timer whose wait is in no mob's realm is on
+  no member's schedule tools.
+- `meerkat.workgraph.wait.carrier.v1` is the carrier: at most one schedule
+  per wait, named `workgraph wait wake <wait id>`, which the host arms when
+  a member's wake needs a schedule occurrence to be delivered in, and removes
+  when the wait's wakes have ended. It is the host's own object: an agent's
+  schedule tools do not list it, and every tool that names a schedule by its
+  id answers a carrier's id exactly as an id no schedule holds.
+
+The Console shows neither among an agent's schedules: it lists the agent's
+console schedules and the schedules aimed at the agent, and a schedule on a
+host runnable is none of those. What a wait owes and how its wakes end is in
+Meerkat's [Waits](https://docs.rkat.ai/reference/workgraph-reference#waits).
 
 ## Rust embedding
 

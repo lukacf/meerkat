@@ -171,7 +171,7 @@ impl IdentityRefusal {
     /// The refusal as the wire's `error.data`: `kind`, the kind's details,
     /// and `field` when the refusal concerns one field. An `owns_mobs`
     /// given without the list of its mobs also holds `may_be_incomplete`,
-    /// always `true` ([`Self::without_mob_list`]).
+    /// always `true`.
     pub fn to_data(&self) -> Value {
         let mut data = self.kind.details();
         if let Value::Object(map) = &mut data {
@@ -504,7 +504,7 @@ pub enum IdentityRefusalKind {
     /// `count` is how many there are; `mobs` names them, in order, for a
     /// caller that is given the list (the host and an administrator), and
     /// is `None` for every other caller, whose answer says that the count
-    /// may be incomplete ([`IdentityRefusal::without_mob_list`]).
+    /// may be incomplete.
     OwnsMobs {
         count: u64,
         mobs: Option<Vec<String>>,

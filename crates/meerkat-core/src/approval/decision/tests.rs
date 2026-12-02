@@ -1582,6 +1582,13 @@ fn an_ask_user_questions_decision_is_decided_by_people_only() {
     assert_decided_by_people_only("ask_user.questions");
 }
 
+/// An alert an agent raises to a person is acknowledged by a person: a
+/// model never acknowledges for one.
+#[test]
+fn an_alert_user_alert_decision_is_decided_by_people_only() {
+    assert_decided_by_people_only("alert_user.alert");
+}
+
 /// The control: a kind a reviewer may decide keeps its review stage.
 #[test]
 fn a_release_decision_keeps_its_review_stage() {

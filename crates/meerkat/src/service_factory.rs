@@ -61,6 +61,44 @@ struct PendingFactoryHeadCanonicalBoundary {
     prepared: PreparedHeadCanonicalRuntimeBoundary,
 }
 
+/// What the account behind a build's route stated about the build's model,
+/// as the session error's typed refusal: a model it does not offer, lists
+/// with a policy that is not enabled, lists with no endpoints, or offers
+/// only on endpoints Meerkat does not speak. `None` for a model list that
+/// is not loaded (the account states nothing about the model) and for a
+/// statement this build does not know.
+fn session_account_model_refusal(
+    refusal: &meerkat_llm_core::provider_runtime::AccountModelRefusal,
+    provider: Option<meerkat_core::Provider>,
+    auth_binding: Option<&meerkat_core::AuthBindingRef>,
+) -> Option<meerkat_core::service::SessionAccountModelRefusal> {
+    use meerkat_core::service::{
+        SessionAccountModelRefusal as Typed, SessionAccountModelRefusalReason as Reason,
+    };
+    use meerkat_llm_core::provider_runtime::AccountModelRefusal as Stated;
+
+    let mut typed = match refusal {
+        Stated::NotOffered {
+            model, available, ..
+        } => Typed::new(Reason::NotOffered, model.clone()).with_available(available.clone()),
+        Stated::PolicyNotEnabled { model, state, .. } => {
+            Typed::new(Reason::PolicyNotEnabled, model.clone()).with_policy_state(state.clone())
+        }
+        Stated::NoEndpoints { model, .. } => Typed::new(Reason::NoEndpoints, model.clone()),
+        Stated::UnsupportedEndpoints { model, .. } => {
+            Typed::new(Reason::UnsupportedEndpoints, model.clone())
+        }
+        _ => return None,
+    };
+    if let Some(provider) = provider {
+        typed = typed.with_provider(provider);
+    }
+    if let Some(binding) = auth_binding {
+        typed = typed.with_binding(binding.realm.clone(), binding.binding.clone());
+    }
+    Some(typed)
+}
+
 /// `auth_failure_detail` is what the provider runtime stated for the
 /// build's provider-auth failure, taken from the build's slot
 /// ([`AgentFactory::with_auth_failure_detail_slot`]); it is used only for
@@ -111,6 +149,18 @@ fn build_agent_error_to_session_error(
                 account: account.account,
             },
         ),
+        BuildAgentError::LlmClient(meerkat_client::FactoryError::AccountModel(refusal)) => {
+            // The account's own statement, typed: a model it does not serve
+            // is the caller's choice of model. A statement that refuses
+            // nothing about that choice keeps the answer of any other
+            // client build failure. Nothing is read from the text.
+            let typed = session_account_model_refusal(&refusal, provider, auth_binding);
+            let message = meerkat_client::FactoryError::AccountModel(refusal).to_string();
+            match typed {
+                Some(typed) => SessionError::account_model_refused(typed, message),
+                None => SessionError::build_llm_identity_unresolvable(message),
+            }
+        }
         BuildAgentError::LlmClient(error) => {
             SessionError::build_llm_identity_unresolvable(error.to_string())
         }

@@ -465,6 +465,11 @@ fn session_error_code(err: &meerkat_core::SessionError) -> ErrorCode {
         }
         meerkat_core::SessionError::ExternalWriteFenceConflict { .. } => ErrorCode::StaleFence,
         meerkat_core::SessionError::ExternalWriteFenceBackoff { .. } => ErrorCode::SessionBusy,
+        // The account behind the route does not serve the model the caller
+        // named: the caller's choice of model, not a service fault.
+        meerkat_core::SessionError::FailedWithData { .. } if err.is_account_model_refused() => {
+            ErrorCode::InvalidParams
+        }
         meerkat_core::SessionError::FailedWithData { .. }
             if err.is_fork_source_build_state_missing() =>
         {
@@ -501,6 +506,12 @@ pub fn session_transport_error_code(error: &meerkat_core::SessionError) -> Error
         SessionError::Busy { .. } | SessionError::ServedElsewhere { .. } => ErrorCode::SessionBusy,
         SessionError::FailedWithData { .. } if error.is_runtime_teardown_in_progress() => {
             ErrorCode::SessionBusy
+        }
+        // The account behind the route does not serve the model the caller
+        // named: the caller's choice of model refuses the request; it is
+        // not a service fault.
+        SessionError::FailedWithData { .. } if error.is_account_model_refused() => {
+            ErrorCode::InvalidParams
         }
         // A fork refused because its source cannot give a runnable child
         // refuses the caller's request; it is not a service fault.

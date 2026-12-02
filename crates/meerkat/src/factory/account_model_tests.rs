@@ -541,8 +541,10 @@ async fn an_account_with_no_route_of_the_models_protocol_refuses_typed() {
     assert!(harness.log.served().is_empty(), "nothing is sent");
 }
 
-/// A model the registry defines is never asked about: the catalog keeps
-/// owning it, as before.
+/// A model the registry defines is never asked about while its route
+/// builds its client: the catalog keeps owning it, as before. The account
+/// is asked about such a model only after its route did not build the
+/// client (the rows on a route that does not build, below).
 #[tokio::test]
 async fn a_registered_model_never_asks_the_account() {
     let harness = Harness::new(ACCOUNT_ROUTES, Some(account_definition(Provider::OpenAI)));

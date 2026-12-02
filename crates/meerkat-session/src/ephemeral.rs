@@ -3703,6 +3703,34 @@ pub trait SessionAgentBuilder: Send + Sync {
         let _ = (session, deadline);
         Ok(())
     }
+
+    /// The background work the archived session `session` started that has
+    /// not ended, each named by the id its own read takes (a background
+    /// shell job's job id).
+    ///
+    /// It reads and ends nothing. Asked after
+    /// [`Self::end_archived_session_background_work`] it names the work that
+    /// was asked to end and has not ended yet, and the work that call did
+    /// not reach. Work named here may end a moment later; whether it has is
+    /// read from the work itself.
+    ///
+    /// `Some` is this builder's answer after it looked, and an empty list is
+    /// then its word that none is left. `None` says the builder did not or
+    /// could not look, which is the default: "not known" is never "none
+    /// left". A builder that wraps another forwards the call; one that does
+    /// not answers "not known" for every session.
+    ///
+    /// # Errors
+    ///
+    /// The record of the session's work could not be read: nothing is known
+    /// of it, which is not the same as none.
+    async fn archived_session_background_work_not_ended(
+        &self,
+        session: &meerkat_core::Session,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        let _ = session;
+        Ok(None)
+    }
 }
 
 /// Trait abstracting over the agent's run/cancel interface.
@@ -5012,6 +5040,19 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             .await
     }
 
+    /// The background work of the archived session `session` that has not
+    /// ended, through this service's builder
+    /// ([`SessionAgentBuilder::archived_session_background_work_not_ended`]).
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn archived_session_background_work_not_ended(
+        &self,
+        session: &meerkat_core::Session,
+    ) -> Result<Option<Vec<String>>, SessionError> {
+        self.builder
+            .archived_session_background_work_not_ended(session)
+            .await
+    }
+
     /// The host's MCP attempt guards this service's builder carries, if any.
     pub fn mcp_attempt_guards(&self) -> Option<&B::Guards>
     where
@@ -5749,6 +5790,29 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             })
             .await
             .unwrap_or(false)
+    }
+
+    /// The run a live actor of `id` is running right now: the run id its
+    /// turn handle has published. `None` when no live actor of the session
+    /// is held here, when it is between runs, and when a newly admitted
+    /// turn has not published its run yet.
+    ///
+    /// Read from the registry's handle only: no command is sent to the
+    /// session's task, so the read never waits behind a running model call.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn live_active_run_id(&self, id: &SessionId) -> Option<meerkat_core::RunId> {
+        self.sessions
+            .with_handle(id, |handle| {
+                if handle.command_tx.is_closed() || !handle.actor_witness.is_live() {
+                    return None;
+                }
+                handle
+                    .turn_state_handle
+                    .as_ref()
+                    .and_then(|turn| turn.snapshot().active_run_id)
+            })
+            .await
+            .flatten()
     }
 
     /// Read the native Agent's complete display projection only while its
@@ -9862,6 +9926,16 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                 "tool application execution task failed: {error}"
             )))
         })?
+    }
+
+    async fn read_no_action_record(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+        // The session's own record, read from the session its actor holds:
+        // the session's task answers, so this read waits for a running turn
+        // to end, as the service's other reads of the session body do.
+        Ok(self.export_session(id).await?.no_action_record())
     }
 
     async fn read_tool_application_observations(

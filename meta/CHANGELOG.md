@@ -9,11 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **A message from another mob arrives with the receiving host's word on its source.** A member that takes a message through `meta/cross_mob/send` or a peer gateway's `inject` request got the content and nothing about where it came from. Now its model reads a host row right before the message, `Report from another mob` or `Report from an unverified source`, in the injected-context transcript role, which no sender's content takes, and every reader of the member's events gets one agent event, `cross_mob_report_received`, with `payload.source`: `{"kind": "mob"}` or `{"kind": "unknown", "cause": ...}`.
+  - The report names its source's kind, not its id. Neither the row nor the event names the sending mob or member, and both are the same bytes whichever mob sent the message.
+  - The line a member's model reads is not proof of the source. A reader of the transcript tells the host's row from a sender's text by its role; to the model the row is text before the content, and a sender's content can begin with the same words. Nothing in the product reads that line, or the content, as the source: the source is the fact the host holds, told in the event.
+  - The host establishes the source from its own facts and reads nothing a request says about it. A send between two mobs of one process is a mob's. A peer gateway's delivery is a mob's when exactly one contact of the receiving host's contact directory pins the key the caller's request verified under; otherwise the source is unknown with its cause (`caller_not_verified`, `key_not_pinned`, `key_pinned_by_many_contacts`, `contact_names_no_mob`), and the message is delivered all the same. The listener reads the directory when the delivery arrives.
+  - The sender's answer is unchanged and does not say which it was. A member that runs autonomously takes no host row: its model reads the message alone, and the event, which its readers still get, is the host's only word on the source. The event is a notice: a host that drains no events can drop it. `event_type` is an open string in both SDKs, so a client that does not know the event passes it on.
 - **The Console reads a mob's load in one request: `meta/mob_status`.** On `POST /console/rpc`, for the members of one mob (the launch mob, or the mob `mob_id` selects where the caller may address it), the answer carries each member's work in flight, the deliveries parked behind its admission and its health class, with `limits.member_admission_lane_capacity`, the bound of the parked deliveries. Until now a caller read these one member at a time (`meta/member_status`), and no read gave the bound.
   - Without `members` the answer lists the members the caller may view, by the rule of `meta/list_members`. With `members` (at most 256 names) each name is answered once: `facts`, or, for a caller who is not an access administrator, `hidden` for every name it is shown no member under, with the name and nothing else in the row. That row is the same whether the access rules refuse the caller the name, the member is private to another person, or no member holds the name. Only an access administrator, who is shown every member, reads `unknown` for a name no member holds.
   - Each fact is `{"state": "observed", "value": ...}` or `{"state": "not_observed", "cause": "never_observed"}`, so an observed zero and a fact the read does not hold never read alike. The work in flight and the health class of a running member are what the mob recorded at the member's last status read (`meta/member_status`); a running member whose status was never read has none yet. A member that is seated and not running reads observed, with no work in flight and healthy.
   - `view` says whether the answer can have left members out: `complete` for an access administrator, `may_be_incomplete` for every other caller, whether or not a member was left out. The operator of a console with no access rules reads `may_be_incomplete` too, since a member private to a person is kept from that operator. An administrator reads `complete` only where it was counted (a row for every roster entry the read found, or for every name the request names), and `may_be_incomplete` when the listing left an entry out: a generated runtime id that is not its identity's current one, or an entry whose binding could not be read. No count of members left out and no total over members is given.
   - Reading the facts asks no actor, reads no session and wakes no member. The read is served on the Console only: the stdio gateway does not serve it, and the SDKs have no wrapper for it. The RPC reference describes it under `meta/mob_status`.
+- WorkGraph items in the Python and TypeScript SDKs carry an optional
+  informational finish-by target. Create and goal-create take a timestamp;
+  updates use explicit set/clear operations, with omission or null keeping
+  the target. TypeScript's `WorkGraphItem.finishBy` remains optional for
+  consumer-created items; decoding supplies a string or null. The Console
+  shows the target's day, in the viewer's own time zone, as "Finish by", with
+  "(passed)" after it on work that is not finished and whose target has
+  passed, beside the availability date, which keeps its labels
+  "Available from" / "From". The work item card now also shows its "From"
+  day and the day of its "updated" time in the viewer's own time zone; it
+  showed the UTC date. Finish-by changes no readiness, claim, ordering,
+  attention-authority, wake, or close rule.
 
 - `meta/mobs/standing {mob_id}`: an operator of a gateway can read whether a
   mob of the host is idle, busy, or not known to be either. Until now only an
@@ -88,7 +105,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Voice opens `gpt-live-1.1`.** Console voice and a gateway registered through `runtime_options.openai_live` fix the voice model to Core's `GPT_LIVE_PUBLIC_MODEL`, which is now `gpt-live-1.1`, OpenAI's current public Live model (better multilingual pronunciation, accent consistency and transcription); it was `gpt-live-1`. Nothing a host or a caller writes changes: the registration has the same fields, and the execution profile id (`OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID`, `openai.gpt-live-1.client-context.v1`) is the same, because it names the client-context profile and not the model revision. The registration has no model field, so a Meta host cannot keep `gpt-live-1`; a Rust host that composes Core's public Live authority itself can, by naming that model in its identity. The voice guidance and the timings of the voice path were measured against `gpt-live-1` and are unchanged; the paid console voice acceptance (`voice-e2e-live.cjs`) has not been run against `gpt-live-1.1` for this change.
 - Meta Python SDK: `DispatchInput.connector` accepts `idempotency_key` beside `correlation_id`, so a keyed connector input can be built with the helper. The helper builds what it is given; a dispatch that carries one of the two keys without the other is refused by the gateway, as before.
+- A retired member's journal row names its unended background jobs under a gateway too. Core's member lifecycle read now names, on a retirement, the background shell jobs of the retired session that had not ended when the retirement recorded its row (see Core's changelog). The stdio gateway's wrapping builder forwards the read Core added for that; without the forward the retirements of a gateway's members would record those jobs as not known (never as "none was left"). What does not end a session's jobs is unchanged, and it is five kinds: a successor seated on the kept session, a placed member released by its member host (that host's own archive ends them), a peer-only member, a session service that is not the persistent one, and the release of a long-term agent (`meta/retire` with an identity): a release is no retirement, nothing is archived, the identity keeps its session and its background jobs keep running. No Meta method, type or SDK changes.
 - Mob announcements, delivery handling: an item whose input was abandoned with the reason `resumed_run_failed` is held under `redeliver` and under `hold`, also when the run's failure receipt is present. The runtime stores that reason for an input bound by a run that resumed from its committed rounds after a restart, when the resumed run then fails in one of these ways (its dispatch refused before the session's turn started, an ordinary apply failure the executor answered, a request refused with nothing applied, or a turn the runtime could not prepare); the input's receipt is the failed run's own (`abandoned_with_error`, with the run's failure), and the public status of the input reads `abandoned` and carries neither the reason nor the failure. `handling.cause` is the receipt's completion type and does not name the reason; should the input have no receipt, it is `resumed_run_failed`. The reason does not say that the turn did not run: the run had committed at least one round with the input before it failed. Under `report` the item is recorded and counted only. A cancelled resumed run does not get this reason, nor does one whose failure the session service answers with a stop or whose failure requires the runtime's teardown (the last two read from the source, not run); what the runtime does here is stated from its own tests and source and has not been run end to end through a gateway. An input abandoned for a reason this Meta does not know, or ended with an outcome type it does not know, reads `unknown` whatever its receipt says of how the turn ended (completed or failed), and without a receipt: nothing of it is redelivered or held, and it never counts as handled. While its receipt waits on a callback, it reads `pending`. A receipt that says the outcome is unknown holds the item, whatever reason or outcome type stands beside it.
 - The decision verbs (`meta/decisions/list`, `get`, `rendering`, `present`,
   `decide` and `withdraw` on the stdio gateway, and the Console's
@@ -154,6 +173,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Console voice: the startup summary reaches a Copilot-backed member, and a failed summary no longer silences delegated answers.** Two defects made a voice call on a standing member whose model runs through a GitHub Copilot account accept delegated work and never speak its result.
+  - The summary request was never sent. Console voice summarizes the member's earlier conversation with the member's own model. It sent that request through the client's plain `stream`, and a Copilot client routes every request: it binds each one to the account's route when it projects the request, and refuses a request that carries no such route ("Copilot routed requests require request-scoped route preparation"). Every Copilot-backed call therefore reported `context_preparation: failed` with reason `generation`. The summary is now projected by the client and dispatched in its prepared form, the way a turn sends its own request, and it is marked as the agent's own request (it commits no message of the user's). Every other provider receives the same request as before. A refused projection is logged with the provider's error and reported as a preparation failure; a failed stream and a provider error at the end of one are logged too, where all three were swallowed into the bare word `Provider` before.
+  - A failed summary held every result. With the Core release this one builds on, a failed summary settles: delegated results are spoken, and turns typed during the call and other members' answers still reach the voice. `meta/console/voice/context_status` keeps reporting `failed` with its reason for the rest of the call, so a degraded call is visible. See Core's changelog, "a failed startup summary".
+
+  Not measured in this change: a live Copilot call. The route preparation is checked against a client double with the Copilot client's contract (plain `stream` refuses, the projection carries the route, the prepared dispatch requires it); the acceptance on a real Copilot-backed member, `provider_acknowledged` and a spoken delegated fact, is still owed.
+  The memory steward, distiller and hygienist send their own model requests through the same plain `stream` and so have the same limit on a Copilot-routed profile; they are not changed here.
+
 - A gateway that loads its mobs on demand no longer loads a mob again
   that was just put to sleep, with no request naming it. Two reads listed
   the mobs the mob set manages and then asked the set's lookup of one mob
@@ -172,6 +198,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   tell which those are. The background read starts with the gateway, so
   that start can run under it.
 
+- **A message from another mob no longer brings an image to a member whose model takes none.** `meta/cross_mob/send` and a peer gateway's `inject` request delivered to a member that is no durable identity without judging the content, so an image reached a model that cannot take one; a direct send to the same member (`meta/send_message`, the Console) refused it. Both doors now make the direct send's check: `meta/cross_mob/send` refuses with `-32602` and the direct send's words, and the control listener answers `inject` with the error code `mob_error` and the same words. `meta/cross_mob/send` judges the sender first: a request it refuses for its sending member is answered that refusal, and nothing about the remote member. A self-hosted model is judged with the host config the member's mob is built with. A text turn is delivered as before, and `CrossMobError` is unchanged: a Rust caller of `UnifiedRuntime::send_cross_mob` that reaches such a member checks the content itself, as for the direct member send.
 - A change of an agent that waits for a person's decision answers that
   decision when the same request is sent again under its `request_id`,
   also after the launch's identity policy, the mob's definition or the
@@ -300,6 +327,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   TypeScript SDK types are as they were. Shown by tests of the runtime, one
   of them over a real Core mob (a pass that declares its identity while the
   earlier warm's wake is still in flight); no gateway and no SDK was run.
+- The identity bootstrap status reads an identity `active` once Core seats
+  its member in a step of its own. A roster pass settles an identity Core
+  holds no member of (it awaits its host's preparation, its held creation
+  or its seat) as `broken` with that cause; that is unchanged. But when the
+  wait ended (the host settled the preparation, Core made the seat it owed)
+  nothing told the bootstrap status: the entry stayed `broken`, and the
+  bootstrap not ready, until the next roster pass or an explicit
+  materialization, although Core held the member seated. A message sent to
+  the identity did not change it either.
+
+  Now the lifecycle projection, which reads Core's member lifecycle journal
+  for `after_create` and the retirement side effects, also raises the entry
+  at a seat of the identity that the journal still holds current: `broken`
+  or `dormant` becomes `active` and the cause is cleared, on a host with or
+  without a customizer. Only a seat Core journaled after the pass's own
+  reads raises: an earlier one told the pass nothing new, and does not undo
+  what the pass settled for a wake it met refused. A seat raises nothing
+  where Core holds the member Broken or refused the identity's declaration
+  for good, or where Core's entry of the identity cannot be read. An entry
+  that reads `warming` stays with the materialization that is running.
+
+  A roster pass also reads Core's entry once more, after it published its
+  snapshot, for each identity it settled `broken` because Core held no
+  member of it: a seat Core made between the pass's read and its
+  publication is then seen.
+
+  Limits, each of which ends at the next roster pass (a host's roster
+  refresh, `meta/reconcile_identity`, or a restart), and for one identity
+  also at its next successful wake or explicit materialization:
+
+  - Where the lifecycle projection is off (`/healthz` says so) no seat
+    raises anything, as before.
+  - A pass reads the head of Core's journal when it settles, after its
+    wakes. A seat Core journals between a pass's refused wake and that
+    pass's settle does not raise in that pass, and the settle prefers the
+    refusal over a view that reads active. With no warm (the eager and lazy
+    modes), or a refusal that does not clear by itself, that entry stays
+    `broken` although Core seated the member after the refusal. This is no
+    regression against the released behaviour.
+  - A pass whose read of the journal's head fails keeps no head: no seat
+    raises an entry of its snapshot. The same holds while a pass is
+    pending, and after a pass that failed before its reads; a pass its
+    caller abandoned stays pending until the next pass.
+  - A seat of another journal than the one whose head the pass read (the
+    mob was made again between the two reads) raises nothing.
+  - An entry Core shows with no member raises too, because Core's published
+    state can trail the journal's seat by the step Core is committing. So
+    an identity whose member ended right after its seat reads `active`
+    until the next pass.
+  - For the same reason a pass whose second read falls inside that one
+    step, after the projection already ran the seat, leaves the entry
+    `broken`. The second read is made only for an identity Core held no
+    member of; an identity whose wake the pass met refused is not read
+    again.
+  - An identity the pass's second read raises is not warmed by that pass:
+    the warm's list is the pass's own.
+  - On a host that composes no customizer, a seat of an identity whose
+    entry does not read `active` now makes the page's reads of Core (its
+    member history, the member's standing) and can wait behind what a
+    stopped predecessor still owes that identity, as a seat on a host with
+    a customizer always did. It lasts only while the entry is not `active`.
+
+  No field, state name or wire shape changes. Shown by tests: over a real
+  Core mob, a created agent whose preparation its host settles reads
+  `active` with no further pass and no message to it; on the runtime with
+  a Core double, the seat Core owed, the pass that crosses a seat, and the
+  cases that must not raise (a member Core holds Broken, a seat from before
+  the pass, a pending pass, a pass that failed before its reads, a head or
+  an entry that does not read, another journal). Not shown by a test: a
+  seat of a member with no session of its own, and a `warming` entry at a
+  seat. No gateway and no SDK was run.
 - Identity calls (`meta/identity/*`, and an agent's identity tools) no
   longer treat the members of a mob the host loaded a moment ago as private
   to a person until the host has read who they are private to. The host
@@ -371,13 +469,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sees), `actual_revision` equals `expected_revision`: the schedule's record
   still changed after the call read it, and reading it again is still the
   remedy. When that second read fails,
-  its error is the answer. Not changed: a `meta/schedule/pause`, a
+  its error is the answer. A `meta/schedule/pause`, a
   `meta/schedule/delete` and the second write of a resume (the one that
-  resumes the schedule once the sender is recorded) take no revision and
-  still answer the internal error when they lose such a race. Shown
-  through the door on the in-memory store and on the SQLite store, with a
-  second schedule service committing between the door's read and its
-  write; not run with two gateway processes on one store.
+  resumes the schedule once the sender is recorded) take no revision. The
+  schedule service now applies each of them again, up to three more times,
+  to the schedule the other writer left (the root changelog has that
+  change), so one lost race no longer shows at the door: the operation is
+  answered, and the other writer's change is kept. When another writer
+  overtakes every one of the four attempts, they still answer the internal
+  error (`-32000`), and the overtaken write is not written. A resume that
+  ends so has already made its first write, the one that records its
+  caller as the sender (read from the door; no row shows it): the schedule
+  is still paused. Shown through the door on the in-memory store and on
+  the SQLite store, with a second schedule service committing between the
+  door's read and its write; not run with two gateway processes on one
+  store.
 - `meta/cross_mob/send` to a mob on another gateway refuses a content that
   does not fit one request of that gateway's control channel, typed and
   before anything is sent. One such request carries at most 65,536 bytes,
@@ -401,6 +507,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   answer of the method; and the gateway's request line on stdin, which has
   no size limit. See `docs/api/rpc.mdx`.
 
+- Console schedules: a `meta/schedule/update`, or the first write of a
+  `meta/schedule/resume`, that loses one race to a writer that made no new
+  revision (a rename, for one, or the schedule host's own planning) now
+  succeeds, where the entry above on an overtaken `meta/schedule/update`
+  answers `-32009` with `actual_revision`
+  equal to `expected_revision`. Core's schedule service now applies an
+  overtaken update again from a new read, with the revision the door read
+  checked again each time (the root changelog has the whole of it), so the
+  write is applied to the schedule as that writer left it and both changes
+  stand. `-32009` `schedule_revision_conflict` is still the answer when the
+  schedule moved to a new revision between the call's read and its write,
+  and when the write is overtaken at every one of the service's four
+  attempts (then with the revision the door reads after the last of them,
+  equal to the expected one unless the last of those writers made a new
+  revision). A write the store refuses although no other writer changed
+  the schedule (its rule of one occurrence for one due time, for one) no
+  longer answers `-32009`: the service answers it as its internal error
+  and the door passes that on (`-32000`), since reading the schedule again
+  does not cure it. The door's code is not changed, only its comments;
+  "Changes made meanwhile" in `docs/api/rpc.mdx` says what it now answers.
+
 ### Security
 
 - The dependency audit of Meta's feature sets passes again. `meta/deny.toml`
@@ -422,6 +549,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   be removed.
 
 ### Upgrade notes
+
+- Finish-by mutation helpers confirm by presence and type only (a string
+  target after create, goal-create or set; none after clear; they read no
+  timestamp) and raise the existing `ContractMismatchError` when the request
+  is not confirmed, including when an older gateway ignores the field. The
+  write may already have committed;
+  the helpers do not retry. When the returned item has a valid id and revision,
+  the error carries `returned_item_id` / `returned_item_revision` in Python and
+  `returnedItemId` / `returnedItemRevision` in TypeScript. Read that id with
+  `workgraph_get` / `workgraphGet` to inspect the possibly committed resource
+  instead of repeating create or goal-create. Malformed responses leave the
+  pair absent. Older readers accept an absent target, but older
+  writers can drop it when rewriting an item.
 
 - A host that speaks JSON-RPC to the stdio gateway itself, never calls `meta/decisions/list`, and treats a notification it does not expect as an error now receives a `meta/decisions/notice` for each durable decision the runtime opens and for each one already open when it connects: ignore the notification, or read it. The sentence "a host that never lists decisions receives no notices" no longer holds. Hosts on the SDKs see no change unless they registered a notice handler.
 

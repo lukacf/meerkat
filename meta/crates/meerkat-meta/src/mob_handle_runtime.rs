@@ -16278,6 +16278,64 @@ where
     }
 }
 
+/// Deliver `content` to `member` through the mob's raw member door behind
+/// `context`: host rows the member's model reads right before the content,
+/// each in the injected-context transcript role, which no sender's content
+/// takes. It is the same external-origin work a plain member send submits,
+/// bound to the member's current roster binding.
+///
+/// A delivery that takes no injected context (Core refuses it before
+/// admission, as for an autonomous member's inbox delivery) is sent without
+/// the rows: the refused attempt delivered nothing, so the plain send is no
+/// second delivery.
+pub(crate) async fn send_with_host_context_on_mob(
+    handle: &MobHandle,
+    member: &meerkat_mob::ids::AgentIdentity,
+    content: meerkat_core::ContentInput,
+    context: Vec<meerkat_core::ContentInput>,
+) -> Result<(), MobError> {
+    let handling_mode = meerkat_core::types::HandlingMode::Queue;
+    let spec = meerkat_mob::WorkSpec::new(content.clone(), meerkat_mob::WorkOrigin::External)
+        .with_injected_context(context);
+    let work_ref = meerkat_mob::WorkRef::new();
+    let submitted = submit_on_current_binding_with_stale_fence_retry(
+        || async move {
+            match handle.get_member(member).await? {
+                Some(entry) => Ok((entry.agent_runtime_id, entry.fence_token)),
+                None => {
+                    // A member the roster no longer lists may still carry a
+                    // restore-failure diagnostic, which only `member()`
+                    // reports.
+                    handle.member(member).await?;
+                    Err(MobError::MemberNotFound(member.clone()))
+                }
+            }
+        },
+        |runtime_id, fence_token| {
+            let work_ref = work_ref.clone();
+            let spec = spec.clone();
+            async move {
+                handle
+                    .submit_work_with_mode(runtime_id, fence_token, work_ref, spec, handling_mode)
+                    .await
+                    .map(|_receipt| ())
+            }
+        },
+    )
+    .await;
+    match submitted {
+        Err(
+            MobError::InjectedContextUndeliverable { .. } | MobError::UnsupportedForMode { .. },
+        ) => handle
+            .member(member)
+            .await?
+            .send(content, handling_mode)
+            .await
+            .map(|_receipt| ()),
+        other => other,
+    }
+}
+
 /// Console-only local human submission pinned to the member snapshot resolved
 /// before accepting the request. External members retain the existing remote
 /// send protocol; that compatibility path makes no local transcript-role claim

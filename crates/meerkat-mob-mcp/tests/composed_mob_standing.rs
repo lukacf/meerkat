@@ -2223,7 +2223,7 @@ mod a_member_that_delegated {
                 &record,
                 MobProvenance::Member { parent_mob_id, creator_identity, .. }
                     if *parent_mob_id == rig.launch
-                        && *creator_identity == AgentIdentity::from(MEMBER)
+                        && creator_identity.as_str() == MEMBER
             ),
             "the record names the member that delegated: {record:?}"
         );

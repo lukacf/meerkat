@@ -45,11 +45,11 @@ use super::member_wake::{
 use super::*;
 use crate::runtime::builder::{
     MemberRestoreCommit, MemberRestorePlan, MemberRestoreProvisionOutcome, MemberSuccessorSearch,
-    PersistedMemberSessionIndex, RecordedContinuity, ResumeMemberRestoreContext,
-    ResumeRestoreCandidate, RetryableRestoreCause, SeatedMemberRestoreOutcome,
-    append_recovered_session_binding, apply_member_restore_plan, member_endpoint_broken_reason,
-    member_endpoint_mismatch_detail, member_restore_failure, provision_durable_member_restore,
-    restore_error_is_retryable, restore_resumed_member,
+    PersistedMemberSessionIndex, RecordedContinuity, RestoreOverlays, RestoreRoster,
+    ResumeMemberRestoreContext, ResumeRestoreCandidate, RetryableRestoreCause,
+    SeatedMemberRestoreOutcome, append_recovered_session_binding, apply_member_restore_plan,
+    member_endpoint_broken_reason, member_endpoint_mismatch_detail, member_restore_failure,
+    provision_durable_member_restore, restore_error_is_retryable, restore_resumed_member,
 };
 
 /// The wake one turn runs.
@@ -722,6 +722,15 @@ impl MobActor {
             // explicitly so no caller waits on it.
             self.abandon_member_wake(&run, mob_dsl::MemberWakeAbandonKind::Unsettled, None)
                 .await;
+            // A session the provision built stays with the fail-stopped
+            // mob: its listeners are not left bound with their accept held.
+            // The session is found by the roster's member ref, or by the
+            // step's own rollback when it carried one; a session the restore
+            // step was still building when it ended is not found here.
+            self.release_restored_member_listeners(&run.identity).await;
+            if let Some(rollback) = &rollback {
+                release_listeners_of(self.provisioner.as_ref(), &rollback.member_ref).await;
+            }
             let _ = self
                 .durable_uncertainty_fail_stop
                 .record(MobError::Internal(
@@ -1050,8 +1059,6 @@ impl MobActor {
             .member_wakes
             .continuity
             .slice_for(&entry.agent_identity);
-        let mut roster = self.roster.write().await;
-        let mut retained_overlays = self.per_spawn_external_tools.write().await;
         let mut restored_overlays = BTreeMap::new();
         let mut successor_index = None;
         let mut recovered_without_endpoint = HashSet::new();
@@ -1061,6 +1068,7 @@ impl MobActor {
             definition: &self.definition,
             session_service: &self.session_service,
             provisioner: &self.member_wakes.provisioner,
+            restored_listeners: None,
             active_ids: &no_active_ids,
             recorded_continuity: &continuity,
             spawn_member_customizer: &self.spawn_member_customizer,
@@ -1077,10 +1085,16 @@ impl MobActor {
             operator_instruction_journal: None,
             operator_instruction_member_rows: None,
         };
+        // The published forms: each write of the plan takes the roster's or
+        // the overlays' guard for that write alone, so neither stands while
+        // the plan's routed runtime binding request is with the runtime, and
+        // the mob's handles keep reading both.
         let mut commit = MemberRestoreCommit {
             authority: &mut self.dsl_authority,
-            roster: roster.restore_projection_mut(),
-            per_spawn_external_tools_seed: &mut retained_overlays,
+            roster: RestoreRoster::Published(&self.roster),
+            per_spawn_external_tools_seed: RestoreOverlays::Published(
+                &self.per_spawn_external_tools,
+            ),
             restored_overlays: &mut restored_overlays,
             tool_handle: &tool_handle,
             composition_binding: &self.composition_binding,
@@ -1673,7 +1687,22 @@ impl MobActor {
             .await;
             return;
         }
+        self.release_restored_member_listeners(&run.identity).await;
         self.resolve_member_wake_ready(run, rollback).await;
+    }
+
+    /// The topology step restored the woken member's trust rows: the
+    /// listeners its session was built with, bound and with their accept
+    /// held, begin to accept. An envelope a wired peer in another process
+    /// sent since the build waited in the listener's queue and is judged now,
+    /// against the restored rows. A member with no held listener (an
+    /// in-process comms runtime, or none) is left as it is, and so is one
+    /// released before.
+    async fn release_restored_member_listeners(&self, identity: &AgentIdentity) {
+        let Some(entry) = self.roster.read().await.get(identity).cloned() else {
+            return;
+        };
+        release_listeners_of(self.provisioner.as_ref(), &entry.member_ref).await;
     }
 
     /// Waking -> Live, after readiness and topology settled (Live means
@@ -1957,6 +1986,9 @@ impl MobActor {
                                 %error,
                                 "a kept seat session's live materialization could not be released"
                             );
+                            // The session stays: its listeners are not left
+                            // bound with their accept held.
+                            release_listeners_of(provisioner.as_ref(), &rollback.member_ref).await;
                             WakeStep::RolledBack { settled: false }
                         }
                     }
@@ -1971,11 +2003,14 @@ impl MobActor {
         let identity = run.identity.clone();
         let provisioner = Arc::clone(&self.provisioner);
         self.dispatch_member_wake_step(run, fence, None, "member_wake_rollback", async move {
-            let provision = rollback.pending(&identity, provisioner);
+            let member_ref = rollback.member_ref.clone();
+            let provision = rollback.pending(&identity, Arc::clone(&provisioner));
             match provision.rollback_retaining_custody().await {
                 Ok(()) => WakeStep::RolledBack { settled: true },
                 Err(retained) => {
                     let _ = retained.abandon("member wake rollback could not settle");
+                    // The provision stays: see the kept seat session above.
+                    release_listeners_of(provisioner.as_ref(), &member_ref).await;
                     WakeStep::RolledBack { settled: false }
                 }
             }
@@ -1993,7 +2028,8 @@ impl MobActor {
         let mob_id = self.definition.id.clone();
         // Built in the task, for the reason `roll_back_member_wake` gives.
         self.spawn_work("member_wake_provision_rollback", async move {
-            let provision = rollback.pending(&identity, provisioner);
+            let member_ref = rollback.member_ref.clone();
+            let provision = rollback.pending(&identity, Arc::clone(&provisioner));
             if let Err(retained) = provision.rollback_retaining_custody().await {
                 let _ = retained.abandon("member wake rollback could not settle");
                 tracing::error!(
@@ -2001,6 +2037,9 @@ impl MobActor {
                     agent_identity = %identity,
                     "a failed member wake could not roll back its provision"
                 );
+                // The provision stays: its listeners are not left bound
+                // with their accept held.
+                release_listeners_of(provisioner.as_ref(), &member_ref).await;
             }
         });
     }
@@ -2040,6 +2079,24 @@ impl MobActor {
             .ok()
             .and_then(|roster| roster.get(identity).cloned())
             .map(|entry| MemberFence::exact(&entry))
+    }
+}
+
+/// Release the listeners of the comms runtime `member_ref` names, if one is
+/// live (`CommsRuntime::release_held_listeners`; a runtime with no held
+/// listener is left as it is). A wake releases its member's listeners when
+/// its topology step has restored the member's trust rows. A wake that ends
+/// otherwise ends the session it built, and the listeners with it; where it
+/// cannot (a rollback that does not settle, a step that ended without its
+/// own result), it releases them here for the session it can name, so they
+/// accept as a session built without the hold does. A session a restore
+/// step was still building when the step ended without its result has no
+/// name here and keeps its listeners held until it ends. The actor's other
+/// rebuilds (an explicit Resume, a registration reload) release through it
+/// where a rollback of theirs does not settle.
+pub(super) async fn release_listeners_of(provisioner: &dyn MobProvisioner, member_ref: &MemberRef) {
+    if let Some(comms) = provisioner.comms_runtime(member_ref).await {
+        comms.release_held_listeners();
     }
 }
 
@@ -2135,6 +2192,7 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
         definition: &definition,
         session_service: &session_service,
         provisioner: &provisioner,
+        restored_listeners: None,
         active_ids: &active_ids,
         recorded_continuity: &continuity,
         spawn_member_customizer: &spawn_member_customizer,
@@ -2225,9 +2283,14 @@ async fn plan_member_wake(input: WakeRestoreInput) -> Result<WakePlan, MobError>
                 Ok(endpoint) => Ok(WakePlan::Restore { plan, endpoint }),
                 Err(reason) => {
                     if let Some(rollback) = WakeRollback::from_plan(&plan) {
-                        let provision = rollback.pending(&entry.agent_identity, provisioner_dyn);
+                        let member_ref = rollback.member_ref.clone();
+                        let provision =
+                            rollback.pending(&entry.agent_identity, Arc::clone(&provisioner_dyn));
                         if let Err(retained) = provision.rollback_retaining_custody().await {
                             let _ = retained.abandon("member wake endpoint mismatch rollback");
+                            // The provision stays: its listeners are not
+                            // left bound with their accept held.
+                            release_listeners_of(provisioner_dyn.as_ref(), &member_ref).await;
                         }
                     }
                     Ok(WakePlan::EndpointMismatch {

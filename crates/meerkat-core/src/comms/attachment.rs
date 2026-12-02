@@ -106,7 +106,7 @@ impl PeerAttachment {
     /// sender put in the name, the media type and the blob id: a character
     /// of them that could end the line, the quoted name or the bracket is
     /// shown as `_`, and each is shown up to
-    /// [`MAX_PEER_ATTACHMENT_TEXT_BYTES`] characters. It states what the
+    /// `MAX_PEER_ATTACHMENT_TEXT_BYTES` characters. It states what the
     /// typed fact states and nothing of what the attachment holds.
     pub fn notice_line(&self) -> String {
         let media_type = shown(&self.media_type, is_media_type_char);

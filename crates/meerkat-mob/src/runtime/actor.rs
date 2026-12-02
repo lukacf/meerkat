@@ -10186,6 +10186,13 @@ pub(super) struct MobActor {
     /// The lift's member plan while it still has members to reach: they are
     /// dispatched at most the restore concurrency at a time (`boot_lift`).
     pub(super) explicit_resume_boot_dispatch: Option<boot_lift::ExplicitResumeBootDispatch>,
+    /// The listeners of the members the explicit Resume in flight rebuilt and
+    /// accepted. Their sessions were built with the accept of their comms
+    /// listeners held, and the Resume restores their trust rows in its own
+    /// topology step, after every member's rebuild: that step's completion
+    /// releases them, and so does every end of the attempt.
+    #[cfg(feature = "runtime-adapter")]
+    pub(super) explicit_resume_held_listeners: super::builder::RestoredMemberListeners,
     pub(super) pending_resume_controls: VecDeque<RoutedMobCommand>,
     pub(super) retained_resume_cleanup: Vec<RetainedExplicitResumeCleanup>,
     pub(super) unproven_resume_cleanup: Vec<UnprovenExplicitResumeCleanup>,
@@ -24830,6 +24837,10 @@ impl MobActor {
     ) -> Result<(), MobError> {
         // The lift's plan dispatches nothing after its attempt ends.
         self.explicit_resume_boot_dispatch = None;
+        // Nor does the attempt hold a rebuilt member's listeners past its
+        // end: an attempt that ends before its topology step releases them.
+        #[cfg(feature = "runtime-adapter")]
+        self.explicit_resume_held_listeners.release();
         let closed = self.close_explicit_resume_attempt(result.is_err());
         let settled = self.settle_committed_explicit_resume();
         closed.and(result).and(settled)
@@ -24926,6 +24937,11 @@ impl MobActor {
         // Re-enable checkpointer gates a host may have cancelled. The mob
         // itself leaves them armed while it is Stopped.
         self.provisioner.rearm_all_checkpointers().await;
+        // An earlier attempt that ended without its own end (a fail-stop, a
+        // lost continuation) holds no rebuilt member's listeners into this
+        // one.
+        #[cfg(feature = "runtime-adapter")]
+        self.explicit_resume_held_listeners.release();
         // The run starts its Stop held stay held through the preparation:
         // they are released once every member's attachment and binding
         // check settled (`resume_lifecycle_preparation_resolved`).
@@ -38414,6 +38430,16 @@ impl MobActor {
         }
         let preparation_context = spawn_preparation::LocalSpawnPreparationContext::from_actor(self);
         let preparation_identity = agent_identity.clone();
+        // A respawn's successor is built before the activation restores the
+        // predecessor's wiring: its provision says so, and its session's
+        // listeners accept only once that wiring is realized. The activation
+        // takes them on the same fact (a respawn origin), so a hold that is
+        // asked is always released.
+        let spawn_revival_intent = if respawn_origin.is_some() {
+            super::provisioner::RuntimeRevivalIntent::RespawnRestore
+        } else {
+            super::provisioner::RuntimeRevivalIntent::None
+        };
         let carry = spawn_preparation::SpawnPreparationCarry {
             requested_identity,
             spawn_source,
@@ -38845,8 +38871,7 @@ impl MobActor {
                         owner_bridge_session_id: owner_bridge_session_id.clone(),
                         ops_registry: ops_registry.clone(),
                         generated_self_owned_operation_owner: None,
-                        runtime_revival_intent:
-                            super::provisioner::RuntimeRevivalIntent::None,
+                        runtime_revival_intent: spawn_revival_intent,
                         direct_member_incarnation: None,
                         held_bound: None,
                         continuity_intent: continuity_intent.clone(),
@@ -39024,7 +39049,7 @@ impl MobActor {
                 owner_bridge_session_id: owner_bridge_session_id.clone(),
                 ops_registry: ops_registry.clone(),
                 generated_self_owned_operation_owner: None,
-                runtime_revival_intent: super::provisioner::RuntimeRevivalIntent::None,
+                runtime_revival_intent: spawn_revival_intent,
                 direct_member_incarnation: None,
                 held_bound: None,
                 continuity_intent: continuity_intent.clone(),
@@ -54629,6 +54654,7 @@ impl MobActor {
         // entry's member), and a worker's successor is a worker, whatever
         // the successor spec or a customizer says.
         replacement_spec.entry_custody = false;
+        replacement_spec.created_custody = false;
         if replacement_spec.identity != original_identity {
             return Err(MobRespawnError::from(MobError::Internal(format!(
                 "spawn customizer cannot change respawn identity from '{original_identity}' to '{}'",
@@ -56818,6 +56844,42 @@ impl MobActor {
         Ok(disposal)
     }
 
+    /// What is known of the background shell jobs of the session a
+    /// retirement archived that have not ended, for the retirement's
+    /// journal row: read from the session service once the archive is done.
+    ///
+    /// `Some` is the read's answer, and an empty list is its word that none
+    /// was left. `None` is "not known", and is never read as "none left": a
+    /// session this retirement did not archive (kept for a successor,
+    /// released by its member host, or none: its jobs were not asked to end
+    /// here), a session service that cannot say, and a refused read, which
+    /// is logged. The fact is a record beside the retirement, never a
+    /// condition of it.
+    pub(super) async fn archived_session_jobs_not_ended(
+        &self,
+        agent_identity: &AgentIdentity,
+        session_id: Option<&SessionId>,
+        session_archived: bool,
+    ) -> Option<Vec<String>> {
+        let session_id = session_id.filter(|_| session_archived)?;
+        match self
+            .session_service
+            .archived_session_background_work_not_ended(session_id)
+            .await
+        {
+            Ok(jobs) => jobs,
+            Err(error) => {
+                tracing::warn!(
+                    agent_identity = %agent_identity,
+                    session_id = %session_id,
+                    error = %error,
+                    "the background jobs a retired member's session left not ended could not be read; its retirement records them as not known"
+                );
+                None
+            }
+        }
+    }
+
     async fn observe_member_retirement_archived(
         &mut self,
         ctx: &DisposalContext,
@@ -56951,12 +57013,21 @@ impl MobActor {
                 journal_session.as_ref(),
             )?
             .with_identity_ended(ends_identity);
-            self.append_retire_event_for_entry(
-                &ctx.entry,
-                !is_peer_only && disposal == mob_dsl::MemberSessionDisposal::Archived,
-                facts,
-            )
-            .await?;
+            let session_archived =
+                !is_peer_only && disposal == mob_dsl::MemberSessionDisposal::Archived;
+            // The row also names the background shell jobs of the archived
+            // session that had not ended, as the session service reads them
+            // now that the archive is done.
+            let jobs_not_ended = self
+                .archived_session_jobs_not_ended(
+                    &ctx.entry.agent_identity,
+                    facts.session_id.as_ref(),
+                    session_archived,
+                )
+                .await;
+            let facts = facts.with_jobs_not_ended(jobs_not_ended);
+            self.append_retire_event_for_entry(&ctx.entry, session_archived, facts)
+                .await?;
         }
         if let Err(error) = self.commit_prepared_dsl_transition(prepared) {
             // MemberRetired may already be durable while the live admission

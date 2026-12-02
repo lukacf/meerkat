@@ -716,6 +716,7 @@ pub async fn build_session_scoped_comms_runtime_from_config_scoped_with_silent_i
         session_id,
         silent_intents,
         session_claim_handle,
+        false,
     )
     .await
     .map_err(|error| match error {
@@ -737,6 +738,12 @@ fn session_scoped_comms_error(
     }
 }
 
+/// The session's own comms runtime, built from the realm config.
+///
+/// `hold_listener_accept` binds a socket mode's listeners with their accept
+/// held ([`CommsRuntime::hold_listener_accept_for_unstarted_runtime`]): the
+/// host that asked restores the session's trust rows after the build and
+/// releases the listeners then. Inproc mode has no listener and ignores it.
 #[cfg(feature = "comms")]
 #[allow(clippy::implicit_hasher, clippy::too_many_arguments)]
 pub(crate) async fn build_session_scoped_comms_runtime_from_config_scoped_with_silent_intents_typed(
@@ -749,6 +756,7 @@ pub(crate) async fn build_session_scoped_comms_runtime_from_config_scoped_with_s
     session_id: &meerkat_core::SessionId,
     silent_intents: std::sync::Arc<std::collections::HashSet<String>>,
     session_claim_handle: std::sync::Arc<dyn meerkat_core::handles::SessionClaimHandle>,
+    hold_listener_accept: bool,
 ) -> Result<CommsRuntime, BuildAgentError> {
     let event_listen_tcp = config
         .comms
@@ -801,6 +809,12 @@ pub(crate) async fn build_session_scoped_comms_runtime_from_config_scoped_with_s
                 .map_err(|error| {
                     session_scoped_comms_error("Failed to create comms runtime", error)
                 })?;
+            if hold_listener_accept {
+                rt.hold_listener_accept_for_unstarted_runtime()
+                    .map_err(|error| {
+                        session_scoped_comms_error("Failed to hold comms listeners", error)
+                    })?;
+            }
             rt.start_listeners().await.map_err(|error| {
                 session_scoped_comms_error("Failed to start comms listeners", error)
             })?;
@@ -828,6 +842,12 @@ pub(crate) async fn build_session_scoped_comms_runtime_from_config_scoped_with_s
                 .map_err(|error| {
                     session_scoped_comms_error("Failed to create comms runtime", error)
                 })?;
+            if hold_listener_accept {
+                rt.hold_listener_accept_for_unstarted_runtime()
+                    .map_err(|error| {
+                        session_scoped_comms_error("Failed to hold comms listeners", error)
+                    })?;
+            }
             rt.start_listeners().await.map_err(|error| {
                 session_scoped_comms_error("Failed to start comms listeners", error)
             })?;

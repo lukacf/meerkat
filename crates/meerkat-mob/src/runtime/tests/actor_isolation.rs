@@ -209,7 +209,7 @@ impl FaultInjectingRuntimeStore {
     /// Make every committed-boundary commit for `session_id` fail with
     /// `WriteFailed`, which the persistent driver converts into
     /// `mark_durability_reload_required` (the production path).
-    fn fail_commit(&self, session_id: &SessionId, enabled: bool) {
+    pub(super) fn fail_commit(&self, session_id: &SessionId, enabled: bool) {
         let runtime_id = LogicalRuntimeId::for_session(session_id);
         let mut flagged = self.fail_commit.lock().expect("fail_commit mutex");
         if enabled {

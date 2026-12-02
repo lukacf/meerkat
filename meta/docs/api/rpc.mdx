@@ -412,6 +412,42 @@ has no such frame. The gateway's own request line on stdin has no size
 limit: a large request is read whole, and for a send to another gateway this
 answer is where its size is judged.
 
+**A report from another mob.** A message `meta/cross_mob/send` (or a peer
+gateway's `inject` request) delivers to a member arrives with the receiving
+host's own word on where it came from. The member's model reads a host row
+right before the message, `Report from another mob` or `Report from an
+unverified source`, in the injected-context transcript role, which no
+sender's content takes: a reader of the transcript tells the host's row from
+a sender's text by that role. To the member's model the row is text before
+the content, and a sender's content can begin with the same words: the line
+a model reads is not proof of the source. Nothing in the product reads that
+line, or the content, as the source: the source is the fact the host holds,
+told in the event. Every reader of the member's events gets one agent
+event, `cross_mob_report_received`, with `payload.source`: `{"kind": "mob"}`
+or `{"kind": "unknown", "cause": ...}`. The report names its source's kind,
+not its id: neither the row nor the event names the sending mob or member,
+and both are the same bytes whichever mob sent the message. The host
+establishes the source from its own facts and reads nothing a request says
+about it: a send between two mobs of one process is a mob's, and a peer
+gateway's delivery is a mob's when exactly one contact of the receiving
+host's contact directory pins the key the caller's request verified under.
+Otherwise the source is unknown, with the cause `caller_not_verified` (the
+listener verified no caller key), `key_not_pinned`,
+`key_pinned_by_many_contacts` or `contact_names_no_mob`, and the message is
+delivered all the same. The sender's answer does not change and does not say
+which it was. A member that runs autonomously takes no host row (its
+delivery has no place for one): its model reads the message alone, and the
+event, which its readers still get, is the host's only word on the source.
+The event is a notice: a host that drains no events can drop it.
+
+A member that is no durable identity takes an image through these two doors
+only when its model does, as for `meta/send_message`: `meta/cross_mob/send`
+refuses with `-32602` and the direct send's words, and a peer gateway's
+listener with the control error code `mob_error` and the same words.
+`meta/cross_mob/send` judges the sender first: a request it refuses for its
+sending member is answered that refusal, and nothing about the remote
+member.
+
 What six of these methods record for the Console is kept per mob too:
 `meta/interact` and `meta/send_message` reserve an interaction and record
 the input, and `meta/respawn`, `meta/retire`, `meta/reset` and
@@ -6155,10 +6191,20 @@ past it (`-32009`, `schedule_revision_conflict`), so a change made from an
 older read never overwrites a change made meanwhile; the stock Console
 always sends the revision it showed. One that leaves it out acts on the
 schedule's current revision: the last writer wins. Either way they write at
-the revision they read: one that raced another change answers the same
-refusal and changes nothing, so it never puts back what the other change
-replaced. Read the schedule again and repeat it. A pause and a delete take
-no revision: they act on the schedule as it is. A pause, a delete or a
+the revision they read: when another change moved the schedule to a new
+revision meanwhile (another message, time or target), the write answers the
+same refusal and changes nothing, so it never puts back what that change
+replaced. Read the schedule again and repeat it. A change that made no new
+revision meanwhile (a rename, for one, or the schedule host's own planning)
+does not refuse the write: the schedule service applies it again to the
+schedule as that change left it, and both stand. Only a write that another
+writer overtakes at every one of the service's four attempts still answers
+the refusal; `actual_revision` is then the revision the door reads after
+the last of them, equal to `expected_revision` unless the last of those
+writers made a new revision.
+
+A pause and a delete take no revision: they act on the schedule as it is.
+A pause, a delete or a
 create that names `expected_revision` or `take_over_sender` is refused
 (`-32602`, `unsupported_param`) rather than read as a condition it would
 not keep.
@@ -6193,7 +6239,7 @@ long as it fails; ask again.
 | `-32004` | `governed_target` | The agent's input is governed: a governed send needs its Console human present, and a fire has none. A capability refusal, unlike the `-32003` a live send to a governed agent answers, since no human can be present at a fire |
 | `-32004` | `schedule_host_unavailable` | No schedule firing host sends the gateway's schedules, or the schedule store is unavailable. Also a create, update or resume that names an agent of a mob other than the default mob: the gateway sends the console schedules of its default mob's agents only, the schedule would never be sent, and the message says so; nothing is stored or changed |
 | `-32603` | `identity_archived` | From 0.9.15. A create or an update names an archived agent (with `identity` and `remedy: "unarchive_identity"`); nothing changed. A pause, a resume and a delete of its schedules stay |
-| `-32009` | `schedule_revision_conflict` | An update or resume named an `expected_revision` the schedule moved past, or raced another change of the schedule (with `expected_revision` and `actual_revision`); nothing changed |
+| `-32009` | `schedule_revision_conflict` | An update or resume named an `expected_revision` the schedule moved past; or the schedule moved to a new revision between the call's read and its write; or the write lost a race to another writer at every one of the schedule service's four attempts (then `actual_revision` equals `expected_revision` unless the last of those writers made a new revision). With `expected_revision` and `actual_revision`; nothing changed |
 | `-32009` | `sender_takeover_required` | An update or resume by another caller than the schedule's sender without `take_over_sender: true` (with `sender`, who it sends as now); nothing changed |
 | `-32602` | `unsupported_param` | A pause, a delete or a create that names `expected_revision` or `take_over_sender` (with `param`, the one it named); nothing changed |
 | `-32602` | none | A blank `content`, an interval under 60 seconds, an invalid `trigger` (an unknown time zone among them), an `expected_revision` that is not a non-negative integer, a `take_over_sender` that is not a boolean, or a resume of a schedule that is not paused. Pausing a paused schedule answers it as it is |

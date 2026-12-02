@@ -1275,6 +1275,7 @@ export type MobCompactMemberResult = DeepReadonly<Generated.MobCompactMemberResu
 export type WireCompactionRequestOutcome = Generated.WireCompactionRequestOutcome;
 export type RecallInputResult = DeepReadonly<Generated.RecallInputResult>;
 export type WireQueuedInputRecall = DeepReadonly<Generated.WireQueuedInputRecall>;
+export type WireNoActionRecord = DeepReadonly<Generated.WireNoActionRecord>;
 export type WireRunStopReceipt = DeepReadonly<Generated.WireRunStopReceipt>;
 export type WireRunStopContributor = DeepReadonly<Generated.WireRunStopContributor>;
 export type LiveOpenTransport = Generated.LiveOpenTransport;
@@ -1541,6 +1542,7 @@ export type {
   WorkItemExternalRef,
   WorkItemOwner,
   WorkItemRef,
+  WorkItemView,
   WorkOwnerKey,
   WorkOwnerKind,
 } from "./generated/types.js";
@@ -1557,6 +1559,7 @@ export {
   parseWorkGraphItemsResponse,
   parseWorkGraphSnapshot,
   parseWorkItem,
+  parseWorkItemView,
 } from "./generated/types.js";
 
 export interface WorkGraphItemLookupOptions {

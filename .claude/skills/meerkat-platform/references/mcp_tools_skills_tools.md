@@ -28,7 +28,7 @@ Rust-embedder-only APIs. MCP servers and the deferred tool catalog are in
 
 | Family | Tools | Enabled by |
 |---|---|---|
-| Builtins | `task_list`, `task_create`, `task_get`, `task_update`, `datetime`, `apply_patch`, `view_image`, `blob_save_file`, `blob_load_file`, `blob_inspect` (blob tools need a blob store) | CLI `--tools safe` and up; `enable_builtins`; `tools.builtins_enabled` |
+| Builtins | `task_list`, `task_create`, `task_get`, `task_update`, `datetime`, `no_action`, `apply_patch`, `view_image`, `blob_save_file`, `blob_load_file`, `blob_inspect` (blob tools need a blob store) | CLI `--tools safe` and up; `enable_builtins`; `tools.builtins_enabled` |
 | Shell | `shell`, `shell_jobs`, `shell_job_status`, `shell_job_cancel`, `monitor_start` (where the session has a durable job store; a mob profile keeps it off with `deny = ["monitor_start"]`) | CLI `--tools workspace` or `full`; `enable_shell`; `tools.shell_enabled` |
 | Image generation | `generate_image` | Visible when the runtime wires it (default CLI, RPC, REST) |
 | Web search | Provider-native search, or the `web_search` fallback | Native is on where the model supports it, unless `--no-web-search` or a restricting tool policy turns it off; fallback only with `enable_web_search: true` |
@@ -287,6 +287,14 @@ and confinement still applies to a call it opens.
 `workgraph_release`, `workgraph_update`, `workgraph_block`, `workgraph_close`,
 `workgraph_link`, `workgraph_add_evidence`; `workgraph_policy_escalate` and
 `workgraph_attention_reassign` only with a runtime-bound attention authority.
+
+- `finish_by` is an optional item time beside the existing `due_at`. `due_at` is
+  "Available from": before it an item is not ready and takes no claim. `finish_by`
+  is "Finish by", the target time; nothing is held back when it passes. An update
+  keeps it when the field is absent or null, sets it with
+  `{"op":"set","value":<RFC3339>}` and clears it with `{"op":"clear"}`. A keyed
+  create's identity covers it: a changed value is refused without a write.
+  Setting or clearing it makes an older projection stale.
 
 - `workgraph_create` has no parent field. Link a child with
   `workgraph_link {kind: "parent", from_id: <child>, to_id: <parent>}` right

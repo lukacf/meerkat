@@ -346,7 +346,7 @@ What the declaration covers, and what it cannot:
 
 | Tool class | Under `read_only` | Why |
 |------------|-------------------|-----|
-| Built-ins that declare read-only (`datetime`, `task_get`, `task_list`, `peers`, `blob_inspect`, skill browsing/reads, `view_image`, `web_search`, shell job status/list) | Permitted | The owning tool declares `ReadOnly` |
+| Built-ins that declare read-only (`datetime`, `no_action`, `task_get`, `task_list`, `peers`, `blob_inspect`, skill browsing/reads, `view_image`, `web_search`, shell job status/list) | Permitted | The owning tool declares `ReadOnly` |
 | Built-ins that mutate (`apply_patch`, `shell`, `blob_save_file`, `generate_image`, `task_create`/`task_update`, `send_message`, `monitor_start`) | Denied | Declared `Mutating` |
 | `shell` specifically | Denied, always | Nothing classifies a command line, so there is no read-only shell. File reads in-tree go through `shell`, so a read-only member cannot read files unless the host supplies a dispatcher that declares its own read tools |
 | MCP tools | Denied | `readOnlyHint` is a hint from the server being gated, not a proof. Audit the tool and use an explicit allow-list policy instead |
@@ -1839,6 +1839,22 @@ longer counted (read from the 0.9.14 source, not run on that release).
 The event log is append-only. For UI and service loops, prefer event cursors or
 SDK subscriptions over repeated full snapshots.
 
+Embedded Rust can read what a member was sent without reading
+its conversation: which items its comms queue holds, which admitted inputs
+wait for a run and which a run has taken, each with its sender and clocks and
+none with content. `MobHandle::member_inbox(caller, member, ended_tail)`
+reads it for a calling member, whose sight is the host's member tool audience
+(`MobBuilder::with_member_tool_audience`). A host that knows who is looking,
+and that the viewer is no member of the mob (a person in a console, for one),
+states that viewer's sight itself: it implements `MemberInboxSight` and calls
+`MobHandle::member_inbox_seen_by(sight, member, ended_tail)`. In both reads a
+member the sight hides is answered exactly as a member the mob does not hold
+(`MobError::MemberNotFound`), and a viewer who is not shown every member reads
+what is queued, waiting and running now of the senders it is shown, with
+`MemberInboxCompleteness::MayBeIncomplete` on every answer: the queue's
+hand-off history and the ended inputs read `Observed::Hidden`, and nothing in
+the answer says whether anything was left out.
+
 Retiring a member also retires every member it spawned with `fork_off`,
 transitively and deepest first: `mob/retire` over JSON-RPC, `meerkat_mob_retire`
 over MCP, the browser runtime's `mob_retire`, and `MobHandle::retire` in
@@ -2820,7 +2836,7 @@ The observation does not cover due schedules, deliveries held by another
 owner, or mobs that members created. The counts and `is_idle()` do not
 follow a peer message between the actor handing it off and the member
 accepting it as input; `standing()`, below, accounts for an item the mob
-hands to a member it hosts. One read of
+hands to a member it hosts. On main (not in 0.9.19) one read of
 the observation may wait, under a fixed bound: it asks a store about a
 member whose session the runtime does not hold, for two seconds at most in
 one observation.

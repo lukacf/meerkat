@@ -2410,6 +2410,7 @@ mod schema {
             "gpt-5.4-mini",
             "gpt-5.3-codex",
             "gpt-live-1-codex",
+            "gpt-live-1.1",
             "gpt-live-1",
             "gpt-realtime-2",
         ];

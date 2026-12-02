@@ -63,6 +63,7 @@ from .instructions import (
     parse_session_instruction_status,
     parse_session_instruction_write_result,
 )
+from .no_action import parse_no_action_record
 from .reasoning_effort import ReasoningEffortLevel, parse_reasoning_effort_report
 from .generated.rpc_contracts import RpcRequest
 from .generated.types import (
@@ -98,6 +99,7 @@ from .generated.types import (
     WireCompactionRequestOutcome,
     RecallInputResult,
     WireQueuedInputRecall,
+    WireNoActionRecord,
     ToolDispatchAdmissionSource,
     ToolDispatchSettlementFailure,
     ToolDispatchTerminalErrorKind,
@@ -2127,6 +2129,43 @@ class MeerkatClient:
         result = await self._request("session/input_status", params)
         state = result.get("state")
         return state if isinstance(state, dict) else None
+
+    async def no_action_record(
+        self,
+        session_id: str,
+        *,
+        run_id: str | None = None,
+    ) -> WireNoActionRecord | None:
+        """Read the session's record of a run that ended by declaring no action.
+
+        The answer is the record, with the id of its run (``run_id``) beside
+        the declared ``reason``, or ``None``. With ``run_id`` given, the
+        record is answered only if it is that run's; another run's record is
+        never answered in its place. Without it, the answer is the one
+        record the session's stored document holds, and its ``run_id`` says
+        which run that is: compare it with the run you mean. A later run
+        that has stored nothing and that the answering server does not host
+        is not known to the read, so the record can name an earlier run
+        than the session's newest.
+
+        ``None`` means that nothing is on record for the question asked: the
+        run did not declare, or the session holds no record for that run.
+        The answer does not tell the two apart. A session whose first turn
+        has not run answers ``None``; an unknown session is refused as any
+        other read of it.
+
+        ``reason`` is the word the server sent, unchanged. The words this
+        SDK knows are :data:`~meerkat.NO_ACTION_REASONS`; a word outside
+        them is a reason a later server added, not an error. The record
+        shows the session's stored document; it does not say who wrote it.
+        """
+        params: dict[str, Any] = {"session_id": session_id}
+        if run_id is not None:
+            params["run_id"] = run_id
+        result = await self._request("session/no_action_record", params)
+        return parse_no_action_record(
+            result.get("record"), "Invalid session/no_action_record response"
+        )
 
     async def read_session_history(
         self,

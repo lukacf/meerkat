@@ -250,6 +250,15 @@ pub struct ToolDispatchOutcome {
     /// Tool-authored `is_error` results intentionally leave this empty; callers
     /// must not infer canonical timeout/failure classes by parsing result text.
     terminal_cause: Option<ToolDispatchTerminalCause>,
+    /// The agent's declaration that it takes no action, when this dispatch
+    /// was the declaring tool's ([`Self::with_no_action_declaration`]).
+    ///
+    /// It is not a session effect: nothing of the session changes, and no
+    /// stored record of a round's effects can hold it. The owner of the
+    /// call hands it to the turn's machine, or refuses it where the call
+    /// cannot end a turn and answers the call so
+    /// ([`crate::no_action::NoActionRefusal`]).
+    no_action: Option<crate::no_action::KnownNoActionReason>,
 }
 
 /// Optional timeout policy supplied by an external tool-dispatch caller.
@@ -292,7 +301,36 @@ impl ToolDispatchOutcome {
             async_ops,
             session_effects,
             terminal_cause: None,
+            no_action: None,
         }
+    }
+
+    /// The same outcome, carrying the agent's declaration that it takes no
+    /// action. Only the declaring tool's dispatch states one. A dispatcher
+    /// that wraps another hands the outcome on as it received it: one that
+    /// builds a new outcome from the parts drops the declaration, the turn
+    /// then goes on, and the tool's own answer is not replaced.
+    #[must_use]
+    pub fn with_no_action_declaration(
+        mut self,
+        reason: crate::no_action::KnownNoActionReason,
+    ) -> Self {
+        self.no_action = Some(reason);
+        self
+    }
+
+    /// The declaration this dispatch carries, if any.
+    #[must_use]
+    pub fn no_action_declaration(&self) -> Option<crate::no_action::KnownNoActionReason> {
+        self.no_action
+    }
+
+    /// Take the declaration out: the call's owner either hands it to the
+    /// turn's machine or refuses it.
+    pub(crate) fn take_no_action_declaration(
+        &mut self,
+    ) -> Option<crate::no_action::KnownNoActionReason> {
+        self.no_action.take()
     }
 
     /// Create an outcome with no async operations or session effects (synchronous tool).

@@ -62,6 +62,9 @@ fn workgraph_service_or_error(
         .map_err(|err| RpcResponse::from_error(id.clone(), err))
 }
 
+/// `workgraph/get`: the item with its targets beside its released members,
+/// both from one store read, as the list, ready and snapshot methods
+/// answer an item.
 pub async fn handle_get(
     id: Option<RpcId>,
     params: Option<&RawValue>,
@@ -76,7 +79,7 @@ pub async fn handle_get(
         Err(response) => return response,
     };
     match service
-        .get(params.realm_id, params.namespace, params.id)
+        .get_view(params.realm_id, params.namespace, params.id)
         .await
     {
         Ok(item) => RpcResponse::success(id, item),
@@ -307,7 +310,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{handle_events, handle_list, handle_snapshot, work_items_response};
+    use super::{handle_events, handle_get, handle_list, handle_snapshot, work_items_response};
     use crate::protocol::{RpcId, RpcResponse};
     use crate::session_runtime::SessionRuntime;
 
@@ -525,5 +528,78 @@ mod tests {
             walked.sort();
             assert_eq!(walked, created, "{method}");
         }
+    }
+
+    /// `workgraph/get` answers an item as `workgraph/list` answers it: the
+    /// released members with the item's targets beside them. An item with a
+    /// finish-by target is answered with `finish_by`; an item without one
+    /// is answered as its released members and nothing else.
+    #[tokio::test]
+    async fn workgraph_get_answers_an_item_with_its_target() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let runtime = workgraph_runtime(&temp);
+        let service = runtime.workgraph_service().expect("workgraph service");
+        let finish_by = "2030-01-02T03:04:05Z";
+        let create: meerkat::CreateWorkItemWithTargets = serde_json::from_value(json!({
+            "title": "has a target",
+            "finish_by": finish_by,
+        }))
+        .expect("a create with a target");
+        let targeted = service
+            .create_with_targets(create.request, create.targets)
+            .await
+            .expect("create with a target");
+        let plain = service
+            .create(meerkat::CreateWorkItemRequest {
+                title: "has none".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("create");
+
+        // The handler's raw result text for one item.
+        let get = |id: &meerkat::WorkItemId| {
+            let runtime = Arc::clone(&runtime);
+            let params = raw_params(json!({ "id": id }));
+            async move {
+                let response =
+                    handle_get(Some(RpcId::Num(1)), Some(params.as_ref()), runtime).await;
+                response.result.as_ref().expect("result").get().to_string()
+            }
+        };
+
+        let raw = get(&targeted.item.id).await;
+        let answer: Value = serde_json::from_str(&raw).expect("result json");
+        assert_eq!(answer["finish_by"], json!(finish_by), "{raw}");
+        assert_eq!(answer["id"], json!(targeted.item.id), "{raw}");
+        assert_eq!(answer["revision"], json!(targeted.item.revision), "{raw}");
+        let params = raw_params(json!({}));
+        let listed = result_json(
+            &handle_list(
+                Some(RpcId::Num(2)),
+                Some(params.as_ref()),
+                Arc::clone(&runtime),
+            )
+            .await,
+        );
+        let listed = listed["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .find(|item| item["id"] == answer["id"])
+            .expect("the list answers the item");
+        assert_eq!(
+            &answer, listed,
+            "the get and the list answer one object: {raw}"
+        );
+
+        let raw = get(&plain.id).await;
+        let answer: Value = serde_json::from_str(&raw).expect("result json");
+        assert!(answer.get("finish_by").is_none(), "{raw}");
+        assert_eq!(
+            answer,
+            serde_json::to_value(&plain).expect("the released item"),
+            "an item with no target is answered as its released members: {raw}"
+        );
     }
 }

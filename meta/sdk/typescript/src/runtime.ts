@@ -708,10 +708,22 @@ export interface RecallAgentMemoryOptions {
   readonly queryText?: string;
   readonly queryTerms?: readonly string[];
   readonly maxEntries?: number;
+  /**
+   * Read the one record this id names (its active version, or nothing when
+   * it has none); the selection, the query and `maxEntries` are then not
+   * consulted.
+   */
+  readonly recordId?: string;
 }
 
 export interface ForgetAgentMemoryOptions {
   readonly realm?: string;
+  /**
+   * The record to forget, by its record id: its active version is
+   * withdrawn, whichever version's id is given. Pass `null` as the
+   * `memoryId` argument to name the record by this id alone.
+   */
+  readonly recordId?: string;
 }
 
 export interface UpdateAgentMemoryOptions {
@@ -719,6 +731,12 @@ export interface UpdateAgentMemoryOptions {
   readonly body: string;
   readonly tags?: readonly string[];
   readonly realm?: string;
+  /**
+   * The record to edit, by its record id: its active version is edited,
+   * whichever version's id is given. Pass `null` as the `memoryId` argument
+   * to name the record by this id alone.
+   */
+  readonly recordId?: string;
 }
 
 export interface ManifestAgentMemoryOptions {
@@ -5196,18 +5214,29 @@ export class MobHandle {
     if (options.queryText !== undefined) params.query_text = options.queryText;
     if (options.queryTerms !== undefined) params.query_terms = [...options.queryTerms];
     if (options.maxEntries !== undefined) params.max_entries = options.maxEntries;
+    if (options.recordId !== undefined) params.record_id = options.recordId;
     const result = parseAgentMemoryRecallResult(
       await this._runtime._rpc("meta/agent_memory/recall", params),
     );
     return [...result.records];
   }
 
+  /**
+   * Delete a durable memory record. `memoryId` names one version: a version
+   * an update replaced is withdrawn alone and the record stays recalled.
+   * `options.recordId` names the record: its active version is withdrawn.
+   */
   async forgetAgentMemory(
     identity: string,
-    memoryId: string,
+    memoryId: string | null,
     options: ForgetAgentMemoryOptions = {},
   ): Promise<AgentMemoryForgetResult> {
-    const params: Record<string, unknown> = { identity, memory_id: memoryId };
+    if (memoryId === null && options.recordId === undefined) {
+      throw new Error("forgetAgentMemory needs a memoryId or a recordId");
+    }
+    const params: Record<string, unknown> = { identity };
+    if (memoryId !== null) params.memory_id = memoryId;
+    if (options.recordId !== undefined) params.record_id = options.recordId;
     if (options.realm !== undefined) params.realm = options.realm;
     return parseAgentMemoryForgetResult(
       await this._runtime._rpc("meta/agent_memory/forget", params),
@@ -5217,19 +5246,32 @@ export class MobHandle {
   /**
    * Supersede a durable memory record within its lineage: the new
    * title/body/tags become the active record; the prior stays retrievable
-   * with provenance and is no longer recalled.
+   * with provenance and is no longer recalled. With the bundled store the
+   * new record keeps what the call cannot name: the kind and the description
+   * of the one it replaces, the tag that records how an agent learned the
+   * fact, and, while the body is unchanged, the evidence and the
+   * verification claim that back it.
+   *
+   * `memoryId` names the active version to replace. `memory.recordId` names
+   * the record: its active version is edited, whichever version's id is
+   * given. The result's `memoryId` is the new version's id and its
+   * `recordId` the record's, which stays the same across updates.
    */
   async updateAgentMemory(
     identity: string,
-    memoryId: string,
+    memoryId: string | null,
     memory: UpdateAgentMemoryOptions,
   ): Promise<AgentMemoryUpdateResult> {
+    if (memoryId === null && memory.recordId === undefined) {
+      throw new Error("updateAgentMemory needs a memoryId or a recordId");
+    }
     const params: Record<string, unknown> = {
       identity,
-      memory_id: memoryId,
       title: memory.title,
       body: memory.body,
     };
+    if (memoryId !== null) params.memory_id = memoryId;
+    if (memory.recordId !== undefined) params.record_id = memory.recordId;
     if (memory.realm !== undefined) params.realm = memory.realm;
     if (memory.tags !== undefined) params.tags = [...memory.tags];
     return parseAgentMemoryUpdateResult(

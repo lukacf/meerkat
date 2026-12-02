@@ -535,6 +535,81 @@ pub trait WorkGraphStore: Send + Sync {
         Ok(vec![WorkItemTargets::none(); items.len()])
     }
 
+    /// [`Self::get_item`] with the item's targets, from the same read.
+    ///
+    /// This and the three reads below answer what the released read of the
+    /// same name answers and, beside it, the targets of its items: one entry
+    /// per item, in the items' order. A store that keeps targets answers
+    /// both under one lock or in one transaction, so no write lands between
+    /// an item and its targets, and an item is never answered beside the
+    /// targets of another revision.
+    ///
+    /// The defaults run the released read and then
+    /// [`Self::read_item_targets`]. For a store that keeps no targets that is
+    /// the released read itself. A store that keeps them and leaves these
+    /// defaults reads twice: an item written between the two reads is
+    /// answered with the targets it has at the second.
+    async fn get_item_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<Option<(WorkItem, WorkItemTargets)>, WorkGraphError> {
+        let Some(item) = self.get_item(realm_id, namespace, id).await? else {
+            return Ok(None);
+        };
+        let targets = self
+            .read_item_targets(&item_refs(std::slice::from_ref(&item)))
+            .await?
+            .pop()
+            .unwrap_or_default();
+        Ok(Some((item, targets)))
+    }
+
+    /// [`Self::list_items`] with the targets of the items it answers, from
+    /// the same read; see [`Self::get_item_with_targets`].
+    async fn list_items_with_targets(
+        &self,
+        filter: WorkItemFilter,
+    ) -> Result<(Vec<WorkItem>, Vec<WorkItemTargets>), WorkGraphError> {
+        let items = self.list_items(filter).await?;
+        let targets = self.read_item_targets(&item_refs(&items)).await?;
+        Ok((items, targets))
+    }
+
+    /// [`Self::read_namespace_graph`] with the targets of its items, from the
+    /// same read: the observation time, the items, their targets and the
+    /// edges; see [`Self::get_item_with_targets`].
+    async fn read_namespace_graph_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<
+        (
+            DateTime<Utc>,
+            Vec<WorkItem>,
+            Vec<WorkItemTargets>,
+            Vec<WorkEdge>,
+        ),
+        WorkGraphError,
+    > {
+        let (observed_at, items, edges) = self.read_namespace_graph(realm_id, namespace).await?;
+        let targets = self.read_item_targets(&item_refs(&items)).await?;
+        Ok((observed_at, items, targets, edges))
+    }
+
+    /// [`Self::read_namespace_snapshot`] with the targets of its items, from
+    /// the same read; see [`Self::get_item_with_targets`].
+    async fn read_namespace_snapshot_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<(WorkGraphNamespaceRead, Vec<WorkItemTargets>), WorkGraphError> {
+        let read = self.read_namespace_snapshot(realm_id, namespace).await?;
+        let targets = self.read_item_targets(&item_refs(&read.items)).await?;
+        Ok((read, targets))
+    }
+
     /// [`Self::insert_item`] with the targets the new item starts with. The
     /// item, its event and its targets are one write: no read sees the item
     /// without them.
@@ -1590,41 +1665,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
     }
 
     async fn list_items(&self, filter: WorkItemFilter) -> Result<Vec<WorkItem>, WorkGraphError> {
-        let guard = self.inner.read().await;
-        // Most recently updated first, so a limit keeps the newest items.
-        let compare = |left: &WorkItem, right: &WorkItem| {
-            right
-                .updated_at
-                .cmp(&left.updated_at)
-                .then_with(|| right.id.cmp(&left.id))
-        };
-        if let Some(limit) = filter.limit {
-            let mut items = Vec::with_capacity(limit.min(1024));
-            for item in guard
-                .items
-                .values()
-                .filter(|item| item_matches_filter(item, &filter))
-            {
-                let index = items
-                    .binary_search_by(|existing| compare(existing, item))
-                    .unwrap_or_else(|index| index);
-                if index < limit {
-                    items.insert(index, item.clone());
-                    if items.len() > limit {
-                        items.pop();
-                    }
-                }
-            }
-            return Ok(items);
-        }
-        let mut items = guard
-            .items
-            .values()
-            .filter(|item| item_matches_filter(item, &filter))
-            .cloned()
-            .collect::<Vec<_>>();
-        items.sort_by(compare);
-        Ok(items)
+        Ok(self.inner.read().await.list_items(&filter))
     }
 
     async fn read_namespace_graph(
@@ -1632,21 +1673,7 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         realm_id: &str,
         namespace: &WorkNamespace,
     ) -> Result<(DateTime<Utc>, Vec<WorkItem>, Vec<WorkEdge>), WorkGraphError> {
-        let guard = self.inner.read().await;
-        let observed_at = Utc::now();
-        let items = guard
-            .items
-            .values()
-            .filter(|item| item.realm_id == realm_id && &item.namespace == namespace)
-            .cloned()
-            .collect();
-        let edges = guard
-            .edges
-            .iter()
-            .filter(|edge| edge.realm_id == realm_id && &edge.namespace == namespace)
-            .cloned()
-            .collect();
-        Ok((observed_at, items, edges))
+        Ok(self.inner.read().await.namespace_graph(realm_id, namespace))
     }
 
     async fn read_namespace_snapshot(
@@ -1654,42 +1681,70 @@ impl WorkGraphStore for MemoryWorkGraphStore {
         realm_id: &str,
         namespace: &WorkNamespace,
     ) -> Result<WorkGraphNamespaceRead, WorkGraphError> {
+        Ok(self
+            .inner
+            .read()
+            .await
+            .namespace_snapshot(realm_id, namespace))
+    }
+
+    // The four reads with their items' targets: the released read and the
+    // targets under the one read guard.
+
+    async fn get_item_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<Option<(WorkItem, WorkItemTargets)>, WorkGraphError> {
         let guard = self.inner.read().await;
-        let captured_at = Utc::now();
-        let items = guard
-            .items
-            .values()
-            .filter(|item| item.realm_id == realm_id && &item.namespace == namespace)
-            .cloned()
-            .collect();
-        let edges = guard
-            .edges
-            .iter()
-            .filter(|edge| edge.realm_id == realm_id && &edge.namespace == namespace)
-            .cloned()
-            .collect();
-        let attention = guard
-            .attention
-            .values()
-            .filter(|binding| {
-                binding.work_ref.realm_id == realm_id && &binding.work_ref.namespace == namespace
-            })
-            .cloned()
-            .collect();
-        let event_high_water_mark = guard
-            .events
-            .iter()
-            .map(|record| &record.event)
-            .filter(|event| event.realm_id == realm_id && &event.namespace == namespace)
-            .filter_map(|event| event.seq)
-            .max();
-        Ok(WorkGraphNamespaceRead {
-            captured_at,
-            event_high_water_mark,
-            items,
-            edges,
-            attention,
-        })
+        let key = item_key(realm_id, namespace, id);
+        Ok(guard.items.get(&key).map(|item| {
+            (
+                item.clone(),
+                guard.item_targets.get(&key).cloned().unwrap_or_default(),
+            )
+        }))
+    }
+
+    async fn list_items_with_targets(
+        &self,
+        filter: WorkItemFilter,
+    ) -> Result<(Vec<WorkItem>, Vec<WorkItemTargets>), WorkGraphError> {
+        let guard = self.inner.read().await;
+        let items = guard.list_items(&filter);
+        let targets = guard.targets_of(&items);
+        Ok((items, targets))
+    }
+
+    async fn read_namespace_graph_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<
+        (
+            DateTime<Utc>,
+            Vec<WorkItem>,
+            Vec<WorkItemTargets>,
+            Vec<WorkEdge>,
+        ),
+        WorkGraphError,
+    > {
+        let guard = self.inner.read().await;
+        let (observed_at, items, edges) = guard.namespace_graph(realm_id, namespace);
+        let targets = guard.targets_of(&items);
+        Ok((observed_at, items, targets, edges))
+    }
+
+    async fn read_namespace_snapshot_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<(WorkGraphNamespaceRead, Vec<WorkItemTargets>), WorkGraphError> {
+        let guard = self.inner.read().await;
+        let read = guard.namespace_snapshot(realm_id, namespace);
+        let targets = guard.targets_of(&read.items);
+        Ok((read, targets))
     }
 
     async fn insert_execution_binding(
@@ -2541,6 +2596,125 @@ impl MemoryWorkGraphState {
             self.item_targets.insert(key, targets);
         }
     }
+
+    /// The targets of each item, in the order given: what the same guard
+    /// that read the items holds for them.
+    fn targets_of(&self, items: &[WorkItem]) -> Vec<WorkItemTargets> {
+        items
+            .iter()
+            .map(|item| {
+                self.item_targets
+                    .get(&item_key(&item.realm_id, &item.namespace, &item.id))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// The items `filter` selects, most recently updated first, cut at its
+    /// limit.
+    fn list_items(&self, filter: &WorkItemFilter) -> Vec<WorkItem> {
+        // Most recently updated first, so a limit keeps the newest items.
+        let compare = |left: &WorkItem, right: &WorkItem| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.id.cmp(&left.id))
+        };
+        if let Some(limit) = filter.limit {
+            let mut items = Vec::with_capacity(limit.min(1024));
+            for item in self
+                .items
+                .values()
+                .filter(|item| item_matches_filter(item, filter))
+            {
+                let index = items
+                    .binary_search_by(|existing| compare(existing, item))
+                    .unwrap_or_else(|index| index);
+                if index < limit {
+                    items.insert(index, item.clone());
+                    if items.len() > limit {
+                        items.pop();
+                    }
+                }
+            }
+            return items;
+        }
+        let mut items = self
+            .items
+            .values()
+            .filter(|item| item_matches_filter(item, filter))
+            .cloned()
+            .collect::<Vec<_>>();
+        items.sort_by(compare);
+        items
+    }
+
+    /// One namespace's items and edges, with the time they were observed.
+    fn namespace_graph(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> (DateTime<Utc>, Vec<WorkItem>, Vec<WorkEdge>) {
+        let observed_at = Utc::now();
+        let items = self
+            .items
+            .values()
+            .filter(|item| item.realm_id == realm_id && &item.namespace == namespace)
+            .cloned()
+            .collect();
+        let edges = self
+            .edges
+            .iter()
+            .filter(|edge| edge.realm_id == realm_id && &edge.namespace == namespace)
+            .cloned()
+            .collect();
+        (observed_at, items, edges)
+    }
+
+    /// One namespace's items, edges, attention bindings and event high-water
+    /// mark, with the time they were observed.
+    fn namespace_snapshot(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> WorkGraphNamespaceRead {
+        let captured_at = Utc::now();
+        let items = self
+            .items
+            .values()
+            .filter(|item| item.realm_id == realm_id && &item.namespace == namespace)
+            .cloned()
+            .collect();
+        let edges = self
+            .edges
+            .iter()
+            .filter(|edge| edge.realm_id == realm_id && &edge.namespace == namespace)
+            .cloned()
+            .collect();
+        let attention = self
+            .attention
+            .values()
+            .filter(|binding| {
+                binding.work_ref.realm_id == realm_id && &binding.work_ref.namespace == namespace
+            })
+            .cloned()
+            .collect();
+        let event_high_water_mark = self
+            .events
+            .iter()
+            .map(|record| &record.event)
+            .filter(|event| event.realm_id == realm_id && &event.namespace == namespace)
+            .filter_map(|event| event.seq)
+            .max();
+        WorkGraphNamespaceRead {
+            captured_at,
+            event_high_water_mark,
+            items,
+            edges,
+            attention,
+        }
+    }
 }
 
 fn item_key(
@@ -2549,6 +2723,18 @@ fn item_key(
     id: &WorkItemId,
 ) -> (String, WorkNamespace, WorkItemId) {
     (realm_id.to_string(), namespace.clone(), id.clone())
+}
+
+/// The reference of each item, in the order given.
+fn item_refs(items: &[WorkItem]) -> Vec<WorkItemRef> {
+    items
+        .iter()
+        .map(|item| WorkItemRef {
+            realm_id: item.realm_id.clone(),
+            namespace: item.namespace.clone(),
+            item_id: item.id.clone(),
+        })
+        .collect()
 }
 
 fn attention_key(
@@ -3944,6 +4130,91 @@ impl WorkGraphStore for SqliteWorkGraphStore {
                 edges,
                 attention,
             })
+        })
+    }
+
+    // The four reads with their items' targets. An item's row holds its
+    // targets, so each answers both from the rows of its one observation.
+
+    async fn get_item_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        id: &WorkItemId,
+    ) -> Result<Option<(WorkItem, WorkItemTargets)>, WorkGraphError> {
+        self.with_observation(|conn| select_item_with_targets(conn, realm_id, namespace, id))
+    }
+
+    async fn list_items_with_targets(
+        &self,
+        filter: WorkItemFilter,
+    ) -> Result<(Vec<WorkItem>, Vec<WorkItemTargets>), WorkGraphError> {
+        self.with_observation(|conn| list_sqlite_items_with_targets(conn, &filter))
+    }
+
+    async fn read_namespace_graph_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<
+        (
+            DateTime<Utc>,
+            Vec<WorkItem>,
+            Vec<WorkItemTargets>,
+            Vec<WorkEdge>,
+        ),
+        WorkGraphError,
+    > {
+        self.with_observation(|conn| {
+            let observed_at = Utc::now();
+            let (items, targets) =
+                list_sqlite_items_with_targets(conn, &namespace_items_filter(realm_id, namespace))?;
+            let edges = list_sqlite_edges(conn, realm_id, namespace, None)?;
+            Ok((observed_at, items, targets, edges))
+        })
+    }
+
+    async fn read_namespace_snapshot_with_targets(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+    ) -> Result<(WorkGraphNamespaceRead, Vec<WorkItemTargets>), WorkGraphError> {
+        self.with_observation(|conn| {
+            let captured_at = Utc::now();
+            let (items, targets) =
+                list_sqlite_items_with_targets(conn, &namespace_items_filter(realm_id, namespace))?;
+            let edges = list_sqlite_edges(conn, realm_id, namespace, None)?;
+            let attention = list_sqlite_attention(
+                conn,
+                &AttentionListRequest {
+                    realm_id: Some(realm_id.to_string()),
+                    namespace: Some(namespace.clone()),
+                    target: None,
+                    status: None,
+                },
+                None,
+                None,
+            )?;
+            let event_high_water_mark = latest_sqlite_event_seq(
+                conn,
+                &WorkGraphEventFilter {
+                    realm_id: Some(realm_id.to_string()),
+                    namespace: Some(namespace.clone()),
+                    all_namespaces: false,
+                    after_seq: None,
+                    limit: Some(1),
+                },
+            )?;
+            Ok((
+                WorkGraphNamespaceRead {
+                    captured_at,
+                    event_high_water_mark,
+                    items,
+                    edges,
+                    attention,
+                },
+                targets,
+            ))
         })
     }
 
@@ -6041,6 +6312,79 @@ fn list_sqlite_items(
     conn: &Connection,
     filter: &WorkItemFilter,
 ) -> Result<Vec<WorkItem>, WorkGraphError> {
+    list_sqlite_item_rows(
+        conn,
+        filter,
+        |row| row_json::<WorkItem>(row, 0),
+        |item| item,
+    )
+}
+
+/// [`list_sqlite_items`] with each item's targets, read from the same rows:
+/// the items and, one per item in the same order, their targets.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_sqlite_items_with_targets(
+    conn: &Connection,
+    filter: &WorkItemFilter,
+) -> Result<(Vec<WorkItem>, Vec<WorkItemTargets>), WorkGraphError> {
+    Ok(
+        list_sqlite_item_rows(conn, filter, row_item_with_targets, |row| &row.0)?
+            .into_iter()
+            .unzip(),
+    )
+}
+
+/// Every item of one namespace, terminal ones included: the selection of a
+/// namespace observation.
+#[cfg(not(target_arch = "wasm32"))]
+fn namespace_items_filter(realm_id: &str, namespace: &WorkNamespace) -> WorkItemFilter {
+    WorkItemFilter {
+        realm_id: Some(realm_id.to_string()),
+        namespace: Some(namespace.clone()),
+        include_terminal: true,
+        ..WorkItemFilter::default()
+    }
+}
+
+/// An item row's two halves, decoded from the one stored text: the released
+/// item, as its own reader decodes it, and the targets beside it.
+#[cfg(not(target_arch = "wasm32"))]
+fn row_item_with_targets(row: &rusqlite::Row<'_>) -> rusqlite::Result<(WorkItem, WorkItemTargets)> {
+    let json = row.get::<_, String>(0)?;
+    let decode_error = |err: serde_json::Error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
+    };
+    let item = serde_json::from_str(&json).map_err(decode_error)?;
+    let targets = serde_json::from_str(&json).map_err(decode_error)?;
+    Ok((item, targets))
+}
+
+/// [`select_item`] with the item's targets, read from the same row.
+#[cfg(not(target_arch = "wasm32"))]
+fn select_item_with_targets(
+    conn: &Connection,
+    realm_id: &str,
+    namespace: &WorkNamespace,
+    id: &WorkItemId,
+) -> Result<Option<(WorkItem, WorkItemTargets)>, WorkGraphError> {
+    conn.query_row(
+        "SELECT item_json FROM workgraph_items WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3",
+        params![realm_id, namespace.as_str(), id.as_str()],
+        row_item_with_targets,
+    )
+    .optional()
+    .map_err(|err| WorkGraphError::Store(err.to_string()))
+}
+
+/// The rows of the items `filter` selects, most recently updated first, cut
+/// at its limit. `read` decodes a row and `item` names the item it holds.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_sqlite_item_rows<R>(
+    conn: &Connection,
+    filter: &WorkItemFilter,
+    read: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<R>,
+    item: impl Fn(&R) -> &WorkItem,
+) -> Result<Vec<R>, WorkGraphError> {
     // Scope pushdown over the realm/namespace index, so a read decodes only
     // the rows of its own scope. The Rust-side filter remains the final
     // authority over every returned row.
@@ -6072,15 +6416,13 @@ fn list_sqlite_items(
         .prepare(&sql)
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            row_json::<WorkItem>(row, 0)
-        })
+        .query_map(rusqlite::params_from_iter(params.iter()), read)
         .map_err(|err| WorkGraphError::Store(err.to_string()))?;
     let mut items = Vec::new();
     for row in rows {
-        let item = row.map_err(|err| WorkGraphError::Store(err.to_string()))?;
-        if item_matches_filter(&item, filter) {
-            items.push(item);
+        let row = row.map_err(|err| WorkGraphError::Store(err.to_string()))?;
+        if item_matches_filter(item(&row), filter) {
+            items.push(row);
             if filter.limit.is_some_and(|limit| items.len() >= limit) {
                 break;
             }

@@ -474,18 +474,14 @@ pub(crate) fn refuse_reserved_runnable_name(name: &HostRunnableName) -> Result<(
 pub(crate) struct AttachedConsoleSchedules {
     pub(crate) service: ScheduleService,
     pub(crate) firing: ScheduleFiringHostBinding,
-    /// Test hook: while set, the next console schedule create, update or pause waits
-    /// here after its reads and before it writes.
+    /// Test hook: while set, the next console schedule create, update, pause or
+    /// resume waits here after its reads and before it writes.
     #[cfg(test)]
     pub(crate) write_hold: Arc<std::sync::Mutex<Option<ScheduleWriteHold>>>,
-    /// Test hook: while set, a console schedule resume waits here after it
-    /// recorded its sender and before Core resumes the schedule.
-    #[cfg(test)]
-    pub(crate) resume_hold: Arc<std::sync::Mutex<Option<ScheduleWriteHold>>>,
 }
 
-/// Test hook: holds a console schedule create, update or pause between its reads and
-/// its write until the test releases it.
+/// Test hook: holds a console schedule create, update, pause or resume between
+/// its reads and its write until the test releases it.
 #[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct ScheduleWriteHold {
@@ -520,7 +516,7 @@ impl ScheduleWriteHold {
 
 #[cfg(test)]
 impl AttachedConsoleSchedules {
-    /// Hold the next create, update or pause with `hold`.
+    /// Hold the next create, update, pause or resume with `hold`.
     pub(crate) fn hold_writes(&self, hold: ScheduleWriteHold) {
         *self
             .write_hold
@@ -528,23 +524,10 @@ impl AttachedConsoleSchedules {
             .unwrap_or_else(PoisonError::into_inner) = Some(hold);
     }
 
-    /// Hold the next resume with `hold`, between its write and the resume.
-    pub(crate) fn hold_resumes(&self, hold: ScheduleWriteHold) {
-        *self
-            .resume_hold
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(hold);
-    }
-
-    /// Wait at the hold, when one is set: the first create, update or pause to reach
-    /// it takes it, so a change made meanwhile passes.
+    /// Wait at the hold, when one is set: the first create, update, pause or
+    /// resume to reach it takes it, so a change made meanwhile passes.
     pub(crate) async fn wait_at_write_hold(&self) {
         Self::wait_at(&self.write_hold).await;
-    }
-
-    /// Wait at the resume hold, when one is set; the first resume takes it.
-    pub(crate) async fn wait_at_resume_hold(&self) {
-        Self::wait_at(&self.resume_hold).await;
     }
 
     async fn wait_at(slot: &std::sync::Mutex<Option<ScheduleWriteHold>>) {
@@ -576,8 +559,6 @@ impl ConsoleSchedules {
             firing,
             #[cfg(test)]
             write_hold: Arc::default(),
-            #[cfg(test)]
-            resume_hold: Arc::default(),
         });
     }
 

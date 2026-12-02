@@ -3132,6 +3132,33 @@ pub(super) mod stop_idle_wait_probe {
     }
 }
 
+/// Test-only fault: the rollback of the next failed unwire of one member's
+/// external edge is refused, so the test reaches an unwire that answers a
+/// failure after its edge was gone. Keyed by member identity, which each
+/// test keeps unique; a fault applies to the next such rollback only.
+#[cfg(test)]
+pub(super) mod unwire_rollback_test_fault {
+    use std::collections::BTreeSet;
+    use std::sync::{Mutex, PoisonError};
+
+    static REFUSED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+    /// Refuse the rollback of the next failed unwire of `local`'s edge.
+    pub(crate) fn refuse_next_for(local: &str) {
+        REFUSED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(local.to_string());
+    }
+
+    pub(super) fn take(local: &str) -> bool {
+        REFUSED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(local)
+    }
+}
+
 /// Test-only hold of one member's retirement at one stage: the stage is
 /// dispatched (the member effect lane owns its ticket, with its fence and
 /// park sets) but its effect waits until the test releases it. Keyed by
@@ -10307,6 +10334,19 @@ pub(super) struct MobActor {
     pub(super) dsl_authority: mob_dsl::MobMachineAuthority,
     pub(super) dsl_topology_epoch: Arc<std::sync::atomic::AtomicU64>,
     pub(super) dsl_authority_owner_token: Arc<dyn std::any::Any + Send + Sync>,
+    /// The wake contact a host recorded for an external peer of a member
+    /// ([`super::handle::MobHandle::record_external_peer_wake_contact`]), by
+    /// the edge's key, with the peer the edge named when it was recorded. A
+    /// cache the host supplies, not a fact of the mob and no machine state:
+    /// the host holds the link and gives the contact again whenever it may
+    /// have been lost. It is set on the member's comms runtime when it is
+    /// recorded and whenever that peer's trust row is installed again. It
+    /// ends with the edge, judged by the machine: after every attempt to
+    /// end an external edge, each record whose edge the machine no longer
+    /// holds is ended (`end_wake_contacts_of_ended_edges`). It does not
+    /// outlive this process: a mob that starts again holds none.
+    pub(super) external_peer_wake_contacts:
+        BTreeMap<mob_dsl::ExternalPeerKey, (meerkat_core::comms::PeerId, TrustedPeerDescriptor)>,
     /// Read-only MobMachine state projection for handle-side status/list
     /// surfaces. The actor is the sole writer; handles can borrow the latest
     /// state without enqueueing behind long shell cleanup work.
@@ -25582,6 +25622,9 @@ impl MobActor {
                 ));
             return;
         };
+        // The resume's topology worker installed the members' trust rows:
+        // the wake contacts the mob holds for their external peers follow.
+        self.set_recorded_wake_contacts_after_resume().await;
         self.begin_resume_post_topology_members(pending, result)
             .await;
     }
@@ -32900,6 +32943,14 @@ impl MobActor {
                     let result = self
                         .apply_external_peer_reciprocal_trust(key, target_comms, peer)
                         .await;
+                    let _ = reply_tx.send(result);
+                }
+                MobCommand::RecordExternalPeerWakeContact {
+                    key,
+                    contact,
+                    reply_tx,
+                } => {
+                    let result = self.record_external_peer_wake_contact(key, contact).await;
                     let _ = reply_tx.send(result);
                 }
                 MobCommand::ProjectMachineSignal { signal } => {
@@ -52568,6 +52619,182 @@ impl MobActor {
         Ok(())
     }
 
+    /// Record the wake contact a host gives for the external peer of `key`,
+    /// or clear it with `None`. The edge must be the machine's: a contact
+    /// is kept only for a peer the member is wired to. It is set on the
+    /// member's comms runtime now when the member is built, and again
+    /// whenever that peer's trust row is installed
+    /// ([`Self::prepare_external_peer_wire`]). The contact is given no trust
+    /// row: the member's router sends it one ask and nothing else.
+    async fn record_external_peer_wake_contact(
+        &mut self,
+        key: mob_dsl::ExternalPeerKey,
+        contact: Option<TrustedPeerDescriptor>,
+    ) -> Result<(), MobError> {
+        let local = AgentIdentity::from(key.local.0.as_str());
+        if super::member_runtime_is_host_owned(self.dsl_authority.state(), &local) {
+            return Err(MobError::WiringError(format!(
+                "placed member '{local}' is never dormant on this mob's host and takes no wake contact"
+            )));
+        }
+        let Some(edge) = self
+            .dsl_authority
+            .state()
+            .external_peer_edges_by_key
+            .get(&key)
+            .cloned()
+        else {
+            return Err(MobError::WiringError(format!(
+                "member '{local}' is not wired to an external peer named '{}'",
+                key.name.0
+            )));
+        };
+        if let Some(contact) = &contact {
+            TrustedPeerDescriptor::validate_pubkey_for_peer_id(contact.peer_id, &contact.pubkey)
+                .map_err(|error| {
+                    MobError::WiringError(format!("wake contact descriptor is invalid: {error}"))
+                })?;
+        }
+        let peer_id = Self::trusted_peer_descriptor_from_machine_endpoint(&edge.endpoint)?.peer_id;
+        // The member's runtime first: a set it refuses leaves no record.
+        // A member that is not built holds no comms runtime: its next build
+        // installs the peer's trust row, and the contact with it.
+        let member_ref = self
+            .roster
+            .read()
+            .await
+            .get(&local)
+            .map(|entry| entry.member_ref.clone());
+        if let Some(member_ref) = member_ref
+            && let Some(comms) = self.provisioner_comms(&member_ref).await
+        {
+            comms
+                .set_peer_wake_contact(peer_id, contact.clone())
+                .map_err(MobError::CommsError)?;
+        }
+        match contact {
+            Some(contact) => {
+                self.external_peer_wake_contacts
+                    .insert(key, (peer_id, contact));
+            }
+            None => {
+                self.external_peer_wake_contacts.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    /// A wake contact ends with its edge, and the machine says which edges
+    /// stand: every recorded contact of `local` whose edge MobMachine no
+    /// longer holds is ended here, in this one place. The mob's record is
+    /// dropped and the contact is cleared on the member's comms runtime (a
+    /// member that is not built holds no runtime to clear, and a runtime
+    /// that is gone holds no contact).
+    ///
+    /// Called after every attempt to end an external edge of `local`,
+    /// whatever the attempt answered: an explicit unwire, a retiring
+    /// member's edges (the disposal step and the retire command's staged
+    /// path), and the rollback of a wire. An attempt that left the edge
+    /// leaves its contact; an attempt that failed after the edge was gone
+    /// ends it all the same. Called also before a wire of `local` reads the
+    /// machine for a new edge, so a contact whose edge ended some other way
+    /// (MobMachine drops a member's edges with the member) is never taken
+    /// by a later edge of the same key.
+    ///
+    /// One member only: a retirement takes an edge out of the machine
+    /// before it knows whether the edge stays out, and puts it back when
+    /// the member's trust removal fails. Another member's command in that
+    /// window must end no contact of that edge, and does not, because it
+    /// asks about its own member alone. A wire of the retiring member
+    /// itself does not run in that window: it waits for the retirement
+    /// (the row
+    /// `the_retiring_members_own_wire_leaves_the_wake_contact_of_an_edge_its_retirement_holds`).
+    /// An unwire of that very peer, were it taken in the window, would end
+    /// the contact: the host that unwires the peer is the one that gave
+    /// it. The row
+    /// `every_end_of_an_external_edge_has_the_wake_contact_sweep` names
+    /// the functions that end an edge and the ones that call this.
+    pub(super) async fn end_wake_contacts_of_ended_edges(&mut self, local: &AgentIdentity) {
+        let ended: Vec<(mob_dsl::ExternalPeerKey, meerkat_core::comms::PeerId)> = {
+            let edges = &self.dsl_authority.state().external_peer_edges_by_key;
+            self.external_peer_wake_contacts
+                .iter()
+                .filter(|(key, _)| {
+                    key.local.0.as_str() == local.as_str() && !edges.contains_key(*key)
+                })
+                .map(|(key, (peer_id, _))| (key.clone(), *peer_id))
+                .collect()
+        };
+        if ended.is_empty() {
+            return;
+        }
+        let member_ref = self
+            .roster
+            .read()
+            .await
+            .get(local)
+            .map(|entry| entry.member_ref.clone());
+        let comms = match member_ref {
+            Some(member_ref) => self.provisioner_comms(&member_ref).await,
+            None => None,
+        };
+        for (key, peer_id) in ended {
+            self.external_peer_wake_contacts.remove(&key);
+            if let Some(comms) = comms.as_ref()
+                && let Err(error) = comms.set_peer_wake_contact(peer_id, None)
+            {
+                tracing::debug!(
+                    error = %error,
+                    "an ended edge's wake contact was not cleared on its member's comms runtime"
+                );
+            }
+        }
+    }
+
+    /// The mob's resume installed its members' trust rows again, and built
+    /// again a member whose session was gone: every recorded wake contact
+    /// whose edge the machine holds is set on its member's comms runtime,
+    /// as a wire of that member sets it. The resume's topology worker
+    /// installs an external peer's trust row and knows no contact; this is
+    /// where the contact follows the row.
+    async fn set_recorded_wake_contacts_after_resume(&mut self) {
+        let recorded: Vec<(
+            AgentIdentity,
+            meerkat_core::comms::PeerId,
+            TrustedPeerDescriptor,
+        )> = {
+            let edges = &self.dsl_authority.state().external_peer_edges_by_key;
+            self.external_peer_wake_contacts
+                .iter()
+                .filter(|(key, _)| edges.contains_key(*key))
+                .map(|(key, (peer_id, contact))| {
+                    (
+                        AgentIdentity::from(key.local.0.as_str()),
+                        *peer_id,
+                        contact.clone(),
+                    )
+                })
+                .collect()
+        };
+        for (local, peer_id, contact) in recorded {
+            let member_ref = self
+                .roster
+                .read()
+                .await
+                .get(&local)
+                .map(|entry| entry.member_ref.clone());
+            if let Some(member_ref) = member_ref
+                && let Some(comms) = self.provisioner_comms(&member_ref).await
+                && let Err(error) = comms.set_peer_wake_contact(peer_id, Some(contact))
+            {
+                tracing::debug!(
+                    error = %error,
+                    "a recorded wake contact was not set on its member's comms runtime after the resume"
+                );
+            }
+        }
+    }
+
     /// Ask MobMachine for the removal of the reciprocal trust row that
     /// [`Self::apply_external_peer_reciprocal_trust`] added for `key`'s
     /// member on the external peer's runtime, and realize it there. Called
@@ -53145,6 +53372,12 @@ impl MobActor {
             )
         };
 
+        // Before this wire can add an edge: a wake contact recorded for an
+        // edge of this member the machine no longer holds ends here,
+        // whatever ended that edge, so an edge this wire adds under the same
+        // key takes none.
+        self.end_wake_contacts_of_ended_edges(&local_identity).await;
+
         // MobMachine's verdict says what the local member's runtime is owed:
         // a member that is not materialized is owed no trust row now (its
         // wake installs the row from the machine edge), so the edge and its
@@ -53168,6 +53401,17 @@ impl MobActor {
                 "wire requires comms runtime for '{local}' (external peer wire)"
             ))
         })?;
+
+        // A wake contact the host recorded for this peer is set again on
+        // the runtime that takes the peer's trust row.
+        if let Some((_, contact)) = self.external_peer_wake_contacts.get(&key)
+            && let Err(error) = comms.set_peer_wake_contact(spec.peer_id, Some(contact.clone()))
+        {
+            tracing::debug!(
+                error = %error,
+                "an external peer's wake contact was not set on its member's comms runtime"
+            );
+        }
 
         let authority = self.apply_wire_external_peer_idempotent(&key, &edge)?;
         let removal_key = Self::trusted_peer_removal_key(&spec);
@@ -53207,21 +53451,26 @@ impl MobActor {
         edge: &mob_dsl::ExternalPeerEdge,
         dsl_added: bool,
     ) {
-        if dsl_added
-            && let Err(error) = self.apply_dsl_input(
-                mob_dsl::MobMachineInput::UnwireExternalPeer {
-                    key: key.clone(),
-                    edge: edge.clone(),
-                },
-                "external_wire_rollback",
-            )
-        {
+        if !dsl_added {
+            return;
+        }
+        // The edge this wire added ends here, and a wake contact a host
+        // gave for it meanwhile ends with it, once the edge is gone.
+        if let Err(error) = self.apply_dsl_input(
+            mob_dsl::MobMachineInput::UnwireExternalPeer {
+                key: key.clone(),
+                edge: edge.clone(),
+            },
+            "external_wire_rollback",
+        ) {
             tracing::warn!(
                 mob_id = %self.definition.id,
                 %error,
                 "external wire rollback: failed to revert DSL wire"
             );
         }
+        let local = AgentIdentity::from(key.local.0.as_str());
+        self.end_wake_contacts_of_ended_edges(&local).await;
     }
 
     /// D-external-peer (#31): unwire a local member from an external trusted peer.
@@ -53233,6 +53482,46 @@ impl MobActor {
     /// Idempotent: unwiring an already-absent external peer is a no-op
     /// success.
     async fn handle_unwire_external(
+        &mut self,
+        local: AgentIdentity,
+        peer_name: meerkat_core::comms::PeerName,
+        stale_cleanup_spec: Option<TrustedPeerDescriptor>,
+    ) -> Result<(), MobError> {
+        // A wake contact a host gave for this peer ends with the edge, and
+        // the machine says whether the edge ended: after the attempt,
+        // whatever it answered. An unwire that fails and leaves the edge
+        // leaves the contact with it.
+        let member = local.clone();
+        let unwired =
+            Box::pin(self.unwire_external_edge(local, peer_name, stale_cleanup_spec)).await;
+        self.end_wake_contacts_of_ended_edges(&member).await;
+        unwired
+    }
+
+    /// The rollback of an unwire whose trust removal failed: the machine
+    /// takes the edge back, so the caller reads a failed unwire that changed
+    /// nothing. When the machine refuses, the edge stays gone.
+    fn put_back_external_edge_after_failed_unwire(
+        &mut self,
+        key: &mob_dsl::ExternalPeerKey,
+        edge: &mob_dsl::ExternalPeerEdge,
+    ) -> Result<(), MobError> {
+        #[cfg(test)]
+        if unwire_rollback_test_fault::take(key.local.0.as_str()) {
+            return Err(MobError::Internal(
+                "the unwire's rollback is refused by a test fault".to_string(),
+            ));
+        }
+        self.apply_dsl_input(
+            mob_dsl::MobMachineInput::WireExternalPeer {
+                key: key.clone(),
+                edge: edge.clone(),
+            },
+            "external_unwire_trust_remove_rollback",
+        )
+    }
+
+    async fn unwire_external_edge(
         &mut self,
         local: AgentIdentity,
         peer_name: meerkat_core::comms::PeerName,
@@ -53380,13 +53669,8 @@ impl MobActor {
             .await
         {
             if dsl_removed
-                && let Err(rollback_err) = self.apply_dsl_input(
-                    mob_dsl::MobMachineInput::WireExternalPeer {
-                        key: key.clone(),
-                        edge: edge.clone(),
-                    },
-                    "external_unwire_trust_remove_rollback",
-                )
+                && let Err(rollback_err) =
+                    self.put_back_external_edge_after_failed_unwire(&key, &edge)
             {
                 tracing::warn!(
                     mob_id = %self.definition.id,
@@ -55739,8 +56023,15 @@ impl MobActor {
                 if ctx.preserve_machine_topology {
                     Ok(None)
                 } else {
-                    boxed_arm_future(|| self.cleanup_retiring_external_peer_edges(&ctx.entry))
-                        .await?;
+                    let cleaned =
+                        boxed_arm_future(|| self.cleanup_retiring_external_peer_edges(&ctx.entry))
+                            .await;
+                    // The retiring member's edges ended, or some of them:
+                    // the wake contacts of its edges the machine no longer
+                    // holds end with them, whatever the cleanup answered.
+                    self.end_wake_contacts_of_ended_edges(&ctx.entry.agent_identity)
+                        .await;
+                    cleaned?;
                     self.cleanup_retired_member_machine_wiring(ctx)?;
                     Ok(None)
                 }

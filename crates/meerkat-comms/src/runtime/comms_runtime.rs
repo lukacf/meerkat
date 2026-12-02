@@ -779,6 +779,17 @@ impl CoreCommsRuntime for CommsRuntime {
         Ok(())
     }
 
+    fn set_peer_wake_contact(
+        &self,
+        peer: meerkat_core::comms::PeerId,
+        contact: Option<meerkat_core::comms::TrustedPeerDescriptor>,
+    ) -> Result<(), meerkat_core::comms::SendError> {
+        // Host-set routing data on the router; the dyn trait surface is how
+        // a mob that holds `Arc<dyn CoreCommsRuntime>` reaches it per member.
+        self.router().set_peer_wake_contact(peer, contact);
+        Ok(())
+    }
+
     fn inbox_notify(&self) -> Arc<tokio::sync::Notify> {
         self.inbox_notify.clone()
     }

@@ -2213,6 +2213,15 @@ pub struct MobMemberPeerEndpoint {
     pub descriptor: TrustedPeerDescriptor,
     /// Who owns the endpoint.
     pub owner: MobMemberEndpointOwner,
+    /// The mob's wake contact: the mob's own identity, which is served
+    /// whether or not the member is built. A peer in another process that
+    /// holds this member's endpoint records the contact beside it
+    /// (`meerkat_comms::Router::set_peer_wake_contact`); a send of that peer
+    /// which finds nothing listening at the member's address then asks the
+    /// contact to make the member ready. The mob wakes the member only for a
+    /// peer one of the member's external peer edges names. `None` when the
+    /// mob's identity has no address another process can dial.
+    pub wake_contact: Option<TrustedPeerDescriptor>,
 }
 
 /// Identity-native owner reference for external-member observation and hooks.
@@ -7010,6 +7019,47 @@ impl MobHandle {
             key,
             target_comms,
             peer,
+            reply_tx,
+        })
+        .await?
+    }
+
+    /// Record the wake contact of the external peer `external_peer_name` of
+    /// the member `local`, or clear it with `None`.
+    ///
+    /// The peer is a member of a mob in another process, and the contact is
+    /// what that mob gives beside the member's endpoint
+    /// ([`MobMemberPeerEndpoint::wake_contact`]). A send of `local` to that
+    /// peer that finds nothing listening at the peer's address then asks
+    /// the contact once to make the peer ready. The contact gets no trust
+    /// row: a message it signs gains no admission at `local`.
+    ///
+    /// This is a cache the host supplies, not a fact of the mob. The host
+    /// holds the link and the contact that came with it, and gives the
+    /// contact again whenever it may have been lost. The mob keeps it in
+    /// its process for an edge it holds (the member must be wired to that
+    /// peer), sets it on the member's comms runtime now when the member is
+    /// built and whenever the peer's trust row is installed again, and ends
+    /// it with the edge, once the edge has ended. The mob judges that by
+    /// the edges it holds, not by a call's answer: an unwire that fails and
+    /// leaves the edge leaves the contact with it, one that fails after
+    /// the edge was gone ends the contact, and a later edge of the same
+    /// member name and peer name takes no earlier contact. A mob that starts
+    /// again holds none: until the host gives it again, nothing is asked. A
+    /// set the member's runtime refuses leaves no record.
+    pub async fn record_external_peer_wake_contact(
+        &self,
+        local: &AgentIdentity,
+        external_peer_name: &str,
+        contact: Option<TrustedPeerDescriptor>,
+    ) -> Result<(), MobError> {
+        let key = mob_dsl::ExternalPeerKey::new(
+            mob_dsl::AgentIdentity::from_domain(local),
+            mob_dsl::PeerName::from(external_peer_name),
+        );
+        self.send_actor_command(|reply_tx| MobCommand::RecordExternalPeerWakeContact {
+            key,
+            contact,
             reply_tx,
         })
         .await?
@@ -14135,10 +14185,12 @@ impl MobHandle {
             Some(MobMemberEndpointStatus::Local(descriptor)) => Some(MobMemberPeerEndpoint {
                 descriptor,
                 owner: MobMemberEndpointOwner::Local,
+                wake_contact: self.peer_wake_contact().await,
             }),
             Some(MobMemberEndpointStatus::Host(descriptor)) => Some(MobMemberPeerEndpoint {
                 descriptor,
                 owner: MobMemberEndpointOwner::Host,
+                wake_contact: self.peer_wake_contact().await,
             }),
             Some(
                 MobMemberEndpointStatus::LocalUnavailable { .. }
@@ -23162,6 +23214,73 @@ impl MobHandle {
         identity: &AgentIdentity,
     ) -> Result<(), MobError> {
         self.wake_member(identity, mob_dsl::MemberWakeCause::HostDelivery)
+            .await
+    }
+
+    /// The mob's wake contact (see [`MobMemberPeerEndpoint::wake_contact`]):
+    /// the descriptor of the mob's supervisor runtime, whose inbox is served
+    /// for as long as the mob runs, at the address another process dials.
+    /// `None` when that runtime has no socket address.
+    async fn peer_wake_contact(&self) -> Option<TrustedPeerDescriptor> {
+        self.supervisor_bridge.routable_descriptor().await
+    }
+
+    /// The mob's verdict on a peer wake ask: a sender in another process,
+    /// whose verified signing key has the id `signer`, asks the mob to make
+    /// the member whose endpoint has the id `recipient` ready for an
+    /// envelope.
+    ///
+    /// The member is found by its endpoint's peer id; MobMachine then
+    /// decides whether one of that member's external peer edges names the
+    /// signer (`ResolvePeerWakeAdmission`). Answers the member of an ask the
+    /// mob admits. An ask for a peer id no member holds, from a signer no
+    /// edge names, or to a mob that is not running answers `None`; nothing
+    /// is changed either way.
+    pub(crate) async fn resolve_peer_wake_admission(
+        &self,
+        recipient: &meerkat_core::comms::PeerId,
+        signer: &meerkat_core::comms::PeerId,
+    ) -> Option<AgentIdentity> {
+        let recipient = mob_dsl::PeerId(recipient.as_str());
+        let signer = mob_dsl::PeerId(signer.as_str());
+        let member = self
+            .machine_state_watch_rx
+            .borrow()
+            .member_peer_ids
+            .iter()
+            .find_map(|(identity, peer_id)| (*peer_id == recipient).then(|| identity.clone()))?;
+        let effects = self
+            .apply_machine_input_effects(mob_dsl::MobMachineInput::ResolvePeerWakeAdmission {
+                agent_identity: member.clone(),
+                signer_peer_id: signer.clone(),
+            })
+            .await
+            .ok()?;
+        effects
+            .into_iter()
+            .any(|effect| {
+                matches!(
+                    effect,
+                    mob_dsl::MobMachineEffect::PeerWakeAdmissionResolved {
+                        agent_identity,
+                        signer_peer_id,
+                        linked: true,
+                    } if agent_identity == member && signer_peer_id == signer
+                )
+            })
+            .then(|| AgentIdentity::from(member.0.as_str()))
+    }
+
+    /// Wake `identity` for a peer wake ask the mob admitted
+    /// ([`Self::resolve_peer_wake_admission`]): `WakeMember` with cause
+    /// PeerDelivery, as a peer send in this process applies it. Its own
+    /// verdict stands: a member that is live already stays as it is, and a
+    /// wake in flight is joined.
+    pub(crate) async fn wake_member_for_peer_delivery(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<(), MobError> {
+        self.wake_member(identity, mob_dsl::MemberWakeCause::PeerDelivery)
             .await
     }
 

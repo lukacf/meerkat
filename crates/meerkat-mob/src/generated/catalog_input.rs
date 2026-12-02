@@ -264,6 +264,7 @@ pub enum MobMachineCatalogInput {
     RecordMemberDispatchAdmissionLineage,
     RecordMemberInstructionLineage,
     AuthorizeExternalPeerReciprocalTrustRemoval,
+    ResolvePeerWakeAdmission,
 }
 
 impl MobMachineCatalogInput {
@@ -528,6 +529,7 @@ impl MobMachineCatalogInput {
         Self::RecordMemberDispatchAdmissionLineage,
         Self::RecordMemberInstructionLineage,
         Self::AuthorizeExternalPeerReciprocalTrustRemoval,
+        Self::ResolvePeerWakeAdmission,
     ];
 
     #[must_use]
@@ -795,6 +797,7 @@ impl MobMachineCatalogInput {
             Self::RecordMemberDispatchAdmissionLineage => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::RecordMemberDispatchAdmissionLineage,
             Self::RecordMemberInstructionLineage => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::RecordMemberInstructionLineage,
             Self::AuthorizeExternalPeerReciprocalTrustRemoval => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::AuthorizeExternalPeerReciprocalTrustRemoval,
+            Self::ResolvePeerWakeAdmission => meerkat_machine_schema::catalog::dsl::mob_machine::MobMachineInputVariant::ResolvePeerWakeAdmission,
         }
     }
 
@@ -1089,6 +1092,7 @@ impl MobMachineCatalogInput {
             Self::AuthorizeExternalPeerReciprocalTrustRemoval => {
                 "AuthorizeExternalPeerReciprocalTrustRemoval"
             }
+            Self::ResolvePeerWakeAdmission => "ResolvePeerWakeAdmission",
         }
     }
 }

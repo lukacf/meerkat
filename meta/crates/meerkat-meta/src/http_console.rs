@@ -24374,6 +24374,9 @@ async fn handle_console_wire_local(
         crate::unified_runtime::cross_mob::SameProcessPeers::Unresolved
     };
     let local_alias = crate::member_comms_id::runtime_alias_str(local_id).into_owned();
+    // The gateway's record of a link ends with an unwire through this door
+    // as it does through the RPC door: the shared body removes it.
+    let links = runtime.cross_gateway_links().clone();
     let edge = move |handle: meerkat_mob::runtime::MobHandle,
                      member: meerkat_mob::AgentIdentity,
                      member_alias: String| async move {
@@ -24387,7 +24390,8 @@ async fn handle_console_wire_local(
             )
             .await
         } else {
-            crate::unified_runtime::cross_mob::unwire_local_edge(&handle, member, spec).await
+            crate::unified_runtime::cross_mob::unwire_local_edge(&handle, member, spec, &links)
+                .await
         };
         // The mob's own refusal reads as it always did here.
         result.map_err(|err| match err {

@@ -18283,8 +18283,10 @@ impl CliRunSessions {
             .cloned()
     }
 
-    /// The sessions registered now.
-    #[cfg(test)]
+    /// The sessions registered now. Read by the one row that runs the run
+    /// command with the mob tools on, which is compiled only with the mob
+    /// feature.
+    #[cfg(all(test, feature = "mob"))]
     fn session_ids(&self) -> Vec<SessionId> {
         self.serving
             .lock()

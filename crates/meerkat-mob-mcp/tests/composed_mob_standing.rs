@@ -2408,13 +2408,29 @@ impl Scene {
     }
 
     /// The named members read the same bytes, asked several times: the
-    /// scene around them is one this read does not look at.
+    /// scene around them is one this read does not look at. A read that
+    /// could not be made (exactly [`NOT_READ`]: a lock of the named session
+    /// was held at each of its asks) says nothing of the member and is
+    /// asked again, [`NOT_READ_ASKS`] times at most; every other answer
+    /// must be the wanted bytes at once.
     async fn members_still_stand(&self, mob: &MobId, members: &[&str], wanted: &str, when: &str) {
-        for _ in 0..5 {
+        let mut not_read = 0;
+        let mut read = 0;
+        while read < 5 {
             let answered = self.members_standing(mob, members).await;
+            if answered == NOT_READ {
+                not_read += 1;
+                assert!(
+                    not_read <= NOT_READ_ASKS,
+                    "{when}: the named members could not be read {not_read} times"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
             assert_eq!(answered, wanted, "{when}");
+            read += 1;
         }
-        eprintln!("ROW {when}: {members:?} {wanted}");
+        eprintln!("ROW {when}: {members:?} {wanted} (reads that could not be made: {not_read})");
     }
 }
 
@@ -2422,6 +2438,12 @@ impl Scene {
 const ONE_IDLE: &str = r#"{"standing":"idle","members_read":1}"#;
 /// One named member read, with work of its own.
 const ONE_BUSY: &str = r#"{"standing":"busy","members_read":1}"#;
+/// A read of named members that could not be made: no member read, the one
+/// cause. It is no word about the members.
+const NOT_READ: &str =
+    r#"{"standing":"unknown","causes":["member_work_unvalidated"],"members_read":0}"#;
+/// How many times in all one strict read asks again after [`NOT_READ`].
+const NOT_READ_ASKS: usize = 100;
 
 /// THE NAMED MEMBERS' STANDING MOVES ONLY WITH A NAMED MEMBER'S OWN WORK.
 /// A host that shows a caller only the planner asks for the planner alone.

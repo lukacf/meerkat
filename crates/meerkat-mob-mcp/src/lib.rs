@@ -32,6 +32,7 @@ mod identity_entry_doors_tests;
 pub mod lineage;
 #[cfg(all(feature = "openai-live", not(target_arch = "wasm32")))]
 pub mod live_delegation;
+pub mod member_inbox_wire;
 mod public_definition;
 mod public_mcp;
 pub mod run_accounting;
@@ -15266,6 +15267,32 @@ impl MobMcpState {
         handle.member_status(identity).await
     }
 
+    /// Read what member `identity` of mob `mob_id` was sent, as a call made
+    /// by no member of the mob is shown it: the read is made with no caller
+    /// member, and the mob's member tool audience is asked as for any such
+    /// call. This door decides nothing about sight. A mob without an
+    /// audience answers a complete read; with one, the answer says that it
+    /// may be incomplete unless the audience says this call is shown every
+    /// member.
+    ///
+    /// A member the audience hides from such a call and a member the mob
+    /// does not hold both answer [`MobError::MemberNotFound`], and nothing
+    /// is read for either. `ended_tail` is how many of the most recently
+    /// ended inputs to read; the read never gives more than the runtime's
+    /// maximum. The read sends nothing, admits nothing and wakes nobody.
+    pub async fn mob_member_inbox(
+        &self,
+        mob_id: &MobId,
+        identity: &AgentIdentity,
+        ended_tail: usize,
+    ) -> Result<meerkat_mob::MemberInboxRead, MobError> {
+        let handle = self.handle_for(mob_id).await?;
+        // The same admission as the member status read, before anything is
+        // read of the member.
+        handle.admit_control_scope(ControlScope::List).await?;
+        handle.member_inbox(None, identity, ended_tail).await
+    }
+
     pub async fn realtime_validate_session_target(
         &self,
         session_id: &SessionId,
@@ -20006,6 +20033,10 @@ mod tests {
     // stand when it is due.
     #[cfg(not(target_arch = "wasm32"))]
     mod scheduled_member_delivery_rows;
+
+    // The member inbox read at this surface's door.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod member_inbox_wire_rows;
 
     /// Debug-stack budget for the console observation path.
     ///

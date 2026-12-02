@@ -4529,9 +4529,17 @@ class MobHandle:
         query_text: str | None = None,
         query_terms: list[str] | None = None,
         max_entries: int | None = None,
+        record_id: str | None = None,
     ) -> list[AgentMemoryRecord]:
-        """Recall durable memory records for an identity-scoped agent."""
+        """Recall durable memory records for an identity-scoped agent.
+
+        With ``record_id``, read the one record that id names (its active
+        version, or nothing when it has none); the selection, the query and
+        ``max_entries`` are then not consulted.
+        """
         params: dict[str, Any] = {"identity": identity}
+        if record_id is not None:
+            params["record_id"] = record_id
         if realm is not None:
             params["realm"] = realm
         if selection is not None:
@@ -4548,12 +4556,26 @@ class MobHandle:
     async def forget_agent_memory(
         self,
         identity: str,
-        memory_id: str,
+        memory_id: str | None,
         *,
         realm: str | None = None,
+        record_id: str | None = None,
     ) -> AgentMemoryForgetResult:
-        """Delete a durable memory record for an identity-scoped agent."""
-        params: dict[str, Any] = {"identity": identity, "memory_id": memory_id}
+        """Delete a durable memory record for an identity-scoped agent.
+
+        ``memory_id`` names one version: a version an update replaced is
+        withdrawn alone and the record stays recalled. ``record_id`` names
+        the record: its active version is withdrawn, whichever version's id
+        is given. Name the record by one of them; pass ``None`` as
+        ``memory_id`` to name it by ``record_id`` alone.
+        """
+        if memory_id is None and record_id is None:
+            raise ValueError("forget_agent_memory needs a memory_id or a record_id")
+        params: dict[str, Any] = {"identity": identity}
+        if memory_id is not None:
+            params["memory_id"] = memory_id
+        if record_id is not None:
+            params["record_id"] = record_id
         if realm is not None:
             params["realm"] = realm
         raw = await self._runtime._rpc("meta/agent_memory/forget", params)
@@ -4562,24 +4584,41 @@ class MobHandle:
     async def update_agent_memory(
         self,
         identity: str,
-        memory_id: str,
+        memory_id: str | None,
         *,
         title: str,
         body: str,
         tags: list[str] | None = None,
         realm: str | None = None,
+        record_id: str | None = None,
     ) -> AgentMemoryUpdateResult:
         """Supersede a durable memory record within its lineage.
 
         The new title/body/tags become the active record; the prior record
-        stays retrievable with provenance and is no longer recalled.
+        stays retrievable with provenance and is no longer recalled. With
+        the bundled store the new record keeps what the call cannot name: the
+        kind and the description of the one it replaces, the tag that records
+        how an agent learned the fact, and, while the body is unchanged, the
+        evidence and the verification claim that back it.
+
+        ``memory_id`` names the active version to replace. ``record_id``
+        names the record: its active version is edited, whichever version's
+        id is given. Name the record by one of them; pass ``None`` as
+        ``memory_id`` to name it by ``record_id`` alone. The result's
+        ``memory_id`` is the new version's id and its ``record_id`` the
+        record's, which stays the same across updates.
         """
+        if memory_id is None and record_id is None:
+            raise ValueError("update_agent_memory needs a memory_id or a record_id")
         params: dict[str, Any] = {
             "identity": identity,
-            "memory_id": memory_id,
             "title": title,
             "body": body,
         }
+        if memory_id is not None:
+            params["memory_id"] = memory_id
+        if record_id is not None:
+            params["record_id"] = record_id
         if realm is not None:
             params["realm"] = realm
         if tags is not None:

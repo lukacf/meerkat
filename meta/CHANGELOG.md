@@ -30,11 +30,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   "Available from" / "From". The work item card now also shows its "From"
   day and the day of its "updated" time in the viewer's own time zone; it
   showed the UTC date. Finish-by changes no readiness, claim, ordering,
-  attention-authority, wake, or close rule.
+  attention-authority, wake, or close rule. `meta/workgraph/get`, like the
+  list, ready, snapshot and goal status methods, answers an item and its
+  target from one store read, and the move of a goal into its mob's realm at
+  start carries the target of the item as it was read.
 
 - Rust: `identity_creation::OwnedMobs` gains the provided method `read_ending_with_archive_of`, which the seam now asks. It answers an `OwnedMobsRead`: `ending_with_archive`, the session's mobs that end with its archive and are not quarantined; `quarantined`, the ones whose store is quarantined, each an `OwnedMobQuarantined { mob, class }`; and `not_known`, the mobs the launch knows whose owner it could not read, each an `OwnedMobNotKnown { mob, cause }` (`OwnedMobNotKnownCause`: `Quarantined { class }`, `ForeignSchema`, `ReadFailed`). As provided it calls `ending_with_archive_of` and answers no mob as quarantined or unread, so an existing implementation compiles and behaves as before.
 
 - `StdioDecisionConnection::notice_openings(owner)` (Rust): the task by which a stdio connection tells its host of open decisions without a list. A stdio gateway runs it in two steps: `DecisionOpeningsAtStart::read(owner)` before it reports that it is ready, and `StdioDecisionConnection::notice_openings_from(start)` once the connection serves. The gateway so lists its decision store before it is ready and not right after: a second process on the state directory that writes its first decision as soon as the gateway is ready meets no list of the gateway's. A connection that serves still reads the store of its own accord: once for each decision right before its notice (a decision that is no longer open by then is not noticed), and a list when its subscription fell behind the runtime's openings. Those reads record nothing, with one exception: a decision the connection is told its own runtime opened is read with the read that records an expiry it observes, as before. A decision it comes to by the list after a lag is read without recording, whoever opened it. An unsolicited notice of a decision another process opens after the gateway's reading is not supported; the list after a lag may happen to notice one.
+- **`meta/agent_memory/*` answer and take `record_id`.** With the bundled SQLite store an update writes a new version of a record, and `memory_id` names one version. The record's id, the id the agent's `memory` tool and its memory index name the record by, is now a member of its own over stdio, the Console and both SDKs. `memory_id` keeps its meaning in every request and answer: a request as it was sent before is answered as before.
+  - Answers: `remember`, `recall`, `manifest`, `update` and `forget` carry an optional `record_id` beside the version they name. A provider that keeps no record ids answers none, neither does a `forget` that withdrew nothing, and an answer is given without it when the store cannot name the record at that moment.
+  - Requests: `update`, `forget` and `recall` take an optional `record_id`. An update by `record_id` edits the record's active version, whichever version's id the request holds, and answers the new version as `memory_id` and the replaced one as `supersedes`; a forget by `record_id` forgets the record and answers the version it withdrew; a recall by `record_id` reads that one record. A provider that keeps no record ids refuses such a request as unsupported (`-32601`).
+  - A request that names both ids must name one record with them and is then served as its `memory_id` alone is. One that names two records is refused invalid params (`-32602`) with the new `data.kind` `memory_target_mismatch`, and changes nothing.
+  - Every id is read in the memory of the identity the request names. A `record_id` of another identity's record is answered as an id no record has, and so are two ids of such a record in one request, and its `memory_id` in a `forget`.
+  - Unchanged for a request by `memory_id`: an update answers a new `memory_id` and the named `supersedes`; an update that names a version a later one replaced is refused invalid params (not active); a forget of such a version withdraws that version only and the record stays recalled.
+  - SDKs: the Python and TypeScript models read `record_id` (`recordId`); `update_agent_memory`, `forget_agent_memory` and `recall_agent_memory` (`updateAgentMemory`, `forgetAgentMemory`, `recallAgentMemory`) take it, with `None` (`null`) as the `memory_id` argument to name the record by it alone.
 
 ### Changed
 
@@ -42,6 +52,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Meta Python SDK: `DispatchInput.connector` accepts `idempotency_key` beside `correlation_id`, so a keyed connector input can be built with the helper. The helper builds what it is given; a dispatch that carries one of the two keys without the other is refused by the gateway, as before.
 - A retired member's journal row names its unended background jobs under a gateway too. Core's member lifecycle read now names, on a retirement, the background shell jobs of the retired session that had not ended when the retirement recorded its row (see Core's changelog). The stdio gateway's wrapping builder forwards the read Core added for that; without the forward the retirements of a gateway's members would record those jobs as not known (never as "none was left"). What does not end a session's jobs is unchanged, and it is five kinds: a successor seated on the kept session, a placed member released by its member host (that host's own archive ends them), a peer-only member, a session service that is not the persistent one, and the release of a long-term agent (`meta/retire` with an identity): a release is no retirement, nothing is archived, the identity keeps its session and its background jobs keep running. No Meta method, type or SDK changes.
 - Mob announcements, delivery handling: an item whose input was abandoned with the reason `resumed_run_failed` is held under `redeliver` and under `hold`, also when the run's failure receipt is present. The runtime stores that reason for an input bound by a run that resumed from its committed rounds after a restart, when the resumed run then fails in one of these ways (its dispatch refused before the session's turn started, an ordinary apply failure the executor answered, a request refused with nothing applied, or a turn the runtime could not prepare); the input's receipt is the failed run's own (`abandoned_with_error`, with the run's failure), and the public status of the input reads `abandoned` and carries neither the reason nor the failure. `handling.cause` is the receipt's completion type and does not name the reason; should the input have no receipt, it is `resumed_run_failed`. The reason does not say that the turn did not run: the run had committed at least one round with the input before it failed. Under `report` the item is recorded and counted only. A cancelled resumed run does not get this reason, nor does one whose failure the session service answers with a stop or whose failure requires the runtime's teardown (the last two read from the source, not run); what the runtime does here is stated from its own tests and source and has not been run end to end through a gateway. An input abandoned for a reason this Meta does not know, or ended with an outcome type it does not know, reads `unknown` whatever its receipt says of how the turn ended (completed or failed), and without a receipt: nothing of it is redelivered or held, and it never counts as handled. While its receipt waits on a callback, it reads `pending`. A receipt that says the outcome is unknown holds the item, whatever reason or outcome type stands beside it.
+- **The agent's `memory` tool: the id of a record is now stable across edits, and an id from before an edit still names it; an `update` changes only the fields it names; a `recall` answers the whole record.** Over the bundled SQLite store:
+  - `update` is a field-level edit. It takes `memory_id` and any of `title`, `body`, `description`, `tags`, `kind` and `epistemic`; a field it names replaces that field, every other field stays. Before, `update` required `title` and `body` and wrote a whole new record, so a description, tags or kind it did not repeat were lost. The store reads the record's active revision and writes the new one in one write transaction, and a `forget` reads and withdraws it in one.
+  - The id the tool answers and takes names the record, not one revision of it: it is the id of the record's first revision and stays the same however often the record is edited. Before, every `update` answered a new id and the old one named a superseded revision; an id an agent had written into a work item, a schedule or a handover went stale at the first edit: an `update` on it was refused, and a `forget` of it answered that the memory was forgotten while the record's current revision stayed active. Now any revision's id names its record: `update`, `forget` and `recall` resolve it to the active revision. That holds on a store an earlier version wrote, too: where a forget of such a stale id withdrew that revision alone, the record is still recalled, and that id, like every id the record has had, reads it, edits it and forgets it. The record a listing shows under an id and the record that id resolves to are found by one rule, the stored `supersedes` edges, whatever state the revisions on the way are in. Nothing is migrated and no schema changes: the id is read from those edges, and revisions are never deleted.
+  - `recall` answers each record whole: `memory_id`, `kind`, `title`, `description`, `body`, `tags`, `trust`, `updated_at_ms`, and `verification_evidence` where the record carries a claim. Before, it answered id, title, body, tags and the time. `recall` with a `memory_id` reads that one record.
+  - The memory index in the agent's context names each record by the same id.
+  - Trust: an `update` that keeps the body never raises the record's trust. The new revision holds the lower of the edited revision's trust and the tier an agent's own write gets (`agent_observed`), so a body that was stored `untrusted` stays `untrusted` when only its tags, title, description or kind are edited. An `update` that writes a new body is the agent's own statement and is stored `agent_observed`, as every update was before. A body counts as kept when the update names none, or names the stored one but for the white space around it. An edit that is held for review is held at the trust it would have been written with, and the review that releases it keeps that trust (a released update holds the lower of the held update's trust and `agent_observed`). A steward can retier a record in an agent's memory to `untrusted`; that is how one comes to stand there.
+  - Unchanged: the write law. An edit by a session that has read untrusted content is stored as a held revision; the record keeps its content, and its id, until a review releases the edit. An edit that names a new body carries no evidence and only the verification claim it makes itself; one that keeps the body keeps both. A tag that records how a fact was learned (`epistemic:...`) stays when an edit names other tags.
+  - Rust: `AgentMemoryProvider` gains `recall_whole`, `read_whole`, `edit_authored`, `forget_record_authored`, `record_ids` and `supports_whole_records`, each with a default (unsupported, or for `record_ids` the ids as given), so an existing provider compiles and behaves as before: the tool keeps the earlier `update`, `recall` and `forget` for a provider that does not support whole records. New types `memory::records::MemoryRecordEdit` and `WholeMemoryRecord`, and the constant `EPISTEMIC_TAG_PREFIX`.
 - The decision verbs (`meta/decisions/list`, `get`, `rendering`, `present`,
   `decide` and `withdraw` on the stdio gateway, and the Console's
   `meta/decisions/list`, `get`, `rendering` and `withdraw`): the message of
@@ -106,6 +124,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Docs: the RPC reference says which methods need the identity runtime and what a caller gets without it (`docs/api/rpc.mdx`, "Methods that need an identity runtime"). A gateway composes an identity runtime for its launch mob when its host supplies a roster provider. On a launch without one, 29 methods answer a request with `-32601`, the message `identity-first runtime not configured` and no `data`: the sends to an agent and their waits (`meta/send`, `meta/interact`, `meta/dispatch`, `meta/wait_for_turn` and the rest), the methods of an agent's life (`meta/status_identity`, `meta/reset`, `meta/delete_identity` and the rest), the operator instructions (`meta/instruction_status` among them) and the operator transcript verbs; the reference lists all of them. A notification gets no answer, and `meta/capabilities` lists none of the 29 for such a mob, so a client reads its `methods` to tell them from a method the gateway does not have, which answers the same code. A check that comes before a method's own step still answers first (a candidate launch's refusal of a change, an invalid `timeout_ms` of `meta/wait_for_turn`). The reference also states the other answers of a mob without an identity runtime: the five agent memory methods answer `-32601` with the message `agent memory is not configured`; the scoped tool grant methods and the methods that create, change and list a mob's long-term agents (`meta/identity/create`, `meta/identity/list` and the rest of that family) answer `-32601` `Method not found` and are not listed by `meta/capabilities`; and `meta/reload_member` and `meta/member_health`, which `meta/capabilities` lists on every launch, answer `-32000` with a message that says the method requires identity-first runtime authority. The methods answer as they did before: no behaviour, error code or SDK changes.
 
+- Console schedules: a `meta/schedule/resume` that another caller revised
+  under is now refused. When another caller changed what the schedule
+  sends, or when, after the resume had read the schedule, the resume could
+  still go through: where that change fell after the resume had recorded
+  its sender, the schedule was resumed and the answer showed it as the
+  other caller had left it, with that caller's message, a schedule the
+  resume's caller had not seen. A resume now records its sender and resumes
+  the schedule in one write at the revision it read, so it answers such a
+  change as an update does: `-32009` `schedule_revision_conflict`, with
+  `expected_revision` and `actual_revision`, and nothing is written. The
+  schedule stays paused, with the sender, the message and the revision the
+  other caller left. Read the schedule again and resume it from that
+  revision: that resume goes through. A change that made no new revision
+  meanwhile (a rename, for one) does not refuse the resume and shows in its
+  answer, as before. `docs/api/rpc.mdx` no longer says that a change made
+  between the resume's write and the resume shows in the answer.
+
 ### Fixed
 
 - **Console voice: the startup summary reaches a Copilot-backed member, and a failed summary no longer silences delegated answers.** Two defects made a voice call on a standing member whose model runs through a GitHub Copilot account accept delegated work and never speak its result.
@@ -134,6 +169,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that start can run under it.
 
 - **A message from another mob no longer brings an image to a member whose model takes none.** `meta/cross_mob/send` and a peer gateway's `inject` request delivered to a member that is no durable identity without judging the content, so an image reached a model that cannot take one; a direct send to the same member (`meta/send_message`, the Console) refused it. Both doors now make the direct send's check: `meta/cross_mob/send` refuses with `-32602` and the direct send's words, and the control listener answers `inject` with the error code `mob_error` and the same words. `meta/cross_mob/send` judges the sender first: a request it refuses for its sending member is answered that refusal, and nothing about the remote member. A self-hosted model is judged with the host config the member's mob is built with. A text turn is delivered as before, and `CrossMobError` is unchanged: a Rust caller of `UnifiedRuntime::send_cross_mob` that reaches such a member checks the content itself, as for the direct member send.
+- `meta/agent_memory/update` keeps what the request cannot name. With the bundled SQLite store it wrote the kind `fact` and an empty description whatever the record held, dropped the tag that records how an agent learned the fact (`epistemic:...`), and dropped the evidence and the verification claim. It now carries, from the version it replaces: the kind and the description; the `epistemic:` tags, beside the tags the request names; and, while the body is unchanged, the evidence and the verification claim (a request that names another body carries neither). A caller that reads the record back sees the kept tag among its `tags`. The `epistemic:` tags do not count against the limit of 32 tags in any write of a record (`remember` and `update` over RPC, and the agent's `memory` tool), so a request that names 32 tags is taken as before. They have a bound of their own: a record holds at most 64 `epistemic:` tags, and a write that would pass it is refused. An update cannot remove such a tag, so a record that holds 64 of them refuses an update that names a further one.
 
 - An archive or a removal of an agent that owns a mob the host has not loaded is refused `owns_mobs`, as it is while the mob is loaded. A launch over a state directory loads its mobs on demand: a mob that is idle is unloaded, and after a restart a mob is not loaded until something addresses it. The check counted loaded mobs only, so the archive of an agent whose mob was not loaded went through, and the mob was removed with its store at its next load. The check now reads the owner of every mob the launch knows, a mob that is not loaded from its store, and loads none for it.
 
@@ -411,8 +447,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   declared store. Which requests of a gateway can arrive in that window
   was not measured.
 
-- Console schedules: a `meta/schedule/update`, or the first write of a
-  `meta/schedule/resume`, that another writer overtakes between the
+- Console schedules: a `meta/schedule/update` or a
+  `meta/schedule/resume` that another writer overtakes between the
   schedule service's read and its commit now answers `-32009`
   `schedule_revision_conflict` and changes nothing. The store refuses such
   a write, and the door answered that refusal with its internal error
@@ -424,18 +460,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sees), `actual_revision` equals `expected_revision`: the schedule's record
   still changed after the call read it, and reading it again is still the
   remedy. When that second read fails,
-  its error is the answer. A `meta/schedule/pause`, a
-  `meta/schedule/delete` and the second write of a resume (the one that
-  resumes the schedule once the sender is recorded) take no revision. The
+  its error is the answer. A `meta/schedule/pause` and a
+  `meta/schedule/delete` take no revision. The
   schedule service now applies each of them again, up to three more times,
   to the schedule the other writer left (the root changelog has that
   change), so one lost race no longer shows at the door: the operation is
   answered, and the other writer's change is kept. When another writer
   overtakes every one of the four attempts, they still answer the internal
-  error (`-32000`), and the overtaken write is not written. A resume that
-  ends so has already made its first write, the one that records its
-  caller as the sender (read from the door; no row shows it): the schedule
-  is still paused. Shown through the door on the in-memory store and on
+  error (`-32000`), and the overtaken write is not written. Shown through the door on the in-memory store and on
   the SQLite store, with a second schedule service committing between the
   door's read and its write; not run with two gateway processes on one
   store.
@@ -462,8 +494,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   answer of the method; and the gateway's request line on stdin, which has
   no size limit. See `docs/api/rpc.mdx`.
 
-- Console schedules: a `meta/schedule/update`, or the first write of a
-  `meta/schedule/resume`, that loses one race to a writer that made no new
+- Console schedules: a `meta/schedule/update` or a
+  `meta/schedule/resume` that loses one race to a writer that made no new
   revision (a rename, for one, or the schedule host's own planning) now
   succeeds, where the entry above on an overtaken `meta/schedule/update`
   answers `-32009` with `actual_revision`
@@ -482,6 +514,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and the door passes that on (`-32000`), since reading the schedule again
   does not cure it. The door's code is not changed, only its comments;
   "Changes made meanwhile" in `docs/api/rpc.mdx` says what it now answers.
+
+- Console schedules: a `meta/schedule/resume` that is refused has
+  written nothing. A resume made two writes: it recorded its caller as the
+  sender at the revision it read, and then resumed the schedule. When the
+  second write failed the first one stood: a caller who took a paused
+  schedule over (`take_over_sender: true`) and whose resume another writer
+  overtook at every attempt read `-32000`, while the schedule, still
+  paused, already named that caller as its sender. A resume is now one
+  write (Core's new `ScheduleService::update_and_resume`; the root
+  changelog has it): the schedule holds the new sender and is active, or it
+  is as it was. A resume another writer overtakes at every one of the
+  schedule service's four attempts now answers `-32009`
+  `schedule_revision_conflict`, as an update so overtaken does, and no
+  longer the internal error; one that loses a race to a writer that made
+  no new revision is applied again to the schedule that writer left, and
+  answers it. One case stays as for every other schedule write: the
+  schedule service checks a write after the store committed it, and a
+  failure of that check answers the internal error for a schedule that
+  was written. Shown through the door on the in-memory store and on the
+  SQLite store, with a second schedule service committing between the
+  door's read and its write; not run with two gateway processes on one
+  store.
 
 ### Security
 

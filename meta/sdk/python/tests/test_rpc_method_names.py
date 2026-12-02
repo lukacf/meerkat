@@ -214,6 +214,68 @@ async def test_agent_memory_rpc_names_and_params():
 
 
 @pytest.mark.asyncio
+async def test_agent_memory_record_id_is_sent_when_named_and_read_when_answered():
+    """`record_id` names a record across updates: sent only when given, read when answered."""
+    handle, calls = make_mock_mob_handle({
+        "meta/agent_memory/update": {
+            "memory_id": "mem-3",
+            "supersedes": "mem-2",
+            "record_id": "mem-1",
+        },
+        "meta/agent_memory/forget": {
+            "memory_id": "mem-3",
+            "deleted": True,
+            "record_id": "mem-1",
+        },
+        "meta/agent_memory/recall": {
+            "records": [{
+                "memory_id": "mem-3",
+                "title": "Release checklist",
+                "body": "Checklist moved to 15:30.",
+                "tags": [],
+                "created_at_ms": 1,
+                "updated_at_ms": 2,
+                "record_id": "mem-1",
+            }],
+        },
+    })
+
+    updated = await handle.update_agent_memory(
+        "identity:desk",
+        None,
+        record_id="mem-1",
+        title="Release checklist",
+        body="Checklist moved to 15:30.",
+    )
+    recalled = await handle.recall_agent_memory("identity:desk", record_id="mem-1")
+    forgotten = await handle.forget_agent_memory("identity:desk", None, record_id="mem-1")
+
+    assert calls == [
+        (
+            "meta/agent_memory/update",
+            {
+                "identity": "identity:desk",
+                "record_id": "mem-1",
+                "title": "Release checklist",
+                "body": "Checklist moved to 15:30.",
+            },
+        ),
+        ("meta/agent_memory/recall", {"identity": "identity:desk", "record_id": "mem-1"}),
+        ("meta/agent_memory/forget", {"identity": "identity:desk", "record_id": "mem-1"}),
+    ]
+    assert (updated.memory_id, updated.supersedes, updated.record_id) == ("mem-3", "mem-2", "mem-1")
+    assert (recalled[0].memory_id, recalled[0].record_id) == ("mem-3", "mem-1")
+    assert (forgotten.memory_id, forgotten.deleted, forgotten.record_id) == ("mem-3", True, "mem-1")
+
+    # A call that names neither id is refused before anything is sent.
+    with pytest.raises(ValueError):
+        await handle.forget_agent_memory("identity:desk", None)
+    with pytest.raises(ValueError):
+        await handle.update_agent_memory("identity:desk", None, title="T", body="B")
+    assert len(calls) == 3
+
+
+@pytest.mark.asyncio
 async def test_agent_memory_update_and_manifest_rpc_names_and_params():
     """update/manifest must hit the v2 durable-memory RPCs with exact params."""
     handle, calls = make_mock_mob_handle({

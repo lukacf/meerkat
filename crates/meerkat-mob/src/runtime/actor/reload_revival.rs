@@ -51,6 +51,48 @@ pub(in crate::runtime) fn pause_before_readiness_for_test(
     (entered_rx, release_tx)
 }
 
+/// Test seam: sessions whose next warm reload ends its construction step
+/// without the step's result (the step panics) once its provision has built
+/// the session, so a row can reach the step's declared unsettled commit with
+/// that session standing.
+#[cfg(test)]
+static CONSTRUCTION_WITHOUT_RESULT_FOR_TEST: std::sync::Mutex<Vec<SessionId>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// End the construction step of the next warm reload of `session_id`
+/// without its result, after its provision built the session.
+#[cfg(test)]
+pub(in crate::runtime) fn end_construction_without_result_for_test(session_id: SessionId) {
+    CONSTRUCTION_WITHOUT_RESULT_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(session_id);
+}
+
+/// Whether [`end_construction_without_result_for_test`] is still armed for
+/// `session_id`: no construction step has ended by it yet.
+#[cfg(test)]
+pub(in crate::runtime) fn construction_without_result_armed_for_test(
+    session_id: &SessionId,
+) -> bool {
+    CONSTRUCTION_WITHOUT_RESULT_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(session_id)
+}
+
+#[cfg(test)]
+fn take_construction_without_result_for_test(session_id: &SessionId) -> bool {
+    let mut armed = CONSTRUCTION_WITHOUT_RESULT_FOR_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(index) = armed.iter().position(|armed| armed == session_id) else {
+        return false;
+    };
+    armed.swap_remove(index);
+    true
+}
+
 struct RevivalWork {
     entry: RosterEntry,
     member_ref: MemberRef,
@@ -495,6 +537,14 @@ impl MobActor {
                     };
                     #[cfg(not(feature = "runtime-adapter"))]
                     let receipt = provisioner.provision_member(request).await;
+                    // Test seam: the step ends here without its result, with
+                    // the session its provision built standing.
+                    #[cfg(test)]
+                    assert!(
+                        receipt.is_err()
+                            || !take_construction_without_result_for_test(&worker_work.session_id),
+                        "test seam: the warm reload's construction step ends without its result"
+                    );
                     if let Err(error) = &receipt
                         && revival_error_means_session_already_live(error, &worker_work.session_id)
                     {

@@ -522,15 +522,58 @@ async fn first_binding_write_held_past_the_bound_is_refused_typed_when_the_bind_
 
 // The helper preparation's capture binder: the preparation arms its one
 // deadline at its start, and a binder that answers "not now" is waited for
-// as long as was left of that deadline when its send began. The work step's
-// fenced admission comes before its helper preparation, so the lower limit
-// is measured from that admission (`Site::FencedAfter`), which comes before
-// the preparation's deadline is armed.
+// as long as is left of that deadline when its first bind answered. The work
+// step's fenced admission comes before its helper preparation, so the lower
+// limit is measured from that admission (`Site::FencedAfter`), which comes
+// before the preparation's deadline is armed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn helper_preparation_held_past_the_bound_is_refused_typed() {
     let hold = held_past_the_bound();
     let found = finds_with_hold_at(Site::PrepareBind, 1, hold, 0, false).await;
     assert_refused_once_its_budget_ran_out(&found, hold.duration, Site::FencedAfter);
+    assert!(found.issued.is_empty(), "nothing was issued");
+}
+
+// The same control with the preparation's bind slow to reach its capture:
+// the bind's thread pauses 1 s at this site, after the preparation's deadline
+// is armed and before the hold begins, and the collection is then held for
+// 1.5 s only. The hold ends no sooner than half a second after the
+// preparation's deadline (a 1 s pause and a 1.5 s hold against the 2 s
+// bound), so the preparation is refused: what is left of its deadline is
+// read when the bind answered "not now", at most about 1 s, not when its
+// send began.
+//
+// RED with the budget read at the send's start (about 2 s, before the pause):
+// the wait then outlasts the hold, the bind binds again and captures, and
+// the Find is admitted after the hold ended, past the preparation's
+// deadline. That red is by outcome and has one limit: it holds while less
+// than about half a second passes between the preparation's arming and the
+// send's read of the budget. On a host slower than that the old read's wait
+// ends before the hold does, and the old form refuses too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn helper_preparation_slow_to_its_capture_is_refused_at_its_deadline() {
+    const PAUSE: Duration = Duration::from_secs(1);
+    let hold = Hold {
+        owner_change: false,
+        duration: Duration::from_millis(1500),
+    };
+    let found = finds_with_hold_and_pause_at(
+        Site::PrepareBind,
+        1,
+        hold,
+        0,
+        false,
+        Some((Site::PrepareBind, PAUSE)),
+    )
+    .await;
+    let since_fenced =
+        assert_refused_once_its_budget_ran_out(&found, hold.duration, Site::FencedAfter);
+    assert!(
+        since_fenced.saturating_sub(found.answered_after) >= PAUSE,
+        "the bind reached its capture no sooner than its pause after the fenced admission: \
+         answered {since_fenced:?} after that admission, {:?} after the hold began",
+        found.answered_after
+    );
     assert!(found.issued.is_empty(), "nothing was issued");
 }
 

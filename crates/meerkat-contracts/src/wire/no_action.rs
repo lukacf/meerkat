@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct SessionNoActionRecordParams {
     pub session_id: String,
     /// The run the caller asks about. When given, the record is answered
@@ -18,6 +19,16 @@ pub struct SessionNoActionRecordParams {
     /// included, is answered as `record: null`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+}
+
+impl SessionNoActionRecordParams {
+    /// A request for the record of `session_id`; with `run_id`, only that
+    /// run's record is asked for. The type may gain members: outside this
+    /// crate it is built here, not by a literal.
+    #[must_use]
+    pub fn new(session_id: String, run_id: Option<String>) -> Self {
+        Self { session_id, run_id }
+    }
 }
 
 /// The record a session keeps of a run that ended by declaring no action:
@@ -28,6 +39,7 @@ pub struct SessionNoActionRecordParams {
 /// know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct WireNoActionRecord {
     /// The run that ended by declaring no action. A record names one run:
     /// compare it with the run you ask about, or give that run in the
@@ -41,6 +53,14 @@ pub struct WireNoActionRecord {
 }
 
 impl WireNoActionRecord {
+    /// A record of the run `run_id` with the reason as the wire carries
+    /// it, a word. The type may gain members: outside this crate it is
+    /// built here, not by a literal.
+    #[must_use]
+    pub fn new(run_id: String, reason: String) -> Self {
+        Self { run_id, reason }
+    }
+
     /// The session's record, as the wire carries it.
     #[must_use]
     pub fn from_record(record: &meerkat_core::NoActionRecord) -> Self {
@@ -54,6 +74,7 @@ impl WireNoActionRecord {
 /// Response payload for `session/no_action_record`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
 pub struct SessionNoActionRecordResult {
     /// The record, with the run it is about. Always present; `null` when
     /// nothing is on record: no run declared, something was stored after
@@ -70,6 +91,14 @@ pub struct SessionNoActionRecordResult {
 }
 
 impl SessionNoActionRecordResult {
+    /// An answer that holds `record`, or nothing on record. The type may
+    /// gain members: outside this crate it is built here, not by a
+    /// literal.
+    #[must_use]
+    pub fn new(record: Option<WireNoActionRecord>) -> Self {
+        Self { record }
+    }
+
     /// The answer of the read, as the wire carries it.
     #[must_use]
     pub fn from_record(record: Option<&meerkat_core::NoActionRecord>) -> Self {
@@ -182,6 +211,45 @@ mod tests {
             "another": "member"
         }));
         assert!(refused.is_err(), "an unknown member is refused");
+    }
+
+    /// The constructors are how these types are built outside this crate:
+    /// each builds exactly the members it is given.
+    #[test]
+    fn the_constructors_build_the_members_they_are_given() {
+        let params =
+            SessionNoActionRecordParams::new("session-1".to_string(), Some("run-1".to_string()));
+        assert_eq!(
+            params,
+            SessionNoActionRecordParams {
+                session_id: "session-1".to_string(),
+                run_id: Some("run-1".to_string()),
+            }
+        );
+        assert_eq!(
+            SessionNoActionRecordParams::new("session-1".to_string(), None).run_id,
+            None
+        );
+
+        let record = WireNoActionRecord::new("run-1".to_string(), "superseded".to_string());
+        assert_eq!(
+            record,
+            WireNoActionRecord {
+                run_id: "run-1".to_string(),
+                reason: "superseded".to_string(),
+            }
+        );
+
+        assert_eq!(
+            SessionNoActionRecordResult::new(Some(record.clone())),
+            SessionNoActionRecordResult {
+                record: Some(record),
+            }
+        );
+        assert_eq!(
+            SessionNoActionRecordResult::new(None),
+            SessionNoActionRecordResult::from_record(None)
+        );
     }
 
     /// A caller that names a run is answered the record only if it is that

@@ -7159,7 +7159,31 @@ where
     /// record; the result's
     /// text is what the declaring assistant message said, empty when it said
     /// nothing. `turns` counts the declaring model turn.
-    async fn complete_declared_no_action(
+    ///
+    /// Built and boxed in its own frame, like
+    /// [`Self::execute_turn_effects`]: the end's state lives on the heap, so
+    /// the frames of a turn that reach it reserve a pointer for it, whether
+    /// or not the turn declares no action.
+    #[inline(never)]
+    fn complete_declared_no_action<'a>(
+        &'a mut self,
+        declaration: crate::no_action::NoActionDeclaration,
+        run_id: &'a RunId,
+        turn_count: u32,
+        tool_call_count: u32,
+        event_tx: &'a Option<mpsc::Sender<AgentEvent>>,
+    ) -> BoxedAgentFuture<'a, Result<RunResult, AgentError>> {
+        Box::pin(self.complete_declared_no_action_unboxed(
+            declaration,
+            run_id,
+            turn_count,
+            tool_call_count,
+            event_tx,
+        ))
+    }
+
+    /// [`Self::complete_declared_no_action`], awaited through its boxed form.
+    async fn complete_declared_no_action_unboxed(
         &mut self,
         declaration: crate::no_action::NoActionDeclaration,
         run_id: &RunId,
@@ -7236,7 +7260,30 @@ where
     ///
     /// `carried_turn_count` is the cursor's count, which includes the
     /// declaring model turn.
-    async fn end_resumed_declared_no_action(
+    ///
+    /// Built and boxed in its own frame, like
+    /// [`Self::complete_declared_no_action`].
+    #[inline(never)]
+    fn end_resumed_declared_no_action<'a>(
+        &'a mut self,
+        run_id: &'a RunId,
+        reason: crate::no_action::KnownNoActionReason,
+        carried_turn_count: u32,
+        tool_call_count: u32,
+        event_tx: &'a Option<mpsc::Sender<AgentEvent>>,
+    ) -> BoxedAgentFuture<'a, Result<RunResult, AgentError>> {
+        Box::pin(self.end_resumed_declared_no_action_unboxed(
+            run_id,
+            reason,
+            carried_turn_count,
+            tool_call_count,
+            event_tx,
+        ))
+    }
+
+    /// [`Self::end_resumed_declared_no_action`], awaited through its boxed
+    /// form.
+    async fn end_resumed_declared_no_action_unboxed(
         &mut self,
         run_id: &RunId,
         reason: crate::no_action::KnownNoActionReason,
@@ -7668,14 +7715,15 @@ where
         // no request is prepared and no turn limit is weighed for a turn that
         // has already ended in everything but its terminal.
         if let Some(reason) = self.pending_resumed_no_action.take() {
-            return Box::pin(self.end_resumed_declared_no_action(
-                &run_id,
-                reason,
-                turn_count,
-                tool_call_count,
-                &event_tx,
-            ))
-            .await;
+            return self
+                .end_resumed_declared_no_action(
+                    &run_id,
+                    reason,
+                    turn_count,
+                    tool_call_count,
+                    &event_tx,
+                )
+                .await;
         }
 
         // Helper to conditionally emit events (only when listener exists).
@@ -7916,17 +7964,15 @@ where
                     self.observe_cancel_after_boundary_request(&run_id)?;
                     if let Some(declaration) = self.turn_no_action_declaration()? {
                         // The batch declared no action: the turn ends here.
-                        // The end's future is boxed, so that this function's
-                        // future, and the frames of every turn that hold it, do
-                        // not carry this branch's future.
-                        return Box::pin(self.complete_declared_no_action(
-                            declaration,
-                            &run_id,
-                            turn_count,
-                            tool_call_count,
-                            &event_tx,
-                        ))
-                        .await;
+                        return self
+                            .complete_declared_no_action(
+                                declaration,
+                                &run_id,
+                                turn_count,
+                                tool_call_count,
+                                &event_tx,
+                            )
+                            .await;
                     }
                     let t = self.apply_turn_input(TurnExecutionInput::BoundaryContinue {
                         run_id: run_id.clone(),
@@ -12018,17 +12064,15 @@ where
         self.observe_cancel_after_boundary_request(ctx.run_id)?;
         if let Some(declaration) = self.turn_no_action_declaration()? {
             // The batch declared no action: the turn ends here, without
-            // another model request. The end's future is boxed, so that this
-            // function's future, and the frames of every turn that hold it, do
-            // not carry this branch's future.
+            // another model request.
             return Ok(CallingLlmStep::Done(
-                Box::pin(self.complete_declared_no_action(
+                self.complete_declared_no_action(
                     declaration,
                     ctx.run_id,
                     ctx.turn_count,
                     ctx.tool_call_count,
                     ctx.event_tx,
-                ))
+                )
                 .await,
             ));
         }

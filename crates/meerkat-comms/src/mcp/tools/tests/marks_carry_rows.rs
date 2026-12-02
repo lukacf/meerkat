@@ -558,11 +558,12 @@ async fn a_brief_of_another_shape_is_refused_and_nothing_is_sent() {
     }
 }
 
-/// The schema of `send_message` is the released input's schema and one more
-/// optional property, `brief`: every released property and the list of
-/// required ones are unchanged.
+/// The schema of `send_message` is the released input's schema and the two
+/// optional properties that set a delivery mark, `brief` and `attachments`:
+/// every released property and the list of required ones are unchanged, and
+/// no other property is added.
 #[test]
-fn the_send_tool_schema_is_the_released_one_and_an_optional_brief() {
+fn the_send_tool_schema_is_the_released_one_and_the_two_optional_marks() {
     let released = schema_for::<SendMessageInput>();
     let tools = tools_list();
     let schema = tools
@@ -576,13 +577,18 @@ fn the_send_tool_schema_is_the_released_one_and_an_optional_brief() {
         .expect("properties")
         .clone();
     let brief = properties.remove("brief").expect("the brief property");
+    let attachments = properties
+        .remove("attachments")
+        .expect("the attachments property");
     assert_eq!(
         Value::Object(properties),
         released["properties"],
-        "the released properties are unchanged"
+        "the released properties are unchanged and nothing else is added"
     );
     assert_eq!(schema["required"], released["required"]);
     assert_eq!(schema["type"], released["type"]);
     let brief_text = brief.to_string();
     assert!(brief_text.contains("topic"), "{brief_text}");
+    let attachments_text = attachments.to_string();
+    assert!(attachments_text.contains("blob_id"), "{attachments_text}");
 }

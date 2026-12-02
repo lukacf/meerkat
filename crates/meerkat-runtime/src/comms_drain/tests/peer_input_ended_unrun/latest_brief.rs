@@ -361,3 +361,119 @@ async fn the_cause_of_a_reply_names_the_delivery_it_answers() {
     );
     drain.abort();
 }
+
+fn brief_with(topic: &str, attached: &str) -> PeerMessageMarks {
+    brief(topic).with_attachments(vec![meerkat_core::comms::PeerAttachment::too_large(
+        Some(attached.to_string()),
+        "application/pdf",
+        7_000_000,
+        1_048_576,
+    )])
+}
+
+/// The host context held to show before the peer message of `row`: the text
+/// entries its input carries, the attachment lines among them.
+fn held_to_show_before(row: &crate::input_state::StoredInputState) -> Vec<String> {
+    let Some(crate::input::Input::Peer(peer)) = row.state.persisted_input.as_ref() else {
+        return Vec::new();
+    };
+    peer.injected_context
+        .iter()
+        .filter_map(|entry| match entry {
+            meerkat_core::types::ContentInput::Text(text) => Some(text.clone()),
+            meerkat_core::types::ContentInput::Blocks(_) => None,
+        })
+        .collect()
+}
+
+/// A BRIEF THAT CARRIES ATTACHMENTS. An authenticated sender's two briefs on
+/// one topic each attach a file; the second arrives while the first is still
+/// queued. One read of the claim's marks gives the drain both the key and
+/// the attachment lines.
+///
+/// - The key is the sender and the topic alone: the two briefs attach
+///   different files and the later one still takes the earlier one's place.
+/// - What waits for a run is the later brief alone, and the lines held to
+///   show before it are its own: the earlier brief's file is named in none
+///   of them.
+/// - Each row keeps the marks its message carried, the replaced one as an
+///   ended row.
+#[tokio::test]
+async fn a_later_brief_with_attachments_takes_the_place_of_the_earlier_one_and_only_its_lines_wait()
+{
+    let (adapter, session_id, _handle, runtime, drain) =
+        idle_session_and_runtime(PeerIngressSenderAuthentication::SignatureVerified).await;
+    let one = PeerId::new();
+
+    deliver(
+        &runtime,
+        one,
+        "one",
+        Some(brief_with("report", "first.pdf")),
+    );
+    deliver(
+        &runtime,
+        one,
+        "one",
+        Some(brief_with("report", "second.pdf")),
+    );
+    until("the drain admitted the two inputs", async || {
+        admitted_inputs(&adapter, &session_id).await == 2
+    })
+    .await;
+
+    assert_eq!(
+        inputs_in_order(&adapter, &session_id).await,
+        vec!["Superseded by #1".to_string(), "Queued".to_string()]
+    );
+
+    let ids = input_ids_in_order(&adapter, &session_id).await;
+    let row = async |at: usize| {
+        <MeerkatMachine as crate::service_ext::SessionServiceRuntimeExt>::input_state(
+            &adapter,
+            &session_id,
+            &ids[at],
+        )
+        .await
+        .expect("the input's row is read")
+        .expect("the session holds the input's row")
+    };
+    let (replaced, latest) = (row(0).await, row(1).await);
+    assert_eq!(
+        (replaced.state.message_marks(), latest.state.message_marks()),
+        (
+            &brief_with("report", "first.pdf"),
+            &brief_with("report", "second.pdf")
+        ),
+        "(the replaced brief's marks, the latest one's)"
+    );
+
+    let read =
+        <MeerkatMachine as crate::service_ext::SessionServiceRuntimeExt>::list_session_inputs(
+            &adapter,
+            &session_id,
+            crate::session_inputs::SESSION_INPUTS_ENDED_TAIL_MAX,
+        )
+        .await
+        .expect("the session's inputs are read");
+    let waiting: Vec<_> = read
+        .waiting
+        .iter()
+        .map(|row| row.input_id.clone())
+        .collect();
+    assert_eq!(
+        waiting,
+        vec![ids[1].clone()],
+        "the later brief alone waits for a run"
+    );
+    let lines = held_to_show_before(&latest);
+    assert!(
+        lines.iter().any(|line| line.contains("second.pdf")),
+        "the later brief's attachment is named before it: {lines:?}"
+    );
+    assert!(
+        lines.iter().all(|line| !line.contains("first.pdf")),
+        "the replaced brief's attachment is named nowhere before it: {lines:?}"
+    );
+    drain.abort();
+}

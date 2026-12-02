@@ -3467,6 +3467,31 @@ impl JobManager {
                 let _admission = self.admission_lock.lock().await;
                 self.register_operation_within(job_id, None)?
             };
+            // The queue's pass may have closed this job first: the write of
+            // this cancel is what wakes it, and it closes a waiting job it
+            // finds ended in the store (`waiting_jobs_pass`), under the
+            // admission lock this cancel has just been through. The job's
+            // operation is then over and its end applied, by the same rule
+            // (an end no attempt observed wakes nobody). Nothing is applied
+            // a second time: only the delivery is acknowledged, as the
+            // recovery pass does for an operation it finds ended.
+            if self
+                .ops_registry
+                .snapshot(&operation_id)
+                .map_err(shell_ops_error)?
+                .is_some_and(|snapshot| snapshot.terminal)
+            {
+                durable
+                    .delivery_projector
+                    .acknowledge_applied(job_id.as_ref())
+                    .await
+                    .map_err(|error| {
+                        shell_io(format!(
+                            "runtime delivery acknowledgement failed for {job_id}: {error}"
+                        ))
+                    })?;
+                return Ok(CancelJobDisposition::Cancelled);
+            }
             project_legacy_operation(
                 &*self.ops_registry,
                 &operation_id,

@@ -2105,6 +2105,112 @@ async fn a_queued_job_that_another_door_cancels_is_closed_with_no_shell_call() {
     assert!(!host.has("queued-started"), "the cancelled job never ran");
 }
 
+/// A delivery that takes a moment, once, when it is told to: the step a
+/// shell cancel takes right after its write to the store, with no lock held.
+struct LingeringProjection(Arc<std::sync::atomic::AtomicBool>);
+
+#[async_trait]
+impl crate::builtin::shell::ShellJobDeliveryProjector for LingeringProjection {
+    async fn project_job(&self, _job_id: &str) -> Result<(), String> {
+        if self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        Ok(())
+    }
+}
+
+/// The shell's own cancel of a waiting job and the queue's pass meet. The
+/// cancel's write to the store is what wakes the pass, and the cancel has
+/// more to do after that write, the first of it with no lock held. Here that
+/// step takes a moment, so the pass finds the job ended and closes it first.
+/// The cancel then finds the job's operation over: it answers that the job
+/// is cancelled, with no error, and the end is applied once.
+#[tokio::test]
+async fn a_cancel_of_a_waiting_job_that_the_queues_pass_closes_first_answers_cancelled() {
+    let host = Host::new();
+    let session = SessionId::new();
+    let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+    let lingers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The session's tools as `Host::session` builds them, over a delivery
+    // that can linger.
+    let mut config = sh_config(&host.root);
+    config.max_concurrent_processes = 1;
+    let runtime = DurableShellJobRuntime::new(
+        "plain-realm",
+        session.clone(),
+        host.jobs.clone(),
+        host.blobs.clone(),
+        Arc::new(LingeringProjection(lingers.clone())),
+    )
+    .unwrap()
+    .with_job_limits(ShellJobLimits::default());
+    let dispatcher = CompositeDispatcher::new_with_ops_lifecycle_and_durable_shell(
+        Arc::new(MemoryTaskStore::new()),
+        &enabling(&[
+            "shell",
+            "shell_job_status",
+            "shell_jobs",
+            "shell_job_cancel",
+        ]),
+        None,
+        Some(config),
+        None,
+        Some(session.to_string()),
+        Some(registry.clone()),
+        Some(runtime),
+    )
+    .expect("composite dispatcher");
+
+    let _holder = background_job(&dispatcher, "call-1", HOLDS_A_SLOT).await;
+    let queued = background_job(&dispatcher, "call-2", "touch queued-started").await;
+    assert!(status(&dispatcher, &queued).await.contains(" queued: "));
+
+    lingers.store(true, std::sync::atomic::Ordering::SeqCst);
+    let cancel = try_call_as(
+        &dispatcher,
+        "call-3",
+        "shell_job_cancel",
+        json!({ "job_id": queued }),
+    );
+    tokio::pin!(cancel);
+    // The pass closes the job while the cancel still waits for the store's
+    // answer to its own write.
+    let queued_operation = tokio::select! {
+        answered = &mut cancel => {
+            panic!("the cancel was answered before the pass had closed the job: {answered:?}")
+        }
+        operation = ended_operation(&registry, &queued) => operation,
+    };
+    let answer = cancel.await;
+    lingers.store(false, std::sync::atomic::Ordering::SeqCst);
+    let answer = answer.expect("the cancel of a waiting job answers with no error");
+    assert!(
+        answer.contains("cancelled"),
+        "the cancel says the job is cancelled: {answer}"
+    );
+
+    let ends = registry
+        .completion_feed()
+        .map(|feed| {
+            feed.list_since(0)
+                .entries
+                .iter()
+                .filter(|entry| entry.operation_id == queued_operation)
+                .count()
+        })
+        .unwrap_or_default();
+    assert_eq!(ends, 1, "the job's end is on the session's feed once");
+    assert_eq!(
+        registry
+            .classify_operation_starter_continuation(&queued_operation)
+            .expect("classify"),
+        None,
+        "a job cancelled while it waited continues nobody"
+    );
+    host.release("release");
+    assert!(!host.has("queued-started"), "the cancelled job never ran");
+}
+
 /// A waiting job whose process cannot be started when its turn comes ends as
 /// failed. No call is left to return that failure, as the call of a job that
 /// starts at once returns it: the job keeps the starter its call declared,

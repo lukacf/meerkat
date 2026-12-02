@@ -956,11 +956,16 @@ pub fn spawn_comms_drain(
                                 // admission. It is given back, so the
                                 // admission of the kept delivery finds it
                                 // and its run's terminal event reaches the
-                                // stream. An error of the accept itself can
-                                // follow an input the driver had accepted;
-                                // its completion does not reach the drain,
-                                // so its sender is given back like the
-                                // others.
+                                // stream. An accept whose input stood
+                                // admitted when a later step failed never
+                                // comes here: its claim is finalized by the
+                                // admission and its completion is bridged
+                                // below. What does come here beside an
+                                // accept that admitted nothing is one whose
+                                // admission write's outcome is not known;
+                                // nothing is guessed for it, and the kept
+                                // delivery's admission answers from what
+                                // the store holds.
                                 if let Some(subscriber) = subscriber {
                                     comms_runtime
                                         .return_interaction_subscriber(&interaction_id, subscriber);
@@ -980,8 +985,13 @@ pub fn spawn_comms_drain(
                         } else {
                             comms_runtime.mark_interaction_complete(&interaction_id);
                             // Nothing was admitted with a completion to wait
-                            // for, so no input can end unfinished: a sender
-                            // record made above ends here.
+                            // for: a sender record made above ends here.
+                            // No input can then end unfinished, with one
+                            // exception: an accept that failed at the read
+                            // of its admitted seed's terminality leaves an
+                            // admitted input with no completion, and that
+                            // input's record ends here although the input
+                            // may still end unfinished.
                             if let Some(end) = peer_input_end {
                                 settle_peer_input_end(&comms_runtime, interaction_id, end).await;
                             }
@@ -1011,9 +1021,10 @@ enum RoutedPeerIngressError {
     /// The drain holds no admission of the delivery to act on. The error
     /// came from the delivery's binding, from the accept itself, or from
     /// the queue's commit of a claim whose delivery the machine rejected.
-    /// A durable delivery stays the queue's head. An error of the accept
-    /// itself can follow an input the driver had accepted: that input's
-    /// completion does not reach the drain, so it is reported here too.
+    /// A durable delivery stays the queue's head. An accept that failed
+    /// after its input stood admitted is not reported here: its claim is
+    /// finalized by the admission. An accept whose admission write's
+    /// outcome is not known is: nothing is guessed for it.
     Kept(crate::RuntimeDriverError),
     /// The machine's admission of a durable delivery stands (it accepted
     /// the delivery, or answered it as a duplicate of an input it holds),
@@ -1174,7 +1185,26 @@ async fn accept_routed_peer_ingress(
                     receipt,
                     completion,
                     admission_stands,
+                    failed_after_admission,
                 } => {
+                    // The accept command failed after the delivery's input
+                    // stood admitted. The machine finalized the claim by
+                    // that admission, so the delivery is committed like any
+                    // other and its completion is bridged; the command's
+                    // error is only reported here. Where the error came
+                    // before any completion was registered (the read of the
+                    // admitted seed's terminality), none is answered and a
+                    // held stream sender is ended as for any admission
+                    // without a completion: its consumer still reads a
+                    // failure, never a guessed completion.
+                    if let Some(error) = failed_after_admission.as_ref() {
+                        tracing::warn!(
+                            %session_id,
+                            %error,
+                            completion_answered = completion.is_some(),
+                            "comms_drain: a peer delivery's input was admitted and its accept then failed; the claim is finalized by the admission"
+                        );
+                    }
                     // The machine's answer is final here. If the queue does
                     // not commit the claim, an admission that stands goes
                     // out with its completion beside the error, so the
@@ -1198,10 +1228,13 @@ async fn accept_routed_peer_ingress(
         RoutedPeerIngressClaim::Volatile => match (custody, expected_member) {
             // A volatile delivery keeps nothing to retry: a definite refusal
             // of its binding admits nothing.
-            (Some(custody), _) => match adapter
-                .accept_governed_peer_input(session_id, input, residency(), Some(custody))
-                .await
-            {
+            (Some(custody), _) => match admission_of_accept_end(
+                adapter
+                    .accept_governed_peer_input_end(session_id, input, residency(), Some(custody))
+                    .await,
+                session_id,
+                "a bound volatile peer delivery",
+            ) {
                 Ok((_, completion)) => Ok(completion),
                 Err(error) if is_definite_governed_peer_refusal(&error) => {
                     tracing::warn!(
@@ -1213,21 +1246,140 @@ async fn accept_routed_peer_ingress(
                 }
                 Err(error) => Err(error.into()),
             },
-            (None, Some(expected_member)) => adapter
-                .accept_input_with_completion_for_member_residency(
-                    session_id,
-                    input,
-                    Some(expected_member),
-                )
-                .await
-                .map(|(_, completion)| completion)
-                .map_err(RoutedPeerIngressError::from),
-            (None, None) => adapter
-                .accept_input_with_completion(session_id, input)
-                .await
-                .map(|(_, completion)| completion)
-                .map_err(RoutedPeerIngressError::from),
+            (None, Some(expected_member)) => admission_of_accept_end(
+                adapter
+                    .accept_input_end_for_member_residency(session_id, input, Some(expected_member))
+                    .await,
+                session_id,
+                "a fenced volatile peer delivery",
+            )
+            .map(|(_, completion)| completion)
+            .map_err(RoutedPeerIngressError::from),
+            (None, None) => admission_of_accept_end(
+                adapter.accept_input_end(session_id, input).await,
+                session_id,
+                "a volatile peer delivery",
+            )
+            .map(|(_, completion)| completion)
+            .map_err(RoutedPeerIngressError::from),
         },
+    }
+}
+
+/// The admission a delivery is answered by, from its accept command's end.
+///
+/// A command that ran to its end answers its admission and completion. So
+/// does one whose input stood admitted when a later step failed: the input
+/// is in the session, so the delivery is bridged or answered by that
+/// admission, with the completion registered before the failure (none
+/// where the failure was the read of the admitted seed's terminality), and
+/// the command's error is reported here and nowhere else. A command that
+/// admitted nothing, or whose admission write's outcome is not known,
+/// answers its error: nothing is guessed for it.
+fn admission_of_accept_end(
+    end: crate::meerkat_machine::AcceptCommandEnd,
+    session_id: &SessionId,
+    delivery: &str,
+) -> Result<
+    (
+        crate::accept::AcceptOutcome,
+        Option<crate::CompletionHandle>,
+    ),
+    crate::RuntimeDriverError,
+> {
+    match end {
+        crate::meerkat_machine::AcceptCommandEnd::Answered {
+            outcome,
+            completion,
+        } => Ok((outcome, completion)),
+        crate::meerkat_machine::AcceptCommandEnd::AdmittedThenFailed(failed) => {
+            tracing::warn!(
+                %session_id,
+                error = %failed.error,
+                completion_answered = failed.completion.is_some(),
+                "comms_drain: the input of {delivery} was admitted and its accept then failed; the delivery is answered by the admission"
+            );
+            Ok((failed.outcome, failed.completion))
+        }
+        crate::meerkat_machine::AcceptCommandEnd::Failed(error) => Err(error),
+    }
+}
+
+/// The answer a supervisor reads for an untracked member delivery, from the
+/// admission of its input: accepted or deduplicated with the canonical
+/// input id, or rejected with the admission's reason.
+fn member_delivery_answer(
+    request_input_id: String,
+    accept_outcome: crate::accept::AcceptOutcome,
+) -> BridgeDeliveryResponse {
+    match accept_outcome {
+        crate::accept::AcceptOutcome::Accepted { input_id, .. } => BridgeDeliveryResponse {
+            input_id: request_input_id,
+            canonical_input_id: Some(input_id.to_string()),
+            outcome: BridgeDeliveryOutcome::Accepted,
+        },
+        crate::accept::AcceptOutcome::Deduplicated { existing_id, .. } => {
+            let existing_id = existing_id.to_string();
+            BridgeDeliveryResponse {
+                input_id: request_input_id,
+                canonical_input_id: Some(existing_id.clone()),
+                outcome: BridgeDeliveryOutcome::Deduplicated {
+                    existing_input_id: existing_id,
+                },
+            }
+        }
+        crate::accept::AcceptOutcome::Rejected { reason } => {
+            let cause = bridge_delivery_rejection_cause(&reason);
+            BridgeDeliveryResponse {
+                input_id: request_input_id,
+                canonical_input_id: None,
+                outcome: BridgeDeliveryOutcome::Rejected {
+                    cause,
+                    reason: reason.to_string(),
+                },
+            }
+        }
+    }
+}
+
+/// The admission a directed turn's watcher is admitted with, from the
+/// turn's accept command's end.
+///
+/// The watcher reads a turn admitted with no completion as one the runtime
+/// proved had already ended
+/// ([`DirectedTurnAdmission::completion_handle`]). An accept that failed
+/// after its input stood admitted with no completion registered does not
+/// say which it was: a failure at the read of the admitted seed's
+/// terminality, which proved nothing of the kind, or an input admitted
+/// already terminal whose later step failed. Such a turn is answered an
+/// error, on the path that retains the turn's durable Pending for recovery,
+/// as for every error that may follow a durable acceptance. The answered
+/// error is an internal one that carries the accept's own: the accept's
+/// error can be a stale authority (the boundary cancel plan answers one
+/// after the admission), which the turn's arm would read as a refusal that
+/// admitted nothing and answer rejected, for a turn the session holds. Any
+/// other accept that failed after its input stood admitted is answered by
+/// its admission, with the completion the watcher waits on.
+fn directed_turn_admission_of(
+    end: crate::meerkat_machine::AcceptCommandEnd,
+    session_id: &SessionId,
+) -> Result<
+    (
+        crate::accept::AcceptOutcome,
+        Option<crate::CompletionHandle>,
+    ),
+    crate::RuntimeDriverError,
+> {
+    match end {
+        crate::meerkat_machine::AcceptCommandEnd::AdmittedThenFailed(failed)
+            if failed.completion.is_none() =>
+        {
+            Err(crate::RuntimeDriverError::Internal(format!(
+                "a directed turn's input stands admitted with no completion to watch, and its accept then failed: {}",
+                failed.error
+            )))
+        }
+        end => admission_of_accept_end(end, session_id, "a directed turn"),
     }
 }
 
@@ -5758,14 +5910,19 @@ async fn try_handle_supervisor_bridge_command_from(
                     return true;
                 }
             };
-            let accept_result = match custody {
+            // The supervisor is answered by the admission. An input that
+            // stood admitted when a later step of its accept failed is
+            // answered accepted (or as the duplicate it is) with its
+            // canonical id, like one whose accept ran to its end: answering
+            // a failure for an input the session holds would be untrue.
+            let accept_end = match custody {
                 Some(custody) => {
                     let member_residency = expected_member.clone().map_or(
                         crate::meerkat_machine_types::MemberResidencyExpectation::PeerOnly,
                         crate::meerkat_machine_types::MemberResidencyExpectation::Placed,
                     );
                     adapter
-                        .accept_governed_peer_input(
+                        .accept_governed_peer_input_end(
                             session_id,
                             input,
                             member_residency,
@@ -5775,7 +5932,7 @@ async fn try_handle_supervisor_bridge_command_from(
                 }
                 None => {
                     adapter
-                        .accept_input_with_completion_for_member_residency(
+                        .accept_input_end_for_member_residency(
                             session_id,
                             input,
                             expected_member.as_ref(),
@@ -5783,38 +5940,11 @@ async fn try_handle_supervisor_bridge_command_from(
                         .await
                 }
             };
+            let accept_result =
+                admission_of_accept_end(accept_end, session_id, "a supervisor member delivery");
             match accept_result {
                 Ok((accept_outcome, _completion_handle)) => {
-                    let response = match accept_outcome {
-                        crate::accept::AcceptOutcome::Accepted { input_id, .. } => {
-                            BridgeDeliveryResponse {
-                                input_id: request_input_id,
-                                canonical_input_id: Some(input_id.to_string()),
-                                outcome: BridgeDeliveryOutcome::Accepted,
-                            }
-                        }
-                        crate::accept::AcceptOutcome::Deduplicated { existing_id, .. } => {
-                            let existing_id = existing_id.to_string();
-                            BridgeDeliveryResponse {
-                                input_id: request_input_id,
-                                canonical_input_id: Some(existing_id.clone()),
-                                outcome: BridgeDeliveryOutcome::Deduplicated {
-                                    existing_input_id: existing_id,
-                                },
-                            }
-                        }
-                        crate::accept::AcceptOutcome::Rejected { reason } => {
-                            let cause = bridge_delivery_rejection_cause(&reason);
-                            BridgeDeliveryResponse {
-                                input_id: request_input_id,
-                                canonical_input_id: None,
-                                outcome: BridgeDeliveryOutcome::Rejected {
-                                    cause,
-                                    reason: reason.to_string(),
-                                },
-                            }
-                        }
-                    };
+                    let response = member_delivery_answer(request_input_id, accept_outcome);
                     send_bridge_response(
                         comms_runtime,
                         candidate,
@@ -8555,10 +8685,17 @@ async fn serve_tracked_member_delivery(
             return;
         }
     };
-    let accept_result = match custody {
+    // The directed turn is answered by the admission, and its watcher gets
+    // the admission's completion. An input that stood admitted when a later
+    // step of its accept failed is a turn the session holds: it is answered
+    // accepted and watched like one whose accept ran to its end. One that
+    // registered no completion is answered an internal error, on the path
+    // below that retains the turn's Pending (see
+    // `directed_turn_admission_of`).
+    let accept_end = match custody {
         Some(custody) => {
             adapter
-                .accept_governed_peer_input(
+                .accept_governed_peer_input_end(
                     session_id,
                     input,
                     crate::meerkat_machine_types::MemberResidencyExpectation::Placed(
@@ -8570,14 +8707,11 @@ async fn serve_tracked_member_delivery(
         }
         None => {
             adapter
-                .accept_input_with_completion_for_member_residency(
-                    session_id,
-                    input,
-                    Some(&expected_member),
-                )
+                .accept_input_end_for_member_residency(session_id, input, Some(&expected_member))
                 .await
         }
     };
+    let accept_result = directed_turn_admission_of(accept_end, session_id);
     match accept_result {
         Ok((accept_outcome, completion_handle)) => {
             let response = match accept_outcome {
@@ -8777,6 +8911,7 @@ mod tests {
     use std::collections::{HashMap, HashSet, VecDeque};
     use uuid::Uuid;
 
+    mod accept_failed_after_admission;
     mod governed_peer_ingress;
     mod kept_delivery_stream;
     mod peer_attachment_lines;

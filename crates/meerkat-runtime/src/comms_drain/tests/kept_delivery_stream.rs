@@ -612,3 +612,187 @@ async fn a_duplicate_terminal_response_while_the_run_goes_on_abandons_no_stream(
         "the drain abandons no stream of a run that completed"
     );
 }
+
+use crate::meerkat_machine::TestAcceptFaultAfterAdmission as AcceptFault;
+
+/// A host input reserves an interaction stream and the host holds the
+/// stream's consumer. The accept command admits the input and then fails
+/// at `fault`. The queue is drained, the admitted input's run ends, and the
+/// queue is drained once more: the point where a delivery that had been
+/// kept would be claimed again and answered as a duplicate of an input that
+/// has ended, with no completion. Returns the interaction's id, what the
+/// machine and the queue hold after the first drain (inputs admitted,
+/// deliveries queued, deliveries ended), and what the consumer then reads
+/// from its stream.
+async fn the_stream_end_of_a_host_input_whose_accept_fails_after_admission(
+    owner: StreamOwner,
+    fault: AcceptFault,
+) -> (InteractionId, (usize, usize, u64), Option<AgentEvent>) {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    adapter
+        .register_session_with_executor(session_id.clone(), completing_executor(&session_id))
+        .await
+        .expect("register the session with its executor");
+    let name = format!("accept-fails-after-admission-{}", Uuid::new_v4().simple());
+    let comms =
+        Arc::new(meerkat_comms::CommsRuntime::inproc_only(&name).expect("the comms runtime"));
+    adapter
+        .test_install_session_peer_comms_handle_on_runtime(&session_id, comms.as_ref())
+        .await
+        .expect("the session's peer comms handle installs on the comms runtime");
+    if owner == StreamOwner::Machine {
+        let bindings = adapter
+            .prepare_bindings(session_id.clone())
+            .await
+            .expect("the session's bindings");
+        comms.install_interaction_stream_handle(Arc::clone(bindings.interaction_stream()));
+    }
+
+    let (receipt, mut stream) = CommsRuntime::send_and_stream(
+        comms.as_ref(),
+        CommsCommand::Input {
+            session_id: session_id.clone(),
+            body: "build failed".to_string(),
+            blocks: None,
+            handling_mode: HandlingMode::Queue,
+            source: meerkat_core::InputSource::Rpc,
+            stream: meerkat_core::InputStreamMode::ReserveInteraction,
+            allow_self_session: true,
+        },
+    )
+    .await
+    .expect("the host input is queued with its stream reserved");
+    let meerkat_core::SendReceipt::InputAccepted {
+        interaction_id,
+        stream_reserved: true,
+    } = receipt
+    else {
+        panic!("{owner:?}: the input is accepted with a reserved stream: {receipt:?}");
+    };
+
+    adapter.arm_test_accept_fault_after_admission(fault);
+    drain_until_it_exits(&adapter, &session_id, &comms).await;
+    let after_first_drain = admitted_queued_and_ended(&adapter, &session_id, &comms).await;
+
+    tokio::time::timeout(BOUND, async {
+        while admitted_and_unended(&adapter, &session_id).await != (1, 0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the admitted input's run ends within the bound");
+    drain_until_it_exits(&adapter, &session_id, &comms).await;
+
+    let terminal = tokio::time::timeout(BOUND, stream.next())
+        .await
+        .expect("the stream's consumer reads the end of its stream within the bound")
+        .map(|envelope| envelope.payload);
+    (interaction_id, after_first_drain, terminal)
+}
+
+/// The steps of the accept command that fail after a completion was
+/// registered for the admitted input.
+const FAULTS_AFTER_THE_COMPLETION_IS_REGISTERED: [AcceptFault; 3] = [
+    AcceptFault::Stage,
+    AcceptFault::EffectFacts,
+    AcceptFault::Commit,
+];
+
+/// A host input whose accept fails after the input was admitted, with a
+/// stream that is a channel only: the claim is finalized by the admission,
+/// the stream's sender is bridged to the admission's completion, and the
+/// consumer reads the completion of its interaction, not a stream that
+/// closed without a terminal event.
+#[tokio::test]
+async fn a_host_input_whose_accept_fails_after_admission_ends_its_transport_only_stream_with_the_completion()
+ {
+    for fault in FAULTS_AFTER_THE_COMPLETION_IS_REGISTERED {
+        let (interaction_id, after_first_drain, terminal) =
+            the_stream_end_of_a_host_input_whose_accept_fails_after_admission(
+                StreamOwner::Transport,
+                fault,
+            )
+            .await;
+        assert!(
+            matches!(
+                &terminal,
+                Some(AgentEvent::InteractionComplete { interaction_id: completed, .. })
+                    if *completed == interaction_id
+            ),
+            "{fault:?}: the consumer reads the completion of its interaction, not a stream \
+             that closed without a terminal event: {terminal:?}"
+        );
+        assert_eq!(
+            after_first_drain,
+            (1, 0, 1),
+            "{fault:?}: (inputs admitted, deliveries queued, deliveries ended) after the \
+             accept that failed: the claim is finalized by the admission, not kept"
+        );
+    }
+}
+
+/// The same with a stream the machine owns: the consumer reads the
+/// completion of its interaction, not the typed failure of a stream the
+/// machine abandoned.
+#[tokio::test]
+async fn a_host_input_whose_accept_fails_after_admission_ends_its_machine_owned_stream_with_the_completion()
+ {
+    for fault in FAULTS_AFTER_THE_COMPLETION_IS_REGISTERED {
+        let (interaction_id, after_first_drain, terminal) =
+            the_stream_end_of_a_host_input_whose_accept_fails_after_admission(
+                StreamOwner::Machine,
+                fault,
+            )
+            .await;
+        assert!(
+            matches!(
+                &terminal,
+                Some(AgentEvent::InteractionComplete { interaction_id: completed, .. })
+                    if *completed == interaction_id
+            ),
+            "{fault:?}: the consumer reads the completion of its interaction, not the failure \
+             of an abandoned stream: {terminal:?}"
+        );
+        assert_eq!(
+            after_first_drain,
+            (1, 0, 1),
+            "{fault:?}: (inputs admitted, deliveries queued, deliveries ended) after the \
+             accept that failed: the claim is finalized by the admission, not kept"
+        );
+    }
+}
+
+/// The one failure after admission that comes before any completion is
+/// registered: the read of the admitted seed's terminality. The claim is
+/// still finalized by the admission and not kept. No completion is
+/// answered for it, since whether the input can still end is what was not
+/// read, so the stream's sender is ended as for any admission without a
+/// completion: the consumer of a stream the machine owns reads the typed
+/// failure of an abandoned stream, never a guessed completion, although
+/// the input's run then completes.
+#[tokio::test]
+async fn a_host_input_whose_accept_fails_at_the_seed_read_is_finalized_and_its_stream_is_abandoned()
+{
+    let (interaction_id, after_first_drain, terminal) =
+        the_stream_end_of_a_host_input_whose_accept_fails_after_admission(
+            StreamOwner::Machine,
+            AcceptFault::SeedTerminality,
+        )
+        .await;
+    assert_eq!(
+        after_first_drain,
+        (1, 0, 1),
+        "(inputs admitted, deliveries queued, deliveries ended) after the accept that failed \
+         at the seed read: the claim is finalized by the admission, not kept"
+    );
+    assert!(
+        matches!(
+            &terminal,
+            Some(AgentEvent::InteractionFailed { interaction_id: failed, .. })
+                if *failed == interaction_id
+        ) && format!("{terminal:?}").contains("TerminalDeliveryFailed"),
+        "the consumer reads the typed failure of a stream abandoned for want of a \
+         completion: {terminal:?}"
+    );
+}

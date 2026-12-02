@@ -2173,7 +2173,97 @@ impl MeerkatMachine {
             .await
     }
 
+    /// The ingress command door of every caller that reads a result or an
+    /// error and nothing beside it. An accept whose input was admitted
+    /// before a later step failed answers the error here, as it always
+    /// has; the completion registered for the input goes with it. A caller
+    /// inside this crate that can use that completion asks for the
+    /// command's end instead ([`Self::accept_command_end`]).
     pub(super) async fn execute_meerkat_machine_ingress_command_with_custody(
+        &self,
+        command: MeerkatMachineCommand,
+        admission_custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+    ) -> Result<MeerkatMachineCommandResult, RuntimeDriverError> {
+        match self
+            .execute_meerkat_machine_ingress_command_unflattened(command, admission_custody)
+            .await
+        {
+            Ok(MeerkatMachineCommandResult::AcceptAdmittedThenFailed(failed)) => Err(failed.error),
+            other => other,
+        }
+    }
+
+    /// How an accept command ended, with the admission and the completion
+    /// of an input that was admitted before a later step failed
+    /// ([`AcceptCommandEnd`]). `caller` names the accept for the internal
+    /// error of a result that is no accept's.
+    pub(super) async fn accept_command_end(
+        &self,
+        command: MeerkatMachineCommand,
+        admission_custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
+        caller: &str,
+    ) -> AcceptCommandEnd {
+        AcceptCommandEnd::from_command_result(
+            self.execute_meerkat_machine_ingress_command_unflattened(command, admission_custody)
+                .await,
+            caller,
+        )
+    }
+
+    /// The answer of an accept command whose input stands admitted and
+    /// whose later step failed with `error`: the admission and the
+    /// completion registered for the input (where one was) beside the
+    /// error. Every return after the admission write answered `Accepted`
+    /// or `Deduplicated` goes through here.
+    fn admitted_then_failed(
+        outcome: AcceptOutcome,
+        completion: Option<crate::completion::CompletionHandle>,
+        error: RuntimeDriverError,
+    ) -> Result<MeerkatMachineCommandResult, RuntimeDriverError> {
+        Ok(MeerkatMachineCommandResult::AcceptAdmittedThenFailed(
+            AdmittedThenFailed {
+                outcome,
+                completion,
+                error,
+            },
+        ))
+    }
+
+    /// Arm the one-shot test fault for `step` of the next accept command
+    /// that reaches it.
+    #[cfg(test)]
+    pub(crate) fn arm_test_accept_fault_after_admission(
+        &self,
+        step: TestAcceptFaultAfterAdmission,
+    ) {
+        *self
+            .test_fail_next_accept_after_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(step);
+    }
+
+    /// The reason of the one-shot test fault armed for `step` of the accept
+    /// command, taken when it is the armed one.
+    #[cfg(test)]
+    fn take_test_accept_fault_after_admission(
+        &self,
+        step: TestAcceptFaultAfterAdmission,
+    ) -> Option<String> {
+        let mut armed = self
+            .test_fail_next_accept_after_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *armed == Some(step) {
+            *armed = None;
+            Some(format!(
+                "injected accept failure after admission at {step:?}"
+            ))
+        } else {
+            None
+        }
+    }
+
+    async fn execute_meerkat_machine_ingress_command_unflattened(
         &self,
         command: MeerkatMachineCommand,
         admission_custody: Option<crate::input_admission_custody::NativeInputAdmissionGuard>,
@@ -2645,12 +2735,34 @@ impl MeerkatMachine {
                                     || flags.interrupt_yielding
                                     || flags.wake_if_idle,
                             );
-                            let is_terminal =
-                                crate::meerkat_machine::input_seed_behavioral_terminality_via_authority(
+                            #[cfg(test)]
+                            let injected_seed_failure = self
+                                .take_test_accept_fault_after_admission(
+                                    TestAcceptFaultAfterAdmission::SeedTerminality,
+                                );
+                            #[cfg(not(test))]
+                            let injected_seed_failure: Option<String> = None;
+                            let is_terminal = match injected_seed_failure {
+                                Some(reason) => Err(reason),
+                                None => crate::meerkat_machine::input_seed_behavioral_terminality_via_authority(
                                     &accepted_input_id,
                                     seed,
-                                )
-                                .map_err(RuntimeDriverError::Internal)?;
+                                ),
+                            };
+                            let is_terminal = match is_terminal {
+                                Ok(is_terminal) => is_terminal,
+                                // The input stands admitted. No completion is
+                                // registered yet and none is registered for
+                                // this error: whether the input can still end
+                                // is what was not read.
+                                Err(reason) => {
+                                    return Self::admitted_then_failed(
+                                        result,
+                                        None,
+                                        RuntimeDriverError::Internal(reason),
+                                    );
+                                }
+                            };
                             let handle = if is_terminal || !register_completion {
                                 None
                             } else {
@@ -2678,12 +2790,33 @@ impl MeerkatMachine {
                             existing_seed,
                             ..
                         } => {
-                            let is_terminal =
-                                crate::meerkat_machine::input_seed_behavioral_terminality_via_authority(
+                            #[cfg(test)]
+                            let injected_seed_failure = self
+                                .take_test_accept_fault_after_admission(
+                                    TestAcceptFaultAfterAdmission::SeedTerminality,
+                                );
+                            #[cfg(not(test))]
+                            let injected_seed_failure: Option<String> = None;
+                            let is_terminal = match injected_seed_failure {
+                                Some(reason) => Err(reason),
+                                None => crate::meerkat_machine::input_seed_behavioral_terminality_via_authority(
                                     existing_id,
                                     existing_seed,
-                                )
-                                .map_err(RuntimeDriverError::Internal)?;
+                                ),
+                            };
+                            let is_terminal = match is_terminal {
+                                Ok(is_terminal) => is_terminal,
+                                // The delivery's input was admitted before.
+                                // No completion is registered for this
+                                // error, as for a new admission's.
+                                Err(reason) => {
+                                    return Self::admitted_then_failed(
+                                        result,
+                                        None,
+                                        RuntimeDriverError::Internal(reason),
+                                    );
+                                }
+                            };
 
                             if is_terminal || !register_completion {
                                 (
@@ -2728,36 +2861,69 @@ impl MeerkatMachine {
                     }
                 };
                 let (signal, cancel_plan) = if let Some(input_id) = accepted_input_id.clone() {
-                    let staged = self
-                        .stage_session_dsl_transition(
-                            &session_id,
-                            crate::meerkat_machine::dsl::MeerkatMachineInput::AcceptWithCompletion {
-                                input_id: crate::meerkat_machine::dsl::InputId::from_domain(
-                                    &input_id,
-                                ),
-                                request_immediate_processing: flags.request_immediate_processing,
-                                interrupt_yielding: flags.interrupt_yielding,
-                                wake_if_idle: flags.wake_if_idle,
-                            },
-                            "AcceptWithCompletion",
-                        )
-                        .await
-                        .map_err(|reason| {
-                            RuntimeDriverError::Internal(format!(
-                                "canonical AcceptWithCompletion stage failed after admission: {reason}"
-                            ))
-                        })?;
+                    // Every error from here to the end of the command
+                    // follows an admitted input: the command answers the
+                    // admission and the completion beside the error.
+                    #[cfg(test)]
+                    let injected_stage_failure = self.take_test_accept_fault_after_admission(
+                        TestAcceptFaultAfterAdmission::Stage,
+                    );
+                    #[cfg(not(test))]
+                    let injected_stage_failure: Option<String> = None;
+                    let staged = match injected_stage_failure {
+                        Some(reason) => Err(reason),
+                        None => {
+                            self.stage_session_dsl_transition(
+                                &session_id,
+                                crate::meerkat_machine::dsl::MeerkatMachineInput::AcceptWithCompletion {
+                                    input_id: crate::meerkat_machine::dsl::InputId::from_domain(
+                                        &input_id,
+                                    ),
+                                    request_immediate_processing: flags
+                                        .request_immediate_processing,
+                                    interrupt_yielding: flags.interrupt_yielding,
+                                    wake_if_idle: flags.wake_if_idle,
+                                },
+                                "AcceptWithCompletion",
+                            )
+                            .await
+                        }
+                    };
+                    let staged = match staged {
+                        Ok(staged) => staged,
+                        Err(reason) => {
+                            return Self::admitted_then_failed(
+                                outcome,
+                                handle,
+                                RuntimeDriverError::Internal(format!(
+                                    "canonical AcceptWithCompletion stage failed after admission: {reason}"
+                                )),
+                            );
+                        }
+                    };
                     let effects = staged.effects.clone();
                     let signal = Self::post_admission_signal_from_effects(&effects);
                     let runtime_effect =
-                        crate::effect::boundary_cancel_dispatch_optional_from_dsl_effects(
-                            &effects,
-                        )
-                        .map_err(|reason| {
-                            RuntimeDriverError::Internal(format!(
-                                "canonical AcceptWithCompletion emitted invalid runtime effect facts: {reason}"
-                            ))
-                        })?;
+                        crate::effect::boundary_cancel_dispatch_optional_from_dsl_effects(&effects);
+                    #[cfg(test)]
+                    let runtime_effect = match self.take_test_accept_fault_after_admission(
+                        TestAcceptFaultAfterAdmission::EffectFacts,
+                    ) {
+                        Some(reason) => Err(reason),
+                        None => runtime_effect,
+                    };
+                    let runtime_effect = match runtime_effect {
+                        Ok(runtime_effect) => runtime_effect,
+                        Err(reason) => {
+                            return Self::admitted_then_failed(
+                                outcome,
+                                handle,
+                                RuntimeDriverError::Internal(format!(
+                                    "canonical AcceptWithCompletion emitted invalid runtime effect facts: {reason}"
+                                )),
+                            );
+                        }
+                    };
                     // Build the exact abort guard before the first await after
                     // the DSL transition minted its pending dispatch fact.
                     let cancel_plan = runtime_effect
@@ -2803,18 +2969,32 @@ impl MeerkatMachine {
                                 dispatch_lifecycle_phase,
                             })
                         })
-                        .transpose()?;
-                    self.commit_session_dsl_transition(
-                        &session_id,
-                        staged,
-                        "AcceptWithCompletion",
-                    )
-                    .await
-                    .map_err(|reason| {
-                        RuntimeDriverError::Internal(format!(
-                            "canonical AcceptWithCompletion effect dispatch failed after admission: {reason}"
-                        ))
-                    })?;
+                        .transpose();
+                    let cancel_plan = match cancel_plan {
+                        Ok(cancel_plan) => cancel_plan,
+                        Err(error) => {
+                            return Self::admitted_then_failed(outcome, handle, error);
+                        }
+                    };
+                    let committed = self
+                        .commit_session_dsl_transition(&session_id, staged, "AcceptWithCompletion")
+                        .await;
+                    #[cfg(test)]
+                    let committed = match self.take_test_accept_fault_after_admission(
+                        TestAcceptFaultAfterAdmission::Commit,
+                    ) {
+                        Some(reason) => Err(reason),
+                        None => committed,
+                    };
+                    if let Err(reason) = committed {
+                        return Self::admitted_then_failed(
+                            outcome,
+                            handle,
+                            RuntimeDriverError::Internal(format!(
+                                "canonical AcceptWithCompletion effect dispatch failed after admission: {reason}"
+                            )),
+                        );
+                    }
                     {
                         let mut driver = driver.lock().await;
                         driver.absorb_post_admission_effects(&effects);
@@ -2859,12 +3039,16 @@ impl MeerkatMachine {
                 };
 
                 if accepted_input_id.is_some() {
-                    let held_mutation_gate = gate_guard.take().ok_or_else(|| {
-                        RuntimeDriverError::Internal(
-                            "AcceptWithCompletion lost its held session mutation gate before asynchronous boundary work"
-                                .to_string(),
-                        )
-                    })?;
+                    let Some(held_mutation_gate) = gate_guard.take() else {
+                        return Self::admitted_then_failed(
+                            outcome,
+                            handle,
+                            RuntimeDriverError::Internal(
+                                "AcceptWithCompletion lost its held session mutation gate before asynchronous boundary work"
+                                    .to_string(),
+                            ),
+                        );
+                    };
                     self.spawn_accepted_ingress_boundary_work(
                         cleanup_spawner,
                         &session_id,

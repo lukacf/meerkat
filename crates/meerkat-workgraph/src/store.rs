@@ -41,6 +41,10 @@ use tokio::sync::RwLock;
 #[allow(dead_code)]
 mod attention_weighing;
 pub use attention_weighing::{AttentionItemWriteMark, AttentionMarkedWriteError};
+// What the service's verbs that name their writer build a write's mark from.
+pub(crate) use attention_weighing::{
+    AttentionWriteAttribution, AttentionWriter, the_writers_sessions,
+};
 // The continuity witness the ledger's rows keep in memory and the ledger's
 // own answers, for the rows of other modules of this crate.
 #[cfg(test)]
@@ -4595,6 +4599,23 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         targets: WorkItemTargetsUpdate,
         written_by: AttentionItemWriteMark,
     ) -> Result<(WorkItem, WorkItemTargets), AttentionMarkedWriteError> {
+        // A handle that holds no continuity witness is the handle of a host
+        // that did not opt in: nothing is marked through it, so the write
+        // takes the path of the method without the suffix whole and is
+        // answered as that method answers it, a failed commit call
+        // included. This is the narrow form of one rule (a handle that
+        // holds no witness marks nothing, states no creator and types no
+        // commit answer), placed here because the service calls this
+        // method: the other four methods that carry a mark do not have it.
+        // On such a handle the write's events are so recorded for the
+        // view's actor, not for the mark's named writer; through a view
+        // made for a caller the two are one key.
+        if !self.holds_attention_continuity_witness() {
+            return self
+                .update_item_with_targets_cas(item, expected_previous_revision, event, targets)
+                .await
+                .map_err(AttentionMarkedWriteError::Write);
+        }
         self.update_item_row(
             item,
             expected_previous_revision,
@@ -5526,6 +5547,19 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         targets: WorkItemTargets,
         creator: AttentionBindingCreator,
     ) -> Result<(WorkItem, WorkAttentionBinding), WorkGraphError> {
+        // A handle that holds no continuity witness is the handle of a host
+        // that did not opt in: its goals are created as the method that
+        // states no creator creates them, also over a file that holds a
+        // ledger from an earlier start. This is the narrow form of one
+        // rule (a handle that holds no witness marks nothing, states no
+        // creator and types no commit answer), placed here because the
+        // service calls this method: the other three methods that state a
+        // creator do not have it.
+        if !self.holds_attention_continuity_witness() {
+            return self
+                .insert_goal_with_targets(item, item_event, attention, attention_event, targets)
+                .await;
+        }
         self.insert_goal_as(
             item,
             item_event,

@@ -23,6 +23,10 @@
 //!   end, once
 //!   ([`a_peer_input_of_a_resumed_run_that_fails_is_answered_as_unfinished_at_the_sessions_next_end`]).
 //!
+//! One more row uses the same steps for a prompt: what a stop that requeues
+//! answers for the prompt of such a resumed run when the run fails
+//! ([`a_prompt_of_a_failed_resumed_run_handed_back_under_a_requeueing_stop_is_kept_without_its_run`]).
+//!
 //! The rows drive the machine's own steps, the ones the runtime loop calls
 //! (suspend for a fence gap, begin the resumed run, fail it with the
 //! disposition the loop chooses for that dispatch), on a store-backed
@@ -389,6 +393,118 @@ async fn a_peer_input_of_a_resumed_run_that_fails_is_answered_as_unfinished_at_t
             ),
             "applied {applied}, at the retire: (the retire's answer, the answer owed, marked, the \
              sender on record, answers sent)"
+        );
+    }
+}
+
+/// Open the registration's drain window for an unregister that requeues, by
+/// the machine's own input (`BeginUnregisterSession` with the requeue
+/// disposition and a graceful shutdown's default max age), as the runtime
+/// loop's teardown prefix stages it. The session has no executor, so the
+/// prefix itself, which asks for the loop's registration, is not called.
+async fn begin_an_unregister_that_requeues(machine: &Arc<MeerkatMachine>, session_id: &SessionId) {
+    let state = machine
+        .session_dsl_state(session_id)
+        .await
+        .expect("the session's machine state");
+    machine
+        .apply_session_dsl_input(
+            session_id,
+            crate::meerkat_machine::dsl::MeerkatMachineInput::BeginUnregisterSession {
+                session_id: crate::meerkat_machine::dsl::SessionId::from_domain(session_id),
+                agent_runtime_id: state.active_runtime_id.clone(),
+                fence_token: state.active_fence_token,
+                generation: state.active_runtime_generation,
+                runtime_epoch_id: state.active_runtime_epoch_id.clone(),
+                queued_inputs:
+                    crate::meerkat_machine::dsl::UnregisterQueuedInputsDisposition::Requeue,
+                requeue_max_age_ms: 900_000,
+            },
+            "BeginUnregisterSession",
+        )
+        .await
+        .expect("the machine opens the drain window");
+}
+
+/// A prompt admitted in the registration that resumes its run, beside a
+/// stop that requeues. The prompt's run commits a round, a store fence gap
+/// suspends it, and the same registration resumes it from its tail. The
+/// registration then drains for an unregister that requeues, as the runtime
+/// loop begins one for a teardown that keeps the session's work, and the
+/// resumed run fails. What the stop then answers for the prompt depends on
+/// the disposition the loop realizes the failure with:
+///
+/// - handed back to its lane (`Replayed`): the stop keeps the prompt for the
+///   next start, queued and without its run. The next start would run it
+///   from its beginning over the round the run committed. This is why the
+///   loop ends the inputs of such a run with the run
+///   ([`crate::meerkat_machine::FailedRunContributorDisposition::EndedWithResumedRun`])
+///   where the stop that stands requeues;
+/// - ended with the run (`EndedWithResumedRun`): the prompt is terminal and
+///   the stop keeps nothing.
+///
+/// Like the rows above, this drives the machine's own steps and not the
+/// loop. The loop's choice at a refused keep has its own row
+/// (`a_resumed_run_a_steer_joined_answered_session_unavailable_ends_its_input_with_the_run`),
+/// on a run a restart recovered; a prompt admitted in the same registration
+/// is the form for which the stop's keep of queued prompts applies.
+#[tokio::test]
+async fn a_prompt_of_a_failed_resumed_run_handed_back_under_a_requeueing_stop_is_kept_without_its_run()
+ {
+    use crate::meerkat_machine::FailedRunContributorDisposition;
+    for disposition in [
+        FailedRunContributorDisposition::Replayed,
+        FailedRunContributorDisposition::EndedWithResumedRun,
+    ] {
+        let (machine, session_id, _handle) = store_backed_session().await;
+        let (input_id, _waiter) = accept(
+            &machine,
+            &session_id,
+            Input::Prompt(crate::input::PromptInput::new(
+                "admitted in this registration",
+                None,
+            )),
+        )
+        .await;
+        let run_id = take_into_a_run(&machine, &session_id).await;
+        apply_in_a_committed_round(&machine, &session_id, &input_id, &run_id).await;
+        assert!(
+            suspend_for_a_fence_gap(&machine, &session_id, &run_id).await,
+            "{disposition:?}: the machine suspends the run for the fence gap"
+        );
+        assert_eq!(
+            resume(&machine, &session_id, &run_id).await,
+            Ok(vec![input_id.clone()]),
+            "{disposition:?}: the resumed run names the prompt"
+        );
+
+        let driver = driver_of(&machine, &session_id).await;
+        begin_an_unregister_that_requeues(&machine, &session_id).await;
+        assert!(
+            driver.lock().await.stop_requeues_queued_work(),
+            "{disposition:?}: the registration drains for an unregister that requeues"
+        );
+        assert_eq!(
+            fail(&machine, &session_id, &run_id, disposition).await,
+            Ok(()),
+            "{disposition:?}: the resumed run's failure is realized"
+        );
+
+        let mut guard = driver.lock().await;
+        let active = guard.as_driver().active_input_ids();
+        let kept = guard
+            .stop_retained_input_ids(std::slice::from_ref(&input_id))
+            .expect("the stop's verdict for the prompt");
+        drop(guard);
+        let expected = match disposition {
+            FailedRunContributorDisposition::Replayed => vec![input_id.clone()],
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            (active, kept),
+            (expected.clone(), expected),
+            "{disposition:?}: (the inputs still open, the inputs the stop keeps for the next \
+             start)"
         );
     }
 }

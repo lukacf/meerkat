@@ -282,7 +282,7 @@ pub fn hold_alert_user(
         hold.requester,
         ApproverId::new(ALERT_USER_APPROVER_ID)?,
         deadline_at_ms,
-        DecisionRendering::new(body.text.clone())?,
+        DecisionRendering::new(body.text)?,
         DecisionRenderer::new(ALERT_USER_RENDERER)?,
     );
     Ok(decisions.hold(request, true)?)

@@ -1174,6 +1174,12 @@
       "name": "comms/peers",
       "params_type": "CommsPeersParams",
       "result_type": "CommsPeersResult"
+    },
+    {
+      "description": "Read what a mob member was sent: queued, waiting, running, handed off and ended, without content; each part is observed, not observed with its cause, or hidden",
+      "name": "mob/member_inbox",
+      "params_type": "MobMemberInboxParams",
+      "result_type": "MobMemberInboxResult"
     }
   ],
   "notifications": [

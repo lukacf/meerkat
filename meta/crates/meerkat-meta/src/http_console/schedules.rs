@@ -609,11 +609,15 @@ async fn resume(
     takeover_confirmed(&current.sender, &sender, take_over)?;
     let target = sendable_target(call, schedules, &current.identity).await?;
     let send = current.redefined(target, current.content.clone(), sender, now_epoch_seconds());
+    #[cfg(test)]
+    schedules.wait_at_write_hold().await;
     caller_current(call)?;
-    // The sender is recorded while the schedule is still paused, so no fire
-    // goes out as the earlier sender once it resumes, and at the revision the
-    // resume read, so it never puts back a message changed meanwhile.
-    update_at(
+    // The sender is recorded and the schedule resumed in one write, at the
+    // revision the resume read: no fire goes out as the earlier sender, a
+    // message changed meanwhile is never put back, and a resume that is
+    // refused leaves the schedule as it was, paused and with the sender it
+    // had.
+    let schedule = update_and_resume_at(
         &schedules.service,
         &schedule_id,
         paused.revision,
@@ -623,15 +627,8 @@ async fn resume(
         },
     )
     .await?;
-    #[cfg(test)]
-    schedules.wait_at_resume_hold().await;
-    let schedule = schedules
-        .service
-        .resume(&schedule_id)
-        .await
-        .map_err(schedule_error)?;
-    // Core resumes the schedule as it is then: a change made between the
-    // write above and the resume is the schedule's, so the answer names it.
+    // A change that made no new revision since the read above (a rename) is
+    // the schedule's, so the answer names it.
     Ok(schedule_item(
         &schedules.service,
         &schedule,
@@ -1041,7 +1038,37 @@ pub(super) async fn update_at(
         expected_revision: Some(expected),
         ..request
     };
-    match service.update(schedule_id, request).await {
+    let written = service.update(schedule_id, request).await;
+    answer_of_a_write_at(service, schedule_id, expected, written).await
+}
+
+/// Write `request` to the paused schedule at `expected`, the revision the
+/// call read, and resume it, in one write of the schedule service: the
+/// schedule holds both or neither. Answered as [`update_at`] answers, so a
+/// resume that is refused as a conflict has written nothing.
+async fn update_and_resume_at(
+    service: &ScheduleService,
+    schedule_id: &ScheduleId,
+    expected: ScheduleRevision,
+    request: UpdateScheduleRequest,
+) -> Result<Schedule, JsonRpcError> {
+    let request = UpdateScheduleRequest {
+        expected_revision: Some(expected),
+        ..request
+    };
+    let written = service.update_and_resume(schedule_id, request).await;
+    answer_of_a_write_at(service, schedule_id, expected, written).await
+}
+
+/// The door's answer for what the schedule service answered a write at
+/// `expected`.
+async fn answer_of_a_write_at(
+    service: &ScheduleService,
+    schedule_id: &ScheduleId,
+    expected: ScheduleRevision,
+    written: Result<Schedule, ScheduleDomainError>,
+) -> Result<Schedule, JsonRpcError> {
+    match written {
         Ok(schedule) => Ok(schedule),
         // The service refuses a write at a stale revision as an invalid
         // schedule; one that moved on is the conflict.

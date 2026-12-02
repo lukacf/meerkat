@@ -110,7 +110,7 @@ impl ScheduledSessionUnready {
         if error.is_runtime_teardown_in_progress() {
             return Self::NotNow {
                 detail: format!(
-                    "the runtime of session {session_id} is being torn down: the stored session is made live for the delivery once that has ended"
+                    "the runtime of session {session_id} is being torn down: the stored session is not made live for the delivery now"
                 ),
             };
         }
@@ -1004,6 +1004,38 @@ mod tests {
         let preload_skills: Vec<SkillKey> = Vec::new();
 
         assert_eq!(materialized_preload_skills(&preload_skills), None);
+    }
+
+    /// A runtime of the session that is still being torn down leaves the
+    /// occurrence owed, and the deferral's detail says what is true now: it
+    /// names the session and promises no later delivery. Whether the fire is
+    /// delivered after the teardown is the schedule's misfire rule's to
+    /// decide, not this host's.
+    #[test]
+    fn a_teardown_in_progress_defers_the_fire_and_promises_no_later_delivery() {
+        let session_id = SessionId::new();
+        let error = SessionError::runtime_teardown_in_progress(
+            "runtime stop is still in progress",
+            "runtime-of-the-row",
+            "stop",
+        );
+        let detail = match ScheduledSessionUnready::from_session_error(&session_id, &error) {
+            ScheduledSessionUnready::NotNow { detail } => Some(detail),
+            _ => None,
+        }
+        .expect("a teardown in progress is not now");
+        assert!(
+            detail.contains(&session_id.to_string()),
+            "the detail names the session: {detail}"
+        );
+        assert!(
+            detail.ends_with("the stored session is not made live for the delivery now"),
+            "the detail says what is true now: {detail}"
+        );
+        assert!(
+            !detail.contains("once"),
+            "the detail promises no later delivery: {detail}"
+        );
     }
 
     /// A scheduled fire into a session whose durable run holds after a round

@@ -851,10 +851,19 @@ fn server_call_params(log: &Path) -> Vec<(String, Value)> {
 /// under load, so the open retries only that typed Busy refusal, until WAIT.
 static CONTROLLER_CREDENTIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn catalog() -> BTreeSet<String> {
-    [TOOL_CATALOG_SEARCH_NAME, TOOL_CATALOG_LOAD_NAME]
+/// What every request of a governed session here is offered before its
+/// agent loads anything: the two catalog tools and, in a build that can be
+/// compacted (the `session-compaction` feature, under which the factory
+/// mounts it), the agent's handover tool. The stock governed realm does not
+/// hide that tool, so governed work is offered it by name.
+fn standing_offer() -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = [TOOL_CATALOG_SEARCH_NAME, TOOL_CATALOG_LOAD_NAME]
         .map(str::to_owned)
-        .into()
+        .into();
+    if cfg!(feature = "session-compaction") {
+        names.insert(meerkat_core::COMPACTION_HANDOVER_TOOL_NAME.to_owned());
+    }
+    names
 }
 
 // ---------------------------------------------------------------------------
@@ -866,7 +875,8 @@ fn catalog() -> BTreeSet<String> {
 /// delete; in one model response it calls both. The stock owner refuses the
 /// delete (its grant names only the read) as that call's typed feedback,
 /// the read reaches the server with its exact arguments, and the original
-/// continues to its final answer.
+/// continues to its final answer. Every request is offered exactly
+/// [`standing_offer`] and the operations loaded by then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stock_prompt_loads_reads_and_has_its_write_refused() {
     let _turn = CONTROLLER_CREDENTIAL.lock().await;
@@ -901,18 +911,15 @@ async fn a_stock_prompt_loads_reads_and_has_its_write_refused() {
         .expect("the operator's prompt is bound");
     assert_eq!(text, FINAL);
 
-    let with_loaded: BTreeSet<String> = [
-        TOOL_CATALOG_SEARCH_NAME,
-        TOOL_CATALOG_LOAD_NAME,
-        READ,
-        DELETE,
-    ]
-    .map(str::to_owned)
-    .into();
+    let with_loaded: BTreeSet<String> = standing_offer()
+        .into_iter()
+        .chain([READ, DELETE].map(str::to_owned))
+        .collect();
     assert_eq!(
         model.offered(),
-        vec![catalog(), with_loaded.clone(), with_loaded],
-        "the operations are deferred until loaded, then exactly the loaded ones are offered"
+        vec![standing_offer(), with_loaded.clone(), with_loaded],
+        "the operations are deferred until loaded, then exactly the loaded ones are offered, \
+         beside what every request is offered"
     );
     let load = model.feedback(1, "load");
     assert!(!load.is_error, "{}", load.text_content());

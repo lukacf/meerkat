@@ -3,7 +3,7 @@
 \*
 \* The generated ci profile has no identities, so the residency arms and the
 \* residency invariants hold there only vacuously. This audit keeps the
-\* generated model unchanged and drives the residency arms in eleven runs,
+\* generated model unchanged and drives the residency arms in twelve runs,
 \* each over a small, fixed domain, so every run fits the canonical lane's
 \* per-run cap:
 \*
@@ -97,16 +97,28 @@
 \*     row but the successor's in any order, then the end-of-replay roster
 \*     topology convergence, the boot plan and seal, and the successor's
 \*     wake.
+\*   placed-close (AuditPlacedCloseSpec): two identities, member 1 local and
+\*     woken, member 2 placed on a bound host by the replay of its committed
+\*     placed spawn (after the owner bridge and the host's binding), the
+\*     wiring edge between them wired (by the plain arm, or by the arm that
+\*     wakes a Dormant local end joined to a placed member) and unwired, the
+\*     seal, member 1's ready observation and the release of its recorded
+\*     epoch, the release verdict of both, the close of a release for both
+\*     (its begin, the report of a closed registration with its no-op twin
+\*     and the end of a close that closed nothing), Stop and Resume.
 \*
 \* The close of a member's release (the mark MobMachine holds from the
-\* step that starts the close to its end) is driven in three of the runs:
+\* step that starts the close to its end) is driven in four of the runs:
 \* the wake run and the retire run take its begin, the report of a closed
 \* registration with its no-op twin and the end of a close that closed
 \* nothing in Running and Stopped beside every other arm of those runs (the
 \* drift, the releases of three epochs, Stop and Resume, the retirement
 \* starts, the rotation and the destroy), and the terminal run takes them
 \* in Completed and Destroyed. So the generated invariant
-\* release_closing_follows_the_phase is checked with a mark present.
+\* release_closing_follows_the_phase is checked with a mark present. The
+\* placed-close run takes them beside a placed member and a wiring edge to
+\* it, so the generated invariant dormant_is_local (a Dormant member is
+\* local) is checked with a placed member present and a mark asked for it.
 \*
 \* Domains are fixed per run (see the runner). Each run explores its whole
 \* reachable space under a state constraint that caps the machine's wake
@@ -192,7 +204,12 @@
 \*     AuditKeptRowsReplayable (invariant, ENABLED form: before the seal,
 \*     the replay of the edge's and the external edge's rows is accepted by
 \*     exactly one arm each, recorded already or not, so a replay never
-\*     fails on the rows a same-session terminal records again).
+\*     fails on the rows a same-session terminal records again);
+\*   placed-close: AuditClosedReportDemotes, AuditReleaseVerdictMatchesArm
+\*     (here with a pin by a placed peer) and AuditClosedPinnedOwesWake (the
+\*     report of a closed registration leaves a member that a wiring edge
+\*     joins to a placed member owed its wake: PlacedPeerWired, or
+\*     EndpointPending where it has no durable endpoint).
 \* An ASSUME over the generated wake refusal helper's whole input domain:
 \* a present, session-bound member with a phase is never refused as not a
 \* member. A second ASSUME pins the release verdict helper: Release,
@@ -202,11 +219,10 @@
 \* shared release predicate: a member wired to a placed member is never
 \* releasable.
 \*
-\* Not covered: dormant_is_local (a Dormant member is local) needs a placed
-\* member, which only the placement arms create; the placed revival arm, the
-\* placed-peer pin on a release and the wiring arms that wake a Dormant member
-\* wired to a placed one likewise. The machine debug invariants and the
-\* meerkat-mob placed tests pin them.
+\* Not covered: the placed arms beyond the replay of a committed placed
+\* spawn (the placed spawn ladder, the placed revival arm, a placed member's
+\* retirement), and the wiring arm that wakes a Dormant second end. The
+\* machine debug invariants and the meerkat-mob placed tests pin them.
 \*
 \* The TLC configs are DERIVED from the generated ci.cfg on every run by
 \* member_residency_audit.sh.
@@ -1265,6 +1281,56 @@ AuditReplaySameNext ==
 AuditReplaySameSpec == Init /\ [][AuditReplaySameNext]_vars
 
 (***************************************************************************)
+(* The placed-close run: a local member's release close beside a placed    *)
+(* member and a wiring edge to it.                                         *)
+(***************************************************************************)
+
+\* Member 1 (Rid1, fence 1, session 1) is local. Member 2 (Rid2, fence 2,
+\* session 2, a network endpoint) is placed on a bound host by the replay of
+\* its committed placed spawn, which the owner bridge (session 3) and the
+\* host's binding precede.
+AuditHost == "hostid_1"
+E2Tcp == [name |-> "peername_2", peer_id |-> "peerid_2", address |-> "tcp://peername_2",
+          signing_key |-> "peersigningkey_2", transport |-> "Tcp"]
+PCOwner == RecoverOwnerBridgeSessionRunning(Sess3, FALSE, FALSE)
+PCHost ==
+    RecoverHostBindingRunning(AuditHost, "peersigningkey_3", "tcp://hostid_1", 1, 1, 4, 4, "engine_1",
+                              TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, {}, FALSE, None)
+PCPlace ==
+    RecoverCommittedPlacedSpawnRunning("placedspawnid_1", Id2, Rid2, 0, 2, AuditHost, 1, Sess2, E2Tcp,
+                                       AuditProfile, AuditMode, FALSE, "operation_1", Sess3)
+\* The edge between them, wired by the plain arm (member 1 Live or Waking)
+\* or by the arm that wakes a Dormant local end joined to a placed member,
+\* and unwired.
+PCWire == WireMembersRunning(AuditEdge) \/ WireMembersPlacedPeerWakeFirstEnd(AuditEdge)
+PCUnwire == UnwireMembersRunning(AuditEdge)
+\* The close of a release for the local member and for the placed one.
+PCClose == ReleaseCloseArm(Id1, Rid1, 1) \/ ReleaseCloseArm(Id2, Rid2, 2)
+PCVerdict == AuditReleaseVerdict(Id1) \/ AuditReleaseVerdict(Id2)
+
+AuditPlacedCloseNext ==
+    \/ WRecover
+    \/ WBind
+    \/ WEndpoint
+    \/ PCOwner
+    \/ PCHost
+    \/ PCPlace
+    \/ SealBootMaterializationPlan
+    \/ AuditOperatorWake(Id1)
+    \/ AuditWakePath(Id1)
+    \/ WReadyEpoch1
+    \/ WReleaseEpoch1
+    \/ PCWire
+    \/ PCUnwire
+    \/ PCClose
+    \/ PCVerdict
+    \/ AuditQuiesceStop
+    \/ StopRunning
+    \/ ResumeStopped
+
+AuditPlacedCloseSpec == Init /\ [][AuditPlacedCloseNext]_vars
+
+(***************************************************************************)
 (* Constraint and view.                                                    *)
 (***************************************************************************)
 
@@ -1439,9 +1505,9 @@ AuditWakeClosesLiveUnlessEndpointOwed ==
               /\ member_boot_obligation_owed[id] = "EndpointPending"))
             => ENABLED ResolveMemberRevivalSucceededRunningLocal(id, member_wake_attempts[id])
 
-\* Member 1 has a wiring edge to a placed identity, in either direction (no
-\* audit places a member, so no run reaches it; the release ASSUME below
-\* covers the helpers over every pin).
+\* Member 1 has a wiring edge to a placed identity, in either direction (only
+\* the placed-close run places a member, so only it reaches a pin; the
+\* release ASSUME below covers the helpers over every pin).
 Pinned1 ==
     \E edge \in wiring_edges :
         \/ /\ mob_machine_wiring_edge_a(edge) = Id1
@@ -1516,6 +1582,19 @@ AuditClosedReportDemotes ==
            => /\ Phase1Next = Some("Dormant")
               /\ Id1 \notin DOMAIN member_materialization_epoch'
               /\ Id1 \notin DOMAIN member_release_closing'
+      ]_vars
+
+\* The report of a closed registration owes the wake of a member that a
+\* wiring edge joins to a placed member, whatever the release's verdict saw
+\* before the edge was recorded: after it member 1 owes PlacedPeerWired, or
+\* EndpointPending where it has no durable endpoint.
+AuditClosedPinnedOwesWake ==
+    [][((\/ ResolveMemberReleaseClosedRunning(Id1, Rid1)
+         \/ ResolveMemberReleaseClosedStopped(Id1, Rid1))
+        /\ Pinned1)
+           => /\ Id1 \in DOMAIN member_boot_obligation_owed'
+              /\ member_boot_obligation_owed'[Id1] =
+                     (IF Id1 \in DOMAIN member_peer_endpoints THEN "PlacedPeerWired" ELSE "EndpointPending")
       ]_vars
 
 \* Only an unborn seat's session is created afresh: a member whose session
@@ -1789,6 +1868,33 @@ AuditWitnessDriftEndsMarkStep ==
     /\ Id1 \in DOMAIN member_release_closing
     /\ Phase1Next = Some("Waking")
     /\ Id1 \notin DOMAIN member_release_closing'
+\* Placed-close run: member 2 is placed and Live as its current incarnation
+\* under its fence, and the begin of a release close has no arm for it.
+AuditWitnessPlacedBeginRefused ==
+    /\ phase = "Running"
+    /\ Id2 \in DOMAIN member_placement
+    /\ Phase2 = Some("Live")
+    /\ Id2 \in DOMAIN identity_to_runtime
+    /\ identity_to_runtime[Id2] = Rid2
+    /\ Id2 \in DOMAIN identity_runtime_fence_tokens
+    /\ identity_runtime_fence_tokens[Id2] = 2
+    /\ Id2 \notin DOMAIN member_release_closing
+    /\ ~ENABLED BeginMemberReleaseCloseRunning(Id2, Rid2, 2)
+\* Placed-close run: member 1 is marked for its release's close while a
+\* wiring edge joins it to the placed member 2 (the edge was wired after the
+\* begin, or the begin followed the edge: the machine asks neither).
+AuditWitnessPinnedClosing ==
+    /\ Id1 \in DOMAIN member_release_closing
+    /\ Pinned1
+\* Placed-close run: the report of a closed registration leaves the marked
+\* member, joined to the placed member 2, Dormant and owed its wake.
+AuditWitnessClosedPinnedOwedStep ==
+    /\ Pinned1
+    /\ Phase1 = Some("Live")
+    /\ ResolveMemberReleaseClosedRunning(Id1, Rid1)
+    /\ Phase1Next = Some("Dormant")
+    /\ Id1 \in DOMAIN member_boot_obligation_owed'
+    /\ member_boot_obligation_owed'[Id1] = "PlacedPeerWired"
 \* Wake run: a wake verdict records Broken.
 AuditWitnessBrokenWake == Id1 \in DOMAIN member_restore_failures /\ Id1 \in DOMAIN identity_to_runtime
 \* Wake run: a member owing no endpoint cause closes Live before an endpoint is
@@ -2057,4 +2163,7 @@ NotAuditWitnessBuildPreparationRetryRetired == [][~AuditWitnessBuildPreparationR
 NotAuditWitnessReleaseClosing == ~AuditWitnessReleaseClosing
 NotAuditWitnessClosedDemoted == [][~AuditWitnessClosedDemotedStep]_vars
 NotAuditWitnessDriftEndsMark == [][~AuditWitnessDriftEndsMarkStep]_vars
+NotAuditWitnessPlacedBeginRefused == ~AuditWitnessPlacedBeginRefused
+NotAuditWitnessPinnedClosing == ~AuditWitnessPinnedClosing
+NotAuditWitnessClosedPinnedOwed == [][~AuditWitnessClosedPinnedOwedStep]_vars
 ====

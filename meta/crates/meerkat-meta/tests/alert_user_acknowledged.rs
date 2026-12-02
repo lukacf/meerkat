@@ -76,7 +76,8 @@ const RAISE_KEY: &str = "raise-prompt-key-1";
 /// [`RAISE_TOOL`] carrying [`ALERT_TEXT`].
 const CALL_RAISE: &str = "CALL-THE-RAISE-TOOL";
 /// An id of a pending entry's shape that nobody holds.
-const NO_SUCH_PENDING: &str = "decision:00000000-0000-4000-8000-000000000000";
+const NO_SUCH_PENDING: &str =
+    "decision:0000000000000000000000000000000000000000000000000000000000000000";
 
 const INIT_TIMEOUT: Duration = Duration::from_mins(3);
 const SETTLE_TIMEOUT: Duration = Duration::from_mins(2);
@@ -229,11 +230,22 @@ fn told_of(log: &Arc<Mutex<Vec<Value>>>, alert_id: &str) -> Vec<String> {
 }
 
 /// The id a tool answer names under `"alert_id"`, when it is JSON that says
-/// `"kind": "raised"`.
+/// `"outcome": "raised"` and names the time the alert waits until.
 fn raised_id_of(answer: &str) -> Option<String> {
     let value = serde_json::from_str::<Value>(answer).ok()?;
-    (value["kind"] == json!("raised")).then_some(())?;
+    (value["outcome"] == json!("raised") && value["acknowledge_by"].is_string()).then_some(())?;
     value["alert_id"].as_str().map(str::to_string)
+}
+
+/// The JSON object a telling carries: the text from its first `{` to its
+/// last `}`, when that is an object.
+fn result_in(telling: &str) -> Option<serde_json::Map<String, Value>> {
+    let start = telling.find('{')?;
+    let end = telling.rfind('}')?;
+    match serde_json::from_str::<Value>(telling.get(start..=end)?).ok()? {
+        Value::Object(members) => Some(members),
+        _ => None,
+    }
 }
 
 fn tool_call(number: usize, name: &str, arguments: &Value) -> String {
@@ -731,15 +743,36 @@ fn an_agents_alert_is_acknowledged_by_a_person_who_sees_it_and_the_agent_is_told
         json!(ALERT_TEXT),
         "the alert's words: {shown}"
     );
-    let pending_id = shown["pending_id"].as_str().map(str::to_string);
-    assert!(
-        pending_id.is_some() && shown["subject_digest"].is_string(),
-        "the alert names the id and the digest the door takes: {shown}"
+    assert_eq!(
+        shown["pending_id"],
+        json!(alert_id),
+        "the alert is listed under the id the tool answered: {shown}"
     );
-    let pending_id = pending_id.unwrap();
     assert!(
-        shown["deadline_at_ms"].is_u64(),
-        "the alert names its deadline: {shown}"
+        shown["subject_digest"].is_string(),
+        "the alert names the digest the door takes: {shown}"
+    );
+    let pending_id = alert_id.clone();
+    assert!(
+        shown["deadline_at_ms"].is_u64() && shown["created_at_ms"].is_u64(),
+        "the alert names when it was raised and its deadline: {shown}"
+    );
+    let mut members: Vec<&str> = shown
+        .as_object()
+        .map(|entry| entry.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    members.sort_unstable();
+    assert_eq!(
+        members,
+        [
+            "created_at_ms",
+            "deadline_at_ms",
+            "origin",
+            "pending_id",
+            "subject_digest",
+            "text"
+        ],
+        "the listed alert holds these members and no other: {shown}"
     );
     assert_eq!(
         questions["result"],
@@ -838,9 +871,30 @@ fn an_agents_alert_is_acknowledged_by_a_person_who_sees_it_and_the_agent_is_told
     assert!(told, "the member is told of the alert's end by its id");
     assert_eq!(tellings.len(), 1, "it is told once: {tellings:?}");
     let telling = &tellings[0];
+    let result = result_in(telling);
     assert!(
-        telling.contains("acknowledged"),
-        "it is told that the alert was acknowledged: {telling}"
+        result.is_some(),
+        "the telling carries the alert's result as one object: {telling}"
+    );
+    let result = result.unwrap();
+    let mut members: Vec<&str> = result.keys().map(String::as_str).collect();
+    members.sort_unstable();
+    assert_eq!(
+        members,
+        [
+            "acknowledge_by",
+            "acknowledged_at",
+            "alert_id",
+            "note",
+            "outcome"
+        ],
+        "the result holds these members and no other, so nothing says who acknowledged: {telling}"
+    );
+    assert_eq!(result["outcome"], json!("acknowledged"), "{telling}");
+    assert_eq!(result["alert_id"], json!(alert_id), "{telling}");
+    assert!(
+        result["acknowledge_by"].is_string() && result["acknowledged_at"].is_string(),
+        "the result names the deadline and the time of the acknowledgement: {telling}"
     );
     for word in [VIEWER_EMAIL, VIEWER_SUBJECT] {
         assert!(

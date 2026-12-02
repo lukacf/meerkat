@@ -293,6 +293,7 @@ of this full catalog.
 | `workgraph/events` | WorkGraph | `WorkGraphEventFilter` | `WorkEventsResult` | Read WorkGraph event history (workgraph feature) |
 | `workgraph/goal/status` | WorkGraph | `GoalStatusRequest` | `GoalStatusResult` | Read goal and attention status (workgraph feature) |
 | `workgraph/attention/list` | WorkGraph | `AttentionListRequest` | `AttentionListResult` | List attention bindings, optionally filtered by status (workgraph feature) |
+| `workgraph/waits` | WorkGraph | `WorkWaitStatusRequest` | `WorkWaitStatusPage` | Read how waits and their wakes stand (workgraph feature) |
 | `comms/send` | Comms | `CommsSendParams` | `CommsSendResult` | Dispatch a comms command to a session |
 | `comms/peers` | Comms | `CommsPeersParams` | `CommsPeersResult` | List discoverable peers (comms feature) |
 | `skills/list` | Skills | — | `SkillListResponse` | List skills with provenance |
@@ -3315,8 +3316,27 @@ The schedule family provides CRUD, pause/resume, occurrence listing, tool
 schema discovery, and direct typed tool calls. Schedule and WorkGraph state are
 realm-scoped durable domains when the owning feature and store are available.
 
+The two host runnables of WorkGraph [waits](/reference/workgraph-reference#the-schedules-a-wait-uses)
+are kept for the host by every server, whether or not it serves waits, and
+the `schedule/*` methods treat a caller as the schedule tools do:
+
+- `schedule/create` on `meerkat.workgraph.wait.v1` or
+  `meerkat.workgraph.wait.carrier.v1`, and a `schedule/update` that retargets
+  a schedule to one of them, is `INVALID_PARAMS` with `host runnable '<name>'
+  is reserved by the host: a caller cannot create a schedule on it or retarget
+  one to it`;
+- a wait's timer is an ordinary schedule: it is listed and readable, and may
+  be paused or deleted;
+- a wait's carrier is a schedule of the host's own. `schedule/list` leaves it
+  out. Its id reads as an id that names nothing: `schedule/get`,
+  `schedule/update`, `schedule/pause`, `schedule/resume` and
+  `schedule/delete` answer exactly what they answer for such an id, and
+  change nothing; `schedule/occurrences` answers the empty list it answers
+  for such an id. What the server logs for such a request names no more than
+  its answer does.
+
 Public WorkGraph RPC is intentionally observational: item get/list, ready work,
-snapshot, event history, goal status, and attention-list reads. Agents mutate
+snapshot, event history, goal status, attention-list and wait reads. Agents mutate
 WorkGraph through the `workgraph_*` tool family; trusted in-process hosts own
 goal and attention mutation authority.
 
@@ -4015,6 +4035,91 @@ The result is `{"attention": [WorkAttentionBinding, ...]}`. Attention
 reassignment and policy escalation are not RPC methods; they are
 authority-bearing tools injected into turns that carry an active attention
 projection.
+
+### workgraph/waits
+
+Read how the waits of the granted namespace and their wakes stand. A wait is
+opened by an agent with the `workgraph_wait` tool; when it ends, it owes its
+waiter a wake (and, on a timeout, the item's owner), and a host delivers it.
+This method shows whether a wake is still owed. It reads the same rows as the
+tool `workgraph_wait_status`, for every waiter of the namespace. Params are a
+`WorkWaitStatusRequest`; an empty object, or no params, lists the waits that
+are still waiting and the waits that owe a wake, newest first.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 37,
+  "method": "workgraph/waits",
+  "params": {
+    "namespace": "default",
+    "waiter": {"kind": "session", "session_id": "01936f8a-..."},
+    "owed_only": true
+  }
+}
+```
+
+<ParamField body="realm_id" type="string">
+  Defaults to the runtime's realm; must equal the granted realm.
+</ParamField>
+
+<ParamField body="namespace" type="string">
+  Defaults to the granted namespace; must equal it.
+</ParamField>
+
+<ParamField body="waiter" type="GoalAttentionTarget">
+  Only the waits of this waiter: `{"kind": "session", "session_id": ...}` or `{"kind": "owner", "owner_key": {...}}`.
+</ParamField>
+
+<ParamField body="wait_id" type="string">
+  Only this wait. A wait that ended and owes nothing is not in the list; it is read by its id.
+</ParamField>
+
+<ParamField body="item_id" type="string">
+  Only the waits on this item.
+</ParamField>
+
+<ParamField body="owed_only" type="boolean" default="false">
+  Only the waits that owe a wake.
+</ParamField>
+
+<ParamField body="limit" type="integer" default="50">
+  At most this many waits; never more than 200.
+</ParamField>
+
+```json
+{
+  "waits": [
+    {
+      "wait_id": "wait_01936f8b-...",
+      "item_id": "work_release_notes",
+      "until": "closed",
+      "deadline_at": "2026-12-01T12:00:00Z",
+      "created_at": "2026-12-01T11:00:00Z",
+      "state": "timed_out",
+      "ended_at": "2026-12-01T12:00:00Z",
+      "waiter_wake": "owed",
+      "owner_wake": "not_owed"
+    }
+  ],
+  "truncated": false
+}
+```
+
+A row holds the wait's own facts and nothing else: no waiter, no owner and no
+text of the item. `state` is `waiting`, `satisfied` or `timed_out`; `ended_at`
+is absent while the wait is waiting. `waiter_wake` and `owner_wake` are each
+`not_owed`, `owed`, `delivered`, `undeliverable` or `owner_not_found`.
+These three vocabularies, and `until`, may grow: a client keeps a word it
+does not know and does not fail the read for it.
+`truncated` is `true` when there are more waits than the limit, or more waits
+in the namespace than one read looks at (2000 in each of its two lists).
+
+A `wait_id` that names no wait is `INVALID_PARAMS`. So, in the same words, is
+a `wait_id` asked for together with a `waiter` that is not the wait's own.
+
+The read is on this method, on the tool `workgraph_wait_status` and on the
+CLI. It has no REST route.
 
 ## Live channel methods
 
@@ -5120,8 +5225,39 @@ with `-32602` (invalid params) and this `error.data`:
 route accepts, or the source cannot be read now. A conflict also names
 `conflicting_param`, and
 `conflicting_level` when the conflicting setting is itself a level.
-`retryable` is `true` only for `supported_levels_unavailable` (the account's
-model list is not loaded): the same request can succeed later with no change.
+`retryable` can be `true` only for `supported_levels_unavailable` (the
+account's model list is not loaded). The optional `cause` narrows that
+answer: `new_sign_in_required` makes it `false`; `token_exchange_unavailable`
+identifies a held transient exchange outage; `token_exchange_refused`
+identifies an exchange the provider refused while naming neither a rate
+limit nor an action on the account. A provider reports the sign-in
+cause only for device sign-in mode, not for an operator-token source, and
+reports no cause for a missing lease. Unknown cause strings are preserved.
+For a device sign-in the built-in Copilot backend reports all three:
+`new_sign_in_required` when the lease requires a new sign-in (`retryable`
+`false`); and, while the account's last token exchange left it no token to
+serve, `token_exchange_unavailable` for an outage (a network failure or
+timeout, HTTP 408, 429 or 5xx, or a 403 GitHub marks as a rate limit), with
+`not_before` when the exchange sent `Retry-After`, or
+`token_exchange_refused` for a 403 that names no rate limit and no account
+action. Both keep `retryable` `true`. A refused exchange does not say
+whether a retry passes: its message says to try again and, if it is refused
+again, to sign in again or check the account's access. Every other refusal
+arrives without a cause or a time, and `retryable` keeps the released
+reason-based answer.
+
+An absent cause means **cause unknown**, not that sign-in is required or
+that sign-in is usable. Absent or unknown causes retain the released
+reason-based retryability. Compaction's level check does not call the
+diagnostic hook, and a level refused there is not delivered as this error:
+that compaction fails (`compaction_failed`, with a class and a message) and
+the run goes on. The optional `not_before` is an absolute RFC3339 eligibility
+time held by the account, written in UTC, not a retry interval or a recovery
+promise. An absent `not_before` means no time was reported, not that no
+deadline applies. A value that is not an RFC3339 timestamp is outside this
+shape: the server writes none, and neither the typed reader nor an SDK
+parser reads a refusal that carries one.
+
 Meerkat does not retry a refused level for the caller.
 
 For an automated caller, retry the unchanged request later only if `error.data`
@@ -5139,7 +5275,8 @@ Do not infer the decision
 from the message or from `supported`: both unreadable and unstated levels
 give `null`, while an empty list means the model or route accepts no level.
 
-The answer is the same wherever the level is refused, with two exceptions:
+This error code and data shape are used wherever the level is refused, with
+two exceptions:
 a schedule's `create` spec and its prompt action refuse the key itself, with
 the schedule's invalid-params answer and no typed refusal data (see
 [Scheduling](/guides/scheduling#session-targets)). Second, through the MCP
@@ -5177,6 +5314,68 @@ level then, whatever the session holds (a repeat, and a clear on a session
 that holds no level, are busy there, where the table below queues them);
 with no turn running it rebuilds the session (see [REST](/api/rest) and
 [MCP](/api/mcp)).
+
+An account that needs a new sign-in is answered in one of two typed forms,
+and both tell the caller to sign in again. A turn at a level the live
+session already holds is refused with this error and
+`cause: "new_sign_in_required"`: the session's client exists, and its
+account has no model list to read. A request that makes Meerkat build a
+client first (a `turn/start` whose overrides change the session's model,
+provider, auth binding or level; any turn of a stored session that is not
+live; the first turn of a deferred `session/create`) fails at that build,
+before a level is judged, and answers the provider-auth failure a session
+build answers: `error.data` holds `cause: "provider_auth"`,
+`kind: "user_reauth_required"`, the `provider`, and `realm_id` and
+`binding_id` when the session names a binding. That answer carries no
+`reasoning_effort_refusal`. In the first two cases the turn is answered
+before its input is stored. A deferred create's first turn is answered after
+its input was stored, with the same `error.data`. That typed answer is the
+live request's, and only for the input's first attempt: the request that
+admitted the input is answered typed when that attempt fails for provider
+authentication. A request that waits on an input another request admitted,
+and a first attempt that was suspended and fails for it when it resumes,
+are answered with the turn failure and the failure's sentence. The turn
+error stored for the input holds the failure's
+sentence in `detail` and no typed data, so a later read of that input's
+terminal receipt (after a restart, for example) shows the sentence and not
+the typed failure. Every
+other provider-auth kind (for example `interactive_login_required`) is
+answered in the same form.
+
+A `source_unavailable` failure can carry one more member, `detail`. The
+built-in Copilot backend sets `detail: "token_exchange_refused"` when the
+build failed while GitHub refused the account's token exchange with a 403
+that names neither a rate limit nor an account action. The kind is
+unchanged, because that answer does not say whether a retry passes; the
+message then ends with what to do: try again, and if it is refused again,
+sign in again or check the account's access. `detail` is optional and an
+open string, never the provider's own words: treat a name you do not know
+as absent. A build that does not know a detail's name shows no detail for
+it and reads the failure by its kind, as before.
+
+On a stored session that is not live, a refusal that may pass by itself
+(`retryable: true`) is left to the build at the turn's start, which reads
+the account again. A refusal with `retryable: false` is answered before the
+turn's input is stored.
+
+After the sign-in is renewed, send the same request again: the same session
+takes it unchanged. A running host takes the new sign-in whether it was made
+through the host (`auth/login/start` and the methods beside it) or in
+another process while the host runs (`rkat auth login copilot` in a
+terminal): the stored sign-in is read where the level is judged, and a
+sign-in published after the refused one is taken, once. If the provider
+refuses that sign-in too, the same stored sign-in is not taken again; a
+still later one is. A refused level prepares no provider request, so the
+retried request itself brings the account up to date. Before a level is
+refused because the account's model list is not loaded, the client reads the
+stored sign-in, exchanges it when it changed since the account's token was
+minted, and loads the model list; then the level is judged again, and only
+that judgment's refusal is answered. This happens once wherever the level is
+judged before a request: at the start of a run, when a session is built and
+when a turn changes the level; not between two requests of a run. It can
+send a token exchange and a model-list request, never an inference request. A sign-in that still
+requires a new one is not exchanged again: the refusal is answered with
+nothing sent.
 
 A level is judged again when its turn starts. From 0.9.16 a `turn/start`
 refused there, after its input was stored, ends alone while the session is

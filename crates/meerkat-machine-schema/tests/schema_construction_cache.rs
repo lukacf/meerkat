@@ -57,6 +57,7 @@ fn every_catalog_machine_schema_is_constructed_at_most_once() {
     use dsl::tool_grant_lifecycle::ToolGrantLifecycleMachineState;
     use dsl::work_attention_lifecycle::WorkAttentionLifecycleMachineState;
     use dsl::work_item_admission::WorkItemAdmissionMachineState;
+    use dsl::work_wait_lifecycle::WorkWaitLifecycleMachineState;
     use dsl::workgraph_lifecycle::WorkGraphLifecycleMachineState;
 
     assert_construction_is_cached(MeerkatMachineState::schema_static, "MeerkatMachine");
@@ -130,6 +131,10 @@ fn every_catalog_machine_schema_is_constructed_at_most_once() {
     assert_construction_is_cached(
         HostStoreWriterFenceMachineState::schema_static,
         "HostStoreWriterFenceMachine",
+    );
+    assert_construction_is_cached(
+        WorkWaitLifecycleMachineState::schema_static,
+        "WorkWaitLifecycleMachine",
     );
     assert_construction_is_cached(
         SessionPersistenceVersionAuthorityMachineState::schema_static,

@@ -12896,6 +12896,11 @@ pub mod inputs {
         pub key: ExternalPeerKey,
         pub agent_identity: AgentIdentity,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ResolvePeerWakeAdmission {
+        pub agent_identity: AgentIdentity,
+        pub signer_peer_id: PeerId,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -13170,6 +13175,7 @@ pub enum Input {
     AuthorizeExternalPeerReciprocalTrustRemoval(
         inputs::AuthorizeExternalPeerReciprocalTrustRemoval,
     ),
+    ResolvePeerWakeAdmission(inputs::ResolvePeerWakeAdmission),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -13522,6 +13528,7 @@ impl Input {
             Self::AuthorizeExternalPeerReciprocalTrustRemoval(_) => {
                 InputKind::AuthorizeExternalPeerReciprocalTrustRemoval
             }
+            Self::ResolvePeerWakeAdmission(_) => InputKind::ResolvePeerWakeAdmission,
         }
     }
 }
@@ -13787,6 +13794,7 @@ pub enum InputKind {
     RecordMemberDispatchAdmissionLineage,
     RecordMemberInstructionLineage,
     AuthorizeExternalPeerReciprocalTrustRemoval,
+    ResolvePeerWakeAdmission,
 }
 
 pub mod signals {
@@ -15913,6 +15921,12 @@ pub mod effects {
         pub peer_id: PeerId,
         pub epoch: u64,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PeerWakeAdmissionResolved {
+        pub agent_identity: AgentIdentity,
+        pub signer_peer_id: PeerId,
+        pub linked: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -16129,6 +16143,7 @@ pub enum Effect {
     ExternalPeerReciprocalTrustRemovalRequested(
         effects::ExternalPeerReciprocalTrustRemovalRequested,
     ),
+    PeerWakeAdmissionResolved(effects::PeerWakeAdmissionResolved),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -16338,6 +16353,7 @@ pub enum EffectKind {
     DeclaredRosterSealRefused,
     MemberDispatchAdmissionResolved,
     ExternalPeerReciprocalTrustRemovalRequested,
+    PeerWakeAdmissionResolved,
 }
 
 pub mod command_capabilities {
@@ -18519,6 +18535,7 @@ pub enum TransitionId {
     RecordMemberInstructionLineageStopped,
     AuthorizeExternalPeerReciprocalTrustRemovalRunning,
     AuthorizeExternalPeerReciprocalTrustRemovalStopped,
+    ResolvePeerWakeAdmissionRunning,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

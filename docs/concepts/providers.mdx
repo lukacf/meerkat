@@ -469,7 +469,7 @@ exactly one source:
 
 **Refusal.** Meerkat never lowers a level, changes the model, moves to another
 route or applies a provider-specific parameter in the level's place. A request
-it cannot honour is refused before any provider request with
+it cannot honour is refused before any inference request with
 `INVALID_PARAMS` and typed data:
 
 ```json
@@ -492,7 +492,7 @@ it cannot honour is refused before any provider request with
 |---|---|
 | `unsupported_level` | The route's source states its levels and the requested one is not among them. `supported` lists them; an empty list means the route or the model takes no level. |
 | `supported_levels_unknown` | No source states the levels: a model id with no catalog row, a Copilot model whose list entry states none, a self-hosted model with none declared. `supported` and `facts` are `null`. |
-| `supported_levels_unavailable` | The source exists and cannot be read now: the Copilot account's model list is not loaded yet. The one transient reason: `retryable` is `true`, and the same request can succeed later with no configuration change. |
+| `supported_levels_unavailable` | The source exists and cannot be read now: the Copilot account's model list is not loaded yet. This is the only reason that can be retryable. A known `new_sign_in_required` cause makes this instance non-retryable; absent or unknown causes retain the reason's released retryability. |
 | `conflicting_provider_effort` | The request also sets a provider-specific effort with another level (`conflicting_param`, `conflicting_level`). An equal one is accepted. |
 | `conflicting_thinking_budget` | The request also sets a thinking budget: a budget and a level are two controls. |
 | `conflicting_thinking_type` | The request also sets a thinking type the model does not accept with the level on that route. |
@@ -510,6 +510,52 @@ source of `supported`: `catalog`,
 `account` or `operator`. The reason vocabulary is closed. The route names and
 `facts` may grow, so a client keeps a value it does not know. Read the fields,
 never the message text.
+
+A refusal can carry two optional diagnostics:
+
+- `cause` is an open string. `token_exchange_unavailable` identifies a held
+  transient token-exchange outage. `token_exchange_refused` identifies a
+  token exchange the provider refused while naming neither a rate limit nor
+  an action on the account. `new_sign_in_required` identifies a device
+  sign-in lease that requires a new sign-in; a provider does not report it for
+  an operator-token source or infer it from an absent lease. Keep unknown values.
+- `not_before` is an absolute RFC3339 eligibility time already held by the
+  account, written in UTC. It is not a countdown or a promise that retrying
+  then will succeed. Absent means no time was reported, not that no deadline
+  applies. A refusal whose `not_before` is not an RFC3339 timestamp is
+  outside the documented shape: neither the typed reader nor an SDK parser
+  reads it.
+
+For a device sign-in the built-in Copilot backend reports three causes.
+`new_sign_in_required`: the lease requires a new sign-in, and that refusal's
+`retryable` is `false`. The other two are reported while the account's last
+token exchange left it no token to serve, and keep `retryable` `true`:
+`token_exchange_unavailable` for an outage (a network failure or timeout,
+HTTP 408, 429 or 5xx, or a 403 GitHub marks as a rate limit), with
+`not_before` when the exchange sent `Retry-After`; and
+`token_exchange_refused` for a 403 that names neither a rate limit nor an
+action on the account. That answer does not say whether a retry passes, and
+`retryable` stays `true` because only a cause known to need a person makes
+it `false`: try again, and if it is refused again, sign in again or check
+the account's access (the Copilot subscription, the organization's policy).
+A request that has to build a client during such a refused exchange (a
+session create, for one) judges no level: it answers the provider-auth
+failure `kind: "source_unavailable"` with `detail:
+"token_exchange_refused"`, and its message ends with the same advice.
+Every other refusal arrives without a cause or a time, and `retryable` keeps
+the released reason-based answer. When the sign-in cause is reported, when
+the answer is a provider-auth failure instead, and what to do then:
+[A Copilot account that needs a new sign-in](#a-copilot-account-that-needs-a-new-sign-in).
+
+An absent `cause` means **cause unknown**. Absence says nothing about
+whether sign-in is required. Compaction's level check does not call the
+diagnostic hook, and a level refused there is not delivered as a typed
+refusal: that compaction fails with a class and a message, and the run goes
+on. With an absent or unknown cause,
+retryability retains the released answer from `reason`; a known
+`new_sign_in_required` cause makes it false. Other reasons remain
+non-retryable. Read the server's `retryable` value as sent; Meerkat does not
+automatically retry a refused level.
 
 The refusal has the same shape wherever it is raised: when the session is
 created or resumed, on a turn that changes the level or the model, and before
@@ -605,6 +651,102 @@ params name a level, which is then seated with them. Add
 `"reasoning_effort"` to the profile's `resume_overrides` to make the profile
 decide it on resume in every case: the level its `provider_params` name, or
 none.
+
+### A Copilot account that needs a new sign-in
+
+A GitHub Copilot device sign-in can come to need renewing (the auth guide's
+[Log in](/guides/auth#log-in) section says when). From then on a person has
+to sign in again, and Meerkat says so in typed data instead of text. A caller
+gets one of two typed answers, and both mean "sign in again". Which one
+depends on whether the request is judged on a client the session already
+has, or has to build a client first.
+
+| The request | The answer |
+|---|---|
+| A live session's level is judged (at the start of a run and before each provider request in it) while the account holds no model list and its device sign-in requires a new sign-in. A plain turn of a live session that holds a level is this case. | The level refusal, with its cause: `reason: "supported_levels_unavailable"`, `cause: "new_sign_in_required"`, `retryable: false`. Its text ends "Sign in again before making a new request." |
+| The request has to build a client on that account first: creating a session, a turn that sets or changes the level (or changes the model, the provider or the auth binding), and any turn of a stored session that is not live. | The provider-auth failure, with no level refusal: `cause: "provider_auth"`, `kind: "user_reauth_required"`, the `provider`, and `realm_id` and `binding_id` when the session names a binding. The build fails before a level is judged. A turn that failed for it after its input was stored is answered with the same typed data over JSON-RPC only, to the request that waits on the turn; the turn's stored error, a later read of its receipt, the CLI's failed-turn document and the MCP server's answer of a failed live turn hold the failure's sentence, not the typed data. |
+| Any other state of the account: its list is only not loaded yet, the account was logged out, or the route uses an operator token (`github_copilot_token`) and not the device sign-in. | No `cause`. A level refused because the list is not loaded keeps the released answer, `retryable: true`. |
+
+The level refusal with its cause:
+
+```json
+{
+  "kind": "reasoning_effort_refused",
+  "retryable": false,
+  "reasoning_effort_refusal": {
+    "requested": "high",
+    "provider": "openai",
+    "model": "gpt-5.4",
+    "route": { "backend": "copilot", "api": "responses" },
+    "reason": "supported_levels_unavailable",
+    "supported": null,
+    "facts": null,
+    "cause": "new_sign_in_required"
+  }
+}
+```
+
+The provider-auth failure (read `cause` and `kind`):
+
+```json
+{
+  "cause": "provider_auth",
+  "kind": "user_reauth_required",
+  "provider": "openai",
+  "realm_id": "global",
+  "binding_id": "copilot_openai",
+  "agent_build_failure_cause": "LlmIdentityUnresolvable"
+}
+```
+
+The cause is read from the account's sign-in state as it stands when the
+level is judged. Reading it sends nothing and changes nothing. A turn of a
+live session whose level is not refused, and that reaches its provider
+request on such an account, fails at that request on authentication: a
+failed turn that is not retryable, with no level refusal.
+
+**What to do.** Have a person sign in again. For the device sign-in that is
+`rkat auth login copilot`. Then send the request again. Do not repeat it
+before the sign-in: `retryable` is `false`, and Meerkat does not retry a
+refused level for the caller. A running host takes the new sign-in
+whether it was made through the host (its own login methods) or in another
+process while the host runs (`rkat auth login copilot` in a terminal beside
+a long-lived server): a host whose sign-in requires a new one takes a
+stored sign-in of the same credential that was published after the refused
+one. It takes each stored sign-in at most once: if the provider refuses
+that one too, the host is refused again until a still later sign-in is
+stored. This holds for every provider sign-in kept in the managed store,
+not only Copilot's. The order is the stored sign-ins' publication time: two
+machines that share one credential store with clocks apart can leave a
+later sign-in untaken until the host restarts, or take an older one once
+(and be refused once).
+
+After the sign-in the request is judged again from the account's state at
+that moment, and neither the `cause` nor the `retryable` of the earlier
+answer carries over: read the new answer. A request that builds a client (a
+new session, a new `rkat run`, a turn of a stored session that is not live)
+resolves the account's binding again. The live session that was refused
+takes the same turn again, unchanged. A refused level sends no inference
+request, so the retried turn itself brings the account up to date: before a
+level is refused because the account's model list is not loaded, the client
+reads the stored sign-in, exchanges it when it changed, and loads the model
+list, and the level is then judged on that list. This happens once wherever
+the level is judged before a request (at the start of a run, when a session
+is built, when a turn changes the level), not between two requests of a run,
+and can send a token exchange and a model-list request. A sign-in that still requires a new one is not exchanged again: the
+turn is refused with the same cause and nothing is sent.
+
+A refusal with no `cause` and `retryable: true` is the temporary case (the
+list is not loaded yet, for example because the model listing was
+unavailable): nobody has to sign in. The same turn is taken once the list
+can be read; the account asks for its list again thirty seconds after a
+failed listing, at the start of the next run that needs it.
+
+**A cause you do not know.** `cause` is an open string. A value a caller
+does not know (from a newer server) is kept as sent and is not a request to
+sign in: only `new_sign_in_required` is. The Python, TypeScript and Web SDKs
+keep such a value in the refusal's `cause` and classify the refusal by its
+`reason` alone, as they do when no cause is sent.
 
 ## Provider Parameters
 

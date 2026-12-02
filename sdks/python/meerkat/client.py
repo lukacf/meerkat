@@ -244,6 +244,8 @@ from .generated.types import (
     WireMemberToolDeclaration,
     WorkEventsResult,
     WorkItemsResult,
+    WorkWaitStatusPage,
+    WorkWaitStatusRequest,
     WireLiveProviderInputLatency,
     WireLiveProviderInputLatencyReading,
 )
@@ -3520,6 +3522,23 @@ class MeerkatClient:
             "workgraph/attention/list", _wire_params(params or {})
         )
         return AttentionListResult.from_wire(raw)
+
+    async def list_workgraph_waits(
+        self,
+        params: WorkWaitStatusRequest | None = None,
+    ) -> WorkWaitStatusPage:
+        """Read how WorkGraph waits and their wakes stand.
+
+        With no params the answer lists, newest first, the waits that are
+        still waiting and the waits that owe a wake. ``waiter`` keeps the
+        waits of one waiter, ``item_id`` the waits on one item and
+        ``owed_only`` the waits that owe a wake. A wait that ended and owes
+        nothing is read by its ``wait_id``. A row holds the wait's own
+        facts: what it waits for, its deadline, how it stands, and how each
+        of its two wakes stands.
+        """
+        raw = await self._request("workgraph/waits", _wire_params(params or {}))
+        return WorkWaitStatusPage.from_wire(raw)
 
     async def mcp_add(
         self,

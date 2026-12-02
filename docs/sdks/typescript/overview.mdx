@@ -491,7 +491,8 @@ the model or its route does not accept rejects the call with a
 `MeerkatError` whose `code` is `"-32602"` (invalid params);
 `reasoningEffortRefusal(error)` returns the typed refusal
 (`requested`, `provider`, `model`, `route`, `reason`, `supported`, `facts`,
-`conflictingParam`, `conflictingLevel`, `transient`), or `undefined` for any
+`conflictingParam`, `conflictingLevel`, `cause`, `notBefore`, `retryable`,
+`transient`), or `undefined` for any
 other error:
 
 ```typescript
@@ -503,7 +504,7 @@ try {
   const refusal = reasoningEffortRefusal(error);
   if (!refusal) throw error;
   if (refusal.transient) {
-    // The account's model list is not loaded yet: ask again later.
+    // This instance permits a later attempt; recovery is not promised.
   } else {
     console.log(refusal.reason, refusal.supported);
   }
@@ -511,9 +512,30 @@ try {
 ```
 
 `reason` is one of the eight closed reasons
-(`REASONING_EFFORT_REFUSAL_REASONS`); `transient` is true only for
-`supported_levels_unavailable`. A refusal with a reason this SDK does not
-know is not parsed, and `error.details` keeps the data as sent. The route's
+(`REASONING_EFFORT_REFUSAL_REASONS`). `transient` classifies the instance:
+it is true only for `supported_levels_unavailable` without the known
+`new_sign_in_required` cause. Other reasons remain false. An absent `cause`
+means **cause unknown**: it says nothing about sign-in and retains the
+released reason-based answer, as an unknown cause string does. The built-in
+Copilot backend reports `new_sign_in_required` for a device sign-in, and two
+causes that stay transient while the account's token exchange left it no
+token: `token_exchange_unavailable` (an outage) and
+`REASONING_CAUSE_TOKEN_EXCHANGE_REFUSED` (`"token_exchange_refused"`: a
+refusal that names neither a rate limit nor an account action; try again,
+and if it is refused again have the person sign in again or check the
+account's access). `cause` is an open string;
+`notBefore` is an
+optional absolute RFC3339 timestamp kept as sent, not a countdown or
+recovery promise. Absent means no time was reported, not that no deadline
+applies; a refusal whose `not_before` is not an RFC3339 timestamp is not
+parsed (`undefined`).
+
+`retryable` preserves the server's outer value when present, independently
+of `transient`. Older SDKs ignore these new diagnostic fields and can report
+`transient: true` alongside `retryable: false` for a new-sign-in refusal. A
+refusal with a reason this SDK does not know is not parsed, and
+`error.details` keeps the data as sent. Malformed diagnostics do not erase
+that raw data. The route's
 names and `facts` are advisory and kept as strings. `route`, `supported` and
 `facts` are always present in the refusal data: `null` when they have no
 value, never left out. One case is not recognisable by its data kind: a
@@ -525,6 +547,86 @@ the `reasoning_effort` block of a run result (the level requested and one
 `sent` row per distinct resolution), and
 `parseReasoningEffortResolution(...)` the resolution `run_started`,
 `run_resumed` and `request_reasoning_effort_resolved` carry.
+
+**A Copilot account that needs a new sign-in.** When a GitHub Copilot device
+sign-in has to be renewed, a call rejects in one of two typed forms. Both
+mean that a person has to sign in again:
+
+- **The level refusal with its cause.** `reasoningEffortRefusal(error)`
+  returns a refusal whose `cause` is `REASONING_CAUSE_NEW_SIGN_IN_REQUIRED`
+  (`"new_sign_in_required"`), with `reason: "supported_levels_unavailable"`,
+  `transient: false` and `retryable: false`. You get this form from a turn
+  of a live session at the level the session already holds
+  (`session.turn(...)` that names no level, or repeats the held one), when
+  that level is judged while the account holds no model list and its device
+  sign-in requires a new sign-in.
+- **The provider-auth failure.** Where Meerkat has to build a client first,
+  the build fails before a level is judged, so there is no refusal to parse:
+  `reasoningEffortRefusal(error)` returns `undefined`, `error.code` is
+  `"-32603"`, and `error.details` hold `cause: "provider_auth"` and
+  `kind: "user_reauth_required"`, with `provider`, and `realm_id` and
+  `binding_id` when the session names a binding. You get this form from
+  `createSession(...)`, from a turn that sets or changes the level (or
+  changes the model, the provider or the auth binding), and from any turn of
+  a stored session that is not live. A failure of `kind:
+  "source_unavailable"` can also hold `detail: "token_exchange_refused"`
+  (GitHub refused the Copilot token exchange without naming a reason): it
+  may pass by itself, and if it keeps coming back a person signs in again
+  or checks the account's access.
+
+```typescript
+import {
+  MeerkatError,
+  REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
+  reasoningEffortRefusal,
+} from "@rkat/sdk";
+
+try {
+  await session.turn("Continue");
+} catch (error) {
+  const refusal = reasoningEffortRefusal(error);
+  const raw = error instanceof MeerkatError ? error.details : undefined;
+  const details =
+    typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+  if (refusal?.cause === REASONING_CAUSE_NEW_SIGN_IN_REQUIRED) {
+    // A live session's level was judged: ask the person to sign in again.
+  } else if (details.cause === "provider_auth" && details.kind === "user_reauth_required") {
+    // No client could be built: ask the person to sign in again.
+  } else {
+    throw error;
+  }
+}
+```
+
+Every other state of the account names no cause: a list that is only not
+loaded yet, a logged-out account and a route on an operator token give a
+refusal without `cause`, and `transient` and `retryable` keep the reason's
+answer. A `cause` this SDK does not know (from a newer server) is kept in
+`cause` as sent and is never read as "sign in": compare with
+`REASONING_CAUSE_NEW_SIGN_IN_REQUIRED` and treat any other value as cause
+unknown.
+
+What to do: have the person sign in again (`rkat auth login copilot` for the
+device sign-in), then send the request again. Do not repeat it before the
+sign-in, and read the new answer: it is judged from the account's state at
+that moment. The session that was refused takes the same turn again after
+the sign-in: the start of its run reads the new sign-in and loads the
+account's model list before the level is judged. A running host takes the
+new sign-in whether it was made through the host or in another process
+(`rkat auth login copilot` in a terminal beside a long-lived `rkat-rpc`):
+the stored sign-in is read at the start of the run, and one published after
+the refused sign-in is taken, once. A request that builds a
+client (for example a new session) resolves the account's binding again; see
+[A Copilot account that needs a new sign-in](/concepts/providers#a-copilot-account-that-needs-a-new-sign-in).
+
+On the event stream, a run that failed for the refusal carries it in the
+`run_failed` event's `errorReport.reason`:
+`{ reasonType: "reasoning_effort_refused", refusal }`, the refusal's `cause`
+included. The provider-auth failure is not a reason: no `reason_type` names
+it, and a failed turn's error holds the failure's sentence in `detail`, not
+typed data. The typed failure is the error of the request that waits on the
+turn (a `MeerkatError` whose `details` hold `cause: "provider_auth"`, `kind`
+and `provider`), as for a session build.
 
 A turn that would change the model identity of a session that has unfinished
 work is not queued behind that work (the rule of the JSON-RPC turn requests:

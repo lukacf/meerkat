@@ -2911,14 +2911,15 @@ impl MeerkatMachine {
         };
         // The target is looked at once, here: one answer says whether a
         // client for it can be built now and whether it takes the level the
-        // session holds. A target that definitely refuses the level is
-        // evidence for generated authority, which denies the switch below. A
-        // target that can be built and whose levels cannot be read now is
-        // neither accepted nor refused: the switch is carried out on that
-        // evidence, as it was before the level was judged. A look that fails
-        // for any other reason decides nothing and holds the request, as
-        // before. A target that is already applied is not looked at: the
-        // switch has happened.
+        // session holds. A target that refuses the level, with a refusal
+        // that cannot pass by itself, is evidence for generated authority,
+        // which denies the switch below. A target that can be built and
+        // whose levels cannot be read now, with a refusal that may pass by
+        // itself, is neither accepted nor refused: the switch is carried out
+        // on that evidence, as it was before the level was judged. A look
+        // that fails for any other reason decides nothing and holds the
+        // request, as before. A target that is already applied is not looked
+        // at: the switch has happened.
         let evidence = if !target_already_applied && target_carries_transcript {
             match self
                 .inspect_switch_target(
@@ -2937,14 +2938,17 @@ impl MeerkatMachine {
                     inspected_identity: None,
                 },
                 // The host built the target's client and could not read the
-                // levels its route accepts. Holding the request here would
-                // stop the session's runtime for a condition that passes by
-                // itself, so the switch is carried out and the session goes
-                // on serving: each request is refused, typed and as
-                // retryable, by the check before every provider request,
-                // until the levels can be read.
+                // levels its route accepts, and the refusal says a later
+                // identical request may succeed. Holding the request here
+                // would stop the session's runtime for a condition that
+                // passes by itself, so the switch is carried out and the
+                // session goes on serving: each request is refused, typed
+                // and as retryable, by the check before every provider
+                // request, until the levels can be read. (A refusal that
+                // cannot pass by itself never arrives here: the look answers
+                // it as `Refused`.)
                 Err(RuntimeDriverError::ReasoningEffortRefused(refusal))
-                    if refusal.reason.is_transient() =>
+                    if refusal.is_retryable() =>
                 {
                     tracing::warn!(
                         session_id = %session_id,
@@ -3242,14 +3246,18 @@ impl MeerkatMachine {
     /// ([`SessionLlmReconfigureHost::inspect_target_session_llm_identity`])
     /// and turn its answer into the evidence the routing machine reads.
     ///
-    /// Only a typed refusal of the level that is not transient becomes
-    /// `Refused`: it is what a caller's own set of that level on that target
-    /// is refused with. It is evidence, not a decision: generated authority
-    /// denies the request, or matches no arm when the request must not be
-    /// denied. Every other error is returned and decides nothing here: the
-    /// caller carries a committed switch out on the typed refusal that says
-    /// the levels cannot be read now, holds it on any other, and fails a
-    /// direct request on each.
+    /// Only a typed refusal of the level that cannot pass by itself becomes
+    /// `Refused`, by the refusal's own
+    /// [`meerkat_core::ReasoningEffortRefusal::is_retryable`]: a reason that
+    /// is not transient, or levels that cannot be read while the client
+    /// names a cause that needs a person (a new sign-in). It is what a
+    /// caller's own set of that level on that target is refused with. It is
+    /// evidence, not a decision: generated authority denies the request, or
+    /// matches no arm when the request must not be denied. Every other error
+    /// is returned and decides nothing here: the caller carries a committed
+    /// switch out on the typed refusal that says the levels cannot be read
+    /// now and may be read later, holds it on any other, and fails a direct
+    /// request on each.
     async fn inspect_switch_target(
         &self,
         session_id: &SessionId,
@@ -3274,9 +3282,7 @@ impl MeerkatMachine {
                 self.note_legacy_host_trust(session_id).await;
                 Ok(TargetReasoningEffortVerdict::LegacyUnverified)
             }
-            Err(RuntimeDriverError::ReasoningEffortRefused(refusal))
-                if !refusal.reason.is_transient() =>
-            {
+            Err(RuntimeDriverError::ReasoningEffortRefused(refusal)) if !refusal.is_retryable() => {
                 tracing::warn!(
                     session_id = %session_id,
                     request_id = %request_id.0,

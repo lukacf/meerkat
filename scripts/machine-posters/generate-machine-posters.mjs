@@ -1133,6 +1133,7 @@ const POSTER_COVERAGE_KNOWN_GAPS = new Set([
   "dsl_mob_store_restore_lifecycle_machine",
   "dsl_mob_hosted_set_lifecycle_machine",
   "dsl_host_store_writer_fence_machine",
+  "dsl_work_wait_lifecycle_machine",
 ]);
 
 // `--check` drift gate, part 1 (COVERAGE): every canonical machine must be

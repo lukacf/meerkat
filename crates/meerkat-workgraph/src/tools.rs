@@ -96,6 +96,10 @@ impl WorkGraphToolError {
 /// tool list and the dispatch surface, and the compiler forces the exhaustive
 /// `name()`/`description()`/`schema()` matches (and the dispatch match in
 /// the attention-scoped dispatcher) to acknowledge it.
+///
+/// This is the catalog as first released: a tool this crate adds later and
+/// a host serves is described by [`WorkGraphHostedToolContract`] and appears
+/// only in the offered lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
 pub enum WorkGraphToolContract {
     Create,
@@ -218,6 +222,84 @@ impl WorkGraphToolContract {
     }
 }
 
+/// WorkGraph tools added after the catalog's first release, each offered
+/// only where a host serves it.
+///
+/// A hosted tool is described here, beside [`WorkGraphToolContract`], and
+/// is in no catalog list: it follows the released catalog in the offered
+/// lists ([`offered_workgraph_tools_list`],
+/// [`offered_unscoped_workgraph_tools_list`], a
+/// [`WorkGraphToolSurface`](crate::WorkGraphToolSurface)) while
+/// [`Self::is_offered`] answers yes, and a dispatch looks a name up in the
+/// released catalog first, then here. As for the released catalog, the
+/// variant list IS the list of hosted tools, in declaration order.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumIter)]
+pub enum WorkGraphHostedToolContract {
+    /// `workgraph_wait`: wait for an item to close, until a deadline. Served
+    /// by a host that fires wait deadlines.
+    Wait,
+    /// `workgraph_wait_status`: how a waiter's waits stand and how their
+    /// wakes stand. A read, served wherever the store keeps waits.
+    WaitStatus,
+}
+
+impl WorkGraphHostedToolContract {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Wait => "workgraph_wait",
+            Self::WaitStatus => "workgraph_wait_status",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Wait => {
+                "Wait for a WorkGraph item to close, until a deadline. The waiter is woken once when the item closes; if `deadline_at` passes first, the waiter and the item's owner are each woken once. Returns the wait at once and never blocks the turn. The deadline is armed as a schedule the caller can see in its schedule list; deleting or pausing that schedule does not cancel the wait."
+            }
+            Self::WaitStatus => {
+                "Read how a waiter's waits stand. Per wait: its item, its deadline, its state (`waiting`, `satisfied`, `timed_out`) and how each of its two wakes stands (`not_owed`, `owed`, `delivered`, `undeliverable`, `owner_not_found`), the waiter's and the item owner's. Lists the waits that are still waiting and the waits that owe a wake, newest first; a wait that ended and owes nothing is read with `wait_id`. A wait of another waiter is answered as a wait that does not exist. A wake stays `owed` until a host delivers it."
+            }
+        }
+    }
+
+    fn schema(self) -> Value {
+        match self {
+            Self::Wait => wait_schema(),
+            Self::WaitStatus => wait_status_schema(),
+        }
+    }
+
+    fn definition(self) -> Value {
+        tool(self.name(), self.description(), self.schema())
+    }
+
+    pub const fn is_unscoped_surface_allowed(self) -> bool {
+        match self {
+            Self::Wait | Self::WaitStatus => true,
+        }
+    }
+
+    /// Whether this tool is offered over `service` now. The wait is offered
+    /// only while a host has a timer installed for the service's store,
+    /// because a wait whose deadline nothing fires must not be opened. The
+    /// answer is read when it is asked for; a dispatch asks again. The
+    /// status read opens nothing and fires nothing: it is offered wherever
+    /// the service's store keeps waits a host can serve, with or without a
+    /// timer installed.
+    pub fn is_offered(self, service: &WorkGraphService) -> bool {
+        match self {
+            Self::Wait => service.wait_timer().is_some(),
+            Self::WaitStatus => service.wait_timer_slot().is_some(),
+        }
+    }
+
+    /// The hosted tool of this name, if there is one.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::iter().find(|contract| contract.name() == name)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkGraphToolSource {
@@ -286,18 +368,54 @@ pub fn workgraph_platform_capability_manifest(
         .collect()
 }
 
-/// The names of every WorkGraph tool, including the attention-scoped ones
-/// only a runtime-scoped surface advertises.
+/// The names of every tool of the released WorkGraph catalog, including the
+/// attention-scoped ones only a runtime-scoped surface advertises. The
+/// hosted tools are named by [`workgraph_hosted_tool_names`].
 pub fn workgraph_tool_names() -> Vec<&'static str> {
     WorkGraphToolContract::iter()
         .map(|contract| contract.name())
         .collect()
 }
 
+/// The names of every hosted WorkGraph tool, whether or not a host serves
+/// it now: with [`workgraph_tool_names`], every tool name this crate can
+/// provide.
+pub fn workgraph_hosted_tool_names() -> Vec<&'static str> {
+    WorkGraphHostedToolContract::iter()
+        .map(|contract| contract.name())
+        .collect()
+}
+
+/// The definitions of every tool of the released WorkGraph catalog. This is
+/// the catalog, not an offer: a surface that shows tools to a caller over a
+/// service lists [`offered_workgraph_tools_list`].
 pub fn workgraph_tools_list() -> Vec<Value> {
     WorkGraphToolContract::iter()
         .map(|contract| tool(contract.name(), contract.description(), contract.schema()))
         .collect()
+}
+
+/// The tools offered over `service` now: [`workgraph_tools_list`], followed
+/// by every hosted tool whose [`WorkGraphHostedToolContract::is_offered`]
+/// answers yes.
+pub fn offered_workgraph_tools_list(service: &WorkGraphService) -> Vec<Value> {
+    let mut tools = workgraph_tools_list();
+    tools.extend(
+        WorkGraphHostedToolContract::iter()
+            .filter(|contract| contract.is_offered(service))
+            .map(WorkGraphHostedToolContract::definition),
+    );
+    tools
+}
+
+/// Every tool definition this crate has, whether or not it is offered: the
+/// released catalog followed by the hosted tools. A surface builds its
+/// definitions from this once and names what a scope blocks with it; what
+/// it offers is asked of the service each time.
+pub(crate) fn all_workgraph_tool_definitions() -> Vec<Value> {
+    let mut tools = workgraph_tools_list();
+    tools.extend(WorkGraphHostedToolContract::iter().map(WorkGraphHostedToolContract::definition));
+    tools
 }
 
 /// Public WorkGraph MCP/default surface.
@@ -306,6 +424,10 @@ pub fn workgraph_tools_list() -> Vec<Value> {
 /// witness before dispatch, so they are advertised only by
 /// [`WorkGraphToolSurface::with_attention_projection`](crate::WorkGraphToolSurface::with_attention_projection)
 /// and rejected by [`handle_unscoped_workgraph_tools_call`].
+///
+/// This is the catalog of that surface, not an offer: a surface that shows
+/// tools to a caller over a service lists
+/// [`offered_unscoped_workgraph_tools_list`].
 pub fn unscoped_workgraph_tools_list() -> Vec<Value> {
     WorkGraphToolContract::iter()
         .filter(|contract| contract.is_unscoped_surface_allowed())
@@ -313,13 +435,34 @@ pub fn unscoped_workgraph_tools_list() -> Vec<Value> {
         .collect()
 }
 
+/// The tools of the public surface offered over `service` now:
+/// [`unscoped_workgraph_tools_list`], followed by every hosted tool of that
+/// surface whose [`WorkGraphHostedToolContract::is_offered`] answers yes.
+pub fn offered_unscoped_workgraph_tools_list(service: &WorkGraphService) -> Vec<Value> {
+    let mut tools = unscoped_workgraph_tools_list();
+    tools.extend(
+        WorkGraphHostedToolContract::iter()
+            .filter(|contract| {
+                contract.is_unscoped_surface_allowed() && contract.is_offered(service)
+            })
+            .map(WorkGraphHostedToolContract::definition),
+    );
+    tools
+}
+
 pub async fn handle_unscoped_workgraph_tools_call(
     service: &WorkGraphService,
     name: &str,
     arguments: &Value,
 ) -> Result<Value, WorkGraphToolError> {
-    let contract = WorkGraphToolContract::parse(name)?;
-    if !contract.is_unscoped_surface_allowed() {
+    let allowed = match WorkGraphToolContract::parse(name) {
+        Ok(contract) => contract.is_unscoped_surface_allowed(),
+        Err(unknown) => match WorkGraphHostedToolContract::from_name(name) {
+            Some(hosted) => hosted.is_unscoped_surface_allowed(),
+            None => return Err(unknown),
+        },
+    };
+    if !allowed {
         return Err(WorkGraphToolError::new(
             WorkGraphToolErrorCode::NotFound,
             format!("unknown WorkGraph tool '{name}'"),
@@ -351,6 +494,10 @@ pub(crate) async fn handle_workgraph_tools_call(
 /// dispatch and the whole item on a host's direct call. A call's `answer`
 /// argument names the other. `links` is what the surface lets a read
 /// answer of an item's links; no argument of the call changes it.
+///
+/// A name the released catalog does not hold is looked up among the hosted
+/// tools. A hosted tool answers its own result: neither `unnamed` nor
+/// `links` reaches it, and it reads no `answer` argument.
 pub(crate) async fn run_workgraph_tools_call(
     service: &WorkGraphService,
     name: &str,
@@ -358,7 +505,19 @@ pub(crate) async fn run_workgraph_tools_call(
     unnamed: MutationAnswer,
     links: &LinkScope,
 ) -> Result<Value, WorkGraphToolError> {
-    match WorkGraphToolContract::parse(name)? {
+    // The released catalog first, then the hosted tools.
+    let contract = match WorkGraphToolContract::parse(name) {
+        Ok(contract) => contract,
+        Err(unknown) => {
+            return match WorkGraphHostedToolContract::from_name(name) {
+                Some(hosted) => {
+                    handle_hosted_workgraph_tools_call(service, hosted, arguments).await
+                }
+                None => Err(unknown),
+            };
+        }
+    };
+    match contract {
         WorkGraphToolContract::Create => {
             let answer = MutationAnswer::of(arguments, unnamed)?;
             // The released request and, beside it in the same arguments, the
@@ -512,6 +671,97 @@ pub(crate) async fn run_workgraph_tools_call(
                 .map_err(map_error)?;
             page_value(&page)
         }
+    }
+}
+
+async fn handle_hosted_workgraph_tools_call(
+    service: &WorkGraphService,
+    contract: WorkGraphHostedToolContract,
+    arguments: &Value,
+) -> Result<Value, WorkGraphToolError> {
+    match contract {
+        WorkGraphHostedToolContract::Wait => {
+            // Asked again at every call, whatever a list said earlier: with
+            // no timer installed nothing would fire the deadline.
+            if !contract.is_offered(service) {
+                return Err(wait_not_offered());
+            }
+            let request: crate::wait::OpenWorkWaitRequest = parse(arguments)?;
+            let receipt = service
+                .open_wait_with_timer(request)
+                .await
+                .map_err(map_wait_open_error)?;
+            serde_json::to_value(&receipt).map_err(|err| {
+                WorkGraphToolError::new(
+                    WorkGraphToolErrorCode::InternalError,
+                    format!("WorkGraph wait receipt is not encodable: {err}"),
+                )
+            })
+        }
+        WorkGraphHostedToolContract::WaitStatus => {
+            if !contract.is_offered(service) {
+                return Err(WorkGraphToolError::new(
+                    WorkGraphToolErrorCode::CapabilityUnavailable,
+                    "this WorkGraph store keeps no waits",
+                ));
+            }
+            let params: WaitStatusParams = parse(arguments)?;
+            let mut request = crate::WorkWaitStatusRequest::of_waiter(params.waiter);
+            request.realm_id = params.realm_id;
+            request.namespace = params.namespace;
+            request.wait_id = params.wait_id;
+            request.item_id = params.id;
+            request.owed_only = params.owed_only;
+            request.limit = params.limit;
+            let page = service.wait_status(request).await.map_err(map_error)?;
+            serde_json::to_value(&page).map_err(|err| {
+                WorkGraphToolError::new(
+                    WorkGraphToolErrorCode::InternalError,
+                    format!("WorkGraph wait status is not encodable: {err}"),
+                )
+            })
+        }
+    }
+}
+
+/// The arguments of the raw `workgraph_wait_status`. `waiter` names whose
+/// waits are read; a host that serves the tool to an agent binds it and
+/// never takes it from the agent.
+#[derive(Debug, Deserialize)]
+struct WaitStatusParams {
+    waiter: crate::GoalAttentionTarget,
+    #[serde(default)]
+    wait_id: Option<crate::WorkWaitId>,
+    #[serde(default)]
+    id: Option<WorkItemId>,
+    #[serde(default)]
+    owed_only: bool,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    realm_id: Option<String>,
+    #[serde(default)]
+    namespace: Option<WorkNamespace>,
+}
+
+/// The refusal of a wait where no host fires deadlines.
+fn wait_not_offered() -> WorkGraphToolError {
+    WorkGraphToolError::new(
+        WorkGraphToolErrorCode::CapabilityUnavailable,
+        crate::wait_host::WorkWaitOpenError::TimerNotInstalled.to_string(),
+    )
+}
+
+fn map_wait_open_error(error: crate::wait_host::WorkWaitOpenError) -> WorkGraphToolError {
+    match error {
+        crate::wait_host::WorkWaitOpenError::WorkGraph(error) => map_error(error),
+        // No timer, or a timer that did not arm: what this call needs is not
+        // available here, and no wait was opened.
+        unavailable @ (crate::wait_host::WorkWaitOpenError::TimerNotInstalled
+        | crate::wait_host::WorkWaitOpenError::Timer(_)) => WorkGraphToolError::new(
+            WorkGraphToolErrorCode::CapabilityUnavailable,
+            unavailable.to_string(),
+        ),
     }
 }
 
@@ -1124,6 +1374,42 @@ fn close_schema() -> Value {
     object(properties, &["id", "expected_revision"])
 }
 
+fn wait_schema() -> Value {
+    let mut properties = base_properties();
+    properties.extend([
+        ("id".to_string(), json!({ "type": "string" })),
+        (
+            "until".to_string(),
+            json!({ "type": "string", "enum": ["closed"] }),
+        ),
+        (
+            "deadline_at".to_string(),
+            json!({ "type": "string", "format": "date-time" }),
+        ),
+        ("waiter".to_string(), goal_attention_target_schema()),
+    ]);
+    object(properties, &["id", "until", "deadline_at", "waiter"])
+}
+
+fn wait_status_schema() -> Value {
+    let mut properties = base_properties();
+    properties.extend([
+        ("waiter".to_string(), goal_attention_target_schema()),
+        ("wait_id".to_string(), json!({ "type": "string" })),
+        ("id".to_string(), json!({ "type": "string" })),
+        ("owed_only".to_string(), json!({ "type": "boolean" })),
+        (
+            "limit".to_string(),
+            json!({
+                "type": "integer",
+                "minimum": 1,
+                "maximum": crate::WORK_WAIT_STATUS_MAX_LIMIT,
+            }),
+        ),
+    ]);
+    object(properties, &["waiter"])
+}
+
 fn link_schema() -> Value {
     let mut properties = base_properties();
     properties.extend([
@@ -1602,10 +1888,65 @@ mod tests {
             }
         }
 
-        for tool in workgraph_tools_list() {
+        for tool in all_workgraph_tool_definitions() {
             let name = tool["name"].as_str().expect("tool name");
             assert_schema_is_provider_safe(name, &tool["inputSchema"]);
         }
+    }
+
+    /// The hosted tools are named by their own contract and by no catalog
+    /// list: their names are pinned to their definitions, none is a name of
+    /// the released catalog, each is found by its name, and each schema has
+    /// the root the catalog's schemas have.
+    #[test]
+    fn hosted_tools_are_named_by_their_contract_and_by_no_catalog_list() {
+        const ROOT_COMBINATORS: &[&str] = &["not", "oneOf", "anyOf", "allOf", "if"];
+        let hosted_names = workgraph_hosted_tool_names();
+        assert_eq!(
+            hosted_names,
+            vec!["workgraph_wait", "workgraph_wait_status"]
+        );
+        let catalog_names = workgraph_tool_names();
+        let every_definition: Vec<String> = all_workgraph_tool_definitions()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_string())
+            .collect();
+        let every_name: Vec<&str> = catalog_names
+            .iter()
+            .chain(hosted_names.iter())
+            .copied()
+            .collect();
+        assert_eq!(every_definition, every_name);
+
+        for contract in WorkGraphHostedToolContract::iter() {
+            let name = contract.name();
+            assert!(!catalog_names.contains(&name), "{name} is a catalog name");
+            assert!(
+                WorkGraphToolContract::parse(name).is_err(),
+                "{name} is not of the released catalog"
+            );
+            assert_eq!(WorkGraphHostedToolContract::from_name(name), Some(contract));
+            for catalog in [workgraph_tools_list(), unscoped_workgraph_tools_list()] {
+                assert!(
+                    catalog.iter().all(|tool| tool["name"] != name),
+                    "{name} is listed by a catalog"
+                );
+            }
+            let schema = contract.schema();
+            let root = schema.as_object().expect("schema root is an object");
+            assert_eq!(root.get("type").and_then(Value::as_str), Some("object"));
+            for keyword in ROOT_COMBINATORS {
+                assert!(
+                    !root.contains_key(*keyword),
+                    "{name} carries root-level `{keyword}`"
+                );
+            }
+        }
+        assert_eq!(
+            WorkGraphHostedToolContract::from_name("workgraph_create"),
+            None
+        );
+        assert!(WorkGraphHostedToolContract::Wait.is_unscoped_surface_allowed());
     }
 
     fn listed_tool<'a>(tools: &'a [Value], name: &str) -> &'a Value {

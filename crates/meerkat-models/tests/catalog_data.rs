@@ -1745,6 +1745,9 @@ fn gemini_4_hydrogen_capability_row_matches_the_official_model_page() {
 ///   refused as `unsupported_level` with the row's levels and `catalog` as
 ///   their source, and the request's params are left as they were.
 #[test]
+// The closure returns the resolver's own result, whose refusal carries its
+// cause and time; the resolver itself allows the same.
+#[allow(clippy::result_large_err)]
 fn gemini_4_hydrogen_and_neon_reasoning_effort_resolves_low_to_high_and_refuses_xhigh() {
     use meerkat_core::lifecycle::run_primitive::{
         GeminiThinkingLevel, ProviderParamsOverride, ProviderTag,

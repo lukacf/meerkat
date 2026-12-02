@@ -17584,6 +17584,44 @@ svg[data-svg=fit],
 .agent-details__work {
   margin: 0 calc(-1 * var(--_cc-panel-pad-x));
 }
+.agent-details__inbox-note {
+  margin: 0 0 12px;
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.45;
+  color: var(--_cc-foreground-muted);
+}
+.agent-details__inbox-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.agent-details__inbox-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 2px;
+  min-height: 28px;
+  border-bottom: 1px solid var(--_cc-viz-grid);
+  font-size: 12.5px;
+  color: var(--_cc-foreground);
+}
+.agent-details__inbox-row:last-child {
+  border-bottom: 0;
+}
+.agent-details__inbox-sender {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.agent-details__inbox-words {
+  color: var(--_cc-foreground-muted);
+}
+.agent-details__inbox-clock {
+  margin-left: auto;
+  color: var(--_cc-foreground-meta);
+}
 .agent-details__work-item .cc-link {
   font-weight: 500;
 }

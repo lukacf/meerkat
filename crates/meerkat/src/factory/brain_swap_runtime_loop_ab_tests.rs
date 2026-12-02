@@ -184,6 +184,9 @@ struct DeferredBrainSwapClient {
 struct ScriptedReasoningRoutes {
     every_client: Option<meerkat_core::ReasoningRouteObservation>,
     for_model: BTreeMap<String, Option<meerkat_core::ReasoningRouteObservation>>,
+    /// What the clients built for a model report when they are asked why
+    /// the levels cannot be read. A model without an entry reports nothing.
+    unavailable_for_model: BTreeMap<String, meerkat_core::ReasoningEffortUnavailable>,
 }
 
 type ScriptedReasoningRoute = Arc<StdMutex<ScriptedReasoningRoutes>>;
@@ -237,6 +240,18 @@ impl LlmClient for DeferredBrainSwapClient {
             Some(for_this_model) => for_this_model.clone(),
             None => routes.every_client.clone(),
         }
+    }
+
+    fn on_reasoning_effort_unavailable(&self) -> meerkat_core::ReasoningEffortUnavailable {
+        let routes = self
+            .reasoning_route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.built_for_model
+            .as_deref()
+            .and_then(|model| routes.unavailable_for_model.get(model))
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn project_replay_messages(
@@ -694,6 +709,19 @@ impl AbHarness {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .for_model
             .insert(model.to_string(), route);
+    }
+
+    /// The cause the clients built for `model` report from now on when they
+    /// are asked why the levels cannot be read.
+    fn set_unavailable_cause_for_model(&self, model: &str, cause: &str) {
+        let mut held = meerkat_core::ReasoningEffortUnavailable::default();
+        held.cause = Some(meerkat_core::ReasoningEffortCause::from_name(cause));
+        self.environment
+            .reasoning_route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unavailable_for_model
+            .insert(model.to_string(), held);
     }
 
     /// How many clients were built for `model` since the build list was
@@ -2542,8 +2570,123 @@ async fn head_canonical_a_brain_swap_to_a_target_whose_levels_cannot_be_read_now
     .await;
 }
 
-/// The limit of the row above, stated as it stands: a target whose levels
-/// could not be read when the handoff was decided, and that refuses the
+/// A target whose levels cannot be read while its client says that the
+/// account needs a new sign-in does not pass by itself: the refusal's own
+/// `is_retryable` is false. Such a handoff is not carried out onto a model
+/// the session could not use until a person signs in: it ends Denied, as one
+/// onto a target that refuses the level does, the session keeps its model
+/// and its level, and the input runs on A. A caller's own swap to B is
+/// refused with the typed refusal, which names the cause.
+async fn a_brain_swap_to_a_target_whose_account_needs_a_new_sign_in_is_denied_and_the_input_runs_on_a(
+    profile: PersistenceProfile,
+) {
+    let harness = build_harness(profile).await;
+    let route = harness.environment.route;
+    let (proof, held) = commit_a_swap_then_take_the_high_level(&harness).await;
+    harness
+        .set_reasoning_route_for_model(route.model_b, Some(account_route_with_its_list_unloaded()));
+    harness.set_unavailable_cause_for_model(
+        route.model_b,
+        meerkat_core::REASONING_CAUSE_NEW_SIGN_IN_REQUIRED,
+    );
+
+    let error = harness
+        .adapter
+        .reconfigure_session_llm_identity(
+            &harness.session_id,
+            level_request(Some(route.model_b), None),
+        )
+        .await
+        .expect_err("a caller's swap to a route whose account needs a new sign-in is refused");
+    let meerkat_runtime::RuntimeDriverError::ReasoningEffortRefused(refusal) = &error else {
+        panic!("expected the typed reasoning effort refusal, got: {error:?}");
+    };
+    assert_eq!(
+        refusal.reason,
+        meerkat_core::ReasoningEffortRefusalReason::SupportedLevelsUnavailable
+    );
+    assert_eq!(
+        refusal
+            .cause
+            .as_ref()
+            .map(meerkat_core::ReasoningEffortCause::as_str),
+        Some(meerkat_core::REASONING_CAUSE_NEW_SIGN_IN_REQUIRED)
+    );
+    assert!(
+        !refusal.is_retryable(),
+        "a refusal that needs a new sign-in does not pass by itself"
+    );
+    assert_eq!(harness.durable_identity().await, held);
+    assert_eq!(harness.live_identity().await, held);
+    assert_eq!(harness.realized_terminal_count().await, 0);
+    harness.clear_client_build_models();
+
+    let next = harness.run_prompt("the next input, after the swap").await;
+    assert!(
+        matches!(next, CompletionOutcome::Completed(ref run) if run.text == NEXT_TURN_TEXT),
+        "a handoff whose target needs a new sign-in is denied, and the pending input \
+         completes on A: {next:?}"
+    );
+    assert_eq!(
+        harness.requested_calls().last(),
+        Some(&ProviderCall {
+            provider: route.provider_a,
+            model: route.model_a.to_string(),
+        })
+    );
+    assert_eq!(
+        harness.realized_terminal_count().await,
+        0,
+        "a denied handoff is not realized"
+    );
+    assert_eq!(harness.live_identity().await, held);
+    assert_eq!(harness.durable_identity().await, held);
+    let records = harness.durable_routing_records().await;
+    assert_eq!(
+        records.len(),
+        2,
+        "the request and its one durable terminal: {records:?}"
+    );
+    assert_eq!(records[1].request_id(), &proof.request_id);
+    assert!(
+        matches!(
+            &records[1],
+            SessionModelRoutingControlRecord::ModelRoutingIntentDenied {
+                originating_run_id,
+                reason: meerkat_core::image_generation::SwitchTurnDenialReason::CapabilityPolicy,
+                ..
+            } if originating_run_id == &proof.origin_run
+        ),
+        "the handoff ends Denied, under its originating run: {records:?}"
+    );
+    assert_eq!(
+        harness.client_builds_for(route.model_b),
+        1,
+        "the target is looked at once"
+    );
+}
+
+#[tokio::test]
+async fn whole_blob_a_brain_swap_to_a_target_whose_account_needs_a_new_sign_in_is_denied_and_the_input_runs_on_a()
+ {
+    a_brain_swap_to_a_target_whose_account_needs_a_new_sign_in_is_denied_and_the_input_runs_on_a(
+        PersistenceProfile::WholeBlob,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn head_canonical_a_brain_swap_to_a_target_whose_account_needs_a_new_sign_in_is_denied_and_the_input_runs_on_a()
+ {
+    a_brain_swap_to_a_target_whose_account_needs_a_new_sign_in_is_denied_and_the_input_runs_on_a(
+        PersistenceProfile::HeadCanonical,
+    )
+    .await;
+}
+
+/// The limit of the row that carries the switch out, stated as it stands: a
+/// target whose levels could not be read when the handoff was decided, and
+/// that refuses the
 /// level once they are read, keeps the session: each request is refused,
 /// before it reaches the provider, until the level is changed or cleared.
 #[tokio::test]

@@ -621,6 +621,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RecordMemberDispatchAdmissionLineage`(agent_identity: AgentIdentity, agent_runtime_id: AgentRuntimeId)
 - `RecordMemberInstructionLineage`(agent_identity: AgentIdentity, root_identity: AgentIdentity)
 - `AuthorizeExternalPeerReciprocalTrustRemoval`(key: ExternalPeerKey, agent_identity: AgentIdentity)
+- `ResolvePeerWakeAdmission`(agent_identity: AgentIdentity, signer_peer_id: PeerId)
 
 ## Signals
 - `ObserveRuntimeReady`(agent_runtime_id: AgentRuntimeId, fence_token: FenceToken, runtime_epoch_id: Option<RuntimeEpochId>)
@@ -937,6 +938,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `DeclaredRosterSealRefused`
 - `MemberDispatchAdmissionResolved`(lineage: MemberDispatchAdmissionLineage, host_answer: MemberDispatchAdmissionHostAnswer, verdict: MemberDispatchAdmissionVerdict)
 - `ExternalPeerReciprocalTrustRemovalRequested`(key: ExternalPeerKey, edge: ExternalPeerEdge, peer_id: PeerId, epoch: u64)
+- `PeerWakeAdmissionResolved`(agent_identity: AgentIdentity, signer_peer_id: PeerId, linked: Bool)
 
 ## Helpers
 - `identity_reconcile_decision`(intent: IdentityAuthorityCondition, lease: IdentityLeaseCondition, replacement: IdentityReplacementCondition, external_binding_required: Bool, initial_delivery_required: Bool, session_creation_receipt: IdentityReceiptCondition, retirement_receipt: IdentityReceiptCondition, session: IdentitySessionCondition, runtime: IdentityResourceCondition, member: IdentityResourceCondition, external_binding_receipt: IdentityReceiptCondition, external_trust: IdentityExternalTrustCondition, external_ceremony: IdentityExternalCeremonyCondition, initial_delivery_receipt: IdentityReceiptCondition, initial_delivery: IdentityInitialDeliveryCondition, wiring: IdentityResourceCondition) -> `IdentityReconcileDecision`
@@ -21332,6 +21334,12 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `highwater_recovery_open`
 - To: `Destroyed`
+
+### `ResolvePeerWakeAdmissionRunning`
+- From: `Running`
+- On: `ResolvePeerWakeAdmission`(agent_identity, signer_peer_id)
+- Emits: `PeerWakeAdmissionResolved`
+- To: `Running`
 
 ## Coverage
 ### Code Anchors

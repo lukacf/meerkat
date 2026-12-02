@@ -57,6 +57,43 @@ fn schedule_service(runtime: &SessionRuntime) -> ScheduleService {
     runtime.schedule_service()
 }
 
+/// Refuse a target on a host runnable the host reserved for itself (the
+/// wait runnable of a host that serves WorkGraph waits). The typed doors
+/// are a caller's doors, as the schedule tools are: the service's own
+/// create and update are the host's writes and ask nothing.
+#[allow(clippy::result_large_err)]
+fn refuse_reserved_host_runnable(
+    id: &Option<RpcId>,
+    service: &ScheduleService,
+    target: &meerkat::TargetBinding,
+) -> Result<(), RpcResponse> {
+    service
+        .refuse_reserved_host_runnable(target)
+        .map_err(|refusal| {
+            RpcResponse::error(id.clone(), error::INVALID_PARAMS, refusal.to_string())
+        })
+}
+
+/// Whether `schedule_id` names a schedule the host keeps as its own
+/// ([`ScheduleService::is_host_owned`]). The occurrence read asks it: of the
+/// host's own schedule a caller reads what it reads of an id that names
+/// nothing. Every schedule service keeps the WorkGraph wait host's carrier
+/// as the host's own from its construction, so the list is never empty and
+/// the schedule is read once.
+async fn names_a_hosts_own_schedule(
+    service: &ScheduleService,
+    schedule_id: &ScheduleId,
+) -> Result<bool, ScheduleDomainError> {
+    if service.host_owned_runnables().is_empty() {
+        return Ok(false);
+    }
+    match service.get(schedule_id).await {
+        Ok(schedule) => Ok(service.is_host_owned(&schedule)),
+        Err(ScheduleDomainError::Store(ScheduleStoreError::ScheduleNotFound { .. })) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub async fn handle_create(
     id: Option<RpcId>,
     params: Option<&RawValue>,
@@ -70,8 +107,12 @@ pub async fn handle_create(
     if let Err(error) = runtime.ensure_schedule_host_started().await {
         return map_schedule_error(id, error);
     }
+    let service = schedule_service(&runtime);
+    if let Err(response) = refuse_reserved_host_runnable(&id, &service, &request.target) {
+        return response;
+    }
 
-    match schedule_service(&runtime).create(request).await {
+    match service.create(request).await {
         Ok(schedule) => RpcResponse::success(id, WireSchedule::from(schedule)),
         Err(error) => map_schedule_error(id, error),
     }
@@ -91,7 +132,12 @@ pub async fn handle_get(
         Err(response) => return *response,
     };
 
-    match schedule_service(&runtime).get(&schedule_id).await {
+    // A caller's door: the host's own schedule reads as an id that names
+    // nothing.
+    match schedule_service(&runtime)
+        .get_at_callers_door(&schedule_id)
+        .await
+    {
         Ok(schedule) => RpcResponse::success(id, WireSchedule::from(schedule)),
         Err(error) => map_schedule_error(id, error),
     }
@@ -116,8 +162,11 @@ pub async fn handle_list(
         None => ListSchedulesParams::default(),
     };
 
-    match schedule_service(&runtime).list().await {
+    let service = schedule_service(&runtime);
+    match service.list().await {
         Ok(mut schedules) => {
+            // The host's own schedules are never a caller's to list.
+            schedules.retain(|schedule| !service.is_host_owned(schedule));
             if let Some(labels) = params.labels {
                 schedules.retain(|schedule| {
                     labels
@@ -157,9 +206,15 @@ pub async fn handle_update(
     if let Err(error) = runtime.ensure_schedule_host_started().await {
         return map_schedule_error(id, error);
     }
+    let service = schedule_service(&runtime);
+    if let Some(target) = &params.update.target
+        && let Err(response) = refuse_reserved_host_runnable(&id, &service, target)
+    {
+        return response;
+    }
 
-    match schedule_service(&runtime)
-        .update(&schedule_id, params.update)
+    match service
+        .update_at_callers_door(&schedule_id, params.update)
         .await
     {
         Ok(schedule) => RpcResponse::success(id, WireSchedule::from(schedule)),
@@ -185,7 +240,13 @@ pub async fn handle_pause(
         return map_schedule_error(id, error);
     }
 
-    match schedule_service(&runtime).pause(&schedule_id).await {
+    let service = schedule_service(&runtime);
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    if let Err(error) = service.get_at_callers_door(&schedule_id).await {
+        return map_schedule_error(id, error);
+    }
+    match service.pause(&schedule_id).await {
         Ok(schedule) => RpcResponse::success(id, WireSchedule::from(schedule)),
         Err(error) => map_schedule_error(id, error),
     }
@@ -209,7 +270,13 @@ pub async fn handle_resume(
         return map_schedule_error(id, error);
     }
 
-    match schedule_service(&runtime).resume(&schedule_id).await {
+    let service = schedule_service(&runtime);
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    if let Err(error) = service.get_at_callers_door(&schedule_id).await {
+        return map_schedule_error(id, error);
+    }
+    match service.resume(&schedule_id).await {
         Ok(schedule) => RpcResponse::success(id, WireSchedule::from(schedule)),
         Err(error) => map_schedule_error(id, error),
     }
@@ -229,7 +296,13 @@ pub async fn handle_delete(
         Err(response) => return *response,
     };
 
-    match schedule_service(&runtime).delete(&schedule_id).await {
+    let service = schedule_service(&runtime);
+    // A caller's door: the host's own schedule is refused as an id that
+    // names nothing, before anything is written.
+    if let Err(error) = service.get_at_callers_door(&schedule_id).await {
+        return map_schedule_error(id, error);
+    }
+    match service.delete(&schedule_id).await {
         Ok(schedule) => RpcResponse::success(id, WireSchedule::from(schedule)),
         Err(error) => map_schedule_error(id, error),
     }
@@ -249,7 +322,17 @@ pub async fn handle_occurrences(
         Err(response) => return *response,
     };
 
-    match schedule_service(&runtime)
+    let service = schedule_service(&runtime);
+    match names_a_hosts_own_schedule(&service, &schedule_id).await {
+        // Of the host's own schedule a caller reads what it reads of an id
+        // that names nothing: no occurrence.
+        Ok(true) => {
+            return RpcResponse::success(id, ScheduleOccurrencesResult::from_domain(Vec::new()));
+        }
+        Ok(false) => {}
+        Err(error) => return map_schedule_error(id, error),
+    }
+    match service
         .list_occurrences_filtered(&schedule_id, params.include_terminal.unwrap_or(true))
         .await
     {

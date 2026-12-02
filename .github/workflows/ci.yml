@@ -32,7 +32,7 @@ name: CI
 #                     when machine authority or a dogma document changed
 #   governance-docs-gate - the machine-authority docs gate, on the same
 #                     changes, in parallel with governance-gates
-#   tlc-audits      - (x29) the hand-written TLC audit shards on a
+#   tlc-audits      - (x35) the hand-written TLC audit shards on a
 #                     machine-authority change
 #   clippy (xN)     - one lane per shard of directly changed packages:
 #                     clippy --no-deps --all-features over every target; in a
@@ -1077,7 +1077,7 @@ jobs:
   # in `ratchets` only proves the artifacts match the DSL). Each shard of
   # the canonical TLC lane needs only a JDK and the TLC jar
   # (setup-tlc-ci; the audit parts never run xtask), runs in parallel, and
-  # fits the PR budget: twenty-nine shards. Those of the 0.9.9 release pushes
+  # fits the PR budget: thirty-five shards. Those of the 0.9.9 release pushes
   # took 146-751 s each on the hosted runners and up to 776 s on its pull
   # requests, audits-f aside (1020 s, then its 20-minute timeout, before
   # two of its audits moved out). machine_verify_all_tlc_test.sh lists
@@ -1093,13 +1093,25 @@ jobs:
   # 833-1598 s on the pull requests of 2026-11-09 to 2026-11-20. Two
   # shards (audits-aa and audits-ab) take five whole audits from audits-r,
   # audits-h, audits-u and audits-s, which took up to 1271 s, 1089 s,
-  # 1152 s and 1049 s on those pull requests.
+  # 1152 s and 1049 s on those pull requests. The AuthMachine
+  # stored-publication adoption audit runs alone in audits-ac: its nine
+  # runs took 227 s with four workers on a loaded development host.
   # One more (audits-at) runs the MobMachine member residency audit's seeded
   # defects, which no shard ran before; it has not run on a hosted runner,
   # and its time in the lane's sizing notes is an estimate from a local run.
   # Another (audits-av) runs the session machine's no-action declaration audit
   # with its seeded defects; it has not run on a hosted runner either, and
   # its time in the sizing notes is an estimate from a local run.
+  # Five more: audits-az runs the peer message supersede audit of the
+  # MeerkatMachine, and audits-ba, audits-bb, audits-bc and audits-bd run the
+  # four parts of its durable in-turn steer audit, which left audits-b (878 s
+  # on a pull request with the Prompt-only safety run in it): the audit now
+  # admits the late input as every content kind and makes each whole-space
+  # run once per group of kinds (a Prompt; the four other kinds), the safety
+  # runs with their join runs in audits-ba and audits-bc, the runs under a
+  # contributor bound in audits-bb and audits-bd. None of the five has run on
+  # a hosted runner; their times in the lane's sizing notes are estimates
+  # from local runs.
   # The `machine-verify --all` sweep stays on nightly, the release gate and
   # the release-tag graph.
   tlc-audits:
@@ -1128,7 +1140,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [audits-a, audits-b, audits-c, audits-d, audits-e, audits-f, audits-g, audits-h, audits-i, audits-j, audits-k, audits-l, audits-m, audits-n, audits-o, audits-q, audits-r, audits-s, audits-t, audits-u, audits-v, audits-w, audits-x, audits-y, audits-z, audits-aa, audits-ab, audits-at, audits-av]
+        part: [audits-a, audits-b, audits-c, audits-d, audits-e, audits-f, audits-g, audits-h, audits-i, audits-j, audits-k, audits-l, audits-m, audits-n, audits-o, audits-q, audits-r, audits-s, audits-t, audits-u, audits-v, audits-w, audits-x, audits-y, audits-z, audits-aa, audits-ab, audits-ac, audits-at, audits-av, audits-az, audits-ba, audits-bb, audits-bc, audits-bd]
     env:
       # A 4-vCPU runner: four TLC workers, and a heap that leaves room for
       # the runner.

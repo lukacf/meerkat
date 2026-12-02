@@ -4746,6 +4746,39 @@ fn persistent_service_with_builder_in_realm<B: meerkat_session::SessionAgentBuil
     )
 }
 
+/// The address the fixture services of this process give their sessions'
+/// socket comms ([`use_socket_member_comms_in_this_process`]); `None` keeps
+/// in-process comms.
+static SOCKET_MEMBER_COMMS: std::sync::Mutex<Option<std::net::SocketAddr>> =
+    std::sync::Mutex::new(None);
+
+/// From now on every fixture session service created in this process builds
+/// its sessions with socket comms: a member gets a signed TCP listener of
+/// its own at `address`, so another process can dial it while it is built.
+/// In-process comms, the default, give a member no address another process
+/// can dial. A fixed port keeps the member's address across a release and a
+/// wake; port 0 gives every build a new one. The switch is the process's,
+/// not a mob's: a row sets it in a process of its own, before it creates
+/// the mob, and spawns one member.
+pub fn use_socket_member_comms_in_this_process(address: std::net::SocketAddr) {
+    *SOCKET_MEMBER_COMMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(address);
+}
+
+/// The configuration the fixture's sessions are built from.
+fn fixture_session_config() -> meerkat::Config {
+    let mut config = meerkat::Config::default();
+    if let Some(address) = *SOCKET_MEMBER_COMMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        config.comms.mode = meerkat_core::config::CommsRuntimeMode::Tcp;
+        config.comms.address = Some(address.to_string());
+    }
+    config
+}
+
 fn persistent_service_with_builder_and_blob_store_in_realm<
     B: meerkat_session::SessionAgentBuilder + 'static,
 >(
@@ -4764,7 +4797,7 @@ fn persistent_service_with_builder_and_blob_store_in_realm<
         .context_root(paths.context_root.clone())
         .builtins(true)
         .comms(true);
-    let mut builder = meerkat::FactoryAgentBuilder::new(factory, meerkat::Config::default());
+    let mut builder = meerkat::FactoryAgentBuilder::new(factory, fixture_session_config());
     builder.default_llm_client = Some(client);
     // Workgraph-profiled members build fail-closed without installed
     // WorkGraph tools (the persistence-bundle default in production).

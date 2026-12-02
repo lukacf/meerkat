@@ -141,6 +141,17 @@ create and an update answer from their own write: the target they wrote, and
 for an update that names no target the target the item keeps. Nothing is read
 after such a write, so its answer never fails for a later read.
 
+A goal's close request answers the goal's binding beside the item, and it
+answers the binding from its own write. The close stops every live binding of
+the item in the store write that closes it, and the request answers its
+binding as that write left it; a binding that was ended before the close is
+not written and is answered as the close listed it before its write. No
+binding is read after the write, so a goal close that committed is never
+answered as a failure: not by `rkat workgraph goal-close`, not by Meta's
+`meta/workgraph/goal/request_close`, and not by the WorkGraph tool's close of
+a session's own goal. Of that answer only the item's target is read after the
+write, and where that read fails the answer says so with `targets_not_read`.
+
 #### Rust
 
 `finish_by` is not a member of `WorkItem` or of the released request types,
@@ -1318,7 +1329,7 @@ rkat workgraph show <ID> [--namespace <NS>] [--json]
 rkat workgraph ready [--namespace <NS>] [--label <LABEL>] [--limit <N>] [--cursor <CURSOR>] [--json]
 rkat workgraph snapshot [--namespace <NS>] [--all-namespaces] [--status <STATUS>] [--label <LABEL>] [--include-terminal] [--limit <N>] [--cursor <CURSOR>] [--json]
 rkat workgraph events [--namespace <NS>] [--all-namespaces] [--after-seq <N>] [--limit <N>] [--json]
-rkat workgraph goal-create <SESSION_ID> <TITLE> [--namespace <NS>] [--description <TEXT>] [--mode <MODE>] [--completion-policy self-attest|host-confirmed] [--json]
+rkat workgraph goal-create <SESSION_ID> <TITLE> [--namespace <NS>] [--description <TEXT>] [--finish-by <RFC3339>] [--mode <MODE>] [--completion-policy self-attest|host-confirmed] [--json]
 rkat workgraph goal-status <BINDING_ID> [--namespace <NS>] [--json]
 rkat workgraph goal-confirm <BINDING_ID> --expected-revision <N> --kind <KIND> --id <ID> [--namespace <NS>] [--label <TEXT>] [--summary <TEXT>] [--json]
 rkat workgraph goal-close <BINDING_ID> --expected-revision <N> [--status completed|cancelled|failed] [--namespace <NS>] [--json]

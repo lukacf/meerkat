@@ -15,12 +15,10 @@
 )]
 // Without `mob` rkat is a reduced build that the feature matrix compiles and
 // tests (`--no-default-features --features session-store,mcp`, with or
-// without `comms`): the mob commands compile out, and with them what only
-// they, or the other subsystems such a build leaves out, reach.
-#![cfg_attr(
-    not(feature = "mob"),
-    allow(dead_code, unused_imports, unused_variables, unused_mut)
-)]
+// without `comms`): the mob commands compile out, and the items and imports
+// that only they, or the other subsystems such a build leaves out, reach stay
+// compiled and are unused there. An unused binding is still reported.
+#![cfg_attr(not(feature = "mob"), allow(dead_code, unused_imports))]
 // The clap-derive doc comments below are rkat's --help text, so their
 // placeholders (`<state-root>`, `<id>`, ...) stay literal: rustdoc would
 // read them as unclosed HTML tags.
@@ -9310,7 +9308,7 @@ async fn prepare_credential_reads_with_persistence(
         ensure_migrated_global_oauth_sections_provisioned(store.as_ref(), &config_store).await;
     }
     #[cfg(not(all(feature = "anthropic", feature = "openai", feature = "gemini")))]
-    let _ = scope;
+    let _ = (scope, store);
 }
 
 #[cfg(test)]
@@ -11792,6 +11790,9 @@ async fn workgraph_goal_attention_target_for_session(
             )?);
         }
     }
+    // Only a mob member's binding is looked up through the scope.
+    #[cfg(not(all(feature = "mob", feature = "session-store")))]
+    let _ = scope;
     Ok(meerkat::GoalAttentionTarget::Session { session_id })
 }
 
@@ -16672,8 +16673,6 @@ async fn run_agent_with_llm_override(
         } else {
             None
         };
-        #[cfg(not(feature = "mob"))]
-        let run_mob_tools: Option<()> = None;
         // Prepare epoch-local bindings before MCP startup so the router stages
         // and applies external-tool surface lifecycle directly on the
         // session-owned MeerkatMachine handle.
@@ -16966,6 +16965,10 @@ async fn run_agent_with_llm_override(
                     },
                 ));
             }
+            // Without `comms` no stdin reader starts, so nothing reads the
+            // line format.
+            #[cfg(not(feature = "comms"))]
+            let _ = line_format;
 
             // Post-wave-a: `keep_alive` is now a typed `KeepAlivePolicy`
             // (ttl + mode), not a boolean. The CLI `--keep-alive` flag still
@@ -17313,6 +17316,8 @@ async fn resume_session_with_llm_override(
         log_stage("load_config");
         let (config, config_base_dir) = load_config(scope).await?;
         let (config, runtime_preload_skills) = resolve_runtime_skills(config, skills).await?;
+        // Only the --comms-* overrides change the loaded config.
+        #[cfg_attr(not(feature = "comms"), allow(unused_mut))]
         let mut config = config;
         #[cfg(feature = "comms")]
         comms_overrides.apply_to(&mut config);
@@ -17463,6 +17468,10 @@ async fn resume_session_with_llm_override(
                     },
                 ));
             }
+            // Without `comms` no stdin reader starts, so nothing reads the
+            // line format.
+            #[cfg(not(feature = "comms"))]
+            let _ = line_format;
 
             // Post-wave-a: `keep_alive` is typed `KeepAlivePolicy`, and
             // `additional_instructions` is typed `Vec<TurnInstruction>`.
@@ -17850,6 +17859,9 @@ async fn compose_cli_resumed_session(
 
     let keep_alive_override = (keep_alive || stdin_events).then_some(true);
     let keep_alive = resolve_keep_alive(keep_alive_override.unwrap_or(stored_metadata.keep_alive))?;
+    // Only the comms runtime and the mob tools read the resolved value.
+    #[cfg(not(any(feature = "comms", feature = "mob")))]
+    let _ = keep_alive;
     log_stage("load_mcp_external_tools");
 
     // Build factory with flags restored from stored session metadata
@@ -17970,8 +17982,6 @@ async fn compose_cli_resumed_session(
     } else {
         None
     };
-    #[cfg(not(feature = "mob"))]
-    let run_mob_tools: Option<()> = None;
     // Prepare epoch-local bindings before MCP startup so resumed sessions
     // stage and apply MCP surface lifecycle directly on the session-owned
     // MeerkatMachine handle.

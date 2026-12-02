@@ -821,6 +821,11 @@ where
 /// [`with_write_hosting`]) until it returns, so a claim is never released
 /// while a write made under it is still running. Outside a scope it holds
 /// nothing.
+///
+/// The work is also counted by the calling task's store work owner, if the
+/// task chose one ([`crate::store_work::with_store_work_owner`]), from this
+/// call until the closure has returned and the claims it held are released:
+/// whoever drops or aborts the calling task can wait for the work.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_blocking_holding_claim<F, T>(blocking: F) -> tokio::task::JoinHandle<T>
 where
@@ -828,7 +833,13 @@ where
     T: Send + 'static,
 {
     let held = WRITE_HOSTING.try_with(Clone::clone).ok();
+    // Counted here, on the calling task: work that still waits for a
+    // blocking thread is already work its owner must wait for.
+    let in_flight = crate::store_work::begin_store_work();
     tokio::task::spawn_blocking(move || {
+        // Declared first, so dropped last: the owner stops counting the
+        // work only after the claims are released.
+        let _in_flight = in_flight;
         let _held = held;
         blocking()
     })

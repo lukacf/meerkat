@@ -192,6 +192,8 @@ pub mod state;
 pub mod storage_diagnostics;
 pub mod storage_durability;
 pub mod storage_layout;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod store_work;
 pub mod streaming_tool;
 pub mod structured_output;
 pub mod surface_metadata;

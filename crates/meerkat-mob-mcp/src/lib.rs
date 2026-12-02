@@ -8967,14 +8967,17 @@ impl MobMcpState {
     /// delivery) to finish. Owned work admitted before the close may still
     /// start its second half while this runs; it is waited for too.
     /// Aborting a periodic or convergent task does not stop blocking store
-    /// work it was awaiting (a store operation of the mob crate's SQLite
-    /// stores, a file call under the persistent root): that work is counted
-    /// and waited for too, and work still out at `deadline` is reported as
-    /// "store work of an aborted task". Not counted: the SQLite runtime
-    /// store's operations other than its delivery operations, the SQLite
-    /// session store's reads and writes, and blocking work of its own that
-    /// a store a host supplies runs. Such work of an aborted task can still
-    /// read or write under the state directory after a clean answer.
+    /// work it was awaiting (an operation of the mob crate's SQLite stores,
+    /// a blocking operation of the SQLite runtime store or of the SQLite
+    /// session store, a file call under the persistent root): that work is
+    /// counted and waited for too, and work still out at `deadline` is
+    /// reported as "store work of an aborted task". Not counted: work such
+    /// a task had asked another task to do (a session's own task, a mob's
+    /// actor), which goes on with that task; and blocking work of its own
+    /// that a store a host supplies runs. Work of either kind can still
+    /// read or write under the state directory after a clean answer. The
+    /// runtime store's delivery operations run inside the caller's poll
+    /// and end with the aborted task.
     /// [`MobStateStandDown::Clean`] then seals the state: it admits nothing
     /// more. The task set stays in the state, so a concurrent or cancelled
     /// call never reports clean while work runs, and a later call waits for

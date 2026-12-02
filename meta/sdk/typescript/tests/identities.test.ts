@@ -919,10 +919,15 @@ describe("identity family: one refusal error, a closed vocabulary", () => {
 
   // An archive of an agent whose session still owns mobs is refused
   // `owns_mobs`, a kind of the family: the details carry how many mobs
-  // there are and, for the host and an administrator, which.
+  // there are and, for the host and an administrator, which. Every other
+  // caller's carry `may_be_incomplete` in the place of the mobs, a member
+  // the SDK does not name and keeps among the details.
   it("an archive refused while the agent owns mobs names them in its details", async () => {
     const detail = "The agent still owns mobs: have it destroy them first. Nothing was changed.";
-    for (const members of [{ count: 2, mobs: ["team-a", "team-b"] }, { count: 2 }]) {
+    for (const members of [
+      { count: 2, mobs: ["team-a", "team-b"] },
+      { count: 2, may_be_incomplete: true },
+    ]) {
       const { identities } = await scripted([
         refusal("owns_mobs", { field: "name", retryable: false, detail, ...members }),
       ]);

@@ -1226,6 +1226,165 @@ async fn a_created_agent_reads_active_once_its_preparation_is_settled_with_no_pa
     rig.shutdown().await;
 }
 
+/// A host customizer that refuses every build of the agent `name` while
+/// `refusing` reads true, and changes no build.
+struct RefusingBuildsWhile {
+    name: &'static str,
+    refusing: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl AgentCustomizer for RefusingBuildsWhile {
+    async fn customize_build(
+        &self,
+        _context: &AgentBuildContext,
+        spec: &DurableAgentSpec,
+        _draft: &mut AgentBuildDraft,
+    ) -> Result<(), CustomizerError> {
+        if spec.identity.as_str() == self.name && self.refusing.load(Ordering::SeqCst) {
+            return Err(CustomizerError::BuildFailed(
+                "the host refuses this build for now".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A created agent whose first message did not start is owed its seat: its
+/// create commits, Core holds no member of it, and after a roster pass the
+/// bootstrap status reads it broken with that cause. Once the build can
+/// succeed, Core is asked to seat what it owes (the step every later change
+/// of the mob's identities drives, and a start runs) and seats the agent's
+/// member in a step of its own. The lifecycle projection reaches that seat
+/// in Core's journal, and the entry reads active with no further pass and no
+/// use of the agent by its host; the first message has run once when it is
+/// read again after a short quiet time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_created_agent_reads_active_once_core_makes_the_seat_it_owed_with_no_pass_and_no_use() {
+    use meerkat_meta::identity_first::IdentityBootstrapState;
+
+    const KICKOFF: &str = "OWED-SEAT-KICKOFF";
+    let owed_seat = |rig: &Rig| {
+        matches!(
+            rig.runtime
+                .mob_handle()
+                .identity_entry(&meerkat_mob::AgentIdentity::from(CREATED)),
+            Ok(IdentityEntryRead::Entry(entry))
+                if entry.standing
+                    == EntryStanding::Unseated(meerkat_mob::UnseatedEntryCause::SeatOwed)
+        )
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let host = Arc::new(RefusingBuildsWhile {
+        name: CREATED,
+        refusing: std::sync::atomic::AtomicBool::new(true),
+    });
+    let mut rig = boot_with(
+        temp.path(),
+        &fresh_mob_id(),
+        Some(Arc::clone(&host) as Arc<dyn AgentCustomizer>),
+    )
+    .await;
+    // The host refuses the build of the agent's first message: the create
+    // commits, and the agent is owed its seat.
+    rig.create_request(
+        meerkat_mob::CreatedIdentityRequest::new(
+            created_spec(CREATED)
+                .with_initial_message(meerkat_core::ContentInput::Text(KICKOFF.to_string())),
+        ),
+        CREATED,
+    )
+    .await;
+    assert!(owed_seat(&rig), "the agent is owed its seat");
+
+    rig.roster_pass().await;
+    let identities = rig
+        .runtime
+        .identity_runtime()
+        .expect("identity runtime installed");
+    let met = identities.identity_bootstrap_status();
+    let entry = met
+        .identities
+        .get(&id(CREATED))
+        .unwrap_or_else(|| panic!("the pass tracks the created agent: {met:?}"));
+    assert_eq!(
+        entry.state,
+        IdentityBootstrapState::Broken,
+        "the pass settles the agent broken while Core owes it its seat: {met:?}"
+    );
+    assert!(
+        entry
+            .error
+            .as_deref()
+            .is_some_and(|cause| cause.contains("owes the identity its seat")),
+        "the broken entry names the seat Core owes the agent: {met:?}"
+    );
+    assert!(
+        owed_seat(&rig) && rig.request_with(KICKOFF).is_none(),
+        "the pass seated nothing and nothing was built"
+    );
+
+    // The build can succeed now, and Core is asked to seat what it owes: its
+    // own step seats the member. No roster pass follows, and the host uses
+    // no door of the agent.
+    host.refusing.store(false, Ordering::SeqCst);
+    let still_owed = rig
+        .runtime
+        .mob_handle()
+        .seat_owed_store_owned_identities()
+        .await;
+    assert!(
+        still_owed.is_empty(),
+        "Core seats the agent it owed a seat: {still_owed:?}"
+    );
+
+    let healed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = identities.identity_bootstrap_status();
+            if status
+                .identities
+                .get(&id(CREATED))
+                .is_some_and(|entry| entry.state == IdentityBootstrapState::Active)
+            {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the agent's entry does not read active after Core made the seat it owed (Core \
+             holds its member seated: {}): {:?}",
+            rig.seated(CREATED),
+            identities.identity_bootstrap_status()
+        )
+    });
+    let entry = &healed.identities[&id(CREATED)];
+    assert_eq!(
+        (entry.error.as_deref(), healed.counts.broken),
+        (None, 0),
+        "the active entry carries no cause: {healed:?}"
+    );
+    assert!(
+        rig.asked(KICKOFF).await,
+        "the seat Core made is embodied: the agent's first message runs"
+    );
+    // Read again after a short quiet time: a second run of the first message
+    // would have reached the model by then.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        rig.requests()
+            .iter()
+            .filter(|request| request.contains(KICKOFF))
+            .count(),
+        1,
+        "the first message has run once"
+    );
+    rig.shutdown().await;
+}
+
 /// The governed door (a trusted host's governed input, the door Connect's
 /// governed submit uses) registers an identity created at runtime from its
 /// row first, as the other delivery doors do: the input reaches the host's

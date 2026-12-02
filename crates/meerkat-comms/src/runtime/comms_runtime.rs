@@ -5046,6 +5046,10 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[path = "inbox_read_rows.rs"]
     mod inbox_read_rows;
+    // The sender of an injected subscription, taken and given back.
+    #[cfg(feature = "workspace-tests")]
+    #[path = "injected_subscription_rows.rs"]
+    mod injected_subscription_rows;
     // What a send answers when the message is larger than the stream
     // transport carries.
     #[cfg(feature = "workspace-tests")]

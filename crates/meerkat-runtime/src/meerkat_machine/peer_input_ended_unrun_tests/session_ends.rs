@@ -10,7 +10,8 @@
 //! end through neither (a registration discarded for a durability reload, a
 //! process that dies), or through the reader with no sender behind it (a
 //! drain that serves no runtime), and the sender's pass is bounded. Those
-//! ends answer nothing, leave what was owed unsent or cut its send; they are
+//! ends answer nothing, leave what was owed unsent, or go on while a claimed
+//! answer's send is still in flight; they are
 //! the gaps the `unanswered_ends` module names. The rows here name each
 //! place, with what a sender reads there.
 //!
@@ -71,8 +72,9 @@
 //!   replaced executor's inputs end (its reason is `Cancelled`):
 //!   [`a_marked_record_stands_across_a_recycle_and_a_replaced_executors_sweep`].
 //!
-//! Ends that answer nothing, and answers whose send is cut or that stay owed,
-//! are the explicit gaps: the `unanswered_ends` module names each.
+//! Ends that answer nothing, and answers whose send outlasts their pass or
+//! that stay owed, are the explicit gaps: the `unanswered_ends` module names
+//! each.
 
 use super::*;
 

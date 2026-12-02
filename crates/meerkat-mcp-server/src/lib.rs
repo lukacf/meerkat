@@ -4482,7 +4482,12 @@ fn map_workgraph_tool_error(error: meerkat::WorkGraphToolError) -> ToolCallError
         WorkGraphToolErrorCode::CapabilityUnavailable => {
             meerkat_contracts::ErrorCode::CapabilityUnavailable.jsonrpc_code()
         }
-        WorkGraphToolErrorCode::StoreError | WorkGraphToolErrorCode::InternalError => {
+        // The two answers of a marked write keep the store error's number:
+        // no numeric vocabulary is added for them.
+        WorkGraphToolErrorCode::StoreError
+        | WorkGraphToolErrorCode::InternalError
+        | WorkGraphToolErrorCode::AttentionMarkNotMade
+        | WorkGraphToolErrorCode::CommitNotKnown => {
             meerkat_contracts::ErrorCode::InternalError.jsonrpc_code()
         }
     };
@@ -10744,6 +10749,14 @@ mod tests {
             ),
             (
                 WorkGraphToolErrorCode::InternalError,
+                meerkat_contracts::ErrorCode::InternalError.jsonrpc_code(),
+            ),
+            (
+                WorkGraphToolErrorCode::AttentionMarkNotMade,
+                meerkat_contracts::ErrorCode::InternalError.jsonrpc_code(),
+            ),
+            (
+                WorkGraphToolErrorCode::CommitNotKnown,
                 meerkat_contracts::ErrorCode::InternalError.jsonrpc_code(),
             ),
         ];

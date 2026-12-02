@@ -478,7 +478,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Console schedules: a `meta/schedule/update` or a
   `meta/schedule/resume` that loses one race to a writer that made no new
   revision (a rename, for one, or the schedule host's own planning) now
-  succeeds, where the entry above on an overtaken `meta/schedule/update`
+  succeeds, where the entry on an overtaken `meta/schedule/update`
   answers `-32009` with `actual_revision`
   equal to `expected_revision`. Core's schedule service now applies an
   overtaken update again from a new read, with the revision the door read

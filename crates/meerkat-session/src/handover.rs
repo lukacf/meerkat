@@ -281,13 +281,12 @@ impl AgentToolDispatcher for CompactionHandoverDispatcher {
             .map_err(|error| invalid(error.to_string()))?;
         // The receipt is the typed record of the call: the compaction that
         // folds it reads these fields, as validated here, and nothing else.
-        let block =
-            ContentBlock::structured(&CompactionHandoverReceipt { recorded }).map_err(|error| {
-                ToolError::ExecutionFailedWithData {
-                    message: format!("failed to encode the handover receipt: {error}"),
-                    data: json!({ "code": "handover_receipt_encoding" }),
-                }
-            })?;
+        let block = ContentBlock::structured(&CompactionHandoverReceipt::new(recorded)).map_err(
+            |error| ToolError::ExecutionFailedWithData {
+                message: format!("failed to encode the handover receipt: {error}"),
+                data: json!({ "code": "handover_receipt_encoding" }),
+            },
+        )?;
         Ok(meerkat_core::ops::ToolDispatchOutcome::from(
             ToolResult::with_blocks(call.id.to_string(), vec![block], false),
         ))

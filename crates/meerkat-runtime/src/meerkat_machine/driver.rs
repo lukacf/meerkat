@@ -5133,6 +5133,34 @@ impl DriverEntry {
         }
     }
 
+    /// Reserve a job-end turn that the retained-work carrier delivers; see
+    /// [`EphemeralRuntimeDriver::reserve_starter_job_ended_turn`].
+    pub(crate) fn reserve_starter_job_ended_turn(
+        &mut self,
+    ) -> Result<Option<u64>, RuntimeDriverError> {
+        match self {
+            DriverEntry::Ephemeral(d) => d.reserve_starter_job_ended_turn(),
+            DriverEntry::Persistent(d) => d.inner_mut().reserve_starter_job_ended_turn(),
+        }
+    }
+
+    /// Settle the open reservation of a job-end turn; see
+    /// [`EphemeralRuntimeDriver::settle_starter_job_ended_turn_reservation`].
+    pub(crate) fn settle_starter_job_ended_turn_reservation(
+        &mut self,
+        reservation: u64,
+        committed: bool,
+    ) -> Result<(), RuntimeDriverError> {
+        match self {
+            DriverEntry::Ephemeral(d) => {
+                d.settle_starter_job_ended_turn_reservation(reservation, committed)
+            }
+            DriverEntry::Persistent(d) => d
+                .inner_mut()
+                .settle_starter_job_ended_turn_reservation(reservation, committed),
+        }
+    }
+
     pub(crate) fn runtime_lifecycle_facts(
         &self,
     ) -> Result<crate::meerkat_machine::RuntimeLifecycleFacts, RuntimeDriverError> {
@@ -15234,6 +15262,72 @@ mod recovery_tests {
             "successful recovery should restore the input row"
         );
         assert_eq!(driver.queue_lane(), vec![input_id]);
+    }
+
+    /// A host that stops while a job-end turn is queued leaves that turn's
+    /// continuation in the store, as its producer built it and as admission
+    /// stamped it. The next process recovers the runtime and serves the
+    /// session: the continuation is not recovered (the job's end is told by
+    /// the shell's notice after a restart), and a prompt queued behind it is
+    /// recovered as the store holds it.
+    #[tokio::test]
+    async fn persistent_recovery_serves_a_runtime_whose_job_end_turn_was_queued_at_the_stop() {
+        use crate::store::RuntimeStore;
+
+        let runtime_id = LogicalRuntimeId::new("job-end-turn-queued-at-the-stop");
+        let record = meerkat_core::types::SystemNoticeMessage::persisted_background_job(
+            "shell",
+            "job-1",
+            meerkat_core::event::BackgroundJobTerminalStatus::Completed,
+            "exit code 0".to_string(),
+        );
+        let job_end = Input::Continuation(crate::input::ContinuationInput::starter_job_ended(
+            record,
+            Vec::new(),
+        ));
+        let job_end_id = job_end.id().clone();
+        let mut state = crate::input_state::InputState::new_accepted(job_end_id.clone());
+        state.durability = Some(job_end.header().durability);
+        state.runtime_semantics = Some(
+            crate::ingress_types::RuntimeInputSemantics::try_from_generated_admission(
+                &job_end, true,
+            )
+            .expect("the job-end continuation's generated admission"),
+        );
+        state.persisted_input = Some(job_end);
+        let job_end_row = crate::input_state::StoredInputState {
+            state,
+            seed: queued_seed_with_admission_sequence(10),
+        };
+
+        let prompt = Input::Prompt(crate::input::PromptInput::new("queued prompt", None));
+        let prompt_id = prompt.id().clone();
+        let mut state = crate::input_state::InputState::new_accepted(prompt_id.clone());
+        state.runtime_semantics = Some(generated_runtime_semantics(&prompt));
+        state.persisted_input = Some(prompt);
+        let prompt_row = crate::input_state::StoredInputState {
+            state,
+            seed: queued_seed_with_admission_sequence(11),
+        };
+
+        let store = crate::store::memory::InMemoryRuntimeStore::new();
+        for row in [job_end_row, prompt_row] {
+            store
+                .persist_input_state(&runtime_id, &persistable(row))
+                .await
+                .expect("persist the queued row");
+        }
+
+        let mut driver = crate::driver::ephemeral::EphemeralRuntimeDriver::new(runtime_id.clone());
+        machine_recover_persistent_driver(&store, &runtime_id, &mut driver)
+            .await
+            .expect("a runtime whose job-end turn was queued at the stop recovers");
+
+        assert!(
+            driver.input_state(&job_end_id).is_none(),
+            "the job-end continuation is not recovered"
+        );
+        assert_eq!(driver.queue_lane(), vec![prompt_id]);
     }
 
     /// A crash during a materialization rollback that began with the keep

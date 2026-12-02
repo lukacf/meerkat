@@ -153,7 +153,7 @@ impl Change {
     /// targets. The title, the priority, the due time and the finish-by
     /// target are short and are repeated as the item holds them after the
     /// write: `item` is the item, `after` its targets, as the write left
-    /// them. An update that keeps every target reads none of `after`.
+    /// them. An update that keeps every target repeats none of `after`.
     pub(super) fn updated(
         request: &UpdateWorkItemRequest,
         targets: &WorkItemTargetsUpdate,
@@ -300,8 +300,8 @@ pub(crate) async fn mutation_answer(
 }
 
 /// [`mutation_answer`] for a write that itself answered the item with its
-/// targets (a create, an update that names a target): the whole answer is
-/// that view, and no read follows the write.
+/// targets (a create, an update, whether it names a target or keeps it):
+/// the whole answer is that view, and no read follows the write.
 pub(super) async fn view_mutation_answer(
     service: &WorkGraphService,
     answer: MutationAnswer,

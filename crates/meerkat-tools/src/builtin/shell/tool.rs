@@ -435,7 +435,8 @@ impl ShellTool {
         tool_call_id: Option<&str>,
         run_id: Option<&meerkat_core::RunId>,
     ) -> Result<ToolOutput, BuiltinToolError> {
-        self.call_with_entry(args, tool_call_id, run_id, None).await
+        self.call_with_entry(args, tool_call_id, run_id, None, None)
+            .await
     }
 
     /// One shell call whose single native entry step runs inside the shared
@@ -447,6 +448,7 @@ impl ShellTool {
         tool_call_id: Option<&str>,
         run_id: Option<&meerkat_core::RunId>,
         entry: super::custody_spawn::EntryHook<'_>,
+        starter_work: Option<&meerkat_core::retained_work::RetainedWorkIdentity>,
     ) -> Result<ToolOutput, BuiltinToolError> {
         let input: ShellInput = serde_json::from_value(args)
             .map_err(|error| BuiltinToolError::invalid_args(error.to_string()))?;
@@ -500,29 +502,43 @@ impl ShellTool {
                     "background shell execution requires canonical session, operation, and durable storage binding",
                 ));
             }
-            // A direct caller without a provider call id gets a key of its
-            // own, as `JobManager::spawn_job` gives one.
-            let own_call_key;
-            let call_key = match tool_call_id {
-                Some(tool_call_id) => tool_call_id,
-                None => {
-                    own_call_key = meerkat_core::time_compat::new_uuid_v7().to_string();
-                    own_call_key.as_str()
+            // The session's own tool call (it has a provider call id) is the
+            // one start whose job's end gives the agent a turn; it carries
+            // the run, the entry step and the retained work. A direct caller
+            // without a provider call id takes the host's route with a key of
+            // its own, as `JobManager::spawn_job` gives one: no run, no entry
+            // step, and its job's end starts no turn. Both carry the text
+            // given on `stdin`.
+            let job_id = match tool_call_id {
+                Some(tool_call_id) => {
+                    self.job_manager
+                        .spawn_job_for_call_in_run_entering(
+                            &input.command,
+                            working_dir.as_deref(),
+                            timeout_secs,
+                            tool_call_id,
+                            run_id,
+                            stdin,
+                            entry,
+                            starter_work,
+                        )
+                        .await
                 }
-            };
-            let job_id = self
-                .job_manager
-                .spawn_job_for_call_in_run_entering(
-                    &input.command,
-                    working_dir.as_deref(),
-                    timeout_secs,
-                    call_key,
-                    if tool_call_id.is_some() { run_id } else { None },
-                    stdin,
-                    if tool_call_id.is_some() { entry } else { None },
-                )
-                .await
-                .map_err(BuiltinToolError::from)?;
+                None => {
+                    let own_call_key = meerkat_core::time_compat::new_uuid_v7().to_string();
+                    self.job_manager
+                        .spawn_job_for_call_in_run(
+                            &input.command,
+                            working_dir.as_deref(),
+                            timeout_secs,
+                            &own_call_key,
+                            None,
+                            stdin,
+                        )
+                        .await
+                }
+            }
+            .map_err(BuiltinToolError::from)?;
 
             // A job that a limit on running processes holds back says so in
             // its receipt: which limit, and where the job stands.
@@ -779,8 +795,18 @@ impl BuiltinTool for ShellTool {
         // all launch preparation and immediately before the process spawn.
         let enter: &(dyn Fn() -> Result<(), meerkat_core::ToolError> + Send + Sync) =
             &|| context.enter_reviewed_effect(call, None).map(drop);
-        self.call_with_entry(args, Some(call.id), context.run_id(), Some(enter))
-            .await
+        // The retained work of the staged run this dispatch belongs to, when
+        // its native owner recorded one (a governed run): a background job
+        // started here keeps it, so its end can be asked as a resume of
+        // exactly that work.
+        self.call_with_entry(
+            args,
+            Some(call.id),
+            context.run_id(),
+            Some(enter),
+            context.retained_work(),
+        )
+        .await
     }
 
     fn review_entry_support(&self) -> meerkat_core::approval::review::ReviewEntrySupport {
@@ -1118,7 +1144,13 @@ mod tests {
             Err(refusal.clone())
         };
         let result = tool
-            .call_with_entry(command.clone(), Some("refused-entry"), None, Some(refuse))
+            .call_with_entry(
+                command.clone(),
+                Some("refused-entry"),
+                None,
+                Some(refuse),
+                None,
+            )
             .await;
         let refused = result.as_ref().err();
         assert!(
@@ -1129,7 +1161,7 @@ mod tests {
         assert!(!marker.exists(), "nothing spawned after a refused entry");
 
         let allow: &(dyn Fn() -> Result<(), meerkat_core::ToolError> + Send + Sync) = &|| Ok(());
-        tool.call_with_entry(command, Some("allowed-entry"), None, Some(allow))
+        tool.call_with_entry(command, Some("allowed-entry"), None, Some(allow), None)
             .await
             .expect("an allowed entry runs the command");
         assert!(marker.exists(), "the paired control spawned the command");

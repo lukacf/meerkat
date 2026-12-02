@@ -1451,17 +1451,52 @@ async fn serve_peer_wake_ask(
     else {
         return false;
     };
-    let served_first = claim_served_wake_ask(runtime, candidate, signer);
-    runtime.mark_interaction_complete(&candidate.interaction.id);
-    if served_first {
-        let handle = handle.clone();
-        tokio::spawn(async move {
-            if let Err(error) = handle.wake_member_for_peer_delivery(&member).await {
-                tracing::debug!(%member, %error, "a peer wake ask did not make its member ready");
-            }
-        });
+    // The guard first, then the claim, then the hand-over: see
+    // [`wake_for_claimed_ask`].
+    let wake = wake_for_claimed_ask(handle, member, || {
+        let served_first = claim_served_wake_ask(runtime, candidate, signer);
+        runtime.mark_interaction_complete(&candidate.interaction.id);
+        served_first
+    });
+    if let Some(wake) = wake {
+        tokio::spawn(wake);
     }
     true
+}
+
+/// The wake of a claimed peer wake ask, as the responder hands it to a
+/// task of its own.
+pub(super) type ClaimedAskWake = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Take a work guard of the mob for the wake of `member`, then claim the
+/// admitted ask through `claim`, and answer the wake as the future the
+/// responder hands to a task of its own. `None` when `claim` answers that
+/// the ask was served before: nobody is woken and the guard is settled.
+///
+/// The order is the point. The claim spends the ask's id, and until the
+/// wake's command is in the actor's queue (after the session lookup and the
+/// live session probe) no task set or table of the actor holds the wake.
+/// The guard is taken before the claim, on the responder's side, and moved
+/// into the future: from before the id is spent to the wake's end the idle
+/// scan counts the wake as guarded work, polled or not, so the mob's
+/// standing does not read idle between an ask's admission and its wake.
+/// The wake's end, whatever its answer, settles the guard.
+pub(super) fn wake_for_claimed_ask(
+    handle: &MobHandle,
+    member: AgentIdentity,
+    claim: impl FnOnce() -> bool,
+) -> Option<ClaimedAskWake> {
+    let work_guard = handle.work_guards.take("peer_wake_ask_wake");
+    if !claim() {
+        work_guard.settle();
+        return None;
+    }
+    let handle = handle.clone();
+    Some(Box::pin(work_guard.settled_after(async move {
+        if let Err(error) = handle.wake_member_for_peer_delivery(&member).await {
+            tracing::debug!(%member, %error, "a peer wake ask did not make its member ready");
+        }
+    })))
 }
 
 /// Record an admitted peer wake ask as an inbound request of `signer` on the

@@ -1133,7 +1133,13 @@ async fn refused_entry_after_custody_record_never_releases_the_gate() {
         }
     };
     let refused = tool
-        .call_with_entry(command.clone(), Some("call-refused"), None, Some(entry))
+        .call_with_entry(
+            command.clone(),
+            Some("call-refused"),
+            None,
+            Some(entry),
+            None,
+        )
         .await;
     assert!(
         matches!(&refused, Err(crate::builtin::BuiltinToolError::EntryRefused(error))
@@ -1149,7 +1155,7 @@ async fn refused_entry_after_custody_record_never_releases_the_gate() {
     assert!(!marker.exists(), "the gate never released the command");
 
     revoked.store(false, Ordering::SeqCst);
-    tool.call_with_entry(command, Some("call-sibling"), None, Some(entry))
+    tool.call_with_entry(command, Some("call-sibling"), None, Some(entry), None)
         .await
         .expect("permitted call runs under the same custody");
     assert!(marker.exists());

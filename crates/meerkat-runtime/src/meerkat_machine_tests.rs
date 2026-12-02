@@ -67737,3 +67737,98 @@ async fn a_finite_request_of_a_session_whose_identity_is_not_held_waits_for_the_
         ))
     );
 }
+
+/// The runtime's two doors for a starter job's delivery reach the session's
+/// own registration, at the product's own retention count. A starter job of
+/// a governed run ends and more operations than the registration retains end
+/// after it: the door the delivery owner confirms a committed end with still
+/// answers that end. After the door for the delivery owner's refusal, the
+/// end leaves with the next operation that ends.
+#[tokio::test]
+async fn a_sessions_owed_starter_end_outlives_the_retention_count_until_its_delivery_is_refused() {
+    let machine = MeerkatMachine::ephemeral();
+    let session_id = SessionId::new();
+    machine
+        .register_session(session_id.clone())
+        .await
+        .expect("register session");
+    let registry = machine
+        .ops_lifecycle_registry(&session_id)
+        .await
+        .expect("a registered session has its ops registry");
+    let ends = |name: String, job_id: Option<&str>| {
+        let id = OperationId::new();
+        registry
+            .register_operation(OperationSpec {
+                id: id.clone(),
+                kind: OperationKind::BackgroundToolOp,
+                owner_session_id: session_id.clone(),
+                display_name: name,
+                source_label: "test".into(),
+                operation_source: None,
+                child_session_id: None,
+                expect_peer_channel: false,
+            })
+            .expect("register");
+        registry.provisioning_succeeded(&id).expect("running");
+        if let Some(job_id) = job_id {
+            registry
+                .declare_operation_starter_job_with_retained_work(
+                    &id,
+                    job_id,
+                    meerkat_core::retained_work::RetainedWorkIdentity::new(
+                        "rt:session:starter",
+                        RunId::new(),
+                        Vec::new(),
+                        BTreeMap::new(),
+                        None,
+                    ),
+                )
+                .expect("the starter fact");
+        }
+        registry
+            .complete_operation(
+                &id,
+                OperationResult {
+                    id: id.clone(),
+                    content: "exit code 0".into(),
+                    is_error: false,
+                    duration_ms: 1,
+                    tokens_used: 0,
+                },
+            )
+            .expect("the operation ends");
+        id
+    };
+
+    let oldest = ends("an operation before it".into(), None);
+    let own = ends("shell background job job-1".into(), Some("job-1"));
+    for n in 0..=meerkat_core::ops_lifecycle::DEFAULT_MAX_COMPLETED {
+        ends(format!("another operation {n}"), None);
+    }
+    assert!(
+        registry.snapshot(&oldest).expect("snapshot").is_none(),
+        "the retention turned over"
+    );
+    let owed = machine
+        .starter_job_end_for_resume(&session_id, "job-1")
+        .await
+        .expect("the door answers")
+        .expect("the registration still owes the end");
+    assert_eq!(owed.job_id, "job-1");
+    assert!(registry.snapshot(&own).expect("snapshot").is_some());
+
+    machine
+        .release_starter_job_end_delivery(&session_id, "job-1")
+        .await
+        .expect("the refusal reaches the registration");
+    ends("one more operation".into(), None);
+    assert_eq!(
+        machine
+            .starter_job_end_for_resume(&session_id, "job-1")
+            .await
+            .expect("the door answers"),
+        None
+    );
+    assert!(registry.snapshot(&own).expect("snapshot").is_none());
+}

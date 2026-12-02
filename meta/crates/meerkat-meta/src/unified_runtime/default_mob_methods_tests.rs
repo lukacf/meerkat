@@ -143,6 +143,7 @@ pub(crate) const DEFAULT_MOB_METHODS: &[&str] = &[
     "stop_mob_unless_candidate",
     "stop_mob_with",
     "subscribe_mob_events",
+    "supply_recorded_wake_contacts",
     "take_bootstrap_completion",
     "topology_concrete_member_id",
     "topology_controller",

@@ -609,14 +609,6 @@ class RpcRequest(Protocol):
     @overload
     def __call__(
         self,
-        method: Literal["session/no_action_record"],
-        params: SessionNoActionRecordParams,
-        /,
-    ) -> Awaitable[SessionNoActionRecordResult]: ...
-
-    @overload
-    def __call__(
-        self,
         method: Literal["session/transcript_revision"],
         params: ReadSessionTranscriptRevisionParams,
         /,
@@ -1941,3 +1933,11 @@ class RpcRequest(Protocol):
         params: MobMemberInboxParams,
         /,
     ) -> Awaitable[MobMemberInboxResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["session/no_action_record"],
+        params: SessionNoActionRecordParams,
+        /,
+    ) -> Awaitable[SessionNoActionRecordResult]: ...

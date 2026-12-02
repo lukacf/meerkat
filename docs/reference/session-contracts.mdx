@@ -1092,7 +1092,12 @@ the run continues from its last committed round at the session's next start
 (see [Durable runs](/guides/durable-runs#graceful-stops-and-deploys)). A
 graceful shutdown that does not choose a disposition, a mob Shutdown
 included, uses this stop with a 15 minute max age for sessions that commit
-every round.
+every round. The runtime's own teardown uses it too in one case: when a
+start resumes a kept run and the run fails with the teardown answer that
+the session is unavailable, the run is kept again under a new stop with
+that default max age instead of ended, and the next start resumes it. A
+queued prompt that such a start runs as a new run still ends as stopped at
+that teardown.
 
 A store fence gap answers the same. When a host store realm's writer stays
 stopped through a run's whole dispatch wait, or through the wait of a round

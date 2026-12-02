@@ -11,7 +11,7 @@
 //!
 //! Two types name a reason, on purpose:
 //!
-//! - [`KnownNoActionReason`] is the closed set this build's agent can declare
+//! - [`KnownNoActionReason`] names the reasons this build's agent can declare
 //!   and its turn machine records. It is plumbing between the tool, the loop
 //!   and the machine, and is never stored and never sent.
 //! - [`NoActionReason`] is what the session's record and the run cursor
@@ -24,8 +24,9 @@ use serde::{Deserialize, Serialize};
 /// Name of the builtin tool an agent calls to end its turn without acting.
 pub const NO_ACTION_TOOL_NAME: &str = "no_action";
 
-/// A reason this build's agent can declare and its turn machine records. A
-/// closed set: the tool refuses any other word.
+/// A reason this build's agent can declare and its turn machine records:
+/// the reasons this build knows. The tool refuses any other word; a later
+/// build may know more.
 ///
 /// The reason is what the agent declared, not a finding of the runtime: a
 /// turn that called other tools before it declared still carries the reason,
@@ -33,8 +34,11 @@ pub const NO_ACTION_TOOL_NAME: &str = "no_action";
 ///
 /// It has no serialized form: it travels on a tool dispatch's outcome and
 /// through the turn-state handle to the machine, and nothing stores or sends
-/// it. A sixth word is a new variant here and a longer [`Self::ALL`].
+/// it. A sixth word is a new variant here and a longer [`Self::ALL`]: code
+/// outside this crate that matches on a reason keeps an arm for a reason
+/// it does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum KnownNoActionReason {
     /// What woke the agent needs nothing done.
     NothingToDo,
@@ -50,7 +54,7 @@ pub enum KnownNoActionReason {
 
 impl KnownNoActionReason {
     /// Every reason this build knows, in declaration order.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: &[Self] = &[
         Self::NothingToDo,
         Self::AlreadyDone,
         Self::NotAddressedToMe,
@@ -73,7 +77,10 @@ impl KnownNoActionReason {
     /// The reason a word names, if this build knows the word.
     #[must_use]
     pub fn from_word(word: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|reason| reason.as_str() == word)
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|reason| reason.as_str() == word)
     }
 }
 
@@ -186,7 +193,8 @@ impl schemars::JsonSchema for NoActionReason {
 
     fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         let known: Vec<&'static str> = KnownNoActionReason::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .map(KnownNoActionReason::as_str)
             .collect();
         schemars::json_schema!({
@@ -360,7 +368,7 @@ mod tests {
 
     #[test]
     fn every_known_reason_is_carried_as_its_stable_word() {
-        for known in KnownNoActionReason::ALL {
+        for known in KnownNoActionReason::ALL.iter().copied() {
             let carried = NoActionReason::from(known);
             assert_eq!(carried.as_str(), known.as_str());
             assert_eq!(carried.known(), Some(known));

@@ -520,7 +520,7 @@ impl TurnStateHandle for RuntimeTurnStateHandle {
         self.dsl.apply_input(
             mm_dsl::MeerkatMachineInput::DeclareNoAction {
                 run_id: mm_dsl::RunId::from_domain(&run_id),
-                reason: dsl_no_action_reason(reason),
+                reason: dsl_no_action_reason(reason, "TurnStateHandle::declare_no_action")?,
             },
             "TurnStateHandle::declare_no_action",
         )
@@ -535,7 +535,7 @@ impl TurnStateHandle for RuntimeTurnStateHandle {
         self.dsl.apply_input(
             mm_dsl::MeerkatMachineInput::ResumeDeclaredNoAction {
                 run_id: mm_dsl::RunId::from_domain(&run_id),
-                reason: dsl_no_action_reason(reason),
+                reason: dsl_no_action_reason(reason, "TurnStateHandle::resume_declared_no_action")?,
             },
             "TurnStateHandle::resume_declared_no_action",
         )
@@ -837,9 +837,13 @@ fn project_turn_scalars(state: &mm_dsl::MeerkatMachineState) -> TurnStateScalars
     }
 }
 
-/// The DSL's mirror of a declared no-action reason.
-const fn dsl_no_action_reason(reason: meerkat_core::KnownNoActionReason) -> mm_dsl::NoActionReason {
-    match reason {
+/// The DSL's mirror of a declared no-action reason. A reason this build's
+/// machine does not hold is refused, never recorded as another reason.
+fn dsl_no_action_reason(
+    reason: meerkat_core::KnownNoActionReason,
+    context: &'static str,
+) -> Result<mm_dsl::NoActionReason, DslTransitionError> {
+    Ok(match reason {
         meerkat_core::KnownNoActionReason::NothingToDo => mm_dsl::NoActionReason::NothingToDo,
         meerkat_core::KnownNoActionReason::AlreadyDone => mm_dsl::NoActionReason::AlreadyDone,
         meerkat_core::KnownNoActionReason::NotAddressedToMe => {
@@ -849,7 +853,14 @@ const fn dsl_no_action_reason(reason: meerkat_core::KnownNoActionReason) -> mm_d
             mm_dsl::NoActionReason::WaitingOnAnother
         }
         meerkat_core::KnownNoActionReason::Superseded => mm_dsl::NoActionReason::Superseded,
-    }
+        // No resolvable build reaches this arm: core and the runtime are pinned to one version.
+        _ => {
+            return Err(DslTransitionError::guard_rejected(
+                context,
+                "the declared no-action reason is not one this build's machine holds",
+            ));
+        }
+    })
 }
 
 /// The public reason a recorded DSL reason stands for.
@@ -2481,6 +2492,20 @@ mod tests {
             OracleStep::ForceCancelNoRun => TurnExecutionInput::ForceCancelNoRun,
             OracleStep::DeclareNoAction(_) | OracleStep::ResumeDeclaredNoAction(_) => return None,
         })
+    }
+
+    /// Every reason core names is a reason the machine holds, and the
+    /// machine's reason reads back as the same reason. The map refuses a
+    /// reason it does not know; this row says no reason of this build is
+    /// refused.
+    #[test]
+    fn every_known_no_action_reason_maps_to_a_machine_reason_and_back() {
+        assert!(!meerkat_core::KnownNoActionReason::ALL.is_empty());
+        for reason in meerkat_core::KnownNoActionReason::ALL.iter().copied() {
+            let machine = dsl_no_action_reason(reason, "row")
+                .expect("a reason this build knows has a machine reason");
+            assert_eq!(core_no_action_reason(machine), reason);
+        }
     }
 
     /// The machine's own rule on a declared reason, through the runtime's

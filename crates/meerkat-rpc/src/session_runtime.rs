@@ -2170,6 +2170,59 @@ impl meerkat_mob::MobSessionService for RpcMobSessionService {
         .await
     }
 
+    // The four methods below hand on the persistent service's own answer.
+    // For each of them that answer is, today, what this wrapper answered by
+    // the trait's default: the persistent service keeps the default of
+    // each, and the two reads the derived ones answer from
+    // (`observe_session_resume_authority`, `load_persisted_session_metadata`)
+    // are forwarded here too. A caller sees no change; a method the
+    // persistent service comes to define is answered here from then on.
+    // `start_turn_with_admission_notification` is deliberately not among
+    // them: this wrapper's `start_turn` makes its own admission checks, and
+    // a forward would pass them by the day the persistent service defined
+    // that method.
+
+    fn keeps_durable_member_sessions(&self) -> bool {
+        meerkat_mob::MobSessionService::keeps_durable_member_sessions(self.service.as_ref())
+    }
+
+    async fn revalidate_session_resume_authority(
+        &self,
+        session_id: &SessionId,
+        expected: &meerkat_mob::SessionResumeAuthority,
+    ) -> Result<Result<(), meerkat_mob::SessionResumeRejection>, SessionError> {
+        meerkat_mob::MobSessionService::revalidate_session_resume_authority(
+            self.service.as_ref(),
+            session_id,
+            expected,
+        )
+        .await
+    }
+
+    async fn session_belongs_to_mob(
+        &self,
+        session_id: &SessionId,
+        mob_id: &meerkat_mob::MobId,
+    ) -> bool {
+        meerkat_mob::MobSessionService::session_belongs_to_mob(
+            self.service.as_ref(),
+            session_id,
+            mob_id,
+        )
+        .await
+    }
+
+    async fn session_projection_visible(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<bool, SessionError> {
+        meerkat_mob::MobSessionService::session_projection_visible(
+            self.service.as_ref(),
+            session_id,
+        )
+        .await
+    }
+
     async fn load_retained_session_metadata(
         &self,
         session_id: &SessionId,

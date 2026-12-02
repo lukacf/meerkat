@@ -11,16 +11,19 @@
 //! A periodic or convergent task is aborted, not joined, and aborting a
 //! task does not stop blocking store work it was awaiting. Each such task
 //! therefore runs under the state's one store work owner
-//! (`meerkat_mob::store::StoreWorkOwner`): the mob crate's stores, and the
-//! file work this crate runs through their runner, count their blocking
-//! work there from the moment it is handed to the blocking pool until it
-//! has returned. A stand-down waits for that count to reach zero, inside
-//! its deadline, before it reads the state settled. The count does not
-//! cover the SQLite runtime store's operations other than its delivery
-//! operations, the SQLite session store's reads and writes, or blocking
-//! work of its own that a store a host supplies runs: such work of an
-//! aborted task can still read or write under the state directory after a
-//! stand-down has answered clean.
+//! (`meerkat_core::store_work::StoreWorkOwner`): the mob crate's SQLite
+//! stores, the SQLite runtime store and the SQLite session store in their
+//! blocking operations, and the file work this crate runs through the mob
+//! stores' runner, count their blocking work there from the moment it is
+//! handed to the blocking pool until it has returned. A stand-down waits
+//! for that count to reach zero, inside its deadline, before it reads the
+//! state settled. Not counted: work such a task had asked another task to
+//! do (a session's own task, a mob's actor), which goes on with that task;
+//! and blocking work of its own that a store a host supplies runs. Work of
+//! either kind can still read or write under the state directory after a
+//! stand-down has answered clean. Store work that runs inside the caller's
+//! poll (the runtime store's delivery operations) needs no count: it ends
+//! with the aborted task.
 //!
 //! Custody stays here, never in a stand-down caller's frame: a task leaves
 //! the set only when its future is dropped (it finished, was aborted, or

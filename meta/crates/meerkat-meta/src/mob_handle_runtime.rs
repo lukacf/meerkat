@@ -14315,12 +14315,13 @@ impl MobRuntime {
         let outcome = self.stand_down_child_mob_root(deadline).await;
         // A clean stand-down with its delivery owner retired has ended this
         // runtime's own use of the state directory. The mob-tool state's
-        // stand-down waits, inside the deadline, for the blocking work of
-        // the mob crate's stores that a task it aborted was awaiting, and
-        // for the file work it runs under its persistent root. Not counted
-        // there: blocking work behind the session service, the runtime
-        // machine and the continuation owner that such a task had called
-        // into. Retiring again only reads the owner the stand-down already
+        // stand-down waits, inside the deadline, for the blocking store
+        // work that a task it aborted was awaiting (the mob crate's stores,
+        // the SQLite runtime store and the SQLite session store), and for
+        // the file work it runs under its persistent root. Not counted
+        // there: work such a task had asked another task to do, and
+        // blocking work of its own that a store a host supplies runs.
+        // Retiring again only reads the owner the stand-down already
         // stopped.
         if outcome.cleanup_complete() && self.retire_runtime_delivery(deadline).await.is_ok() {
             self.release_state_dir_claims();

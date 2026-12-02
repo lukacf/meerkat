@@ -718,92 +718,11 @@ mod caller_busy_wait {
     }
 }
 
-/// Counts the blocking store work started for the tasks that run under it
-/// ([`with_store_work_owner`]), so a host can wait for that work after it
-/// dropped or aborted those tasks.
-///
-/// The store runs an operation's work on a blocking thread. Dropping the
-/// future that awaits an operation, as an aborted task does, does not stop
-/// work that was already handed to the blocking pool: it runs to its end,
-/// with the store's database open. An owner counts such work from the
-/// moment it is handed over until it has returned and closed what it
-/// opened.
-#[derive(Clone, Debug)]
-#[non_exhaustive]
-pub struct StoreWorkOwner {
-    in_flight: Arc<tokio::sync::watch::Sender<usize>>,
-}
-
-impl Default for StoreWorkOwner {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl StoreWorkOwner {
-    /// An owner that counts nothing yet.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            in_flight: Arc::new(tokio::sync::watch::Sender::new(0)),
-        }
-    }
-
-    /// The blocking store work started under this owner that has not
-    /// returned yet.
-    #[must_use]
-    pub fn in_flight(&self) -> usize {
-        *self.in_flight.borrow()
-    }
-
-    /// Wait until no blocking store work started under this owner is still
-    /// running. Work started under it afterwards is not waited for.
-    pub async fn settled(&self) {
-        let mut in_flight = self.in_flight.subscribe();
-        // The sender lives in `self`, so the wait never ends on a closed
-        // channel.
-        let _ = in_flight.wait_for(|count| *count == 0).await;
-    }
-
-    fn begin(&self) -> StoreWorkInFlight {
-        self.in_flight.send_modify(|count| *count += 1);
-        StoreWorkInFlight {
-            in_flight: Arc::clone(&self.in_flight),
-        }
-    }
-}
-
-/// One piece of blocking work its owner counts until this is dropped.
-struct StoreWorkInFlight {
-    in_flight: Arc<tokio::sync::watch::Sender<usize>>,
-}
-
-impl Drop for StoreWorkInFlight {
-    fn drop(&mut self) {
-        self.in_flight
-            .send_modify(|count| *count = count.saturating_sub(1));
-    }
-}
-
-/// Run `work` with `owner` counting the blocking store work it starts.
-///
-/// While `work` runs, every piece of blocking work the bundled SQLite mob
-/// store starts for the store work that `work` itself awaits is counted by
-/// `owner`: the operations of its stores, and file work run through
-/// [`run_store_file_work`]. The count goes up when the work is handed to
-/// the blocking pool and down when it has returned, whether or not `work`
-/// is still there to take its answer. A caller that drops or aborts `work`
-/// can therefore wait for [`StoreWorkOwner::settled`] and know that no
-/// store work of it is still running.
-///
-/// Nothing else changes, and nothing changes for any other caller. Work
-/// that `work` spawns onto another task is that task's: it is not counted.
-/// A store's open on the calling thread ([`SqliteMobStores::open`]) is not
-/// blocking-pool work and ends with the poll it runs in. The stores that
-/// keep no SQLite database start no such work.
-pub async fn with_store_work_owner<F: Future>(owner: StoreWorkOwner, work: F) -> F::Output {
-    caller_work_owner::scope(owner, work).await
-}
+// The owner that counts the blocking store work of the tasks that run
+// under it, and the scope a task chooses it with, are meerkat-core's: the
+// SQLite runtime store and the SQLite session store count for the same
+// owner through their own runner.
+pub use meerkat_core::store_work::{StoreWorkOwner, with_store_work_owner};
 
 /// Run plain file work for a store's host on a blocking thread, as the
 /// store's own operations run: counted by the calling task's
@@ -820,29 +739,6 @@ where
         .map_err(std::io::Error::other)?
 }
 
-/// The owner a caller of the store chose for the blocking work it starts
-/// ([`with_store_work_owner`]): held by the caller's task and asked once
-/// for each piece of work handed to the blocking pool
-/// ([`spawn_store_work`]).
-mod caller_work_owner {
-    use super::{StoreWorkInFlight, StoreWorkOwner};
-
-    tokio::task_local! {
-        /// The owner of the task that awaits the store's work.
-        static OF_THE_TASK: StoreWorkOwner;
-    }
-
-    pub(super) async fn scope<F: Future>(owner: StoreWorkOwner, work: F) -> F::Output {
-        OF_THE_TASK.scope(owner, work).await
-    }
-
-    /// Count one piece of blocking work for the calling task's owner, if
-    /// the task has one.
-    pub(super) fn begin() -> Option<StoreWorkInFlight> {
-        OF_THE_TASK.try_with(StoreWorkOwner::begin).ok()
-    }
-}
-
 /// Hand `work` of the store to a blocking thread, with the busy wait the
 /// calling task chose for its store work, if it chose one
 /// ([`with_busy_wait`]), and counted by the owner the calling task chose
@@ -854,7 +750,7 @@ where
     let wait = caller_busy_wait::in_force();
     // Counted here, on the calling task: work that still waits for a
     // blocking thread is already work its owner must wait for.
-    let in_flight = caller_work_owner::begin();
+    let in_flight = meerkat_core::store_work::begin_store_work();
     tokio::task::spawn_blocking(move || {
         let _carried = caller_busy_wait::carry(wait);
         let result = work();

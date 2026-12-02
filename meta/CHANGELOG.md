@@ -171,6 +171,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - A retired member's background shell jobs end with it under a gateway too. Core now ends the shell jobs and monitors of a session when that session is archived (see Core's changelog: a member's retirement, and the old session of a member respawned or reset onto a fresh one). The stdio gateway builds its members through a builder that wraps Core's, and that wrapper forwards the new step; without the forward a gateway's members would have kept their jobs running. A member or a helper that starts a background command and is then retired no longer leaves it running. No Meta method, type or SDK changes.
 
+- Docs: the RPC reference says which methods need the identity runtime and what a caller gets without it (`docs/api/rpc.mdx`, "Methods that need an identity runtime"). A gateway composes an identity runtime for its launch mob when its host supplies a roster provider. On a launch without one, 29 methods answer a request with `-32601`, the message `identity-first runtime not configured` and no `data`: the sends to an agent and their waits (`meta/send`, `meta/interact`, `meta/dispatch`, `meta/wait_for_turn` and the rest), the methods of an agent's life (`meta/status_identity`, `meta/reset`, `meta/delete_identity` and the rest), the operator instructions (`meta/instruction_status` among them) and the operator transcript verbs; the reference lists all of them. A notification gets no answer, and `meta/capabilities` lists none of the 29 for such a mob, so a client reads its `methods` to tell them from a method the gateway does not have, which answers the same code. A check that comes before a method's own step still answers first (a candidate launch's refusal of a change, an invalid `timeout_ms` of `meta/wait_for_turn`). The reference also states the other answers of a mob without an identity runtime: the five agent memory methods answer `-32601` with the message `agent memory is not configured`; the scoped tool grant methods and the methods that create, change and list a mob's long-term agents (`meta/identity/create`, `meta/identity/list` and the rest of that family) answer `-32601` `Method not found` and are not listed by `meta/capabilities`; and `meta/reload_member` and `meta/member_health`, which `meta/capabilities` lists on every launch, answer `-32000` with a message that says the method requires identity-first runtime authority. The methods answer as they did before: no behaviour, error code or SDK changes.
+
 ### Fixed
 
 - **Console voice: the startup summary reaches a Copilot-backed member, and a failed summary no longer silences delegated answers.** Two defects made a voice call on a standing member whose model runs through a GitHub Copilot account accept delegated work and never speak its result.
@@ -390,14 +392,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     a customizer always did. It lasts only while the entry is not `active`.
 
   No field, state name or wire shape changes. Shown by tests: over a real
-  Core mob, a created agent whose preparation its host settles reads
-  `active` with no further pass and no message to it; on the runtime with
-  a Core double, the seat Core owed, the pass that crosses a seat, and the
-  cases that must not raise (a member Core holds Broken, a seat from before
-  the pass, a pending pass, a pass that failed before its reads, a head or
-  an entry that does not read, another journal). Not shown by a test: a
-  seat of a member with no session of its own, and a `warming` entry at a
-  seat. No gateway and no SDK was run.
+  Core mob, a created agent whose preparation its host settles, and one
+  whose first message did not start and whose owed seat Core makes later,
+  each read `active` with no further pass and no use of the agent by its
+  host; on the runtime with a Core double, the seat Core owed, a seat of a
+  member with no session of its own, the pass that crosses a seat, a seat
+  beside a running materialization (the entry stays `warming`, and reads
+  `active` when that materialization then ends refused for a cause that
+  clears on its own), and the cases that must not raise (a member Core
+  holds Broken, a seat from before the pass, a pending pass, a pass that
+  failed before its reads, a head or an entry that does not read, another
+  journal). No gateway and no SDK was run.
 - Identity calls (`meta/identity/*`, and an agent's identity tools) no
   longer treat the members of a mob the host loaded a moment ago as private
   to a person until the host has read who they are private to. The host

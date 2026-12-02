@@ -292,7 +292,8 @@ message carries inline media, the size and media type of the largest one.
 delivery mark names is a description (a name, a media type, a size, and
 where its content is or that it was too large to carry), it counts in the
 frame as that description, and it is never what `largest_attachment`
-reports.
+reports. [Attachments](#attachments) says what a message attaches and when
+an inline image is left out of a message that is still sent.
 Nothing was sent and nothing is cut to fit. The same message is refused
 again, so the sender has to send less or send it in parts. The receiver is
 told nothing, because nothing reached it.
@@ -493,6 +494,142 @@ request/response protocol stays fail-closed and schema-generated instead of
 free-form. An ordinary ask is `send_message` or `reply_to_peer`.
 </Accordion>
 
+## Attachments
+
+A peer message can attach files of the sending agent's blob store.
+`send_message` and `reply_to_peer` take an optional `attachments` argument:
+a list of at most 16 entries, each naming one stored blob.
+
+| Member | | Meaning |
+|--------|---|---------|
+| `blob_id` | required | The blob's id in the sending agent's own blob store. |
+| `name` | optional | What the receiver is shown as the file's name. For display only, at most 255 bytes. |
+| `inline` | optional | `true` carries the file in the message itself. An image only. |
+
+An entry states no media type and no size. The sending host reads both from
+the sender's blob store, and the size is the size of the blob's bytes as that
+store holds them. An entry that states either is refused as an unknown
+member.
+
+Only these two agent tools attach files: the host-side send surfaces
+(`comms/send` over JSON-RPC, REST and MCP, and the SDK clients that call it)
+and a mob host's own peer message (`MobHandle::send_peer_message`) have no
+`attachments` member, and a `comms/send` command that names one is refused
+when it is read.
+
+### A reference
+
+An entry without `inline` travels as a typed reference in the message's
+delivery marks: the name, the media type, the size and the blob id. It is a
+few bytes whatever the file's size, so a file larger than one message is
+still a reference. The file's bytes do not travel. The receiver reads them
+from the blob store its own host has, where they may not be readable: a
+reference names a blob of the sender's store, and a receiver on a host with
+another store is shown `not readable here`.
+
+### An inline image
+
+With `"inline": true` an image travels in the message itself, as a
+blob-backed `image_ref` block does; its name is not carried. Only an image
+can be inline. An entry of another media type that sets `inline` is refused
+as an invalid argument; it is not sent as a reference instead.
+
+The bound is per peer. When the image's own size is over the most one
+message to that peer carries (the frame limit of [Message size](#message-size);
+a peer of the same process has none), the image is left out and the message
+is still sent, with its text. The entry then travels as the typed fact that
+it was too large: its name, its media type, its size and the limit. The
+receiver is shown that fact, and the sender's tool result lists it:
+
+```json
+{
+  "status": "sent",
+  "kind": "peer_message",
+  "receipt": {},
+  "attachments_left_out": [
+    { "name": "capture.png", "media_type": "image/png", "size_bytes": 1051647, "limit_bytes": 1048576 }
+  ]
+}
+```
+
+Each inline entry is judged alone, by its own size. A message that is too
+large for any other reason is refused whole as `message_too_large` and
+nothing is cut from it: that is the answer for two images that each fit and
+together do not, for a text that is too long, and for an image that is under
+the limit as a file and over it as carried (an inline image travels as
+base64 text, about a third larger than the file).
+
+### What the receiver is shown
+
+The receiving host shows its agent one line for each attachment, before the
+message. The host derives each line from the typed fact; nothing is read
+back from the text. The media type, the size and where the bytes are come
+from the fact as the sending host stated it. A name in quotes is the
+sender's own word, and the first line says so.
+
+```text
+Attachments of the peer message that follows, stated by this host (a name in quotes is the sender's own word):
+[attachment: "report.pdf", application/pdf, 48213 bytes, stored as blob sha256:...]
+[attachment left out, too large: "capture.png", image/png, 1051647 bytes; a message to you carries at most 1048576 bytes]
+```
+
+For a reference the host asks its own blob store whether it holds a blob of
+that id. It asks for the blob within a size of nothing, never for the blob
+whole, and what is read to answer depends on the store: the memory store
+reads nothing; the disk store answers for a file over 64 KiB from the
+file's size and reads a file of 64 KiB or less; a store without a bounded
+read of its own reads the blob to answer. The host says whether its store
+holds a blob of that id and does not vouch for its content. A reference
+whose blob is not readable in the receiving host's blob store is shown
+without its blob id:
+
+```text
+[attachment: "report.pdf", application/pdf, 48213 bytes, not readable here]
+```
+
+That line is the same for a blob the store does not hold, a store that
+cannot answer and a host with no blob store. The store asked is the
+receiving runtime's own: a persistent runtime has the blob store it was
+built with, and an ephemeral runtime has none, so every reference a session
+of an ephemeral runtime receives is shown as not readable here. The line of
+an attachment that was left out states its name, media type, size and the
+limit, and nothing of the blob's id or the sender's store.
+
+Attachments are delivery marks, so they are read only from an authenticated
+sender, and a receiver on a release that does not know delivery marks reads
+past them: the message arrives there without its attachments.
+
+### Steered messages
+
+The lines are shown for a queued message. Both tools refuse `attachments`
+together with `"handling_mode": "steer"` as invalid arguments, with nothing
+sent: send the message queued. A steered message that a caller sends with
+attachments past the tools (the comms runtime's marked send) is delivered
+and never refused for them; its attachments stay on its input row and its
+agent is shown no lines.
+
+### How long the facts live
+
+The typed facts are kept on the runtime's input row of the message, which a
+persistent runtime keeps across a restart. They live as long as that row,
+not as long as the transcript: the transcript holds the lines the agent was
+shown, as text.
+
+### Refusals
+
+Each of these refuses the call before anything is sent:
+
+- `attachment_not_readable`: a blob an entry names is not readable in the
+  sender's blob store. The wording is the same for a blob the store does not
+  hold, a store that cannot be read and a sender with no blob store, with
+  `inline` or without, and it is asked before any size is looked at. A mob
+  member placed on another host is such a sender: its comms runtime is built
+  by the mob's host, not by the session's factory, and is given no blob
+  store, so every attachment it names is refused this way.
+- `invalid attachments`: the message is steered; it names more than 16
+  attachments; an entry that is not an image sets `inline`; or a name or a
+  stored media type is longer than 255 bytes.
+
 ## LLM-facing tools
 
 Five tools are exposed to the LLM when comms is enabled.
@@ -520,7 +657,11 @@ Send a collaboration message to a peer.
   Delivery mode. Use `"queue"` for ordinary delivery or `"steer"` for immediate steer processing on runtime-backed sessions.
 </ParamField>
 
-**Response**: `{"status": "sent", "kind": "peer_message", "receipt": {...}}`
+<ParamField path="attachments" type="array">
+  Optional files of the sender's own blob store that the message attaches, at most 16, with a queued message only: `{"blob_id":"sha256:...","name":"report.pdf"}` for a reference, or with `"inline": true` for an image carried in the message. See [Attachments](#attachments).
+</ParamField>
+
+**Response**: `{"status": "sent", "kind": "peer_message", "receipt": {...}}`, with `attachments_left_out` beside them when an inline image was left out as too large.
 </Accordion>
 
 <Accordion title="reply_to_peer">
@@ -545,7 +686,11 @@ pre-addressed reply capability for each, so this tool deliberately has no
   Use `"queue"` for ordinary collaboration or `"steer"` for urgent preemption.
 </ParamField>
 
-**Response**: `{"status": "sent", "kind": "peer_message", "receipt": {...}}`
+<ParamField path="attachments" type="array">
+  Optional files of the sender's own blob store that the reply attaches, as for `send_message`. See [Attachments](#attachments).
+</ParamField>
+
+**Response**: `{"status": "sent", "kind": "peer_message", "receipt": {...}}`, with `attachments_left_out` as for `send_message`.
 
 The capability exists only for peer-message deliveries in the current turn.
 Calls fail with `no_reply_capability` when the turn holds no such message,

@@ -1,5 +1,6 @@
 //! MCP tool implementations for Meerkat comms.
 
+mod send_attachments;
 pub mod tools;
 
 pub use tools::{

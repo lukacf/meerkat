@@ -1004,6 +1004,24 @@ impl super::driver::DriverEntry {
             )
     }
 
+    /// Whether this runtime's stop requeues its queued work for the next
+    /// start: the registration drains for an unregister that began with the
+    /// requeue disposition. Narrower than [`Self::stop_keeps_queued_work`],
+    /// which is also true for the rollback of a materialization that never
+    /// served. Such a stop keeps an eligible queued prompt queued, so an
+    /// input a failed run hands back to its lane under it is kept without
+    /// its run.
+    pub(crate) fn stop_requeues_queued_work(&self) -> bool {
+        let authority = self.shared_dsl_authority();
+        let authority = authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = authority.state();
+        state.registration_phase == crate::meerkat_machine::dsl::RegistrationPhase::Draining
+            && state.unregister_queued_inputs
+                == crate::meerkat_machine::dsl::UnregisterQueuedInputsDisposition::Requeue
+    }
+
     /// The inputs still bound to the open `run_id`, in admission order.
     pub(crate) fn resumed_run_bound_input_ids(
         &self,

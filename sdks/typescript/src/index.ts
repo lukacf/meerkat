@@ -190,6 +190,16 @@ export type {
   StopRunResult,
   CompactSessionResult,
   MobCompactMemberResult,
+  MobMemberInboxResult,
+  WireMemberInboxSender,
+  WireMemberInboxQueuedRow,
+  WireMemberInboxInputRow,
+  WireMemberInboxDeliveredRow,
+  WireMemberInboxSenderCounts,
+  WireMemberInboxQueuedPart,
+  WireMemberInboxInputsPart,
+  WireMemberInboxDeliveredPart,
+  WireMemberInboxCountPart,
   WireCompactionRequestOutcome,
   RecallInputResult,
   WireQueuedInputRecall,
@@ -420,6 +430,14 @@ export {
   type ReasoningEffortTurnOverride,
   type ReasoningRoute,
 } from "./reasoning-effort.js";
+export {
+  MEMBER_INBOX_PART_STATES,
+  MEMBER_INBOX_PARTS,
+  memberInboxIsComplete,
+  memberInboxPartValue,
+  type MemberInboxPart,
+  type MemberInboxPartState,
+} from "./member-inbox.js";
 export { BinaryIntegrityError } from "./binary-errors.js";
 export type { BinaryIntegrityFailure } from "./binary-errors.js";
 

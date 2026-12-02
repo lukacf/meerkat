@@ -182,6 +182,8 @@ import type {
   MobListResult,
   MobMemberHistoryParams,
   MobMemberHistoryResult,
+  MobMemberInboxParams,
+  MobMemberInboxResult,
   MobMemberLiveChannelParams,
   MobMemberLiveControlParams,
   MobMemberLiveOpenParams,
@@ -1120,6 +1122,10 @@ export interface RpcMethodContracts {
   "comms/peers": {
     params: CommsPeersParams;
     result: (CommsPeersResult) & Record<string, unknown>;
+  };
+  "mob/member_inbox": {
+    params: MobMemberInboxParams;
+    result: (MobMemberInboxResult) & Record<string, unknown>;
   };
 }
 

@@ -4294,6 +4294,10 @@ pub struct AgentFactory {
     /// Session requests and recovered job metadata cannot weaken this policy.
     #[cfg(not(target_arch = "wasm32"))]
     shell_confinement: meerkat_tools::builtin::shell::ShellConfinement,
+    /// The host's limits on the shell processes of the sessions this
+    /// factory builds ([`Self::with_shell_limits`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    shell_limits: meerkat_tools::builtin::shell::ShellHostLimits,
     /// Required command launch restriction retained only by the host adapter.
     /// Absence preserves legacy trusted-host compatibility.
     #[cfg(not(target_arch = "wasm32"))]
@@ -5629,6 +5633,8 @@ impl AgentFactory {
             #[cfg(not(target_arch = "wasm32"))]
             shell_confinement: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
+            shell_limits: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             command_hook_confinement: None,
             #[cfg(not(target_arch = "wasm32"))]
             host_confinement: None,
@@ -5842,6 +5848,8 @@ impl AgentFactory {
             enable_shell: false,
             #[cfg(not(target_arch = "wasm32"))]
             shell_confinement: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            shell_limits: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             command_hook_confinement: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -6167,6 +6175,34 @@ impl AgentFactory {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn shell_confinement(&self) -> &meerkat_tools::builtin::shell::ShellConfinement {
         &self.shell_confinement
+    }
+
+    /// Set the host's limits on the shell processes of the sessions this
+    /// factory builds: the most operations of one session that run at once,
+    /// the most background commands of one session that wait for a slot,
+    /// and the most shell processes of one mob's members and of the realm.
+    /// Every build writes the session's limit into its shell configuration
+    /// and gives the other three to its durable job runtime.
+    ///
+    /// The limits are facts of this host process. No configuration document
+    /// states them, so a child realm inherits none and a configuration read
+    /// shows none. A factory that was given none builds with the defaults:
+    /// 10, 100, no mob limit, no realm limit. A stock host reads them once
+    /// at launch
+    /// ([`ShellHostLimits::from_host_environment`](meerkat_tools::builtin::shell::ShellHostLimits::from_host_environment)).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_shell_limits(
+        mut self,
+        limits: meerkat_tools::builtin::shell::ShellHostLimits,
+    ) -> Self {
+        self.shell_limits = limits;
+        self
+    }
+
+    /// The host's limits on shell processes ([`Self::with_shell_limits`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn shell_limits(&self) -> &meerkat_tools::builtin::shell::ShellHostLimits {
+        &self.shell_limits
     }
 
     /// The stock host confinement installed with
@@ -28754,6 +28790,121 @@ auth_profile = "openai_key"
         );
     }
 
+    /// The limits a host gives its factory reach the composed shell tool:
+    /// the session's limit through its shell configuration, the others
+    /// through its durable job runtime. Shown with the session's limit and
+    /// the queue's bound: with room for one operation and nothing allowed to
+    /// wait, a second background call is refused, where the defaults (10 at
+    /// once, 100 waiting) would run it. A factory that was given no limits
+    /// builds with those defaults.
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn factory_shell_tool_honors_the_hosts_shell_limits() {
+        struct NoDelivery;
+
+        #[async_trait::async_trait]
+        impl meerkat_tools::builtin::shell::ShellJobDeliveryProjector for NoDelivery {
+            async fn project_job(&self, _job_id: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let project_root = temp.path().join("workspace");
+        tokio::fs::create_dir_all(&project_root).await.unwrap();
+        let unset = AgentFactory::new(temp.path().join("sessions")).project_root(&project_root);
+        assert_eq!(
+            unset.shell_limits(),
+            &meerkat_tools::builtin::shell::ShellHostLimits::default(),
+            "a factory that was given no limits holds the defaults"
+        );
+        let mut limits = meerkat_tools::builtin::shell::ShellHostLimits::default();
+        limits.max_concurrent_processes = 1;
+        limits.jobs.max_queued_jobs = 0;
+        let factory = unset.with_shell_limits(limits.clone());
+        assert_eq!(factory.shell_limits(), &limits);
+        let ops_lifecycle: Arc<dyn OpsLifecycleRegistry> =
+            Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let session_id = SessionId::new();
+        let durable = meerkat_tools::builtin::shell::DurableShellJobRuntime::new(
+            "limits-realm",
+            session_id.clone(),
+            Arc::new(
+                meerkat_jobs::SqliteDetachedJobStore::open(temp.path().join("jobs.db")).unwrap(),
+            ),
+            Arc::new(meerkat_store::FsBlobStore::new(temp.path().join("blobs"))),
+            Arc::new(NoDelivery),
+        )
+        .unwrap();
+
+        let mut effective_config = Config::default();
+        effective_config.shell.program = "sh".to_string();
+
+        let dispatcher = factory
+            .build_tool_dispatcher_for_agent_with_overrides(
+                &effective_config,
+                None,
+                false,
+                true,
+                None,
+                None,
+                session_id.to_string(),
+                ops_lifecycle,
+                None,
+                None,
+                None,
+                None,
+                ToolCategoryOverride::Inherit,
+                None,
+                ToolCategoryOverride::Inherit,
+                None,
+                Vec::new(),
+                false,
+                Some(durable),
+            )
+            .await
+            .expect("shell composition with a durable job runtime should succeed");
+
+        let holder_json = serde_json::value::RawValue::from_string(
+            r#"{"command":"while [ ! -e release ]; do sleep 0.05; done","background":true}"#
+                .to_string(),
+        )
+        .unwrap();
+        dispatcher
+            .dispatch(ToolCallView {
+                id: "shell-limits-holder",
+                name: "shell",
+                args: &holder_json,
+            })
+            .await
+            .expect("the first background call takes the session's one place");
+
+        let second_json = serde_json::value::RawValue::from_string(
+            r#"{"command":"true","background":true}"#.to_string(),
+        )
+        .unwrap();
+        let refused = dispatcher
+            .dispatch(ToolCallView {
+                id: "shell-limits-second",
+                name: "shell",
+                args: &second_json,
+            })
+            .await;
+        std::fs::write(project_root.join("release"), "").unwrap();
+        let refused = match refused {
+            Err(refused) => refused.to_string(),
+            Ok(outcome) => panic!(
+                "the host's limits (one operation at once, nothing waits) must reach the \
+                 composed shell tool; the call was admitted: {}",
+                outcome.result.text_content()
+            ),
+        };
+        assert!(
+            refused.contains("does not wait for a slot"),
+            "the refusal is the limit's: {refused}"
+        );
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::panic)]
     mod prepared_controller;
@@ -28826,10 +28977,12 @@ impl AgentFactory {
         // Create shell config if shell is enabled. The loaded config's
         // `[shell]` vocabulary (program, timeout, security mode/patterns) is
         // projected through `ShellConfig::from_defaults`; `ShellConfig::default`
-        // only ever sees the embedded template defaults.
+        // only ever sees the embedded template defaults. The session's limit
+        // on running operations is the host's, not the section's.
         let shell_config = if effective_shell {
             let project_root = self.shell_project_root();
             let mut shell_tool_config = ShellConfig::from_defaults(&config.shell, project_root);
+            shell_tool_config.max_concurrent_processes = self.shell_limits.max_concurrent_processes;
             #[cfg(not(target_arch = "wasm32"))]
             {
                 shell_tool_config.confinement = self.shell_confinement.clone();
@@ -28841,6 +28994,11 @@ impl AgentFactory {
         } else {
             None
         };
+        // The host's limits on waiting jobs and on a mob's and the realm's
+        // processes act only through a durable job runtime, so they are
+        // given to it here.
+        let durable_shell_runtime = durable_shell_runtime
+            .map(|runtime| runtime.with_job_limits(self.shell_limits.jobs.clone()));
 
         // Create builtin tool config. When a non-builtin capability such as
         // image generation or web search needs the composite dispatcher, keep the general

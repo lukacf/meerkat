@@ -345,6 +345,24 @@ A Rust host that builds its own Tokio runtime can apply the same setting:
 `meerkat_runtime::host_stack::worker_threads_from_env()` returns the validated
 count, or `None` for the default.
 
+## Shell Process Limits
+
+A host process bounds the shell processes of the sessions it serves with four
+operational variables, read once when it starts:
+`RKAT_SHELL_MAX_CONCURRENT_PROCESSES` (operations of one session at once,
+default 10), `RKAT_SHELL_MAX_QUEUED_JOBS` (background commands of one session
+that wait for a slot, default 100),
+`RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_MOB` and
+`RKAT_SHELL_MAX_CONCURRENT_PROCESSES_PER_REALM` (default 0, no limit). Each
+takes a whole number from 0 to 1000000; a variable set to anything else is
+refused by name and the host does not start. The limits belong to the host
+process, not to a realm's configuration document: no document key sets them,
+a child realm inherits none, and a configuration read does not show them.
+Host processes that share one job store must be given the same values, since
+each enforces its own. See
+[Limits on running shell processes](/reference/builtin-tools) for what each
+limit counts and what a host logs at its start.
+
 ## SQLite Lock Profile
 
 Meerkat's stores run on the SQLite that `libsqlite3-sys` bundles. Three

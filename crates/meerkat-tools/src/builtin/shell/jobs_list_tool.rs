@@ -64,10 +64,32 @@ impl BuiltinTool for ShellJobsListTool {
             .list_jobs()
             .await
             .map_err(BuiltinToolError::from)?;
+        // The jobs that a limit on running processes holds back, read beside
+        // the list: each such entry also says why it waits.
+        let waiting = self
+            .job_manager
+            .waiting_job_queues()
+            .await
+            .map_err(BuiltinToolError::from)?;
 
-        serde_json::to_value(jobs)
-            .map(ToolOutput::Json)
-            .map_err(|e| BuiltinToolError::execution_failed(e.to_string()))
+        let mut entries = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let waits = matches!(job.status, super::types::JobSummaryStatus::Queued)
+                .then(|| {
+                    waiting
+                        .iter()
+                        .find_map(|(id, facts)| (*id == job.id).then_some(facts))
+                })
+                .flatten();
+            let mut entry = serde_json::to_value(&job)
+                .map_err(|e| BuiltinToolError::execution_failed(e.to_string()))?;
+            if let Some(waits) = waits {
+                entry["queue"] = serde_json::to_value(waits)
+                    .map_err(|e| BuiltinToolError::execution_failed(e.to_string()))?;
+            }
+            entries.push(entry);
+        }
+        Ok(ToolOutput::Json(Value::Array(entries)))
     }
 }
 

@@ -769,6 +769,12 @@ pub use meerkat_tools::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use meerkat_tools::{FileTaskStore, ensure_rkat_dir, find_project_root};
+// The limits a host sets on its sessions' shell processes, for
+// `AgentFactory::with_shell_limits`.
+#[cfg(not(target_arch = "wasm32"))]
+pub use meerkat_tools::builtin::shell::{
+    ShellHostLimits, ShellJobLimits, ShellLimitVariableRefusal, ShellLimitVariableRefusalReason,
+};
 
 // Re-export MCP client
 #[cfg(feature = "mcp")]

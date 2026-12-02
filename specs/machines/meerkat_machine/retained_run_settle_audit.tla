@@ -24,7 +24,11 @@
 \* settlement as cancelled or as a refused resume, a stop of the kept run,
 \* the abandonment of either input, the hold and release of every reason
 \* explored, the start of an unregister, a retire, the exit of the runtime
-\* executor and a destroy. A side path marks the run before the runtime
+\* executor and a destroy. From a retired runtime it also drives both drain
+\* starts (DrainQueuedRunRetired and
+\* DrainQueuedRunRetiredRetainingUnsettledCompletion) for either run, and the
+\* recovery of a completion result that is still unresolved, which the
+\* second drain start needs. A side path marks the run before the runtime
 \* initializes and settles there. Properties:
 \*
 \*   AuditSettleChangesOnlyTheStop (action property): a settle step changes
@@ -41,6 +45,10 @@
 \*     whose settle was accepted.
 \*   AuditSettledRunEndsCancelled (action property): a run whose settle was
 \*     accepted is never settled as a refused resume.
+\*   AuditRetiredDrainOnlyWithNoRunMarked (action property): a retired
+\*     runtime starts a drain run, by either drain start, only while no run
+\*     is marked resumable. A retired runtime that still marks a run would
+\*     otherwise make another run current beside the mark.
 \*   AuditRunningHasACurrentRun (invariant): the runtime is Running only
 \*     with a run current, so the busy arm for a Running registration with
 \*     no run current (SettleRetainedRunBusyNotServingRunning) and its
@@ -57,12 +65,12 @@
 \*
 \* AuditWitness* operators are reachability goals the runner checks as
 \* expected violations, so the properties are not vacuous. The runner's
-\* --mutants mode also checks that eight seeded model defects are refused (an
+\* --mutants mode also checks that ten seeded model defects are refused (an
 \* accept of a run other than the marked one, an accept with no run marked,
 \* an accept with a run current, an accept while the registration drains, an
 \* accept that records no stop, a busy settle that records the stop, a resume
-\* that ignores the stop, and a settlement of a stopped run as a refused
-\* resume).
+\* that ignores the stop, a settlement of a stopped run as a refused resume,
+\* and each of the two retired drain starts taken while a run is marked).
 \*
 \* The TLC config is DERIVED from the generated ci.cfg on every run by
 \* retained_run_settle_audit.sh. Run a deeper bound by hand with:
@@ -212,10 +220,21 @@ ReleaseFor(r) ==
     \/ ReleaseRunStartsStillHeldAttached(r)
     \/ ReleaseRunStartsStillHeldRunning(r)
 
+\* A retired runtime's start of a drain run: with every completion result
+\* settled, or retaining one that is not.
+AuditRetiredDrain(r) ==
+    \/ DrainQueuedRunRetired(r)
+    \/ DrainQueuedRunRetiredRetainingUnsettledCompletion(r)
+
+\* A completion result is recovered and not yet resolved.
+AuditCompletionUnsettled ==
+    runtime_completion_result_run_id # None /\ runtime_completion_result_resolved = FALSE
+
 \* The attachment, the start of the kept run or of a new one (refused while
 \* held), the resume of the kept run, a stop of the kept run, the
-\* abandonment of an input, the start of an unregister, a retire, the exit of
-\* the runtime executor, and a destroy.
+\* abandonment of an input, the start of an unregister, a retire, a retired
+\* runtime's recovery of an unresolved completion result and its two drain
+\* starts, the exit of the runtime executor, and a destroy.
 AuditRunStep ==
     \/ EnsureSessionWithExecutorIdle(AuditSession)
     \/ \E r \in AuditRuns :
@@ -233,6 +252,8 @@ AuditRunStep ==
     \/ BeginUnregisterSessionAttached(AuditSession, None, None, None, None, "Stop", 0)
     \/ RetireRequestedFromIdle(AuditSession)
     \/ RetireRequestedFromIdleUnbound(AuditSession)
+    \/ RecoverRuntimeCompletionResultCorrelationRetired(AuditRunNew, None, None)
+    \/ \E r \in AuditRuns : AuditRetiredDrain(r)
     \/ RuntimeExecutorExitedFromIdle
     \/ RuntimeExecutorExitedFromAttached
     \/ Destroy(AuditSession)
@@ -355,6 +376,10 @@ AuditSettledRunEndsCancelled ==
          ~(SettleResumableRunIdle(r, "ResumeRefused")
            \/ SettleResumableRunAttached(r, "ResumeRefused"))]_<<vars, auditVars>>
 
+AuditRetiredDrainOnlyWithNoRunMarked ==
+    [][\A r \in AuditRuns :
+         AuditRetiredDrain(r) => resumable_run_id = None]_<<vars, auditVars>>
+
 \* Running always has a run current: no state reaches the settle arms of a
 \* Running registration with no run current.
 AuditRunningHasACurrentRun == phase = "Running" => current_run_id # None
@@ -386,6 +411,38 @@ AuditWitnessBusyNotServingRetired == "Retired" \in audit_not_serving
 AuditWitnessBusyNotServingStopped == "Stopped" \in audit_not_serving
 \* A settle meets a destroyed runtime: nothing retained, nothing changed.
 AuditWitnessInertDestroyed == audit_destroyed_inert
+\* A retired runtime still marks the run, holds no run start and has no
+\* unresolved completion result: the plain drain start's own conditions are
+\* met, and neither drain start is taken for either run.
+AuditWitnessRetiredDrainRefusedWhileMarked ==
+    /\ phase = "Retired"
+    /\ resumable_run_id # None
+    /\ run_start_holds = {}
+    /\ ~AuditCompletionUnsettled
+    /\ \A r \in AuditRuns : ~ENABLED AuditRetiredDrain(r)
+\* The same with a completion result recovered and unresolved, the retaining
+\* drain start's own condition: neither drain start is taken.
+AuditWitnessRetainingDrainRefusedWhileMarked ==
+    /\ phase = "Retired"
+    /\ resumable_run_id # None
+    /\ run_start_holds = {}
+    /\ AuditCompletionUnsettled
+    /\ \A r \in AuditRuns : ~ENABLED AuditRetiredDrain(r)
+\* With the mark gone a retired runtime's plain drain start is taken: a run
+\* is current, started from Retired (in this audit only a drain start leaves
+\* a Running runtime with that origin), and no completion result is open.
+AuditWitnessRetiredDrainTaken ==
+    /\ phase = "Running"
+    /\ pre_run_phase = Some("Retired")
+    /\ resumable_run_id = None
+    /\ runtime_completion_result_run_id = None
+\* With the mark gone the retaining drain start is taken: the run is current
+\* and the unresolved completion result stands.
+AuditWitnessRetainingDrainTaken ==
+    /\ phase = "Running"
+    /\ pre_run_phase = Some("Retired")
+    /\ resumable_run_id = None
+    /\ AuditCompletionUnsettled
 
 NotAuditWitnessAcceptedUnderHostHold == ~AuditWitnessAcceptedUnderHostHold
 NotAuditWitnessSettledUnderHostHold == ~AuditWitnessSettledUnderHostHold
@@ -398,4 +455,8 @@ NotAuditWitnessBusyNotServingInitializing == ~AuditWitnessBusyNotServingInitiali
 NotAuditWitnessBusyNotServingRetired == ~AuditWitnessBusyNotServingRetired
 NotAuditWitnessBusyNotServingStopped == ~AuditWitnessBusyNotServingStopped
 NotAuditWitnessInertDestroyed == ~AuditWitnessInertDestroyed
+NotAuditWitnessRetiredDrainRefusedWhileMarked == ~AuditWitnessRetiredDrainRefusedWhileMarked
+NotAuditWitnessRetainingDrainRefusedWhileMarked == ~AuditWitnessRetainingDrainRefusedWhileMarked
+NotAuditWitnessRetiredDrainTaken == ~AuditWitnessRetiredDrainTaken
+NotAuditWitnessRetainingDrainTaken == ~AuditWitnessRetainingDrainTaken
 ====

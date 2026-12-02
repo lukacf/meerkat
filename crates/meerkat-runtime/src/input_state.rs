@@ -592,11 +592,15 @@ pub(crate) struct InputTerminalCompletion {
     /// earlier release, with no step that repairs it. A change that adds
     /// one decides how the row stays readable: left out of the digests,
     /// as the run result's reasoning effort report is (see
-    /// [`InteractionTerminalDigestPayload`]), or not stored in this form.
+    /// [`InteractionTerminalDigestPayload`]), or not stored in this form,
+    /// as a failed turn's typed provider-auth failure is not (the error of
+    /// such a turn is stored as the previous release wrote it).
     /// It also adds a rollback row: a stored row, read the way the
     /// previous release's shape decodes it, still verifies
     /// (`a_finished_level_turns_stored_row_verifies_without_its_report`
-    /// is the model).
+    /// and
+    /// `a_provider_auth_failed_turns_stored_rows_verify_with_the_released_v0_9_19_types`
+    /// are the models).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) outcome: Option<crate::completion::CompletionOutcome>,
     pub(crate) phase: InputTerminalCompletionPhase,
@@ -2087,6 +2091,15 @@ impl InputStatePersistenceRecord {
             input.header_mut().ingress_context = None;
             input.header_mut().retained_resume = None;
         }
+        // A terminal row and a row whose payload retired hold no turn
+        // context, in a store that keeps this record without a serde
+        // boundary too.
+        if !row_holds_admitted_turn_context(
+            bundle.seed.terminal_outcome.as_ref(),
+            bundle.state.persisted_input.is_some(),
+        ) {
+            bundle.state.admitted_turn_context = None;
+        }
         Ok(Self {
             bundle,
             expected_row_digest: None,
@@ -2587,6 +2600,15 @@ pub struct InputState {
     /// after completion/publication obligations close; terminal history is
     /// carried by the seed and receipts above.
     pub persisted_input: Option<Input>,
+    /// Request-only context the admission of this input handed the runtime
+    /// beside it (a scheduled event's wake facts), for the turn that takes
+    /// the input. It is no part of the input: it enters no replay identity
+    /// and no content digest, and a duplicate admission never changes it.
+    /// The row holds it only while it waits with its payload
+    /// ([`Self::persisted_input`]); a terminal row and a row whose payload
+    /// retired hold none.
+    pub(crate) admitted_turn_context:
+        Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
     /// Set when a graceful stop kept this queued input for the next start.
     pub stop_requeue: Option<StopRequeueMark>,
     pub created_at: DateTime<Utc>,
@@ -2628,6 +2650,7 @@ impl InputState {
             interaction_terminal_outbox: None,
             scoped_destination: ScopedDestinationWitness::Unrecorded,
             persisted_input: None,
+            admitted_turn_context: None,
             stop_requeue: None,
             created_at: now,
             result_payload_withheld: false,
@@ -2685,6 +2708,41 @@ impl InputState {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+/// Read a stored `admitted_turn_context`: a non-empty string is the
+/// context, and any other value (an empty string, a value that is no
+/// string) reads as none. The key is request-only context for one turn, so
+/// a value this build cannot use costs that turn the context and never the
+/// row.
+fn stored_admitted_turn_context<'de, D>(
+    deserializer: D,
+) -> Result<Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Text(String),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match Stored::deserialize(deserializer)? {
+        Stored::Text(text) => {
+            meerkat_core::lifecycle::run_primitive::TurnRequestContext::new(text).ok()
+        }
+        Stored::Other(_) => None,
+    })
+}
+
+/// Whether a row with this terminal outcome and payload presence holds the
+/// context its admission carried: only one that still waits for its turn
+/// with its payload.
+fn row_holds_admitted_turn_context(
+    terminal_outcome: Option<&InputTerminalOutcome>,
+    payload_present: bool,
+) -> bool {
+    terminal_outcome.is_none() && payload_present
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2750,6 +2808,19 @@ struct InputStateSerde {
     scoped_destination: ScopedDestinationWitness,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     persisted_input: Option<Input>,
+    /// The request-only context the input's admission carried beside it
+    /// ([`InputState::admitted_turn_context`]): written only for a row that
+    /// waits with its payload, and absent from every row admitted without
+    /// one, which keeps the released row form. Read leniently: a stored
+    /// value that is no turn context is dropped, never a corrupt row. An
+    /// older reader drops the key, which leaves the turn without the
+    /// context and changes nothing else.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "stored_admitted_turn_context"
+    )]
+    admitted_turn_context: Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop_requeue: Option<StopRequeueMark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2805,6 +2876,16 @@ impl Serialize for StoredInputState {
             interaction_terminal_outbox: self.state.interaction_terminal_outbox.clone(),
             scoped_destination: self.state.scoped_destination.clone(),
             persisted_input: self.state.persisted_input.clone(),
+            admitted_turn_context: self
+                .state
+                .admitted_turn_context
+                .clone()
+                .filter(|_| {
+                    row_holds_admitted_turn_context(
+                        self.seed.terminal_outcome.as_ref(),
+                        self.state.persisted_input.is_some(),
+                    )
+                }),
             stop_requeue: self.state.stop_requeue,
             last_run_id: self.seed.last_run_id.clone(),
             last_boundary_sequence: self.seed.last_boundary_sequence,
@@ -3032,6 +3113,13 @@ impl<'de> Deserialize<'de> for StoredInputState {
         let directed_run_started_attribution = helper
             .directed_run_started_attribution
             .or(payload_directed_attribution);
+        let holds_admitted_turn_context = row_holds_admitted_turn_context(
+            helper.terminal_outcome.as_ref(),
+            helper.persisted_input.is_some(),
+        );
+        let admitted_turn_context = helper
+            .admitted_turn_context
+            .filter(|_| holds_admitted_turn_context);
         let state = InputState {
             controller_client: None,
             authorization_audit: helper.authorization_audit,
@@ -3056,6 +3144,7 @@ impl<'de> Deserialize<'de> for StoredInputState {
             interaction_terminal_outbox: helper.interaction_terminal_outbox,
             scoped_destination: helper.scoped_destination,
             persisted_input: helper.persisted_input,
+            admitted_turn_context,
             stop_requeue: helper.stop_requeue,
             created_at: helper.created_at,
             result_payload_withheld: false,
@@ -3070,6 +3159,57 @@ impl<'de> Deserialize<'de> for StoredInputState {
             recovery_lane: helper.recovery_lane,
         };
         Ok(StoredInputState { state, seed })
+    }
+}
+
+/// What a released v0.9.19 runtime does with a stored input row, as far as
+/// the row's own keys go. `InputStateSerde` here is the released row form,
+/// byte for byte: lines 2649-2716 of src/input_state.rs at commit
+/// 36533a7c8a5f7d12875c1fe512daf56a5332fe44 (blob
+/// bce082f55be24c2e429b9a2b079f4ceddc9d8960), every member under its released
+/// name with its released serde marks and, as there, no
+/// `deny_unknown_fields`. The members' own types are this build's, so this
+/// stand-in judges which keys of a row the released form reads, drops and
+/// writes again, and nothing of a member's own shape. The released decoder
+/// reads a row into this form and its writer builds this form anew from what
+/// it read (the same blob, lines 2859 and 2727), which [`rewrite`] does in
+/// one step.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod released_v0_9_19_stored_row {
+    use super::*;
+
+    fn is_false(value: &bool) -> bool {
+        !*value
+    }
+
+    include!("../tests/fixtures/v0_9_19_input_state_serde.rs.txt");
+
+    /// SHA-256 of the fixture, which is the released lines byte for byte.
+    pub(crate) const FIXTURE_SHA256: &str =
+        "9f5695d293deee3ed366578dafd7d5d189a0526e34a1bcc679902c18f9cca142";
+
+    pub(crate) fn fixture_sha256() -> String {
+        format!(
+            "{:x}",
+            Sha256::digest(include_bytes!(
+                "../tests/fixtures/v0_9_19_input_state_serde.rs.txt"
+            ))
+        )
+    }
+
+    /// The row as the released form writes it after reading `stored`.
+    pub(crate) fn rewrite(stored: &[u8]) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(&serde_json::from_slice::<InputStateSerde>(stored)?)
+    }
+
+    /// The released exact compare token of one stored row's bytes
+    /// (src/store/sqlite.rs lines 11216-11219 at the same commit, blob
+    /// 2ddedbe66cc6cc8e4fdb4fe4874e9077d53c6053): the SQLite store takes it
+    /// over the stored bytes when it observes a row (line 11328) and again
+    /// over the then current bytes when it compares (lines 11650 and 11796).
+    pub(crate) fn row_version_digest(stored: &[u8]) -> String {
+        format!("sha256:{:x}", Sha256::digest(stored))
     }
 }
 
@@ -4744,6 +4884,326 @@ mod tests {
                 .contains("unknown variant `resumed_run_failed`"),
             "{error}"
         );
+    }
+
+    /// A queued scheduled event's row as a store holds it, built by hand:
+    /// the event under its delivery key, with the keyed-event witness, on
+    /// the queue lane; `turn_context` is the context its admission carried.
+    fn queued_event_row(turn_context: Option<&str>) -> StoredInputState {
+        let input = Input::ExternalEvent(crate::input::ExternalEventInput {
+            objective_id: None,
+            header: crate::input::InputHeader {
+                ingress_context: None,
+                retained_resume: None,
+                authority_association: None,
+                id: InputId::new(),
+                timestamp: Utc::now(),
+                source: crate::input::InputOrigin::External {
+                    source_name: "schedule:sched_1".into(),
+                },
+                durability: crate::input::InputDurability::Durable,
+                visibility: crate::input::InputVisibility::default(),
+                idempotency_key: Some(crate::identifiers::IdempotencyKey::new(
+                    "schedule-delivery:sched_1:occ_1",
+                )),
+                supersession_key: None,
+                correlation_id: None,
+                requester: None,
+            },
+            event_type: "schedule.fired".into(),
+            payload: serde_json::json!({ "schedule_id": "sched_1" }),
+            blocks: None,
+            handling_mode: HandlingMode::Queue,
+            render_metadata: None,
+        });
+        let mut row = StoredInputState::new_accepted(input.id().clone());
+        row.seed.phase = InputLifecycleState::Queued;
+        row.seed.admission_sequence = Some(1_000_000_000);
+        row.seed.recovery_lane = Some(HandlingMode::Queue);
+        row.state.durability = Some(crate::input::InputDurability::Durable);
+        row.state.idempotency_key = input.header().idempotency_key.clone();
+        row.state.external_event_replay_identity =
+            ExternalEventReplayIdentity::from_input(&input).unwrap();
+        row.state.scoped_destination = ScopedDestinationWitness::NeverScoped;
+        row.state.persisted_input = Some(input);
+        row.state.admitted_turn_context = turn_context.map(|context| {
+            meerkat_core::lifecycle::run_primitive::TurnRequestContext::new(context).unwrap()
+        });
+        row
+    }
+
+    const WAKE_LINE: &str =
+        "Scheduled wake: {\"schedule_id\":\"sched_1\",\"occurrence_id\":\"occ_1\",\"revision\":2}";
+
+    /// The context an admission carried is one key of the queued row's
+    /// stored form, `admitted_turn_context`, a plain string, and reads back.
+    /// A row admitted without one has no such key. A row that is terminal,
+    /// or whose payload retired, writes none whatever its shell still holds,
+    /// and a stored key on such a row is not read.
+    #[test]
+    fn only_a_waiting_row_with_its_payload_holds_the_turn_context_key() {
+        let with = queued_event_row(Some(WAKE_LINE));
+        let stored = serde_json::to_value(&with).unwrap();
+        assert_eq!(
+            stored["admitted_turn_context"],
+            serde_json::json!(WAKE_LINE)
+        );
+        let reread: StoredInputState = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(
+            reread
+                .state
+                .admitted_turn_context
+                .as_ref()
+                .map(|context| context.as_str()),
+            Some(WAKE_LINE)
+        );
+        assert_eq!(serde_json::to_value(&reread).unwrap(), stored);
+
+        let without = serde_json::to_value(queued_event_row(None)).unwrap();
+        assert!(without.get("admitted_turn_context").is_none(), "{without}");
+
+        let mut terminal = with.clone();
+        terminal.seed.phase = InputLifecycleState::Consumed;
+        terminal.seed.terminal_outcome = Some(InputTerminalOutcome::Consumed);
+        terminal.seed.recovery_lane = None;
+        let mut retired = with.clone();
+        retired.state.persisted_input = None;
+        for (shape, row) in [("terminal", terminal), ("payload-retired", retired)] {
+            let mut stored = serde_json::to_value(&row).unwrap();
+            assert!(
+                stored.get("admitted_turn_context").is_none(),
+                "a {shape} row writes no context: {stored}"
+            );
+            stored
+                .as_object_mut()
+                .unwrap()
+                .insert("admitted_turn_context".into(), serde_json::json!(WAKE_LINE));
+            let reread: StoredInputState = serde_json::from_value(stored).unwrap();
+            assert!(
+                reread.state.admitted_turn_context.is_none(),
+                "a {shape} row reads no context"
+            );
+        }
+
+        // A store record is made from a machine snapshot: a retired payload
+        // takes the context with it there too.
+        let mut retired = with;
+        retired.state.persisted_input = None;
+        let record = InputStatePersistenceRecord::from_machine_snapshot(retired).unwrap();
+        assert!(record.as_stored().state.admitted_turn_context.is_none());
+    }
+
+    /// A stored value that is no turn context (an empty string, or anything
+    /// that is not a string) is dropped: the row reads, holds no context,
+    /// and every other key of it is as stored. The control is the same row
+    /// with a context under the key, which is read.
+    #[test]
+    fn an_invalid_stored_turn_context_is_dropped_and_the_row_still_reads() {
+        let expected = serde_json::to_value(queued_event_row(None)).unwrap();
+        let mut valid = expected.clone();
+        valid
+            .as_object_mut()
+            .unwrap()
+            .insert("admitted_turn_context".into(), serde_json::json!(WAKE_LINE));
+        let control: StoredInputState = serde_json::from_value(valid).unwrap();
+        assert_eq!(
+            control
+                .state
+                .admitted_turn_context
+                .as_ref()
+                .map(|context| context.as_str()),
+            Some(WAKE_LINE),
+            "the key is read when it holds a context"
+        );
+        for invalid in [
+            serde_json::json!(""),
+            serde_json::json!(7),
+            serde_json::json!({ "text": WAKE_LINE }),
+            serde_json::json!([WAKE_LINE]),
+            serde_json::Value::Null,
+        ] {
+            let mut stored = expected.clone();
+            stored
+                .as_object_mut()
+                .unwrap()
+                .insert("admitted_turn_context".into(), invalid.clone());
+            let row: StoredInputState = serde_json::from_value(stored)
+                .unwrap_or_else(|error| panic!("the row with {invalid} is not corrupt: {error}"));
+            assert!(
+                row.state.admitted_turn_context.is_none(),
+                "{invalid} is no turn context"
+            );
+            assert_eq!(serde_json::to_value(&row).unwrap(), expected, "{invalid}");
+        }
+    }
+
+    /// A queued scheduled event's row in the released v0.9.19 stored form,
+    /// which has no `admitted_turn_context` key: the members that form writes
+    /// for such a row (the member list of its `InputStateSerde`, see
+    /// `released_v0_9_19_stored_row`), each in the shape its own type writes.
+    /// Written by hand from that list; no 0.9.19 binary wrote it.
+    const RELEASED_QUEUED_EVENT_ROW: &str = r#"{
+        "stored_input_state_version": 7,
+        "input_id": "01a1e37a-df9a-72d2-b85a-7321e2d4c323",
+        "current_state": "queued",
+        "policy": {
+            "version": 1,
+            "decision": {
+                "apply_mode": "stage_run_start",
+                "wake_mode": "wake_if_idle",
+                "queue_mode": "fifo",
+                "consume_point": "on_run_complete",
+                "drain_policy": "queue_next_turn",
+                "routing_disposition": "queue",
+                "record_transcript": true,
+                "emit_operator_content": true,
+                "policy_version": 1
+            }
+        },
+        "runtime_semantics": {
+            "boundary": "run_start",
+            "execution_handling_mode": null,
+            "execution_kind": "content_turn",
+            "live_interrupt_required": false,
+            "peer_response_terminal_apply_intent": null
+        },
+        "durability": "durable",
+        "idempotency_key": "schedule-delivery:sched_1:occ_1",
+        "external_event_replay_identity": [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+        ],
+        "attempt_count": 0,
+        "recovery_count": 0,
+        "history": [
+            {
+                "timestamp": "2026-11-16T08:30:43.100022622Z",
+                "from": "accepted",
+                "to": "queued",
+                "reason": "QueueAccepted"
+            }
+        ],
+        "scoped_destination": { "kind": "never_scoped" },
+        "persisted_input": {
+            "input_type": "external_event",
+            "header": {
+                "id": "01a1e37a-df9a-72d2-b85a-7321e2d4c323",
+                "timestamp": "2026-11-16T08:30:43.098558456Z",
+                "source": { "type": "external", "source_name": "schedule:sched_1" },
+                "durability": "durable",
+                "visibility": { "transcript_eligible": true, "operator_eligible": true },
+                "idempotency_key": "schedule-delivery:sched_1:occ_1",
+                "correlation_id": "01a1e37a-df9a-72d2-b85a-7321e2d4c324"
+            },
+            "event_type": "schedule.fired",
+            "payload": { "schedule_id": "sched_1" },
+            "handling_mode": "queue"
+        },
+        "admission_sequence": 1000000000,
+        "recovery_lane": "queue",
+        "created_at": "2026-11-16T08:30:43.099867590Z",
+        "updated_at": "2026-11-16T08:30:43.100022622Z"
+    }"#;
+
+    /// A row without the key, as 0.9.19 writes a queued scheduled event,
+    /// reads as it did before the key existed: this build reads it, finds no
+    /// context, and writes it again exactly as the released row form does,
+    /// key for key, with no `admitted_turn_context`.
+    ///
+    /// Nothing here was red before a change: the row pins the reading of a
+    /// released literal. It turns red when this build stops reading the
+    /// literal, reads a context out of it, or writes a key the released form
+    /// does not write.
+    #[test]
+    fn a_released_v0_9_19_row_without_the_turn_context_key_reads_and_writes_as_released() {
+        use super::released_v0_9_19_stored_row as released;
+        assert_eq!(released::fixture_sha256(), released::FIXTURE_SHA256);
+
+        let row: StoredInputState = serde_json::from_str(RELEASED_QUEUED_EVENT_ROW)
+            .expect("this build reads the released row");
+        assert!(row.state.admitted_turn_context.is_none());
+        assert_eq!(row.seed.phase, InputLifecycleState::Queued);
+        assert_eq!(row.seed.recovery_lane, Some(HandlingMode::Queue));
+        assert!(
+            matches!(
+                row.state.persisted_input.as_ref(),
+                Some(Input::ExternalEvent(event))
+                    if event.event_type == "schedule.fired"
+                        && event.handling_mode == HandlingMode::Queue
+            ),
+            "the row's payload is the queued event"
+        );
+        let written = serde_json::to_value(&row).unwrap();
+        assert!(written.get("admitted_turn_context").is_none(), "{written}");
+        let as_released: serde_json::Value = serde_json::from_slice(
+            &released::rewrite(RELEASED_QUEUED_EVENT_ROW.as_bytes())
+                .expect("the released form reads its own row"),
+        )
+        .unwrap();
+        assert_eq!(
+            written, as_released,
+            "this build writes the row as the released form writes it"
+        );
+    }
+
+    /// What a released v0.9.19 runtime does with a queued event's row that
+    /// holds the key, after a step back to that release.
+    ///
+    /// It reads past the key: the released row form names no such member and
+    /// refuses no unknown one. Its exact compare of a stored row, which cold
+    /// recovery of every waiting row and a held tail's repair run before they
+    /// write (src/driver/persistent.rs lines 394-422 and src/recovery.rs
+    /// lines 3969 and 4462 at the released commit), is taken over the stored
+    /// bytes at the observation and again at the compare, so a row that
+    /// holds the key matches itself. What it then writes is the released
+    /// form built anew: the same row without the key, every other key equal.
+    /// This release reads that row and finds no context.
+    ///
+    /// What stands in for what: see `released_v0_9_19_stored_row`. No 0.9.19
+    /// binary or store runs here.
+    #[test]
+    fn a_released_v0_9_19_rewrite_drops_the_turn_context_key_and_keeps_every_other_key() {
+        use super::released_v0_9_19_stored_row as released;
+        assert_eq!(
+            released::fixture_sha256(),
+            released::FIXTURE_SHA256,
+            "the fixture is lines 2649-2716 of src/input_state.rs at v0.9.19, byte for byte"
+        );
+
+        let stored = serde_json::to_vec(&queued_event_row(Some(WAKE_LINE))).unwrap();
+        let stored_value: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(
+            stored_value["admitted_turn_context"],
+            serde_json::json!(WAKE_LINE),
+            "this build wrote the key into the row"
+        );
+
+        // The released exact compare: the token of the observation and the
+        // token of the compare are both of the stored bytes.
+        let observed = released::row_version_digest(&stored);
+        let current = stored.clone();
+        assert_eq!(released::row_version_digest(&current), observed);
+
+        let rewritten = released::rewrite(&stored).expect("0.9.19 reads past the key");
+        assert_ne!(
+            rewritten, current,
+            "the released writer's row differs from the stored one, so it is written"
+        );
+        let mut expected = stored_value;
+        expected
+            .as_object_mut()
+            .unwrap()
+            .remove("admitted_turn_context");
+        let rewritten_value: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(
+            rewritten_value, expected,
+            "the key is gone and every other key is as it was"
+        );
+
+        let reread: StoredInputState =
+            serde_json::from_slice(&rewritten).expect("this release reads the rewritten row");
+        assert!(reread.state.admitted_turn_context.is_none());
+        assert_eq!(serde_json::to_value(&reread).unwrap(), expected);
     }
 
     // Byte-exact released v0.9.19 terminal-outcome enums, commit

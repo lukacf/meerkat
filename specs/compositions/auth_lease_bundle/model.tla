@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated composition model for auth_lease_bundle.
 
-CONSTANTS AuthLifecyclePhaseValues, BooleanValues, CredentialUseDispositionValues, CredentialUseIntentValues, NatValues, RefreshFailureDispositionValues, SetOfStringValues, SourceCredentialPublicationDispositionValues, StringValues
+CONSTANTS AuthLifecyclePhaseValues, BooleanValues, CredentialUseDispositionValues, CredentialUseIntentValues, NatValues, RefreshFailureDispositionValues, SetOfStringValues, SourceCredentialPublicationDispositionValues, StoredPublicationAdoptionDispositionValues, StringValues
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -1315,19 +1315,19 @@ auth_machine_RestoreAuthoritySnapshotValid(arg_lifecycle_phase, arg_expires_at, 
        /\ auth_machine_last_refresh' = packet.payload.last_refresh
        /\ auth_machine_refresh_attempt' = packet.payload.refresh_attempt
        /\ auth_machine_credential_present' = packet.payload.credential_present
-       /\ auth_machine_credential_generation' = IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation
+       /\ auth_machine_credential_generation' = IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation
        /\ auth_machine_credential_published_at_millis' = packet.payload.credential_published_at_millis
        /\ auth_machine_credential_material_fingerprint' = None
-       /\ auth_machine_adopted_marker_generation' = (IF (packet.payload.credential_present /\ (packet.payload.credential_generation < auth_machine_credential_generation)) THEN Some(packet.payload.credential_generation) ELSE None)
+       /\ auth_machine_adopted_marker_generation' = (IF (packet.payload.credential_present /\ (IF (packet.payload.credential_generation < auth_machine_credential_generation) THEN TRUE ELSE ((packet.payload.credential_generation = auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))))) THEN Some(packet.payload.credential_generation) ELSE None)
        /\ auth_machine_released_publication_at_millis' = (IF packet.payload.credential_present THEN None ELSE auth_machine_released_publication_at_millis)
        /\ UnchangedFrame_2f784fb0b4b0fa86
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "EmitLifecycleEvent", payload |-> [credential_generation |-> (IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis, expires_at |-> packet.payload.expires_at, new_state |-> "Valid"], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreAuthoritySnapshotValid"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "EmitLifecycleEvent", payload |-> [credential_generation |-> (IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis, expires_at |-> packet.payload.expires_at, new_state |-> "Valid"], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreAuthoritySnapshotValid"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "RestoreAuthoritySnapshotValid", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Valid"]}
-       /\ obligation_auth_machine_auth_lease_lifecycle_publication' = obligation_auth_machine_auth_lease_lifecycle_publication \cup {[effect_id |-> (model_step_count + 1), new_state |-> "Valid", expires_at |-> packet.payload.expires_at, credential_generation |-> (IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis]}
+       /\ obligation_auth_machine_auth_lease_lifecycle_publication' = obligation_auth_machine_auth_lease_lifecycle_publication \cup {[effect_id |-> (model_step_count + 1), new_state |-> "Valid", expires_at |-> packet.payload.expires_at, credential_generation |-> (IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis]}
        /\ UnchangedFrame_87048e7ba4c974a0
        /\ model_step_count' = model_step_count + 1
 
@@ -1351,19 +1351,19 @@ auth_machine_RestoreAuthoritySnapshotExpiring(arg_lifecycle_phase, arg_expires_a
        /\ auth_machine_last_refresh' = packet.payload.last_refresh
        /\ auth_machine_refresh_attempt' = packet.payload.refresh_attempt
        /\ auth_machine_credential_present' = packet.payload.credential_present
-       /\ auth_machine_credential_generation' = IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation
+       /\ auth_machine_credential_generation' = IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation
        /\ auth_machine_credential_published_at_millis' = packet.payload.credential_published_at_millis
        /\ auth_machine_credential_material_fingerprint' = None
-       /\ auth_machine_adopted_marker_generation' = (IF (packet.payload.credential_present /\ (packet.payload.credential_generation < auth_machine_credential_generation)) THEN Some(packet.payload.credential_generation) ELSE None)
+       /\ auth_machine_adopted_marker_generation' = (IF (packet.payload.credential_present /\ (IF (packet.payload.credential_generation < auth_machine_credential_generation) THEN TRUE ELSE ((packet.payload.credential_generation = auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))))) THEN Some(packet.payload.credential_generation) ELSE None)
        /\ auth_machine_released_publication_at_millis' = (IF packet.payload.credential_present THEN None ELSE auth_machine_released_publication_at_millis)
        /\ UnchangedFrame_2f784fb0b4b0fa86
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "EmitLifecycleEvent", payload |-> [credential_generation |-> (IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis, expires_at |-> packet.payload.expires_at, new_state |-> "Expiring"], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreAuthoritySnapshotExpiring"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "EmitLifecycleEvent", payload |-> [credential_generation |-> (IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis, expires_at |-> packet.payload.expires_at, new_state |-> "Expiring"], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreAuthoritySnapshotExpiring"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "RestoreAuthoritySnapshotExpiring", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Expiring"]}
-       /\ obligation_auth_machine_auth_lease_lifecycle_publication' = obligation_auth_machine_auth_lease_lifecycle_publication \cup {[effect_id |-> (model_step_count + 1), new_state |-> "Expiring", expires_at |-> packet.payload.expires_at, credential_generation |-> (IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis]}
+       /\ obligation_auth_machine_auth_lease_lifecycle_publication' = obligation_auth_machine_auth_lease_lifecycle_publication \cup {[effect_id |-> (model_step_count + 1), new_state |-> "Expiring", expires_at |-> packet.payload.expires_at, credential_generation |-> (IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis]}
        /\ UnchangedFrame_87048e7ba4c974a0
        /\ model_step_count' = model_step_count + 1
 
@@ -1387,19 +1387,19 @@ auth_machine_RestoreAuthoritySnapshotRefreshing(arg_lifecycle_phase, arg_expires
        /\ auth_machine_last_refresh' = packet.payload.last_refresh
        /\ auth_machine_refresh_attempt' = packet.payload.refresh_attempt
        /\ auth_machine_credential_present' = packet.payload.credential_present
-       /\ auth_machine_credential_generation' = IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation
+       /\ auth_machine_credential_generation' = IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation
        /\ auth_machine_credential_published_at_millis' = packet.payload.credential_published_at_millis
        /\ auth_machine_credential_material_fingerprint' = None
-       /\ auth_machine_adopted_marker_generation' = (IF (packet.payload.credential_present /\ (packet.payload.credential_generation < auth_machine_credential_generation)) THEN Some(packet.payload.credential_generation) ELSE None)
+       /\ auth_machine_adopted_marker_generation' = (IF (packet.payload.credential_present /\ (IF (packet.payload.credential_generation < auth_machine_credential_generation) THEN TRUE ELSE ((packet.payload.credential_generation = auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))))) THEN Some(packet.payload.credential_generation) ELSE None)
        /\ auth_machine_released_publication_at_millis' = (IF packet.payload.credential_present THEN None ELSE auth_machine_released_publication_at_millis)
        /\ UnchangedFrame_2f784fb0b4b0fa86
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "EmitLifecycleEvent", payload |-> [credential_generation |-> (IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis, expires_at |-> packet.payload.expires_at, new_state |-> "Refreshing"], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreAuthoritySnapshotRefreshing"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "EmitLifecycleEvent", payload |-> [credential_generation |-> (IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis, expires_at |-> packet.payload.expires_at, new_state |-> "Refreshing"], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreAuthoritySnapshotRefreshing"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "RestoreAuthoritySnapshotRefreshing", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Refreshing"]}
-       /\ obligation_auth_machine_auth_lease_lifecycle_publication' = obligation_auth_machine_auth_lease_lifecycle_publication \cup {[effect_id |-> (model_step_count + 1), new_state |-> "Refreshing", expires_at |-> packet.payload.expires_at, credential_generation |-> (IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis]}
+       /\ obligation_auth_machine_auth_lease_lifecycle_publication' = obligation_auth_machine_auth_lease_lifecycle_publication \cup {[effect_id |-> (model_step_count + 1), new_state |-> "Refreshing", expires_at |-> packet.payload.expires_at, credential_generation |-> (IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis]}
        /\ UnchangedFrame_87048e7ba4c974a0
        /\ model_step_count' = model_step_count + 1
 
@@ -1423,19 +1423,19 @@ auth_machine_RestoreAuthoritySnapshotExpired(arg_lifecycle_phase, arg_expires_at
        /\ auth_machine_last_refresh' = packet.payload.last_refresh
        /\ auth_machine_refresh_attempt' = packet.payload.refresh_attempt
        /\ auth_machine_credential_present' = packet.payload.credential_present
-       /\ auth_machine_credential_generation' = IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation
+       /\ auth_machine_credential_generation' = IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation
        /\ auth_machine_credential_published_at_millis' = packet.payload.credential_published_at_millis
        /\ auth_machine_credential_material_fingerprint' = None
-       /\ auth_machine_adopted_marker_generation' = (IF (packet.payload.credential_present /\ (packet.payload.credential_generation < auth_machine_credential_generation)) THEN Some(packet.payload.credential_generation) ELSE None)
+       /\ auth_machine_adopted_marker_generation' = (IF (packet.payload.credential_present /\ (IF (packet.payload.credential_generation < auth_machine_credential_generation) THEN TRUE ELSE ((packet.payload.credential_generation = auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))))) THEN Some(packet.payload.credential_generation) ELSE None)
        /\ auth_machine_released_publication_at_millis' = (IF packet.payload.credential_present THEN None ELSE auth_machine_released_publication_at_millis)
        /\ UnchangedFrame_2f784fb0b4b0fa86
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "EmitLifecycleEvent", payload |-> [credential_generation |-> (IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis, expires_at |-> packet.payload.expires_at, new_state |-> "Expired"], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreAuthoritySnapshotExpired"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "EmitLifecycleEvent", payload |-> [credential_generation |-> (IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis, expires_at |-> packet.payload.expires_at, new_state |-> "Expired"], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreAuthoritySnapshotExpired"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "RestoreAuthoritySnapshotExpired", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Expired"]}
-       /\ obligation_auth_machine_auth_lease_lifecycle_publication' = obligation_auth_machine_auth_lease_lifecycle_publication \cup {[effect_id |-> (model_step_count + 1), new_state |-> "Expired", expires_at |-> packet.payload.expires_at, credential_generation |-> (IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis]}
+       /\ obligation_auth_machine_auth_lease_lifecycle_publication' = obligation_auth_machine_auth_lease_lifecycle_publication \cup {[effect_id |-> (model_step_count + 1), new_state |-> "Expired", expires_at |-> packet.payload.expires_at, credential_generation |-> (IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis]}
        /\ UnchangedFrame_87048e7ba4c974a0
        /\ model_step_count' = model_step_count + 1
 
@@ -1459,19 +1459,19 @@ auth_machine_RestoreAuthoritySnapshotReauthRequired(arg_lifecycle_phase, arg_exp
        /\ auth_machine_last_refresh' = packet.payload.last_refresh
        /\ auth_machine_refresh_attempt' = packet.payload.refresh_attempt
        /\ auth_machine_credential_present' = packet.payload.credential_present
-       /\ auth_machine_credential_generation' = IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation
+       /\ auth_machine_credential_generation' = IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation
        /\ auth_machine_credential_published_at_millis' = packet.payload.credential_published_at_millis
        /\ auth_machine_credential_material_fingerprint' = None
-       /\ auth_machine_adopted_marker_generation' = (IF (packet.payload.credential_present /\ (packet.payload.credential_generation < auth_machine_credential_generation)) THEN Some(packet.payload.credential_generation) ELSE None)
+       /\ auth_machine_adopted_marker_generation' = (IF (packet.payload.credential_present /\ (IF (packet.payload.credential_generation < auth_machine_credential_generation) THEN TRUE ELSE ((packet.payload.credential_generation = auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))))) THEN Some(packet.payload.credential_generation) ELSE None)
        /\ auth_machine_released_publication_at_millis' = (IF packet.payload.credential_present THEN None ELSE auth_machine_released_publication_at_millis)
        /\ UnchangedFrame_2f784fb0b4b0fa86
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
        /\ observed_inputs' = observed_inputs
        /\ pending_routes' = pending_routes
        /\ delivered_routes' = delivered_routes
-       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "EmitLifecycleEvent", payload |-> [credential_generation |-> (IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis, expires_at |-> packet.payload.expires_at, new_state |-> "ReauthRequired"], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreAuthoritySnapshotReauthRequired"] }
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "EmitLifecycleEvent", payload |-> [credential_generation |-> (IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis, expires_at |-> packet.payload.expires_at, new_state |-> "ReauthRequired"], effect_id |-> (model_step_count + 1), source_transition |-> "RestoreAuthoritySnapshotReauthRequired"] }
        /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "RestoreAuthoritySnapshotReauthRequired", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "ReauthRequired"]}
-       /\ obligation_auth_machine_auth_lease_lifecycle_publication' = obligation_auth_machine_auth_lease_lifecycle_publication \cup {[effect_id |-> (model_step_count + 1), new_state |-> "ReauthRequired", expires_at |-> packet.payload.expires_at, credential_generation |-> (IF (packet.payload.credential_generation > auth_machine_credential_generation) THEN packet.payload.credential_generation ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis]}
+       /\ obligation_auth_machine_auth_lease_lifecycle_publication' = obligation_auth_machine_auth_lease_lifecycle_publication \cup {[effect_id |-> (model_step_count + 1), new_state |-> "ReauthRequired", expires_at |-> packet.payload.expires_at, credential_generation |-> (IF (packet.payload.credential_generation > (IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation)) THEN packet.payload.credential_generation ELSE IF (packet.payload.credential_present /\ (packet.payload.credential_generation <= auth_machine_credential_generation) /\ (IF (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # packet.payload.credential_published_at_millis)) THEN TRUE ELSE ((auth_machine_credential_present = FALSE) /\ (auth_machine_released_publication_at_millis # None) /\ (auth_machine_released_publication_at_millis # packet.payload.credential_published_at_millis)))) THEN (auth_machine_credential_generation + 1) ELSE auth_machine_credential_generation), credential_published_at_millis |-> packet.payload.credential_published_at_millis]}
        /\ UnchangedFrame_87048e7ba4c974a0
        /\ model_step_count' = model_step_count + 1
 
@@ -5058,6 +5058,141 @@ auth_machine_MarkPublicationRefusedWithdrawnReleased(arg_refused_credential_gene
        /\ model_step_count' = model_step_count + 1
 
 
+auth_machine_ResolveStoredPublicationAdoptionTakeReauthRequired(arg_stored_published_at_millis) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveStoredPublicationAdoption"
+       /\ packet.payload.stored_published_at_millis = arg_stored_published_at_millis
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "ReauthRequired"
+       /\ (auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # None) /\ ((IF "value" \in DOMAIN auth_machine_credential_published_at_millis THEN auth_machine_credential_published_at_millis["value"] ELSE None) < packet.payload.stored_published_at_millis))
+       /\ auth_machine_phase' = "ReauthRequired"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "StoredPublicationAdoptionResolved", payload |-> [disposition |-> "Take"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveStoredPublicationAdoptionTakeReauthRequired"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveStoredPublicationAdoptionTakeReauthRequired", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "ReauthRequired"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveStoredPublicationAdoptionKeepRefusedReauthRequired(arg_stored_published_at_millis) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveStoredPublicationAdoption"
+       /\ packet.payload.stored_published_at_millis = arg_stored_published_at_millis
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "ReauthRequired"
+       /\ (IF ~(auth_machine_credential_present) THEN TRUE ELSE (IF (auth_machine_credential_published_at_millis = None) THEN TRUE ELSE (packet.payload.stored_published_at_millis <= (IF "value" \in DOMAIN auth_machine_credential_published_at_millis THEN auth_machine_credential_published_at_millis["value"] ELSE None))))
+       /\ auth_machine_phase' = "ReauthRequired"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "StoredPublicationAdoptionResolved", payload |-> [disposition |-> "Keep"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveStoredPublicationAdoptionKeepRefusedReauthRequired"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveStoredPublicationAdoptionKeepRefusedReauthRequired", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "ReauthRequired"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveStoredPublicationAdoptionKeepValid(arg_stored_published_at_millis) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveStoredPublicationAdoption"
+       /\ packet.payload.stored_published_at_millis = arg_stored_published_at_millis
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Valid"
+       /\ auth_machine_phase' = "Valid"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "StoredPublicationAdoptionResolved", payload |-> [disposition |-> "Keep"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveStoredPublicationAdoptionKeepValid"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveStoredPublicationAdoptionKeepValid", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Valid"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveStoredPublicationAdoptionKeepExpiring(arg_stored_published_at_millis) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveStoredPublicationAdoption"
+       /\ packet.payload.stored_published_at_millis = arg_stored_published_at_millis
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Expiring"
+       /\ auth_machine_phase' = "Expiring"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "StoredPublicationAdoptionResolved", payload |-> [disposition |-> "Keep"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveStoredPublicationAdoptionKeepExpiring"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveStoredPublicationAdoptionKeepExpiring", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Expiring"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveStoredPublicationAdoptionKeepExpired(arg_stored_published_at_millis) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveStoredPublicationAdoption"
+       /\ packet.payload.stored_published_at_millis = arg_stored_published_at_millis
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Expired"
+       /\ auth_machine_phase' = "Expired"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "StoredPublicationAdoptionResolved", payload |-> [disposition |-> "Keep"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveStoredPublicationAdoptionKeepExpired"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveStoredPublicationAdoptionKeepExpired", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Expired"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveStoredPublicationAdoptionKeepRefreshing(arg_stored_published_at_millis) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveStoredPublicationAdoption"
+       /\ packet.payload.stored_published_at_millis = arg_stored_published_at_millis
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Refreshing"
+       /\ auth_machine_phase' = "Refreshing"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "StoredPublicationAdoptionResolved", payload |-> [disposition |-> "Keep"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveStoredPublicationAdoptionKeepRefreshing"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveStoredPublicationAdoptionKeepRefreshing", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Refreshing"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveStoredPublicationAdoptionKeepReleased(arg_stored_published_at_millis) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveStoredPublicationAdoption"
+       /\ packet.payload.stored_published_at_millis = arg_stored_published_at_millis
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Released"
+       /\ auth_machine_phase' = "Released"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "StoredPublicationAdoptionResolved", payload |-> [disposition |-> "Keep"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveStoredPublicationAdoptionKeepReleased"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveStoredPublicationAdoptionKeepReleased", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Released"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
 auth_machine_oauth_flow_membership_consistent == ((DOMAIN auth_machine_oauth_browser_flow_providers = auth_machine_oauth_browser_flow_ids) /\ (DOMAIN auth_machine_oauth_browser_flow_redirect_uris = auth_machine_oauth_browser_flow_ids) /\ (DOMAIN auth_machine_oauth_browser_flow_expires_at_millis = auth_machine_oauth_browser_flow_ids) /\ (DOMAIN auth_machine_oauth_device_flow_providers = auth_machine_oauth_device_flow_ids) /\ (DOMAIN auth_machine_oauth_device_flow_expires_at_millis = auth_machine_oauth_device_flow_ids) /\ (\A flow_id \in auth_machine_oauth_device_poll_ids : (flow_id \in auth_machine_oauth_device_flow_ids)) /\ (auth_machine_oauth_outstanding_flow_count = (Cardinality(auth_machine_oauth_browser_flow_ids) + Cardinality(auth_machine_oauth_device_flow_ids))))
 auth_machine_released_oauth_membership_drained == (IF (auth_machine_phase # "Released") THEN TRUE ELSE (auth_machine_oauth_outstanding_flow_count = 0))
 auth_machine_released_not_release_draining == (IF (auth_machine_phase # "Released") THEN TRUE ELSE (auth_machine_release_draining = FALSE))
@@ -5262,6 +5397,13 @@ EntryPacketAdmissible_auth_machine(packet) ==
     \/ /\ (packet.variant = "MarkPublicationRefused") /\ (auth_machine_phase = "Refreshing") /\ ((IF (auth_machine_credential_generation # packet.payload.refused_credential_generation) THEN TRUE ELSE (auth_machine_credential_material_fingerprint # packet.payload.refused_credential_material_fingerprint)))
     \/ /\ (packet.variant = "MarkPublicationRefused") /\ (auth_machine_phase = "ReauthRequired")
     \/ /\ (packet.variant = "MarkPublicationRefused") /\ (auth_machine_phase = "Released")
+    \/ /\ (packet.variant = "ResolveStoredPublicationAdoption") /\ (auth_machine_phase = "ReauthRequired") /\ ((auth_machine_credential_present /\ (auth_machine_credential_published_at_millis # None) /\ ((IF "value" \in DOMAIN auth_machine_credential_published_at_millis THEN auth_machine_credential_published_at_millis["value"] ELSE None) < packet.payload.stored_published_at_millis)))
+    \/ /\ (packet.variant = "ResolveStoredPublicationAdoption") /\ (auth_machine_phase = "ReauthRequired") /\ ((IF ~(auth_machine_credential_present) THEN TRUE ELSE (IF (auth_machine_credential_published_at_millis = None) THEN TRUE ELSE (packet.payload.stored_published_at_millis <= (IF "value" \in DOMAIN auth_machine_credential_published_at_millis THEN auth_machine_credential_published_at_millis["value"] ELSE None)))))
+    \/ /\ (packet.variant = "ResolveStoredPublicationAdoption") /\ (auth_machine_phase = "Valid")
+    \/ /\ (packet.variant = "ResolveStoredPublicationAdoption") /\ (auth_machine_phase = "Expiring")
+    \/ /\ (packet.variant = "ResolveStoredPublicationAdoption") /\ (auth_machine_phase = "Expired")
+    \/ /\ (packet.variant = "ResolveStoredPublicationAdoption") /\ (auth_machine_phase = "Refreshing")
+    \/ /\ (packet.variant = "ResolveStoredPublicationAdoption") /\ (auth_machine_phase = "Released")
 
 EntryPacketAdmissible(packet) ==
     CASE
@@ -5670,6 +5812,13 @@ CoreNext ==
     \/ \E arg_refused_credential_generation \in 0..2 : \E arg_refused_credential_material_fingerprint \in OptionStringValues : auth_machine_MarkPublicationRefusedSupersededRefreshing(arg_refused_credential_generation, arg_refused_credential_material_fingerprint)
     \/ \E arg_refused_credential_generation \in 0..2 : \E arg_refused_credential_material_fingerprint \in OptionStringValues : auth_machine_MarkPublicationRefusedWithdrawnReauthRequired(arg_refused_credential_generation, arg_refused_credential_material_fingerprint)
     \/ \E arg_refused_credential_generation \in 0..2 : \E arg_refused_credential_material_fingerprint \in OptionStringValues : auth_machine_MarkPublicationRefusedWithdrawnReleased(arg_refused_credential_generation, arg_refused_credential_material_fingerprint)
+    \/ \E arg_stored_published_at_millis \in 0..2 : auth_machine_ResolveStoredPublicationAdoptionTakeReauthRequired(arg_stored_published_at_millis)
+    \/ \E arg_stored_published_at_millis \in 0..2 : auth_machine_ResolveStoredPublicationAdoptionKeepRefusedReauthRequired(arg_stored_published_at_millis)
+    \/ \E arg_stored_published_at_millis \in 0..2 : auth_machine_ResolveStoredPublicationAdoptionKeepValid(arg_stored_published_at_millis)
+    \/ \E arg_stored_published_at_millis \in 0..2 : auth_machine_ResolveStoredPublicationAdoptionKeepExpiring(arg_stored_published_at_millis)
+    \/ \E arg_stored_published_at_millis \in 0..2 : auth_machine_ResolveStoredPublicationAdoptionKeepExpired(arg_stored_published_at_millis)
+    \/ \E arg_stored_published_at_millis \in 0..2 : auth_machine_ResolveStoredPublicationAdoptionKeepRefreshing(arg_stored_published_at_millis)
+    \/ \E arg_stored_published_at_millis \in 0..2 : auth_machine_ResolveStoredPublicationAdoptionKeepReleased(arg_stored_published_at_millis)
     \/ OwnerFeedback_auth_machine_auth_release_oauth_flow_drain_ExpireOAuthBrowserFlow
     \/ OwnerFeedback_auth_machine_auth_release_oauth_flow_drain_ExpireOAuthDeviceFlow
     \/ QuiescentStutter

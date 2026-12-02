@@ -4540,9 +4540,32 @@ impl EphemeralRuntimeDriver {
                     ))
                 })?;
                 state.persisted_input = None;
+                state.admitted_turn_context = None;
             }
         }
         Ok(())
+    }
+
+    /// The request-only contexts the admissions of `input_ids` handed the
+    /// runtime beside them, each distinct value once, in the order given
+    /// (a batch's is admission order). A row without one, or one this
+    /// driver no longer holds, adds nothing.
+    pub(crate) fn batch_admitted_turn_contexts(
+        &self,
+        input_ids: &[InputId],
+    ) -> Vec<meerkat_core::lifecycle::run_primitive::TurnRequestContext> {
+        let mut contexts = Vec::new();
+        for input_id in input_ids {
+            if let Some(context) = self
+                .ledger
+                .get(input_id)
+                .and_then(|row| row.admitted_turn_context.as_ref())
+                && !contexts.contains(context)
+            {
+                contexts.push(context.clone());
+            }
+        }
+        contexts
     }
 
     /// Store-write record for one input's generated seed snapshot.
@@ -6943,6 +6966,10 @@ impl EphemeralRuntimeDriver {
             crate::input_state::PromptReplayIdentity::from_input(&input)?;
         state.external_event_replay_identity =
             crate::input_state::ExternalEventReplayIdentity::from_input(&input)?;
+        // What the admission handed the runtime beside the input, kept on
+        // the row for the turn that takes it. It is read after the replay
+        // decision above, so a duplicate never changes the first row's.
+        state.admitted_turn_context = resolved.admitted_turn_context().cloned();
         state.directed_run_started_attribution =
             crate::input_state::DirectedRunStartedAttribution::from_input(&input)
                 .map_err(|reason| RuntimeDriverError::ValidationFailed { reason })?;
@@ -7020,6 +7047,9 @@ impl EphemeralRuntimeDriver {
                     )));
                 }
                 let now = Utc::now();
+                // No turn takes an input consumed on accept: its row holds
+                // no turn context.
+                state.admitted_turn_context = None;
                 state.policy = Some(PolicySnapshot {
                     version: policy.policy_version,
                     decision: policy.clone(),

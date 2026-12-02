@@ -55,6 +55,7 @@ pub mod tool_grant_lifecycle;
 pub mod work_attention_lifecycle;
 pub mod work_execution_lifecycle;
 pub mod work_item_admission;
+pub mod work_wait_lifecycle;
 pub mod workgraph_lifecycle;
 
 use crate::identity::{EffectVariantId, InputVariantId, SignalVariantId, TransitionId};
@@ -222,6 +223,8 @@ pub const WORK_ITEM_ADMISSION_PRODUCTION_RUST_MODULE: &str = "machines::work_ite
 pub const WORK_ATTENTION_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
 pub const WORK_ATTENTION_LIFECYCLE_PRODUCTION_RUST_MODULE: &str =
     "machines::work_attention_lifecycle";
+pub const WORK_WAIT_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
+pub const WORK_WAIT_LIFECYCLE_PRODUCTION_RUST_MODULE: &str = "machines::work_wait_lifecycle";
 pub const WORK_EXECUTION_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
 pub const WORK_EXECUTION_LIFECYCLE_PRODUCTION_RUST_MODULE: &str = "execution_machine";
 pub const MOB_HOST_BINDING_AUTHORITY_PRODUCTION_RUST_CRATE: &str = "meerkat-mob";
@@ -859,6 +862,10 @@ pub fn auth_machine_schema_metadata() -> MachineSchemaMetadata {
                 "SourceCredentialPublicationDisposition",
                 &["Publish", "AlreadyPublished"],
             ),
+            NamedTypeBinding::string_enum(
+                "StoredPublicationAdoptionDisposition",
+                &["Take", "Keep"],
+            ),
         ],
         vec![
             InputVariantId::from_trusted_catalog_literal("RestoreAuthoritySnapshot"),
@@ -870,6 +877,7 @@ pub fn auth_machine_schema_metadata() -> MachineSchemaMetadata {
             InputVariantId::from_trusted_catalog_literal("ResolveCredentialUseAdmission"),
             InputVariantId::from_trusted_catalog_literal("ResolveOAuthLoginCredentialDisposition"),
             InputVariantId::from_trusted_catalog_literal("ResolveSourceCredentialPublication"),
+            InputVariantId::from_trusted_catalog_literal("ResolveStoredPublicationAdoption"),
         ],
     )
     .with_ci_step_limit(3)
@@ -6482,6 +6490,80 @@ pub fn work_attention_lifecycle_schema_metadata() -> MachineSchemaMetadata {
             ),
         ],
         vec![],
+    )
+}
+
+pub fn dsl_work_wait_lifecycle_machine() -> MachineSchema {
+    work_wait_lifecycle_schema_metadata()
+        .attach_to(work_wait_lifecycle::WorkWaitLifecycleMachineState::schema())
+}
+
+pub fn dsl_work_wait_lifecycle_machine_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        dsl_work_wait_lifecycle_machine(),
+        WORK_WAIT_LIFECYCLE_PRODUCTION_RUST_CRATE,
+        WORK_WAIT_LIFECYCLE_PRODUCTION_RUST_MODULE,
+    )
+}
+
+/// Named-type bindings for one wait on a work item.
+pub fn work_wait_lifecycle_schema_metadata() -> MachineSchemaMetadata {
+    machine_schema_metadata(
+        vec![
+            NamedTypeBinding::string_enum(
+                "WorkWaitLifecycleState",
+                &["Waiting", "Satisfied", "TimedOut"],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkWaitDeadlineVerdict",
+                &[
+                    "NotDue",
+                    "TimedOut",
+                    "TimedOutNoOwner",
+                    "AlreadySatisfied",
+                    "AlreadyTimedOut",
+                ],
+            ),
+            NamedTypeBinding::string_enum(
+                "WorkWaitConditionVerdict",
+                &["Satisfied", "AlreadySatisfied", "AlreadyTimedOut"],
+            ),
+            NamedTypeBinding::string_enum("WorkWaitWakeCause", &["DeadlinePassed", "ConditionMet"]),
+            NamedTypeBinding::string_enum("WorkWaitWakeRecipient", &["Waiter", "Owner"]),
+            NamedTypeBinding::string_enum(
+                "WorkWaitWakeDeliveryVerdict",
+                &[
+                    "Recorded",
+                    "AlreadyDelivered",
+                    "NotOwed",
+                    "EndedUndeliverable",
+                    "AlreadyUndeliverable",
+                    "EndedOwnerNotFound",
+                    "AlreadyOwnerNotFound",
+                    "OwnerNotFoundTooEarly",
+                    "NeverDeliveredHereTooEarly",
+                ],
+            ),
+        ],
+        vec![],
+    )
+    // A wake whose owner is not found ends once an observation reaches the
+    // wait's deadline plus 604800000 ms. Deadlines and observation times are
+    // explored in 0..2, where no observation reaches that age, so the model
+    // check never took the arms that end such a wake nor the ones that meet
+    // a wake ended that way. One more observation time, the age above the
+    // largest explored deadline, reaches them.
+    .with_input_field_domain(
+        input_variant_id("RecordWakeOwnerNotFound"),
+        crate::identity::FieldId::from_trusted_catalog_literal("observed_at_utc_ms"),
+        crate::InputFieldDomainKind::AdditionalValues([604_800_002].into_iter().collect()),
+    )
+    // The second aged fact compares the same bound: the same observation
+    // time reaches its end and the verdicts after it.
+    .with_input_field_domain(
+        input_variant_id("RecordWakeNeverDeliveredHere"),
+        crate::identity::FieldId::from_trusted_catalog_literal("observed_at_utc_ms"),
+        crate::InputFieldDomainKind::AdditionalValues([604_800_002].into_iter().collect()),
     )
 }
 

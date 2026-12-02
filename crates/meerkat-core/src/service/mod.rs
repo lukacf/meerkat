@@ -345,6 +345,61 @@ impl SessionProviderAuthFailure {
     }
 }
 
+/// A provider-auth failure with what its provider runtime added to the
+/// kind ([`crate::AuthFailureDetail`]): `token_exchange_refused` on a
+/// `source_unavailable` failure says the provider refused the account's
+/// token exchange without naming a reason. No detail means nothing is
+/// added.
+///
+/// The released [`SessionProviderAuthFailure`] keeps its members; the detail
+/// rides beside it here in process, and on the wire as the member `detail`
+/// of the same provider-auth data, by its name. It is never the provider's
+/// own words, and a name this build does not know reads as no detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DetailedProviderAuthFailure {
+    pub failure: SessionProviderAuthFailure,
+    pub detail: Option<crate::AuthFailureDetail>,
+}
+
+impl DetailedProviderAuthFailure {
+    /// Structured-data key of the detail's name beside the failure's members.
+    pub const DETAIL_KEY: &'static str = "detail";
+
+    pub fn new(
+        failure: SessionProviderAuthFailure,
+        detail: Option<crate::AuthFailureDetail>,
+    ) -> Self {
+        Self { failure, detail }
+    }
+
+    /// The failure's payload ([`SessionProviderAuthFailure::structured_data`])
+    /// with the detail's name as the member `detail`, when there is one.
+    pub fn structured_data(&self) -> serde_json::Value {
+        let mut data = self.failure.structured_data();
+        if let (Some(detail), Some(data)) = (self.detail, data.as_object_mut()) {
+            data.insert(
+                Self::DETAIL_KEY.to_string(),
+                serde_json::Value::String(detail.as_str().to_string()),
+            );
+        }
+        data
+    }
+
+    /// The failure's public message. A detail follows it by its name and by
+    /// the sentence that says what to do; the provider's own words never do.
+    pub fn public_message(&self) -> String {
+        let mut message = self.failure.public_message();
+        if let Some(detail) = self.detail {
+            message.push_str(" detail=");
+            message.push_str(detail.as_str());
+            message.push_str(". ");
+            message.push_str(detail.what_to_do());
+        }
+        message
+    }
+}
+
 /// Stable structured cause carried when a resumed or hot-swapped session
 /// switches provider and no route for the new provider shares the session's
 /// credential account.
@@ -491,6 +546,55 @@ impl SessionError {
         }
     }
 
+    /// [`Self::provider_auth_failure`] with what the provider runtime added
+    /// to the failure's kind: the detail's name is the member `detail` of
+    /// the same data, and the message ends with what to do. Without a
+    /// detail this is exactly [`Self::provider_auth_failure`].
+    pub fn provider_auth_failure_with_detail(
+        failure: SessionProviderAuthFailure,
+        detail: Option<crate::AuthFailureDetail>,
+    ) -> Self {
+        let detailed = DetailedProviderAuthFailure::new(failure, detail);
+        Self::FailedWithData {
+            message: detailed.public_message(),
+            data: detailed.structured_data(),
+        }
+    }
+
+    /// What the provider runtime added to the kind of the provider-auth
+    /// failure this session error carries, if it carries one with a detail
+    /// this build knows.
+    pub fn provider_auth_failure_detail(&self) -> Option<crate::AuthFailureDetail> {
+        self.detailed_provider_auth_failure_data()
+            .and_then(|detailed| detailed.detail)
+    }
+
+    /// Read the typed provider-auth projection with its detail, if this
+    /// session error carries one. Unknown or malformed structured data fails
+    /// closed as `None`.
+    pub fn detailed_provider_auth_failure_data(&self) -> Option<DetailedProviderAuthFailure> {
+        let Self::FailedWithData { data, .. } = self.primary_error() else {
+            return None;
+        };
+        Self::detailed_provider_auth_failure_from_data(data)
+    }
+
+    /// Read a provider-auth failure and its detail back off the wire: the
+    /// typed projection [`DetailedProviderAuthFailure::structured_data`]
+    /// gives. A missing member `detail`, a value that is not a string, and a
+    /// name this build does not know all read as no detail; the failure
+    /// itself reads as [`Self::provider_auth_failure_from_data`] reads it.
+    pub fn detailed_provider_auth_failure_from_data(
+        data: &serde_json::Value,
+    ) -> Option<DetailedProviderAuthFailure> {
+        let failure = Self::provider_auth_failure_from_data(data)?;
+        let detail = data
+            .get(DetailedProviderAuthFailure::DETAIL_KEY)
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::AuthFailureDetail::from_name);
+        Some(DetailedProviderAuthFailure::new(failure, detail))
+    }
+
     /// Preserve a typed credential-account route refusal across the generic
     /// session-builder and Meta/RPC boundaries. It stays an
     /// [`Self::is_build_llm_identity_unresolvable`] build failure.
@@ -526,6 +630,15 @@ impl SessionError {
         let Self::FailedWithData { data, .. } = self.primary_error() else {
             return None;
         };
+        Self::provider_auth_failure_from_data(data)
+    }
+
+    /// Read a provider-auth failure back off the wire: the typed projection
+    /// [`SessionProviderAuthFailure::structured_data`] gives. Other or
+    /// malformed structured data fails closed as `None`.
+    pub fn provider_auth_failure_from_data(
+        data: &serde_json::Value,
+    ) -> Option<SessionProviderAuthFailure> {
         if data
             .get(Self::PROVIDER_AUTH_CAUSE_KEY)
             .and_then(serde_json::Value::as_str)
@@ -804,9 +917,9 @@ impl SessionError {
     /// Structured-data `kind` of a refused `reasoning_effort` level
     /// ([`crate::error::AgentError::ReasoningEffortRefused`]) on the wire.
     /// The `reasoning_effort_refusal` member carries the typed refusal; the
-    /// advisory `retryable` member beside it is `true` only for the
-    /// transient reason
-    /// ([`crate::ReasoningEffortRefusalReason::is_transient`]).
+    /// advisory `retryable` member beside it follows the instance classifier
+    /// ([`crate::ReasoningEffortRefusal::is_retryable`]), including a known
+    /// cause that requires a new sign-in.
     pub const REASONING_EFFORT_REFUSED_KIND: &'static str = "reasoning_effort_refused";
 
     /// Return a stable error code string for wire formats.
@@ -887,7 +1000,7 @@ impl SessionError {
             Self::Agent(crate::error::AgentError::ReasoningEffortRefused(refusal)) => {
                 Some(serde_json::json!({
                     "kind": Self::REASONING_EFFORT_REFUSED_KIND,
-                    "retryable": refusal.reason.is_transient(),
+                    "retryable": refusal.is_retryable(),
                     "reasoning_effort_refusal": refusal,
                 }))
             }
@@ -936,7 +1049,8 @@ impl SessionError {
     /// Read a refused `reasoning_effort` level back off the wire: the typed
     /// refusal of the [`Self::REASONING_EFFORT_REFUSED_KIND`] projection
     /// [`Self::structured_data`] gives. The advisory `retryable` member is
-    /// not read: the refusal's reason states it. Other or malformed
+    /// not read: the refusal read back states it
+    /// ([`crate::ReasoningEffortRefusal::is_retryable`]). Other or malformed
     /// structured data fails closed as `None`.
     pub fn reasoning_effort_refusal_from_data(
         data: &serde_json::Value,
@@ -5254,6 +5368,102 @@ mod tests {
         assert_eq!(with_data, 2);
     }
 
+    /// A detail rides beside the released failure: in the typed data by its
+    /// name, read back by the detailed readers, and in the message with what
+    /// to do. The released failure and its released reader are unchanged by
+    /// it. Data that carries a name this build does not know reads as the
+    /// same failure without a detail, and so does data written without the
+    /// member.
+    #[test]
+    fn provider_auth_failure_projects_its_detail_by_name() {
+        let plain = SessionProviderAuthFailure {
+            kind: crate::AuthErrorKind::SourceUnavailable,
+            provider: Provider::OpenAI,
+            realm_id: Some(crate::RealmId::parse("global").unwrap()),
+            binding_id: Some(crate::BindingId::parse("copilot_openai").unwrap()),
+        };
+        let refused = Some(crate::AuthFailureDetail::TokenExchangeRefused);
+
+        let error = SessionError::provider_auth_failure_with_detail(plain.clone(), refused);
+        assert_eq!(
+            error.to_string(),
+            DetailedProviderAuthFailure::new(plain.clone(), refused).public_message()
+        );
+        assert!(
+            error.to_string().ends_with(
+                "provider authentication failed: provider=openai kind=source_unavailable \
+                 binding=global/copilot_openai detail=token_exchange_refused. The provider \
+                 refused the account's token exchange and named neither a rate limit nor an \
+                 action on the account: try again, and if it is refused again, sign in again \
+                 or check the account's access."
+            ),
+            "{error}"
+        );
+        let data = error.structured_data().unwrap();
+        assert_eq!(data["kind"], "source_unavailable");
+        assert_eq!(data["detail"], "token_exchange_refused");
+        assert_eq!(error.provider_auth_failure_detail(), refused);
+        assert_eq!(
+            SessionError::detailed_provider_auth_failure_from_data(&data),
+            Some(DetailedProviderAuthFailure::new(plain.clone(), refused))
+        );
+        // The released reader reads the released failure from the same data.
+        assert_eq!(
+            SessionError::provider_auth_failure_from_data(&data),
+            Some(plain.clone())
+        );
+        assert_eq!(error.provider_auth_failure_data(), Some(plain.clone()));
+
+        // No detail: exactly the released error.
+        assert_eq!(
+            plain.public_message(),
+            "provider authentication failed: provider=openai kind=source_unavailable \
+             binding=global/copilot_openai"
+        );
+        let without = SessionError::provider_auth_failure_with_detail(plain.clone(), None);
+        let released = SessionError::provider_auth_failure(plain.clone());
+        assert_eq!(without.to_string(), released.to_string());
+        assert_eq!(without.structured_data(), released.structured_data());
+        let data = released.structured_data().unwrap();
+        assert!(data.get("detail").is_none(), "{data}");
+        assert_eq!(released.provider_auth_failure_detail(), None);
+        assert_eq!(
+            SessionError::detailed_provider_auth_failure_from_data(&data),
+            Some(DetailedProviderAuthFailure::new(plain.clone(), None))
+        );
+
+        // A later build's detail: the typed failure still reads, with its
+        // cause, kind, provider and binding as sent and with no detail.
+        let mut later = data;
+        later["detail"] = serde_json::json!("a_later_detail");
+        assert_eq!(later["cause"], "provider_auth");
+        let read = SessionError::detailed_provider_auth_failure_from_data(&later)
+            .expect("data with a detail this build does not know still reads typed");
+        assert_eq!(read, DetailedProviderAuthFailure::new(plain, None));
+        assert_eq!(read.failure.kind, crate::AuthErrorKind::SourceUnavailable);
+        assert!(
+            read.failure.kind.clears_on_its_own(),
+            "the kind reads as sent"
+        );
+        // The name this build could not classify is not carried on: what
+        // this build writes for the failure it read has no detail, and the
+        // name appears under no other member and not in the message.
+        let rewritten =
+            SessionError::provider_auth_failure_with_detail(read.failure.clone(), read.detail);
+        let rewritten_data = rewritten.structured_data().unwrap();
+        assert!(rewritten_data.get("detail").is_none(), "{rewritten_data}");
+        assert!(
+            !rewritten_data.to_string().contains("a_later_detail"),
+            "{rewritten_data}"
+        );
+        assert!(!read.public_message().contains("a_later_detail"));
+        assert_eq!(rewritten_data["cause"], later["cause"]);
+        assert_eq!(rewritten_data["kind"], later["kind"]);
+        assert_eq!(rewritten_data["provider"], later["provider"]);
+        assert_eq!(rewritten_data["realm_id"], later["realm_id"]);
+        assert_eq!(rewritten_data["binding_id"], later["binding_id"]);
+    }
+
     #[test]
     fn provider_auth_failure_projects_every_kind_without_secret_fields() {
         let kinds = [
@@ -5286,8 +5496,20 @@ mod tests {
                 binding_id: Some(crate::BindingId::parse("openai").unwrap()),
             };
             let error = SessionError::provider_auth_failure(failure.clone());
-            assert_eq!(error.provider_auth_failure_data(), Some(failure));
+            assert_eq!(error.provider_auth_failure_data(), Some(failure.clone()));
             let data = error.structured_data().unwrap();
+            // The same projection reads back off the plain data a surface
+            // carries; data of another cause fails closed.
+            assert_eq!(
+                SessionError::provider_auth_failure_from_data(&data),
+                Some(failure)
+            );
+            let mut another_cause = data.clone();
+            another_cause["cause"] = serde_json::json!("credential_account_route");
+            assert_eq!(
+                SessionError::provider_auth_failure_from_data(&another_cause),
+                None
+            );
             assert_eq!(data["kind"], kind.as_str());
             assert!(data.get("primary_secret").is_none());
             assert!(data.get("refresh_token").is_none());

@@ -1104,6 +1104,32 @@ audit log is asynchronous derived state, not a guaranteed complete replay.
 Reconnect and reconcile from session history/status, or use the JSON-RPC
 `events/*` methods when that optional replay surface is installed and healthy.
 
+### The `/schedules` routes and a host's own schedules
+
+The two host runnables of WorkGraph
+[waits](/reference/workgraph-reference#the-schedules-a-wait-uses) are kept
+for the host by every server, whether or not it serves waits, and the
+`/schedules` routes treat a caller as the schedule tools do:
+
+- `POST /schedules` on `meerkat.workgraph.wait.v1` or
+  `meerkat.workgraph.wait.carrier.v1`, and a `PATCH /schedules/{id}` that
+  retargets a schedule to one of them, is `400` with `host runnable '<name>'
+  is reserved by the host: a caller cannot create a schedule on it or retarget
+  one to it`;
+- a wait's timer is an ordinary schedule: it is listed and readable, and may
+  be paused or deleted;
+- a wait's carrier is a schedule of the host's own. `GET /schedules` leaves it
+  out. Its id reads as an id that names nothing: `GET`, `PATCH` and `DELETE
+  /schedules/{id}` and the `pause` and `resume` routes answer the `404` and
+  the body they answer for such an id, and change nothing; `GET
+  /schedules/{id}/occurrences` answers the empty list it answers for such an
+  id. What the server logs for such a request names no more than its answer
+  does.
+
+How waits and their wakes stand has no REST route. It is read with the agent
+tool `workgraph_wait_status`, with the JSON-RPC method `workgraph/waits` and
+with `rkat workgraph waits`.
+
 ### GET /skills
 
 List all skills with provenance information. Returns active and shadowed entries.
@@ -1809,8 +1835,8 @@ envelope:
 | 410 | `GONE` | Resource is no longer available |
 | 499 | `REQUEST_CANCELLED` | Request cancellation won before committed success; may include `details` |
 | 500 | `CONFIGURATION_ERROR` | Server/configuration resolution failure |
-| 500 | `AGENT_ERROR` | LLM provider error, tool dispatch failure, agent loop error |
-| 500 | `INTERNAL_ERROR` | Store initialization failure, unexpected server error |
+| 500 | `AGENT_ERROR` | LLM provider error, tool dispatch failure, agent loop error; a session build that provider authentication prevents (`details.cause` is `provider_auth`) |
+| 500 | `INTERNAL_ERROR` | Store initialization failure, unexpected server error; an attach or rebuild of a stored session that provider authentication prevents (`details.cause` is `provider_auth`) |
 | 503 | `SERVICE_UNAVAILABLE` | Required service or capacity is unavailable |
 
 The adapter's data-bearing bad-request/internal variants use HTTP `400`/`500`
@@ -1836,6 +1862,37 @@ when they have no value; they are never left out. When a refused turn
 belongs to the request that created its session,
 `details` also carries `session_id`, `session_ref`, `session_created: true`
 and `resumable: true`.
+
+A request that has to build a client on an account that needs a new sign-in
+(a GitHub Copilot device sign-in that must be renewed, for one) fails at the
+client's build, before a level is judged. It answers HTTP `500` with
+`details`
+`{"cause": "provider_auth", "kind": "user_reauth_required", "provider": ..., "realm_id": ..., "binding_id": ..., "agent_build_failure_cause": "LlmIdentityUnresolvable"}`,
+the object JSON-RPC carries as `error.data` (`realm_id` and `binding_id`
+when the session names a binding): `POST /sessions` under the code
+`AGENT_ERROR`, and a request that attaches or rebuilds a stored session
+this server does not hold live (a message to it, plain or naming a level or
+a model; a terminal peer response,
+`POST /sessions/{id}/peer-response-terminal`, the one webhook route that
+wakes its session) under the code `INTERNAL_ERROR`.
+Earlier releases carried the failure in the text of these answers only; the
+status, the code and the text are unchanged. Read `details.cause` and
+`details.kind`, never the status, the code or the text. While GitHub
+refuses the Copilot token exchange without naming a reason, a create that
+names a level is answered with the level refusal's `details` and the cause
+`token_exchange_refused`, retryable, and its text ends with what to do
+(try again; if it is refused again, sign in again or check the account's
+access).
+REST builds a
+session's client before the turn, so a turn's own error never carries this
+data. A turn of a session the server holds live that fails at its provider
+request's authorization on such an account is a failed turn: it answers
+`TURN_ABANDONED` with the typed turn error as `details.error`, whose
+`reason.reason_type` is `llm_auth_error` and whose `retryable` is `false`.
+An input that is abandoned before its turn completes (the runtime's other
+abandoned outcome) answers `INTERNAL_ERROR` with the text
+`turn abandoned: <reason>` and no `details`: from that outcome's turn error
+REST hands on a refused level only.
 
 For a session that was durably created but whose first turn failed, the server
 returns `SESSION_CREATED_WITH_TURN_FAILURE` with resumable session identity in

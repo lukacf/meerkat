@@ -1192,6 +1192,12 @@
       "name": "mob/member_job",
       "params_type": "MobMemberJobParams",
       "result_type": "JobsGetResult"
+    },
+    {
+      "description": "Read how WorkGraph waits and their wakes stand",
+      "name": "workgraph/waits",
+      "params_type": "WorkWaitStatusRequest",
+      "result_type": "WorkWaitStatusPage"
     }
   ],
   "notifications": [

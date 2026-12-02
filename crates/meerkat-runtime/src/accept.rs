@@ -252,6 +252,10 @@ pub struct ResolvedAdmission {
     requires_active_pre_admission: bool,
     authority: MachineAdmissionAuthority,
     execution_capability: Option<RuntimeIngressExecutionCapability>,
+    /// Request-only context the admission handed the runtime beside the
+    /// input, for the row the admission writes. No part of the resolution:
+    /// [`Self::semantically_equivalent_to`] does not read it.
+    admitted_turn_context: Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
 }
 
 impl ResolvedAdmission {
@@ -284,7 +288,24 @@ impl ResolvedAdmission {
                     input_id, lane, plan,
                 )
             }),
+            admitted_turn_context: None,
         }
+    }
+
+    /// Carry the request-only context an admission handed the runtime
+    /// beside its input to the row the admission writes.
+    pub(crate) fn with_admitted_turn_context(
+        mut self,
+        turn_context: Option<meerkat_core::lifecycle::run_primitive::TurnRequestContext>,
+    ) -> Self {
+        self.admitted_turn_context = turn_context;
+        self
+    }
+
+    pub(crate) fn admitted_turn_context(
+        &self,
+    ) -> Option<&meerkat_core::lifecycle::run_primitive::TurnRequestContext> {
+        self.admitted_turn_context.as_ref()
     }
 
     pub(crate) fn with_replay_policy(mut self, replay_policy: InputReplayPolicy) -> Self {

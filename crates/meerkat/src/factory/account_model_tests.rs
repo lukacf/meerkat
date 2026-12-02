@@ -1132,3 +1132,484 @@ fn a_copilot_anthropic_route_with_no_model_named_runs_the_catalog_default() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// What a provider runtime adds to the kind of a failed resolution
+// ---------------------------------------------------------------------------
+
+/// A provider runtime of one provider family whose every resolution fails.
+/// The OpenAI family's fails as an exchange the provider refused without a
+/// reason: the released source-unavailable error, and the detail stated into
+/// the resolution's slot. Every other family's fails for another reason and
+/// states nothing.
+struct FailingRuntime {
+    provider: Provider,
+    /// When set, a resolution waits here until as many resolutions are
+    /// inside as the barrier counts, so builds made at once overlap.
+    together: Option<Arc<tokio::sync::Barrier>>,
+    /// How many resolutions this runtime was asked for.
+    resolutions: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+const REFUSED_EXCHANGE_REASON: &str = "the exchange answered 403";
+
+#[async_trait]
+impl ProviderRuntime for FailingRuntime {
+    fn provider_id(&self) -> Provider {
+        self.provider
+    }
+
+    async fn resolve_binding(
+        &self,
+        _binding: &ValidatedBinding,
+        env: &ResolverEnvironment,
+    ) -> Result<ResolvedConnection, ProviderAuthError> {
+        self.resolutions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(together) = &self.together {
+            together.wait().await;
+        }
+        match self.provider {
+            Provider::OpenAI => {
+                env.state_auth_failure_detail(
+                    meerkat_core::AuthFailureDetail::TokenExchangeRefused,
+                );
+                Err(ProviderAuthError::Auth(
+                    meerkat_core::AuthError::SourceUnavailable {
+                        reason: REFUSED_EXCHANGE_REASON.to_string(),
+                    },
+                ))
+            }
+            _ => Err(ProviderAuthError::Auth(
+                meerkat_core::AuthError::UserReauthRequired,
+            )),
+        }
+    }
+
+    fn build_client(
+        &self,
+        _connection: ResolvedConnection,
+    ) -> Result<Arc<dyn LlmClient>, ProviderClientError> {
+        Err(ProviderClientError::NoCredentialMaterial)
+    }
+}
+
+/// A factory over the account's routes whose provider runtimes all fail
+/// ([`FailingRuntime`]).
+fn failing_factory(
+    together: Option<Arc<tokio::sync::Barrier>>,
+) -> (tempfile::TempDir, AgentFactory, Config) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut factory = AgentFactory::new(temp.path().join("sessions"))
+        .without_provider_auth_persistence()
+        .builtins(false);
+    let mut registry = ProviderRuntimeRegistry::empty();
+    for provider in [Provider::OpenAI, Provider::Anthropic] {
+        registry = registry.with_runtime(Arc::new(FailingRuntime {
+            provider,
+            together: together.clone(),
+            resolutions: Arc::default(),
+        }));
+    }
+    factory.provider_registry = Arc::new(registry);
+    (
+        temp,
+        factory,
+        toml::from_str(ACCOUNT_ROUTES).expect("the account's routes"),
+    )
+}
+
+/// A build on the account's route of `provider`.
+fn failing_build(provider: Provider) -> AgentBuildConfig {
+    let (model, binding) = match provider {
+        Provider::OpenAI => ("gpt-5.5", OPENAI_ROUTE),
+        _ => ("claude-sonnet-4-5", ANTHROPIC_ROUTE),
+    };
+    let mut build = AgentBuildConfig::new(model);
+    build.provider = Some(provider);
+    build.auth_binding = Some(route(binding));
+    build.override_image_generation = ToolCategoryOverride::Disable;
+    build
+}
+
+/// The build failed as the exchange the provider refused without a reason:
+/// the released error, whose every member is its reason.
+fn failed_as_refused_exchange(result: &Result<DynAgent, BuildAgentError>) -> bool {
+    matches!(
+        result,
+        Err(BuildAgentError::LlmClient(meerkat_client::FactoryError::ProviderAuth(
+            ProviderAuthError::Auth(meerkat_core::AuthError::SourceUnavailable { reason }),
+        ))) if reason == REFUSED_EXCHANGE_REASON
+    )
+}
+
+/// The build failed for the other reason, a sign-in that requires a new
+/// sign-in.
+fn failed_for_another_reason(result: &Result<DynAgent, BuildAgentError>) -> bool {
+    matches!(
+        result,
+        Err(BuildAgentError::LlmClient(
+            meerkat_client::FactoryError::ProviderAuth(ProviderAuthError::Auth(
+                meerkat_core::AuthError::UserReauthRequired
+            ),)
+        ))
+    )
+}
+
+/// Two builds at once, each on its own clone of the factory with its own
+/// slot, both inside their resolutions at the same time: the one whose
+/// exchange was refused reads its detail, the one that failed for another
+/// reason reads none, and neither reads the other's.
+#[tokio::test]
+async fn two_builds_at_once_each_read_their_own_auth_failure_detail() {
+    let (_temp, factory, config) = failing_factory(Some(Arc::new(tokio::sync::Barrier::new(2))));
+    let refused_slot = meerkat_core::AuthFailureDetailSlot::new();
+    let other_slot = meerkat_core::AuthFailureDetailSlot::new();
+    let refused_build = factory
+        .clone()
+        .with_auth_failure_detail_slot(refused_slot.clone());
+    let other_build = factory
+        .clone()
+        .with_auth_failure_detail_slot(other_slot.clone());
+
+    let (refused, other) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            refused_build.build_agent(failing_build(Provider::OpenAI), &config),
+            other_build.build_agent(failing_build(Provider::Anthropic), &config),
+        )
+    })
+    .await
+    .expect("both builds reach their resolutions and fail there");
+
+    assert!(failed_as_refused_exchange(&refused), "{:?}", refused.err());
+    assert!(failed_for_another_reason(&other), "{:?}", other.err());
+    assert_eq!(
+        refused_slot.take(),
+        Some(meerkat_core::AuthFailureDetail::TokenExchangeRefused),
+        "the refused build reads its own detail"
+    );
+    assert_eq!(
+        other_slot.take(),
+        None,
+        "the build that failed for another reason reads none"
+    );
+}
+
+/// A failure that states nothing leaves its build's slot empty, and a detail
+/// stated for an earlier build is never read by a later one: not from a
+/// fresh slot, which the earlier build never saw, and not from the SAME
+/// slot handed to a second build, which is emptied before each resolution.
+#[tokio::test]
+async fn a_later_build_never_reads_an_earlier_builds_auth_failure_detail() {
+    let (_temp, factory, config) = failing_factory(None);
+
+    let earlier = meerkat_core::AuthFailureDetailSlot::new();
+    let refused = factory
+        .clone()
+        .with_auth_failure_detail_slot(earlier.clone())
+        .build_agent(failing_build(Provider::OpenAI), &config)
+        .await;
+    assert!(failed_as_refused_exchange(&refused), "{:?}", refused.err());
+
+    // The earlier slot is not taken yet. A later build with a fresh slot
+    // fails for another reason and reads nothing.
+    let later = meerkat_core::AuthFailureDetailSlot::new();
+    let other = factory
+        .clone()
+        .with_auth_failure_detail_slot(later.clone())
+        .build_agent(failing_build(Provider::Anthropic), &config)
+        .await;
+    assert!(failed_for_another_reason(&other), "{:?}", other.err());
+    assert_eq!(later.take(), None, "a fresh slot holds no earlier detail");
+    assert_eq!(
+        earlier.take(),
+        Some(meerkat_core::AuthFailureDetail::TokenExchangeRefused),
+        "the earlier build's detail stayed in its own slot"
+    );
+
+    // One slot over two builds: the first states a detail nobody takes, the
+    // second fails for another reason. What the slot holds then belongs to
+    // the second failure, which stated nothing.
+    let reused = meerkat_core::AuthFailureDetailSlot::new();
+    let both = factory
+        .clone()
+        .with_auth_failure_detail_slot(reused.clone());
+    let refused = both
+        .build_agent(failing_build(Provider::OpenAI), &config)
+        .await;
+    assert!(failed_as_refused_exchange(&refused), "{:?}", refused.err());
+    let other = both
+        .build_agent(failing_build(Provider::Anthropic), &config)
+        .await;
+    assert!(failed_for_another_reason(&other), "{:?}", other.err());
+    assert_eq!(
+        reused.take(),
+        None,
+        "a detail stated for an earlier failure is not read for a later one"
+    );
+}
+
+/// A factory that was handed no slot (a host's own, a caller written for the
+/// released API) builds exactly as before: the provider runtime's statement
+/// goes nowhere, and the build fails with the released error and nothing
+/// else.
+#[tokio::test]
+async fn a_build_without_a_slot_fails_with_the_released_error_and_no_detail() {
+    let (_temp, factory, config) = failing_factory(None);
+    let refused = factory
+        .build_agent(failing_build(Provider::OpenAI), &config)
+        .await;
+    assert!(failed_as_refused_exchange(&refused), "{:?}", refused.err());
+    let other = factory
+        .build_agent(failing_build(Provider::Anthropic), &config)
+        .await;
+    assert!(failed_for_another_reason(&other), "{:?}", other.err());
+
+    // The resolver environment of the released API states into nothing.
+    ResolverEnvironment::testing()
+        .state_auth_failure_detail(meerkat_core::AuthFailureDetail::TokenExchangeRefused);
+}
+
+/// The identity a live session would change to on the account's route of
+/// `provider`.
+fn failing_identity(provider: Provider) -> SessionLlmIdentity {
+    let (model, binding) = match provider {
+        Provider::OpenAI => ("gpt-5.5", OPENAI_ROUTE),
+        _ => ("claude-sonnet-4-5", ANTHROPIC_ROUTE),
+    };
+    SessionLlmIdentity {
+        model: model.to_string(),
+        provider,
+        self_hosted_server_id: None,
+        provider_params: None,
+        auth_binding: Some(route(binding)),
+    }
+}
+
+/// The client build failed as the exchange the provider refused without a
+/// reason: the released error, whose every member is its reason.
+fn client_failed_as_refused_exchange(
+    result: &Result<super::LlmClientForIdentity, meerkat_client::FactoryError>,
+) -> bool {
+    matches!(
+        result,
+        Err(meerkat_client::FactoryError::ProviderAuth(
+            ProviderAuthError::Auth(meerkat_core::AuthError::SourceUnavailable { reason }),
+        )) if reason == REFUSED_EXCHANGE_REASON
+    )
+}
+
+/// The client build failed for the other reason, a sign-in that requires a
+/// new sign-in.
+fn client_failed_for_another_reason(
+    result: &Result<super::LlmClientForIdentity, meerkat_client::FactoryError>,
+) -> bool {
+    matches!(
+        result,
+        Err(meerkat_client::FactoryError::ProviderAuth(
+            ProviderAuthError::Auth(meerkat_core::AuthError::UserReauthRequired),
+        ))
+    )
+}
+
+/// The client build a live session makes when its model or route is changed
+/// (the factory's client build for an identity, on a clone that holds the
+/// change's own slot): a refused exchange fails with the released error and
+/// its detail is in that slot; a failure for another reason leaves a fresh
+/// slot empty and the first one untouched; and the same build without a slot
+/// fails with the released error and nothing else.
+#[tokio::test]
+async fn a_client_build_for_an_identity_reads_its_own_auth_failure_detail() {
+    let (_temp, factory, config) = failing_factory(None);
+
+    let refused_slot = meerkat_core::AuthFailureDetailSlot::new();
+    let refused = factory
+        .clone()
+        .with_auth_failure_detail_slot(refused_slot.clone())
+        .build_llm_client_with_selection_for_identity_in_realm(
+            &config,
+            &failing_identity(Provider::OpenAI),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        client_failed_as_refused_exchange(&refused),
+        "{:?}",
+        refused.err()
+    );
+
+    let other_slot = meerkat_core::AuthFailureDetailSlot::new();
+    let other = factory
+        .clone()
+        .with_auth_failure_detail_slot(other_slot.clone())
+        .build_llm_client_with_selection_for_identity_in_realm(
+            &config,
+            &failing_identity(Provider::Anthropic),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        client_failed_for_another_reason(&other),
+        "{:?}",
+        other.err()
+    );
+    assert_eq!(
+        other_slot.take(),
+        None,
+        "the client build that failed for another reason reads none"
+    );
+    assert_eq!(
+        refused_slot.take(),
+        Some(meerkat_core::AuthFailureDetail::TokenExchangeRefused),
+        "the refused client build reads its own detail"
+    );
+
+    // No slot: the released error, as a caller written for the released API
+    // sees it.
+    let unslotted = factory
+        .build_llm_client_with_selection_for_identity_in_realm(
+            &config,
+            &failing_identity(Provider::OpenAI),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        client_failed_as_refused_exchange(&unslotted),
+        "{:?}",
+        unslotted.err()
+    );
+}
+
+/// A resolution a build goes on without states into no slot.
+///
+/// A session on the account's Anthropic route builds. The same build asks
+/// for the realm's OpenAI binding for its image tool; that exchange is
+/// refused without a reason, and the build goes on without the tool. The
+/// build resolved, so its slot is empty: what the refused binding would have
+/// stated is there for no later failure of the build to read.
+#[tokio::test]
+async fn a_resolution_a_build_goes_on_without_states_into_no_slot() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let image_resolutions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut factory = AgentFactory::new(temp.path().join("sessions"))
+        .without_provider_auth_persistence()
+        .builtins(false);
+    factory.provider_registry = Arc::new(
+        ProviderRuntimeRegistry::empty()
+            .with_runtime(Arc::new(AccountRuntime {
+                provider: Provider::Anthropic,
+                log: Arc::new(ProviderLog::default()),
+                offered: Vec::new(),
+            }))
+            .with_runtime(Arc::new(FailingRuntime {
+                provider: Provider::OpenAI,
+                together: None,
+                resolutions: Arc::clone(&image_resolutions),
+            })),
+    );
+    let config: Config = toml::from_str(ACCOUNT_ROUTES).expect("the account's routes");
+
+    let slot = meerkat_core::AuthFailureDetailSlot::new();
+    let mut build = AgentBuildConfig::new("claude-sonnet-4-5");
+    build.provider = Some(Provider::Anthropic);
+    build.auth_binding = Some(route(ANTHROPIC_ROUTE));
+    let built = factory
+        .clone()
+        .with_auth_failure_detail_slot(slot.clone())
+        .build_agent(build, &config)
+        .await;
+    assert!(built.is_ok(), "{:?}", built.err());
+    assert_eq!(
+        image_resolutions.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the build asked for the image tool's binding once and went on without it"
+    );
+    assert_eq!(
+        slot.take(),
+        None,
+        "a build that resolved leaves its slot empty"
+    );
+}
+
+/// A self-hosted server with one model, on a binding of its own.
+#[cfg(feature = "openai")]
+const SELF_HOSTED_ROUTE: &str = r#"
+[self_hosted.servers.box]
+base_url = "http://127.0.0.1:9/v1"
+
+[self_hosted.models.box-model]
+server = "box"
+remote_model = "remote"
+
+[realm.global.backend.box]
+provider = "self_hosted"
+backend_kind = "self_hosted"
+server = "box"
+
+[realm.global.auth.box]
+provider = "self_hosted"
+auth_method = "none"
+source = { kind = "platform_default" }
+
+[realm.global.binding.box]
+backend_profile = "box"
+auth_profile = "box"
+"#;
+
+/// A resolution whose failure is returned reads only what was stated for
+/// it, on the self-hosted path as in the two candidate loops.
+///
+/// A slot still holds what an earlier failure stated. The client build of a
+/// self-hosted identity is handed that slot; its resolution fails for
+/// another reason and states nothing. The slot is empty afterwards: the
+/// earlier failure's detail is not read for this one.
+#[cfg(feature = "openai")]
+#[tokio::test]
+async fn a_self_hosted_client_build_never_reads_what_an_earlier_failure_stated() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let resolutions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut factory = AgentFactory::new(temp.path().join("sessions"))
+        .without_provider_auth_persistence()
+        .builtins(false);
+    factory.provider_registry = Arc::new(ProviderRuntimeRegistry::empty().with_runtime(Arc::new(
+        FailingRuntime {
+            provider: Provider::SelfHosted,
+            together: None,
+            resolutions: Arc::clone(&resolutions),
+        },
+    )));
+    let config: Config = toml::from_str(SELF_HOSTED_ROUTE).expect("the self-hosted route");
+    let identity = SessionLlmIdentity {
+        model: "box-model".to_string(),
+        provider: Provider::SelfHosted,
+        self_hosted_server_id: Some("box".to_string()),
+        provider_params: None,
+        auth_binding: Some(route("box")),
+    };
+
+    let slot = meerkat_core::AuthFailureDetailSlot::new();
+    slot.state(meerkat_core::AuthFailureDetail::TokenExchangeRefused);
+    let failed = factory
+        .clone()
+        .with_auth_failure_detail_slot(slot.clone())
+        .build_llm_client_with_selection_for_identity_in_realm(&config, &identity, None, None)
+        .await;
+    assert!(
+        client_failed_for_another_reason(&failed),
+        "{:?}",
+        failed.err()
+    );
+    assert_eq!(
+        resolutions.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the self-hosted binding was asked for once"
+    );
+    assert_eq!(
+        slot.take(),
+        None,
+        "what an earlier failure stated is not read for this one"
+    );
+}

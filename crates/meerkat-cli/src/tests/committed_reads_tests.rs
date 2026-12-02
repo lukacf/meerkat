@@ -319,6 +319,7 @@ async fn cli_schedule_probe_and_identity_while_the_session_runs() {
             REALM.to_owned(),
             meerkat::WorkNamespace::default(),
         ),
+        stored_sessions: Arc::new(meerkat_store::MemoryStore::new()),
         run_sessions: Arc::new(CliRunSessions::default()),
         resume: CliScheduledResume {
             scope: scope.clone(),

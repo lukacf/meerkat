@@ -444,7 +444,8 @@ async fn managed_lifetime_child() {
     let original = if mode == "adopted" {
         // This process published once more (generation 2); the stored
         // record is another process's later login at its generation 1,
-        // which a status read adopts: the lease keeps 2 and records 1.
+        // which a status read adopts. It is another publication than the
+        // one the lease holds, so the lease advances to 3 and records 1.
         owner
             .acquire_lease(&lease, expires.timestamp() as u64)
             .unwrap();
@@ -481,7 +482,7 @@ async fn managed_lifetime_child() {
         let adopted = owner.snapshot(&lease);
         assert_eq!(
             (adopted.generation, adopted.adopted_marker_generation),
-            (2, Some(1))
+            (3, Some(1))
         );
     }
     let connection = AnthropicProviderRuntime

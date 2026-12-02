@@ -23,6 +23,21 @@ use crate::tokio::sync::{Mutex, watch};
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::sync::{Mutex, watch};
 
+/// The host runnable the deadline of a WorkGraph wait is armed on. Every
+/// [`ScheduleService`] reserves it from its construction
+/// ([`ScheduleService::reserve_host_runnable`]): a caller's door refuses a
+/// schedule on it over every service of every process that opens the store,
+/// whether or not that process serves waits. A wait's timer on it stays a
+/// schedule a caller lists, reads, pauses and deletes.
+pub const WORKGRAPH_WAIT_RUNNABLE: &str = "meerkat.workgraph.wait.v1";
+
+/// The host runnable the carrier of a WorkGraph wait is armed on. Every
+/// [`ScheduleService`] keeps it as the host's own from its construction
+/// ([`ScheduleService::reserve_host_owned_runnable`]): a carrier is not a
+/// caller's to list, read or write at the door of any service over the
+/// store.
+pub const WORKGRAPH_WAIT_CARRIER_RUNNABLE: &str = "meerkat.workgraph.wait.carrier.v1";
+
 #[derive(Clone)]
 pub struct ScheduleService {
     /// The agent whose mandate commissions the schedules this service
@@ -47,6 +62,26 @@ pub struct ScheduleService {
     /// Whether the host allows its agents' schedules to create sessions
     /// ([`Self::allow_agent_session_creation`]). Shared by every clone.
     agent_session_creation: Arc<std::sync::atomic::AtomicBool>,
+    /// The host runnable names a host keeps for itself
+    /// ([`Self::reserve_host_runnable`]). Shared by every clone, so the
+    /// schedule tools and the typed create and update of every surface over
+    /// this service read the list the host handed in.
+    reserved_host_runnables: Arc<std::sync::Mutex<BTreeSet<crate::HostRunnableName>>>,
+    /// The host runnable names whose schedules are the host's own objects
+    /// ([`Self::reserve_host_owned_runnable`]). Shared by every clone.
+    host_owned_runnables: Arc<std::sync::Mutex<BTreeSet<crate::HostRunnableName>>>,
+}
+
+/// The refusal of a caller's schedule on a host runnable the host keeps for
+/// itself ([`ScheduleService::reserve_host_runnable`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "host runnable '{runnable}' is reserved by the host: a caller cannot create a schedule on it or retarget one to it"
+)]
+#[non_exhaustive]
+pub struct ReservedHostRunnable {
+    /// The reserved name the caller's target named.
+    pub runnable: crate::HostRunnableName,
 }
 
 struct ExpectedScheduleTransition {
@@ -336,6 +371,12 @@ impl ScheduleService {
 
     pub fn new(store: Arc<dyn ScheduleStore>) -> Self {
         let (mutation_generation, _) = watch::channel(0);
+        // The two names of the WorkGraph wait host are kept by every
+        // service from its construction, so every composition and every
+        // process over one store gives a caller the same answers about them.
+        let kept = |name: &str| -> BTreeSet<crate::HostRunnableName> {
+            crate::HostRunnableName::parse(name).into_iter().collect()
+        };
         Self {
             commissioning_agent: None,
             store,
@@ -344,7 +385,156 @@ impl ScheduleService {
             identity_target_probes: Arc::new(std::sync::Mutex::new(Vec::new())),
             write_judge: Arc::new(std::sync::Mutex::new(None)),
             agent_session_creation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reserved_host_runnables: Arc::new(std::sync::Mutex::new(kept(WORKGRAPH_WAIT_RUNNABLE))),
+            host_owned_runnables: Arc::new(std::sync::Mutex::new(kept(
+                WORKGRAPH_WAIT_CARRIER_RUNNABLE,
+            ))),
         }
+    }
+
+    /// Keep the host runnable `runnable` for the host: from now on a
+    /// caller's door (the schedule tools, a surface's typed create and
+    /// update) refuses a schedule on it and an update that retargets one to
+    /// it ([`Self::refuse_reserved_host_runnable`]). Every clone of this
+    /// service shares the list. It holds [`WORKGRAPH_WAIT_RUNNABLE`] from the
+    /// service's construction and, beyond that, exactly the names handed
+    /// in: no other name is reserved by its spelling. The service's own
+    /// `create` and `update`, a host's writes, are never refused, so the
+    /// host itself still schedules on its reserved names.
+    pub fn reserve_host_runnable(&self, runnable: crate::HostRunnableName) {
+        self.reserved_host_runnables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(runnable);
+    }
+
+    /// The names a host reserved ([`Self::reserve_host_runnable`]), in order.
+    pub fn reserved_host_runnables(&self) -> Vec<crate::HostRunnableName> {
+        self.reserved_host_runnables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Refuse `target` when it names a host runnable the host reserved
+    /// ([`Self::reserve_host_runnable`]) or keeps as its own
+    /// ([`Self::reserve_host_owned_runnable`]). A caller's door asks this
+    /// about the target a create writes and the target an update writes; a
+    /// target of any other kind, and a host runnable the host keeps in
+    /// neither way, pass.
+    ///
+    /// # Errors
+    /// [`ReservedHostRunnable`], naming the runnable.
+    pub fn refuse_reserved_host_runnable(
+        &self,
+        target: &crate::TargetBinding,
+    ) -> Result<(), ReservedHostRunnable> {
+        let crate::TargetBinding::HostRunnable(binding) = target else {
+            return Ok(());
+        };
+        let reserved = self
+            .reserved_host_runnables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&binding.runnable);
+        if reserved || self.names_host_owned_runnable(target) {
+            return Err(ReservedHostRunnable {
+                runnable: binding.runnable.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Keep the schedules on the host runnable `runnable` as the host's own
+    /// objects. It is a second class beside the reserved names
+    /// ([`Self::reserve_host_runnable`]): a schedule on a reserved name is
+    /// an ordinary schedule a caller still reads, lists, pauses and deletes,
+    /// while a schedule on a host-owned name is, at a caller's door, a
+    /// schedule that does not exist. It is not listed, a read of it or of
+    /// its occurrences answers as for an id that names nothing, and an
+    /// update, a pause, a resume and a delete of it are refused in the same
+    /// way. A create on a host-owned name and an update that retargets a
+    /// schedule to one are refused as on a reserved name
+    /// ([`Self::refuse_reserved_host_runnable`]).
+    ///
+    /// Every clone of this service shares the list. It holds
+    /// [`WORKGRAPH_WAIT_CARRIER_RUNNABLE`] from the service's construction
+    /// and, beyond that, exactly the names handed in. The service's own
+    /// `create`, `get`, `list`, `update`, `update_and_resume`, `pause`,
+    /// `resume` and `delete`, a host's calls, are never refused and hide
+    /// nothing: the host arms, revises and deletes its own schedules through
+    /// them.
+    pub fn reserve_host_owned_runnable(&self, runnable: crate::HostRunnableName) {
+        self.host_owned_runnables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(runnable);
+    }
+
+    /// The names a host keeps as its own
+    /// ([`Self::reserve_host_owned_runnable`]), in order.
+    pub fn host_owned_runnables(&self) -> Vec<crate::HostRunnableName> {
+        self.host_owned_runnables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `schedule` is the host's own object: its target is a host
+    /// runnable the host keeps as its own
+    /// ([`Self::reserve_host_owned_runnable`]), whatever its phase. A
+    /// caller's door asks this about every schedule it would show or change.
+    pub fn is_host_owned(&self, schedule: &Schedule) -> bool {
+        self.names_host_owned_runnable(&schedule.target)
+    }
+
+    /// Whether `target` is a host runnable the host keeps as its own.
+    fn names_host_owned_runnable(&self, target: &TargetBinding) -> bool {
+        let TargetBinding::HostRunnable(binding) = target else {
+            return false;
+        };
+        self.host_owned_runnables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&binding.runnable)
+    }
+
+    /// Whether the host keeps any runnable as its own. Every service keeps
+    /// the WorkGraph wait host's carrier from its construction
+    /// ([`Self::new`]) and no kept name is ever given up, so this answers
+    /// `true` on every service: a door that hides the host's schedules
+    /// always has one name to look for.
+    pub(crate) fn keeps_host_owned_runnables(&self) -> bool {
+        !self
+            .host_owned_runnables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// [`Self::get`] as a caller's door asks it: a schedule the host keeps
+    /// as its own ([`Self::is_host_owned`]) answers exactly as an id that
+    /// names nothing does.
+    ///
+    /// # Errors
+    /// [`ScheduleStoreError::ScheduleNotFound`] for an id that names
+    /// nothing and for the host's own schedule alike.
+    pub async fn get_at_callers_door(
+        &self,
+        schedule_id: &ScheduleId,
+    ) -> Result<Schedule, ScheduleDomainError> {
+        let schedule = self.get(schedule_id).await?;
+        if self.is_host_owned(&schedule) {
+            return Err(ScheduleStoreError::ScheduleNotFound {
+                schedule_id: schedule_id.clone(),
+            }
+            .into());
+        }
+        Ok(schedule)
     }
 
     /// Attach the host's judge of the schedule writes its agents' own turns
@@ -595,6 +785,33 @@ impl ScheduleService {
         schedule_id: &ScheduleId,
         request: UpdateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
+        self.update_through(schedule_id, request, false).await
+    }
+
+    /// [`Self::update`] as a caller's door asks it: a schedule the host
+    /// keeps as its own ([`Self::is_host_owned`]) is refused exactly as an
+    /// id that names nothing is, on each read of the schedule an attempt of
+    /// the update is applied to, so whatever the update refuses before that
+    /// read is refused alike for both.
+    ///
+    /// # Errors
+    /// Those of [`Self::update`];
+    /// [`ScheduleStoreError::ScheduleNotFound`] also for the host's own
+    /// schedule.
+    pub async fn update_at_callers_door(
+        &self,
+        schedule_id: &ScheduleId,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
+        self.update_through(schedule_id, request, true).await
+    }
+
+    async fn update_through(
+        &self,
+        schedule_id: &ScheduleId,
+        request: UpdateScheduleRequest,
+        callers_door: bool,
+    ) -> Result<Schedule, ScheduleDomainError> {
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
@@ -606,7 +823,22 @@ impl ScheduleService {
             schedule_id,
             "update",
             AttemptReads::TheScheduleAndItsPendingOccurrences,
-            |read| self.update_once(read.schedule, read.pending, request.clone()),
+            |read| {
+                // At a caller's door the host's own schedule answers as an
+                // id that names nothing does, on every read an attempt is
+                // applied to.
+                let hidden = callers_door && self.is_host_owned(&read.schedule);
+                let request = request.clone();
+                async move {
+                    if hidden {
+                        return Err(ScheduleStoreError::ScheduleNotFound {
+                            schedule_id: schedule_id.clone(),
+                        }
+                        .into());
+                    }
+                    self.update_once(read.schedule, read.pending, request).await
+                }
+            },
         )
         .await
     }

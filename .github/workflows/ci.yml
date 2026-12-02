@@ -1086,9 +1086,10 @@ jobs:
   # defects, which no shard ran before; it has not run on a hosted runner,
   # and its time in the lane's sizing notes is an estimate from a local run.
   # The attention turn start audit takes eight (audits-ae, audits-af and
-  # audits-ag its three whole-space runs, one each; audits-ai and
-  # audits-aj its witnesses; audits-ak, audits-al and audits-am its seeded
-  # defects), none measured on a hosted runner yet.
+  # audits-ag its three whole-space runs, one each; audits-ai its
+  # quiet-world run and the first group of its witnesses; audits-aj the
+  # second group; audits-ak, audits-al and audits-am its seeded defects),
+  # none measured on a hosted runner yet.
   # The `machine-verify --all` sweep stays on nightly, the release gate and
   # the release-tag graph.
   tlc-audits:

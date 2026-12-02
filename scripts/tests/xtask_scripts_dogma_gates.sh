@@ -2180,7 +2180,9 @@ fi
 # The rows refuse what they exist for, each by its own finding with the run
 # it is about: a part dropped (the created identity runner's cycle run, the
 # identity entry runner's legacy-end, the member residency runner's
-# witnesses and, apart, its seeded defects), a mode dropped (the steer
+# witnesses and, apart, its seeded defects, the attention runner's second
+# whole-space run and, apart, its third group of seeded defects), a mode
+# dropped (the steer
 # runner's recovery scene) or run
 # without its seeded defects, a run repeated through a second part (the
 # held run beside the hosted part that holds it), parts that differ in
@@ -2254,6 +2256,26 @@ split_case steer-recovery-scene-dropped \
 split_case steer-recovery-defects-dropped \
   "$durable_steer_runner: runs no shard runs: " "run mutant-recovery_ignores_run;" \
   "$steer_scene_run" "$steer_main_run --recovery-scene"
+# The attention runner's parts as the lane records them (the lane reads
+# its step bound from the environment). Its groups of seeded defects
+# deal the defects by their place in the runner's list, so the run the
+# second case names is read from that part's own output over the
+# stand-in: the first seeded defect the part makes.
+attention_part_run() {
+  awk -v runner="$attention_runner" -v part="$1" '$1 == runner && $NF == part' "$census_tmp/lane-shard-runs"
+}
+attention_space_b_run="$(attention_part_run space-b)"
+attention_mutants_c_run="$(attention_part_run mutants-c)"
+attention_mutants_c_first=""
+if [ -n "$attention_mutants_c_run" ]; then
+  attention_mutants_c_first="$(attention_run_lines < "$(split_runner_output "$attention_runner" "${attention_mutants_c_run#"$attention_runner "}")" | sed -n '1p')"
+fi
+split_case attention-whole-space-run-dropped \
+  "$attention_runner: runs no shard runs: " "space safety-b;" \
+  "$attention_space_b_run" ""
+split_case attention-defect-group-dropped \
+  "$attention_runner: runs no shard runs: " "${attention_mutants_c_first:-no seeded defect was read from the part};" \
+  "$attention_mutants_c_run" ""
 split_case parts-differ-in-other-arguments \
   "$member_residency_runner: its parts differ in their other arguments ((none);--mutants;)" "" \
   "$member_residency_runner --mutants --part witnesses" "$member_residency_runner --part witnesses"

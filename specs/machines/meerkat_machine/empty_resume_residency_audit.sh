@@ -11,10 +11,11 @@
 # space. It then reruns the same space once per reachability witness, with
 # that witness's negation as an extra action property, and requires TLC to
 # report exactly that violation, so the properties are not vacuous. With
-# --mutants it then seeds four defects into a copy of the generated model (the
-# Retire verdict without its owner guard, the starter job's keep input
-# answering only for a Composition-owned registration, that keep input
-# moving the phase, a placement that records no owner) and requires TLC to
+# --mutants it then seeds six defects into a copy of the generated model (the
+# Retire verdict without its owner guard, the starter job's keep input and
+# the carried end's keep input each answering only for a Composition-owned
+# registration and each moving the phase, a placement that records no
+# owner) and requires TLC to
 # refuse each with the property it breaks. An anchor this
 # script expects but cannot find fails the run. Each TLC run is held to the
 # canonical lane's per-run cap (tlc_run_cap.sh) and fails closed as TLC
@@ -112,7 +113,7 @@ if [[ "${safety_status}" != "0" ]] \
   exit 1
 fi
 
-for witness in SessionOwnedRetires CompositionKeepsServing QueuedKeepsServing StarterJobKeepsServing CompositionClaimed; do
+for witness in SessionOwnedRetires CompositionKeepsServing QueuedKeepsServing StarterJobKeepsServing CarriedJobEndKeepsServing CompositionClaimed; do
   cfg="${work_dir}/witness-${witness}.cfg"
   write_cfg "${cfg}" "
   NotAuditWitness${witness}"
@@ -227,6 +228,18 @@ PY
   mutate starter_keep_moves_the_phase \
     "Error: Action property AuditKeepInputsLeaveOwnerAndPhase is violated" \
     'set_update("KeepEmptyResumeForStarterJobAttached", "phase", "\"Idle\"")' "$@"
+  # The carried end's keep input answering only for a Composition-owned
+  # registration: the one input the runtime applies while the next run is
+  # owed a carried job end would be refused for the Session-owned
+  # registration, whose unregister would delete the carry.
+  mutate carried_keep_refuses_session_owner \
+    "Error: Invariant AuditKeepInputsAnswer is violated" \
+    'add_guard("KeepEmptyResumeForCarriedJobEndAttached", "residency_owner = \"Composition\"")' "$@"
+  # The carried end's keep input moving the phase: a verdict that keeps the
+  # registration serving would also detach it.
+  mutate carried_keep_moves_the_phase \
+    "Error: Action property AuditKeepInputsLeaveOwnerAndPhase is violated" \
+    'set_update("KeepEmptyResumeForCarriedJobEndAttached", "phase", "\"Idle\"")' "$@"
   # A Composition placement that records no owner.
   mutate placement_records_no_owner \
     "Error: Action property AuditPlacementOwnership is violated" \

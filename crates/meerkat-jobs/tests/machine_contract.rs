@@ -320,3 +320,337 @@ fn recovery_refuses_a_notification_sequenced_at_or_after_the_terminal_delivery()
         );
     }
 }
+
+fn ended() -> DetachedJobMachineAuthority {
+    let mut authority = submitted();
+    claim(&mut authority, "attempt-1", 1);
+    DetachedJobMachineMutator::apply(
+        &mut authority,
+        DetachedJobInput::CompleteAttempt {
+            attempt_id: "attempt-1".into(),
+            fence: 1,
+            completed_at_ms: 2,
+        },
+    )
+    .expect("complete");
+    authority
+}
+
+/// The two facts of a job's end that outlive the session registration that
+/// told it. Neither can be recorded before the job has ended. The host event
+/// is recorded once: the first claim answers that it recorded it, every later
+/// claim that it was recorded before. The take by a completed run is recorded
+/// once and stays.
+#[test]
+fn the_end_host_event_is_recorded_once_and_only_for_an_ended_job() {
+    use meerkat_jobs::machines::detached_job::{DetachedJobEffect, DetachedJobEndHostEvent};
+
+    let mut running = submitted();
+    claim(&mut running, "attempt-1", 1);
+    assert!(
+        DetachedJobMachineMutator::apply(&mut running, DetachedJobInput::RecordEndHostEventEmitted)
+            .is_err(),
+        "a job that has not ended has no end whose event could be emitted"
+    );
+    assert!(
+        DetachedJobMachineMutator::apply(
+            &mut running,
+            DetachedJobInput::RecordEndTakenByCompletedRun
+        )
+        .is_err(),
+        "a job that has not ended has no end a run could take"
+    );
+
+    let mut authority = ended();
+    assert_eq!(
+        authority.state().end_host_event,
+        DetachedJobEndHostEvent::NotEmitted
+    );
+    assert!(!authority.state().end_taken_by_completed_run);
+
+    let first = DetachedJobMachineMutator::apply(
+        &mut authority,
+        DetachedJobInput::RecordEndHostEventEmitted,
+    )
+    .expect("the first claim");
+    assert_eq!(first.effects(), &[DetachedJobEffect::EndHostEventRecorded]);
+    assert_eq!(
+        authority.state().end_host_event,
+        DetachedJobEndHostEvent::Emitted
+    );
+    let again = DetachedJobMachineMutator::apply(
+        &mut authority,
+        DetachedJobInput::RecordEndHostEventEmitted,
+    )
+    .expect("a later claim");
+    assert_eq!(
+        again.effects(),
+        &[DetachedJobEffect::EndHostEventRecordedBefore],
+        "a second claim of one end's host event was answered as the first"
+    );
+
+    for _ in 0..2 {
+        let taken = DetachedJobMachineMutator::apply(
+            &mut authority,
+            DetachedJobInput::RecordEndTakenByCompletedRun,
+        )
+        .expect("the take is recorded");
+        assert_eq!(
+            taken.effects(),
+            &[DetachedJobEffect::EndTakenByCompletedRunRecorded]
+        );
+        assert!(authority.state().end_taken_by_completed_run);
+    }
+    assert_eq!(
+        authority.state().end_host_event,
+        DetachedJobEndHostEvent::Emitted,
+        "recording the take moved the host event fact"
+    );
+}
+
+/// A record written before the fact existed reads as untracked. Its claim
+/// answers that nothing is known and leaves it so: no event is emitted on a
+/// guess. An attempt claimed now makes the job's end tracked, whichever
+/// release submitted the job.
+#[test]
+fn an_untracked_record_answers_untracked_until_an_attempt_is_claimed_now() {
+    use meerkat_jobs::machines::detached_job::{DetachedJobEffect, DetachedJobEndHostEvent};
+
+    let mut earlier = ended().state().clone();
+    earlier.end_host_event = DetachedJobEndHostEvent::Untracked;
+    let mut authority = DetachedJobMachineAuthority::recover_from_state(earlier)
+        .expect("recover an earlier record");
+    let answer = DetachedJobMachineMutator::apply(
+        &mut authority,
+        DetachedJobInput::RecordEndHostEventEmitted,
+    )
+    .expect("the claim is answered");
+    assert_eq!(
+        answer.effects(),
+        &[DetachedJobEffect::EndHostEventUntracked]
+    );
+    assert_eq!(
+        authority.state().end_host_event,
+        DetachedJobEndHostEvent::Untracked,
+        "a claim turned an untracked record into a known one"
+    );
+
+    let mut queued = submitted().state().clone();
+    queued.end_host_event = DetachedJobEndHostEvent::Untracked;
+    let mut authority =
+        DetachedJobMachineAuthority::recover_from_state(queued).expect("recover an earlier record");
+    claim(&mut authority, "attempt-1", 1);
+    assert_eq!(
+        authority.state().end_host_event,
+        DetachedJobEndHostEvent::NotEmitted,
+        "an attempt claimed now left the job's end untracked"
+    );
+}
+
+/// An end that this machine commits is tracked, whichever release claimed
+/// the job. A record that a release without the fact wrote reads as
+/// untracked; every transition that commits a terminal phase writes the host
+/// event as not emitted over it, because an end committed here cannot have
+/// been emitted before. The end's one event is then claimed like any other.
+/// A record whose end an earlier release committed stays untracked (the row
+/// above).
+#[test]
+fn an_end_committed_now_is_tracked_whichever_release_claimed_the_job() {
+    use meerkat_jobs::machines::detached_job::{
+        DetachedJobEffect, DetachedJobEndHostEvent, DetachedJobRestartClass,
+    };
+
+    fn step(authority: &mut DetachedJobMachineAuthority, input: DetachedJobInput, what: &str) {
+        DetachedJobMachineMutator::apply(authority, input).expect(what);
+    }
+    fn running() -> DetachedJobMachineAuthority {
+        let mut authority = submitted();
+        claim(&mut authority, "attempt-1", 1);
+        authority
+    }
+    fn waiting() -> DetachedJobMachineAuthority {
+        let mut authority = running();
+        step(
+            &mut authority,
+            DetachedJobInput::WaitExternal {
+                attempt_id: "attempt-1".into(),
+                fence: 1,
+                observed_at_ms: 2,
+            },
+            "wait for an external event",
+        );
+        authority
+    }
+    fn loss_observed() -> DetachedJobMachineAuthority {
+        let mut authority = running();
+        step(
+            &mut authority,
+            DetachedJobInput::LeaseExpired {
+                attempt_id: "attempt-1".into(),
+                fence: 1,
+                observed_at_ms: 102,
+            },
+            "the lease expires",
+        );
+        authority
+    }
+    fn retry_scheduled() -> DetachedJobMachineAuthority {
+        let mut authority = loss_observed();
+        step(
+            &mut authority,
+            DetachedJobInput::ScheduleRetry {
+                retry_due_at_ms: 110,
+            },
+            "schedule the retry",
+        );
+        authority
+    }
+    fn non_resumable_loss_observed() -> DetachedJobMachineAuthority {
+        let mut authority = DetachedJobMachineAuthority::new();
+        step(
+            &mut authority,
+            DetachedJobInput::Submit {
+                job_id: "job-1".into(),
+                restart_class: DetachedJobRestartClass::NonResumable,
+            },
+            "submit",
+        );
+        claim(&mut authority, "attempt-1", 1);
+        step(
+            &mut authority,
+            DetachedJobInput::LeaseExpired {
+                attempt_id: "attempt-1".into(),
+                fence: 1,
+                observed_at_ms: 102,
+            },
+            "the lease expires",
+        );
+        authority
+    }
+    fn cancel_requested(mut authority: DetachedJobMachineAuthority) -> DetachedJobMachineAuthority {
+        step(
+            &mut authority,
+            DetachedJobInput::RequestCancel {},
+            "request the cancel",
+        );
+        authority
+    }
+    let complete = || DetachedJobInput::CompleteAttempt {
+        attempt_id: "attempt-1".into(),
+        fence: 1,
+        completed_at_ms: 3,
+    };
+    let fail = || DetachedJobInput::FailAttempt {
+        attempt_id: "attempt-1".into(),
+        fence: 1,
+        failed_at_ms: 3,
+    };
+    let acknowledge = || DetachedJobInput::AcknowledgeCancel {
+        attempt_id: "attempt-1".into(),
+        fence: 1,
+        acknowledged_at_ms: 3,
+    };
+    let attention = || DetachedJobInput::MarkNeedsAttention { observed_at_ms: 3 };
+
+    // Each transition that commits a terminal phase: the state before it and
+    // the input that takes it.
+    let commits: Vec<(&str, DetachedJobMachineAuthority, DetachedJobInput)> = vec![
+        (
+            "RequestCancelQueued",
+            submitted(),
+            DetachedJobInput::RequestCancel {},
+        ),
+        (
+            "RequestCancelRetryScheduled",
+            retry_scheduled(),
+            DetachedJobInput::RequestCancel {},
+        ),
+        (
+            "RequestCancelLossObserved",
+            loss_observed(),
+            DetachedJobInput::RequestCancel {},
+        ),
+        (
+            "ClassifyNonResumableWorkerLoss",
+            non_resumable_loss_observed(),
+            DetachedJobInput::ClassifyWorkerLoss {
+                observed_at_ms: 103,
+            },
+        ),
+        ("CompleteRunningAttempt", running(), complete()),
+        ("CompleteWaitingExternalAttempt", waiting(), complete()),
+        ("FailRunningAttempt", running(), fail()),
+        ("FailWaitingExternalAttempt", waiting(), fail()),
+        (
+            "AcknowledgeRunningCancel",
+            cancel_requested(running()),
+            acknowledge(),
+        ),
+        (
+            "AcknowledgeWaitingExternalCancel",
+            cancel_requested(waiting()),
+            acknowledge(),
+        ),
+        ("MarkQueuedNeedsAttention", submitted(), attention()),
+        ("MarkRunningNeedsAttention", running(), attention()),
+        ("MarkWaitingExternalNeedsAttention", waiting(), attention()),
+        (
+            "MarkLossObservedNeedsAttention",
+            loss_observed(),
+            attention(),
+        ),
+        (
+            "MarkRetryScheduledNeedsAttention",
+            retry_scheduled(),
+            attention(),
+        ),
+    ];
+    assert_eq!(
+        commits.len(),
+        15,
+        "every transition that commits a terminal phase"
+    );
+
+    for (transition, before, input) in commits {
+        // The record as a release without the fact left it: not ended, and
+        // nothing held of its end's host event.
+        let mut earlier = before.state().clone();
+        earlier.end_host_event = DetachedJobEndHostEvent::Untracked;
+        let mut authority = DetachedJobMachineAuthority::recover_from_state(earlier)
+            .expect("recover an earlier release's record");
+        let committed = DetachedJobMachineMutator::apply(&mut authority, input).expect(transition);
+        assert!(
+            committed
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, DetachedJobEffect::TerminalCommitted { .. })),
+            "{transition}: the step committed no terminal phase: {:?}",
+            committed.effects()
+        );
+        assert_eq!(
+            authority.state().end_host_event,
+            DetachedJobEndHostEvent::NotEmitted,
+            "{transition}: an end committed now was left untracked"
+        );
+        let first = DetachedJobMachineMutator::apply(
+            &mut authority,
+            DetachedJobInput::RecordEndHostEventEmitted,
+        )
+        .expect("the first claim");
+        assert_eq!(
+            first.effects(),
+            &[DetachedJobEffect::EndHostEventRecorded],
+            "{transition}: the end's one event was not claimed"
+        );
+        let again = DetachedJobMachineMutator::apply(
+            &mut authority,
+            DetachedJobInput::RecordEndHostEventEmitted,
+        )
+        .expect("a later claim");
+        assert_eq!(
+            again.effects(),
+            &[DetachedJobEffect::EndHostEventRecordedBefore],
+            "{transition}: the end's event was claimed twice"
+        );
+    }
+}

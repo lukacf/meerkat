@@ -1197,6 +1197,104 @@ async fn service_turn_terminal_atomic_commit_failure_rolls_back_lifecycle_public
     );
 }
 
+/// A direct service turn is committed by the machine's service-turn commit,
+/// not by the runtime loop. When it commits as a completed run, the job ends
+/// its boundary carried are taken with it. A hard-failure terminal committed
+/// the same way is a failed run and takes nothing: the next run of that
+/// session lists the ends again.
+#[tokio::test]
+async fn a_direct_service_turn_takes_the_ends_it_carried_only_when_it_commits_as_completed() {
+    use meerkat_core::ops_lifecycle::{CompletionCursorConsumer, OpsLifecycleRegistry};
+
+    // One session whose direct service turn carries the ends through `END`
+    // and then reaches the terminal `fails` asks for; the turn is committed
+    // through the service-turn commit. Answers the applied cursor after the
+    // commit and where another run of the session lists from.
+    const END: u64 = 3;
+    async fn commit_one_service_turn(fails: bool) -> (u64, u64, u64) {
+        let store = Arc::new(HarnessRuntimeStore::new());
+        let adapter = Arc::new(
+            MeerkatMachine::persistent(store.clone() as Arc<dyn RuntimeStore>, memory_blob_store())
+                .expect("persistent machine"),
+        );
+        let sid = SessionId::new();
+        let bindings = adapter
+            .prepare_bindings(sid.clone())
+            .await
+            .expect("prepare runtime bindings");
+        let registry = Arc::clone(bindings.ops_lifecycle());
+        let turn_identity = adapter
+            .capture_service_turn_identity(&sid)
+            .await
+            .expect("capture exact service-turn runtime identity");
+        let run_id = RunId::new();
+        bindings
+            .turn_state()
+            .start_immediate_append(run_id.clone())
+            .expect("start direct service turn");
+        // The turn's boundary places the ends in a request.
+        assert_eq!(
+            OpsLifecycleRegistry::carry_completion_cursor(registry.as_ref(), &run_id, END)
+                .expect("the boundary carries"),
+            END
+        );
+        if fails {
+            bindings
+                .turn_state()
+                .fatal_failure(
+                    run_id.clone(),
+                    meerkat_core::turn_execution_authority::TurnFailureSource::new(
+                        meerkat_core::turn_execution_authority::TurnFailureSourceKind::ToolError,
+                        "direct service tool failure",
+                    ),
+                )
+                .expect("terminalize direct service turn through generated authority");
+        } else {
+            bindings
+                .turn_state()
+                .primitive_applied(run_id.clone())
+                .expect("the service turn reaches its completed terminal");
+        }
+        let session_commit =
+            BoundSessionCommit::sealed(Arc::new(meerkat_core::Session::with_id(sid.clone())))
+                .unwrap();
+        let mut commit_lease = adapter
+            .prepare_service_turn_commit_lease(&turn_identity)
+            .await
+            .expect("acquire exact service-turn commit lease");
+        adapter
+            .commit_service_turn_terminal_receipt_with_lease(&mut commit_lease, session_commit)
+            .await
+            .expect("the service turn commits");
+        drop(commit_lease);
+
+        let applied = OpsLifecycleRegistry::completion_cursor(
+            registry.as_ref(),
+            CompletionCursorConsumer::AgentApplied,
+        )
+        .expect("the applied cursor is readable")
+        .unwrap_or(0);
+        let next = OpsLifecycleRegistry::classify_completion_told_through(
+            registry.as_ref(),
+            &RunId::new(),
+        )
+        .expect("the registry answers the classification")
+        .expect("the runtime registry carries");
+        (applied, next.cursor, next.first_told_after)
+    }
+
+    assert_eq!(
+        commit_one_service_turn(true).await,
+        (0, 0, END),
+        "a failed service turn takes nothing: the next run lists its ends again"
+    );
+    assert_eq!(
+        commit_one_service_turn(false).await,
+        (END, END, END),
+        "a completed service turn takes the ends it carried"
+    );
+}
+
 #[tokio::test]
 async fn service_turn_commit_rejects_nonterminal_generated_state_before_publication() {
     let store = Arc::new(HarnessRuntimeStore::new());

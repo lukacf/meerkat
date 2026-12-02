@@ -7340,7 +7340,51 @@ where
         self.pending_resumed_round = None;
         self.pending_resumed_no_action = None;
         self.tool_dispatch_context.clear_round();
-        Box::pin(self.close_run_cursor_at_exit(result)).await
+        let result = Box::pin(self.close_run_cursor_at_exit(result)).await;
+        if result.is_ok() {
+            self.take_carried_completions_of_own_completed_run().await;
+        }
+        result
+    }
+
+    /// The job ends this run's boundaries placed in a request are taken when
+    /// the run commits as completed, by the one party that commits it.
+    ///
+    /// A run a runtime drives (the build requires the runtime's
+    /// execution-kind stamp) is committed by that runtime after this agent
+    /// has returned: the runtime loop's completed-run commit takes the ends,
+    /// and the agent never does. An agent no runtime drives has no later
+    /// commit: its own run's `Ok` return is the commit, so it takes them
+    /// here. A run that returns an error takes nothing on either path, so
+    /// its ends are told to the next run.
+    async fn take_carried_completions_of_own_completed_run(&mut self) {
+        if self.runtime_execution_kind_required || self.completion_feed.is_none() {
+            return;
+        }
+        let (Some(registry), Some(run_id)) = (
+            self.ops_lifecycle.clone(),
+            self.runtime_started_run_id.clone(),
+        ) else {
+            return;
+        };
+        let run_id = &run_id;
+        match crate::ops_lifecycle::take_carried_completions(
+            registry.as_ref(),
+            run_id,
+            self.epoch_cursor_state.as_deref(),
+        )
+        .await
+        {
+            Ok(Some(applied)) => self.applied_cursor = applied,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %run_id,
+                    %error,
+                    "the job ends this completed run carried were not taken; the next run is told them again"
+                );
+            }
+        }
     }
 
     #[allow(unused_assignments)]
@@ -8156,7 +8200,52 @@ where
         if let (Some(feed), Some(registry)) =
             (self.completion_feed.as_ref(), self.ops_lifecycle.as_deref())
         {
-            let batch = feed.list_since(self.applied_cursor);
+            // Where this run lists from. A registry that carries answers it
+            // for this run: the run's own carry when it carries, so each end
+            // is listed once within the run, and otherwise what completed
+            // runs have taken, so an end whose carrying run failed, was
+            // cancelled or never committed is listed again. A registry that
+            // carries nothing leaves the agent its own cursor, which takes
+            // an end when it is placed in a request.
+            //
+            // The order this rests on: the classification, the listing and
+            // the carry below are steps of this one boundary of this one
+            // run, and no other boundary of the session runs between them
+            // (a session's boundaries run one after another on its agent).
+            // So `first_told_after`, read here before the carry raises the
+            // carried cursor, still names what earlier requests held when
+            // the events below are chosen. And the commit that takes the
+            // previous run's carry is applied before this run starts: by
+            // the runtime loop's commit child before the loop starts the
+            // next run, or by the agent itself when its own run returns.
+            let told_through = match registry.classify_completion_told_through(ctx.run_id) {
+                Ok(told_through) => told_through,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "generated completion cursor authority refused the told-through classification"
+                    );
+                    // The same admission class as a refused cursor: nothing
+                    // of this boundary's feed delivery is decided yet.
+                    tokio::task::yield_now().await;
+                    return Ok(CallingLlmBoundaryGate::Deferred);
+                }
+            };
+            let (list_after, first_told_after) = match told_through {
+                Some(told) => {
+                    // The agent's own cursor is the committed projection: it
+                    // follows the registry's applied cursor, which a
+                    // completed run's commit moves.
+                    if let Ok(Some(applied)) = registry.completion_cursor(
+                        crate::ops_lifecycle::CompletionCursorConsumer::AgentApplied,
+                    ) {
+                        self.applied_cursor = applied;
+                    }
+                    (told.cursor, told.first_told_after)
+                }
+                None => (self.applied_cursor, self.applied_cursor),
+            };
+            let batch = feed.list_since(list_after);
             let mut delivery_authority_ok = true;
             let mut prepared_entries = Vec::new();
             for entry in &batch.entries {
@@ -8219,7 +8308,73 @@ where
                             })
                             .collect()
                     };
-                for (entry, enrichment) in prepared_entries {
+                // An end whose notice the transcript keeps inside its
+                // committed row boundary is in this request already: a round
+                // or a failure commit of an earlier run that did not
+                // complete wrote it, and the refresh retains it in place. An
+                // end told again must not get a second notice beside it,
+                // which happens when another end is told with it (the
+                // refresh's own no-op covers only an unchanged set). The end
+                // is still carried by this run with the watermark; only the
+                // repeated notice is left out, as for a job whose durable
+                // record the transcript holds.
+                let retained_notice_jobs = if prepared_entries.is_empty() {
+                    std::collections::HashSet::new()
+                } else {
+                    self.session.retained_background_job_notice_ids()
+                };
+                // A background job, or a monitor, whose process the host's
+                // recovery found still running and killed, after the host
+                // stopped abruptly, is told by the
+                // recovery notice the transcript holds: it names the job and
+                // says that it was terminated. The end the job's record then
+                // takes, its worker lost, is that same loss; a job notice
+                // for it would tell the one lost job a second time. The jobs
+                // such notices name are read here; an end is matched to one
+                // below only where the ledger answers it typed as the
+                // lost-worker end.
+                let recovery_killed_jobs = if prepared_entries.is_empty() {
+                    std::collections::HashSet::new()
+                } else {
+                    self.session.recovery_killed_job_ids()
+                };
+                // The durable identity of the job behind each end, read from
+                // the ledger of job end delivery when the transcript keeps a
+                // record or a notice an end could belong to. The ids this
+                // process holds for an operation (the enrichment's, the
+                // starter fact's) end with their registration: after an
+                // unload or a restart the kept record still names the job
+                // by its own id, and only the job's durable record names it
+                // so too. Where the ledger cannot answer for an operation
+                // the end is matched by the process's ids alone and is told
+                // by its notice: an end is never left untold on a guess.
+                let durable_jobs = if recorded_jobs.is_empty()
+                    && retained_notice_jobs.is_empty()
+                    && recovery_killed_jobs.is_empty()
+                {
+                    Vec::new()
+                } else {
+                    match registry.job_end_delivery_ledger() {
+                        Some(ledger) => {
+                            let operations: Vec<_> = prepared_entries
+                                .iter()
+                                .map(|(entry, _)| entry.operation_id.clone())
+                                .collect();
+                            ledger.durable_jobs_behind(&operations).await
+                        }
+                        None => Vec::new(),
+                    }
+                };
+                for (index, (entry, enrichment)) in prepared_entries.into_iter().enumerate() {
+                    let (durable_job_id, worker_lost) = match durable_jobs.get(index) {
+                        Some(crate::ops_lifecycle::DurableJobBehind::Job(job_id)) => {
+                            (Some(job_id.as_str()), false)
+                        }
+                        Some(crate::ops_lifecycle::DurableJobBehind::LostJob(job_id)) => {
+                            (Some(job_id.as_str()), true)
+                        }
+                        _ => (None, false),
+                    };
                     let job_id = enrichment
                         .as_ref()
                         .map(|e| e.job_id.clone())
@@ -8233,13 +8388,19 @@ where
                         .unwrap_or_else(|| terminal_outcome_detail(&entry.terminal_outcome));
                     let terminal_status =
                         BackgroundJobTerminalStatus::from_terminal_outcome(&entry.terminal_outcome);
-                    prepared_background_job_events.push((
-                        job_id.clone(),
-                        entry.display_name.clone(),
-                        terminal_status,
-                        detail.clone(),
-                    ));
+                    // One host event per end: an end told again (an earlier
+                    // run's request held it) emitted its event then.
+                    if entry.seq > first_told_after {
+                        prepared_background_job_events.push((
+                            entry.operation_id.clone(),
+                            job_id.clone(),
+                            entry.display_name.clone(),
+                            terminal_status,
+                            detail.clone(),
+                        ));
+                    }
                     let recorded = recorded_jobs.contains(&job_id)
+                        || durable_job_id.is_some_and(|job_id| recorded_jobs.contains(job_id))
                         || (!recorded_jobs.is_empty()
                             && registry
                                 .classify_operation_starter_continuation(&entry.operation_id)
@@ -8247,6 +8408,43 @@ where
                                 .flatten()
                                 .is_some_and(|job| recorded_jobs.contains(&job.job_id)));
                     if recorded {
+                        continue;
+                    }
+                    // Matched like the record above: by the notice's own id,
+                    // by the id of the job's durable record, and by the id
+                    // of the registry's starter fact, so an enrichment lost
+                    // since the notice was written does not tell the end
+                    // twice.
+                    let retained = retained_notice_jobs.contains(&job_id)
+                        || durable_job_id
+                            .is_some_and(|job_id| retained_notice_jobs.contains(job_id))
+                        || (!retained_notice_jobs.is_empty()
+                            && registry
+                                .classify_operation_starter_continuation(&entry.operation_id)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|job| retained_notice_jobs.contains(&job.job_id)));
+                    if retained {
+                        continue;
+                    }
+                    // Told by the recovery notice: the ledger answers the end
+                    // typed as the lost-worker end, and a recovery notice in
+                    // the transcript names that job, by its durable id, as
+                    // killed by recovery. No word of the end is read. The
+                    // end's event is emitted above and the run carries the
+                    // end with the watermark, as for a kept record. Every
+                    // other end is told by its notice: another end of a job
+                    // such a notice names (the job ran again), an end the
+                    // ledger cannot answer for, and a lost-worker end beside
+                    // a recovery notice of any other cessation (for example
+                    // the process had already exited, its group was
+                    // reassigned, or it ended with the host's previous boot
+                    // or container), whose words do not say that the job's
+                    // record ended: a stated limit, told by both.
+                    let told_by_recovery_notice = worker_lost
+                        && durable_job_id
+                            .is_some_and(|job_id| recovery_killed_jobs.contains(job_id));
+                    if told_by_recovery_notice {
                         continue;
                     }
 
@@ -8270,7 +8468,8 @@ where
                     ));
                 }
 
-                background_job_cursor_advance = Some((registry, batch.watermark));
+                background_job_cursor_advance =
+                    Some((registry, batch.watermark, told_through.is_some()));
             } else {
                 background_job_refresh_ready = false;
             }
@@ -8299,23 +8498,39 @@ where
             // entries are retryable. If cursor authority refuses,
             // the idempotent notice replacement may be retried but
             // no event is emitted early.
-            let delivery_committed = if let Some((registry, watermark)) =
+            //
+            // A registry that carries records only that this run's requests
+            // hold the ends through the watermark: nothing is taken here.
+            // The run's commit as completed takes them; without it the next
+            // run is told them again.
+            let delivery_committed = if let Some((registry, watermark, carried)) =
                 background_job_cursor_advance
             {
-                match registry.advance_completion_cursor(
-                    crate::ops_lifecycle::CompletionCursorConsumer::AgentApplied,
-                    watermark,
-                    self.epoch_cursor_state.as_deref(),
-                ) {
-                    Ok(cursor) => {
-                        self.applied_cursor = cursor;
+                let published = if carried {
+                    registry
+                        .carry_completion_cursor(ctx.run_id, watermark)
+                        .map(|_carried| None)
+                } else {
+                    registry
+                        .advance_completion_cursor(
+                            crate::ops_lifecycle::CompletionCursorConsumer::AgentApplied,
+                            watermark,
+                            self.epoch_cursor_state.as_deref(),
+                        )
+                        .map(Some)
+                };
+                match published {
+                    Ok(advanced) => {
+                        if let Some(cursor) = advanced {
+                            self.applied_cursor = cursor;
+                        }
                         true
                     }
                     Err(err) => {
                         tracing::warn!(
                             error = %err,
                             cursor = watermark,
-                            "generated completion cursor authority rejected agent-applied cursor advance"
+                            "generated completion cursor authority rejected the agent's completion cursor publication"
                         );
                         background_job_delivery_committed = false;
                         false
@@ -8325,9 +8540,39 @@ where
                 true
             };
             if delivery_committed {
-                for (job_id, display_name, terminal_status, detail) in
-                    prepared_background_job_events
+                // Once per end, ever. This registration's rule chose the
+                // ends it tells for the first time; an end of a durable job
+                // may have been told, and its event emitted, by an earlier
+                // registration of the session (an unload, a restart). The
+                // job's own record holds that, and it is claimed before
+                // anything is emitted: an end recorded before, or one whose
+                // record says nothing, emits no event.
+                let job_end_ledger = if prepared_background_job_events.is_empty() {
+                    None
+                } else {
+                    self.ops_lifecycle
+                        .as_ref()
+                        .and_then(|registry| registry.job_end_delivery_ledger())
+                };
+                let claims = match job_end_ledger {
+                    Some(ledger) => {
+                        let operations: Vec<_> = prepared_background_job_events
+                            .iter()
+                            .map(|event| event.0.clone())
+                            .collect();
+                        Some(ledger.claim_end_host_events(&operations).await)
+                    }
+                    None => None,
+                };
+                for (index, (_operation_id, job_id, display_name, terminal_status, detail)) in
+                    prepared_background_job_events.into_iter().enumerate()
                 {
+                    let emits = claims
+                        .as_ref()
+                        .is_none_or(|claims| claims.get(index).is_some_and(|claim| claim.emits()));
+                    if !emits {
+                        continue;
+                    }
                     emit_phase_event!(
                         self,
                         ctx,
@@ -41370,12 +41615,638 @@ mod tests {
         );
     }
 
+    /// The durable identity of a job decides whether what the transcript
+    /// keeps tells its end. The rows' ends reach a boundary with no id this
+    /// process holds for them (no enrichment, no starter fact), as in a
+    /// registration built after an unload or a restart; the ledger of job
+    /// end delivery answers the read from a table.
+    #[cfg(feature = "workspace-tests")]
+    mod kept_block_rows {
+        use super::*;
+        use crate::completion_feed::tests::MockCompletionFeed;
+        use crate::ops_lifecycle::{DurableJobBehind, EndHostEventClaim, OpsLifecycleRegistry};
+        use crate::types::{SystemNoticeBlock, SystemNoticeKind, SystemNoticeMessage};
+
+        struct RecordingClient {
+            first_request: Arc<std::sync::Mutex<Option<Vec<Message>>>>,
+        }
+
+        #[async_trait]
+        impl AgentLlmClient for RecordingClient {
+            async fn stream_response(
+                &self,
+                messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                _provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+            ) -> Result<super::super::LlmStreamResult, AgentError> {
+                self.first_request
+                    .lock()
+                    .expect("request lock")
+                    .get_or_insert_with(|| messages.to_vec());
+                Ok(super::super::LlmStreamResult::new(
+                    vec![AssistantBlock::Text {
+                        text: "ok".to_string(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                    normalized_test_usage(self, Usage::default()),
+                ))
+            }
+
+            fn provider(&self) -> crate::provider::Provider {
+                crate::provider::Provider::Other
+            }
+
+            fn model(&self) -> &'static str {
+                "recording-model"
+            }
+        }
+
+        /// A ledger that answers the read from a table and records what it
+        /// was asked. It holds no record of a host event, so each end is
+        /// emitted by the registration's own rule.
+        #[derive(Default)]
+        struct NamingLedger {
+            jobs: std::collections::HashMap<crate::ops::OperationId, DurableJobBehind>,
+            asked: std::sync::Mutex<Vec<Vec<crate::ops::OperationId>>>,
+        }
+
+        #[async_trait]
+        impl crate::ops_lifecycle::JobEndDeliveryLedger for NamingLedger {
+            async fn durable_jobs_behind(
+                &self,
+                operations: &[crate::ops::OperationId],
+            ) -> Vec<DurableJobBehind> {
+                self.asked
+                    .lock()
+                    .expect("asked lock")
+                    .push(operations.to_vec());
+                operations
+                    .iter()
+                    .map(|operation| {
+                        self.jobs
+                            .get(operation)
+                            .cloned()
+                            .unwrap_or(DurableJobBehind::NoRecord)
+                    })
+                    .collect()
+            }
+
+            async fn claim_end_host_events(
+                &self,
+                operations: &[crate::ops::OperationId],
+            ) -> Vec<EndHostEventClaim> {
+                vec![EndHostEventClaim::NoRecord; operations.len()]
+            }
+
+            async fn record_ends_taken(&self, _operations: &[crate::ops::OperationId]) {}
+        }
+
+        /// What the transcript keeps of a job's end before the run.
+        enum Kept {
+            /// The job's durable completion record.
+            Record,
+            /// A notice of the end that an earlier turn's commit kept inside
+            /// the committed row boundary.
+            Notice,
+            /// The recovery notice of the job's process, with how recovery
+            /// found the process: the notice the runtime writes into the
+            /// transcript before the next run, after a host that stopped
+            /// abruptly.
+            RecoveryNotice(crate::tool_process::ToolProcessCessation),
+            /// The same notice for a monitor's process.
+            MonitorRecoveryNotice(crate::tool_process::ToolProcessCessation),
+        }
+
+        /// One run over `ends` with `kept` in the transcript (the job id it
+        /// names, its result, and its kind): the job blocks the run's first
+        /// request held (id, whether the block is a durable record) and the
+        /// completed events.
+        async fn one_run(
+            ends: &[(crate::ops::OperationId, &str)],
+            kept: &[(&str, &str, Kept)],
+            ledger: Arc<NamingLedger>,
+        ) -> (Vec<(String, bool)>, usize) {
+            let (told, _, events) = one_run_told(ends, kept, ledger).await;
+            (told, events)
+        }
+
+        /// As [`one_run`], and between the two the jobs that the recovery
+        /// notices of the run's first request name.
+        async fn one_run_told(
+            ends: &[(crate::ops::OperationId, &str)],
+            kept: &[(&str, &str, Kept)],
+            ledger: Arc<NamingLedger>,
+        ) -> (Vec<(String, bool)>, Vec<String>, usize) {
+            let feed = Arc::new(MockCompletionFeed::new());
+            for (index, (id, content)) in ends.iter().enumerate() {
+                feed.push(crate::completion_feed::CompletionEntry {
+                    seq: u64::try_from(index + 1).expect("a small sequence"),
+                    operation_id: id.clone(),
+                    kind: crate::ops_lifecycle::OperationKind::BackgroundToolOp,
+                    display_name: "shell".to_string(),
+                    terminal_outcome: crate::ops_lifecycle::OperationTerminalOutcome::Completed(
+                        crate::ops::OperationResult {
+                            id: id.clone(),
+                            content: (*content).to_string(),
+                            is_error: false,
+                            duration_ms: 1,
+                            tokens_used: 0,
+                        },
+                    ),
+                    completed_at_ms: Some(1),
+                });
+            }
+            let registry = Arc::new(CompletionCursorRegistry::new());
+            registry.install_job_end_delivery_ledger(ledger);
+            let mut session = crate::Session::new();
+            let mut keeps_a_notice = false;
+            for (job_id, result, kind) in kept {
+                match kind {
+                    Kept::Record => session.push(Message::SystemNotice(
+                        SystemNoticeMessage::persisted_background_job(
+                            "shell",
+                            job_id,
+                            crate::event::BackgroundJobTerminalStatus::Completed,
+                            (*result).to_string(),
+                        ),
+                    )),
+                    Kept::Notice => {
+                        keeps_a_notice = true;
+                        session.push(super::super::synthetic_notice_block_message(
+                            SystemNoticeKind::BackgroundJob,
+                            format!("Background job `shell` ({job_id}) completed: {result}"),
+                            SystemNoticeBlock::BackgroundJob {
+                                job_id: (*job_id).to_string(),
+                                display_name: Some("shell".to_string()),
+                                status: crate::event::BackgroundJobTerminalStatus::Completed,
+                                detail: Some((*result).to_string()),
+                                persisted: false,
+                            },
+                        ));
+                    }
+                    Kept::RecoveryNotice(cessation) | Kept::MonitorRecoveryNotice(cessation) => {
+                        let job_id = (*job_id).to_string();
+                        let spawner = if matches!(kind, Kept::MonitorRecoveryNotice(_)) {
+                            crate::tool_process::ToolProcessSpawner::Monitor { job_id }
+                        } else {
+                            crate::tool_process::ToolProcessSpawner::BackgroundJob { job_id }
+                        };
+                        session.push(Message::SystemNotice(
+                            SystemNoticeMessage::tool_process_interrupted(vec![
+                                SystemNoticeBlock::ToolProcessInterrupted {
+                                    run_id: crate::lifecycle::RunId::new(),
+                                    tool_call_id: None,
+                                    spawner,
+                                    cessation: *cessation,
+                                    disposition:
+                                        crate::tool_process::InterruptedToolRunDisposition::RunCompleted,
+                                },
+                            ]),
+                        ));
+                    }
+                }
+            }
+            if keeps_a_notice {
+                // The notice is kept as an earlier turn's commit keeps it:
+                // inside the committed row boundary of the transcript.
+                let boundary =
+                    crate::SessionMessageRowPrefixAccumulator::from_messages(session.messages())
+                        .expect("boundary prefix");
+                assert!(session.install_exact_message_row_prefix(boundary));
+            }
+            let first_request = Arc::new(std::sync::Mutex::new(None));
+            let mut agent = with_test_turn_state_handle_for_session(
+                AgentBuilder::new()
+                    .with_ops_lifecycle(registry.clone())
+                    .with_completion_feed(feed),
+                session,
+            )
+            .build_standalone(
+                Arc::new(RecordingClient {
+                    first_request: Arc::clone(&first_request),
+                }),
+                Arc::new(NoTools),
+                Arc::new(NoopStore),
+            )
+            .await;
+            let (tx, mut rx) = mpsc::channel(32);
+            agent
+                .run_with_events("go on".to_string().into(), tx)
+                .await
+                .expect("the run completes");
+            let completion_events = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|event| {
+                    matches!(
+                        event,
+                        crate::event::AgentEvent::BackgroundJobCompleted { .. }
+                    )
+                })
+                .count();
+            let request = first_request
+                .lock()
+                .expect("request lock")
+                .clone()
+                .expect("the model was asked");
+            let told = request
+                .iter()
+                .filter_map(|message| match message {
+                    Message::SystemNotice(notice)
+                        if notice.kind == SystemNoticeKind::BackgroundJob =>
+                    {
+                        Some(notice)
+                    }
+                    _ => None,
+                })
+                .flat_map(|notice| notice.blocks.iter())
+                .filter_map(|block| match block {
+                    SystemNoticeBlock::BackgroundJob {
+                        job_id, persisted, ..
+                    } => Some((job_id.clone(), *persisted)),
+                    _ => None,
+                })
+                .collect();
+            let recovery_told = request
+                .iter()
+                .filter_map(|message| match message {
+                    Message::SystemNotice(notice) => Some(notice),
+                    _ => None,
+                })
+                .flat_map(|notice| notice.blocks.iter())
+                .filter_map(|block| match block {
+                    SystemNoticeBlock::ToolProcessInterrupted {
+                        spawner:
+                            crate::tool_process::ToolProcessSpawner::BackgroundJob { job_id }
+                            | crate::tool_process::ToolProcessSpawner::Monitor { job_id },
+                        ..
+                    } => Some(job_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            (told, recovery_told, completion_events)
+        }
+
+        /// The host was killed while the session's shell job ran. Before the
+        /// next run the runtime wrote the recovery notice into the
+        /// transcript: the job's process was still running and recovery
+        /// terminated it. The job's record then ended as a lost worker; that
+        /// end reaches the run's first boundary with no id this process
+        /// holds for it, and the ledger answers it typed as the lost-worker
+        /// end of that job.
+        ///
+        /// The recovery notice tells the end: the request holds the notice
+        /// and no job notice beside it. The end still counts as delivered
+        /// and emits its one event.
+        ///
+        /// The rig's ends are plain completed operations: the boundary takes
+        /// the lost-worker fact from the ledger's typed answer and reads no
+        /// word of the end.
+        #[tokio::test]
+        async fn a_recovery_notice_of_the_killed_job_tells_its_lost_worker_end() {
+            let lost = crate::ops::OperationId::new();
+            let ledger = Arc::new(NamingLedger {
+                jobs: [(
+                    lost.clone(),
+                    DurableJobBehind::LostJob("job-lost".to_string()),
+                )]
+                .into_iter()
+                .collect(),
+                ..NamingLedger::default()
+            });
+            let (told, recovery_told, events) = one_run_told(
+                &[(lost.clone(), "LOST-RESULT")],
+                &[(
+                    "job-lost",
+                    "",
+                    Kept::RecoveryNotice(
+                        crate::tool_process::ToolProcessCessation::KilledByRecovery { members: 1 },
+                    ),
+                )],
+                Arc::clone(&ledger),
+            )
+            .await;
+            assert_eq!(
+                told,
+                Vec::<(String, bool)>::new(),
+                "the lost job that the recovery notice names was told a second time, by a job notice"
+            );
+            assert_eq!(
+                recovery_told,
+                vec!["job-lost".to_string()],
+                "the recovery notice is in the request"
+            );
+            assert_eq!(events, 1, "the end still emits its event");
+            assert_eq!(
+                *ledger.asked.lock().expect("asked lock"),
+                vec![vec![lost]],
+                "the ledger's read is asked for the end"
+            );
+        }
+
+        /// The same for a monitor that is not run again after a restart (a
+        /// monitor of the `lines` protocol is non-resumable). Recovery found
+        /// its process still running and terminated it, the recovery notice
+        /// names the monitor's job, and the job's record then ended as a
+        /// lost worker. The recovery notice tells that end too: the request
+        /// holds the notice and no job notice beside it, and the end still
+        /// emits its one event.
+        #[tokio::test]
+        async fn a_recovery_notice_of_the_killed_monitor_tells_its_lost_worker_end() {
+            let lost = crate::ops::OperationId::new();
+            let ledger = Arc::new(NamingLedger {
+                jobs: [(
+                    lost.clone(),
+                    DurableJobBehind::LostJob("job-monitor".to_string()),
+                )]
+                .into_iter()
+                .collect(),
+                ..NamingLedger::default()
+            });
+            let (told, recovery_told, events) = one_run_told(
+                &[(lost.clone(), "LOST-RESULT")],
+                &[(
+                    "job-monitor",
+                    "",
+                    Kept::MonitorRecoveryNotice(
+                        crate::tool_process::ToolProcessCessation::KilledByRecovery { members: 1 },
+                    ),
+                )],
+                Arc::clone(&ledger),
+            )
+            .await;
+            assert_eq!(
+                told,
+                Vec::<(String, bool)>::new(),
+                "the lost monitor that the recovery notice names was told a second time, by a job notice"
+            );
+            assert_eq!(
+                recovery_told,
+                vec!["job-monitor".to_string()],
+                "the recovery notice is in the request"
+            );
+            assert_eq!(events, 1, "the end still emits its event");
+            assert_eq!(
+                *ledger.asked.lock().expect("asked lock"),
+                vec![vec![lost]],
+                "the ledger's read is asked for the end"
+            );
+        }
+
+        /// The ends beside a recovery notice that the notice does not tell.
+        /// Each is told by its own job notice, and the recovery notice, where
+        /// the transcript holds one, stays in the request beside it.
+        ///
+        /// A job, and a monitor, that ran again after the restart: its later
+        /// end is not the lost-worker end, though the notice of the earlier
+        /// kill still names it. A notice that names another job. A ledger
+        /// that cannot read its records, and an end with no record. A
+        /// lost-worker end with no recovery notice in the transcript.
+        ///
+        /// A stated limit, kept told by both: a lost-worker end beside a
+        /// recovery notice of any cessation other than killed by recovery.
+        /// The row runs four of them for a job and one for a monitor
+        /// (recovery found the process already exited, its group reassigned,
+        /// or ended with the host's previous boot or container). Such a
+        /// notice's words say that the process was gone and its result lost,
+        /// not that the job's record ended.
+        #[tokio::test]
+        async fn an_end_a_recovery_notice_does_not_tell_is_told_by_its_job_notice() {
+            use crate::tool_process::ToolProcessCessation;
+            let killed = ToolProcessCessation::KilledByRecovery { members: 1 };
+            let lost = || DurableJobBehind::LostJob("job-a".to_string());
+            let cases: Vec<(&str, Option<(&str, Kept)>, DurableJobBehind)> = vec![
+                (
+                    "a job run again after the restart, ended otherwise",
+                    Some(("job-a", Kept::RecoveryNotice(killed))),
+                    DurableJobBehind::Job("job-a".to_string()),
+                ),
+                (
+                    "a monitor run again after the restart, ended otherwise",
+                    Some(("job-a", Kept::MonitorRecoveryNotice(killed))),
+                    DurableJobBehind::Job("job-a".to_string()),
+                ),
+                (
+                    "the recovery notice names another job",
+                    Some(("job-b", Kept::RecoveryNotice(killed))),
+                    lost(),
+                ),
+                (
+                    "the recovery notice names another monitor",
+                    Some(("job-b", Kept::MonitorRecoveryNotice(killed))),
+                    lost(),
+                ),
+                (
+                    "the ledger cannot read its records",
+                    Some(("job-a", Kept::RecoveryNotice(killed))),
+                    DurableJobBehind::Unreadable,
+                ),
+                (
+                    "no record stands behind the end",
+                    Some(("job-a", Kept::RecoveryNotice(killed))),
+                    DurableJobBehind::NoRecord,
+                ),
+                ("the transcript holds no recovery notice", None, lost()),
+                (
+                    "the limit: recovery found the process already exited",
+                    Some((
+                        "job-a",
+                        Kept::RecoveryNotice(ToolProcessCessation::AlreadyExited),
+                    )),
+                    lost(),
+                ),
+                (
+                    "the limit: recovery found the group reassigned",
+                    Some((
+                        "job-a",
+                        Kept::RecoveryNotice(ToolProcessCessation::GroupReassigned),
+                    )),
+                    lost(),
+                ),
+                (
+                    "the limit: the process ended with the previous boot",
+                    Some((
+                        "job-a",
+                        Kept::RecoveryNotice(ToolProcessCessation::PriorEnvironmentEnded),
+                    )),
+                    lost(),
+                ),
+                (
+                    "the limit: the process ended with the previous container",
+                    Some((
+                        "job-a",
+                        Kept::RecoveryNotice(ToolProcessCessation::ForeignIncarnationEnded),
+                    )),
+                    lost(),
+                ),
+                (
+                    "the limit: recovery found the monitor's process already exited",
+                    Some((
+                        "job-a",
+                        Kept::MonitorRecoveryNotice(ToolProcessCessation::AlreadyExited),
+                    )),
+                    lost(),
+                ),
+            ];
+            for (case, block, answer) in cases {
+                let ended = crate::ops::OperationId::new();
+                let ledger = Arc::new(NamingLedger {
+                    jobs: [(ended.clone(), answer)].into_iter().collect(),
+                    ..NamingLedger::default()
+                });
+                let kept: Vec<(&str, &str, Kept)> = block
+                    .into_iter()
+                    .map(|(job_id, notice)| (job_id, "", notice))
+                    .collect();
+                let (told, recovery_told, events) =
+                    one_run_told(&[(ended.clone(), "ENDED-RESULT")], &kept, ledger).await;
+                assert_eq!(
+                    told,
+                    vec![(ended.to_string(), false)],
+                    "{case}: the end was not told by its own job notice"
+                );
+                assert_eq!(
+                    recovery_told.len(),
+                    kept.len(),
+                    "{case}: the recovery notice the transcript holds is not in the request"
+                );
+                assert_eq!(events, 1, "{case}: the end emits its event");
+            }
+        }
+
+        /// The transcript keeps the durable completion record of the first
+        /// two jobs. The ledger names the first end's job, cannot read its
+        /// records for the second, and holds no record for the third.
+        ///
+        /// The first end is told by its record alone. The second cannot be
+        /// matched to its record: it is told by its notice, beside the
+        /// record, and is not left untold. The third is told by its notice.
+        /// The ledger is asked once, for the three ends together; a boundary
+        /// whose transcript keeps nothing to match does not ask it at all.
+        #[tokio::test]
+        async fn a_kept_record_tells_the_end_of_the_job_the_ledger_names_and_an_unreadable_ledger_leaves_no_end_untold()
+         {
+            let named = crate::ops::OperationId::new();
+            let unreadable = crate::ops::OperationId::new();
+            let without_record = crate::ops::OperationId::new();
+            let ledger = Arc::new(NamingLedger {
+                jobs: [
+                    (
+                        named.clone(),
+                        DurableJobBehind::Job("job-named".to_string()),
+                    ),
+                    (unreadable.clone(), DurableJobBehind::Unreadable),
+                ]
+                .into_iter()
+                .collect(),
+                ..NamingLedger::default()
+            });
+            let (told, events) = one_run(
+                &[
+                    (named.clone(), "NAMED-RESULT"),
+                    (unreadable.clone(), "UNREADABLE-RESULT"),
+                    (without_record.clone(), "OTHER-RESULT"),
+                ],
+                &[
+                    ("job-named", "NAMED-RESULT", Kept::Record),
+                    ("job-unreadable", "UNREADABLE-RESULT", Kept::Record),
+                ],
+                Arc::clone(&ledger),
+            )
+            .await;
+            assert_eq!(
+                told,
+                vec![
+                    ("job-named".to_string(), true),
+                    ("job-unreadable".to_string(), true),
+                    (unreadable.to_string(), false),
+                    (without_record.to_string(), false),
+                ],
+                "the named end is told by its record alone; the end the ledger could not read and the end without a record are told by their notices"
+            );
+            assert_eq!(events, 3, "each end emits its event");
+            assert_eq!(
+                *ledger.asked.lock().expect("asked lock"),
+                vec![vec![
+                    named.clone(),
+                    unreadable.clone(),
+                    without_record.clone()
+                ]],
+                "the ledger's read is asked once, for the ends of the boundary together"
+            );
+
+            // A transcript that keeps nothing an end could belong to: the
+            // read is not asked.
+            let alone = crate::ops::OperationId::new();
+            let unasked = Arc::new(NamingLedger::default());
+            let (told, events) = one_run(
+                &[(alone.clone(), "ALONE-RESULT")],
+                &[],
+                Arc::clone(&unasked),
+            )
+            .await;
+            assert_eq!(told, vec![(alone.to_string(), false)]);
+            assert_eq!(events, 1);
+            assert!(
+                unasked.asked.lock().expect("asked lock").is_empty(),
+                "the ledger was read for a boundary whose transcript keeps nothing to match"
+            );
+        }
+
+        /// The transcript keeps a NOTICE of the end, under the job's id,
+        /// inside its committed row boundary: an earlier turn that did not
+        /// complete was told the end by it, and its commit kept it. The
+        /// end comes again with no id of the process, and the ledger names
+        /// its job. The kept notice tells the end: the request holds that
+        /// one block and no second notice named by the operation id. The
+        /// end still counts as delivered.
+        #[tokio::test]
+        async fn a_kept_notice_tells_the_end_of_the_job_the_ledger_names() {
+            let ended = crate::ops::OperationId::new();
+            let ledger = Arc::new(NamingLedger {
+                jobs: [(ended.clone(), DurableJobBehind::Job("job-kept".to_string()))]
+                    .into_iter()
+                    .collect(),
+                ..NamingLedger::default()
+            });
+            let (told, events) = one_run(
+                &[(ended.clone(), "KEPT-RESULT")],
+                &[("job-kept", "KEPT-RESULT", Kept::Notice)],
+                Arc::clone(&ledger),
+            )
+            .await;
+            assert_eq!(
+                told,
+                vec![("job-kept".to_string(), false)],
+                "the end whose notice the transcript kept was told by a second notice"
+            );
+            assert_eq!(events, 1, "the end still emits its event");
+            assert_eq!(
+                *ledger.asked.lock().expect("asked lock"),
+                vec![vec![ended]],
+                "the ledger's read is asked for the end"
+            );
+        }
+    }
+
     struct CompletionCursorRegistry {
         cursor: std::sync::atomic::AtomicU64,
         advance_failures_remaining: std::sync::atomic::AtomicUsize,
         /// The starter fact's job id per operation, as the starter
         /// classifier answers it for an ended operation.
         starter_jobs: std::sync::Mutex<std::collections::HashMap<crate::ops::OperationId, String>>,
+        /// `Some` for a registry that carries, with the rule of the runtime
+        /// registry's machine: the carried cursor and the run that carries.
+        /// `cursor` is then the applied cursor, which only a commit of the
+        /// carrying run raises.
+        carry: Option<std::sync::Mutex<(u64, Option<crate::lifecycle::RunId>)>>,
+        /// How often a commit of carried ends was fed through the registry
+        /// trait (by an agent, or by whoever stands in for its committer).
+        commits_fed: std::sync::atomic::AtomicUsize,
+        /// The ledger of job end delivery a row installed, if any.
+        job_end_ledger:
+            std::sync::Mutex<Option<Arc<dyn crate::ops_lifecycle::JobEndDeliveryLedger>>>,
     }
 
     impl CompletionCursorRegistry {
@@ -41384,6 +42255,9 @@ mod tests {
                 cursor: std::sync::atomic::AtomicU64::new(0),
                 advance_failures_remaining: std::sync::atomic::AtomicUsize::new(0),
                 starter_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
+                carry: None,
+                commits_fed: std::sync::atomic::AtomicUsize::new(0),
+                job_end_ledger: std::sync::Mutex::new(None),
             }
         }
 
@@ -41392,11 +42266,62 @@ mod tests {
                 cursor: std::sync::atomic::AtomicU64::new(0),
                 advance_failures_remaining: std::sync::atomic::AtomicUsize::new(advance_failures),
                 starter_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
+                carry: None,
+                commits_fed: std::sync::atomic::AtomicUsize::new(0),
+                job_end_ledger: std::sync::Mutex::new(None),
+            }
+        }
+
+        /// A registry that carries: a boundary's ends are carried by its run
+        /// and taken only by that run's commit.
+        #[cfg(feature = "workspace-tests")]
+        fn carrying() -> Self {
+            Self {
+                carry: Some(std::sync::Mutex::new((0, None))),
+                ..Self::new()
             }
         }
 
         fn cursor(&self) -> u64 {
             self.cursor.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// The run that carries commits as completed, as its committer
+        /// reports it: the applied cursor when a run carried, none when
+        /// nothing is carried.
+        #[cfg(feature = "workspace-tests")]
+        fn commit_the_carrying_run(&self) -> Option<u64> {
+            use crate::ops_lifecycle::OpsLifecycleRegistry;
+            let run = self
+                .carry
+                .as_ref()
+                .and_then(|carry| carry.lock().expect("carry lock").1.clone())?;
+            let before = self.commits_fed();
+            let taken = self
+                .commit_carried_completions(&run, None)
+                .expect("the commit is answered");
+            // The row's own report is not a commit an agent fed.
+            self.commits_fed
+                .store(before, std::sync::atomic::Ordering::SeqCst);
+            taken
+        }
+
+        /// How many commits of carried ends were fed through the registry
+        /// trait, the rows' own reports left out.
+        #[cfg(feature = "workspace-tests")]
+        fn commits_fed(&self) -> usize {
+            self.commits_fed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn carry_lock(
+            carry: &std::sync::Mutex<(u64, Option<crate::lifecycle::RunId>)>,
+        ) -> Result<
+            std::sync::MutexGuard<'_, (u64, Option<crate::lifecycle::RunId>)>,
+            crate::ops_lifecycle::OpsLifecycleError,
+        > {
+            carry.lock().map_err(|_| {
+                crate::ops_lifecycle::OpsLifecycleError::Internal("carry lock poisoned".to_string())
+            })
         }
     }
 
@@ -41582,6 +42507,651 @@ mod tests {
             self.cursor
                 .store(cursor, std::sync::atomic::Ordering::SeqCst);
             Ok(cursor)
+        }
+
+        fn classify_completion_told_through(
+            &self,
+            run_id: &crate::lifecycle::RunId,
+        ) -> Result<
+            Option<crate::ops_lifecycle::CompletionToldThrough>,
+            crate::ops_lifecycle::OpsLifecycleError,
+        > {
+            let Some(carry) = self.carry.as_ref() else {
+                return Ok(None);
+            };
+            let carry = Self::carry_lock(carry)?;
+            let applied = self.cursor();
+            let reach = applied.max(carry.0);
+            Ok(Some(crate::ops_lifecycle::CompletionToldThrough {
+                cursor: if carry.1.as_ref() == Some(run_id) {
+                    reach
+                } else {
+                    applied
+                },
+                first_told_after: reach,
+            }))
+        }
+
+        fn carry_completion_cursor(
+            &self,
+            run_id: &crate::lifecycle::RunId,
+            cursor: u64,
+        ) -> Result<u64, crate::ops_lifecycle::OpsLifecycleError> {
+            let Some(carry) = self.carry.as_ref() else {
+                return Err(crate::ops_lifecycle::OpsLifecycleError::Unsupported(
+                    "carry_completion_cursor".to_string(),
+                ));
+            };
+            let mut carry = Self::carry_lock(carry)?;
+            carry.0 = carry.0.max(cursor);
+            carry.1 = Some(run_id.clone());
+            Ok(carry.0)
+        }
+
+        fn commit_carried_completions(
+            &self,
+            run_id: &crate::lifecycle::RunId,
+            _projection: Option<&crate::runtime_epoch::EpochCursorState>,
+        ) -> Result<Option<u64>, crate::ops_lifecycle::OpsLifecycleError> {
+            self.commits_fed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Some(carry) = self.carry.as_ref() else {
+                return Ok(None);
+            };
+            let mut carry = Self::carry_lock(carry)?;
+            if carry.1.as_ref() != Some(run_id) {
+                return Ok(None);
+            }
+            carry.1 = None;
+            let applied = self.cursor().max(carry.0);
+            self.cursor
+                .store(applied, std::sync::atomic::Ordering::SeqCst);
+            Ok(Some(applied))
+        }
+
+        fn install_job_end_delivery_ledger(
+            &self,
+            ledger: Arc<dyn crate::ops_lifecycle::JobEndDeliveryLedger>,
+        ) {
+            *self
+                .job_end_ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ledger);
+        }
+
+        fn job_end_delivery_ledger(
+            &self,
+        ) -> Option<Arc<dyn crate::ops_lifecycle::JobEndDeliveryLedger>> {
+            self.job_end_ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    /// A job's end whose carrying run did not commit as completed is told
+    /// again to the next run, once per run, and never again once a completed
+    /// run has taken it.
+    ///
+    /// The rig: a completion feed, a registry that carries (the cursor
+    /// double with the rule of the runtime registry's machine), and a model
+    /// stand-in that keeps, per request, the job ids of the background-job
+    /// notices the request held. Two kinds of agent run in it. One whose
+    /// runs a runtime drives and commits (its build requires the runtime's
+    /// execution-kind stamp): no end is taken until the row reports the
+    /// carrying run's commit, as the runtime's completed-run commit does.
+    /// And one no runtime drives: its own run's `Ok` return is the commit.
+    #[cfg(feature = "workspace-tests")]
+    mod job_end_told_again_rows {
+        use super::*;
+        use crate::completion_feed::tests::MockCompletionFeed;
+        use crate::types::SystemNoticeBlock;
+        use crate::{Agent, RunResult};
+
+        type RowAgent = Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, NoopStore>;
+
+        /// What the stand-in answers one request with.
+        enum Reply {
+            /// Plain text: the run ends.
+            Answer,
+            /// One tool call: the run goes on to another boundary.
+            CallTool,
+            /// The provider call fails for good.
+            Fail,
+        }
+
+        struct NoticeRecordingClient {
+            replies: std::sync::Mutex<std::collections::VecDeque<Reply>>,
+            /// Per request, the job ids of the background-job blocks it held.
+            requests: std::sync::Mutex<Vec<Vec<String>>>,
+        }
+
+        impl NoticeRecordingClient {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    replies: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                    requests: std::sync::Mutex::new(Vec::new()),
+                })
+            }
+
+            /// The answers to the next requests, in order; a request beyond
+            /// them is answered with plain text.
+            fn script(&self, replies: impl IntoIterator<Item = Reply>) {
+                self.replies.lock().expect("replies lock").extend(replies);
+            }
+
+            /// The requests made since the last read, each as the job ids it
+            /// held.
+            fn take_requests(&self) -> Vec<Vec<String>> {
+                std::mem::take(&mut *self.requests.lock().expect("requests lock"))
+            }
+        }
+
+        #[async_trait]
+        impl AgentLlmClient for NoticeRecordingClient {
+            async fn stream_response(
+                &self,
+                messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                _provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+            ) -> Result<super::super::LlmStreamResult, AgentError> {
+                let call = {
+                    let mut requests = self.requests.lock().expect("requests lock");
+                    requests.push(job_ids(messages));
+                    requests.len()
+                };
+                let reply = self
+                    .replies
+                    .lock()
+                    .expect("replies lock")
+                    .pop_front()
+                    .unwrap_or(Reply::Answer);
+                match reply {
+                    Reply::Answer => Ok(super::super::LlmStreamResult::new(
+                        vec![AssistantBlock::Text {
+                            text: "ok".to_string(),
+                            meta: None,
+                        }],
+                        StopReason::EndTurn,
+                        normalized_test_usage(self, Usage::default()),
+                    )),
+                    Reply::CallTool => Ok(super::super::LlmStreamResult::new(
+                        vec![AssistantBlock::ToolUse {
+                            id: format!("call-{call}"),
+                            name: "visible".into(),
+                            args: serde_json::value::RawValue::from_string("{}".to_string())
+                                .expect("empty arguments"),
+                            meta: None,
+                        }],
+                        StopReason::ToolUse,
+                        normalized_test_usage(self, Usage::default()),
+                    )),
+                    Reply::Fail => Err(AgentError::llm(
+                        "mock",
+                        crate::error::LlmFailureReason::AuthError,
+                        "the provider call fails for good",
+                    )),
+                }
+            }
+
+            fn provider(&self) -> crate::provider::Provider {
+                crate::provider::Provider::Other
+            }
+
+            fn model(&self) -> &'static str {
+                "notice-recording-model"
+            }
+        }
+
+        /// The job ids of the background-job notices `messages` hold.
+        fn job_ids(messages: &[Message]) -> Vec<String> {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::SystemNotice(notice)
+                        if notice.kind == SystemNoticeKind::BackgroundJob =>
+                    {
+                        Some(notice)
+                    }
+                    _ => None,
+                })
+                .flat_map(|notice| notice.blocks.iter())
+                .filter_map(|block| match block {
+                    SystemNoticeBlock::BackgroundJob { job_id, .. } => Some(job_id.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// One ended background operation, put in the feed at `seq`: the job
+        /// id its notice names.
+        fn end_a_job(feed: &MockCompletionFeed, seq: u64) -> String {
+            let operation_id = crate::ops::OperationId::new();
+            feed.push(crate::completion_feed::CompletionEntry {
+                seq,
+                operation_id: operation_id.clone(),
+                kind: crate::ops_lifecycle::OperationKind::BackgroundToolOp,
+                display_name: format!("shell:job-{seq}"),
+                terminal_outcome: crate::ops_lifecycle::OperationTerminalOutcome::Completed(
+                    crate::ops::OperationResult {
+                        id: operation_id.clone(),
+                        content: format!("RESULT-{seq}"),
+                        is_error: false,
+                        duration_ms: 1,
+                        tokens_used: 0,
+                    },
+                ),
+                completed_at_ms: Some(seq),
+            });
+            operation_id.to_string()
+        }
+
+        fn one_tool() -> Arc<dyn AgentToolDispatcher> {
+            Arc::new(FullToolDispatcher::new(&["visible"]))
+        }
+
+        /// An agent on `registry` and `feed` that no runtime drives: its own
+        /// run's return is the only commit there is.
+        async fn standalone_agent(
+            registry: &Arc<CompletionCursorRegistry>,
+            feed: &Arc<MockCompletionFeed>,
+            client: Arc<dyn AgentLlmClient>,
+            tools: Arc<dyn AgentToolDispatcher>,
+        ) -> RowAgent {
+            with_test_turn_state_handle(
+                AgentBuilder::new()
+                    .with_ops_lifecycle(Arc::clone(registry) as Arc<_>)
+                    .with_completion_feed(Arc::clone(feed) as Arc<_>),
+            )
+            .build_standalone(client, tools, Arc::new(NoopStore))
+            .await
+        }
+
+        /// An agent on `registry` and `feed` whose runs a runtime drives and
+        /// commits.
+        async fn runtime_driven_agent(
+            registry: &Arc<CompletionCursorRegistry>,
+            feed: &Arc<MockCompletionFeed>,
+            client: Arc<dyn AgentLlmClient>,
+            tools: Arc<dyn AgentToolDispatcher>,
+        ) -> RowAgent {
+            let mut agent = standalone_agent(registry, feed, client, tools).await;
+            agent.runtime_execution_kind_required = true;
+            agent
+        }
+
+        /// One run: its result and the number of `background_job_completed`
+        /// events it emitted.
+        async fn run_once(
+            agent: &mut RowAgent,
+            prompt: &str,
+        ) -> (Result<RunResult, AgentError>, usize) {
+            let (tx, mut rx) = mpsc::channel(64);
+            let result = agent.run_with_events(prompt.to_string().into(), tx).await;
+            let completed = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|event| {
+                    matches!(
+                        event,
+                        crate::event::AgentEvent::BackgroundJobCompleted { .. }
+                    )
+                })
+                .count();
+            (result, completed)
+        }
+
+        /// One run as a runtime starts it, with its execution-kind stamp.
+        async fn runtime_run(
+            agent: &mut RowAgent,
+            prompt: &str,
+        ) -> (Result<RunResult, AgentError>, usize) {
+            agent.set_runtime_execution_kind(Some(
+                crate::lifecycle::RuntimeExecutionKind::ContentTurn,
+            ));
+            run_once(agent, prompt).await
+        }
+
+        /// A tool dispatcher whose first dispatch ends another job in the
+        /// feed: an end that arrives while the run is between two requests.
+        struct FeedPushingTools {
+            inner: FullToolDispatcher,
+            feed: Arc<MockCompletionFeed>,
+            ended: std::sync::Mutex<Option<String>>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for FeedPushingTools {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                self.inner.tools()
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                {
+                    let mut ended = self.ended.lock().expect("ended lock");
+                    if ended.is_none() {
+                        *ended = Some(end_a_job(&self.feed, 2));
+                    }
+                }
+                self.inner.dispatch(call).await
+            }
+        }
+
+        /// Run 1 carries the end and is never committed (its committer
+        /// reports nothing): run 2's first request holds the notice once.
+        /// Once the run that carries has committed, the next run is not
+        /// told.
+        #[tokio::test]
+        async fn a_job_end_carried_by_a_run_that_did_not_commit_is_told_to_the_next_run() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let job = end_a_job(&feed, 1);
+            let client = NoticeRecordingClient::new();
+            let mut agent =
+                runtime_driven_agent(&registry, &feed, client.clone(), one_tool()).await;
+
+            let (first, _) = runtime_run(&mut agent, "first").await;
+            first.expect("the first run returns");
+            assert_eq!(client.take_requests(), vec![vec![job.clone()]]);
+
+            let (second, _) = runtime_run(&mut agent, "second").await;
+            second.expect("the second run returns");
+            assert_eq!(
+                client.take_requests(),
+                vec![vec![job.clone()]],
+                "the next run's first request holds the end again, once"
+            );
+            assert_eq!(
+                registry.cursor(),
+                0,
+                "a carry takes nothing: no run was committed"
+            );
+
+            assert_eq!(registry.commit_the_carrying_run(), Some(1));
+            let (third, _) = runtime_run(&mut agent, "third").await;
+            third.expect("the third run returns");
+            assert_eq!(
+                client.take_requests(),
+                vec![Vec::<String>::new()],
+                "an end a completed run took is not told again"
+            );
+        }
+
+        /// The carrying run commits as completed: the end is taken, and the
+        /// next run's requests hold no notice for it, with the same agent
+        /// and with one built again on the same registry.
+        #[tokio::test]
+        async fn a_job_end_carried_by_a_committed_run_is_not_told_again() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let job = end_a_job(&feed, 1);
+            let client = NoticeRecordingClient::new();
+            let mut agent =
+                runtime_driven_agent(&registry, &feed, client.clone(), one_tool()).await;
+
+            let (first, _) = runtime_run(&mut agent, "first").await;
+            first.expect("the first run returns");
+            assert_eq!(client.take_requests(), vec![vec![job]]);
+            assert_eq!(registry.commit_the_carrying_run(), Some(1));
+            assert_eq!(registry.cursor(), 1);
+
+            let (second, completed) = runtime_run(&mut agent, "second").await;
+            second.expect("the second run returns");
+            assert_eq!(client.take_requests(), vec![Vec::<String>::new()]);
+            assert_eq!(completed, 0);
+
+            let rebuilt_client = NoticeRecordingClient::new();
+            let mut rebuilt =
+                runtime_driven_agent(&registry, &feed, rebuilt_client.clone(), one_tool()).await;
+            let (third, _) = runtime_run(&mut rebuilt, "third").await;
+            third.expect("the rebuilt agent's run returns");
+            assert_eq!(
+                rebuilt_client.take_requests(),
+                vec![Vec::<String>::new()],
+                "an agent built again reads the end as taken"
+            );
+        }
+
+        /// Three boundaries of one run: the request of the first holds the
+        /// end, the later ones do not. An end that arrives between two
+        /// requests of the run is held by the next request only.
+        #[tokio::test]
+        async fn a_job_end_is_told_once_within_its_run() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let first_job = end_a_job(&feed, 1);
+            let client = NoticeRecordingClient::new();
+            client.script([Reply::CallTool, Reply::CallTool, Reply::Answer]);
+            let tools = Arc::new(FeedPushingTools {
+                inner: FullToolDispatcher::new(&["visible"]),
+                feed: Arc::clone(&feed),
+                ended: std::sync::Mutex::new(None),
+            });
+            let mut agent =
+                runtime_driven_agent(&registry, &feed, client.clone(), tools.clone()).await;
+
+            let (result, completed) = runtime_run(&mut agent, "three boundaries").await;
+            result.expect("the run returns");
+            let second_job = tools
+                .ended
+                .lock()
+                .expect("ended lock")
+                .clone()
+                .expect("the first tool call ended another job");
+            assert_eq!(
+                client.take_requests(),
+                vec![vec![first_job], vec![second_job], Vec::new()],
+                "each end is held by one request of the run"
+            );
+            assert_eq!(completed, 2, "one event per end");
+            assert_eq!(registry.cursor(), 0, "nothing is taken before the commit");
+            assert_eq!(registry.commit_the_carrying_run(), Some(2));
+        }
+
+        /// A run that fails after its boundary placed the notice and before
+        /// any provider request (its context-budget preflight refuses the
+        /// request) takes nothing: the next run is told the end.
+        #[tokio::test]
+        async fn a_run_that_fails_before_any_request_does_not_take_the_end() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let job = end_a_job(&feed, 1);
+
+            let models = fallback_activation_test_registry();
+            let refused = Arc::new(
+                HotSwapLimitRecordingClient::with_provider_issued_input_tokens("primary", 130_000),
+            );
+            let mut failing = with_test_turn_state_handle_for_session(
+                AgentBuilder::new()
+                    .model("primary")
+                    .max_tokens_per_turn(8_192)
+                    .with_effective_model_registry(Arc::clone(&models))
+                    .with_ops_lifecycle(Arc::clone(&registry) as Arc<_>)
+                    .with_completion_feed(Arc::clone(&feed) as Arc<_>),
+                explicit_hot_swap_session("primary"),
+            )
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(refused.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+            .await;
+            failing.config.max_turns = Some(1);
+            failing.runtime_execution_kind_required = true;
+            failing.set_runtime_execution_kind(Some(
+                crate::lifecycle::RuntimeExecutionKind::ContentTurn,
+            ));
+            failing
+                .run("tiny".into())
+                .await
+                .expect_err("an over-capacity request fails before provider dispatch");
+            assert!(
+                refused.seen_max_tokens().is_empty(),
+                "the failed run sent no request"
+            );
+
+            let client = NoticeRecordingClient::new();
+            let mut next = runtime_driven_agent(&registry, &feed, client.clone(), one_tool()).await;
+            let (result, completed) = runtime_run(&mut next, "next").await;
+            result.expect("the next run returns");
+            assert_eq!(
+                client.take_requests(),
+                vec![vec![job]],
+                "the run after the failed one is told the end"
+            );
+            assert_eq!(
+                completed, 0,
+                "the failed run's boundary emitted the end's event; it is not emitted again"
+            );
+            assert_eq!(registry.cursor(), 0, "neither run was committed");
+        }
+
+        /// A run whose provider call fails after the notice was sent takes
+        /// nothing, and an end told again emits no second
+        /// `background_job_completed` event: one host event per end, also
+        /// when a new end is told beside it. The events are chosen by the
+        /// classification's `first_told_after`, read before the boundary's
+        /// carry: were it read after the carry, the first telling would emit
+        /// no event, and were the carry not recorded, the second telling
+        /// would emit one again.
+        #[tokio::test]
+        async fn a_job_end_told_again_emits_no_second_completed_event() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let first_job = end_a_job(&feed, 1);
+            let failing_client = NoticeRecordingClient::new();
+            failing_client.script([Reply::Fail]);
+            let mut failing =
+                runtime_driven_agent(&registry, &feed, failing_client.clone(), one_tool()).await;
+            let (failed, first_completed) =
+                runtime_run(&mut failing, "the provider call fails").await;
+            failed.expect_err("the run whose provider call fails is a failed run");
+            assert_eq!(
+                failing_client.take_requests(),
+                vec![vec![first_job.clone()]]
+            );
+
+            let second_job = end_a_job(&feed, 2);
+            let client = NoticeRecordingClient::new();
+            let mut next = runtime_driven_agent(&registry, &feed, client.clone(), one_tool()).await;
+            let (result, completed) = runtime_run(&mut next, "next").await;
+            result.expect("the next run returns");
+            assert_eq!(
+                client.take_requests(),
+                vec![vec![first_job, second_job]],
+                "the next run is told the end again, beside the new one"
+            );
+            assert_eq!(
+                first_completed, 1,
+                "the end's event, when it was first told"
+            );
+            assert_eq!(
+                completed, 1,
+                "only the end told for the first time emits its event"
+            );
+            assert_eq!(registry.cursor(), 0, "the failed run took nothing");
+            assert_eq!(registry.commit_the_carrying_run(), Some(2));
+        }
+
+        /// A runtime-driven agent's own `Ok` return feeds no commit: its
+        /// runtime commits the run after the agent has returned, and takes
+        /// the ends then.
+        #[tokio::test]
+        async fn a_runtime_driven_agents_own_ok_return_feeds_no_commit() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let job = end_a_job(&feed, 1);
+            let client = NoticeRecordingClient::new();
+            let mut agent =
+                runtime_driven_agent(&registry, &feed, client.clone(), one_tool()).await;
+
+            let (result, _) = runtime_run(&mut agent, "driven").await;
+            result.expect("the run returns");
+            assert_eq!(client.take_requests(), vec![vec![job]]);
+            assert_eq!(
+                registry.commits_fed(),
+                0,
+                "the agent of a runtime-driven run fed a commit"
+            );
+            assert_eq!(registry.cursor(), 0);
+            assert_eq!(
+                registry.commit_the_carrying_run(),
+                Some(1),
+                "the run still carries: its runtime's commit takes the end"
+            );
+        }
+
+        /// An agent no runtime drives: a run that returns `Ok` takes the end
+        /// itself, once, and the next run is not told again.
+        #[tokio::test]
+        async fn a_standalone_run_that_returns_ok_takes_the_end_and_is_not_told_again() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let job = end_a_job(&feed, 1);
+            let client = NoticeRecordingClient::new();
+            let mut agent = standalone_agent(&registry, &feed, client.clone(), one_tool()).await;
+
+            let (first, completed) = run_once(&mut agent, "first").await;
+            first.expect("the first run returns");
+            assert_eq!(client.take_requests(), vec![vec![job]]);
+            assert_eq!(completed, 1);
+            assert_eq!(
+                registry.cursor(),
+                1,
+                "the standalone agent's own completed run took the end"
+            );
+            assert_eq!(registry.commits_fed(), 1, "one commit for the one run");
+            assert_eq!(
+                registry.commit_the_carrying_run(),
+                None,
+                "nothing is left carried"
+            );
+
+            let (second, completed) = run_once(&mut agent, "second").await;
+            second.expect("the second run returns");
+            assert_eq!(
+                client.take_requests(),
+                vec![Vec::<String>::new()],
+                "the next run is not told again"
+            );
+            assert_eq!(completed, 0);
+        }
+
+        /// An agent no runtime drives: a run that fails takes nothing, and
+        /// the next run is told the end again.
+        #[tokio::test]
+        async fn a_standalone_run_that_fails_is_told_again_in_the_next_run() {
+            let feed = Arc::new(MockCompletionFeed::new());
+            let registry = Arc::new(CompletionCursorRegistry::carrying());
+            let job = end_a_job(&feed, 1);
+            let failing_client = NoticeRecordingClient::new();
+            failing_client.script([Reply::Fail]);
+            let mut failing =
+                standalone_agent(&registry, &feed, failing_client.clone(), one_tool()).await;
+            let (failed, _) = run_once(&mut failing, "the provider call fails").await;
+            failed.expect_err("the run whose provider call fails is a failed run");
+            assert_eq!(failing_client.take_requests(), vec![vec![job.clone()]]);
+
+            let client = NoticeRecordingClient::new();
+            let mut next = standalone_agent(&registry, &feed, client.clone(), one_tool()).await;
+            let (result, completed) = run_once(&mut next, "next").await;
+            result.expect("the next run returns");
+            assert_eq!(
+                client.take_requests(),
+                vec![vec![job]],
+                "the run after the failed one is told the end again"
+            );
+            assert_eq!(completed, 0, "the end's event was emitted when first told");
+            assert_eq!(
+                registry.cursor(),
+                1,
+                "the completed run took the end the failed run had carried"
+            );
+            assert_eq!(
+                registry.commits_fed(),
+                1,
+                "the failed run fed no commit; the completed one fed its own"
+            );
         }
     }
 

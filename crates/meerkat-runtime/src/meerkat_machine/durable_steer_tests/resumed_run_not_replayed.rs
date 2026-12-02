@@ -1268,6 +1268,251 @@ async fn a_resumed_dispatch_answered_session_unavailable_is_kept_for_the_next_st
     );
 }
 
+/// The operation registry of the session's current registration.
+async fn registration_registry(
+    machine: &Arc<MeerkatMachine>,
+    session_id: &SessionId,
+) -> Arc<crate::ops_lifecycle::RuntimeOpsLifecycleRegistry> {
+    let sessions = machine.sessions.read().await;
+    Arc::clone(
+        &sessions
+            .get(session_id)
+            .expect("registered session")
+            .ops_lifecycle,
+    )
+}
+
+/// The completion-feed sequence through which completed runs have taken job
+/// ends at `registry`.
+fn taken_through(registry: &crate::ops_lifecycle::RuntimeOpsLifecycleRegistry) -> u64 {
+    meerkat_core::ops_lifecycle::OpsLifecycleRegistry::completion_cursor(
+        registry,
+        meerkat_core::ops_lifecycle::CompletionCursorConsumer::AgentApplied,
+    )
+    .expect("the registry answers its applied cursor")
+    .expect("the registry holds an applied cursor")
+}
+
+/// The keep of a resumed run takes no job end the run carried, and the next
+/// start takes it once. The resumed dispatch is held in the executor while a
+/// boundary of the run carries a job end at the registration's operation
+/// registry; the executor then answers that the session is unavailable and
+/// the run is kept. The keep takes nothing: the registry of the registration
+/// that ended still holds the end as carried and taken by no completed run,
+/// and it takes the carry for no later commit. The next start serves the
+/// session from a registry of its own, which holds no carry: it answers the
+/// kept run as a run that carries nothing, so the run lists every end no
+/// completed run has taken, the end it carried before among them. Once a
+/// boundary of the run there has carried the end, the run lists it no second
+/// time; the run's commit as completed takes the end, and a second commit of
+/// the run takes nothing.
+///
+/// RED with a keep that takes the run's carry, at the check that the keep
+/// takes nothing: the registration that ended reads the end as taken, and
+/// the row stops there.
+///
+/// What this row does not show: the telling itself. The job end is stood in
+/// by its completion-feed sequence, carried at the registry as a model
+/// boundary carries it. No operation ends in either registration, because an
+/// end in a live registration also wakes its loop. That the end stands in
+/// the next registration's feed is the work of the job's own owner, which
+/// registers an ended job again where its session is served again; the
+/// composed job rows hold that for a session that is unloaded and built
+/// again, not for a kept run.
+#[tokio::test]
+async fn the_keep_of_a_resumed_run_takes_no_job_end_it_carried_and_the_next_start_takes_it_once() {
+    use meerkat_core::ops_lifecycle::{CompletionToldThrough, OpsLifecycleRegistry as _};
+
+    let store: Arc<dyn crate::store::RuntimeStore> =
+        Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let Abandoned {
+        session_id,
+        batch,
+        crashed_run,
+        ..
+    } = abandon_with_waiting_steers(&store, &[], true).await;
+    let hold = ResumedDispatchHold {
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
+    let restart = register_answering_the_resumed_dispatch(
+        Arc::clone(&store),
+        session_id,
+        batch,
+        crashed_run,
+        ResumedDispatchAnswer::SessionUnavailable,
+        Some(hold.clone()),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), hold.entered.notified())
+        .await
+        .expect("the resumed dispatch reaches the executor");
+
+    // A boundary of the resumed run places a job end in a request: the
+    // registration's registry carries it for that run.
+    let keeping = registration_registry(&restart.machine, &restart.session_id).await;
+    let taken_before = taken_through(&keeping);
+    let told = taken_before + 1;
+    assert_eq!(
+        keeping
+            .classify_completion_told_through(&restart.crashed_run)
+            .expect("the registry answers where the run lists from"),
+        Some(CompletionToldThrough {
+            cursor: taken_before,
+            first_told_after: taken_before,
+        }),
+        "before its boundary the run carries nothing"
+    );
+    assert_eq!(
+        keeping
+            .carry_completion_cursor(&restart.crashed_run, told)
+            .expect("the boundary carries the end"),
+        told
+    );
+    assert!(
+        keeping
+            .carried_completion_outstanding()
+            .expect("the registry answers whether a carried end is outstanding"),
+        "the end is carried and taken by no completed run"
+    );
+
+    // The executor answers that the session is unavailable: the run is kept.
+    hold.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), restart.stopped.notified())
+        .await
+        .expect("the teardown stops the executor");
+    assert!(
+        registration_ended(&restart.machine, &restart.session_id).await,
+        "the teardown ends the registration"
+    );
+    assert_eq!(
+        stored_binding(&restart.store, &restart.session_id, &restart.batch).await,
+        (
+            InputLifecycleState::Staged,
+            Some(restart.crashed_run.clone()),
+            None,
+            true,
+        ),
+        "the run's input stays staged for its run, marked by the stop, with no terminal"
+    );
+
+    // The keep takes nothing of what the run carried.
+    assert_eq!(
+        taken_through(&keeping),
+        taken_before,
+        "the keep takes nothing: completed runs have taken what they had taken before it"
+    );
+    assert!(
+        keeping
+            .carried_completion_outstanding()
+            .expect("the registry of the registration that ended still answers"),
+        "the end stays carried and taken by no completed run at the registration that ended"
+    );
+    assert!(
+        keeping
+            .commit_carried_completions(&restart.crashed_run, None)
+            .is_err(),
+        "the registry of a registration that ended takes the carry for no later commit"
+    );
+
+    // The next start: another registration, whose executor serves the
+    // session. It resumes the same run (`restart_over` asserts that).
+    let next = restart_over(
+        Arc::clone(&restart.store),
+        Abandoned {
+            session_id: restart.session_id.clone(),
+            batch: restart.batch.clone(),
+            crashed_run: restart.crashed_run.clone(),
+            waiting: Vec::new(),
+            run_resumes: true,
+        },
+    )
+    .await;
+    let resuming = registration_registry(&next.rig.adapter, &next.rig.session_id).await;
+    assert!(
+        !Arc::ptr_eq(&keeping, &resuming),
+        "the next start serves the session from a registry of its own"
+    );
+    assert!(
+        !resuming
+            .carried_completion_outstanding()
+            .expect("the registry answers whether a carried end is outstanding"),
+        "no carry reaches the next start"
+    );
+    let taken_at_the_start = taken_through(&resuming);
+    assert!(
+        taken_at_the_start < told,
+        "at the next start no completed run has taken the end the kept run carried"
+    );
+    assert_eq!(
+        resuming
+            .classify_completion_told_through(&next.crashed_run)
+            .expect("the registry answers where the run lists from"),
+        Some(CompletionToldThrough {
+            cursor: taken_at_the_start,
+            first_told_after: taken_at_the_start,
+        }),
+        "the kept run is answered as a run that carries nothing: it lists every end no \
+         completed run has taken"
+    );
+
+    // A boundary of the resumed run is told the end and carries it; the run
+    // then commits as completed.
+    let told_again = taken_at_the_start + 1;
+    assert_eq!(
+        resuming
+            .carry_completion_cursor(&next.crashed_run, told_again)
+            .expect("the boundary carries the end"),
+        told_again
+    );
+    assert_eq!(
+        resuming
+            .classify_completion_told_through(&next.crashed_run)
+            .expect("the registry answers where the run lists from"),
+        Some(CompletionToldThrough {
+            cursor: told_again,
+            first_told_after: told_again,
+        }),
+        "the run that carries the end lists it no second time"
+    );
+    discard_the_stood_tail_of(&next.store, &next.rig.session_id).await;
+    next.rig.script.step(RunnerStep::Finish);
+    next.rig
+        .wait_for_phase(&next.batch, InputLifecycleState::Consumed)
+        .await;
+    // The loop takes the carry after the run's commit, so the take is waited
+    // for at the registry, bounded.
+    let taken = tokio::time::timeout(Duration::from_secs(10), async {
+        while taken_through(&resuming) < told_again {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok();
+    assert!(
+        taken,
+        "the completed run's commit takes the end the run carried"
+    );
+    assert_eq!(
+        taken_through(&resuming),
+        told_again,
+        "the commit takes the end the run carried and nothing above it"
+    );
+    assert!(
+        !resuming
+            .carried_completion_outstanding()
+            .expect("the registry answers whether a carried end is outstanding"),
+        "the commit settles the carry"
+    );
+    assert!(
+        !matches!(
+            resuming.commit_carried_completions(&next.crashed_run, None),
+            Ok(Some(_))
+        ),
+        "a second commit of the run takes nothing"
+    );
+}
+
 /// CONTROL, green before and after: a resumed dispatch whose executor
 /// answers a teardown for another reason than an unavailable session keeps
 /// nothing. The teardown ends the run's input as stopped, as every teardown

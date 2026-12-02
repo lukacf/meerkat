@@ -765,6 +765,10 @@ pub fn detached_job_schema_metadata() -> MachineSchemaMetadata {
                 "DetachedJobCapacityWait",
                 &["NotWaiting", "Session", "Mob", "Realm"],
             ),
+            NamedTypeBinding::string_enum(
+                "DetachedJobEndHostEvent",
+                &["Untracked", "NotEmitted", "Emitted"],
+            ),
         ],
         vec![],
     )
@@ -3487,6 +3491,11 @@ runtime_internal_inputs!(
         ReleaseOperationStarterDelivery,
         ResolveStarterJobEndAdmissionPlan,
         KeepEmptyResumeForStarterJob,
+        ClassifyAgentCompletionToldThrough,
+        CarryAgentCompletionCursor,
+        CommitAgentCarriedCompletions,
+        ClassifyAgentCompletionCarryOutstanding,
+        KeepEmptyResumeForCarriedJobEnd,
         ClassifyOperationDurability,
         ClassifyRecoveredInputDurability,
         ClassifyStopInputDisposition,

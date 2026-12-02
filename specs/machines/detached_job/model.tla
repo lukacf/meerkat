@@ -4,7 +4,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 \* Generated semantic machine model for DetachedJobMachine.
 
 \* RustU64Max is the TLA boundary for Expr::U64Max; production generated Rust renders u64::MAX.
-CONSTANTS BooleanValues, DetachedJobCapacityWaitValues, DetachedJobRestartClassValues, DetachedJobTerminalKindValues, NatValues, SetOfStringValues, StringValues, RustU64Max
+CONSTANTS BooleanValues, DetachedJobCapacityWaitValues, DetachedJobEndHostEventValues, DetachedJobRestartClassValues, DetachedJobTerminalKindValues, NatValues, SetOfStringValues, StringValues, RustU64Max
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -28,9 +28,9 @@ SeqRemove(seq, value) == IF Len(seq) = 0 THEN <<>> ELSE IF Head(seq) = value THE
 RECURSIVE SeqRemoveAll(_, _)
 SeqRemoveAll(seq, values) == IF Len(values) = 0 THEN seq ELSE SeqRemoveAll(SeqRemove(seq, Head(values)), Tail(values))
 
-VARIABLES phase, model_step_count, job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait
+VARIABLES phase, model_step_count, job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_host_event, end_taken_by_completed_run
 
-vars == << phase, model_step_count, job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait >>
+vars == << phase, model_step_count, job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_host_event, end_taken_by_completed_run >>
 
 Init ==
     /\ phase = "Unsubmitted"
@@ -60,6 +60,8 @@ Init ==
     /\ terminal_delivery_sequence = 0
     /\ terminal_delivery_applied = FALSE
     /\ capacity_wait = "NotWaiting"
+    /\ end_host_event = "NotEmitted"
+    /\ end_taken_by_completed_run = FALSE
 
 TerminalStutter ==
     /\ phase = "Succeeded" \/ phase = "Failed" \/ phase = "Cancelled" \/ phase = "WorkerLost" \/ phase = "NeedsAttention"
@@ -67,24 +69,26 @@ TerminalStutter ==
 
 \* Named UNCHANGED frames. One definition per distinct frame; every action
 \* that leaves those variables unchanged references the definition by name.
-UnchangedFrame_06d742eac504194d == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_delivery_applied, capacity_wait >>
-UnchangedFrame_0884c2829e1b48cc == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait >>
-UnchangedFrame_1aa5a0207f41c318 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, capacity_wait >>
-UnchangedFrame_3a5843a4ed579a65 == UNCHANGED << job_id, restart_class, checkpoint_ref, progress_cursor, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied >>
-UnchangedFrame_3c5ea4671896879f == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait >>
-UnchangedFrame_5e36bcf22033484b == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_delivery_applied >>
-UnchangedFrame_82771bb9fb1494c7 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait >>
-UnchangedFrame_9cbcf383775c0a67 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait >>
-UnchangedFrame_a18023e59389a49e == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_delivery_applied >>
-UnchangedFrame_a2e6fe0597ad863b == UNCHANGED << job_id, restart_class, checkpoint_ref, progress_cursor, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait >>
-UnchangedFrame_a8373e072b1ca659 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait >>
-UnchangedFrame_a940aff5dcec48a2 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_delivery_applied, capacity_wait >>
-UnchangedFrame_b0c9d3b6b38c4ae5 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied >>
-UnchangedFrame_b1149d29022b7a5c == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait >>
-UnchangedFrame_ba164b8d67de24e0 == UNCHANGED << attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait >>
-UnchangedFrame_bc91682e613f5c0e == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait >>
-UnchangedFrame_caa26a7cc65033bb == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait >>
-UnchangedFrame_f676270ea7aee39d == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait >>
+UnchangedFrame_076cb1b68cd57880 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, capacity_wait, end_host_event, end_taken_by_completed_run >>
+UnchangedFrame_0f24de312e2ff789 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, end_host_event, end_taken_by_completed_run >>
+UnchangedFrame_177a3b57ebcd76f6 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_taken_by_completed_run >>
+UnchangedFrame_1d5309ec4e9e5e46 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_delivery_applied, end_taken_by_completed_run >>
+UnchangedFrame_2032609e9a13d9c3 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_delivery_applied, end_taken_by_completed_run >>
+UnchangedFrame_26bc449cda58e9e8 == UNCHANGED << job_id, restart_class, checkpoint_ref, progress_cursor, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, end_taken_by_completed_run >>
+UnchangedFrame_52eaa95567a0fc81 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_host_event, end_taken_by_completed_run >>
+UnchangedFrame_538a61d9a17d5488 == UNCHANGED << attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_host_event, end_taken_by_completed_run >>
+UnchangedFrame_9ead90786539fde0 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_delivery_applied, capacity_wait, end_taken_by_completed_run >>
+UnchangedFrame_a0197c9a2c5e2176 == UNCHANGED << job_id, restart_class, checkpoint_ref, progress_cursor, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_taken_by_completed_run >>
+UnchangedFrame_a540642ba0a846ac == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_host_event, end_taken_by_completed_run >>
+UnchangedFrame_af5175f82e503a37 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_delivery_applied, capacity_wait, end_taken_by_completed_run >>
+UnchangedFrame_ca00364a2b87d56f == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_host_event, end_taken_by_completed_run >>
+UnchangedFrame_d16856a3306b9ca7 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_host_event, end_taken_by_completed_run >>
+UnchangedFrame_e3813b57ec00e686 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_host_event >>
+UnchangedFrame_e4a51fb730b3c755 == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_host_event, end_taken_by_completed_run >>
+UnchangedFrame_ec3e41fb6d39277b == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_host_event, end_taken_by_completed_run >>
+UnchangedFrame_f471a768ffb741cf == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_host_event, end_taken_by_completed_run >>
+UnchangedFrame_f5f1d2a2a277331c == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, notification_applied, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_host_event, end_taken_by_completed_run >>
+UnchangedFrame_fbb324e1f088ccca == UNCHANGED << job_id, restart_class, attempt_count, current_attempt_id, current_fence, current_worker_id, lease_expires_at_ms, heartbeat_at_ms, checkpoint_ref, runner_handle, progress_cursor, lease_expired, retry_due_at_ms, cancel_requested, delivery_sequence, notification_ids, notification_idempotency_keys, notification_id_by_key, notification_delivery_ids, notification_sequences, terminal_kind, terminal_delivery_sequence, terminal_delivery_applied, capacity_wait, end_host_event, end_taken_by_completed_run >>
 
 SubmitQueued(arg_job_id, arg_restart_class) ==
     /\ phase = "Unsubmitted"
@@ -93,7 +97,7 @@ SubmitQueued(arg_job_id, arg_restart_class) ==
     /\ model_step_count' = model_step_count + 1
     /\ job_id' = arg_job_id
     /\ restart_class' = arg_restart_class
-    /\ UnchangedFrame_ba164b8d67de24e0
+    /\ UnchangedFrame_538a61d9a17d5488
 
 
 ClaimQueued(attempt_id, worker_id, claimed_at_ms, arg_lease_expires_at_ms, arg_runner_handle) ==
@@ -112,7 +116,8 @@ ClaimQueued(attempt_id, worker_id, claimed_at_ms, arg_lease_expires_at_ms, arg_r
     /\ retry_due_at_ms' = None
     /\ cancel_requested' = FALSE
     /\ capacity_wait' = "NotWaiting"
-    /\ UnchangedFrame_3a5843a4ed579a65
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_26bc449cda58e9e8
 
 
 ClaimRetryScheduled(attempt_id, worker_id, claimed_at_ms, arg_lease_expires_at_ms, arg_runner_handle) ==
@@ -130,7 +135,8 @@ ClaimRetryScheduled(attempt_id, worker_id, claimed_at_ms, arg_lease_expires_at_m
     /\ lease_expired' = FALSE
     /\ retry_due_at_ms' = None
     /\ cancel_requested' = FALSE
-    /\ UnchangedFrame_a2e6fe0597ad863b
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_a0197c9a2c5e2176
 
 
 RenewRunningLease(attempt_id, fence, arg_heartbeat_at_ms, arg_lease_expires_at_ms) ==
@@ -140,7 +146,7 @@ RenewRunningLease(attempt_id, fence, arg_heartbeat_at_ms, arg_lease_expires_at_m
     /\ model_step_count' = model_step_count + 1
     /\ lease_expires_at_ms' = Some(arg_lease_expires_at_ms)
     /\ heartbeat_at_ms' = Some(arg_heartbeat_at_ms)
-    /\ UnchangedFrame_b1149d29022b7a5c
+    /\ UnchangedFrame_a540642ba0a846ac
 
 
 RenewExternalWaitLease(attempt_id, fence, arg_heartbeat_at_ms, arg_lease_expires_at_ms) ==
@@ -150,7 +156,7 @@ RenewExternalWaitLease(attempt_id, fence, arg_heartbeat_at_ms, arg_lease_expires
     /\ model_step_count' = model_step_count + 1
     /\ lease_expires_at_ms' = Some(arg_lease_expires_at_ms)
     /\ heartbeat_at_ms' = Some(arg_heartbeat_at_ms)
-    /\ UnchangedFrame_b1149d29022b7a5c
+    /\ UnchangedFrame_a540642ba0a846ac
 
 
 ReportRunningProgress(attempt_id, fence, cursor, observed_at_ms) ==
@@ -159,7 +165,7 @@ ReportRunningProgress(attempt_id, fence, cursor, observed_at_ms) ==
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ progress_cursor' = cursor
-    /\ UnchangedFrame_f676270ea7aee39d
+    /\ UnchangedFrame_52eaa95567a0fc81
 
 
 ReportExternalWaitProgress(attempt_id, fence, cursor, observed_at_ms) ==
@@ -168,7 +174,7 @@ ReportExternalWaitProgress(attempt_id, fence, cursor, observed_at_ms) ==
     /\ phase' = "WaitingExternal"
     /\ model_step_count' = model_step_count + 1
     /\ progress_cursor' = cursor
-    /\ UnchangedFrame_f676270ea7aee39d
+    /\ UnchangedFrame_52eaa95567a0fc81
 
 
 EmitRunningNotification(attempt_id, fence, notification_id, idempotency_key, runtime_delivery_id, observed_at_ms) ==
@@ -182,7 +188,7 @@ EmitRunningNotification(attempt_id, fence, notification_id, idempotency_key, run
     /\ notification_id_by_key' = MapSet(notification_id_by_key, idempotency_key, notification_id)
     /\ notification_delivery_ids' = MapSet(notification_delivery_ids, notification_id, runtime_delivery_id)
     /\ notification_sequences' = MapSet(notification_sequences, notification_id, ((delivery_sequence) + 1))
-    /\ UnchangedFrame_82771bb9fb1494c7
+    /\ UnchangedFrame_f471a768ffb741cf
 
 
 EmitExternalWaitNotification(attempt_id, fence, notification_id, idempotency_key, runtime_delivery_id, observed_at_ms) ==
@@ -196,7 +202,7 @@ EmitExternalWaitNotification(attempt_id, fence, notification_id, idempotency_key
     /\ notification_id_by_key' = MapSet(notification_id_by_key, idempotency_key, notification_id)
     /\ notification_delivery_ids' = MapSet(notification_delivery_ids, notification_id, runtime_delivery_id)
     /\ notification_sequences' = MapSet(notification_sequences, notification_id, ((delivery_sequence) + 1))
-    /\ UnchangedFrame_82771bb9fb1494c7
+    /\ UnchangedFrame_f471a768ffb741cf
 
 
 SuppressRunningNotificationReplay(attempt_id, fence, notification_id, idempotency_key, runtime_delivery_id, observed_at_ms) ==
@@ -204,7 +210,7 @@ SuppressRunningNotificationReplay(attempt_id, fence, notification_id, idempotenc
     /\ ((current_attempt_id = Some(attempt_id)) /\ (current_fence = fence) /\ (lease_expired = FALSE) /\ (lease_expires_at_ms # None) /\ (observed_at_ms <= (IF "value" \in DOMAIN lease_expires_at_ms THEN lease_expires_at_ms["value"] ELSE None)) /\ (notification_id # "") /\ (runtime_delivery_id # "") /\ (idempotency_key \in notification_idempotency_keys))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 SuppressExternalWaitNotificationReplay(attempt_id, fence, notification_id, idempotency_key, runtime_delivery_id, observed_at_ms) ==
@@ -212,7 +218,7 @@ SuppressExternalWaitNotificationReplay(attempt_id, fence, notification_id, idemp
     /\ ((current_attempt_id = Some(attempt_id)) /\ (current_fence = fence) /\ (lease_expired = FALSE) /\ (lease_expires_at_ms # None) /\ (observed_at_ms <= (IF "value" \in DOMAIN lease_expires_at_ms THEN lease_expires_at_ms["value"] ELSE None)) /\ (notification_id # "") /\ (runtime_delivery_id # "") /\ (idempotency_key \in notification_idempotency_keys))
     /\ phase' = "WaitingExternal"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 RecordRunningCheckpoint(attempt_id, fence, arg_checkpoint_ref, observed_at_ms) ==
@@ -221,7 +227,7 @@ RecordRunningCheckpoint(attempt_id, fence, arg_checkpoint_ref, observed_at_ms) =
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ checkpoint_ref' = Some(arg_checkpoint_ref)
-    /\ UnchangedFrame_9cbcf383775c0a67
+    /\ UnchangedFrame_ca00364a2b87d56f
 
 
 RecordExternalWaitCheckpoint(attempt_id, fence, arg_checkpoint_ref, observed_at_ms) ==
@@ -230,7 +236,7 @@ RecordExternalWaitCheckpoint(attempt_id, fence, arg_checkpoint_ref, observed_at_
     /\ phase' = "WaitingExternal"
     /\ model_step_count' = model_step_count + 1
     /\ checkpoint_ref' = Some(arg_checkpoint_ref)
-    /\ UnchangedFrame_9cbcf383775c0a67
+    /\ UnchangedFrame_ca00364a2b87d56f
 
 
 WaitExternalFromRunning(attempt_id, fence, observed_at_ms) ==
@@ -238,7 +244,7 @@ WaitExternalFromRunning(attempt_id, fence, observed_at_ms) ==
     /\ ((current_attempt_id = Some(attempt_id)) /\ (current_fence = fence) /\ (lease_expired = FALSE) /\ (lease_expires_at_ms # None) /\ (observed_at_ms <= (IF "value" \in DOMAIN lease_expires_at_ms THEN lease_expires_at_ms["value"] ELSE None)))
     /\ phase' = "WaitingExternal"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ResumeRunningFromExternal(attempt_id, fence, observed_at_ms) ==
@@ -246,7 +252,7 @@ ResumeRunningFromExternal(attempt_id, fence, observed_at_ms) ==
     /\ ((current_attempt_id = Some(attempt_id)) /\ (current_fence = fence) /\ (lease_expired = FALSE) /\ (lease_expires_at_ms # None) /\ (observed_at_ms <= (IF "value" \in DOMAIN lease_expires_at_ms THEN lease_expires_at_ms["value"] ELSE None)))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 RequestCancelRunning ==
@@ -255,7 +261,7 @@ RequestCancelRunning ==
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ cancel_requested' = TRUE
-    /\ UnchangedFrame_0884c2829e1b48cc
+    /\ UnchangedFrame_f5f1d2a2a277331c
 
 
 RequestCancelWaitingExternal ==
@@ -264,7 +270,7 @@ RequestCancelWaitingExternal ==
     /\ phase' = "WaitingExternal"
     /\ model_step_count' = model_step_count + 1
     /\ cancel_requested' = TRUE
-    /\ UnchangedFrame_0884c2829e1b48cc
+    /\ UnchangedFrame_f5f1d2a2a277331c
 
 
 RequestCancelAlreadyRequestedRunning ==
@@ -272,7 +278,7 @@ RequestCancelAlreadyRequestedRunning ==
     /\ cancel_requested
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 RequestCancelAlreadyRequestedWaitingExternal ==
@@ -280,14 +286,14 @@ RequestCancelAlreadyRequestedWaitingExternal ==
     /\ cancel_requested
     /\ phase' = "WaitingExternal"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 RequestCancelAlreadyCancelled ==
     /\ phase = "Cancelled"
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 RequestCancelQueued ==
@@ -299,7 +305,8 @@ RequestCancelQueued ==
     /\ terminal_kind' = Some("Cancelled")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
     /\ capacity_wait' = "NotWaiting"
-    /\ UnchangedFrame_a18023e59389a49e
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_2032609e9a13d9c3
 
 
 RequestCancelRetryScheduled ==
@@ -310,7 +317,8 @@ RequestCancelRetryScheduled ==
     /\ delivery_sequence' = (delivery_sequence) + 1
     /\ terminal_kind' = Some("Cancelled")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
-    /\ UnchangedFrame_a940aff5dcec48a2
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_af5175f82e503a37
 
 
 RequestCancelLossObserved ==
@@ -321,7 +329,8 @@ RequestCancelLossObserved ==
     /\ delivery_sequence' = (delivery_sequence) + 1
     /\ terminal_kind' = Some("Cancelled")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
-    /\ UnchangedFrame_a940aff5dcec48a2
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_af5175f82e503a37
 
 
 LeaseExpiresRunning(attempt_id, fence, observed_at_ms) ==
@@ -330,7 +339,7 @@ LeaseExpiresRunning(attempt_id, fence, observed_at_ms) ==
     /\ phase' = "LossObserved"
     /\ model_step_count' = model_step_count + 1
     /\ lease_expired' = TRUE
-    /\ UnchangedFrame_3c5ea4671896879f
+    /\ UnchangedFrame_d16856a3306b9ca7
 
 
 LeaseExpiresWaitingExternal(attempt_id, fence, observed_at_ms) ==
@@ -339,7 +348,7 @@ LeaseExpiresWaitingExternal(attempt_id, fence, observed_at_ms) ==
     /\ phase' = "LossObserved"
     /\ model_step_count' = model_step_count + 1
     /\ lease_expired' = TRUE
-    /\ UnchangedFrame_3c5ea4671896879f
+    /\ UnchangedFrame_d16856a3306b9ca7
 
 
 ScheduleRetryAfterLoss(arg_retry_due_at_ms) ==
@@ -348,7 +357,7 @@ ScheduleRetryAfterLoss(arg_retry_due_at_ms) ==
     /\ phase' = "RetryScheduled"
     /\ model_step_count' = model_step_count + 1
     /\ retry_due_at_ms' = Some(arg_retry_due_at_ms)
-    /\ UnchangedFrame_a8373e072b1ca659
+    /\ UnchangedFrame_e4a51fb730b3c755
 
 
 ClassifyNonResumableWorkerLoss(observed_at_ms) ==
@@ -359,7 +368,8 @@ ClassifyNonResumableWorkerLoss(observed_at_ms) ==
     /\ delivery_sequence' = (delivery_sequence) + 1
     /\ terminal_kind' = Some("WorkerLost")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
-    /\ UnchangedFrame_06d742eac504194d
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_9ead90786539fde0
 
 
 CompleteRunningAttempt(attempt_id, fence, completed_at_ms) ==
@@ -370,7 +380,8 @@ CompleteRunningAttempt(attempt_id, fence, completed_at_ms) ==
     /\ delivery_sequence' = (delivery_sequence) + 1
     /\ terminal_kind' = Some("Succeeded")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
-    /\ UnchangedFrame_06d742eac504194d
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_9ead90786539fde0
 
 
 CompleteWaitingExternalAttempt(attempt_id, fence, completed_at_ms) ==
@@ -381,7 +392,8 @@ CompleteWaitingExternalAttempt(attempt_id, fence, completed_at_ms) ==
     /\ delivery_sequence' = (delivery_sequence) + 1
     /\ terminal_kind' = Some("Succeeded")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
-    /\ UnchangedFrame_06d742eac504194d
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_9ead90786539fde0
 
 
 FailRunningAttempt(attempt_id, fence, failed_at_ms) ==
@@ -392,7 +404,8 @@ FailRunningAttempt(attempt_id, fence, failed_at_ms) ==
     /\ delivery_sequence' = (delivery_sequence) + 1
     /\ terminal_kind' = Some("Failed")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
-    /\ UnchangedFrame_06d742eac504194d
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_9ead90786539fde0
 
 
 FailWaitingExternalAttempt(attempt_id, fence, failed_at_ms) ==
@@ -403,7 +416,8 @@ FailWaitingExternalAttempt(attempt_id, fence, failed_at_ms) ==
     /\ delivery_sequence' = (delivery_sequence) + 1
     /\ terminal_kind' = Some("Failed")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
-    /\ UnchangedFrame_06d742eac504194d
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_9ead90786539fde0
 
 
 AcknowledgeRunningCancel(attempt_id, fence, acknowledged_at_ms) ==
@@ -414,7 +428,8 @@ AcknowledgeRunningCancel(attempt_id, fence, acknowledged_at_ms) ==
     /\ delivery_sequence' = (delivery_sequence) + 1
     /\ terminal_kind' = Some("Cancelled")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
-    /\ UnchangedFrame_06d742eac504194d
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_9ead90786539fde0
 
 
 AcknowledgeWaitingExternalCancel(attempt_id, fence, acknowledged_at_ms) ==
@@ -425,7 +440,8 @@ AcknowledgeWaitingExternalCancel(attempt_id, fence, acknowledged_at_ms) ==
     /\ delivery_sequence' = (delivery_sequence) + 1
     /\ terminal_kind' = Some("Cancelled")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
-    /\ UnchangedFrame_06d742eac504194d
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_9ead90786539fde0
 
 
 MarkQueuedNeedsAttention(observed_at_ms) ==
@@ -437,7 +453,8 @@ MarkQueuedNeedsAttention(observed_at_ms) ==
     /\ terminal_kind' = Some("NeedsAttention")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
     /\ capacity_wait' = "NotWaiting"
-    /\ UnchangedFrame_5e36bcf22033484b
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_1d5309ec4e9e5e46
 
 
 MarkRunningNeedsAttention(observed_at_ms) ==
@@ -448,7 +465,8 @@ MarkRunningNeedsAttention(observed_at_ms) ==
     /\ delivery_sequence' = (delivery_sequence) + 1
     /\ terminal_kind' = Some("NeedsAttention")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
-    /\ UnchangedFrame_06d742eac504194d
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_9ead90786539fde0
 
 
 MarkWaitingExternalNeedsAttention(observed_at_ms) ==
@@ -459,7 +477,8 @@ MarkWaitingExternalNeedsAttention(observed_at_ms) ==
     /\ delivery_sequence' = (delivery_sequence) + 1
     /\ terminal_kind' = Some("NeedsAttention")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
-    /\ UnchangedFrame_06d742eac504194d
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_9ead90786539fde0
 
 
 MarkLossObservedNeedsAttention(observed_at_ms) ==
@@ -470,7 +489,8 @@ MarkLossObservedNeedsAttention(observed_at_ms) ==
     /\ delivery_sequence' = (delivery_sequence) + 1
     /\ terminal_kind' = Some("NeedsAttention")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
-    /\ UnchangedFrame_06d742eac504194d
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_9ead90786539fde0
 
 
 MarkRetryScheduledNeedsAttention(observed_at_ms) ==
@@ -481,7 +501,8 @@ MarkRetryScheduledNeedsAttention(observed_at_ms) ==
     /\ delivery_sequence' = (delivery_sequence) + 1
     /\ terminal_kind' = Some("NeedsAttention")
     /\ terminal_delivery_sequence' = (delivery_sequence + 1)
-    /\ UnchangedFrame_06d742eac504194d
+    /\ end_host_event' = "NotEmitted"
+    /\ UnchangedFrame_9ead90786539fde0
 
 
 ApplySucceededDelivery(delivery_id, arg_delivery_sequence) ==
@@ -490,7 +511,7 @@ ApplySucceededDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "Succeeded"
     /\ model_step_count' = model_step_count + 1
     /\ terminal_delivery_applied' = TRUE
-    /\ UnchangedFrame_1aa5a0207f41c318
+    /\ UnchangedFrame_076cb1b68cd57880
 
 
 ApplyFailedDelivery(delivery_id, arg_delivery_sequence) ==
@@ -499,7 +520,7 @@ ApplyFailedDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
     /\ terminal_delivery_applied' = TRUE
-    /\ UnchangedFrame_1aa5a0207f41c318
+    /\ UnchangedFrame_076cb1b68cd57880
 
 
 ApplyCancelledDelivery(delivery_id, arg_delivery_sequence) ==
@@ -508,7 +529,7 @@ ApplyCancelledDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
     /\ terminal_delivery_applied' = TRUE
-    /\ UnchangedFrame_1aa5a0207f41c318
+    /\ UnchangedFrame_076cb1b68cd57880
 
 
 ApplyWorkerLostDelivery(delivery_id, arg_delivery_sequence) ==
@@ -517,7 +538,7 @@ ApplyWorkerLostDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "WorkerLost"
     /\ model_step_count' = model_step_count + 1
     /\ terminal_delivery_applied' = TRUE
-    /\ UnchangedFrame_1aa5a0207f41c318
+    /\ UnchangedFrame_076cb1b68cd57880
 
 
 ApplyNeedsAttentionDelivery(delivery_id, arg_delivery_sequence) ==
@@ -526,7 +547,7 @@ ApplyNeedsAttentionDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "NeedsAttention"
     /\ model_step_count' = model_step_count + 1
     /\ terminal_delivery_applied' = TRUE
-    /\ UnchangedFrame_1aa5a0207f41c318
+    /\ UnchangedFrame_076cb1b68cd57880
 
 
 ObserveSucceededDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -534,7 +555,7 @@ ObserveSucceededDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
     /\ ((delivery_id = "terminal") /\ terminal_delivery_applied /\ (arg_delivery_sequence = terminal_delivery_sequence))
     /\ phase' = "Succeeded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ObserveFailedDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -542,7 +563,7 @@ ObserveFailedDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
     /\ ((delivery_id = "terminal") /\ terminal_delivery_applied /\ (arg_delivery_sequence = terminal_delivery_sequence))
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ObserveCancelledDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -550,7 +571,7 @@ ObserveCancelledDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
     /\ ((delivery_id = "terminal") /\ terminal_delivery_applied /\ (arg_delivery_sequence = terminal_delivery_sequence))
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ObserveWorkerLostDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -558,7 +579,7 @@ ObserveWorkerLostDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
     /\ ((delivery_id = "terminal") /\ terminal_delivery_applied /\ (arg_delivery_sequence = terminal_delivery_sequence))
     /\ phase' = "WorkerLost"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ObserveNeedsAttentionDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -566,7 +587,7 @@ ObserveNeedsAttentionDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) 
     /\ ((delivery_id = "terminal") /\ terminal_delivery_applied /\ (arg_delivery_sequence = terminal_delivery_sequence))
     /\ phase' = "NeedsAttention"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ApplyRunningNotificationDelivery(delivery_id, arg_delivery_sequence) ==
@@ -575,7 +596,7 @@ ApplyRunningNotificationDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
     /\ notification_applied' = (notification_applied \cup {delivery_id})
-    /\ UnchangedFrame_bc91682e613f5c0e
+    /\ UnchangedFrame_fbb324e1f088ccca
 
 
 ApplyWaitingExternalNotificationDelivery(delivery_id, arg_delivery_sequence) ==
@@ -584,7 +605,7 @@ ApplyWaitingExternalNotificationDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "WaitingExternal"
     /\ model_step_count' = model_step_count + 1
     /\ notification_applied' = (notification_applied \cup {delivery_id})
-    /\ UnchangedFrame_bc91682e613f5c0e
+    /\ UnchangedFrame_fbb324e1f088ccca
 
 
 ApplyLossObservedNotificationDelivery(delivery_id, arg_delivery_sequence) ==
@@ -593,7 +614,7 @@ ApplyLossObservedNotificationDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "LossObserved"
     /\ model_step_count' = model_step_count + 1
     /\ notification_applied' = (notification_applied \cup {delivery_id})
-    /\ UnchangedFrame_bc91682e613f5c0e
+    /\ UnchangedFrame_fbb324e1f088ccca
 
 
 ApplyRetryScheduledNotificationDelivery(delivery_id, arg_delivery_sequence) ==
@@ -602,7 +623,7 @@ ApplyRetryScheduledNotificationDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "RetryScheduled"
     /\ model_step_count' = model_step_count + 1
     /\ notification_applied' = (notification_applied \cup {delivery_id})
-    /\ UnchangedFrame_bc91682e613f5c0e
+    /\ UnchangedFrame_fbb324e1f088ccca
 
 
 ApplySucceededNotificationDelivery(delivery_id, arg_delivery_sequence) ==
@@ -611,7 +632,7 @@ ApplySucceededNotificationDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "Succeeded"
     /\ model_step_count' = model_step_count + 1
     /\ notification_applied' = (notification_applied \cup {delivery_id})
-    /\ UnchangedFrame_bc91682e613f5c0e
+    /\ UnchangedFrame_fbb324e1f088ccca
 
 
 ApplyFailedNotificationDelivery(delivery_id, arg_delivery_sequence) ==
@@ -620,7 +641,7 @@ ApplyFailedNotificationDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
     /\ notification_applied' = (notification_applied \cup {delivery_id})
-    /\ UnchangedFrame_bc91682e613f5c0e
+    /\ UnchangedFrame_fbb324e1f088ccca
 
 
 ApplyCancelledNotificationDelivery(delivery_id, arg_delivery_sequence) ==
@@ -629,7 +650,7 @@ ApplyCancelledNotificationDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
     /\ notification_applied' = (notification_applied \cup {delivery_id})
-    /\ UnchangedFrame_bc91682e613f5c0e
+    /\ UnchangedFrame_fbb324e1f088ccca
 
 
 ApplyWorkerLostNotificationDelivery(delivery_id, arg_delivery_sequence) ==
@@ -638,7 +659,7 @@ ApplyWorkerLostNotificationDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "WorkerLost"
     /\ model_step_count' = model_step_count + 1
     /\ notification_applied' = (notification_applied \cup {delivery_id})
-    /\ UnchangedFrame_bc91682e613f5c0e
+    /\ UnchangedFrame_fbb324e1f088ccca
 
 
 ApplyNeedsAttentionNotificationDelivery(delivery_id, arg_delivery_sequence) ==
@@ -647,7 +668,7 @@ ApplyNeedsAttentionNotificationDelivery(delivery_id, arg_delivery_sequence) ==
     /\ phase' = "NeedsAttention"
     /\ model_step_count' = model_step_count + 1
     /\ notification_applied' = (notification_applied \cup {delivery_id})
-    /\ UnchangedFrame_bc91682e613f5c0e
+    /\ UnchangedFrame_fbb324e1f088ccca
 
 
 ObserveRunningNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -655,7 +676,7 @@ ObserveRunningNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_seque
     /\ ((IF ~((delivery_id \in notification_ids)) THEN TRUE ELSE (IF ~((delivery_id \in notification_applied)) THEN TRUE ELSE (delivery_id \in DOMAIN notification_sequences))) /\ ((delivery_id \in notification_ids) /\ (delivery_id \in notification_applied) /\ ((notification_sequences)[delivery_id] = arg_delivery_sequence)))
     /\ phase' = "Running"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ObserveWaitingExternalNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -663,7 +684,7 @@ ObserveWaitingExternalNotificationDeliveryAlreadyApplied(delivery_id, arg_delive
     /\ ((IF ~((delivery_id \in notification_ids)) THEN TRUE ELSE (IF ~((delivery_id \in notification_applied)) THEN TRUE ELSE (delivery_id \in DOMAIN notification_sequences))) /\ ((delivery_id \in notification_ids) /\ (delivery_id \in notification_applied) /\ ((notification_sequences)[delivery_id] = arg_delivery_sequence)))
     /\ phase' = "WaitingExternal"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ObserveLossObservedNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -671,7 +692,7 @@ ObserveLossObservedNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_
     /\ ((IF ~((delivery_id \in notification_ids)) THEN TRUE ELSE (IF ~((delivery_id \in notification_applied)) THEN TRUE ELSE (delivery_id \in DOMAIN notification_sequences))) /\ ((delivery_id \in notification_ids) /\ (delivery_id \in notification_applied) /\ ((notification_sequences)[delivery_id] = arg_delivery_sequence)))
     /\ phase' = "LossObserved"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ObserveRetryScheduledNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -679,7 +700,7 @@ ObserveRetryScheduledNotificationDeliveryAlreadyApplied(delivery_id, arg_deliver
     /\ ((IF ~((delivery_id \in notification_ids)) THEN TRUE ELSE (IF ~((delivery_id \in notification_applied)) THEN TRUE ELSE (delivery_id \in DOMAIN notification_sequences))) /\ ((delivery_id \in notification_ids) /\ (delivery_id \in notification_applied) /\ ((notification_sequences)[delivery_id] = arg_delivery_sequence)))
     /\ phase' = "RetryScheduled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ObserveSucceededNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -687,7 +708,7 @@ ObserveSucceededNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_seq
     /\ ((IF ~((delivery_id \in notification_ids)) THEN TRUE ELSE (IF ~((delivery_id \in notification_applied)) THEN TRUE ELSE (delivery_id \in DOMAIN notification_sequences))) /\ ((delivery_id \in notification_ids) /\ (delivery_id \in notification_applied) /\ ((notification_sequences)[delivery_id] = arg_delivery_sequence)))
     /\ phase' = "Succeeded"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ObserveFailedNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -695,7 +716,7 @@ ObserveFailedNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_sequen
     /\ ((IF ~((delivery_id \in notification_ids)) THEN TRUE ELSE (IF ~((delivery_id \in notification_applied)) THEN TRUE ELSE (delivery_id \in DOMAIN notification_sequences))) /\ ((delivery_id \in notification_ids) /\ (delivery_id \in notification_applied) /\ ((notification_sequences)[delivery_id] = arg_delivery_sequence)))
     /\ phase' = "Failed"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ObserveCancelledNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -703,7 +724,7 @@ ObserveCancelledNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_seq
     /\ ((IF ~((delivery_id \in notification_ids)) THEN TRUE ELSE (IF ~((delivery_id \in notification_applied)) THEN TRUE ELSE (delivery_id \in DOMAIN notification_sequences))) /\ ((delivery_id \in notification_ids) /\ (delivery_id \in notification_applied) /\ ((notification_sequences)[delivery_id] = arg_delivery_sequence)))
     /\ phase' = "Cancelled"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ObserveWorkerLostNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -711,7 +732,7 @@ ObserveWorkerLostNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_se
     /\ ((IF ~((delivery_id \in notification_ids)) THEN TRUE ELSE (IF ~((delivery_id \in notification_applied)) THEN TRUE ELSE (delivery_id \in DOMAIN notification_sequences))) /\ ((delivery_id \in notification_ids) /\ (delivery_id \in notification_applied) /\ ((notification_sequences)[delivery_id] = arg_delivery_sequence)))
     /\ phase' = "WorkerLost"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 ObserveNeedsAttentionNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence) ==
@@ -719,7 +740,7 @@ ObserveNeedsAttentionNotificationDeliveryAlreadyApplied(delivery_id, arg_deliver
     /\ ((IF ~((delivery_id \in notification_ids)) THEN TRUE ELSE (IF ~((delivery_id \in notification_applied)) THEN TRUE ELSE (delivery_id \in DOMAIN notification_sequences))) /\ ((delivery_id \in notification_ids) /\ (delivery_id \in notification_applied) /\ ((notification_sequences)[delivery_id] = arg_delivery_sequence)))
     /\ phase' = "NeedsAttention"
     /\ model_step_count' = model_step_count + 1
-    /\ UnchangedFrame_caa26a7cc65033bb
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 HoldQueuedForCapacity(scope) ==
@@ -728,7 +749,217 @@ HoldQueuedForCapacity(scope) ==
     /\ phase' = "Queued"
     /\ model_step_count' = model_step_count + 1
     /\ capacity_wait' = scope
-    /\ UnchangedFrame_b0c9d3b6b38c4ae5
+    /\ UnchangedFrame_0f24de312e2ff789
+
+
+RecordSucceededEndHostEventEmitted ==
+    /\ phase = "Succeeded"
+    /\ (end_host_event = "NotEmitted")
+    /\ phase' = "Succeeded"
+    /\ model_step_count' = model_step_count + 1
+    /\ end_host_event' = "Emitted"
+    /\ UnchangedFrame_177a3b57ebcd76f6
+
+
+ObserveSucceededEndHostEventRecordedBefore ==
+    /\ phase = "Succeeded"
+    /\ (end_host_event = "Emitted")
+    /\ phase' = "Succeeded"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+ObserveSucceededEndHostEventUntracked ==
+    /\ phase = "Succeeded"
+    /\ (end_host_event = "Untracked")
+    /\ phase' = "Succeeded"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+RecordFailedEndHostEventEmitted ==
+    /\ phase = "Failed"
+    /\ (end_host_event = "NotEmitted")
+    /\ phase' = "Failed"
+    /\ model_step_count' = model_step_count + 1
+    /\ end_host_event' = "Emitted"
+    /\ UnchangedFrame_177a3b57ebcd76f6
+
+
+ObserveFailedEndHostEventRecordedBefore ==
+    /\ phase = "Failed"
+    /\ (end_host_event = "Emitted")
+    /\ phase' = "Failed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+ObserveFailedEndHostEventUntracked ==
+    /\ phase = "Failed"
+    /\ (end_host_event = "Untracked")
+    /\ phase' = "Failed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+RecordCancelledEndHostEventEmitted ==
+    /\ phase = "Cancelled"
+    /\ (end_host_event = "NotEmitted")
+    /\ phase' = "Cancelled"
+    /\ model_step_count' = model_step_count + 1
+    /\ end_host_event' = "Emitted"
+    /\ UnchangedFrame_177a3b57ebcd76f6
+
+
+ObserveCancelledEndHostEventRecordedBefore ==
+    /\ phase = "Cancelled"
+    /\ (end_host_event = "Emitted")
+    /\ phase' = "Cancelled"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+ObserveCancelledEndHostEventUntracked ==
+    /\ phase = "Cancelled"
+    /\ (end_host_event = "Untracked")
+    /\ phase' = "Cancelled"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+RecordWorkerLostEndHostEventEmitted ==
+    /\ phase = "WorkerLost"
+    /\ (end_host_event = "NotEmitted")
+    /\ phase' = "WorkerLost"
+    /\ model_step_count' = model_step_count + 1
+    /\ end_host_event' = "Emitted"
+    /\ UnchangedFrame_177a3b57ebcd76f6
+
+
+ObserveWorkerLostEndHostEventRecordedBefore ==
+    /\ phase = "WorkerLost"
+    /\ (end_host_event = "Emitted")
+    /\ phase' = "WorkerLost"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+ObserveWorkerLostEndHostEventUntracked ==
+    /\ phase = "WorkerLost"
+    /\ (end_host_event = "Untracked")
+    /\ phase' = "WorkerLost"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+RecordNeedsAttentionEndHostEventEmitted ==
+    /\ phase = "NeedsAttention"
+    /\ (end_host_event = "NotEmitted")
+    /\ phase' = "NeedsAttention"
+    /\ model_step_count' = model_step_count + 1
+    /\ end_host_event' = "Emitted"
+    /\ UnchangedFrame_177a3b57ebcd76f6
+
+
+ObserveNeedsAttentionEndHostEventRecordedBefore ==
+    /\ phase = "NeedsAttention"
+    /\ (end_host_event = "Emitted")
+    /\ phase' = "NeedsAttention"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+ObserveNeedsAttentionEndHostEventUntracked ==
+    /\ phase = "NeedsAttention"
+    /\ (end_host_event = "Untracked")
+    /\ phase' = "NeedsAttention"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+RecordSucceededEndTakenByCompletedRun ==
+    /\ phase = "Succeeded"
+    /\ (end_taken_by_completed_run = FALSE)
+    /\ phase' = "Succeeded"
+    /\ model_step_count' = model_step_count + 1
+    /\ end_taken_by_completed_run' = TRUE
+    /\ UnchangedFrame_e3813b57ec00e686
+
+
+ObserveSucceededEndTakenByCompletedRunBefore ==
+    /\ phase = "Succeeded"
+    /\ (end_taken_by_completed_run = TRUE)
+    /\ phase' = "Succeeded"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+RecordFailedEndTakenByCompletedRun ==
+    /\ phase = "Failed"
+    /\ (end_taken_by_completed_run = FALSE)
+    /\ phase' = "Failed"
+    /\ model_step_count' = model_step_count + 1
+    /\ end_taken_by_completed_run' = TRUE
+    /\ UnchangedFrame_e3813b57ec00e686
+
+
+ObserveFailedEndTakenByCompletedRunBefore ==
+    /\ phase = "Failed"
+    /\ (end_taken_by_completed_run = TRUE)
+    /\ phase' = "Failed"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+RecordCancelledEndTakenByCompletedRun ==
+    /\ phase = "Cancelled"
+    /\ (end_taken_by_completed_run = FALSE)
+    /\ phase' = "Cancelled"
+    /\ model_step_count' = model_step_count + 1
+    /\ end_taken_by_completed_run' = TRUE
+    /\ UnchangedFrame_e3813b57ec00e686
+
+
+ObserveCancelledEndTakenByCompletedRunBefore ==
+    /\ phase = "Cancelled"
+    /\ (end_taken_by_completed_run = TRUE)
+    /\ phase' = "Cancelled"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+RecordWorkerLostEndTakenByCompletedRun ==
+    /\ phase = "WorkerLost"
+    /\ (end_taken_by_completed_run = FALSE)
+    /\ phase' = "WorkerLost"
+    /\ model_step_count' = model_step_count + 1
+    /\ end_taken_by_completed_run' = TRUE
+    /\ UnchangedFrame_e3813b57ec00e686
+
+
+ObserveWorkerLostEndTakenByCompletedRunBefore ==
+    /\ phase = "WorkerLost"
+    /\ (end_taken_by_completed_run = TRUE)
+    /\ phase' = "WorkerLost"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
+
+
+RecordNeedsAttentionEndTakenByCompletedRun ==
+    /\ phase = "NeedsAttention"
+    /\ (end_taken_by_completed_run = FALSE)
+    /\ phase' = "NeedsAttention"
+    /\ model_step_count' = model_step_count + 1
+    /\ end_taken_by_completed_run' = TRUE
+    /\ UnchangedFrame_e3813b57ec00e686
+
+
+ObserveNeedsAttentionEndTakenByCompletedRunBefore ==
+    /\ phase = "NeedsAttention"
+    /\ (end_taken_by_completed_run = TRUE)
+    /\ phase' = "NeedsAttention"
+    /\ model_step_count' = model_step_count + 1
+    /\ UnchangedFrame_ec3e41fb6d39277b
 
 
 Next ==
@@ -799,6 +1030,31 @@ Next ==
     \/ (phase = "WorkerLost") /\ \E delivery_id \in StringValues : \E arg_delivery_sequence \in 0..2 : ObserveWorkerLostNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence)
     \/ (phase = "NeedsAttention") /\ \E delivery_id \in StringValues : \E arg_delivery_sequence \in 0..2 : ObserveNeedsAttentionNotificationDeliveryAlreadyApplied(delivery_id, arg_delivery_sequence)
     \/ (phase = "Queued") /\ \E scope \in DetachedJobCapacityWaitValues : HoldQueuedForCapacity(scope)
+    \/ RecordSucceededEndHostEventEmitted
+    \/ ObserveSucceededEndHostEventRecordedBefore
+    \/ ObserveSucceededEndHostEventUntracked
+    \/ RecordFailedEndHostEventEmitted
+    \/ ObserveFailedEndHostEventRecordedBefore
+    \/ ObserveFailedEndHostEventUntracked
+    \/ RecordCancelledEndHostEventEmitted
+    \/ ObserveCancelledEndHostEventRecordedBefore
+    \/ ObserveCancelledEndHostEventUntracked
+    \/ RecordWorkerLostEndHostEventEmitted
+    \/ ObserveWorkerLostEndHostEventRecordedBefore
+    \/ ObserveWorkerLostEndHostEventUntracked
+    \/ RecordNeedsAttentionEndHostEventEmitted
+    \/ ObserveNeedsAttentionEndHostEventRecordedBefore
+    \/ ObserveNeedsAttentionEndHostEventUntracked
+    \/ RecordSucceededEndTakenByCompletedRun
+    \/ ObserveSucceededEndTakenByCompletedRunBefore
+    \/ RecordFailedEndTakenByCompletedRun
+    \/ ObserveFailedEndTakenByCompletedRunBefore
+    \/ RecordCancelledEndTakenByCompletedRun
+    \/ ObserveCancelledEndTakenByCompletedRunBefore
+    \/ RecordWorkerLostEndTakenByCompletedRun
+    \/ ObserveWorkerLostEndTakenByCompletedRunBefore
+    \/ RecordNeedsAttentionEndTakenByCompletedRun
+    \/ ObserveNeedsAttentionEndTakenByCompletedRunBefore
     \/ TerminalStutter
 
 fence_tracks_claim_count == (current_fence = attempt_count)
@@ -811,6 +1067,7 @@ applied_notifications_are_committed == (Cardinality(notification_applied) <= Car
 nonterminal_has_no_terminal_delivery == (IF (phase = "Succeeded") THEN TRUE ELSE (IF (phase = "Failed") THEN TRUE ELSE (IF (phase = "Cancelled") THEN TRUE ELSE (IF (phase = "WorkerLost") THEN TRUE ELSE (IF (phase = "NeedsAttention") THEN TRUE ELSE ((terminal_kind = None) /\ (terminal_delivery_sequence = 0) /\ (terminal_delivery_applied = FALSE)))))))
 terminal_delivery_follows_every_notification == (IF (terminal_kind = None) THEN TRUE ELSE (\A id \in DOMAIN notification_sequences : ((IF "value" \in DOMAIN (IF (id \in DOMAIN notification_sequences) THEN Some((IF id \in DOMAIN notification_sequences THEN notification_sequences[id] ELSE 0)) ELSE None) THEN (IF (id \in DOMAIN notification_sequences) THEN Some((IF id \in DOMAIN notification_sequences THEN notification_sequences[id] ELSE 0)) ELSE None)["value"] ELSE None) < terminal_delivery_sequence)))
 capacity_wait_only_while_queued == (IF (capacity_wait = "NotWaiting") THEN TRUE ELSE (phase = "Queued"))
+end_delivery_facts_require_a_terminal_phase == (IF (phase = "Succeeded") THEN TRUE ELSE (IF (phase = "Failed") THEN TRUE ELSE (IF (phase = "Cancelled") THEN TRUE ELSE (IF (phase = "WorkerLost") THEN TRUE ELSE (IF (phase = "NeedsAttention") THEN TRUE ELSE ((end_host_event # "Emitted") /\ (end_taken_by_completed_run = FALSE)))))))
 
 CiStateConstraint == /\ model_step_count <= 6 /\ Cardinality(notification_ids) <= 1 /\ Cardinality(notification_idempotency_keys) <= 1 /\ Cardinality(DOMAIN notification_id_by_key) <= 1 /\ Cardinality(DOMAIN notification_delivery_ids) <= 1 /\ Cardinality(DOMAIN notification_sequences) <= 1 /\ Cardinality(notification_applied) <= 1
 DeepStateConstraint == /\ model_step_count <= 8 /\ Cardinality(notification_ids) <= 2 /\ Cardinality(notification_idempotency_keys) <= 2 /\ Cardinality(DOMAIN notification_id_by_key) <= 2 /\ Cardinality(DOMAIN notification_delivery_ids) <= 2 /\ Cardinality(DOMAIN notification_sequences) <= 2 /\ Cardinality(notification_applied) <= 2
@@ -827,5 +1084,6 @@ THEOREM Spec => []applied_notifications_are_committed
 THEOREM Spec => []nonterminal_has_no_terminal_delivery
 THEOREM Spec => []terminal_delivery_follows_every_notification
 THEOREM Spec => []capacity_wait_only_while_queued
+THEOREM Spec => []end_delivery_facts_require_a_terminal_phase
 
 =============================================================================

@@ -1,12 +1,14 @@
-//! The identity hooks Meta asks of the gateway host after the installed host
-//! is adopted are defined on the Driver and ask that host.
+//! The hooks Meta asks of the gateway host after the installed host is
+//! adopted are defined on the Driver and ask that host: the three identity
+//! hooks, the host's runnables and the host's routes with the send precheck.
 //!
-//! These rows read the Driver's source. The installed host answers the
-//! trait's defaults for the three hooks today, so no run can tell a forward
+//! These rows read the Driver's source. The installed host answers these
+//! hooks with the trait's defaults today, so no run can tell a forward
 //! from the Driver's own default: what a row can hold is that each hook is
 //! written in the Driver's impl and hands the call to the host `installed()`
 //! returns. A hook that goes back to the trait's default fails its row.
-//! Nothing here qualifies an adoption, a retirement or an identity request.
+//! Nothing here qualifies an adoption, a retirement, an identity request, a
+//! schedule fire or a route.
 
 const DRIVER: &str = include_str!("../application_driver.rs");
 
@@ -64,4 +66,14 @@ fn the_driver_hands_the_check_of_an_identity_request_to_the_installed_host_once_
 #[test]
 fn the_driver_hands_the_consequences_of_an_identity_request_to_the_installed_host_once_adopted() {
     asks_the_installed_host("identity_consequences");
+}
+
+#[test]
+fn the_driver_asks_the_installed_host_for_its_runnables_once_adopted() {
+    asks_the_installed_host("host_runnables");
+}
+
+#[test]
+fn the_driver_hands_the_send_precheck_of_the_host_routes_to_the_installed_host() {
+    asks_the_installed_host("host_app_routes_with_send_precheck");
 }

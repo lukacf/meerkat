@@ -247,6 +247,7 @@ refresh command to these cases.
 | `make test-unit` | Fast unit coverage. |
 | `make test-mob-dense-topology` | Isolated 300-member/150-peer Mob scalability stress. |
 | `make test-int` | Integration-fast coverage without e2e scenarios. |
+| `make test-doc` | The doctests of Core's library crates in the workspace, with default features, `compile_fail` blocks included. The nextest lanes run no doctest; `make published-crates-standalone-census` (daily and on dispatch) runs each release crate's doctests packaged, with that crate's own test features. |
 | `make e2e-fast` | Deterministic end-to-end lane. |
 | `make e2e-system` | Local real-resource scenarios. |
 | `make e2e-live` | Targeted live-provider checks when credentials are configured. |

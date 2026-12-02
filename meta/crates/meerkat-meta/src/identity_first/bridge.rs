@@ -3668,6 +3668,13 @@ pub trait GovernedInputBinder: Send + Sync {
 
     /// How long this door waits, in total, for its binds' "not now" answers:
     /// Core's owner-change bound unless the door says otherwise.
+    ///
+    /// Read once per send, when its first bind answered "not now" and the
+    /// wait is about to begin; a send whose first bind binds or refuses
+    /// never reads it. A door that answers what is left of a deadline of its
+    /// own is therefore asked at the wait's start: the wait is armed, in the
+    /// same step, for what is left then, not for what was left when the send
+    /// began.
     fn wait_budget(&self) -> GovernedWaitBudget {
         GovernedWaitBudget::Bounded(meerkat_core::authorization::OWNER_CHANGE_WAIT_BOUND)
     }

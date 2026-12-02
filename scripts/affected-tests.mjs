@@ -62,6 +62,9 @@
 // include it), nor any package of a whole-workspace, lock-scoped or
 // product-wide plan. A narrowed target behind a live-provider feature
 // (LIVE_ONLY_FEATURES) is named, not run, as the planner treats such a reader.
+// A reader of a test target whose named tests are all #[ignore]d is named,
+// not run, as the planner names it (reader_ignored): its command would
+// select nothing. A reader that names no test is not judged.
 // A target's crate-level gate (the `#![cfg(...)]` its root file opens with)
 // counts like cargo's required-features: its features are passed, a live one
 // names the target, a gate this host fails (wasm32 only) names it, and a gate
@@ -117,6 +120,7 @@ import {
   UNIT_SPLIT_PACKAGES,
   featureSuiteFilters,
   featureSuiteFlags,
+  readerRowIgnored,
   readerSplitRows,
 } from "./ci-cargo-lanes.mjs";
 import { excludedTestsFilter, parseFilter, profileFilter } from "./ci-hook-coverage.mjs";
@@ -701,13 +705,16 @@ function suiteHeldTargets(row, narrowedRun) {
 // Why a target whose every test is ignored runs nothing here: its lanes
 // (`#[ignore = "lane:NAME"]`, with the Make target that runs each) and its
 // other reasons.
-function ignoredNote(name, target, makeTargets) {
-  const { tests, reasons } = target.ignored;
+function ignoredWhy(reasons, makeTargets) {
   const lanes = [...new Set(reasons.map((reason) => /^lane:([A-Za-z0-9_-]+)/.exec(reason)?.[1]).filter(Boolean))];
   const others = reasons.filter((reason) => !reason.startsWith("lane:")).map((reason) => reason || "no reason given");
   const why = [...(lanes.length > 0 ? [`lane${lanes.length > 1 ? "s" : ""} ${lanes.join(", ")}`] : []), ...others].join("; ");
   const make = lanes.filter((lane) => makeTargets.has(lane)).map((lane) => `make ${lane}`);
-  return `${name} --test ${target.name}: all ${tests} tests are ignored (${why})${make.length > 0 ? `, run by ${make.join(", ")}` : ""}: not run`;
+  return `(${why})${make.length > 0 ? `, run by ${make.join(", ")}` : ""}`;
+}
+function ignoredNote(name, target, makeTargets) {
+  const { tests, reasons } = target.ignored;
+  return `${name} --test ${target.name}: all ${tests} tests are ignored ${ignoredWhy(reasons, makeTargets)}: not run`;
 }
 
 // The changed packages that run only their changed test targets (see the
@@ -976,6 +983,20 @@ export function selectCommands({ paths, push, pr, ctx }) {
     const selectedByProfile = kind !== "test" || ctx.profileSelects(TEST_PROFILE, { kind: "test", binary: name, package: selection.package });
     if (plain && inClosure.has(selection.package) && kind !== "example" && selectedByProfile) continue;
     if (plain && kind === "test" && narrowedRun.get(selection.package)?.has(name)) continue;
+    // Every test the reader names is #[ignore]d (the planner's
+    // readerRowIgnored): the command would select nothing and end as "no
+    // tests to run", so the reader is named, not run. A context that
+    // cannot read the target's sources judges nothing.
+    if (!whole && kind === "test") {
+      const ignored = readerRowIgnored(selection.tests, ctx.targetTexts?.(selection.package, name) ?? []);
+      if (ignored) {
+        const one = ignored.tests === 1;
+        notes.push(
+          `reader ${selection.package} --test ${name}: the ${ignored.tests} test${one ? "" : "s"} the inventory names ${one ? "is" : "are"} ignored ${ignoredWhy(ignored.reasons, makeTargets)}: not run`,
+        );
+        continue;
+      }
+    }
     // A reader that would build the library test binary of a package whose
     // library tests compile in parts (the planner's UNIT_SPLIT_PACKAGES)
     // runs the part rows the planner plans for it (readerSplitRows), so the
@@ -1163,6 +1184,13 @@ export function buildContext() {
       ]),
     ),
     packagesForPath: (path) => packagesForFile(path, dirs).map((pkg) => pkg.name),
+    // The sources of a package's test target (its root file and the
+    // modules it declares), for the reader rows' ignored-test reading.
+    targetTexts: (name, targetName) => {
+      const pkg = byName.get(name);
+      const target = pkg?.targets.find((entry) => entry.name === targetName && entry.kind.includes("test"));
+      return target ? [...sourcesOf(pkg, target)].map((source) => readText(source) ?? "") : [];
+    },
     // The test targets whose sources hold `path` when it is a Rust file under
     // the package's tests/ that no other target compiles, each with its
     // crate-level gate (a feature it names must be one of the package's) and

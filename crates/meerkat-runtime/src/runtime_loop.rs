@@ -15153,6 +15153,143 @@ mod tests {
         );
     }
 
+    /// A run the machine marks resumable with no input bound to it has
+    /// nothing to resume, and while its mark stands no queued input starts a
+    /// run. The admission lap settles it: the mark clears, the lap goes
+    /// round, and the input queued behind the mark is selected next. The run
+    /// never reaches the executor.
+    #[tokio::test]
+    async fn admission_settles_a_marked_run_with_no_bound_input() {
+        let driver = make_shared_ephemeral_driver("marked-run-nothing-bound");
+        bind_runtime_for_progress_test(&driver, "marked-run-nothing-bound").await;
+        let queued_id =
+            accept_queued_input_id(&driver, make_prompt("queued behind the mark")).await;
+        let run_id = RunId::new();
+        {
+            let mut guard = driver.lock().await;
+            assert!(
+                guard.shell_driver_mut().mark_run_resumable(&run_id),
+                "the machine marks the run"
+            );
+            assert!(guard.resumed_run_bound_input_ids(&run_id).is_empty());
+            assert!(
+                crate::meerkat_machine::driver::machine_authorize_runtime_loop_batch(&guard)
+                    .is_none(),
+                "while the mark stands no queued input is selected"
+            );
+        }
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let mut executor = crate::control_plane::test_support::ApplyFailingExecutor::new(
+            Arc::clone(&apply_calls),
+            Arc::clone(&stop_calls),
+        );
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test();
+
+        let lap = admit_resumed_run(&driver, None, &mut executor, &authority_binding, run_id).await;
+
+        assert!(
+            matches!(lap, ResumedRunAdmissionLap::Again),
+            "the lap that settled the run goes round again"
+        );
+        let guard = driver.lock().await;
+        assert_eq!(
+            guard.resumable_run_id(),
+            None,
+            "the settlement clears the mark"
+        );
+        assert_eq!(
+            crate::meerkat_machine::driver::machine_authorize_runtime_loop_batch(&guard)
+                .expect("the input queued behind the mark is selected")
+                .input_ids()
+                .to_vec(),
+            vec![queued_id]
+        );
+        assert_eq!(
+            apply_calls.load(Ordering::SeqCst),
+            0,
+            "the settled run never reaches the executor"
+        );
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// The control of the row above: a marked run with an input still bound
+    /// to it is not settled for having nothing bound. Its mark stands and its
+    /// input stays bound; the lap goes on to the run's admission.
+    #[tokio::test]
+    async fn admission_keeps_a_marked_run_with_a_bound_input() {
+        let driver = make_shared_ephemeral_driver("marked-run-input-bound");
+        bind_runtime_for_progress_test(&driver, "marked-run-input-bound").await;
+        let bound_id =
+            accept_queued_input_id(&driver, make_prompt("bound to the marked run")).await;
+        let run_id = RunId::new();
+        {
+            let mut guard = driver.lock().await;
+            match &mut *guard {
+                crate::meerkat_machine::DriverEntry::Ephemeral(d) => {
+                    d.contract_begin_run_authority(run_id.clone())
+                        .expect("run authority should begin through generated DSL");
+                    d.machine_realize_authorized_stage_batch(
+                        crate::meerkat_machine::driver::test_authorized_stage_for_run(
+                            vec![bound_id.clone()],
+                            run_id.clone(),
+                        ),
+                    )
+                    .expect("input should stage for the run");
+                }
+                _ => panic!("expected ephemeral driver"),
+            }
+            // The run goes away with its input still staged for it, as a
+            // run a restart left open is found.
+            crate::meerkat_machine::driver::machine_apply_run_return_projection(
+                &mut guard,
+                &run_id,
+                crate::meerkat_machine::driver::RunReturnDisposition::Rollback,
+            )
+            .expect("run should return through generated DSL");
+            assert!(
+                guard.shell_driver_mut().mark_run_resumable(&run_id),
+                "the machine marks the run"
+            );
+            assert_eq!(
+                guard.resumed_run_bound_input_ids(&run_id),
+                vec![bound_id.clone()]
+            );
+        }
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let stop_calls = Arc::new(AtomicUsize::new(0));
+        let mut executor = crate::control_plane::test_support::ApplyFailingExecutor::new(
+            Arc::clone(&apply_calls),
+            Arc::clone(&stop_calls),
+        );
+        let authority_binding = RuntimeLoopAuthorityBinding::detached_for_test();
+
+        let lap = admit_resumed_run(
+            &driver,
+            None,
+            &mut executor,
+            &authority_binding,
+            run_id.clone(),
+        )
+        .await;
+
+        assert!(
+            !matches!(lap, ResumedRunAdmissionLap::Again),
+            "a run with a bound input is not settled for having nothing bound"
+        );
+        let guard = driver.lock().await;
+        assert_eq!(
+            guard.resumable_run_id(),
+            Some(run_id.clone()),
+            "the mark stands"
+        );
+        assert_eq!(
+            guard.resumed_run_bound_input_ids(&run_id),
+            vec![bound_id],
+            "the input stays bound to the marked run"
+        );
+    }
+
     async fn accept_queued_input_id(
         driver: &crate::meerkat_machine::SharedDriver,
         input: Input,

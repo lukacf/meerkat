@@ -1733,4 +1733,51 @@ mod tests {
             "{rpc_error:?}"
         );
     }
+
+    /// What these methods answer for a write whose attention mark could
+    /// not be made: the service's own text, and nothing of this door's.
+    mod mark_not_made_answer {
+        use meerkat::WorkGraphError;
+
+        use super::super::{WORKGRAPH_ERROR_CODE, workgraph_error_to_rpc};
+
+        /// A binding id the row's caller is not shown, and a text a store
+        /// could give for it: neither is in the service's answer, and the
+        /// door adds neither.
+        const A_FOREIGN_BINDING: &str = "attention_of_another_target_of_the_row";
+        const A_STORE_TEXT: &str = "raw detail of the row's store";
+
+        /// The service answers a mark that could not be made with no
+        /// binding the caller is not shown and one fixed sentence. The
+        /// mapping passes that text on as the error's message and as
+        /// `data.detail`, under the WorkGraph error's code and kind, and
+        /// puts nothing else into either.
+        #[test]
+        fn a_mark_that_could_not_be_made_is_answered_with_the_services_text_alone() {
+            let service_answer = WorkGraphError::AttentionMarkNotMade {
+                binding_id: None,
+                detail: "one fixed sentence".to_string(),
+            };
+            let service_text = service_answer.to_string();
+            let answered = workgraph_error_to_rpc(service_answer);
+            assert_eq!(answered.code, WORKGRAPH_ERROR_CODE);
+            assert_eq!(answered.message, service_text);
+            let data = answered.data.expect("the error's data");
+            assert_eq!(data["kind"], "workgraph_error");
+            assert_eq!(data["detail"], service_text.as_str());
+            assert_eq!(
+                data.as_object().map(serde_json::Map::len),
+                Some(2),
+                "the data holds the kind and the detail and nothing else: {data}"
+            );
+            let detail = data["detail"].as_str().expect("the detail is a text");
+            for held in [answered.message.as_str(), detail] {
+                assert!(
+                    !held.contains(A_FOREIGN_BINDING) && !held.contains(A_STORE_TEXT),
+                    "the answer holds neither a binding the caller is not shown nor a store's \
+                     text: {held}"
+                );
+            }
+        }
+    }
 }

@@ -95,6 +95,13 @@ const DEFAULT_COLLECTION_LIMIT: usize = 100;
 const FEED_READ_BATCH: usize = 256;
 const MAX_COLLECTION_LIMIT: usize = 1000;
 
+/// The one sentence a caller is given as the detail of an item write
+/// whose attention mark could not be made
+/// ([`WorkGraphError::AttentionMarkNotMade`]). What the store said of the
+/// record or the binding that did not read is written to the host's log.
+const ATTENTION_MARK_NOT_MADE_DETAIL: &str =
+    "a record of the attention weighing ledger could not be read or written; nothing was committed";
+
 /// Whether `item` is terminal (`completed`, `cancelled`, `failed`). A terminal
 /// item has no transition back to `open`, so it is never ready again; it still
 /// resolves blockers and child joins for the live items that reference it. An
@@ -1837,10 +1844,13 @@ impl WorkGraphService {
             .await
         {
             Some(written_by) => {
-                self.store
+                let claimed = self
+                    .store
                     .claim_item_atomically_written_by(
                         &realm_id, &namespace, request, now, written_by,
                     )
+                    .await;
+                self.answer_of_a_marked_write(&realm_id, &namespace, claimed)
                     .await?
             }
             None => {
@@ -2095,10 +2105,13 @@ impl WorkGraphService {
         };
         let observed = match written_by {
             Some(written_by) => {
-                self.store
+                let observed = self
+                    .store
                     .observe_readiness_atomically_written_by(
                         &realm_id, &namespace, request, written_by,
                     )
+                    .await;
+                self.answer_of_a_marked_write(&realm_id, &namespace, observed)
                     .await?
             }
             None => {
@@ -2543,7 +2556,9 @@ impl WorkGraphService {
             .await
         {
             Some(written_by) => {
-                self.store
+                let (realm_id, namespace) = (item.realm_id.clone(), item.namespace.clone());
+                let closed = self
+                    .store
                     .update_item_and_attention_cas_written_by(
                         item,
                         expected_previous_revision,
@@ -2551,6 +2566,8 @@ impl WorkGraphService {
                         attention_updates,
                         written_by,
                     )
+                    .await;
+                self.answer_of_a_marked_write(&realm_id, &namespace, closed)
                     .await?
             }
             None => {
@@ -3943,16 +3960,109 @@ impl WorkGraphService {
             .item_write_mark(&item.realm_id, &item.namespace, &item.id, now)
             .await
         {
-            Some(written_by) => Ok(self
-                .store
-                .update_item_cas_written_by(item, expected_previous_revision, event, written_by)
-                .await?),
+            Some(written_by) => {
+                let (realm_id, namespace) = (item.realm_id.clone(), item.namespace.clone());
+                let written = self
+                    .store
+                    .update_item_cas_written_by(item, expected_previous_revision, event, written_by)
+                    .await;
+                self.answer_of_a_marked_write(&realm_id, &namespace, written)
+                    .await
+            }
             None => {
                 self.store
                     .update_item_cas(item, expected_previous_revision, event)
                     .await
             }
         }
+    }
+
+    /// The answer of an item write that carried a mark, as the caller of
+    /// this service value is given it.
+    ///
+    /// The answer of a write whose attention mark could not be made names
+    /// a binding only to its own caller. The store names the binding whose
+    /// record or body did not read and says why. The caller is told the
+    /// binding's id only where this service has established that the
+    /// binding is the bound caller's own
+    /// ([`Self::binding_is_the_bound_callers_own`]); in every other case
+    /// the answer names no binding. Its detail is one fixed sentence
+    /// ([`ATTENTION_MARK_NOT_MADE_DETAIL`]) in every case. What the store
+    /// said goes to the host's log.
+    ///
+    /// Every other answer, the written value included, passes through.
+    async fn answer_of_a_marked_write<T>(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        answer: Result<T, crate::store::AttentionMarkedWriteError>,
+    ) -> Result<T, WorkGraphError> {
+        match answer {
+            Ok(written) => Ok(written),
+            Err(crate::store::AttentionMarkedWriteError::MarkNotMade { binding_id, detail }) => {
+                tracing::warn!(
+                    realm_id = %realm_id,
+                    namespace = ?namespace,
+                    binding_id = ?binding_id,
+                    detail = %detail,
+                    "an item write was not made: its attention mark could not be made"
+                );
+                let own = match binding_id {
+                    Some(binding_id)
+                        if self
+                            .binding_is_the_bound_callers_own(realm_id, namespace, &binding_id)
+                            .await =>
+                    {
+                        Some(binding_id)
+                    }
+                    Some(_) | None => None,
+                };
+                Err(WorkGraphError::AttentionMarkNotMade {
+                    binding_id: own,
+                    detail: ATTENTION_MARK_NOT_MADE_DETAIL.to_string(),
+                })
+            }
+            Err(other) => Err(other.into()),
+        }
+    }
+
+    /// Whether the binding `binding_id` is established to be the bound
+    /// caller's own: this value is bound to a caller, the binding reads,
+    /// and its target is that caller's key or the session this value's
+    /// call was dispatched in. Anything else is not established: a value
+    /// bound to no caller, an id that names no binding, a binding that
+    /// does not read, and a binding of another target.
+    async fn binding_is_the_bound_callers_own(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        binding_id: &str,
+    ) -> bool {
+        let Some(caller) = self.caller() else {
+            return false;
+        };
+        let Ok(binding_id) = WorkAttentionBindingId::new(binding_id) else {
+            return false;
+        };
+        let Ok(Some(binding)) = self
+            .store
+            .get_attention(realm_id, namespace, &binding_id)
+            .await
+        else {
+            return false;
+        };
+        if binding
+            .target
+            .owner_key()
+            .is_ok_and(|target| &target == caller)
+        {
+            return true;
+        }
+        matches!(
+            (&binding.target, self.call_session.as_ref()),
+            (crate::types::WorkAttentionTarget::Session { session_id }, Some(call))
+                if session_id == call
+        )
     }
 
     /// A binding whose target is a mob member is only ever resolved by that
@@ -4141,6 +4251,441 @@ mod tests {
         WorkGraphStoreKind, WorkItemId, WorkItemRef, WorkNamespace,
     };
 
+    /// The binding and the detail of an answer that says a mark could not
+    /// be made; any other answer fails the row.
+    fn mark_not_made<T: std::fmt::Debug>(
+        entry: &str,
+        answer: Result<T, crate::WorkGraphError>,
+    ) -> (Option<String>, String, String) {
+        match answer {
+            Err(error @ crate::WorkGraphError::AttentionMarkNotMade { .. }) => {
+                let text = error.to_string();
+                match error {
+                    crate::WorkGraphError::AttentionMarkNotMade { binding_id, detail } => {
+                        (binding_id, detail, text)
+                    }
+                    other => panic!("{entry}: {other:?}"),
+                }
+            }
+            other => panic!("{entry}: expected a mark that could not be made, got {other:?}"),
+        }
+    }
+
+    fn title_update(item: &WorkItem) -> UpdateWorkItemRequest {
+        UpdateWorkItemRequest {
+            id: item.id.clone(),
+            realm_id: None,
+            namespace: None,
+            expected_revision: item.revision,
+            title: Some(format!("{} (updated)", item.title)),
+            description: None,
+            priority: None,
+            completion_policy: None,
+            labels: None,
+            due_at: None,
+            not_before: None,
+            snoozed_until: None,
+            external_refs: Vec::new(),
+        }
+    }
+
+    /// THE ANSWER OF A WRITE WHOSE ATTENTION MARK COULD NOT BE MADE NAMES A
+    /// BINDING ONLY TO ITS OWN CALLER. A store answers every item write
+    /// that carries a mark as a mark that could not be made, naming a
+    /// binding and giving a text of its own. A caller bound to the service
+    /// writes: where the named binding is the caller's own (its target is
+    /// the caller's key, or the session the call was dispatched in), the
+    /// answer names it; where it is another's, or names no binding that
+    /// reads, the answer names none, at each of the five entries that
+    /// carry a mark. The detail is the one fixed sentence in every case
+    /// and the store's text is in no answer.
+    #[tokio::test]
+    async fn a_mark_that_could_not_be_made_names_a_binding_only_to_its_own_caller() {
+        let store = Arc::new(RefreshConflictStore::new());
+        let service =
+            WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default());
+        let member = WorkOwnerKey::agent("member-of-the-row").expect("a member's key");
+        let another = WorkOwnerKey::agent("another-member-of-the-row").expect("a member's key");
+        let session = meerkat_core::SessionId::new();
+        let goal_onto = |title: &str, target: serde_json::Value| {
+            let request: crate::GoalCreateRequest = serde_json::from_value(json!({
+                "title": title,
+                "target": target,
+                "mode": "pursue",
+            }))
+            .expect("a goal request");
+            let service = service.clone();
+            async move { service.create_goal(request).await.expect("create goal") }
+        };
+        let owner_form = |key: &WorkOwnerKey| json!({ "kind": "owner", "owner_key": key });
+        let own = goal_onto("the member's own goal", owner_form(&member)).await;
+        let others = goal_onto("another member's goal", owner_form(&another)).await;
+        let of_the_call = goal_onto(
+            "a goal of the session of a call",
+            json!({ "kind": "session", "session_id": session }),
+        )
+        .await;
+        let own_id = own.attention.binding_id.as_str().to_string();
+        let others_id = others.attention.binding_id.as_str().to_string();
+        let of_the_call_id = of_the_call.attention.binding_id.as_str().to_string();
+        let item = service
+            .create(create_req("an item the member writes"))
+            .await
+            .expect("create");
+
+        let members = service
+            .for_caller(member.clone())
+            .await
+            .expect("the service bound to the member");
+        assert_eq!(members.caller(), Some(&member));
+
+        // The caller's own binding: named.
+        store.fail_marked_writes_naming(&own_id);
+        let (named, detail, text) =
+            mark_not_made("own binding", members.update(title_update(&item)).await);
+        assert_eq!(named.as_deref(), Some(own_id.as_str()));
+        assert_eq!(detail, super::ATTENTION_MARK_NOT_MADE_DETAIL);
+        assert!(!text.contains(RAW_STORE_DETAIL), "{text}");
+
+        // Another's binding: not named, at every entry that carries a mark.
+        store.fail_marked_writes_naming(&others_id);
+        let anothers = [
+            mark_not_made("update", members.update(title_update(&item)).await),
+            mark_not_made(
+                "update_with_targets",
+                members
+                    .update_with_targets(
+                        title_update(&item),
+                        crate::WorkItemTargetsUpdate::with_finish_by(
+                            crate::WorkFinishByUpdate::Clear,
+                        ),
+                    )
+                    .await,
+            ),
+            mark_not_made(
+                "claim",
+                members
+                    .claim(ClaimWorkItemRequest {
+                        id: item.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: item.revision,
+                        owner: WorkOwner::new(member.clone()),
+                        lease_seconds: Some(60),
+                        lease_expires_at: None,
+                    })
+                    .await,
+            ),
+            mark_not_made(
+                "observe_readiness",
+                members
+                    .observe_readiness(ObserveReadinessRequest {
+                        id: item.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: item.revision,
+                        observed_at: Utc::now(),
+                    })
+                    .await,
+            ),
+            mark_not_made(
+                "close",
+                members
+                    .close(crate::CloseWorkItemRequest {
+                        id: item.id.clone(),
+                        realm_id: None,
+                        namespace: None,
+                        expected_revision: item.revision,
+                        status: crate::WorkStatus::Completed,
+                    })
+                    .await,
+            ),
+        ];
+        for (named, detail, text) in anothers {
+            assert_eq!(named, None, "another's binding is not named: {text}");
+            assert_eq!(detail, super::ATTENTION_MARK_NOT_MADE_DETAIL);
+            assert!(
+                !text.contains(&others_id) && !text.contains(RAW_STORE_DETAIL),
+                "the answer holds neither the binding nor the store's text: {text}"
+            );
+        }
+
+        // An id that names no binding that reads: not named.
+        store.fail_marked_writes_naming("attention_that_names_no_binding");
+        let (named, detail, text) =
+            mark_not_made("no such binding", members.update(title_update(&item)).await);
+        assert_eq!(named, None, "{text}");
+        assert_eq!(detail, super::ATTENTION_MARK_NOT_MADE_DETAIL);
+
+        // The binding of the session a call was dispatched in is the
+        // caller's own for that call, and another's for a caller with no
+        // such call.
+        store.fail_marked_writes_naming(&of_the_call_id);
+        let in_the_session = service
+            .clone()
+            .with_attention_realm_resolver(Arc::new(EverySessionOf(member.clone())))
+            .for_session_caller(&session)
+            .await
+            .expect("the service bound for the call");
+        assert_eq!(in_the_session.caller(), Some(&member));
+        let (named, detail, _) = mark_not_made(
+            "the session of the call",
+            in_the_session.update(title_update(&item)).await,
+        );
+        assert_eq!(named.as_deref(), Some(of_the_call_id.as_str()));
+        assert_eq!(detail, super::ATTENTION_MARK_NOT_MADE_DETAIL);
+        let (named, _, text) = mark_not_made(
+            "no session of a call",
+            members.update(title_update(&item)).await,
+        );
+        assert_eq!(named, None, "{text}");
+
+        assert_eq!(
+            service
+                .get(None, None, item.id.clone())
+                .await
+                .expect("the item")
+                .revision,
+            item.revision,
+            "nothing was written by any refused call"
+        );
+    }
+
+    /// THE SAME THROUGH AN AGENT'S TOOL CALL. The WorkGraph tools bind each
+    /// call to the session it is dispatched in. A call whose write's mark
+    /// could not be made for another's binding is answered as a tool error
+    /// whose text is the fixed sentence: it holds neither that binding's id
+    /// nor the store's text.
+    #[tokio::test]
+    async fn a_tool_call_whose_mark_could_not_be_made_is_named_no_binding_of_another() {
+        use meerkat_core::AgentToolDispatcher as _;
+
+        let store = Arc::new(RefreshConflictStore::new());
+        let service =
+            WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default());
+        let another = WorkOwnerKey::agent("another-member-of-the-row").expect("a member's key");
+        let request: crate::GoalCreateRequest = serde_json::from_value(json!({
+            "title": "another member's goal",
+            "target": { "kind": "owner", "owner_key": another },
+            "mode": "pursue",
+        }))
+        .expect("a goal request");
+        let others = service.create_goal(request).await.expect("create goal");
+        let others_id = others.attention.binding_id.as_str().to_string();
+        let item = service
+            .create(create_req("an item an agent writes"))
+            .await
+            .expect("create");
+        store.fail_marked_writes_naming(&others_id);
+
+        let surface = crate::WorkGraphToolSurface::new(service.clone());
+        let args = serde_json::value::RawValue::from_string(
+            json!({
+                "id": item.id,
+                "expected_revision": item.revision,
+                "title": "written by a tool call",
+            })
+            .to_string(),
+        )
+        .expect("arguments");
+        let refused = surface
+            .dispatch_with_context(
+                meerkat_core::ToolCallView {
+                    id: "the-call",
+                    name: "workgraph_update",
+                    args: &args,
+                },
+                &meerkat_core::ToolDispatchContext::default()
+                    .with_runtime_identity(meerkat_core::SessionId::new(), None),
+            )
+            .await
+            .expect_err("the tool call is refused");
+        let text = format!("{refused:?}");
+        assert!(
+            text.contains(super::ATTENTION_MARK_NOT_MADE_DETAIL),
+            "the tool error says the mark was not made: {text}"
+        );
+        assert!(
+            !text.contains(&others_id) && !text.contains(RAW_STORE_DETAIL),
+            "the tool error holds neither the binding nor the store's text: {text}"
+        );
+        assert_eq!(
+            service
+                .get(None, None, item.id.clone())
+                .await
+                .expect("the item")
+                .revision,
+            item.revision,
+            "nothing was written"
+        );
+    }
+
+    /// The host's fact that every session is one member's.
+    struct EverySessionOf(WorkOwnerKey);
+
+    #[async_trait]
+    impl super::AttentionTargetRealmResolver for EverySessionOf {
+        async fn member_owner_key_for_session(
+            &self,
+            _session_id: &meerkat_core::SessionId,
+        ) -> Result<Option<WorkOwnerKey>, crate::WorkGraphError> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    /// A BINDING WHOSE READ FAILS IS NOT NAMED. A caller bound to the
+    /// service writes, and the store answers that the mark could not be
+    /// made for the caller's own binding. While the binding reads, the
+    /// answer names it. Once the store's read of that binding fails, the
+    /// service has not established whose it is: the answer names no
+    /// binding and carries the fixed sentence, and neither the binding's
+    /// id nor the store's text is in it.
+    #[tokio::test]
+    async fn a_mark_that_could_not_be_made_names_no_binding_whose_read_fails() {
+        let store = Arc::new(RefreshConflictStore::new());
+        let service =
+            WorkGraphService::with_scope(store.clone(), "realm", WorkNamespace::default());
+        let member = WorkOwnerKey::agent("member-of-the-row").expect("a member's key");
+        let request: crate::GoalCreateRequest = serde_json::from_value(json!({
+            "title": "the member's own goal",
+            "target": { "kind": "owner", "owner_key": member },
+            "mode": "pursue",
+        }))
+        .expect("a goal request");
+        let own = service.create_goal(request).await.expect("create goal");
+        let own_id = own.attention.binding_id.as_str().to_string();
+        let item = service
+            .create(create_req("an item the member writes"))
+            .await
+            .expect("create");
+        let members = service
+            .for_caller(member.clone())
+            .await
+            .expect("the service bound to the member");
+        store.fail_marked_writes_naming(&own_id);
+
+        let (named, _, _) = mark_not_made(
+            "the binding reads",
+            members.update(title_update(&item)).await,
+        );
+        assert_eq!(named.as_deref(), Some(own_id.as_str()));
+
+        store.fail_binding_reads();
+        let (named, detail, text) = mark_not_made(
+            "the binding's read fails",
+            members.update(title_update(&item)).await,
+        );
+        assert_eq!(named, None, "{text}");
+        assert_eq!(detail, super::ATTENTION_MARK_NOT_MADE_DETAIL);
+        assert!(
+            !text.contains(&own_id) && !text.contains(RAW_STORE_DETAIL),
+            "the answer holds neither the binding nor the store's text: {text}"
+        );
+        assert_eq!(
+            service
+                .get(None, None, item.id.clone())
+                .await
+                .expect("the item")
+                .revision,
+            item.revision,
+            "nothing was written by either refused call"
+        );
+    }
+
+    /// A VALUE BOUND TO NO CALLER IS NAMED NO BINDING. The answer of a
+    /// marked write is given to a service value with no caller: a mark that
+    /// could not be made names no binding and carries the fixed sentence,
+    /// whichever binding the store named. Every other answer passes
+    /// through as it is: the written value, the write's own refusal, and a
+    /// commit whose outcome is not known.
+    #[tokio::test]
+    async fn a_mark_that_could_not_be_made_names_no_binding_to_a_value_bound_to_no_caller() {
+        use crate::store::AttentionMarkedWriteError;
+
+        let store = Arc::new(RefreshConflictStore::new());
+        let service = WorkGraphService::with_scope(store, "realm", WorkNamespace::default());
+        let member = WorkOwnerKey::agent("member-of-the-row").expect("a member's key");
+        let request: crate::GoalCreateRequest = serde_json::from_value(json!({
+            "title": "a member's goal",
+            "target": { "kind": "owner", "owner_key": member },
+            "mode": "pursue",
+        }))
+        .expect("a goal request");
+        let goal = service.create_goal(request).await.expect("create goal");
+        let binding_id = goal.attention.binding_id.as_str().to_string();
+        assert_eq!(service.caller(), None, "the value is bound to no caller");
+        let namespace = WorkNamespace::default();
+
+        let (named, detail, text) = mark_not_made(
+            "no caller",
+            service
+                .answer_of_a_marked_write::<()>(
+                    "realm",
+                    &namespace,
+                    Err(AttentionMarkedWriteError::MarkNotMade {
+                        binding_id: Some(binding_id.clone()),
+                        detail: RAW_STORE_DETAIL.to_string(),
+                    }),
+                )
+                .await,
+        );
+        assert_eq!(named, None, "{text}");
+        assert_eq!(detail, super::ATTENTION_MARK_NOT_MADE_DETAIL);
+        assert!(
+            !text.contains(&binding_id) && !text.contains(RAW_STORE_DETAIL),
+            "the answer holds neither the binding nor the store's text: {text}"
+        );
+
+        assert_eq!(
+            service
+                .answer_of_a_marked_write("realm", &namespace, Ok(7_u64))
+                .await
+                .expect("a written value passes through"),
+            7
+        );
+        let stale = service
+            .answer_of_a_marked_write::<()>(
+                "realm",
+                &namespace,
+                Err(AttentionMarkedWriteError::Write(
+                    crate::WorkGraphError::StaleRevision {
+                        id: goal.item.id.clone(),
+                        expected: 1,
+                        actual: 2,
+                    },
+                )),
+            )
+            .await;
+        assert!(
+            matches!(
+                stale,
+                Err(crate::WorkGraphError::StaleRevision {
+                    expected: 1,
+                    actual: 2,
+                    ..
+                })
+            ),
+            "the write's own refusal passes through: {stale:?}"
+        );
+        let not_known = service
+            .answer_of_a_marked_write::<()>(
+                "realm",
+                &namespace,
+                Err(AttentionMarkedWriteError::CommitNotKnown {
+                    detail: "the commit call failed".to_string(),
+                }),
+            )
+            .await;
+        assert!(
+            matches!(
+                &not_known,
+                Err(crate::WorkGraphError::CommitNotKnown { detail })
+                    if detail == "the commit call failed"
+            ),
+            "a commit whose outcome is not known passes through: {not_known:?}"
+        );
+    }
+
     fn create_req(title: &str) -> CreateWorkItemRequest {
         CreateWorkItemRequest {
             realm_id: None,
@@ -4162,24 +4707,67 @@ mod tests {
     }
 
     struct RefreshConflictStore {
-        inner: MemoryWorkGraphStore,
+        inner: Arc<dyn WorkGraphStore>,
         fail_updated_events: AtomicUsize,
         /// Armed by a row: once a write of an item with its bindings is
         /// committed, every read of a binding fails.
         fail_binding_reads_after_a_close: AtomicBool,
         close_committed: AtomicBool,
         binding_reads_after_a_close: AtomicUsize,
+        /// Armed by a row with a binding's id: every item write that
+        /// carries a mark is then answered as a mark that could not be
+        /// made, naming that binding, with nothing written. Shared with
+        /// the views made for a caller.
+        mark_not_made_naming: Arc<std::sync::Mutex<Option<String>>>,
+        /// Armed by a row: every read of one binding by its id fails.
+        /// Shared with the views made for a caller.
+        binding_reads_fail: Arc<AtomicBool>,
+        /// The caller this view of the store writes for.
+        actor: Option<WorkOwnerKey>,
     }
+
+    /// What the row's store says of a mark it could not make: a text no
+    /// caller is to be given.
+    const RAW_STORE_DETAIL: &str = "raw detail of the row's store";
 
     impl RefreshConflictStore {
         fn new() -> Self {
             Self {
-                inner: MemoryWorkGraphStore::new(),
+                inner: Arc::new(MemoryWorkGraphStore::new()),
                 fail_updated_events: AtomicUsize::new(0),
                 fail_binding_reads_after_a_close: AtomicBool::new(false),
                 close_committed: AtomicBool::new(false),
                 binding_reads_after_a_close: AtomicUsize::new(0),
+                mark_not_made_naming: Arc::new(std::sync::Mutex::new(None)),
+                binding_reads_fail: Arc::new(AtomicBool::new(false)),
+                actor: None,
             }
+        }
+
+        /// From now on every item write that carries a mark is answered as
+        /// a mark that could not be made for the binding `binding_id`.
+        fn fail_marked_writes_naming(&self, binding_id: &str) {
+            *self.mark_not_made_naming.lock().expect("the armed binding") =
+                Some(binding_id.to_string());
+        }
+
+        /// From now on every read of one binding by its id fails.
+        fn fail_binding_reads(&self) {
+            self.binding_reads_fail.store(true, Ordering::SeqCst);
+        }
+
+        /// The answer of a marked write while the store is armed.
+        fn mark_not_made(&self) -> Option<crate::store::AttentionMarkedWriteError> {
+            self.mark_not_made_naming
+                .lock()
+                .expect("the armed binding")
+                .clone()
+                .map(
+                    |binding_id| crate::store::AttentionMarkedWriteError::MarkNotMade {
+                        binding_id: Some(binding_id),
+                        detail: RAW_STORE_DETAIL.to_string(),
+                    },
+                )
         }
 
         fn fail_next_refresh_update(&self) {
@@ -4378,6 +4966,11 @@ mod tests {
             namespace: &WorkNamespace,
             binding_id: &WorkAttentionBindingId,
         ) -> Result<Option<WorkAttentionBinding>, crate::WorkGraphError> {
+            if self.binding_reads_fail.load(Ordering::SeqCst) {
+                return Err(crate::WorkGraphError::Store(
+                    "this store reads no binding by its id".to_string(),
+                ));
+            }
             if self.refuses_binding_read() {
                 return Err(crate::WorkGraphError::Store(
                     "this store reads no binding after a close".to_string(),
@@ -4440,6 +5033,139 @@ mod tests {
             filter: WorkGraphEventFilter,
         ) -> Result<Vec<WorkGraphEvent>, crate::WorkGraphError> {
             self.inner.list_events(filter).await
+        }
+
+        fn attributed(&self) -> Option<&dyn crate::WorkGraphAttributedStore> {
+            Some(self)
+        }
+
+        // The five item writes that carry a mark: answered as a mark that
+        // could not be made while the store is armed, and as the trait
+        // answers them otherwise (the write without the mark).
+
+        async fn update_item_cas_written_by(
+            &self,
+            item: WorkItem,
+            expected_previous_revision: u64,
+            event: WorkGraphEvent,
+            _written_by: crate::store::AttentionItemWriteMark,
+        ) -> Result<WorkItem, crate::store::AttentionMarkedWriteError> {
+            if let Some(not_made) = self.mark_not_made() {
+                return Err(not_made);
+            }
+            self.update_item_cas(item, expected_previous_revision, event)
+                .await
+                .map_err(crate::store::AttentionMarkedWriteError::Write)
+        }
+
+        async fn update_item_with_targets_cas_written_by(
+            &self,
+            item: WorkItem,
+            expected_previous_revision: u64,
+            event: WorkGraphEvent,
+            targets: crate::targets::WorkItemTargetsUpdate,
+            _written_by: crate::store::AttentionItemWriteMark,
+        ) -> Result<
+            (WorkItem, crate::targets::WorkItemTargets),
+            crate::store::AttentionMarkedWriteError,
+        > {
+            if let Some(not_made) = self.mark_not_made() {
+                return Err(not_made);
+            }
+            self.update_item_with_targets_cas(item, expected_previous_revision, event, targets)
+                .await
+                .map_err(crate::store::AttentionMarkedWriteError::Write)
+        }
+
+        async fn claim_item_atomically_written_by(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            request: crate::ClaimWorkItemRequest,
+            observed_at: DateTime<Utc>,
+            _written_by: crate::store::AttentionItemWriteMark,
+        ) -> Result<Option<WorkItem>, crate::store::AttentionMarkedWriteError> {
+            if let Some(not_made) = self.mark_not_made() {
+                return Err(not_made);
+            }
+            self.claim_item_atomically(realm_id, namespace, request, observed_at)
+                .await
+                .map_err(crate::store::AttentionMarkedWriteError::Write)
+        }
+
+        async fn observe_readiness_atomically_written_by(
+            &self,
+            realm_id: &str,
+            namespace: &WorkNamespace,
+            request: ObserveReadinessRequest,
+            _written_by: crate::store::AttentionItemWriteMark,
+        ) -> Result<Option<WorkItem>, crate::store::AttentionMarkedWriteError> {
+            if let Some(not_made) = self.mark_not_made() {
+                return Err(not_made);
+            }
+            self.observe_readiness_atomically(realm_id, namespace, request)
+                .await
+                .map_err(crate::store::AttentionMarkedWriteError::Write)
+        }
+
+        async fn update_item_and_attention_cas_written_by(
+            &self,
+            item: WorkItem,
+            expected_previous_revision: u64,
+            item_event: WorkGraphEvent,
+            attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+            _written_by: crate::store::AttentionItemWriteMark,
+        ) -> Result<WorkItem, crate::store::AttentionMarkedWriteError> {
+            if let Some(not_made) = self.mark_not_made() {
+                return Err(not_made);
+            }
+            self.update_item_and_attention_cas(
+                item,
+                expected_previous_revision,
+                item_event,
+                attention_updates,
+            )
+            .await
+            .map_err(crate::store::AttentionMarkedWriteError::Write)
+        }
+    }
+
+    /// The row's store has a view for a caller, as the stores of the crate
+    /// have: the view writes through the wrapped store's own view for that
+    /// caller and shares what a row armed.
+    #[async_trait]
+    impl crate::WorkGraphAttributedStore for RefreshConflictStore {
+        fn for_actor(&self, actor: WorkOwnerKey) -> Arc<dyn WorkGraphStore> {
+            let inner = self
+                .inner
+                .attributed()
+                .expect("the wrapped store has a view for a caller")
+                .for_actor(actor.clone());
+            Arc::new(Self {
+                inner,
+                fail_updated_events: AtomicUsize::new(0),
+                fail_binding_reads_after_a_close: AtomicBool::new(false),
+                close_committed: AtomicBool::new(false),
+                binding_reads_after_a_close: AtomicUsize::new(0),
+                mark_not_made_naming: Arc::clone(&self.mark_not_made_naming),
+                binding_reads_fail: Arc::clone(&self.binding_reads_fail),
+                actor: Some(actor),
+            })
+        }
+
+        fn actor(&self) -> Option<&WorkOwnerKey> {
+            self.actor.as_ref()
+        }
+
+        async fn list_public_event_records(
+            &self,
+            filter: WorkGraphEventFilter,
+        ) -> Result<Vec<crate::feed::WorkGraphEventRecord>, crate::WorkGraphError> {
+            self.inner
+                .attributed()
+                .expect("the wrapped store has a view for a caller")
+                .list_public_event_records(filter)
+                .await
         }
     }
 

@@ -6298,9 +6298,31 @@ pub(crate) fn with_cli_confinement(
     if let Some(served) = factory.runtime_root.as_deref() {
         realm_documents.extend(meerkat::HostConfinement::realm_documents(served));
     }
-    Ok(factory
+    // The host's limits on its sessions' shell processes, read from the
+    // four operational variables. A variable that is set to something the
+    // host cannot take refuses the command.
+    let shell_limits = meerkat::ShellHostLimits::from_host_environment()?;
+    let factory = factory
         .with_host_confinement(&confinement)
-        .with_protected_host_inputs(&inputs, &realm_documents, &convention_sources))
+        .with_shell_limits(shell_limits)
+        .with_protected_host_inputs(&inputs, &realm_documents, &convention_sources);
+    report_cli_shell_limits(factory.shell_limits());
+    Ok(factory)
+}
+
+/// Report the shell limits this host process runs with, as its factory holds
+/// them, once per process. Where a variable changed one, on stderr, the
+/// CLI's channel for its startup report; with the defaults only in the log,
+/// at `info`.
+fn report_cli_shell_limits(limits: &meerkat::ShellHostLimits) {
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    REPORTED.call_once(|| {
+        if *limits == meerkat::ShellHostLimits::default() {
+            tracing::info!("{limits}");
+        } else {
+            eprintln!("{limits}");
+        }
+    });
 }
 
 /// The project root a CLI factory in `scope` works in: the context root,
@@ -18283,8 +18305,10 @@ impl CliRunSessions {
             .cloned()
     }
 
-    /// The sessions registered now.
-    #[cfg(test)]
+    /// The sessions registered now. Read by the one row that runs the run
+    /// command with the mob tools on, which is compiled only with the mob
+    /// feature.
+    #[cfg(all(test, feature = "mob"))]
     fn session_ids(&self) -> Vec<SessionId> {
         self.serving
             .lock()

@@ -7,7 +7,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use crate::machines::detached_job::{
-    DetachedJobMachineState, DetachedJobPhase, DetachedJobRestartClass, DetachedJobTerminalKind,
+    DetachedJobCapacityWait, DetachedJobMachineState, DetachedJobPhase, DetachedJobRestartClass,
+    DetachedJobTerminalKind,
 };
 use crate::store::{
     PredicateDeliveryCommitOutcome, ensure_same_predicate_delivery_identity, next_revision,
@@ -154,6 +155,48 @@ struct PersistedMachineState {
     terminal_kind: Option<PersistedTerminalKind>,
     terminal_delivery_sequence: u64,
     terminal_delivery_applied: bool,
+    /// Absent unless the job is queued behind a capacity limit, so a job that
+    /// never waited is stored exactly as before this member existed.
+    #[serde(default, skip_serializing_if = "PersistedCapacityWait::is_not_waiting")]
+    capacity_wait: PersistedCapacityWait,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersistedCapacityWait {
+    #[default]
+    NotWaiting,
+    Session,
+    Mob,
+    Realm,
+}
+
+impl PersistedCapacityWait {
+    fn is_not_waiting(&self) -> bool {
+        *self == Self::NotWaiting
+    }
+}
+
+impl From<DetachedJobCapacityWait> for PersistedCapacityWait {
+    fn from(value: DetachedJobCapacityWait) -> Self {
+        match value {
+            DetachedJobCapacityWait::NotWaiting => Self::NotWaiting,
+            DetachedJobCapacityWait::Session => Self::Session,
+            DetachedJobCapacityWait::Mob => Self::Mob,
+            DetachedJobCapacityWait::Realm => Self::Realm,
+        }
+    }
+}
+
+impl From<PersistedCapacityWait> for DetachedJobCapacityWait {
+    fn from(value: PersistedCapacityWait) -> Self {
+        match value {
+            PersistedCapacityWait::NotWaiting => Self::NotWaiting,
+            PersistedCapacityWait::Session => Self::Session,
+            PersistedCapacityWait::Mob => Self::Mob,
+            PersistedCapacityWait::Realm => Self::Realm,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -544,55 +587,55 @@ impl DetachedJobStore for SqliteDetachedJobStore {
     ) -> Result<StoredJob, DetachedJobError> {
         self.with_connection(|conn| {
             let tx = meerkat_sqlite::begin_immediate(conn).map_err(sqlite_store_error)?;
-            let current = select_by_id(&tx, &replacement.job_id)?
-                .ok_or_else(|| DetachedJobError::NotFound(replacement.job_id.clone()))?;
-            if current.revision != expected_revision {
-                return Err(DetachedJobError::StaleRevision {
-                    job_id: replacement.job_id.clone(),
-                    expected: expected_revision,
-                    actual: current.revision,
-                });
-            }
-            if current.spec.submission_key != replacement.spec.submission_key
-                || !current.spec.same_admission(&replacement.spec)
-            {
-                return Err(DetachedJobError::Store(
-                    "compare-and-swap cannot change the submitted job specification".into(),
-                ));
-            }
-            validate_stored_job(&replacement)?;
-            replacement.revision = next_revision(expected_revision)?;
-            let encoded = encode_job(&replacement)?;
-            let pending = has_pending_outbox(&replacement);
-            let census_live = crate::store::job_is_census_live(&replacement);
-            let replacement_revision = revision_bytes(replacement.revision);
-            let expected_revision_bytes = revision_bytes(expected_revision);
-            let changed = tx
-                .execute(
-                    "UPDATE detached_jobs
-                        SET revision = ?2, has_pending_outbox = ?3, job_json = ?4,
-                            census_live = ?6
-                      WHERE job_id = ?1 AND revision = ?5",
-                    params![
-                        replacement.job_id.as_str(),
-                        replacement_revision.as_slice(),
-                        pending,
-                        encoded,
-                        expected_revision_bytes.as_slice(),
-                        census_live,
-                    ],
-                )
-                .map_err(raw_sqlite_error)?;
-            if changed != 1 {
-                let actual = current_revision(&tx, &replacement.job_id)?.unwrap_or_default();
-                return Err(DetachedJobError::StaleRevision {
-                    job_id: replacement.job_id.clone(),
-                    expected: expected_revision,
-                    actual,
-                });
-            }
+            replace_in_transaction(&tx, expected_revision, &mut replacement)?;
             tx.commit().map_err(raw_sqlite_error)?;
             Ok(replacement)
+        })
+    }
+
+    fn judges_capacity(&self) -> bool {
+        true
+    }
+
+    /// The count and the write share one immediate transaction, so another
+    /// connection, in this process or another, cannot claim between them.
+    async fn compare_and_swap_within_capacity(
+        &self,
+        expected_revision: u64,
+        mut replacement: StoredJob,
+        capacity: &crate::store::JobCapacityRequest,
+    ) -> Result<crate::store::CapacityClaimOutcome, DetachedJobError> {
+        self.with_connection(|conn| {
+            let tx = meerkat_sqlite::begin_immediate(conn).map_err(sqlite_store_error)?;
+            let others = {
+                let mut statement = tx
+                    .prepare(
+                        "SELECT job_id, realm_id, submission_key, revision,
+                                has_pending_outbox, census_live, job_json
+                           FROM detached_jobs
+                          WHERE census_live = 1 AND job_id != ?1",
+                    )
+                    .map_err(raw_sqlite_error)?;
+                let mut rows = statement
+                    .query(params![replacement.job_id.as_str()])
+                    .map_err(raw_sqlite_error)?;
+                let mut others = Vec::new();
+                while let Some(row) = rows.next().map_err(raw_sqlite_error)? {
+                    others.push(decode_job_row(row)?);
+                }
+                others
+            };
+            if let Some(held) = crate::store::first_full_capacity_limit(
+                capacity,
+                crate::store::capacity_clock_unix_ms(),
+                others.iter(),
+            ) {
+                // Nothing is written; the open transaction rolls back.
+                return Ok(held);
+            }
+            replace_in_transaction(&tx, expected_revision, &mut replacement)?;
+            tx.commit().map_err(raw_sqlite_error)?;
+            Ok(crate::store::CapacityClaimOutcome::Committed(replacement))
         })
     }
 
@@ -913,6 +956,63 @@ impl DetachedJobStore for SqliteDetachedJobStore {
     fn outbox_commit_signal(&self) -> crate::JobOutboxCommitSignal {
         self.outbox_commits.clone()
     }
+}
+
+/// The compare-and-swap of one job inside an open transaction: the checks and
+/// the write, without the commit. `replacement` gets its new revision.
+fn replace_in_transaction(
+    conn: &Connection,
+    expected_revision: u64,
+    replacement: &mut StoredJob,
+) -> Result<(), DetachedJobError> {
+    let current = select_by_id(conn, &replacement.job_id)?
+        .ok_or_else(|| DetachedJobError::NotFound(replacement.job_id.clone()))?;
+    if current.revision != expected_revision {
+        return Err(DetachedJobError::StaleRevision {
+            job_id: replacement.job_id.clone(),
+            expected: expected_revision,
+            actual: current.revision,
+        });
+    }
+    if current.spec.submission_key != replacement.spec.submission_key
+        || !current.spec.same_admission(&replacement.spec)
+    {
+        return Err(DetachedJobError::Store(
+            "compare-and-swap cannot change the submitted job specification".into(),
+        ));
+    }
+    validate_stored_job(replacement)?;
+    replacement.revision = next_revision(expected_revision)?;
+    let encoded = encode_job(replacement)?;
+    let pending = has_pending_outbox(replacement);
+    let census_live = crate::store::job_is_census_live(replacement);
+    let replacement_revision = revision_bytes(replacement.revision);
+    let expected_revision_bytes = revision_bytes(expected_revision);
+    let changed = conn
+        .execute(
+            "UPDATE detached_jobs
+                SET revision = ?2, has_pending_outbox = ?3, job_json = ?4,
+                    census_live = ?6
+              WHERE job_id = ?1 AND revision = ?5",
+            params![
+                replacement.job_id.as_str(),
+                replacement_revision.as_slice(),
+                pending,
+                encoded,
+                expected_revision_bytes.as_slice(),
+                census_live,
+            ],
+        )
+        .map_err(raw_sqlite_error)?;
+    if changed != 1 {
+        let actual = current_revision(conn, &replacement.job_id)?.unwrap_or_default();
+        return Err(DetachedJobError::StaleRevision {
+            job_id: replacement.job_id.clone(),
+            expected: expected_revision,
+            actual,
+        });
+    }
+    Ok(())
 }
 
 fn select_by_id(conn: &Connection, job_id: &JobId) -> Result<Option<StoredJob>, DetachedJobError> {
@@ -1353,6 +1453,7 @@ impl From<&DetachedJobMachineState> for PersistedMachineState {
             terminal_kind: state.terminal_kind.map(PersistedTerminalKind::from),
             terminal_delivery_sequence: state.terminal_delivery_sequence,
             terminal_delivery_applied: state.terminal_delivery_applied,
+            capacity_wait: PersistedCapacityWait::from(state.capacity_wait),
         }
     }
 }
@@ -1388,6 +1489,7 @@ impl From<PersistedMachineState> for DetachedJobMachineState {
             terminal_kind: state.terminal_kind.map(DetachedJobTerminalKind::from),
             terminal_delivery_sequence: state.terminal_delivery_sequence,
             terminal_delivery_applied: state.terminal_delivery_applied,
+            capacity_wait: DetachedJobCapacityWait::from(state.capacity_wait),
         }
     }
 }
@@ -1722,5 +1824,160 @@ mod tests {
         assert!(!super::probe_settled_phase(
             br#"{"format_version":1,"job":{"machine_state":{"lifecycle_phase":"invented"}}}"#
         ));
+    }
+
+    /// The machine state of a stored job as the 0.9.19 release reads it: that
+    /// release's own lines (its restart class, phase, terminal kind and
+    /// `PersistedMachineState`), included from a fixture that holds lines
+    /// 87-157 of this file at the v0.9.19 tag, byte for byte. Nothing here
+    /// is typed by hand, and nothing follows the current type.
+    #[allow(dead_code)]
+    mod released_v0_9_19 {
+        use serde::{Deserialize, Serialize};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        include!("../tests/released/v0_9_19_persisted_machine_state.rs.txt");
+
+        /// What the released type reads from a stored machine state.
+        pub(super) struct Read {
+            pub(super) queued: bool,
+            pub(super) attempt_count: u64,
+            pub(super) terminal: bool,
+        }
+
+        pub(super) fn read(stored: serde_json::Value) -> Result<Read, serde_json::Error> {
+            let state: PersistedMachineState = serde_json::from_value(stored)?;
+            Ok(Read {
+                queued: matches!(state.lifecycle_phase, PersistedPhase::Queued),
+                attempt_count: state.attempt_count,
+                terminal: state.terminal_kind.is_some(),
+            })
+        }
+
+        /// The stored machine state as the released type writes it back
+        /// after reading `stored`.
+        pub(super) fn rewrite(
+            stored: serde_json::Value,
+        ) -> Result<serde_json::Value, serde_json::Error> {
+            let state: PersistedMachineState = serde_json::from_value(stored)?;
+            serde_json::to_value(&state)
+        }
+    }
+
+    /// 64-bit FNV-1a, to pin the fixture's bytes without a digest crate.
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    /// A job that a limit holds back is stored with one member the 0.9.19
+    /// release does not know. That release reads the stored job all the
+    /// same, as an ordinary queued job; and a job that is not held is stored
+    /// exactly as before, without the member.
+    #[tokio::test]
+    async fn a_job_held_for_capacity_reads_as_queued_under_the_released_type() {
+        let fixture = include_bytes!("../tests/released/v0_9_19_persisted_machine_state.rs.txt");
+        assert_eq!(
+            (fixture.len(), fnv1a64(fixture)),
+            (1864, 0x7020_ede3_71b6_d373),
+            "the fixture is lines 87-157 of src/sqlite_store.rs at v0.9.19, byte for byte \
+             (sha256 a52ebaea9bfc554b4d6a6f4bcd319d2c91e9af9a55e6f1d8808b9a642735dba6)"
+        );
+
+        let store = std::sync::Arc::new(crate::MemoryDetachedJobStore::new());
+        let service = crate::DetachedJobService::new(store.clone());
+        let job_id = service
+            .submit(crate::JobSpec::new(
+                "realm-a",
+                meerkat_core::SessionId::new(),
+                crate::ExecutionIntentId::new(),
+                crate::InteractionLineageId::new(),
+                crate::ToolIdentity::new("shell", "v1").expect("tool"),
+                crate::RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+                crate::RestartClass::NonResumable,
+                crate::CanonicalArgumentsHash::new("sha256:args").expect("hash"),
+                crate::JobSubmissionKey::new("held-for-capacity").expect("key"),
+            ))
+            .await
+            .expect("submit")
+            .job_id;
+        let machine_state_of = |job: &crate::StoredJob| {
+            let document: serde_json::Value =
+                serde_json::from_slice(&super::encode_job(job).expect("encode")).expect("json");
+            document["job"]["machine_state"].clone()
+        };
+
+        let submitted = store.get(&job_id).await.expect("read").expect("job");
+        assert!(
+            machine_state_of(&submitted).get("capacity_wait").is_none(),
+            "a job no limit holds back is stored without the member"
+        );
+
+        service
+            .hold_for_capacity(&job_id, crate::JobCapacityWait::Session)
+            .await
+            .expect("hold");
+        let held = store.get(&job_id).await.expect("read").expect("job");
+        let stored = machine_state_of(&held);
+        assert_eq!(stored["capacity_wait"], "session");
+
+        let released =
+            released_v0_9_19::read(stored).expect("the 0.9.19 release reads the stored state");
+        assert!(released.queued, "it reads as an ordinary queued job");
+        assert_eq!(released.attempt_count, 0);
+        assert!(!released.terminal);
+    }
+
+    /// The other half of the mixed-version story. The 0.9.19 release writes
+    /// its own state type, which has no such member, so a record of a held
+    /// job that it rewrites while the job stays queued (it rewrites one when
+    /// a subscription is added to the job) loses the member. This release
+    /// then reads an ordinary queued job that no limit holds: the fact that
+    /// it waited is gone with the member.
+    #[tokio::test]
+    async fn a_held_job_rewritten_by_the_released_type_reads_as_not_held() {
+        let store = std::sync::Arc::new(crate::MemoryDetachedJobStore::new());
+        let service = crate::DetachedJobService::new(store.clone());
+        let job_id = service
+            .submit(crate::JobSpec::new(
+                "realm-a",
+                meerkat_core::SessionId::new(),
+                crate::ExecutionIntentId::new(),
+                crate::InteractionLineageId::new(),
+                crate::ToolIdentity::new("shell", "v1").expect("tool"),
+                crate::RunnerIdentity::new("meerkat.shell", "v1").expect("runner"),
+                crate::RestartClass::NonResumable,
+                crate::CanonicalArgumentsHash::new("sha256:args").expect("hash"),
+                crate::JobSubmissionKey::new("held-then-rewritten").expect("key"),
+            ))
+            .await
+            .expect("submit")
+            .job_id;
+        service
+            .hold_for_capacity(&job_id, crate::JobCapacityWait::Session)
+            .await
+            .expect("hold");
+        let held = store.get(&job_id).await.expect("read").expect("job");
+        let document: serde_json::Value =
+            serde_json::from_slice(&super::encode_job(&held).expect("encode")).expect("json");
+        let stored = document["job"]["machine_state"].clone();
+        assert_eq!(stored["capacity_wait"], "session");
+
+        let rewritten = released_v0_9_19::rewrite(stored)
+            .expect("the 0.9.19 release reads and writes the stored state");
+        assert!(
+            rewritten.get("capacity_wait").is_none(),
+            "the released type writes no such member: {rewritten}"
+        );
+        let read_back: super::PersistedMachineState =
+            serde_json::from_value(rewritten).expect("this release reads the rewritten state");
+        let state = super::DetachedJobMachineState::from(read_back);
+        assert_eq!(state.lifecycle_phase, super::DetachedJobPhase::Queued);
+        assert_eq!(
+            state.capacity_wait,
+            super::DetachedJobCapacityWait::NotWaiting,
+            "the rewritten job reads as a queued job that no limit holds"
+        );
     }
 }

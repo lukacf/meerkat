@@ -564,6 +564,126 @@ async fn a_wake_stopped_inside_the_hold_ends_the_members_listeners_with_its_sess
     fixture.finish().await;
 }
 
+/// A Stop asked while a wake's routed binding request is with the runtime
+/// ends the member's listeners with its session, as a Stop inside the
+/// readiness hold does. The wake's plan is being applied there: the member's
+/// session and its comms runtime are built, the wake holds no guard of the
+/// mob's roster, and the actor is inside the wake's turn, so the Stop waits
+/// in the actor's queue. The row releases the request once the queue holds
+/// one more command than before the Stop was asked; the count does not say
+/// whose command that is, and were it another's, the Stop could arrive
+/// after the release and the row would run as the row above does. The
+/// actor finishes the plan, hands the wake's readiness to its worker (held
+/// here by the readiness hold) and takes the Stop, which closes the wake's
+/// attempt; the readiness step's late commit rolls the provision back. The
+/// connection a wired peer made while the request was held is closed with
+/// nothing written, its message is in no transcript, and the member's
+/// socket refuses a connection as it did while the member was Dormant.
+///
+/// RED: as the row above. Let the held listener outlive its session, and the
+/// socket stays bound with nobody accepting. No mutation is known that
+/// turns this row red and leaves the row above green: the two hold one pin
+/// at two interleavings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_asked_inside_a_wakes_binding_request_ends_the_members_listeners_with_its_session() {
+    let (fixture, sockets) = socket_member_fixture("wake-socket-stop-queued").await;
+    let member = fixture.spawn("socket-stop-queued-member").await;
+    let session = fixture.session(&member).await;
+    let mut peer = OutsidePeer::wired_with(&fixture, &member, sockets.path()).await;
+    fixture.release(&member).await;
+    let socket = member_socket(sockets.path());
+    let dormant = refusal(&socket).await;
+
+    let binding = crate::runtime::composition::routed_binding_test_hold::hold(member.as_str());
+    let readiness = crate::runtime::actor::member_wake_turn::hold_wake_readiness_for_test(&member);
+    let wake = {
+        let handle = fixture.handle.clone();
+        let woken = member.clone();
+        tokio::spawn(async move { handle.ensure_member_live(&woken).await })
+    };
+    let mut entered = binding.entered.clone();
+    tokio::time::timeout(WAIT, entered.wait_for(|entered| *entered))
+        .await
+        .expect("the wake reaches its routed binding request")
+        .expect("the binding hold stays installed");
+
+    // The peer's message is handed whole to the member's socket while the
+    // binding request is held.
+    let held = token("socket-stop-queued");
+    let sent = peer.send(&held);
+    peer.envelope_handed().await;
+
+    // The Stop is asked inside the hold: the actor is in the wake's turn,
+    // so the command waits in its queue.
+    let free = fixture.handle.command_tx.capacity();
+    let stop = {
+        let handle = fixture.handle.clone();
+        tokio::spawn(async move { handle.stop().await })
+    };
+    tokio::time::timeout(STEP, async {
+        while fixture.handle.command_tx.capacity() >= free {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the actor's queue holds one more command while the binding request is held");
+    assert!(
+        !stop.is_finished(),
+        "the Stop is not answered while the actor is inside the wake's turn"
+    );
+
+    binding
+        .release
+        .send(true)
+        .expect("release the held binding request");
+    tokio::time::timeout(STEP, async {
+        while !matches!(fixture.handle.status().await, Ok(MobState::Stopped)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the stop lands while the wake's readiness is held");
+    let _ = readiness.send(true);
+    let ended = woken(wake).await;
+    assert!(
+        matches!(
+            ended,
+            Err(MobError::MemberWakeRefused {
+                refusal: crate::MemberWakeRefusal::MobNotRunning,
+                ..
+            })
+        ),
+        "the stop ended the wake: {ended:?}"
+    );
+    tokio::time::timeout(WAIT, stop)
+        .await
+        .expect("the stop answers")
+        .expect("the stop task joins")
+        .expect("the stop succeeds");
+
+    // The connection the peer made in the hold is closed, nothing written.
+    assert!(
+        peer.member_answer().await.is_empty(),
+        "the ended wake's listener wrote nothing back"
+    );
+    let unanswered = answer(sent).await;
+    assert!(
+        unanswered.is_err(),
+        "a message to a member whose wake ended was acknowledged: {unanswered:?}"
+    );
+    assert!(
+        !fixture.transcript(&session).await.contains(&held),
+        "a message to a member whose wake ended is in its transcript"
+    );
+    // No listener is left on the member's socket.
+    assert_eq!(
+        refusal(&socket).await,
+        dormant,
+        "the member's socket answers as it did while the member was Dormant"
+    );
+    fixture.finish().await;
+}
+
 /// An outside peer the member is not wired to gets one answer whenever its
 /// envelope reaches the member's socket: the connection is closed with
 /// nothing written and the sender reads an unacknowledged delivery, the same
@@ -1133,7 +1253,11 @@ fn restored_member_listeners_are_released_by_the_steps_that_restore_their_trust_
 /// the activation releases by a member's identity or ref, which is the form
 /// that cannot reach a successor. It does not show a declined stale
 /// activation leaving a successor's listeners held: no row drives one
-/// activation across a respawn of its own identity.
+/// activation across a respawn of its own identity, and no ordinary
+/// sequence does, because a respawn of a member waits for that member's
+/// activation (the spawn activation rows hold that wait). The other way to
+/// a successor, a retire followed by a spawn, waits at the same checks by
+/// read; no row holds the retire's wait.
 #[test]
 fn a_spawn_releases_only_the_listeners_of_the_session_it_built() {
     use super::super::fail_stop_cause::{function_body, shipped_code};

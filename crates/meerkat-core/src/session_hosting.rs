@@ -828,7 +828,9 @@ where
 /// whoever drops or aborts the calling task can wait for the work. The
 /// closure's answer is handed back as it is and is not counted: where
 /// nobody awaits it any more, an answer that holds something open is
-/// dropped after the count has fallen.
+/// dropped after the count has fallen. The SQLite runtime store and the
+/// SQLite session store answer data from every closure they hand in here:
+/// a connection is a local of the closure that opened it.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_blocking_holding_claim<F, T>(blocking: F) -> tokio::task::JoinHandle<T>
 where

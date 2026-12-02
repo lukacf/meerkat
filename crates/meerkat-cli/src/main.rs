@@ -11634,8 +11634,10 @@ async fn handle_workgraph_command(
                     trusted_principal: None,
                 })
                 .await?;
-            let result = service.goal_view(result.item, result.attention).await?;
-            print_workgraph_goal_result(&result.item, &result.attention, json)
+            // The confirmation is committed: its answer never fails for the
+            // read of the targets made after it.
+            let answer = service.written_item_answer(result.item.clone()).await;
+            print_workgraph_written_goal(result.item, &answer, &result.attention, json)
         }
         WorkGraphCommands::GoalClose {
             binding_id,
@@ -11653,8 +11655,10 @@ async fn handle_workgraph_command(
                     status: status.into(),
                 })
                 .await?;
-            let result = service.goal_view(result.item, result.attention).await?;
-            print_workgraph_goal_result(&result.item, &result.attention, json)
+            // The close request is committed: its answer never fails for the
+            // read of the targets made after it.
+            let answer = service.written_item_answer(result.item.clone()).await;
+            print_workgraph_written_goal(result.item, &answer, &result.attention, json)
         }
         WorkGraphCommands::AttentionList {
             namespace,
@@ -11935,19 +11939,84 @@ fn print_workgraph_goal_result(
         return Ok(());
     }
     print_workgraph_item(item);
-    println!("attention_binding_id: {}", attention.binding_id);
-    println!(
-        "attention_status: {}",
-        work_attention_status_label(&attention.status)
-    );
-    println!(
-        "attention_mode: {}",
-        work_attention_mode_label(attention.mode)
-    );
-    println!(
-        "attention_target: {}",
-        work_attention_target_label(&attention.target)
-    );
+    for line in workgraph_goal_attention_lines(attention) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The lines `rkat workgraph` prints for a goal's attention binding.
+fn workgraph_goal_attention_lines(attention: &meerkat::WorkAttentionBinding) -> Vec<String> {
+    vec![
+        format!("attention_binding_id: {}", attention.binding_id),
+        format!(
+            "attention_status: {}",
+            work_attention_status_label(&attention.status)
+        ),
+        format!(
+            "attention_mode: {}",
+            work_attention_mode_label(attention.mode)
+        ),
+        format!(
+            "attention_target: {}",
+            work_attention_target_label(&attention.target)
+        ),
+    ]
+}
+
+/// What `rkat workgraph` prints for a goal that a write left: `item` is the
+/// goal's item as the write left it and `answer` the service's whole answer
+/// of that write (`WorkGraphService::written_item_answer`), which reads the
+/// item's targets after the write and never fails.
+///
+/// As JSON it is that answer with the attention binding beside the item, so
+/// `targets_not_read` stands there when the targets could not be read. As
+/// text it is the item, the binding, and then one line that says the targets
+/// were not read: the write happened, and the goal is read again for them.
+fn workgraph_written_goal_output(
+    item: meerkat::WorkItem,
+    answer: &serde_json::Value,
+    attention: &meerkat::WorkAttentionBinding,
+    json: bool,
+) -> anyhow::Result<Vec<String>> {
+    let targets_not_read = answer.get("targets_not_read").is_some();
+    if json {
+        let mut answer = answer.clone();
+        if let serde_json::Value::Object(members) = &mut answer {
+            members.insert("attention".to_string(), serde_json::to_value(attention)?);
+        }
+        return Ok(vec![serde_json::to_string_pretty(&answer)?]);
+    }
+    // The answered item carries each target the read found; an answer whose
+    // read failed carries none, and the item is then printed without one.
+    let view = match answer
+        .get("item")
+        .cloned()
+        .map(serde_json::from_value::<meerkat::WorkItemView>)
+    {
+        Some(Ok(view)) if !targets_not_read => view,
+        _ => meerkat::WorkItemView::without_targets(item),
+    };
+    let mut lines = workgraph_item_lines(&view);
+    lines.extend(workgraph_goal_attention_lines(attention));
+    if targets_not_read {
+        lines.push(
+            "targets: not read after the write (the write happened; read the goal again with goal-status)"
+                .to_string(),
+        );
+    }
+    Ok(lines)
+}
+
+fn print_workgraph_written_goal(
+    item: meerkat::WorkItem,
+    answer: &serde_json::Value,
+    attention: &meerkat::WorkAttentionBinding,
+    json: bool,
+) -> anyhow::Result<()> {
+    for line in workgraph_written_goal_output(item, answer, attention, json)? {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -33406,6 +33475,117 @@ default_model = "gemma"
             "printed lines: {lines:?}"
         );
         assert!(lines.contains(&"title: goal without a target".to_string()));
+    }
+
+    /// `rkat workgraph goal-confirm` and `goal-close` print a goal that a
+    /// write left from the service's whole answer of that write. Where the
+    /// targets were read the item prints its target and nothing more. Where
+    /// they could not be read the write is still answered: the item prints
+    /// without a target, the binding prints whole, and one more line says
+    /// the targets were not read; as JSON the answer carries
+    /// `targets_not_read` beside the item and the binding.
+    #[tokio::test]
+    async fn test_workgraph_written_goal_output_says_when_the_targets_were_not_read() {
+        let service = meerkat::WorkGraphService::new(std::sync::Arc::new(
+            meerkat::MemoryWorkGraphStore::new(),
+        ));
+        let finish_by: chrono::DateTime<chrono::Utc> = "2030-01-02T03:04:05Z"
+            .parse()
+            .expect("the target as a typed value");
+        let goal = service
+            .create_goal_with_targets(
+                workgraph_goal_create_request(
+                    "a goal a write left".to_string(),
+                    None,
+                    None,
+                    meerkat::GoalAttentionTarget::Session {
+                        session_id: SessionId::new(),
+                    },
+                    WorkAttentionModeArg::Pursue.into(),
+                    work_completion_policy_from_args(WorkCompletionPolicyArg::SelfAttest),
+                ),
+                workgraph_goal_targets(Some(finish_by)),
+            )
+            .await
+            .expect("create a goal with a target");
+        let item = goal.item.item.clone();
+        let not_read_line = "targets: not read after the write (the write happened; read the goal again with goal-status)";
+
+        // The targets were read: the service's own answer of a write.
+        let read = service.written_item_answer(item.clone()).await;
+        let lines = workgraph_written_goal_output(item.clone(), &read, &goal.attention, false)
+            .expect("the lines of a goal whose targets were read");
+        assert!(
+            lines.contains(&"finish_by: 2030-01-02 03:04:05 UTC".to_string()),
+            "printed lines: {lines:?}"
+        );
+        assert!(
+            lines.contains(&format!(
+                "attention_binding_id: {}",
+                goal.attention.binding_id
+            )),
+            "printed lines: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.starts_with("targets:")),
+            "printed lines: {lines:?}"
+        );
+        let json_lines = workgraph_written_goal_output(item.clone(), &read, &goal.attention, true)
+            .expect("the JSON of a goal whose targets were read");
+        let printed: serde_json::Value =
+            serde_json::from_str(&json_lines.join("\n")).expect("one JSON document");
+        assert_eq!(printed["item"]["finish_by"], "2030-01-02T03:04:05Z");
+        assert_eq!(
+            printed["attention"],
+            serde_json::to_value(&goal.attention).expect("the binding")
+        );
+        assert!(printed.get("targets_not_read").is_none(), "{printed}");
+
+        // The targets could not be read: the answer the service gives then.
+        let unread = serde_json::json!({
+            "item": item,
+            "targets_not_read": { "cause": "read_failed_after_write" },
+        });
+        let lines = workgraph_written_goal_output(item.clone(), &unread, &goal.attention, false)
+            .expect("the lines of a goal whose targets were not read");
+        assert!(
+            !lines.iter().any(|line| line.starts_with("finish_by")),
+            "an unread target is not printed: {lines:?}"
+        );
+        assert!(
+            lines.contains(&"title: a goal a write left".to_string()),
+            "printed lines: {lines:?}"
+        );
+        assert!(
+            lines.contains(&format!(
+                "attention_binding_id: {}",
+                goal.attention.binding_id
+            )),
+            "the binding prints whole: {lines:?}"
+        );
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(not_read_line),
+            "printed lines: {lines:?}"
+        );
+        let json_lines = workgraph_written_goal_output(item, &unread, &goal.attention, true)
+            .expect("the JSON of a goal whose targets were not read");
+        let printed: serde_json::Value =
+            serde_json::from_str(&json_lines.join("\n")).expect("one JSON document");
+        assert_eq!(
+            printed["targets_not_read"],
+            serde_json::json!({ "cause": "read_failed_after_write" })
+        );
+        assert!(printed["item"].get("finish_by").is_none(), "{printed}");
+        assert_eq!(
+            printed["attention"],
+            serde_json::to_value(&goal.attention).expect("the binding")
+        );
+        assert_eq!(
+            printed.as_object().map(serde_json::Map::len),
+            Some(3),
+            "the item, the binding and the one typed member: {printed}"
+        );
     }
 
     /// Pin (post-#850 fixups): CliRuntimeExecutor::apply is the CLI's canonical

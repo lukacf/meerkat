@@ -7404,19 +7404,7 @@ where
     /// commit: its own run's `Ok` return is the commit, so it takes them
     /// here. A run that returns an error takes nothing on either path, so
     /// its ends are told to the next run.
-    ///
-    /// Built and boxed in its own frame, like
-    /// [`Self::execute_turn_effects`]: the take's state lives on the heap, so
-    /// the run's frame reserves a pointer for it, whether or not the run
-    /// carried an end.
-    #[inline(never)]
-    fn take_carried_completions_of_own_completed_run(&mut self) -> BoxedAgentFuture<'_, ()> {
-        Box::pin(self.take_carried_completions_of_own_completed_run_unboxed())
-    }
-
-    /// [`Self::take_carried_completions_of_own_completed_run`], awaited
-    /// through its boxed form.
-    async fn take_carried_completions_of_own_completed_run_unboxed(&mut self) {
+    async fn take_carried_completions_of_own_completed_run(&mut self) {
         if self.runtime_execution_kind_required || self.completion_feed.is_none() {
             return;
         }
@@ -8151,7 +8139,22 @@ where
     }
     /// Boundary steps 0–3b: auth/MCP/background-job synthetic notice
     /// refresh and completion-feed delivery admission.
-    async fn refresh_calling_llm_boundary_notices(
+    ///
+    /// Built and boxed in its own frame, like
+    /// [`Self::execute_turn_effects`]: the refresh's state lives on the
+    /// heap, so the boundary's frame, which stays under the model call and
+    /// the tool phase of every turn, reserves a pointer for it.
+    #[inline(never)]
+    fn refresh_calling_llm_boundary_notices<'a>(
+        &'a mut self,
+        ctx: &'a mut CallingLlmTurnCtx<'_>,
+    ) -> BoxedAgentFuture<'a, Result<CallingLlmBoundaryGate, AgentError>> {
+        Box::pin(self.refresh_calling_llm_boundary_notices_unboxed(ctx))
+    }
+
+    /// [`Self::refresh_calling_llm_boundary_notices`], awaited through its
+    /// boxed form.
+    async fn refresh_calling_llm_boundary_notices_unboxed(
         &mut self,
         ctx: &mut CallingLlmTurnCtx<'_>,
     ) -> Result<CallingLlmBoundaryGate, AgentError> {

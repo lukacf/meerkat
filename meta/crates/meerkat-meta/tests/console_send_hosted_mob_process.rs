@@ -1717,11 +1717,11 @@ fn notice_id_shown_with(log: &Arc<Mutex<Vec<Value>>>, text: &str) -> Option<Stri
 /// told and not acknowledged, through the Console door as the signed-in
 /// sender and through the stdio host, with one answer.
 ///
-/// The row ends at told. The member's acknowledgement is an in-process call
-/// today (`MeerkatMachine::acknowledge_input`): no member tool and no
-/// request of either door makes it, so nothing this side of the process
-/// boundary can acknowledge the notice, and the loopback model can only call
-/// tools the member has.
+/// The row ends at told. The acknowledgement is the member's own: a member
+/// that is offered the comms tool `acknowledge_arrival` makes it with that
+/// tool, by the `Delivery ID` its notice's line shows, and no request of
+/// either door makes it. The loopback model of this file answers the notice
+/// with text and calls no tool for it, so nothing here acknowledges it.
 #[test]
 fn an_urgent_console_send_reads_told_through_the_gateways_two_doors() {
     let state = tempfile::tempdir().expect("state dir");

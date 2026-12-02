@@ -147,10 +147,14 @@ the item in the store write that closes it, and the request answers its
 binding as that write left it; a binding that was ended before the close is
 not written and is answered as the close listed it before its write. No
 binding is read after the write, so a goal close that committed is never
-answered as a failure: not by `rkat workgraph goal-close`, not by Meta's
+answered as a failure for a read made after it: not by
+`rkat workgraph goal-close`, not by Meta's
 `meta/workgraph/goal/request_close`, and not by the WorkGraph tool's close of
 a session's own goal. Of that answer only the item's target is read after the
 write, and where that read fails the answer says so with `targets_not_read`.
+One error still leaves open whether a write was committed, and it is no read:
+the store's own commit call failing, answered as `CommitNotKnown` (tool code
+`commit_not_known`), which this page describes with the ledger's marks below.
 
 #### Rust
 

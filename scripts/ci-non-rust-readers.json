@@ -93,7 +93,8 @@
           "crates/xtask/src/ownership_ledger.rs",
           "crates/xtask/src/rmat_audit.rs",
           "crates/xtask/src/runtime_authority_bypass.rs",
-          "crates/xtask/src/storage_ambient_gate.rs"
+          "crates/xtask/src/storage_ambient_gate.rs",
+          "crates/xtask/src/wrapper_forwarding.rs"
         ]
       },
       {

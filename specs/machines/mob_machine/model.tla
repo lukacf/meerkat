@@ -1541,6 +1541,15 @@ RecoverOperatorInstructionAppliedCompleted_ForEach34_member_instruction_blocked(
 RECURSIVE RecoverOperatorInstructionAppliedCompleted_ForEach34_member_instruction_owed(_, _, _, _, _, _, _)
 RecoverOperatorInstructionAppliedCompleted_ForEach34_member_instruction_owed(acc, remaining, outer_generation, outer_slot, outer_target_kind, outer_target_member, outer_target_profile) == IF remaining = {} THEN acc ELSE LET item == CHOOSE x \in remaining : TRUE IN LET member_id == item IN LET next_acc == IF (IF (((outer_slot \in DOMAIN operator_instruction_revision) = TRUE) /\ operator_instruction_target_applies((IF "value" \in DOMAIN (IF (outer_slot \in DOMAIN operator_instruction_target_kind) THEN Some((IF outer_slot \in DOMAIN operator_instruction_target_kind THEN operator_instruction_target_kind[outer_slot] ELSE "None")) ELSE None) THEN (IF (outer_slot \in DOMAIN operator_instruction_target_kind) THEN Some((IF outer_slot \in DOMAIN operator_instruction_target_kind THEN operator_instruction_target_kind[outer_slot] ELSE "None")) ELSE None)["value"] ELSE None), (IF "value" \in DOMAIN (IF (outer_slot \in DOMAIN operator_instruction_target_profile) THEN Some((IF outer_slot \in DOMAIN operator_instruction_target_profile THEN operator_instruction_target_profile[outer_slot] ELSE "None")) ELSE None) THEN (IF (outer_slot \in DOMAIN operator_instruction_target_profile) THEN Some((IF outer_slot \in DOMAIN operator_instruction_target_profile THEN operator_instruction_target_profile[outer_slot] ELSE "None")) ELSE None)["value"] ELSE None), (IF (outer_slot \in DOMAIN operator_instruction_target_member) THEN Some((IF outer_slot \in DOMAIN operator_instruction_target_member THEN operator_instruction_target_member[outer_slot] ELSE "None")) ELSE None), (IF (member_id \in DOMAIN member_profile_names) THEN Some((IF member_id \in DOMAIN member_profile_names THEN member_profile_names[member_id] ELSE "None")) ELSE None), member_id, (IF (member_id \in DOMAIN member_instruction_lineage) THEN Some((IF member_id \in DOMAIN member_instruction_lineage THEN member_instruction_lineage[member_id] ELSE "None")) ELSE None))) THEN TRUE ELSE operator_instruction_target_applies(outer_target_kind, outer_target_profile, outer_target_member, (IF (member_id \in DOMAIN member_profile_names) THEN Some((IF member_id \in DOMAIN member_profile_names THEN member_profile_names[member_id] ELSE "None")) ELSE None), member_id, (IF (member_id \in DOMAIN member_instruction_lineage) THEN Some((IF member_id \in DOMAIN member_instruction_lineage THEN member_instruction_lineage[member_id] ELSE "None")) ELSE None))) THEN MapSet(acc, member_id, outer_generation) ELSE acc IN RecoverOperatorInstructionAppliedCompleted_ForEach34_member_instruction_owed(next_acc, remaining \ {item}, outer_generation, outer_slot, outer_target_kind, outer_target_member, outer_target_profile)
 
+RECURSIVE ResolveMemberReleaseClosedRunning_ForEach35_member_boot_obligation_owed(_, _, _)
+ResolveMemberReleaseClosedRunning_ForEach35_member_boot_obligation_owed(acc, remaining, outer_agent_identity) == IF remaining = {} THEN acc ELSE LET item == CHOOSE x \in remaining : TRUE IN LET placed_id == item IN LET next_acc == IF mob_machine_wiring_contains_pair(wiring_edges, outer_agent_identity, placed_id) THEN IF ((outer_agent_identity \in DOMAIN member_peer_endpoints) = TRUE) THEN MapSet(acc, outer_agent_identity, "PlacedPeerWired") ELSE MapSet(acc, outer_agent_identity, "EndpointPending") ELSE acc IN ResolveMemberReleaseClosedRunning_ForEach35_member_boot_obligation_owed(next_acc, remaining \ {item}, outer_agent_identity)
+
+RECURSIVE ResolveMemberReleaseClosedStopped_ForEach36_member_boot_obligation_owed(_, _, _)
+ResolveMemberReleaseClosedStopped_ForEach36_member_boot_obligation_owed(acc, remaining, outer_agent_identity) == IF remaining = {} THEN acc ELSE LET item == CHOOSE x \in remaining : TRUE IN LET placed_id == item IN LET next_acc == IF mob_machine_wiring_contains_pair(wiring_edges, outer_agent_identity, placed_id) THEN IF ((outer_agent_identity \in DOMAIN member_peer_endpoints) = TRUE) THEN MapSet(acc, outer_agent_identity, "PlacedPeerWired") ELSE MapSet(acc, outer_agent_identity, "EndpointPending") ELSE acc IN ResolveMemberReleaseClosedStopped_ForEach36_member_boot_obligation_owed(next_acc, remaining \ {item}, outer_agent_identity)
+
+RECURSIVE ResolveMemberReleaseClosedCompleted_ForEach37_member_boot_obligation_owed(_, _, _)
+ResolveMemberReleaseClosedCompleted_ForEach37_member_boot_obligation_owed(acc, remaining, outer_agent_identity) == IF remaining = {} THEN acc ELSE LET item == CHOOSE x \in remaining : TRUE IN LET placed_id == item IN LET next_acc == IF mob_machine_wiring_contains_pair(wiring_edges, outer_agent_identity, placed_id) THEN IF ((outer_agent_identity \in DOMAIN member_peer_endpoints) = TRUE) THEN MapSet(acc, outer_agent_identity, "PlacedPeerWired") ELSE MapSet(acc, outer_agent_identity, "EndpointPending") ELSE acc IN ResolveMemberReleaseClosedCompleted_ForEach37_member_boot_obligation_owed(next_acc, remaining \ {item}, outer_agent_identity)
+
 ClassifyFlowRunTerminalityTerminalRunning(run_id, status) ==
     /\ phase = "Running"
     /\ (IF (status = "Completed") THEN TRUE ELSE (IF (status = "Failed") THEN TRUE ELSE (status = "Canceled")))
@@ -28472,6 +28481,7 @@ BeginMemberReleaseCloseRunning(agent_identity, agent_runtime_id, fence_token) ==
     /\ phase = "Running"
     /\ ((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) = Some(agent_runtime_id))
     /\ ((IF (agent_identity \in DOMAIN identity_runtime_fence_tokens) THEN Some((IF agent_identity \in DOMAIN identity_runtime_fence_tokens THEN identity_runtime_fence_tokens[agent_identity] ELSE "None")) ELSE None) = Some(fence_token))
+    /\ ((agent_identity \in DOMAIN member_placement) = FALSE)
     /\ ((IF (agent_identity \in DOMAIN member_materialization) THEN Some((IF agent_identity \in DOMAIN member_materialization THEN member_materialization[agent_identity] ELSE "None")) ELSE None) = Some("Live"))
     /\ ((agent_identity \in DOMAIN member_release_closing) = FALSE)
     /\ phase' = "Running"
@@ -28484,6 +28494,7 @@ BeginMemberReleaseCloseStopped(agent_identity, agent_runtime_id, fence_token) ==
     /\ phase = "Stopped"
     /\ ((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) = Some(agent_runtime_id))
     /\ ((IF (agent_identity \in DOMAIN identity_runtime_fence_tokens) THEN Some((IF agent_identity \in DOMAIN identity_runtime_fence_tokens THEN identity_runtime_fence_tokens[agent_identity] ELSE "None")) ELSE None) = Some(fence_token))
+    /\ ((agent_identity \in DOMAIN member_placement) = FALSE)
     /\ ((IF (agent_identity \in DOMAIN member_materialization) THEN Some((IF agent_identity \in DOMAIN member_materialization THEN member_materialization[agent_identity] ELSE "None")) ELSE None) = Some("Live"))
     /\ ((agent_identity \in DOMAIN member_release_closing) = FALSE)
     /\ phase' = "Stopped"
@@ -28496,6 +28507,7 @@ BeginMemberReleaseCloseCompleted(agent_identity, agent_runtime_id, fence_token) 
     /\ phase = "Completed"
     /\ ((IF (agent_identity \in DOMAIN identity_to_runtime) THEN Some((IF agent_identity \in DOMAIN identity_to_runtime THEN identity_to_runtime[agent_identity] ELSE "None")) ELSE None) = Some(agent_runtime_id))
     /\ ((IF (agent_identity \in DOMAIN identity_runtime_fence_tokens) THEN Some((IF agent_identity \in DOMAIN identity_runtime_fence_tokens THEN identity_runtime_fence_tokens[agent_identity] ELSE "None")) ELSE None) = Some(fence_token))
+    /\ ((agent_identity \in DOMAIN member_placement) = FALSE)
     /\ ((IF (agent_identity \in DOMAIN member_materialization) THEN Some((IF agent_identity \in DOMAIN member_materialization THEN member_materialization[agent_identity] ELSE "None")) ELSE None) = Some("Live"))
     /\ ((agent_identity \in DOMAIN member_release_closing) = FALSE)
     /\ phase' = "Completed"
@@ -28514,7 +28526,7 @@ ResolveMemberReleaseClosedRunning(agent_identity, agent_runtime_id) ==
     /\ member_startup_ready' = (member_startup_ready \ {agent_runtime_id})
     /\ member_materialization' = MapSet(member_materialization, agent_identity, "Dormant")
     /\ member_materialization_epoch' = MapRemove(member_materialization_epoch, agent_identity)
-    /\ member_boot_obligation_owed' = IF ((boot_plan_sealed = TRUE) /\ ((agent_identity \in DOMAIN member_peer_endpoints) = FALSE)) THEN MapSet(member_boot_obligation_owed, agent_identity, "EndpointPending") ELSE member_boot_obligation_owed
+    /\ member_boot_obligation_owed' = ResolveMemberReleaseClosedRunning_ForEach35_member_boot_obligation_owed(IF ((boot_plan_sealed = TRUE) /\ ((agent_identity \in DOMAIN member_peer_endpoints) = FALSE)) THEN MapSet(member_boot_obligation_owed, agent_identity, "EndpointPending") ELSE member_boot_obligation_owed, DOMAIN member_placement, agent_identity)
     /\ member_release_closing' = MapRemove(member_release_closing, agent_identity)
     /\ UnchangedFrame_42b7b6127bf0138c
 
@@ -28529,7 +28541,7 @@ ResolveMemberReleaseClosedStopped(agent_identity, agent_runtime_id) ==
     /\ member_startup_ready' = (member_startup_ready \ {agent_runtime_id})
     /\ member_materialization' = MapSet(member_materialization, agent_identity, "Dormant")
     /\ member_materialization_epoch' = MapRemove(member_materialization_epoch, agent_identity)
-    /\ member_boot_obligation_owed' = IF ((boot_plan_sealed = TRUE) /\ ((agent_identity \in DOMAIN member_peer_endpoints) = FALSE)) THEN MapSet(member_boot_obligation_owed, agent_identity, "EndpointPending") ELSE member_boot_obligation_owed
+    /\ member_boot_obligation_owed' = ResolveMemberReleaseClosedStopped_ForEach36_member_boot_obligation_owed(IF ((boot_plan_sealed = TRUE) /\ ((agent_identity \in DOMAIN member_peer_endpoints) = FALSE)) THEN MapSet(member_boot_obligation_owed, agent_identity, "EndpointPending") ELSE member_boot_obligation_owed, DOMAIN member_placement, agent_identity)
     /\ member_release_closing' = MapRemove(member_release_closing, agent_identity)
     /\ UnchangedFrame_42b7b6127bf0138c
 
@@ -28544,7 +28556,7 @@ ResolveMemberReleaseClosedCompleted(agent_identity, agent_runtime_id) ==
     /\ member_startup_ready' = (member_startup_ready \ {agent_runtime_id})
     /\ member_materialization' = MapSet(member_materialization, agent_identity, "Dormant")
     /\ member_materialization_epoch' = MapRemove(member_materialization_epoch, agent_identity)
-    /\ member_boot_obligation_owed' = IF ((boot_plan_sealed = TRUE) /\ ((agent_identity \in DOMAIN member_peer_endpoints) = FALSE)) THEN MapSet(member_boot_obligation_owed, agent_identity, "EndpointPending") ELSE member_boot_obligation_owed
+    /\ member_boot_obligation_owed' = ResolveMemberReleaseClosedCompleted_ForEach37_member_boot_obligation_owed(IF ((boot_plan_sealed = TRUE) /\ ((agent_identity \in DOMAIN member_peer_endpoints) = FALSE)) THEN MapSet(member_boot_obligation_owed, agent_identity, "EndpointPending") ELSE member_boot_obligation_owed, DOMAIN member_placement, agent_identity)
     /\ member_release_closing' = MapRemove(member_release_closing, agent_identity)
     /\ UnchangedFrame_42b7b6127bf0138c
 

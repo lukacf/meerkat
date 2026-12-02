@@ -309,8 +309,9 @@ them.
   `LedgerCreatedClosedOverEarlierRows`, `ContinuityNotCarried`). A store
   answers it to the start of a host that opted in to starting attention
   turns and goes on with them closed: a state of its attention weighing
-  ledger, not a failure of the start. An exhaustive `match` on the answer
-  has an arm for it.
+  ledger, not a failure of the start. Both enums are non-exhaustive: a
+  `match` on the answer outside the crate has an arm for it and keeps a
+  fallback arm.
 - `meerkat-workgraph`: `WorkGraphStore` has five methods that take what an
   item write carries for the attention weighing ledger,
   `update_item_cas_written_by`, `update_item_with_targets_cas_written_by`,

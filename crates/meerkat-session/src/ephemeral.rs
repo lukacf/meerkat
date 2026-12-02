@@ -5748,6 +5748,29 @@ impl<B: SessionAgentBuilder + 'static> EphemeralSessionService<B> {
             .unwrap_or(false)
     }
 
+    /// The run a live actor of `id` is running right now: the run id its
+    /// turn handle has published. `None` when no live actor of the session
+    /// is held here, when it is between runs, and when a newly admitted
+    /// turn has not published its run yet.
+    ///
+    /// Read from the registry's handle only: no command is sent to the
+    /// session's task, so the read never waits behind a running model call.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    pub(crate) async fn live_active_run_id(&self, id: &SessionId) -> Option<meerkat_core::RunId> {
+        self.sessions
+            .with_handle(id, |handle| {
+                if handle.command_tx.is_closed() || !handle.actor_witness.is_live() {
+                    return None;
+                }
+                handle
+                    .turn_state_handle
+                    .as_ref()
+                    .and_then(|turn| turn.snapshot().active_run_id)
+            })
+            .await
+            .flatten()
+    }
+
     /// Read the native Agent's complete display projection only while its
     /// exact actor and run remain current. Registry custody and the published
     /// turn handle provide the fence; no command waits behind the running LLM.
@@ -9820,6 +9843,16 @@ impl<B: SessionAgentBuilder + 'static> SessionService for EphemeralSessionServic
                 "tool application execution task failed: {error}"
             )))
         })?
+    }
+
+    async fn read_no_action_record(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<meerkat_core::NoActionRecord>, SessionError> {
+        // The session's own record, read from the session its actor holds:
+        // the session's task answers, so this read waits for a running turn
+        // to end, as the service's other reads of the session body do.
+        Ok(self.export_session(id).await?.no_action_record())
     }
 
     async fn read_tool_application_observations(

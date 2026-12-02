@@ -424,7 +424,13 @@ either is refused (the model gets the refusal as that call's result and the
 turn continues), and the notice that a compaction is near is still given; it
 says that a refused call records nothing. A
 refused handover call records nothing: such a session's compactions carry the
-summary, and with it only a handover the session already recorded.
+summary, and with it only a handover the session already recorded. Which owner
+refuses a handover call depends on the grants: under the per-target grants
+that stock issuance records, the grant owner denies it (`operation_refused`,
+kind `denied`), since no grant is selected for the session's memory scope;
+where the grant owner does not refuse first (work under an older single worker
+grant), the stock policy, which maps no such operation, refuses it
+(`operation_authorization_unavailable`).
 
 Read-only tool access (a member of a read-only profile) stands the same way.
 `memory_handover` declares no read-only class, so it stays visible and the

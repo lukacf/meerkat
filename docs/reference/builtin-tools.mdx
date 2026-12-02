@@ -29,6 +29,7 @@ may apply explicit presets of their own.
 | `memory_search` | Memory | N/A | `memory-store-session` | Search semantic memory |
 | `memory_handover` | Memory | N/A | `session-compaction` | Write the agent's own handover across a compaction |
 | `datetime` | Utility | Yes | -- | Get current date/time |
+| `no_action` | Utility | Yes | -- | End the turn with a typed declaration that the agent takes no action |
 | `apply_patch` | Utility | Yes | -- | Apply structured file patches inside the project root |
 | `view_image` | Utility | Yes | `image_tool_results` | Read an image file and return base64 content |
 | `generate_image` | Image generation | Runtime-backed | image runtime dependencies; inherited in normal composite or explicitly enabled in minimal composition | Generate or edit assistant images and commit blob-backed image blocks |
@@ -99,7 +100,7 @@ may apply explicit presets of their own.
 
 | Flag | Builder Method | Default | Controls |
 |------|---------------|---------|----------|
-| `enable_builtins` | `.builtins(bool)` | `false` | Task tools, utility tools (`datetime`, `apply_patch`, `view_image`), and blob file tools when a blob store is wired |
+| `enable_builtins` | `.builtins(bool)` | `false` | Task tools, utility tools (`datetime`, `no_action`, `apply_patch`, `view_image`), and blob file tools when a blob store is wired |
 | `enable_shell` | `.shell(bool)` | `false` | The shell family: `shell`, `shell_jobs`, `shell_job_status`, `shell_job_cancel` and, where the session has durable job and blob stores, `monitor_start` |
 | `enable_memory` | `.memory(bool)` | `false` | `memory_search` (requires `memory-store-session` feature) |
 | `enable_schedule` | `.schedule(bool)` | `false` | Scheduler tools (`meerkat_schedule_*`) |
@@ -168,7 +169,7 @@ undeclared tools, not an assertion that the call is harmless.
 <Accordion title="Capability registrations">
 Capabilities are registered via the `inventory` crate in `crates/meerkat-tools/src/lib.rs`:
 
-- **Builtins** (`CapabilityId::Builtins`): `task_list`, `task_create`, `task_get`, `task_update`, `datetime`, `apply_patch`, `view_image`, and runtime-backed `blob_save_file`/`blob_load_file`/`blob_inspect` when a blob store is available. Controlled by `config.tools.builtins_enabled`.
+- **Builtins** (`CapabilityId::Builtins`): `task_list`, `task_create`, `task_get`, `task_update`, `datetime`, `no_action`, `apply_patch`, `view_image`, and runtime-backed `blob_save_file`/`blob_load_file`/`blob_inspect` when a blob store is available. Controlled by `config.tools.builtins_enabled`.
 - **Shell** (`CapabilityId::Shell`): `shell`, `shell_jobs`, `shell_job_status`, `shell_job_cancel` and `monitor_start`. Controlled by `config.tools.shell_enabled` and per-tool policy.
 - **Image generation**: runtime-owned `generate_image`, controlled by `override_image_generation` after runtime capability resolution.
 - **Web search**: provider-native search when the active model owns it, otherwise the Meerkat-owned `web_search` fallback; controlled by `override_web_search`.
@@ -867,8 +868,14 @@ tool arguments. Without manage scope over the mob, the forker can still:
 
 - read any of its descendants with `mob_check_member`, which answers at once
   even while the member's turn runs (`progress.run_state` is `run_open`, the
-  output preview and token count are from its last completed turn, and a
-  `note` says so). Status reads of different members never hold each other
+  output preview and token count are as of its last completed turn, and a
+  `note` says so). The preview is the most recent assistant text in the
+  member's session, not a report of how its last turn ended: a turn that
+  declared no action without text writes none, so an earlier answer stays
+  there, and how a run ended is read from the session
+  (`session/no_action_record`, which answers a record with its run's id),
+  not from this status. Status reads of
+  different members never hold each other
   up, and concurrent reads of one member share one read; a session read that
   outlives its 1 s deadline keeps running (and keeps its share of the mob's
   read capacity) until it finishes, for at most 30 s, and later reads of that
@@ -1882,6 +1889,145 @@ Get the current date and time. Returns ISO 8601 formatted datetime and Unix time
 ```
 
 **Source:** `crates/meerkat-tools/src/builtin/utility/datetime.rs`
+</Accordion>
+
+<Accordion title="no_action">
+End the turn without acting. An agent that was woken (by a peer's message, a
+schedule, a work item) and found that the right thing is to do nothing calls
+this tool instead of answering in prose. The call ends the turn at once: the
+model is not asked again, the run completes, and the session keeps one typed
+record of what the agent declared.
+
+**Default enabled:** Yes
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `reason` | string | Yes | One of `nothing_to_do`, `already_done`, `not_addressed_to_me`, `waiting_on_another`, `superseded` |
+
+The tool accepts these five words. Any other word, a missing `reason`, or an
+additional parameter is refused as invalid arguments: nothing is declared,
+and the turn goes on.
+
+```json
+{
+  "declared": "no_action",
+  "reason": "already_done",
+  "turn": "ends"
+}
+```
+
+What a caller reads afterwards:
+
+- The run completes: its terminal outcome is a completion, not a failure and
+  not a new kind of terminal. Its result, its `run_completed` event and, for
+  a turn a tracked request or step started, its `interaction_complete` event
+  are those of any completed run and carry nothing of the declaration. A
+  flow step, a watcher and a journal row read a completed turn.
+- The session keeps one record of a run that ended this way: the run's id
+  and the declared `reason`. Ask for it: `session/no_action_record` over
+  JSON-RPC, `GET /sessions/{id}/no_action_record` over REST,
+  `Session::no_action_record()` and `SessionService::read_no_action_record`
+  in Rust. The answer is the record, or nothing (`record: null`) when
+  nothing is on record. The record is the record of ONE run, always carries
+  that run's id, and is answered while that run is the last thing the
+  session holds. Anything stored after it ends the answer, a later prompt
+  alone and a later run's first committed round included, and so does a
+  later run that the answering service itself hosts, from its start.
+  A caller that asks about a run gives its id (`run_id` in the request,
+  `?run_id=` over REST, `no_action_record_for_run` in Rust) and is answered
+  the record only if it is that run's, or compares the record's `run_id`
+  itself.
+- Limit: a session service that keeps sessions in a store reads the stored
+  session. It knows a later run once that run has stored something, or once
+  the service itself hosts it. A later run that has stored nothing and that
+  the answering service does not host (its process ended, it failed in a way
+  that discards its session before its first commit, or another process
+  hosts it and it has not committed yet) is not known to the read: it still
+  answers the earlier run's record, under the earlier run's id, and a caller
+  that asks with the later run's id is answered nothing. On that service, a
+  later run of a runtime-backed session (a mob member's turn is one) that
+  fails terminally before its first commit does store its session, with the
+  record removed. The in-memory session service answers the read from the
+  session's own task, so the read waits for a running turn to end.
+- The run's text is what the declaring reply itself said beside the call,
+  and is empty when it said nothing.
+
+The reason is a vocabulary that may grow in a later release. Write a reader
+of the record so that it keeps a word it does not know: the run completed,
+whatever the word. The Rust type carries such a word as
+`NoActionReason::Unrecognized` and writes it back unchanged.
+
+The reason is what the agent declared, not a finding that nothing happened.
+A turn may read, or even write, before it declares; the declaration still
+stands, and the run's `tool_calls` count says what else ran. Nothing is read
+from the agent's prose: a reply that only says "nothing to do" is an ordinary
+completion with nothing on record, and a reply with no text and no call
+still fails the turn.
+
+**Where a declaration is refused.** Where the call cannot end the turn, the
+declaration is not recorded and the call is answered with an error result
+that says so, never with "the turn ends":
+
+```json
+{
+  "declared": "no_action",
+  "recorded": false,
+  "refusal": "turn_suspended",
+  "message": "not recorded: another call of this reply suspended the turn for an external result, so the turn is suspended, not ended; declare again when it resumes, if it still holds"
+}
+```
+
+| `refusal` | When | What happens next |
+|-----------|------|-------------------|
+| `turn_suspended` | Another call of the same reply suspends the turn for an external callback | The turn is suspended, not ended. The agent can declare again when it resumes |
+| `output_form_required` | The turn owes an answer in a required form: the run has an output schema, or the turn is a flow step whose output is JSON | The turn goes on, and it ends with its answer in that form |
+| `no_turn_round` | The call was made outside a round of a turn: a call the host dispatches itself, an application's call, a call that runs later on a human's approval | Nothing ends; the caller gets the refusal as the call's result |
+| `not_supported` | A Rust host runs the agent on a turn-state authority of its own that records no declaration | The turn goes on; the agent answers in prose |
+
+**Flow steps.** A step whose output is kept as text may end with a
+declaration: the step completes, with the declaring reply's text as its
+output (empty when it said nothing). A step whose output is JSON (its own
+format, or a schema to validate against) owes the flow an answer in that
+form: the engine says so to the member's turn, a declaration there is
+refused with `output_form_required`, and the turn goes on to give the
+answer. Two kinds of member do not receive that word from the engine: a
+member placed on another host, and a member that runs in autonomous host
+mode. Their turn can still end by declaring, and the step then judges the
+declaring reply's text as it judges any output: text that is not JSON fails
+the step, or retries it, as its definition says. The flow's ledger does not
+carry a declaration.
+
+**Stored state and earlier releases.** The record is one member of the
+session document's metadata, written with the run's final save, so it
+becomes durable with the run's terminal. That save is best effort, like any
+run's closing save: where it lands nothing, the store holds the round's
+commit with the declaration in its run cursor, and the record is written
+when the run is resumed. The record carries a SHA-256 over its session, its
+run, its reason word and the transcript's length at the run's end, checked
+at every read. What that check shows is that a stored record is consistent
+with the document it sits in: a copied or edited record, and a record with
+anything stored after it, is not answered, and a fork does not carry it. It
+does not show who wrote the record: the hash is unkeyed, so whoever can
+write the stored document can write a consistent record. Through this
+release's API only the declared end of a run writes the member (a raw
+metadata write, backfill or removal of its key is refused); a document
+authored outside that API that is consistent is answered. An earlier release
+reads the document, writes the metadata back as it read it, and does not
+remove the member when it runs a later run; whatever that run stores
+follows the record's place, so the read then answers that nothing is on
+record, never the earlier run's reason.
+
+**Restart.** In a durable session the run cursor carries the declaration
+with the commit after the declaring round's tools. A run resumed after that
+commit ends as declared, at its boundary, without asking the model again and
+without running a tool. A run resumed between the round's two commits runs
+the round's calls again, as any resumed round does, so the declaration is
+made again, once. A release without the cursor's member reads such a cursor,
+ignores the member and asks the model again.
+
+**Source:** `crates/meerkat-tools/src/builtin/utility/no_action.rs`
 </Accordion>
 
 <Accordion title="apply_patch">

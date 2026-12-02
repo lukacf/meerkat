@@ -968,6 +968,158 @@ async fn a_stock_prompt_loads_reads_and_has_its_write_refused() {
 /// owner denied it before the tool ran, which the payload says.
 const DELETE_REFUSAL: &str = r#"{"data":{"kind":"denied","tool_invoked":false},"error":"operation_refused","message":"operation unavailable under current authorization"}"#;
 
+/// What the scripted agent says after its handover call came back refused.
+#[cfg(feature = "session-compaction")]
+const WENT_ON: &str = "the handover was refused; going on";
+
+/// The receipts of the handover tool that `results` hold: the structured
+/// answer of an accepted call, read as a compaction reads it.
+#[cfg(feature = "session-compaction")]
+fn handover_receipts_of(results: &[ToolResult]) -> Vec<std::collections::BTreeMap<String, Value>> {
+    results
+        .iter()
+        .flat_map(|result| result.content.iter())
+        .filter_map(|block| block.structured_data())
+        .filter_map(meerkat_core::CompactionHandoverReceipt::recorded_members)
+        .collect()
+}
+
+/// The receipts of the handover tool that the tool results in `messages`
+/// hold. A handover is recorded nowhere else until a compaction folds it:
+/// the accepted call's receipt in the transcript is the record.
+#[cfg(feature = "session-compaction")]
+fn handover_receipts(messages: &[Message]) -> Vec<std::collections::BTreeMap<String, Value>> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResults { results, .. } => Some(handover_receipts_of(results)),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// A governed call of the handover tool in the stock realm: the tool is
+/// offered ([`standing_offer`]) and its call is denied before the tool runs.
+/// The grant owner denies it: a memory operation uses only a grant selected
+/// for exactly the scope it reaches, and the grants this realm's operator
+/// issued (the catalog, the records read, the controller) select none.
+/// Behind the grant owner the stock policy maps no operation for that write
+/// either. The model gets the refusal as that call's result and the run goes
+/// on to its final answer. Nothing is recorded: neither the context the
+/// model is sent next nor the stored session, which holds the refused call's
+/// result, holds a receipt of the tool.
+#[cfg(feature = "session-compaction")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stock_prompt_has_its_handover_call_refused_and_records_nothing() {
+    let _turn = CONTROLLER_CREDENTIAL.lock().await;
+    let root = tempfile::tempdir().expect("state root");
+    let log = root.path().join("records.log");
+    let paths = provision(root.path(), &log, "controller-operator-handover").await;
+    let handover = json!({"next_actions": ["look at record-7"]});
+    let model = ScriptedModel::new(
+        "controller-operator-handover",
+        vec![
+            Step::Call {
+                id: "handover",
+                name: meerkat_core::COMPACTION_HANDOVER_TOOL_NAME,
+                args: handover.clone(),
+            },
+            Step::Finish(WENT_ON),
+        ],
+    );
+    let realm = open_as(root.path(), DEFAULT_STOCK_AGENT, model.clone()).await;
+    let session = realm.session(installed(&paths).await).await;
+    wait_listed(&log).await;
+
+    let (input_id, text) = realm
+        .prompt(&session, "Write your handover")
+        .await
+        .expect("the operator's prompt is bound");
+    assert_eq!(text, WENT_ON, "the run goes on after the refusal");
+
+    assert_eq!(
+        model.offered(),
+        vec![standing_offer(), standing_offer()],
+        "the handover tool is offered before and after its refused call"
+    );
+    let refusal = model.feedback(1, "handover");
+    assert!(refusal.is_error, "{}", refusal.text_content());
+    assert_eq!(refusal.text_content(), HANDOVER_REFUSAL);
+
+    let audit = realm.audit(&session, &input_id).await;
+    let observed = tool_audit(&audit, "handover");
+    assert!(
+        matches!(
+            observed.first(),
+            Some(AuditObservation::Refused {
+                reason: OperationRefusalKind::Denied,
+                ..
+            })
+        ),
+        "the grant owner denies the call: {observed:?}"
+    );
+    assert!(
+        !observed
+            .iter()
+            .any(|observation| matches!(observation, AuditObservation::Entry { .. })),
+        "the refused call never reaches the tool's entry"
+    );
+
+    // The control of the two reads below: the answer of an accepted call,
+    // built as the tool builds it, is read as one receipt.
+    let accepted = meerkat_core::CompactionHandoverReceipt::new(
+        serde_json::from_value(handover).expect("the call's arguments are a handover edit"),
+    );
+    let answer = ToolResult::with_blocks(
+        "accepted".to_string(),
+        vec![
+            meerkat_core::types::ContentBlock::structured(&accepted).expect("the receipt encodes"),
+        ],
+        false,
+    );
+    assert_eq!(
+        handover_receipts_of(&[answer]).len(),
+        1,
+        "the answer of an accepted call is read as a receipt"
+    );
+
+    let sent = model.requests();
+    assert_eq!(
+        handover_receipts(sent.last().expect("the request after the call")),
+        Vec::new(),
+        "the context after the refused call holds no receipt"
+    );
+    let stored = realm
+        .service
+        .load_authoritative_session(&session.session_id)
+        .await
+        .expect("load the authoritative session")
+        .expect("the session exists");
+    assert!(
+        stored.messages().iter().any(|message| matches!(
+            message,
+            Message::ToolResults { results, .. }
+                if results
+                    .iter()
+                    .any(|result| result.tool_use_id == "handover" && result.is_error)
+        )),
+        "the stored session holds the refused call's result"
+    );
+    assert_eq!(
+        handover_receipts(stored.messages()),
+        Vec::new(),
+        "the stored session holds no receipt"
+    );
+    realm.close(vec![session]).await;
+}
+
+/// The exact typed feedback the model receives for the refused handover
+/// call: the same refusal a denied operation gets, which says that the tool
+/// was not invoked.
+#[cfg(feature = "session-compaction")]
+const HANDOVER_REFUSAL: &str = r#"{"data":{"kind":"denied","tool_invoked":false},"error":"operation_refused","message":"operation unavailable under current authorization"}"#;
+
 // ---------------------------------------------------------------------------
 // The realm owner's review rules on a composition that installs no review
 // ---------------------------------------------------------------------------

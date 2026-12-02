@@ -507,6 +507,45 @@ impl TurnStateHandle for RuntimeTurnStateHandle {
         self.dsl.with_state_lock(project_turn_scalars)
     }
 
+    fn records_no_action(&self) -> bool {
+        true
+    }
+
+    fn declare_no_action(
+        &self,
+        run_id: RunId,
+        reason: meerkat_core::KnownNoActionReason,
+    ) -> Result<(), DslTransitionError> {
+        // intra-machine: no route; dispatcher not applicable (handle targets the meerkat DSL directly, not a CompositionDispatcher seam)
+        self.dsl.apply_input(
+            mm_dsl::MeerkatMachineInput::DeclareNoAction {
+                run_id: mm_dsl::RunId::from_domain(&run_id),
+                reason: dsl_no_action_reason(reason),
+            },
+            "TurnStateHandle::declare_no_action",
+        )
+    }
+
+    fn resume_declared_no_action(
+        &self,
+        run_id: RunId,
+        reason: meerkat_core::KnownNoActionReason,
+    ) -> Result<(), DslTransitionError> {
+        // intra-machine: no route; dispatcher not applicable (handle targets the meerkat DSL directly, not a CompositionDispatcher seam)
+        self.dsl.apply_input(
+            mm_dsl::MeerkatMachineInput::ResumeDeclaredNoAction {
+                run_id: mm_dsl::RunId::from_domain(&run_id),
+                reason: dsl_no_action_reason(reason),
+            },
+            "TurnStateHandle::resume_declared_no_action",
+        )
+    }
+
+    fn no_action_reason(&self) -> Option<meerkat_core::KnownNoActionReason> {
+        self.dsl
+            .with_state_lock(|state| state.turn_no_action_reason.map(core_no_action_reason))
+    }
+
     fn start_conversation_run(
         &self,
         run_id: RunId,
@@ -795,6 +834,38 @@ fn project_turn_scalars(state: &mm_dsl::MeerkatMachineState) -> TurnStateScalars
         terminal_outcome: state.terminal_outcome.map(TurnTerminalOutcome::from),
         terminal_cause_kind: state.terminal_cause_kind.map(Into::into),
         extraction_attempts: state.extraction_attempts,
+    }
+}
+
+/// The DSL's mirror of a declared no-action reason.
+const fn dsl_no_action_reason(reason: meerkat_core::KnownNoActionReason) -> mm_dsl::NoActionReason {
+    match reason {
+        meerkat_core::KnownNoActionReason::NothingToDo => mm_dsl::NoActionReason::NothingToDo,
+        meerkat_core::KnownNoActionReason::AlreadyDone => mm_dsl::NoActionReason::AlreadyDone,
+        meerkat_core::KnownNoActionReason::NotAddressedToMe => {
+            mm_dsl::NoActionReason::NotAddressedToMe
+        }
+        meerkat_core::KnownNoActionReason::WaitingOnAnother => {
+            mm_dsl::NoActionReason::WaitingOnAnother
+        }
+        meerkat_core::KnownNoActionReason::Superseded => mm_dsl::NoActionReason::Superseded,
+    }
+}
+
+/// The public reason a recorded DSL reason stands for.
+const fn core_no_action_reason(
+    reason: mm_dsl::NoActionReason,
+) -> meerkat_core::KnownNoActionReason {
+    match reason {
+        mm_dsl::NoActionReason::NothingToDo => meerkat_core::KnownNoActionReason::NothingToDo,
+        mm_dsl::NoActionReason::AlreadyDone => meerkat_core::KnownNoActionReason::AlreadyDone,
+        mm_dsl::NoActionReason::NotAddressedToMe => {
+            meerkat_core::KnownNoActionReason::NotAddressedToMe
+        }
+        mm_dsl::NoActionReason::WaitingOnAnother => {
+            meerkat_core::KnownNoActionReason::WaitingOnAnother
+        }
+        mm_dsl::NoActionReason::Superseded => meerkat_core::KnownNoActionReason::Superseded,
     }
 }
 
@@ -1981,6 +2052,8 @@ mod tests {
         TimeBudgetExceeded(u128),
         TurnLimit(u128),
         ForceCancelNoRun,
+        DeclareNoAction(u128),
+        ResumeDeclaredNoAction(u128),
     }
 
     fn oracle_run(n: u128) -> RunId {
@@ -2052,14 +2125,23 @@ mod tests {
             OracleStep::TimeBudgetExceeded(n) => handle.time_budget_exceeded(oracle_run(n)),
             OracleStep::TurnLimit(n) => handle.turn_limit_reached(oracle_run(n), 4, 4),
             OracleStep::ForceCancelNoRun => handle.force_cancel_no_run(),
+            OracleStep::DeclareNoAction(n) => handle.declare_no_action(
+                oracle_run(n),
+                meerkat_core::KnownNoActionReason::WaitingOnAnother,
+            ),
+            OracleStep::ResumeDeclaredNoAction(n) => handle.resume_declared_no_action(
+                oracle_run(n),
+                meerkat_core::KnownNoActionReason::Superseded,
+            ),
         }
     }
 
     /// Generated input scripts that between them reach every turn phase:
     /// tool rounds with barrier ops, immediate appends, extraction with a
     /// rejected attempt, retries, fatal and budget terminals, cancellation
-    /// now and after a boundary.
-    fn oracle_scripts() -> [Vec<OracleStep>; 5] {
+    /// now and after a boundary, and a tool round whose batch declared no
+    /// action: the machine refuses to continue it and completes it.
+    fn oracle_scripts() -> [Vec<OracleStep>; 6] {
         use OracleStep::*;
         [
             vec![
@@ -2126,6 +2208,28 @@ mod tests {
                 CancellationObserved(10),
             ],
             vec![ForceCancelNoRun, Start(11), PrimitiveApplied(11)],
+            vec![
+                Start(14),
+                PrimitiveApplied(14),
+                ToolCalls(14, 1),
+                DeclareNoAction(14),
+                RegisterOps(14),
+                BarrierSatisfied(14),
+                ToolsResolved(14),
+                // Refused: a declared no-action does not continue.
+                BoundaryContinue(14),
+                BoundaryComplete(14),
+                // The next run starts without the earlier declaration.
+                Start(15),
+                PrimitiveApplied(15),
+                // A resumed run that had declared: recorded again at the
+                // model boundary, refused to continue, completed.
+                ResumeDeclaredNoAction(15),
+                BoundaryContinue(15),
+                BoundaryComplete(15),
+                // Refused outside the model boundary of a running turn.
+                ResumeDeclaredNoAction(15),
+            ],
         ]
     }
 
@@ -2280,9 +2384,11 @@ mod tests {
         assert!(classify_turn_terminal(unrecoverable));
     }
 
-    /// The typed turn input of one oracle step.
-    fn oracle_input(step: OracleStep) -> TurnExecutionInput {
-        match step {
+    /// The typed turn input of one oracle step. `None` for a step the handle
+    /// takes through a method of its own and no typed turn input names: a
+    /// declaration of no action.
+    fn oracle_input(step: OracleStep) -> Option<TurnExecutionInput> {
+        Some(match step {
             OracleStep::Start(n) => TurnExecutionInput::StartConversationRun {
                 run_id: oracle_run(n),
                 primitive_kind: TurnPrimitiveKind::ConversationTurn,
@@ -2373,7 +2479,260 @@ mod tests {
                 max_turns: 4,
             },
             OracleStep::ForceCancelNoRun => TurnExecutionInput::ForceCancelNoRun,
+            OracleStep::DeclareNoAction(_) | OracleStep::ResumeDeclaredNoAction(_) => return None,
+        })
+    }
+
+    /// The machine's own rule on a declared reason, through the runtime's
+    /// handle. A resumed run that had declared is taken from its model
+    /// boundary to its turn boundary with the reason recorded, cannot
+    /// continue, and completes with the reason beside the terminal. A
+    /// reason recorded in a tool round is dropped by a recoverable failure
+    /// and by a cancel, so no model request is made with a reason recorded,
+    /// and the edge from a resolved round straight back to the model is
+    /// closed while a reason stands.
+    #[test]
+    fn a_recorded_no_action_reason_stands_only_at_a_round_end() {
+        use OracleStep::*;
+        let reason = |handle: &RuntimeTurnStateHandle| handle.no_action_reason();
+
+        // A resumed run that had declared.
+        let handle = RuntimeTurnStateHandle::ephemeral();
+        for step in [Start(21), PrimitiveApplied(21)] {
+            apply_oracle_step(&handle, step).expect("the run starts");
         }
+        assert_eq!(handle.turn_phase(), TurnPhase::CallingLlm);
+        apply_oracle_step(&handle, ResumeDeclaredNoAction(21)).expect("recorded again");
+        assert_eq!(handle.turn_phase(), TurnPhase::DrainingBoundary);
+        assert_eq!(
+            reason(&handle),
+            Some(meerkat_core::KnownNoActionReason::Superseded)
+        );
+        apply_oracle_step(&handle, BoundaryContinue(21))
+            .expect_err("a declared turn does not continue");
+        apply_oracle_step(&handle, BoundaryComplete(21)).expect("the boundary completes");
+        assert_eq!(handle.turn_phase(), TurnPhase::Completed);
+        assert_eq!(
+            reason(&handle),
+            Some(meerkat_core::KnownNoActionReason::Superseded),
+            "the reason stands beside the completed terminal"
+        );
+
+        // A recoverable failure in the declaring round drops the reason:
+        // the retry asks the model with none recorded.
+        let handle = RuntimeTurnStateHandle::ephemeral();
+        for step in [
+            Start(22),
+            PrimitiveApplied(22),
+            ToolCalls(22, 1),
+            DeclareNoAction(22),
+        ] {
+            apply_oracle_step(&handle, step).expect("the declaring round");
+        }
+        assert!(reason(&handle).is_some());
+        apply_oracle_step(&handle, Recoverable(22, 1)).expect("a recoverable failure");
+        assert_eq!(handle.turn_phase(), TurnPhase::ErrorRecovery);
+        assert_eq!(reason(&handle), None);
+        apply_oracle_step(&handle, Retry(22, 1)).expect("the retry");
+        assert_eq!(handle.turn_phase(), TurnPhase::CallingLlm);
+        assert_eq!(reason(&handle), None);
+
+        // A cancel in the declaring round drops it too.
+        let handle = RuntimeTurnStateHandle::ephemeral();
+        for step in [
+            Start(23),
+            PrimitiveApplied(23),
+            ToolCalls(23, 1),
+            DeclareNoAction(23),
+            CancelNow(23),
+        ] {
+            apply_oracle_step(&handle, step).expect("the declaring round, then a cancel");
+        }
+        assert_eq!(handle.turn_phase(), TurnPhase::Cancelling);
+        assert_eq!(reason(&handle), None);
+
+        // With barrier operations still open, a resolved round would go
+        // straight back to the model: refused while a reason stands.
+        let handle = RuntimeTurnStateHandle::ephemeral();
+        for step in [
+            Start(24),
+            PrimitiveApplied(24),
+            ToolCalls(24, 1),
+            DeclareNoAction(24),
+            RegisterOps(24),
+        ] {
+            apply_oracle_step(&handle, step).expect("the declaring round with barrier work");
+        }
+        apply_oracle_step(&handle, ToolsResolved(24))
+            .expect_err("no way back to the model with a reason recorded");
+        assert_eq!(handle.turn_phase(), TurnPhase::WaitingForOps);
+        apply_oracle_step(&handle, BarrierSatisfied(24)).expect("the barrier settles");
+        apply_oracle_step(&handle, ToolsResolved(24)).expect("the round resolves to its boundary");
+        assert_eq!(handle.turn_phase(), TurnPhase::DrainingBoundary);
+        assert!(reason(&handle).is_some());
+    }
+
+    /// The input that binds a run. The rows apply it themselves: a direct
+    /// apply belongs in a unit test, not in a function beside the handles.
+    fn bind_run_input(
+        session_id: &meerkat_core::SessionId,
+        run_id: &RunId,
+    ) -> mm_dsl::MeerkatMachineInput {
+        mm_dsl::MeerkatMachineInput::Prepare {
+            session_id: mm_dsl::SessionId::from_domain(session_id),
+            run_id: mm_dsl::RunId::from_domain(run_id),
+        }
+    }
+
+    /// A turn that declares no action in a tool round and completes, in the
+    /// agent's order: the declaration, the round's operations (none), the
+    /// resolved round, the boundary.
+    fn declare_and_complete(handle: &RuntimeTurnStateHandle, run_id: &RunId) {
+        start_running_conversation_turn(handle, run_id);
+        handle
+            .llm_returned_tool_calls(run_id.clone(), 1)
+            .expect("a tool round");
+        handle
+            .declare_no_action(
+                run_id.clone(),
+                meerkat_core::KnownNoActionReason::NothingToDo,
+            )
+            .expect("the declaration is recorded");
+        handle
+            .register_pending_ops(run_id.clone(), BTreeSet::new(), BTreeSet::new())
+            .expect("the round registers no operation");
+        handle
+            .tool_calls_resolved(run_id.clone())
+            .expect("the round resolves to its boundary");
+        handle
+            .boundary_complete(run_id.clone())
+            .expect("the declared turn completes");
+        assert_eq!(handle.turn_phase(), TurnPhase::Completed);
+        assert_eq!(
+            handle.no_action_reason(),
+            Some(meerkat_core::KnownNoActionReason::NothingToDo),
+            "the reason stands beside the completed terminal"
+        );
+    }
+
+    /// The run's failure as the runtime loop records it for a failed apply.
+    fn run_failed_input(run_id: &RunId) -> mm_dsl::MeerkatMachineInput {
+        mm_dsl::MeerkatMachineInput::RunFailed {
+            run_id: mm_dsl::RunId::from_domain(run_id),
+            runtime_apply_failure_cause: Some(mm_dsl::RuntimeApplyFailureCause::RuntimeTurn),
+            runtime_apply_failure_message: Some("the apply fails".to_string()),
+            machine_terminal_failure_observed: false,
+            terminal_failure_source: None,
+            error: "the apply fails".to_string(),
+        }
+    }
+
+    /// A failed run leaves no reason recorded, whatever terminal the machine
+    /// holds for the turn: here the declared run's own apply fails after its
+    /// turn completed.
+    #[test]
+    fn the_no_action_reason_does_not_survive_its_own_runs_failure() {
+        let (session_id, dsl, handle) = registered_turn_handle(true);
+        let declared_run = RunId::new();
+        dsl.apply_input(
+            bind_run_input(&session_id, &declared_run),
+            "the run is bound",
+        )
+        .expect("the run is bound");
+        declare_and_complete(&handle, &declared_run);
+        dsl.apply_input(run_failed_input(&declared_run), "the run fails")
+            .expect("the run's failure is recorded");
+        assert_eq!(dsl.snapshot_state().turn_phase, mm_dsl::TurnPhase::Failed);
+        assert_eq!(
+            handle.no_action_reason(),
+            None,
+            "a failed run of a declared turn keeps no reason"
+        );
+    }
+
+    /// A later run that fails before its turn starts leaves no reason
+    /// recorded. Two clears each see to it: binding the later run drops the
+    /// earlier run's reason, and the run's failure clears whatever stands.
+    /// This row does not tell the two apart; the row above pins the
+    /// failure's clear and the row below the binding's.
+    #[test]
+    fn the_no_action_reason_does_not_survive_a_later_runs_failure() {
+        let (session_id, dsl, handle) = registered_turn_handle(true);
+        let declared_run = RunId::new();
+        dsl.apply_input(
+            bind_run_input(&session_id, &declared_run),
+            "the run is bound",
+        )
+        .expect("the run is bound");
+        declare_and_complete(&handle, &declared_run);
+        dsl.apply_input(
+            mm_dsl::MeerkatMachineInput::ServiceTurnCommitted {
+                run_id: mm_dsl::RunId::from_domain(&declared_run),
+            },
+            "the declared run closes",
+        )
+        .expect("the declared run closes");
+        assert_eq!(
+            handle.no_action_reason(),
+            Some(meerkat_core::KnownNoActionReason::NothingToDo),
+            "the closed run's reason still stands beside its completed terminal"
+        );
+        let later_run = RunId::new();
+        dsl.apply_input(bind_run_input(&session_id, &later_run), "the run is bound")
+            .expect("the run is bound");
+        dsl.apply_input(run_failed_input(&later_run), "the run fails")
+            .expect("the run's failure is recorded");
+        assert_eq!(dsl.snapshot_state().turn_phase, mm_dsl::TurnPhase::Failed);
+        assert_eq!(
+            handle.no_action_reason(),
+            None,
+            "a later run's failure does not stand beside an earlier run's reason"
+        );
+    }
+
+    /// A run that ends without a turn of its own takes over the completed
+    /// terminal an earlier run left. Binding the run drops the earlier
+    /// run's reason, so that terminal never reads as the later run's
+    /// declaration.
+    #[test]
+    fn the_no_action_reason_does_not_survive_a_later_runs_binding() {
+        let (session_id, dsl, handle) = registered_turn_handle(true);
+        let declared_run = RunId::new();
+        dsl.apply_input(
+            bind_run_input(&session_id, &declared_run),
+            "the run is bound",
+        )
+        .expect("the run is bound");
+        declare_and_complete(&handle, &declared_run);
+        dsl.apply_input(
+            mm_dsl::MeerkatMachineInput::ServiceTurnCommitted {
+                run_id: mm_dsl::RunId::from_domain(&declared_run),
+            },
+            "the declared run closes",
+        )
+        .expect("the declared run closes");
+        let later_run = RunId::new();
+        dsl.apply_input(bind_run_input(&session_id, &later_run), "the run is bound")
+            .expect("the run is bound");
+        dsl.apply_input(
+            mm_dsl::MeerkatMachineInput::RunCompleted {
+                run_id: mm_dsl::RunId::from_domain(&later_run),
+            },
+            "the later run completes without a turn",
+        )
+        .expect("the later run completes without a turn");
+        let state = dsl.snapshot_state();
+        assert_eq!(state.turn_phase, mm_dsl::TurnPhase::Completed);
+        assert_eq!(
+            state.turn_terminal_run_id,
+            Some(mm_dsl::RunId::from_domain(&later_run)),
+            "the completed terminal now names the later run"
+        );
+        assert_eq!(
+            handle.no_action_reason(),
+            None,
+            "the later run's completed terminal carries no earlier run's reason"
+        );
     }
 
     /// #24 P2: applying a typed input while observing the phase yields the
@@ -2395,9 +2754,25 @@ mod tests {
                     reading.snapshot().turn_phase,
                     "before {step:?}"
                 );
-                let observed = observing.apply_turn_input_observing_phase(oracle_input(step));
+                let Some(input) = oracle_input(step) else {
+                    // A declaration has no observing form: both handles take
+                    // it through the same method and must agree on it.
+                    assert_eq!(
+                        apply_oracle_step(&observing, step),
+                        apply_oracle_step(&reading, step),
+                        "declaring {step:?}"
+                    );
+                    assert_eq!(observing.snapshot(), reading.snapshot(), "after {step:?}");
+                    assert_eq!(
+                        observing.no_action_reason(),
+                        reading.no_action_reason(),
+                        "after {step:?}"
+                    );
+                    continue;
+                };
+                let observed = observing.apply_turn_input_observing_phase(input.clone());
                 let read = reading
-                    .apply_turn_input(oracle_input(step))
+                    .apply_turn_input(input)
                     .map(|effects| (effects, reading.snapshot().turn_phase));
                 match (observed, read) {
                     (Ok(observed), Ok(read)) => {

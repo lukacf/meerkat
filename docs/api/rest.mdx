@@ -145,6 +145,7 @@ This overview follows the generated OpenAPI artifact at
 | `GET` | `/sessions` | List sessions |
 | `GET` | `/sessions/{id}` | Fetch session metadata and usage |
 | `GET` | `/sessions/{id}/status` | Fetch current runtime state for a session |
+| `GET` | `/sessions/{id}/no_action_record` | Read the session's no-action record: the id and the reason of a run that ended by declaring no action (`record` is `null` when nothing is on record; with the query `run_id`, only that run's record is answered) |
 | `GET` | `/sessions/{id}/history` | Fetch committed session transcript messages |
 | `POST` | `/sessions/{id}/system_context` | Append one ordinary durable ordered System message |
 | `POST` | `/sessions/{id}/system_prompt` | Replace one durable versioned system-prompt key |

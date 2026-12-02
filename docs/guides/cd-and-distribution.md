@@ -387,9 +387,17 @@ pins whatever digests it then carries.
 2. Prefer waiting for both exact-main CI and **Release semver readiness** on
    that prepared tree before cargo-release publishes the tag. Ordinary CI and
    semver readiness produce separate artifacts; one cannot substitute for the
-   other. To keep the release commit's CI short, merge the release notes and
+   other. Only a release candidate's push starts CI and Meta CI (see
+   [CI Shape](/reference/build-and-ci#ci-shape)): the release commit
+   does, because it moves the version stamp
+   (`artifacts/schemas/version.json`); any other head that needs a run
+   changes the one line of `ci/release-candidate` in the same change. That
+   is the release's parent that is to get a whole-workspace run, and a head
+   that lands after the release commit and is to be tagged, which
+   `require_ci_green` otherwise finds without a run. To keep the release
+   commit's CI short, merge the release notes and
    fixes first with the trailer `CI-Plan: workspace` (in the merge commit's
-   message or on the merged branch's head commit), so that `main` commit gets
+   message or on the merged branch's head commit) and that declaration, so that `main` commit gets
    a whole-workspace CI run, then land the version bump as its own commit on
    top of it once that run succeeded. When the release commit differs from
    its first parent only by the hook's forward patch projection, CI runs the

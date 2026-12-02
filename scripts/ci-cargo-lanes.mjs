@@ -21,6 +21,7 @@
 //                      [--workspace-shards N] [--closure-test-rows N]
 //                      [--lib-row-runner LABEL]
 //                      [--event pull_request|push|workflow_dispatch]
+//                      [--candidate-only]
 //                      [--base-lock FILE] [--base-tree DIR]
 //                      [--reuse-release-evidence <commit>:<run id>:<attempt>]
 //                      [--format json|github] [--] [changed-path ...]
@@ -57,6 +58,14 @@
 // The workspace rustdoc (`doc --no-deps` with rustdoc's lints denied, over
 // Core's members and the products' packages the change reaches) is left to
 // the push the same way: it documents meerkat-mob and every crate built on it.
+//
+// Release candidates. With --candidate-only (ci.yml's change classification
+// passes it) a pull request whose diff is known and holds neither file of
+// RELEASE_CANDIDATE_PATHS is planned as a change of nothing: no lane, the
+// reason says so, and `candidate` is false. The jobs that run on every event
+// still run, so the required CI gate reports. A candidate's pull request, a
+// pull request whose diff is unknown and every other event are planned as
+// without the flag.
 //
 // A push runs no unit lane of its own: the rows a pull request's unit lane
 // would run (the same shards, so the same `-p` sets, because Cargo unifies
@@ -1356,6 +1365,7 @@ function parseArgs(argv) {
     releaseEvidence: "",
     workspacePlanRequested: false,
     event: "push",
+    candidateOnly: false,
     baseLock: "",
     baseTree: "",
     rowDurations: "",
@@ -1374,6 +1384,8 @@ function parseArgs(argv) {
         throw new Error("--event must be pull_request, push or workflow_dispatch");
       }
       args.event = event === "pull_request" ? "pull_request" : "push";
+    } else if (arg === "--candidate-only") {
+      args.candidateOnly = true;
     } else if (arg === "--row-durations") {
       args.rowDurations = argv[++i] ?? "";
       if (!args.rowDurations) throw new Error("--row-durations requires a file");
@@ -1424,7 +1436,7 @@ function parseArgs(argv) {
       break;
     } else if (arg === "--help" || arg === "-h") {
       process.stdout.write(
-        "usage: ci-cargo-lanes.mjs [--base <rev> --head <rev>] [--max-shards N] [--workspace-shards N] [--closure-test-rows N] [--lib-row-runner LABEL] [--event pull_request|push|workflow_dispatch] [--base-lock FILE] [--base-tree DIR] [--reuse-release-evidence <commit>:<run id>:<attempt>] [--workspace-plan-requested] [--format json|github] [--paths-from-stdin] [--changed-paths-only] [--] [changed-path ...]\n",
+        "usage: ci-cargo-lanes.mjs [--base <rev> --head <rev>] [--max-shards N] [--workspace-shards N] [--closure-test-rows N] [--lib-row-runner LABEL] [--event pull_request|push|workflow_dispatch] [--candidate-only] [--base-lock FILE] [--base-tree DIR] [--reuse-release-evidence <commit>:<run id>:<attempt>] [--workspace-plan-requested] [--format json|github] [--paths-from-stdin] [--changed-paths-only] [--] [changed-path ...]\n",
       );
       process.exit(0);
     } else if (arg.startsWith("-")) {
@@ -2953,8 +2965,18 @@ function plan(args) {
     }
   }
 
-  const { paths: rawPaths, removed: rawRemoved = [], reason: pathReason } = collectChangedPaths(args);
-  const changed = rawPaths === null ? null : [...new Set(rawPaths.map(normalizePath))].sort();
+  const { paths: rawPaths, removed: allRemoved = [], reason: pathReason } = collectChangedPaths(args);
+  const diffPaths = rawPaths === null ? null : [...new Set(rawPaths.map(normalizePath))].sort();
+  // Only a release candidate's pull request runs lanes (--candidate-only):
+  // a pull request whose diff is known and holds neither candidate file is
+  // planned as a change of nothing.
+  const ordinaryPullRequest =
+    args.candidateOnly &&
+    args.event === "pull_request" &&
+    diffPaths !== null &&
+    !diffPaths.some((path) => RELEASE_CANDIDATE_PATHS.includes(path));
+  const changed = ordinaryPullRequest ? [] : diffPaths;
+  const rawRemoved = ordinaryPullRequest ? [] : allRemoved;
   const releaseProjection = releaseProjectionPlan(args, changed, pathReason);
   const readerInventory = loadNonRustReaders();
   const compiledInDocs = compiledInDocKeys(readerInventory.entries, (path) => packageForFile(path, dirs)?.name);
@@ -2962,6 +2984,10 @@ function plan(args) {
   const result = {
     schema_version: 1,
     event: args.event,
+    // Under --candidate-only: whether a pull request is a release
+    // candidate's (false: no lane is planned for it); null when no pull
+    // request is judged.
+    candidate: args.candidateOnly && args.event === "pull_request" ? !ordinaryPullRequest : null,
     diff: pathReason,
     changed_paths: changed ?? [],
     rust_changed: false,
@@ -2996,7 +3022,8 @@ function plan(args) {
   let workspaceReason = "";
   const seeds = new Set();
 
-  const requestedBy = !args.explicitPaths && args.base && changed !== null ? workspacePlanRequested(args.head) : null;
+  const requestedBy =
+    !ordinaryPullRequest && !args.explicitPaths && args.base && changed !== null ? workspacePlanRequested(args.head) : null;
   if (requestedBy) {
     workspaceReason = `commit ${requestedBy} requests a workspace plan (CI-Plan: workspace)`;
   }
@@ -3306,8 +3333,10 @@ function plan(args) {
     result.closure = [...seen].map((id) => byId.get(id).name).sort();
   } else {
     result.mode = "none";
-    result.reason = "no Rust build-relevant paths changed";
-    result.docs_only = changed !== null && changed.every(
+    result.reason = ordinaryPullRequest
+      ? `not a release candidate: ${diffPaths.length} changed path(s), none of them ${RELEASE_CANDIDATE_PATHS.join(" or ")}; no lane runs`
+      : "no Rust build-relevant paths changed";
+    result.docs_only = !ordinaryPullRequest && changed !== null && changed.every(
       (path) => /^(docs\/|docs\/internal\/|CHANGELOG\.md|README\.md|AGENTS\.md|CLAUDE\.md|.*\.mdx?$)/.test(path),
     );
   }
@@ -3989,6 +4018,14 @@ const RELEASE_PROJECTION_UNIT_PACKAGE = "meerkat-contracts";
 // merged branch head (a parent after the first), as git trailers are
 // written: alone on its line.
 export const WORKSPACE_PLAN_TRAILER = /^CI-Plan:[ \t]*workspace[ \t]*$/im;
+
+// The two files whose change declares a release candidate: the version stamp
+// only the release hook moves, and the one-line declaration a change edits
+// for a head that is to be tagged or to get a whole-workspace run. They are
+// the paths of the push filters of ci.yml and meta-ci.yml and of meta-ci.yml's
+// pull request filter (the xtask row
+// only_a_release_candidate_starts_ci_and_meta_ci pins both lists).
+export const RELEASE_CANDIDATE_PATHS = ["artifacts/schemas/version.json", "ci/release-candidate"];
 function workspacePlanRequested(head) {
   const parents = spawnSync("git", ["rev-list", "--parents", "-n", "1", head], { cwd: root, encoding: "utf8" });
   if (parents.status !== 0) return null;

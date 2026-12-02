@@ -1865,7 +1865,12 @@ run_machine_verify() {
 # audit then moved to audits-ba, audits-bb, audits-bc and audits-bd, with its
 # whole-space runs over every content kind: the two audits left took
 # 181-207 s locally with 8 TLC workers, about 175-270 s hosted by the figures
-# above (an estimate);
+# above (an estimate); with the retired drain starts the retained-run settle
+# audit runs twenty-six TLC runs at bound 11 where it ran twenty at bound 10:
+# 181-200 s alone locally with 8 TLC workers on a loaded host, against
+# 138-146 s before (two readings under load 294 and 200 at their end, not
+# counted), 43-54 s more; the two audits then take about 225-260 s locally,
+# about 220-340 s hosted at the same factors (an estimate, not a measurement);
 # audits-c = materialization-rollback keep with --mutants 267-309, live
 # worker start after close 25-29, approval entered-step with --mutants
 # 20-24: 656-663 s with the run-start hold audit (242-293), which moved to

@@ -436,9 +436,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   beside a running materialization (the entry stays `warming`, and reads
   `active` when that materialization then ends refused for a cause that
   clears on its own), and the cases that must not raise (a member Core
-  holds Broken, a seat from before the pass, a pending pass, a pass that
-  failed before its reads, a head or an entry that does not read, another
-  journal). No gateway and no SDK was run.
+  holds Broken, a seat from before the pass, a pending pass, the snapshot a
+  pass begins with, a pass that failed before its reads, a head or an entry
+  that does not read, another journal). No gateway and no SDK was run.
 - Identity calls (`meta/identity/*`, and an agent's identity tools) no
   longer treat the members of a mob the host loaded a moment ago as private
   to a person until the host has read who they are private to. The host

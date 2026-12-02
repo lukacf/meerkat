@@ -3224,28 +3224,35 @@ impl HostMemberMaterializer {
                 .cloned()
                 .collect::<std::collections::HashSet<String>>(),
         );
-        let runtime = meerkat_comms::CommsRuntime::inproc_only_session_scoped_with_silent_intents(
-            comms_name,
-            namespace,
-            self.substrate.member_identity_root.clone(),
-            session_id,
-            silent_intents,
-            claim_handle,
-        )
-        .await
-        .map_err(
-            |err| match crate::error::comms_name_occupancy_holder(&err) {
-                Some(holder_pubkey) => MaterializeServeError::ParticipantNameOccupied {
-                    participant_name: comms_name.to_string(),
-                    holder_pubkey,
+        let mut runtime =
+            meerkat_comms::CommsRuntime::inproc_only_session_scoped_with_silent_intents(
+                comms_name,
+                namespace,
+                self.substrate.member_identity_root.clone(),
+                session_id,
+                silent_intents,
+                claim_handle,
+            )
+            .await
+            .map_err(
+                |err| match crate::error::comms_name_occupancy_holder(&err) {
+                    Some(holder_pubkey) => MaterializeServeError::ParticipantNameOccupied {
+                        participant_name: comms_name.to_string(),
+                        holder_pubkey,
+                    },
+                    None => MaterializeServeError::Comms {
+                        detail: err.to_string(),
+                    },
                 },
-                None => MaterializeServeError::Comms {
-                    detail: err.to_string(),
-                },
-            },
-        )?;
+            )?;
         if let Some(meta) = config.peer_meta.clone() {
             runtime.set_peer_meta(meta);
+        }
+        // The member's sends read what they attach from the host machine's
+        // own blob store. A machine without one (an ephemeral machine) gives
+        // none, and such a member's attachments stay refused as not readable.
+        if let Some(blob_store) = self.substrate.runtime_adapter.peer_attachment_blob_store() {
+            runtime.set_blob_store(Arc::clone(blob_store));
         }
         // Acceptor-demux ack keypair: the durable per-session key FILE the
         // runtime just loaded/persisted is the identity owner; this second
